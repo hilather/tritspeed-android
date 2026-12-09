@@ -1,0 +1,48 @@
+#version 450
+#include "common.glsl"
+
+// Pass 1 of exact GPU argmax over BF16 logits (strict smaller-index tie-break + nonfinite detection).
+// Dispatch: (256, 1, 1) with 64 threads/group (Adreno 840 subgroup=64).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LBuf { uint L2[]; };
+layout(set = 0, binding = 1) writeonly buffer PVBuf { float PV[]; };
+layout(set = 0, binding = 2) writeonly buffer PIBuf { uint PI[]; };
+layout(set = 0, binding = 3) writeonly buffer PNFBuf { uint PNF[]; };
+
+layout(push_constant) uniform PC {
+    uint vocab;
+} pc;
+
+void main() {
+    float bv = uintBitsToFloat(0xff800000u); // -inf
+    uint bi = 0xffffffffu;
+    uint nf = 0u;
+    uint n2 = pc.vocab >> 1u;
+    uint stride = 256u * 64u;
+    for (uint i = gl_GlobalInvocationID.x; i < n2; i += stride) {
+        uint w = L2[i];
+        uint i0 = i << 1u;
+        uint b0 = (w & 0xffffu) << 16u;
+        uint b1 = w & 0xffff0000u;
+        if ((b0 & 0x7f800000u) == 0x7f800000u) nf = 1u;
+        if ((b1 & 0x7f800000u) == 0x7f800000u) nf = 1u;
+        float v0 = uintBitsToFloat(b0);
+        if (v0 > bv || (v0 == bv && i0 < bi)) { bv = v0; bi = i0; }
+        float v1 = uintBitsToFloat(b1);
+        uint i1 = i0 + 1u;
+        if (v1 > bv || (v1 == bv && i1 < bi)) { bv = v1; bi = i1; }
+    }
+    for (uint mask = 32u; mask > 0u; mask >>= 1u) {
+        float ov = subgroupShuffleXor(bv, mask);
+        uint oi = subgroupShuffleXor(bi, mask);
+        uint onf = subgroupShuffleXor(nf, mask);
+        nf |= onf;
+        if (ov > bv || (ov == bv && oi < bi)) { bv = ov; bi = oi; }
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        PV[gl_WorkGroupID.x] = bv;
+        PI[gl_WorkGroupID.x] = bi;
+        PNF[gl_WorkGroupID.x] = nf;
+    }
+}

@@ -1,0 +1,84 @@
+#version 450
+#include "common.glsl"
+
+// Batch-2 (M=2) GDN Part 1 with 2-bank state rollback (zero-copy accept/reject).
+// CONV holds 2 banks of [3 * ch]:
+//   - bank[cur_bank] starts with S_0 = (c0, c1, c2) -> updated in-place to S_1 = (c1, c2, x0) (token 0 is always committed).
+//   - bank[1 - cur_bank] receives speculative S_2 = (c2, x0, x1).
+// On draft accept: flip cur_bank ^= 1. On draft reject: keep cur_bank unchanged.
+// Dispatch: (ch / 128, 1, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };       // [2 * x_stride]
+layout(set = 0, binding = 1) buffer ConvBuf { uint16_t CONV[]; };         // [2 * 3 * ch]
+layout(set = 0, binding = 2) readonly buffer CwBuf { float CW[]; };       // [ch * 4]
+layout(set = 0, binding = 3) writeonly buffer FrontBuf { float FRONT[]; };// [2 * ch]
+
+layout(push_constant) uniform PC {
+    uint keys;      // 16
+    uint values;    // 32
+    uint conv_bf16; // 0 or 1
+    uint cur_bank;  // 0 or 1
+    uint x_stride;  // element stride between token 0 and token 1 in X
+} pc;
+
+shared float sh_sq0[128];
+shared float sh_sq1[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint blk = gl_WorkGroupID.x;       // 0..(ch/128 - 1)
+    uint ch = pc.keys * 256u + pc.values * 128u;
+    uint i = blk * 128u + tid;
+    uint cur_off = pc.cur_bank * (3u * ch);
+    uint alt_off = (1u - pc.cur_bank) * (3u * ch);
+
+    uint16_t c0 = CONV[cur_off + i];
+    uint16_t c1 = CONV[cur_off + ch + i];
+    uint16_t c2 = CONV[cur_off + 2u * ch + i];
+    uint16_t x0 = X[i];
+    uint16_t x1 = X[pc.x_stride + i];
+
+    float w0 = CW[i * 4u + 0u];
+    float w1 = CW[i * 4u + 1u];
+    float w2 = CW[i * 4u + 2u];
+    float w3 = CW[i * 4u + 3u];
+
+    float sum0 = w0 * bf(c0) + w1 * bf(c1) + w2 * bf(c2) + w3 * bf(x0);
+    float val0 = cut(tf_silu(pc.conv_bf16 != 0u ? cut(sum0) : sum0));
+
+    float sum1 = w0 * bf(c1) + w1 * bf(c2) + w2 * bf(x0) + w3 * bf(x1);
+    float val1 = cut(tf_silu(pc.conv_bf16 != 0u ? cut(sum1) : sum1));
+
+    // Commit S_1 to cur_bank, write speculative S_2 to alt_bank.
+    CONV[cur_off + i] = c1;
+    CONV[cur_off + ch + i] = c2;
+    CONV[cur_off + 2u * ch + i] = x0;
+
+    CONV[alt_off + i] = c2;
+    CONV[alt_off + ch + i] = x0;
+    CONV[alt_off + 2u * ch + i] = x1;
+
+    if (blk < 2u * pc.keys) {
+        sh_sq0[tid] = val0 * val0;
+        sh_sq1[tid] = val1 * val1;
+        barrier();
+        float ss0 = 0.0;
+        float ss1 = 0.0;
+        for (uint d = 0u; d < 128u; ++d) {
+            ss0 += sh_sq0[d];
+            ss1 += sh_sq1[d];
+        }
+        float inv0 = 1.0 / sqrt(ss0 + 1e-6);
+        float inv1 = 1.0 / sqrt(ss1 + 1e-6);
+        if (blk < pc.keys) {
+            float sc = 1.0 / sqrt(128.0);
+            inv0 *= sc;
+            inv1 *= sc;
+        }
+        val0 *= inv0;
+        val1 *= inv1;
+    }
+    FRONT[i] = val0;
+    FRONT[ch + i] = val1;
+}

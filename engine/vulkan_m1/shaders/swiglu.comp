@@ -1,0 +1,18 @@
+#version 450
+#include "common.glsl"
+
+// Exact SwiGLU matching cpu_gpu.zig:393-405: round(bf(round(silu(gate))) * bf(up)).
+// Dispatch: ((count + 127) / 128, 1, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer GBuf { uint16_t G[]; };
+layout(set = 0, binding = 1) readonly buffer UBuf { uint16_t U[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC { uint count; } pc;
+
+void main() {
+    uint i = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
+    if (i >= pc.count) return;
+    Y[i] = to_bf16(cut(tf_silu(bf(G[i]))) * bf(U[i]));
+}

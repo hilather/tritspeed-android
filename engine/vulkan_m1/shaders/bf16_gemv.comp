@@ -1,0 +1,40 @@
+#version 450
+#include "common.glsl"
+
+// BF16 GEMV (for hc.inject [8192 -> 4] with fused injection activation) matching cpu_projection.zig + cpu_gpu.zig:84-95.
+// Dispatch: (N, 1, 1) with 32 threads per output column.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint16_t W[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint act_mode; // 0 = none, 2 = hc_inject (2 * bf(round(sigmoid(cut(v / streams)))))
+    uint streams;
+} pc;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x;
+    if (col >= pc.n) return;
+    uint K = pc.k;
+    uint G = K >> 6u;
+    float total = 0.0;
+    for (uint g = 0u; g < G; ++g) {
+        uint k0 = (g << 6u) + lane;
+        uint k1 = k0 + 32u;
+        float p = fma(bf(X[k1]), bf(W[col * K + k1]), fma(bf(X[k0]), bf(W[col * K + k0]), 0.0));
+        total += xor_reduce32(p);
+    }
+    if (lane == 0u) {
+        uint16_t r = to_bf16(total);
+        if (pc.act_mode == 2u) {
+            float d = cut(bf(r) / float(pc.streams));
+            r = to_bf16(2.0 * cut(tf_sigmoid(d)));
+        }
+        Y[col] = r;
+    }
+}

@@ -1,0 +1,57 @@
+#version 450
+#include "common.glsl"
+
+// QSA decode attention (pos < 2048 dense exact) + sigmoid output gate.
+// Dispatch: (NQ, 1, 1) = (16, 1, 1) with 256 threads/group (1 thread per head_dim d=0..255).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };     // [NQ * HD]
+layout(set = 0, binding = 1) readonly buffer QkvBuf { uint16_t P[]; };   // [NQ * 2 * HD] (gates at head*2*HD + HD + d)
+layout(set = 0, binding = 2) readonly buffer KcBuf { uint16_t KC[]; };   // [max_ctx * NKV * HD]
+layout(set = 0, binding = 3) readonly buffer VcBuf { uint16_t VC[]; };   // [max_ctx * NKV * HD]
+layout(set = 0, binding = 4) writeonly buffer OutBuf { uint16_t OUT[]; };// [NQ * HD]
+
+layout(push_constant) uniform PC {
+    uint nq;    // 16
+    uint nkv;   // 2
+    uint hd;    // 256
+    uint ntok;  // pos + 1
+    float scale;// 1 / sqrt(256) = 0.0625
+} pc;
+
+shared float sh_dot[256];
+
+void main() {
+    uint d = gl_LocalInvocationID.x; // 0..255
+    uint head = gl_WorkGroupID.x;    // 0..15
+    uint kvh = head / (pc.nq / pc.nkv);
+
+    float qv = bf(Q[head * pc.hd + d]);
+    float m = -3.402823466e38;
+    float l = 0.0;
+    float acc = 0.0;
+
+    for (uint t = 0u; t < pc.ntok; ++t) {
+        uint kv_idx = (t * pc.nkv + kvh) * pc.hd + d;
+        float kv = bf(KC[kv_idx]);
+        sh_dot[d] = qv * kv;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (d < s) sh_dot[d] += sh_dot[d + s];
+            barrier();
+        }
+        float score = sh_dot[0] * pc.scale;
+        barrier();
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float p = exp(score - m_new);
+        float vv = bf(VC[kv_idx]);
+        acc = fma(acc, alpha, p * vv);
+        l = fma(l, alpha, p);
+        m = m_new;
+    }
+
+    float out_v = cut(acc / l);
+    float g = bf(P[head * 2u * pc.hd + pc.hd + d]);
+    OUT[head * pc.hd + d] = to_bf16(out_v * cut(tf_sigmoid(g)));
+}

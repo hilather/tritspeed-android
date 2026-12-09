@@ -1,0 +1,61 @@
+#version 450
+#include "common.glsl"
+
+// Fused M=2 parallel multi-WG FP32 router_logits (256 experts + 1 shared gate, BF16 weights).
+// Reads BF16 router weights ONCE for both tok0 and tok1! 100% bit-identical to 2x router_logits.
+// Dispatch: ((experts + 1 + 1) / 2, 1, 1) = (129, 1, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint X2[]; };       // [2 * K/2] packed 2x bf16
+layout(set = 0, binding = 1) readonly buffer RwBuf { uint RW2[]; };     // [256 * K/2]
+layout(set = 0, binding = 2) readonly buffer GwBuf { uint GW2[]; };     // [K/2]
+layout(set = 0, binding = 3) writeonly buffer LogBuf { float LOGS[]; }; // [2 * out_stride]
+
+layout(push_constant) uniform PC {
+    uint k;          // 2048
+    uint experts;    // 256
+    uint out_stride; // floats between tok0 and tok1 (RLOG_STRIDE_B / 4)
+} pc;
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5u; // 0..1
+    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint col = gl_WorkGroupID.x * 2u + warp;
+    if (col > pc.experts) return;
+
+    uint k2 = pc.k >> 1u;
+    float acc0 = 0.0;
+    float acc1 = 0.0;
+    if (col < pc.experts) {
+        uint base = col * k2;
+        for (uint i = lane; i < k2; i += 32u) {
+            uint wv = RW2[base + i];
+            float w0 = uintBitsToFloat((wv & 0xffffu) << 16u);
+            float w1 = uintBitsToFloat(wv & 0xffff0000u);
+            uint xv0 = X2[i];
+            acc0 = fma(uintBitsToFloat((xv0 & 0xffffu) << 16u), w0, acc0);
+            acc0 = fma(uintBitsToFloat(xv0 & 0xffff0000u), w1, acc0);
+            uint xv1 = X2[k2 + i];
+            acc1 = fma(uintBitsToFloat((xv1 & 0xffffu) << 16u), w0, acc1);
+            acc1 = fma(uintBitsToFloat(xv1 & 0xffff0000u), w1, acc1);
+        }
+    } else {
+        for (uint i = lane; i < k2; i += 32u) {
+            uint wv = GW2[i];
+            float w0 = uintBitsToFloat((wv & 0xffffu) << 16u);
+            float w1 = uintBitsToFloat(wv & 0xffff0000u);
+            uint xv0 = X2[i];
+            acc0 = fma(uintBitsToFloat((xv0 & 0xffffu) << 16u), w0, acc0);
+            acc0 = fma(uintBitsToFloat(xv0 & 0xffff0000u), w1, acc0);
+            uint xv1 = X2[k2 + i];
+            acc1 = fma(uintBitsToFloat((xv1 & 0xffffu) << 16u), w0, acc1);
+            acc1 = fma(uintBitsToFloat(xv1 & 0xffff0000u), w1, acc1);
+        }
+    }
+    float sum0 = xor_reduce32(acc0);
+    float sum1 = xor_reduce32(acc1);
+    if (lane == 0u) {
+        LOGS[col] = sum0;
+        LOGS[pc.out_stride + col] = sum1;
+    }
+}

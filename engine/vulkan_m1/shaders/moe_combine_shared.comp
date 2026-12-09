@@ -1,0 +1,26 @@
+#version 450
+#include "common.glsl"
+
+// Exact MoE combine matching cpu_gpu.zig:372-392: FP32 FMA chain over slots 0..topk-1, then shared expert in OUT, single BF16 round.
+// Dispatch: (hidden / 128, 1, 1) = (16, 1, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer YsBuf { uint16_t YS[]; }; // [topk * hidden]
+layout(set = 0, binding = 1) readonly buffer WtBuf { float WTS[]; };   // [topk + 1]
+layout(set = 0, binding = 2) buffer OutBuf { uint16_t OUT[]; };        // in: shared expert [hidden], out: combined [hidden]
+
+layout(push_constant) uniform PC {
+    uint hidden; // 2048
+    uint topk;   // 8
+} pc;
+
+void main() {
+    uint d = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
+    if (d >= pc.hidden) return;
+    float acc = 0.0;
+    for (uint s = 0u; s < pc.topk; ++s) {
+        acc = fma(bf(YS[s * pc.hidden + d]), WTS[s], acc);
+    }
+    acc = fma(bf(OUT[d]), WTS[pc.topk], acc);
+    OUT[d] = to_bf16(acc);
+}

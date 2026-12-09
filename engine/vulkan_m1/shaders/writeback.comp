@@ -1,0 +1,28 @@
+#version 450
+#include "common.glsl"
+
+// Standalone in-place residual writeback (matches cpu_gpu.zig:113-129).
+// Dispatch: (hidden / 128, streams, 1) = (16, 4, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer HBuf { uint16_t H[]; };
+layout(set = 0, binding = 1) readonly buffer BrBuf { uint16_t BR[]; };
+layout(set = 0, binding = 2) readonly buffer InjBuf { uint16_t INJ[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden;   // 2048
+    uint streams;  // 4
+    uint round_hf; // 1 = hf
+} pc;
+
+void main() {
+    uint j = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
+    uint s = gl_WorkGroupID.y;
+    if (j >= pc.hidden || s >= pc.streams) return;
+    uint idx = s * pc.hidden + j;
+    float hv = bf(H[idx]);
+    float bv = bf(BR[j]);
+    float iv = bf(INJ[s]);
+    float res = pc.round_hf != 0u ? (hv + cut(bv * iv)) : fma(bv, iv, hv);
+    H[idx] = to_bf16(res);
+}

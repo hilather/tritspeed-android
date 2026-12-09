@@ -1,0 +1,74 @@
+#version 450
+#include "common.glsl"
+
+// Batch-2 (M=2) PLE depthwise dilated conv + residual add with 2-bank tail state rollback.
+// TAIL holds 2 banks of [tail_rows * W]:
+//   - bank[cur_bank] starts with S_0 -> updated in-place to S_1 (token 0 is always committed).
+//   - bank[1 - cur_bank] receives speculative S_2 (token 1).
+// Dispatch: (W / 256, 1, 1) = (32, 1, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer TailBuf { uint16_t TAIL[]; };               // [2 * 9 * W]
+layout(set = 0, binding = 1) readonly buffer NormedBuf { uint16_t NORMED[]; }; // [2 * W]
+layout(set = 0, binding = 2) readonly buffer CwBuf { float CW[]; };            // [W * 4]
+layout(set = 0, binding = 3) readonly buffer GatedBuf { uint16_t GATED[]; };   // [2 * W]
+layout(set = 0, binding = 4) buffer HBuf { uint16_t H[]; };                    // [2 * W] in-place residual add
+
+layout(push_constant) uniform PC {
+    uint wide;     // 8192
+    uint taps;     // 4
+    uint dil;      // 3
+    uint cur_bank; // 0 or 1
+} pc;
+
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.wide) return;
+    uint tail_rows = (pc.taps - 1u) * pc.dil; // 9
+    uint bank_elems = tail_rows * pc.wide;
+    uint cur_off = pc.cur_bank * bank_elems;
+    uint alt_off = (1u - pc.cur_bank) * bank_elems;
+
+    uint16_t n0 = NORMED[c];
+    uint16_t n1 = NORMED[pc.wide + c];
+
+    // Token 0 conv over S_0 (cur_bank) + n0
+    float y0 = 0.0;
+    for (uint j = 0u; j < pc.taps; ++j) {
+        uint row = pc.dil * j; // 0, 3, 6, 9
+        float xv = (row < tail_rows) ? bf(TAIL[cur_off + row * pc.wide + c]) : bf(n0);
+        y0 = fma(CW[c * pc.taps + j], xv, y0);
+    }
+    float silu0 = cut(tf_silu(cut(y0)));
+    H[c] = to_bf16(bf(H[c]) + cut(bf(GATED[c]) + silu0));
+
+    // Shift cur_bank left by 1 -> S_1 (committed) and alt_bank left by 2 -> S_2 (speculative)
+    // First compute Token 1 conv over S_1 + n1 (row 0 of S_1 is row 1 of S_0, etc., row 8 of S_1 is n0!)
+    float y1 = 0.0;
+    for (uint j = 0u; j < pc.taps; ++j) {
+        uint row = pc.dil * j; // 0, 3, 6, 9 -> in S_0 terms: 1, 4, 7, and n1! (or if row+1 == tail_rows -> n0)
+        float xv;
+        if (row < tail_rows) {
+            uint s0_row = row + 1u;
+            xv = (s0_row < tail_rows) ? bf(TAIL[cur_off + s0_row * pc.wide + c]) : bf(n0);
+        } else {
+            xv = bf(n1);
+        }
+        y1 = fma(CW[c * pc.taps + j], xv, y1);
+    }
+    float silu1 = cut(tf_silu(cut(y1)));
+    H[pc.wide + c] = to_bf16(bf(H[pc.wide + c]) + cut(bf(GATED[pc.wide + c]) + silu1));
+
+    // Write S_2 to alt_bank BEFORE modifying cur_bank in place!
+    for (uint r = 0u; r + 2u < tail_rows; ++r) {
+        TAIL[alt_off + r * pc.wide + c] = TAIL[cur_off + (r + 2u) * pc.wide + c];
+    }
+    TAIL[alt_off + (tail_rows - 2u) * pc.wide + c] = n0;
+    TAIL[alt_off + (tail_rows - 1u) * pc.wide + c] = n1;
+
+    // Update cur_bank in place -> S_1
+    for (uint r = 0u; r + 1u < tail_rows; ++r) {
+        TAIL[cur_off + r * pc.wide + c] = TAIL[cur_off + (r + 1u) * pc.wide + c];
+    }
+    TAIL[cur_off + (tail_rows - 1u) * pc.wide + c] = n0;
+}

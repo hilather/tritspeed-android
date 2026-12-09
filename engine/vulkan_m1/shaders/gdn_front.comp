@@ -1,0 +1,55 @@
+#version 450
+#include "common.glsl"
+
+// GDN Part 1: 4-tap causal conv1d + SiLU + Q/K L2 norm + conv tail shift (matches cpu_gdn.zig:66-80, 104-105).
+// Dispatch: (ch / 128, 1, 1) with 128 threads/group (ch = 16*256 + 32*128 = 8192 -> 64 workgroups).
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };       // packed [qkv, z, b, a]
+layout(set = 0, binding = 1) buffer ConvBuf { uint16_t CONV[]; };         // [3 * ch]
+layout(set = 0, binding = 2) readonly buffer CwBuf { float CW[]; };       // [ch * 4]
+layout(set = 0, binding = 3) writeonly buffer FrontBuf { float FRONT[]; };// [ch]
+
+layout(push_constant) uniform PC {
+    uint keys;      // 16
+    uint values;    // 32
+    uint conv_bf16; // 0 or 1
+} pc;
+
+shared float sh_sq[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint blk = gl_WorkGroupID.x;       // 0..(ch/128 - 1)
+    uint ch = pc.keys * 256u + pc.values * 128u;
+    uint i = blk * 128u + tid;
+
+    uint16_t c0 = CONV[i];
+    uint16_t c1 = CONV[ch + i];
+    uint16_t c2 = CONV[2u * ch + i];
+    uint16_t x0 = X[i];
+
+    float sum = CW[i * 4u + 0u] * bf(c0)
+              + CW[i * 4u + 1u] * bf(c1)
+              + CW[i * 4u + 2u] * bf(c2)
+              + CW[i * 4u + 3u] * bf(x0);
+    float val = cut(tf_silu(pc.conv_bf16 != 0u ? cut(sum) : sum));
+
+    // Shift conv tail in place (safe: each thread owns channel i exclusively!)
+    CONV[i] = c1;
+    CONV[ch + i] = c2;
+    CONV[2u * ch + i] = x0;
+
+    // Q (blk < keys) and K (keys <= blk < 2*keys) get L2 norm per 128-dim head.
+    if (blk < 2u * pc.keys) {
+        sh_sq[tid] = val * val;
+        barrier();
+        // Exact sequential sum in ascending dim order matching cpu_gdn.zig:75-76!
+        float ss = 0.0;
+        for (uint d = 0u; d < 128u; ++d) ss += sh_sq[d];
+        float inv = 1.0 / sqrt(ss + 1e-6);
+        if (blk < pc.keys) inv *= (1.0 / sqrt(128.0));
+        val *= inv;
+    }
+    FRONT[i] = val;
+}

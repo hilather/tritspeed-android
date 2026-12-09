@@ -1,0 +1,93 @@
+#version 450
+#include "common.glsl"
+
+// PLE gate (Layer 2 only): matches q4_ple_gate_6b4b48a5b2338042.metal for rows=1.
+// Dispatch: (S, 1, 1) = (4, 1, 1) with 256 threads/group (each thread handles PER = D/256 = 8 elements).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer KvBuf { uint16_t KV[]; };    // [W + D] = [key(8192), val(2048)]
+layout(set = 0, binding = 1) readonly buffer HBuf { uint16_t H[]; };      // [W] = [8192]
+layout(set = 0, binding = 2) readonly buffer KsBuf { float KS[]; };       // [W]
+layout(set = 0, binding = 3) readonly buffer QsBuf { float QS[]; };       // [W]
+layout(set = 0, binding = 4) readonly buffer CsBuf { float CS[]; };       // [W]
+layout(set = 0, binding = 5) writeonly buffer GatedBuf { uint16_t GATED[]; };   // [W]
+layout(set = 0, binding = 6) writeonly buffer NormedBuf { uint16_t NORMED[]; }; // [W]
+
+layout(push_constant) uniform PC {
+    uint hidden;  // 2048
+    uint streams; // 4
+    float eps;    // 1e-6
+} pc;
+
+shared float sh_k[256];
+shared float sh_q[256];
+shared float sh_d[256];
+shared float sh_c[256];
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..255
+    uint s = gl_WorkGroupID.x;       // 0..3
+    uint D = pc.hidden;
+    uint W = pc.streams * D;
+    uint per = D >> 8u; // 8
+
+    float k_reg[8], q_reg[8], v_reg[8];
+    float sk = 0.0, sq = 0.0;
+    for (uint i = 0u; i < per; ++i) {
+        uint d = t + 256u * i;
+        k_reg[i] = bf(KV[s * D + d]);
+        q_reg[i] = bf(H[s * D + d]);
+        v_reg[i] = bf(KV[W + d]);
+        sk = fma(k_reg[i], k_reg[i], sk);
+        sq = fma(q_reg[i], q_reg[i], sq);
+    }
+    sh_k[t] = sk;
+    sh_q[t] = sq;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (t < off) {
+            sh_k[t] += sh_k[t + off];
+            sh_q[t] += sh_q[t + off];
+        }
+        barrier();
+    }
+    float rk = inversesqrt(sh_k[0] / float(D) + pc.eps);
+    float rq = inversesqrt(sh_q[0] / float(D) + pc.eps);
+
+    float dot_v = 0.0;
+    for (uint i = 0u; i < per; ++i) {
+        uint e = s * D + t + 256u * i;
+        float kn = cut((k_reg[i] * rk) * KS[e]);
+        float qn = cut((q_reg[i] * rq) * QS[e]);
+        dot_v += cut(kn * qn);
+    }
+    sh_d[t] = dot_v;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (t < off) sh_d[t] += sh_d[t + off];
+        barrier();
+    }
+    float gd = sh_d[0];
+    float g1 = cut(cut(gd) / sqrt(float(D)));
+    float root = cut(sqrt(max(abs(g1), 1e-6)));
+    float g2 = cut((g1 > 0.0 ? 1.0 : (g1 < 0.0 ? -1.0 : 0.0)) * root);
+    float sig = cut(tf_sigmoid(g2));
+
+    float sc = 0.0;
+    for (uint i = 0u; i < per; ++i) {
+        v_reg[i] = cut(sig * v_reg[i]);
+        sc = fma(v_reg[i], v_reg[i], sc);
+    }
+    sh_c[t] = sc;
+    barrier();
+    for (uint off = 128u; off > 0u; off >>= 1u) {
+        if (t < off) sh_c[t] += sh_c[t + off];
+        barrier();
+    }
+    float rc = inversesqrt(sh_c[0] / float(D) + pc.eps);
+    for (uint i = 0u; i < per; ++i) {
+        uint e = s * D + t + 256u * i;
+        GATED[e] = to_bf16(v_reg[i]);
+        NORMED[e] = to_bf16((v_reg[i] * rc) * CS[e]);
+    }
+}

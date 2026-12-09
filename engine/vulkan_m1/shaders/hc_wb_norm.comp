@@ -1,0 +1,69 @@
+#version 450
+#include "common.glsl"
+
+// Fused optional in-place writeback + HC RMSNorm (matches cpu_gpu.zig:113-172 exactly).
+// Dispatch: (1, 1, 1) with 256 threads for rows = 1, hidden = 2048, streams = 4.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer HBuf { uint16_t H[]; };
+layout(set = 0, binding = 1) readonly buffer BrBuf { uint16_t BR[]; };
+layout(set = 0, binding = 2) readonly buffer InjBuf { uint16_t INJ[]; };
+layout(set = 0, binding = 3) readonly buffer NwBuf { float NW[]; };
+layout(set = 0, binding = 4) writeonly buffer OutBuf { uint16_t OUT[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden;     // 2048
+    uint streams;    // 4
+    uint do_wb;      // 0 or 1
+    uint round_hf;   // 1 = hf (hv + bf(round(bv * iv))), 0 = native fma
+    float eps;
+} pc;
+
+shared float warp_part[8];
+shared float stream_ss[8][8]; // [block 0..7][stream 0..7]
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;             // 0..7
+    uint D = pc.hidden;
+    uint S = pc.streams;
+    uint nt = D >> 8u;                 // 8 blocks of 256
+
+    for (uint s = 0u; s < S; ++s) {
+        float iv = pc.do_wb != 0u ? bf(INJ[s]) : 0.0;
+        for (uint blk = 0u; blk < nt; ++blk) {
+            uint j = (blk << 8u) + tid;
+            uint idx = s * D + j;
+            uint16_t hbits = H[idx];
+            if (pc.do_wb != 0u) {
+                float hv = bf(hbits);
+                float bv = bf(BR[j]);
+                float res = pc.round_hf != 0u ? (hv + cut(bv * iv)) : fma(bv, iv, hv);
+                hbits = to_bf16(res);
+                H[idx] = hbits;
+            }
+            float v = bf(hbits);
+            float p = xor_reduce32(v * v);
+            if (lane == 0u) warp_part[warp] = p;
+            barrier();
+            if (tid == 0u) {
+                float total = 0.0;
+                for (uint w = 0u; w < 8u; ++w) total += warp_part[w];
+                stream_ss[blk][s] = total;
+            }
+            barrier();
+        }
+    }
+
+    for (uint s = 0u; s < S; ++s) {
+        float total = 0.0;
+        for (uint blk = 0u; blk < nt; ++blk) total += stream_ss[blk][s];
+        float inv = 1.0 / sqrt(total / float(D) + pc.eps);
+        for (uint blk = 0u; blk < nt; ++blk) {
+            uint j = (blk << 8u) + tid;
+            uint idx = s * D + j;
+            OUT[idx] = to_bf16((bf(H[idx]) * inv) * NW[idx]);
+        }
+    }
+}

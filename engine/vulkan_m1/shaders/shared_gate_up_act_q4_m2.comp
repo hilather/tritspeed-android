@@ -1,0 +1,113 @@
+#version 450
+#include "common.glsl"
+
+// Fused M=2 shared expert Q4 group-64 gate + up + SwiGLU in 1 dispatch!
+// Vectorized uint32 weight loads + FP32 dot8_q4.
+// Dispatch: ((N + 7) / 8, 1, 1) with 64 threads/group (4 subgroups of 16, 2 outputs/sub).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint X2[]; };
+layout(set = 0, binding = 1) readonly buffer WgBuf { uint WG8[]; };
+layout(set = 0, binding = 2) readonly buffer SgBuf { uint16_t SG[]; };
+layout(set = 0, binding = 3) readonly buffer BgBuf { uint16_t BG[]; };
+layout(set = 0, binding = 4) readonly buffer WuBuf { uint WU8[]; };
+layout(set = 0, binding = 5) readonly buffer SuBuf { uint16_t SU[]; };
+layout(set = 0, binding = 6) readonly buffer BuBuf { uint16_t BU[]; };
+layout(set = 0, binding = 7) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+} pc;
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float dot8_q4(uint w8, float sc, float bi, float asum,
+              float a0, float a1, float a2, float a3,
+              float a4, float a5, float a6, float a7) {
+    float s = float(w8 & 15u) * a0;
+    s = fma(float((w8 >> 4u) & 15u), a1, s);
+    s = fma(float((w8 >> 8u) & 15u), a2, s);
+    s = fma(float((w8 >> 12u) & 15u), a3, s);
+    s = fma(float((w8 >> 16u) & 15u), a4, s);
+    s = fma(float((w8 >> 20u) & 15u), a5, s);
+    s = fma(float((w8 >> 24u) & 15u), a6, s);
+    s = fma(float(w8 >> 28u), a7, s);
+    return fma(s, sc, bi * asum);
+}
+
+void main() {
+    uint sub = gl_LocalInvocationID.x >> 4u;  // 0..3
+    uint lane = gl_LocalInvocationID.x & 15u; // 0..15
+    uint col0 = (gl_WorkGroupID.x * 4u + sub) * 2u;
+    if (col0 >= pc.n) return;
+    uint K2 = pc.k >> 1u;
+    uint K8 = pc.k >> 3u;
+    uint G = pc.k >> 6u;
+    uint G2 = pc.k >> 7u;
+    uint half_g = lane >> 3u;
+
+    uint c0 = col0;
+    uint c1 = min(col0 + 1u, pc.n - 1u);
+
+    float tg0_0 = 0.0, tu0_0 = 0.0, tg1_0 = 0.0, tu1_0 = 0.0;
+    float tg0_1 = 0.0, tu0_1 = 0.0, tg1_1 = 0.0, tu1_1 = 0.0;
+
+    for (uint g2 = 0u; g2 < G2; ++g2) {
+        uint x_idx = (g2 << 6u) + (lane << 2u);
+        uint x01 = X2[x_idx];     uint x23 = X2[x_idx + 1u];
+        uint x45 = X2[x_idx + 2u]; uint x67 = X2[x_idx + 3u];
+        float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
+        float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
+        float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
+        float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
+        float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+
+        uint y01 = X2[K2 + x_idx];     uint y23 = X2[K2 + x_idx + 1u];
+        uint y45 = X2[K2 + x_idx + 2u]; uint y67 = X2[K2 + x_idx + 3u];
+        float b0 = uintBitsToFloat((y01 & 0xffffu) << 16u); float b1 = uintBitsToFloat(y01 & 0xffff0000u);
+        float b2 = uintBitsToFloat((y23 & 0xffffu) << 16u); float b3 = uintBitsToFloat(y23 & 0xffff0000u);
+        float b4 = uintBitsToFloat((y45 & 0xffffu) << 16u); float b5 = uintBitsToFloat(y45 & 0xffff0000u);
+        float b6 = uintBitsToFloat((y67 & 0xffffu) << 16u); float b7 = uintBitsToFloat(y67 & 0xffff0000u);
+        float bsum = ((b0 + b1) + (b2 + b3)) + ((b4 + b5) + (b6 + b7));
+
+        uint w_off = (g2 << 4u) + lane;
+        uint g = (g2 << 1u) + half_g;
+
+        uint gi0 = c0 * G + g; uint woff0 = c0 * K8 + w_off;
+        uint wg0 = WG8[woff0]; float scg0 = bf(SG[gi0]), big0 = bf(BG[gi0]);
+        tg0_0 += dot8_q4(wg0, scg0, big0, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        tg0_1 += dot8_q4(wg0, scg0, big0, bsum, b0, b1, b2, b3, b4, b5, b6, b7);
+        uint wu0 = WU8[woff0]; float scu0 = bf(SU[gi0]), biu0 = bf(BU[gi0]);
+        tu0_0 += dot8_q4(wu0, scu0, biu0, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        tu0_1 += dot8_q4(wu0, scu0, biu0, bsum, b0, b1, b2, b3, b4, b5, b6, b7);
+
+        uint gi1 = c1 * G + g; uint woff1 = c1 * K8 + w_off;
+        uint wg1 = WG8[woff1]; float scg1 = bf(SG[gi1]), big1 = bf(BG[gi1]);
+        tg1_0 += dot8_q4(wg1, scg1, big1, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        tg1_1 += dot8_q4(wg1, scg1, big1, bsum, b0, b1, b2, b3, b4, b5, b6, b7);
+        uint wu1 = WU8[woff1]; float scu1 = bf(SU[gi1]), biu1 = bf(BU[gi1]);
+        tu1_0 += dot8_q4(wu1, scu1, biu1, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+        tu1_1 += dot8_q4(wu1, scu1, biu1, bsum, b0, b1, b2, b3, b4, b5, b6, b7);
+    }
+
+    tg0_0 = xor_reduce16(tg0_0); tu0_0 = xor_reduce16(tu0_0);
+    tg0_1 = xor_reduce16(tg0_1); tu0_1 = xor_reduce16(tu0_1);
+    tg1_0 = xor_reduce16(tg1_0); tu1_0 = xor_reduce16(tu1_0);
+    tg1_1 = xor_reduce16(tg1_1); tu1_1 = xor_reduce16(tu1_1);
+
+    if (lane == 0u) {
+        Y[c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg0_0)))) * bf(to_bf16(tu0_0)));
+        Y[pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg0_1)))) * bf(to_bf16(tu0_1)));
+        if (col0 + 1u < pc.n) {
+            Y[c1] = to_bf16(cut(tf_silu(bf(to_bf16(tg1_0)))) * bf(to_bf16(tu1_0)));
+            Y[pc.n + c1] = to_bf16(cut(tf_silu(bf(to_bf16(tg1_1)))) * bf(to_bf16(tu1_1)));
+        }
+    }
+}

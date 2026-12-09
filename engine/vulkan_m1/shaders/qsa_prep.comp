@@ -1,0 +1,67 @@
+#version 450
+#include "common.glsl"
+
+// QSA Q/K prep: RMSNorm + partial RoPE (first RD=64 dims, non-interleaved halves) + store K,V into KV cache.
+// Dispatch: (NQ + NKV, 1, 1) = (18, 1, 1) with 256 threads/group (1 thread per head_dim d=0..255).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QkvBuf { uint16_t P[]; };   // [NQ*2*HD (q|g), NKV*HD (k), NKV*HD (v)]
+layout(set = 0, binding = 1) readonly buffer QwBuf { float QW[]; };      // [HD] (already 1+w)
+layout(set = 0, binding = 2) readonly buffer KwBuf { float KW[]; };      // [HD] (already 1+w)
+layout(set = 0, binding = 3) writeonly buffer QBuf { uint16_t Q[]; };    // [NQ * HD]
+layout(set = 0, binding = 4) writeonly buffer KcBuf { uint16_t KC[]; };  // [max_ctx * NKV * HD]
+layout(set = 0, binding = 5) writeonly buffer VcBuf { uint16_t VC[]; };  // [max_ctx * NKV * HD]
+
+layout(push_constant) uniform PC {
+    uint nq;        // 16
+    uint nkv;       // 2
+    uint hd;        // 256
+    uint rd;        // 64
+    uint pos;       // current token position
+    float eps;      // 1e-6
+    float log2base; // log2(1e7)
+} pc;
+
+shared float sh_ss[256];
+shared float sh_norm[256];
+
+void main() {
+    uint d = gl_LocalInvocationID.x; // 0..255
+    uint head = gl_WorkGroupID.x;    // 0..NQ+NKV-1
+    bool isq = head < pc.nq;
+    uint src = isq ? (head * 2u * pc.hd + d) : (pc.nq * 2u * pc.hd + (head - pc.nq) * pc.hd + d);
+
+    float x = bf(P[src]);
+    sh_ss[d] = x * x;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (d < s) sh_ss[d] += sh_ss[d + s];
+        barrier();
+    }
+    float inv = inversesqrt(sh_ss[0] / float(pc.hd) + pc.eps);
+    float nw = isq ? QW[d] : KW[d];
+    sh_norm[d] = cut((x * inv) * nw);
+    barrier();
+
+    float out_v = sh_norm[d];
+    if (d < pc.rd) {
+        uint hr = pc.rd >> 1u;
+        uint i = d % hr;
+        float freq = exp2(-(float(i) / float(hr)) * pc.log2base);
+        float angle = float(pc.pos) * freq;
+        float co = cos(angle);
+        float si = sin(angle);
+        out_v = (d < hr) ? (sh_norm[d] * co - sh_norm[d + hr] * si)
+                         : (sh_norm[d - hr] * si + sh_norm[d] * co);
+    }
+
+    if (isq) {
+        Q[head * pc.hd + d] = to_bf16(out_v);
+    } else {
+        uint kvh = head - pc.nq;
+        uint kv_idx = (pc.pos * pc.nkv + kvh) * pc.hd + d;
+        KC[kv_idx] = to_bf16(out_v);
+        uint v_src = pc.nq * 2u * pc.hd + (pc.nkv + kvh) * pc.hd + d;
+        VC[kv_idx] = P[v_src];
+    }
+}

@@ -1,0 +1,31 @@
+#version 450
+#include "common.glsl"
+
+// Fused M=2 in-place residual writeback (both tok0 and tok1 in 1 dispatch).
+// Dispatch: (hidden / 128, streams, 2) = (16, 4, 2) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer HBuf { uint16_t H[]; };
+layout(set = 0, binding = 1) readonly buffer BrBuf { uint16_t BR[]; };
+layout(set = 0, binding = 2) readonly buffer InjBuf { uint16_t INJ[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden;     // 2048
+    uint streams;    // 4
+    uint round_hf;   // 1 = hf
+    uint inj_stride; // uint16s between tok0 and tok1 (INJ_STRIDE_B / 2 = 128)
+} pc;
+
+void main() {
+    uint j = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
+    uint s = gl_WorkGroupID.y;
+    uint tok = gl_WorkGroupID.z;
+    if (j >= pc.hidden || s >= pc.streams) return;
+    uint W = pc.streams * pc.hidden;
+    uint h_idx = tok * W + s * pc.hidden + j;
+    float hv = bf(H[h_idx]);
+    float bv = bf(BR[tok * pc.hidden + j]);
+    float iv = bf(INJ[tok * pc.inj_stride + s]);
+    float res = pc.round_hf != 0u ? (hv + cut(bv * iv)) : fma(bv, iv, hv);
+    H[h_idx] = to_bf16(res);
+}

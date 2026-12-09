@@ -1,0 +1,70 @@
+#version 450
+#include "common.glsl"
+
+// Parallel M=2 fused optional in-place writeback + HC RMSNorm (Adreno 840).
+// Dispatch: (streams, 2, 1) = (4, 2, 1) with 256 threads/group -> 8x parallel, 1 barrier instead of 64!
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer HBuf { uint16_t H[]; };
+layout(set = 0, binding = 1) readonly buffer BrBuf { uint16_t BR[]; };
+layout(set = 0, binding = 2) readonly buffer InjBuf { uint16_t INJ[]; };
+layout(set = 0, binding = 3) readonly buffer NwBuf { float NW[]; };
+layout(set = 0, binding = 4) writeonly buffer OutBuf { uint16_t OUT[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden;     // 2048
+    uint streams;    // 4
+    uint do_wb;      // 0 or 1
+    uint round_hf;   // 1 = hf
+    float eps;
+    uint inj_stride; // uint16s between tok0 and tok1 (INJ_STRIDE_B / 2 = 128)
+} pc;
+
+shared float warp_part[8];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;             // 0..7
+    uint s = gl_WorkGroupID.x;         // 0..streams-1
+    uint tok = gl_WorkGroupID.y;       // 0..1
+    uint D = pc.hidden;
+    uint S = pc.streams;
+    if (s >= S) return;
+    uint W = S * D;
+    uint nt = D >> 8u;                 // 8 blocks of 256
+
+    uint h_tok = tok * W + s * D;
+    uint br_tok = tok * D;
+    uint nw_base = s * D;
+    float iv = pc.do_wb != 0u ? bf(INJ[tok * pc.inj_stride + s]) : 0.0;
+
+    float local_ss = 0.0;
+    uint16_t cached[8];
+    for (uint blk = 0u; blk < nt; ++blk) {
+        uint j = (blk << 8u) + tid;
+        uint16_t hbits = H[h_tok + j];
+        if (pc.do_wb != 0u) {
+            float hv = bf(hbits);
+            float bv = bf(BR[br_tok + j]);
+            float res = pc.round_hf != 0u ? (hv + cut(bv * iv)) : fma(bv, iv, hv);
+            hbits = to_bf16(res);
+            H[h_tok + j] = hbits;
+        }
+        cached[blk] = hbits;
+        float v = bf(hbits);
+        local_ss = fma(v, v, local_ss);
+    }
+
+    float p = xor_reduce32(local_ss);
+    if (lane == 0u) warp_part[warp] = p;
+    barrier();
+    float total = 0.0;
+    for (uint w = 0u; w < 8u; ++w) total += warp_part[w];
+    float inv = 1.0 / sqrt(total / float(D) + pc.eps);
+
+    for (uint blk = 0u; blk < nt; ++blk) {
+        uint j = (blk << 8u) + tid;
+        OUT[h_tok + j] = to_bf16((bf(cached[blk]) * inv) * NW[nw_base + j]);
+    }
+}

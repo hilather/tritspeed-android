@@ -1,0 +1,49 @@
+#version 450
+#include "common.glsl"
+
+// Fused M=2 BF16 GEMV (for hc.inject [8192 -> 4]): reads BF16 weights ONCE for both tok0 and tok1!
+// Dispatch: (N, 1, 1) with 32 threads per output column.
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint16_t W[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint act_mode;   // 2 = hc_inject
+    uint streams;
+    uint y_stride;   // uint16s between tok0 and tok1 (INJ_STRIDE_B / 2 = 128)
+} pc;
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x;
+    if (col >= pc.n) return;
+    uint K = pc.k;
+    uint G = K >> 6u;
+    float tot0 = 0.0;
+    float tot1 = 0.0;
+    uint wbase = col * K;
+    for (uint g = 0u; g < G; ++g) {
+        uint k0 = (g << 6u) + lane;
+        uint k1 = k0 + 32u;
+        float w0 = bf(W[wbase + k0]);
+        float w1 = bf(W[wbase + k1]);
+        float p0 = fma(bf(X[k1]), w1, fma(bf(X[k0]), w0, 0.0));
+        float p1 = fma(bf(X[K + k1]), w1, fma(bf(X[K + k0]), w0, 0.0));
+        tot0 += xor_reduce32(p0);
+        tot1 += xor_reduce32(p1);
+    }
+    if (lane == 0u) {
+        uint16_t r0 = to_bf16(tot0);
+        uint16_t r1 = to_bf16(tot1);
+        if (pc.act_mode == 2u) {
+            r0 = to_bf16(2.0 * cut(tf_sigmoid(cut(bf(r0) / float(pc.streams)))));
+            r1 = to_bf16(2.0 * cut(tf_sigmoid(cut(bf(r1) / float(pc.streams)))));
+        }
+        Y[col] = r0;
+        Y[pc.y_stride + col] = r1;
+    }
+}

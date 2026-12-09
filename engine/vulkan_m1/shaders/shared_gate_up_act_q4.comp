@@ -1,0 +1,65 @@
+#version 450
+#include "common.glsl"
+
+// Fused shared expert Q4 group-64 gate + up + SwiGLU in 1 dispatch (M=1).
+// Dispatch: ((N + 7) / 8, 1, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };
+layout(set = 0, binding = 1) readonly buffer WgBuf { uint8_t WG[]; };
+layout(set = 0, binding = 2) readonly buffer SgBuf { uint16_t SG[]; };
+layout(set = 0, binding = 3) readonly buffer BgBuf { uint16_t BG[]; };
+layout(set = 0, binding = 4) readonly buffer WuBuf { uint8_t WU[]; };
+layout(set = 0, binding = 5) readonly buffer SuBuf { uint16_t SU[]; };
+layout(set = 0, binding = 6) readonly buffer BuBuf { uint16_t BU[]; };
+layout(set = 0, binding = 7) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+} pc;
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint col0 = (gl_WorkGroupID.x * 2u + warp) * 4u;
+    if (col0 >= pc.n) return;
+    uint K = pc.k;
+    uint G = K >> 6u;
+    uint row_bytes = K >> 1u;
+
+    float tg[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float tu[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+    for (uint g = 0u; g < G; ++g) {
+        uint k0 = (g << 6u) + (lane << 1u);
+        uint k1 = k0 + 1u;
+        float a0 = bf(X[k0]);
+        float a1 = bf(X[k1]);
+        uint boff = (g << 5u) + lane;
+        for (uint j = 0u; j < 4u; ++j) {
+            uint c = min(col0 + j, pc.n - 1u);
+            uint gi = c * G + g;
+            uint bi = c * row_bytes + boff;
+            uint pg = uint(WG[bi]);
+            float scg = bf(SG[gi]), big = bf(BG[gi]);
+            tg[j] = fma(a1, fma(float(pg >> 4u), scg, big), fma(a0, fma(float(pg & 15u), scg, big), tg[j]));
+            uint pu = uint(WU[bi]);
+            float scu = bf(SU[gi]), biu = bf(BU[gi]);
+            tu[j] = fma(a1, fma(float(pu >> 4u), scu, biu), fma(a0, fma(float(pu & 15u), scu, biu), tu[j]));
+        }
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        tg[j] = xor_reduce32(tg[j]);
+        tu[j] = xor_reduce32(tu[j]);
+    }
+    if (lane == 0u) {
+        for (uint j = 0u; j < 4u; ++j) {
+            if (col0 + j < pc.n) {
+                float gv = bf(to_bf16(tg[j]));
+                float uv = bf(to_bf16(tu[j]));
+                Y[col0 + j] = to_bf16(cut(tf_silu(gv)) * uv);
+            }
+        }
+    }
+}
