@@ -1494,6 +1494,12 @@ pub fn envPrefillChunk() u32 {
     return @max(@as(u32, 2), @min(v, 512));
 }
 
+pub fn envHmxPrefill() bool {
+    const ep = std.c.getenv("TF_VK_HMX_PREFILL") orelse return false;
+    const s = std.mem.span(ep);
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+
 /// Layer-major prefill state. A "unit" is what one decode pass carries: a token pair when the draft head
 /// is loaded (M2 kernels), one token otherwise. Each unit's activations live here between layers and are
 /// copied in and out of the fixed scratch buffers, so every unit runs the exact decode kernels.
@@ -1682,6 +1688,8 @@ pub const VkQwen4Engine = struct {
     spec_max: usize = 2,
     spec_margin: f32 = 0.10,
     hmx_prefill: bool = false,
+    want_hmx_prefill: bool = false,
+    want_prefill_chunk: u32 = 0,
     thermal_st: c_int = 0,
     step_count: u64 = 0,
     pos: u32 = 0,
@@ -1818,16 +1826,8 @@ pub const VkQwen4Engine = struct {
         const m2_mult: usize = if (want_mtp) 2 else 1;
 
         const ck_tok_pre = envPrefillChunk();
-        const want_hmx_prefill: bool = blk: {
-            if (ck_tok_pre == 0 or !q4_mode) break :blk false;
-            if (std.c.getenv("TF_VK_HMX_PREFILL")) |ep| {
-                const s = std.mem.span(ep);
-                if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) {
-                    break :blk (c.tf_hmx_init() == 0);
-                }
-            }
-            break :blk false;
-        };
+        const req_hmx_prefill: bool = envHmxPrefill();
+        const want_hmx_prefill: bool = (ck_tok_pre > 0 and q4_mode and req_hmx_prefill and c.tf_hmx_init() == 0);
 
         const b_h = try VkBuf.alloc(vk, m2_mult * W * 2);
         const b_normed = try VkBuf.alloc(vk, m2_mult * W * 2);
@@ -2341,6 +2341,8 @@ pub const VkQwen4Engine = struct {
             .spec_max = spec_max,
             .spec_margin = spec_margin,
             .hmx_prefill = want_hmx_prefill and (ck != null) and ck.?.hmx_on,
+            .want_hmx_prefill = req_hmx_prefill,
+            .want_prefill_chunk = ck_tok_pre,
         };
         eng.ec.pinned = ck_pinned;
         try eng.ec.startWorkers(a, dir, &eng.r);

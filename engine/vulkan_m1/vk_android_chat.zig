@@ -120,10 +120,16 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     if (max_tokens == 0 or max_tokens > 1024) return error.InvalidSteps;
 
     const want_exp_bits: u8 = engine_mod.envExpBits();
+    const want_hmx: bool = engine_mod.envHmxPrefill();
+    const want_chunk: u32 = engine_mod.envPrefillChunk();
     const t_load0 = nowNs();
     const eng = blk: {
         if (cached_engine) |existing| {
-            if (std.mem.eql(u8, existing.model_dir, model) and existing.ec.exp_bits == want_exp_bits) {
+            if (std.mem.eql(u8, existing.model_dir, model) and
+                existing.ec.exp_bits == want_exp_bits and
+                existing.want_hmx_prefill == want_hmx and
+                existing.want_prefill_chunk == want_chunk)
+            {
                 break :blk existing;
             }
             existing.deinit();
