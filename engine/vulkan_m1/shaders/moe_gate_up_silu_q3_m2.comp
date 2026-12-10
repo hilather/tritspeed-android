@@ -1,0 +1,198 @@
+#version 450
+#include "common.glsl"
+
+// High-bandwidth 16-lane multi-row M=2 fused 3-bit cached MoE gate_proj + up_proj + SwiGLU.
+// Dispatch: ((N + 7) / 8, n_uniq, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint16_t W3_0[]; };
+layout(set = 0, binding = 2) readonly buffer SBuf { uint8_t S[]; };
+layout(set = 0, binding = 3) readonly buffer GsGBuf { float GS_G[]; };
+layout(set = 0, binding = 4) readonly buffer GsUBuf { float GS_U[]; };
+layout(set = 0, binding = 5) readonly buffer UnionBuf { uvec4 UNION[]; };
+layout(set = 0, binding = 6) writeonly buffer OutBuf { uint16_t OUT[]; };
+layout(set = 0, binding = 7) readonly buffer WBuf1 { uint16_t W3_1[]; };
+
+layout(push_constant) uniform PC {
+    uint n_uniq;
+    uint topk;
+    uint n;
+    uint k;
+    uint w_stride_bytes;
+    uint s_stride_bytes;
+    uint up_w_off;
+    uint up_s_off;
+    uint half_slots;
+} pc;
+
+const float Q3_LUT[8] = float[8](0.5847, 1.7624, 3.4508, 6.0, -0.5847, -1.7624, -3.4508, -6.0);
+
+float fp8_e4m3_pos(uint8_t code) {
+    uint c = uint(code);
+    uint e = c >> 3u;
+    uint m = c & 7u;
+    return (e == 0u) ? (float(m) * (1.0 / 512.0)) : uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float dot8_q3(uint w, float a0, float a1, float a2, float a3,
+                      float a4, float a5, float a6, float a7) {
+    float s = Q3_LUT[w & 7u] * a0;
+    s = fma(Q3_LUT[(w >> 3u) & 7u], a1, s);
+    s = fma(Q3_LUT[(w >> 6u) & 7u], a2, s);
+    s = fma(Q3_LUT[(w >> 9u) & 7u], a3, s);
+    s = fma(Q3_LUT[(w >> 12u) & 7u], a4, s);
+    s = fma(Q3_LUT[(w >> 15u) & 7u], a5, s);
+    s = fma(Q3_LUT[(w >> 18u) & 7u], a6, s);
+    s = fma(Q3_LUT[(w >> 21u) & 7u], a7, s);
+    return s;
+}
+
+void dot16_quad_q3(uvec2 pg0, uvec2 pu0, uvec2 pg1, uvec2 pu1, uvec4 xa, uvec4 xb,
+                   out float dg0, out float du0, out float dg1, out float du1) {
+    float a0 = uintBitsToFloat((xa.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xa.x & 0xffff0000u);
+    float a2 = uintBitsToFloat((xa.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xa.y & 0xffff0000u);
+    float a4 = uintBitsToFloat((xa.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xa.z & 0xffff0000u);
+    float a6 = uintBitsToFloat((xa.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xa.w & 0xffff0000u);
+    dg0 = dot8_q3(pg0.x, a0, a1, a2, a3, a4, a5, a6, a7);
+    du0 = dot8_q3(pu0.x, a0, a1, a2, a3, a4, a5, a6, a7);
+    dg1 = dot8_q3(pg1.x, a0, a1, a2, a3, a4, a5, a6, a7);
+    du1 = dot8_q3(pu1.x, a0, a1, a2, a3, a4, a5, a6, a7);
+    float b0 = uintBitsToFloat((xb.x & 0xffffu) << 16u), b1 = uintBitsToFloat(xb.x & 0xffff0000u);
+    float b2 = uintBitsToFloat((xb.y & 0xffffu) << 16u), b3 = uintBitsToFloat(xb.y & 0xffff0000u);
+    float b4 = uintBitsToFloat((xb.z & 0xffffu) << 16u), b5 = uintBitsToFloat(xb.z & 0xffff0000u);
+    float b6 = uintBitsToFloat((xb.w & 0xffffu) << 16u), b7 = uintBitsToFloat(xb.w & 0xffff0000u);
+    dg0 += dot8_q3(pg0.y, b0, b1, b2, b3, b4, b5, b6, b7);
+    du0 += dot8_q3(pu0.y, b0, b1, b2, b3, b4, b5, b6, b7);
+    dg1 += dot8_q3(pg1.y, b0, b1, b2, b3, b4, b5, b6, b7);
+    du1 += dot8_q3(pu1.y, b0, b1, b2, b3, b4, b5, b6, b7);
+}
+
+uvec2 load_q3_0(uint idx) {
+    uint h0 = uint(W3_0[idx]), h1 = uint(W3_0[idx + 1u]), h2 = uint(W3_0[idx + 2u]);
+    return uvec2(h0 | ((h1 & 0xffu) << 16u), (h1 >> 8u) | (h2 << 8u));
+}
+
+uvec2 load_q3_1(uint idx) {
+    uint h0 = uint(W3_1[idx]), h1 = uint(W3_1[idx + 1u]), h2 = uint(W3_1[idx + 2u]);
+    return uvec2(h0 | ((h1 & 0xffu) << 16u), (h1 >> 8u) | (h2 << 8u));
+}
+
+void main() {
+    uint sub = gl_LocalInvocationID.x >> 4u;
+    uint lane = gl_LocalInvocationID.x & 15u;
+    uint col0 = (gl_WorkGroupID.x * 4u + sub) * 2u;
+    uint u = gl_WorkGroupID.y;
+    if (col0 >= pc.n || u >= pc.n_uniq) return;
+
+    uvec4 ent = UNION[u];
+    uint pslot = ent.x;
+    uint s0 = ent.y;
+    uint s1 = ent.z;
+    bool has0 = (s0 != 0xffffffffu);
+    bool has1 = (s1 != 0xffffffffu);
+
+    uint c0 = col0;
+    uint c1 = min(col0 + 1u, pc.n - 1u);
+
+    uint ks = pc.k >> 4u;
+    uint x1_base = ks << 1u;
+    bool use_hi = (pslot >= pc.half_slots);
+    uint local_slot = use_hi ? (pslot - pc.half_slots) : pslot;
+    uint w_base = (local_slot * pc.w_stride_bytes) >> 1u;
+    uint wu_base = (local_slot * pc.w_stride_bytes + pc.up_w_off) >> 1u;
+    uint s_base = pslot * pc.s_stride_bytes;
+    uint wg0 = w_base + c0 * ks * 3u, wg1 = w_base + c1 * ks * 3u;
+    uint wu0 = wu_base + c0 * ks * 3u, wu1 = wu_base + c1 * ks * 3u;
+    uint sg0 = s_base + c0 * ks, sg1 = s_base + c1 * ks;
+    uint su0 = sg0 + pc.up_s_off, su1 = sg1 + pc.up_s_off;
+    float gs_g = GS_G[pslot];
+    float gs_u = GS_U[pslot];
+
+    if (has0 && has1) {
+        float g0_0 = 0.0, u0_0 = 0.0, g1_0 = 0.0, u1_0 = 0.0;
+        float g0_1 = 0.0, u0_1 = 0.0, g1_1 = 0.0, u1_1 = 0.0;
+        if (use_hi) {
+            for (uint blk = lane; blk < ks; blk += 16u) {
+                uint b3 = blk * 3u;
+                uvec2 pg0 = load_q3_1(wg0 + b3), pu0 = load_q3_1(wu0 + b3);
+                uvec2 pg1 = load_q3_1(wg1 + b3), pu1 = load_q3_1(wu1 + b3);
+                float scg0 = fp8_e4m3_pos(S[sg0 + blk]), scu0 = fp8_e4m3_pos(S[su0 + blk]);
+                float scg1 = fp8_e4m3_pos(S[sg1 + blk]), scu1 = fp8_e4m3_pos(S[su1 + blk]);
+                float dg0, du0, dg1, du1;
+                dot16_quad_q3(pg0, pu0, pg1, pu1, X8[blk << 1u], X8[(blk << 1u) + 1u], dg0, du0, dg1, du1);
+                g0_0 = fma(dg0, scg0, g0_0); u0_0 = fma(du0, scu0, u0_0);
+                g1_0 = fma(dg1, scg1, g1_0); u1_0 = fma(du1, scu1, u1_0);
+                dot16_quad_q3(pg0, pu0, pg1, pu1, X8[x1_base + (blk << 1u)], X8[x1_base + (blk << 1u) + 1u], dg0, du0, dg1, du1);
+                g0_1 = fma(dg0, scg0, g0_1); u0_1 = fma(du0, scu0, u0_1);
+                g1_1 = fma(dg1, scg1, g1_1); u1_1 = fma(du1, scu1, u1_1);
+            }
+        } else {
+            for (uint blk = lane; blk < ks; blk += 16u) {
+                uint b3 = blk * 3u;
+                uvec2 pg0 = load_q3_0(wg0 + b3), pu0 = load_q3_0(wu0 + b3);
+                uvec2 pg1 = load_q3_0(wg1 + b3), pu1 = load_q3_0(wu1 + b3);
+                float scg0 = fp8_e4m3_pos(S[sg0 + blk]), scu0 = fp8_e4m3_pos(S[su0 + blk]);
+                float scg1 = fp8_e4m3_pos(S[sg1 + blk]), scu1 = fp8_e4m3_pos(S[su1 + blk]);
+                float dg0, du0, dg1, du1;
+                dot16_quad_q3(pg0, pu0, pg1, pu1, X8[blk << 1u], X8[(blk << 1u) + 1u], dg0, du0, dg1, du1);
+                g0_0 = fma(dg0, scg0, g0_0); u0_0 = fma(du0, scu0, u0_0);
+                g1_0 = fma(dg1, scg1, g1_0); u1_0 = fma(du1, scu1, u1_0);
+                dot16_quad_q3(pg0, pu0, pg1, pu1, X8[x1_base + (blk << 1u)], X8[x1_base + (blk << 1u) + 1u], dg0, du0, dg1, du1);
+                g0_1 = fma(dg0, scg0, g0_1); u0_1 = fma(du0, scu0, u0_1);
+                g1_1 = fma(dg1, scg1, g1_1); u1_1 = fma(du1, scu1, u1_1);
+            }
+        }
+        g0_0 = xor_reduce16(g0_0) * gs_g; u0_0 = xor_reduce16(u0_0) * gs_u;
+        g1_0 = xor_reduce16(g1_0) * gs_g; u1_0 = xor_reduce16(u1_0) * gs_u;
+        g0_1 = xor_reduce16(g0_1) * gs_g; u0_1 = xor_reduce16(u0_1) * gs_u;
+        g1_1 = xor_reduce16(g1_1) * gs_g; u1_1 = xor_reduce16(u1_1) * gs_u;
+        if (lane == 0u) {
+            OUT[s0 * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(g0_0)))) * bf(to_bf16(u0_0)));
+            OUT[(pc.topk + s1) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(g0_1)))) * bf(to_bf16(u0_1)));
+            if (col0 + 1u < pc.n) {
+                OUT[s0 * pc.n + c1] = to_bf16(cut(tf_silu(bf(to_bf16(g1_0)))) * bf(to_bf16(u1_0)));
+                OUT[(pc.topk + s1) * pc.n + c1] = to_bf16(cut(tf_silu(bf(to_bf16(g1_1)))) * bf(to_bf16(u1_1)));
+            }
+        }
+    } else {
+        uint xbase = has0 ? 0u : x1_base;
+        uint out_slot = has0 ? s0 : (pc.topk + s1);
+        float g0 = 0.0, u0 = 0.0, g1 = 0.0, u1 = 0.0;
+        if (use_hi) {
+            for (uint blk = lane; blk < ks; blk += 16u) {
+                uint b3 = blk * 3u;
+                float dg0, du0, dg1, du1;
+                dot16_quad_q3(load_q3_1(wg0 + b3), load_q3_1(wu0 + b3), load_q3_1(wg1 + b3), load_q3_1(wu1 + b3),
+                              X8[xbase + (blk << 1u)], X8[xbase + (blk << 1u) + 1u], dg0, du0, dg1, du1);
+                g0 = fma(dg0, fp8_e4m3_pos(S[sg0 + blk]), g0); u0 = fma(du0, fp8_e4m3_pos(S[su0 + blk]), u0);
+                g1 = fma(dg1, fp8_e4m3_pos(S[sg1 + blk]), g1); u1 = fma(du1, fp8_e4m3_pos(S[su1 + blk]), u1);
+            }
+        } else {
+            for (uint blk = lane; blk < ks; blk += 16u) {
+                uint b3 = blk * 3u;
+                float dg0, du0, dg1, du1;
+                dot16_quad_q3(load_q3_0(wg0 + b3), load_q3_0(wu0 + b3), load_q3_0(wg1 + b3), load_q3_0(wu1 + b3),
+                              X8[xbase + (blk << 1u)], X8[xbase + (blk << 1u) + 1u], dg0, du0, dg1, du1);
+                g0 = fma(dg0, fp8_e4m3_pos(S[sg0 + blk]), g0); u0 = fma(du0, fp8_e4m3_pos(S[su0 + blk]), u0);
+                g1 = fma(dg1, fp8_e4m3_pos(S[sg1 + blk]), g1); u1 = fma(du1, fp8_e4m3_pos(S[su1 + blk]), u1);
+            }
+        }
+        g0 = xor_reduce16(g0) * gs_g; u0 = xor_reduce16(u0) * gs_u;
+        g1 = xor_reduce16(g1) * gs_g; u1 = xor_reduce16(u1) * gs_u;
+        if (lane == 0u) {
+            OUT[out_slot * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(g0)))) * bf(to_bf16(u0)));
+            if (col0 + 1u < pc.n) {
+                OUT[out_slot * pc.n + c1] = to_bf16(cut(tf_silu(bf(to_bf16(g1)))) * bf(to_bf16(u1)));
+            }
+        }
+    }
+}

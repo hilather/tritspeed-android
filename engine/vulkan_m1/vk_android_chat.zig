@@ -119,17 +119,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         256;
     if (max_tokens == 0 or max_tokens > 1024) return error.InvalidSteps;
 
-    const want_exp_q2: bool = blk_q2: {
-        if (std.c.getenv("TF_VK_EXP_Q2")) |ep| {
-            const sv = std.mem.span(ep);
-            if (sv.len > 0 and sv[0] != '0') break :blk_q2 true;
-        }
-        break :blk_q2 false;
-    };
+    const want_exp_bits: u8 = engine_mod.envExpBits();
     const t_load0 = nowNs();
     const eng = blk: {
         if (cached_engine) |existing| {
-            if (std.mem.eql(u8, existing.model_dir, model) and existing.ec.exp_q2 == want_exp_q2) {
+            if (std.mem.eql(u8, existing.model_dir, model) and existing.ec.exp_bits == want_exp_bits) {
                 break :blk existing;
             }
             existing.deinit();
