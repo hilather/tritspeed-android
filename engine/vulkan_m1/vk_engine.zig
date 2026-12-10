@@ -82,6 +82,7 @@ const spv_gdn_recur align(4) = @embedFile("shaders/spv/gdn_recur.spv").*;
 const spv_writeback align(4) = @embedFile("shaders/spv/writeback.spv").*;
 const spv_router_route align(4) = @embedFile("shaders/spv/router_route.spv").*;
 const spv_moe_nvfp4 align(4) = @embedFile("shaders/spv/moe_nvfp4_tg32.spv").*;
+const spv_moe_q2 align(4) = @embedFile("shaders/spv/moe_q2_tg32.spv").*;
 const spv_swiglu align(4) = @embedFile("shaders/spv/swiglu.spv").*;
 const spv_shared_gua align(4) = @embedFile("shaders/spv/shared_gate_up_act.spv").*;
 const spv_moe_combine align(4) = @embedFile("shaders/spv/moe_combine_shared.spv").*;
@@ -92,6 +93,7 @@ const spv_ple_conv align(4) = @embedFile("shaders/spv/ple_conv.spv").*;
 const spv_router_logits align(4) = @embedFile("shaders/spv/router_logits.spv").*;
 const spv_route_topk align(4) = @embedFile("shaders/spv/route_topk.spv").*;
 const spv_moe_gate_up_silu align(4) = @embedFile("shaders/spv/moe_gate_up_silu.spv").*;
+const spv_moe_gate_up_silu_q2 align(4) = @embedFile("shaders/spv/moe_gate_up_silu_q2.spv").*;
 const spv_argmax_p1 align(4) = @embedFile("shaders/spv/argmax_p1.spv").*;
 const spv_argmax_p2 align(4) = @embedFile("shaders/spv/argmax_p2.spv").*;
 const spv_q8_gemv_sn align(4) = @embedFile("shaders/spv/q8_gemv_sn.spv").*;
@@ -107,7 +109,9 @@ const spv_q4_gemv_sn align(4) = @embedFile("shaders/spv/q4_gemv_sn.spv").*;
 const spv_q4_gemv_m2 align(4) = @embedFile("shaders/spv/q4_gemv_m2.spv").*;
 const spv_q4_gemv_sn_m2 align(4) = @embedFile("shaders/spv/q4_gemv_sn_m2.spv").*;
 const spv_moe_gate_up_silu_m2 align(4) = @embedFile("shaders/spv/moe_gate_up_silu_m2.spv").*;
+const spv_moe_gate_up_silu_q2_m2 align(4) = @embedFile("shaders/spv/moe_gate_up_silu_q2_m2.spv").*;
 const spv_moe_nvfp4_m2 align(4) = @embedFile("shaders/spv/moe_nvfp4_tg32_m2.spv").*;
+const spv_moe_q2_m2 align(4) = @embedFile("shaders/spv/moe_q2_tg32_m2.spv").*;
 const spv_shared_gua_q4 align(4) = @embedFile("shaders/spv/shared_gate_up_act_q4.spv").*;
 const spv_shared_gua_q4_m2 align(4) = @embedFile("shaders/spv/shared_gate_up_act_q4_m2.spv").*;
 const spv_hc_up_mix_q4 align(4) = @embedFile("shaders/spv/hc_up_mix_q4.spv").*;
@@ -383,6 +387,47 @@ fn preadAligned(fd: std.c.fd_t, dst: []u8, off: u64, scratch: []align(4096) u8) 
     return true;
 }
 
+const FP4_BYTE_TO_Q2_NIB: [256]u8 = blk: {
+    @setEvalBranchQuota(4000);
+    var t: [256]u8 = undefined;
+    for (0..256) |b| {
+        const lo: u8 = @intCast(b & 0xF);
+        const hi: u8 = @intCast((b >> 4) & 0xF);
+        const q_lo: u8 = if (lo < 8) (if (lo < 5) 0 else 1) else (if (lo < 13) 2 else 3);
+        const q_hi: u8 = if (hi < 8) (if (hi < 5) 0 else 1) else (if (hi < 13) 2 else 3);
+        t[b] = q_lo | (q_hi << 2);
+    }
+    break :blk t;
+};
+
+fn transcodeFp4ToQ2(dst: []u8, src: []const u8) void {
+    for (0..dst.len) |i| {
+        dst[i] = FP4_BYTE_TO_Q2_NIB[src[i * 2]] | (FP4_BYTE_TO_Q2_NIB[src[i * 2 + 1]] << 4);
+    }
+}
+
+fn preadAlignedIntoScratch(fd: std.c.fd_t, len: usize, off: u64, scratch: []align(4096) u8) ?[]const u8 {
+    const lo = off & ~@as(u64, 4095);
+    const lead: usize = @intCast(off - lo);
+    const need = lead + len;
+    const total = (need + 4095) & ~@as(usize, 4095);
+    if (total > scratch.len) return null;
+    var done: usize = 0;
+    while (done < total) {
+        const n = std.c.pread(fd, scratch.ptr + done, total - done, @intCast(lo + done));
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return null;
+        }
+        if (n == 0) {
+            if (done >= need) break;
+            return null;
+        }
+        done += @intCast(n);
+    }
+    return scratch[lead..][0..len];
+}
+
 const ExpertCache = struct {
     const max_bg_workers: usize = 15;
     const max_shards: usize = 64;
@@ -391,6 +436,7 @@ const ExpertCache = struct {
 
     slots: u32,
     half_slots: u32,
+    exp_q2: bool = false,
     w_stride: u32,
     s_stride: u32,
     gate_w: u32,
@@ -528,7 +574,7 @@ const ExpertCache = struct {
                                 ec.dir_fds[fi] = bfd;
                             }
                         }
-                        const w_sz: u64 = ec.gate_w;
+                        const w_sz: u64 = if (ec.exp_q2) @as(u64, ec.gate_w) * 2 else ec.gate_w;
                         const s_sz: u64 = ec.gate_s;
                         const p_stride: u64 = w_sz + s_sz + 4;
                         const e_stride: u64 = 3 * p_stride;
@@ -550,7 +596,7 @@ const ExpertCache = struct {
                 }
             }
         }
-        if (any_odirect) {
+        if (any_odirect or ec.exp_q2) {
             for (0..total_th) |ti| {
                 ec.worker_scratch[ti] = try a.alignedAlloc(u8, .fromByteUnits(4096), scratch_bytes);
             }
@@ -673,6 +719,29 @@ const ExpertCache = struct {
             const c_len = w_len / ec.io_chunks;
             const c_off = c_len * @as(usize, m.chunk_idx);
             const w_slice = wdst[c_off .. c_off + c_len];
+            if (ec.exp_q2) {
+                const src_len = c_len * 2;
+                const w_file_off = loc.w_off + c_off * 2;
+                const scratch = ec.worker_scratch[tid].?;
+                var ok_w = false;
+                if (ec.use_odirect[loc.file_idx]) {
+                    if (preadAlignedIntoScratch(ec.dir_fds[loc.file_idx], src_len, w_file_off, scratch)) |raw| {
+                        transcodeFp4ToQ2(w_slice, raw);
+                        ok_w = true;
+                    }
+                }
+                if (!ok_w) {
+                    const raw = scratch[0..src_len];
+                    if (preadAll(bfd, raw, w_file_off)) {
+                        transcodeFp4ToQ2(w_slice, raw);
+                        ok_w = true;
+                    }
+                }
+                if (ok_w) return;
+                std.debug.print("FATAL: expert q2 weight pread failed layer={d} eid={d} proj={d} chunk={d}\n", .{ m.layer, m.eid, m.proj_idx, m.chunk_idx });
+                ec.io_err.store(1, .release);
+                return;
+            }
             const w_file_off = loc.w_off + c_off;
             var ok_w = false;
             if (ec.use_odirect[loc.file_idx]) {
@@ -723,10 +792,10 @@ const ExpertCache = struct {
         }
     }
 
-    fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32) !ExpertCache {
-        const gate_w: u32 = mi * (d / 2);
+    fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32, exp_q2: bool) !ExpertCache {
+        const gate_w: u32 = if (exp_q2) mi * (d / 4) else mi * (d / 2);
         const up_w: u32 = gate_w;
-        const down_w: u32 = d * (mi / 2);
+        const down_w: u32 = if (exp_q2) d * (mi / 4) else d * (mi / 2);
         const w_stride: u32 = gate_w + up_w + down_w;
         const gate_s: u32 = mi * (d / 16);
         const up_s: u32 = gate_s;
@@ -759,6 +828,7 @@ const ExpertCache = struct {
         return .{
             .slots = slots,
             .half_slots = half_slots,
+            .exp_q2 = exp_q2,
             .w_stride = w_stride,
             .s_stride = s_stride,
             .gate_w = gate_w,
@@ -1394,6 +1464,13 @@ pub const VkQwen4Engine = struct {
     stepped_len: u32 = 0,
 
     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, max_ctx_in: u32) !*VkQwen4Engine {
+        const exp_q2: bool = blk: {
+            if (std.c.getenv("TF_VK_EXP_Q2")) |ep| {
+                const sv = std.mem.span(ep);
+                if (sv.len > 0 and sv[0] != '0') break :blk true;
+            }
+            break :blk false;
+        };
         const pipes = [_]c.TfVkSpv{
             spv(&spv_hc_wb_norm, 5, 20),
             spv(&spv_q8_gemv, 5, 20),
@@ -1403,7 +1480,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_gdn_recur, 7, 20),
             spv(&spv_writeback, 3, 12),
             spv(&spv_router_route, 5, 12),
-            spv(&spv_moe_nvfp4, 8, 36),
+            if (exp_q2) spv(&spv_moe_q2, 8, 36) else spv(&spv_moe_nvfp4, 8, 36),
             spv(&spv_swiglu, 3, 4),
             spv(&spv_shared_gua, 8, 8),
             spv(&spv_moe_combine, 3, 8),
@@ -1413,7 +1490,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_ple_conv, 5, 12),
             spv(&spv_router_logits, 4, 8),
             spv(&spv_route_topk, 3, 8),
-            spv(&spv_moe_gate_up_silu, 9, 32),
+            if (exp_q2) spv(&spv_moe_gate_up_silu_q2, 9, 32) else spv(&spv_moe_gate_up_silu, 9, 32),
             spv(&spv_argmax_p1, 4, 4),
             spv(&spv_argmax_p2, 4, 0),
             spv(&spv_q8_gemv_sn, 5, 20),
@@ -1428,8 +1505,8 @@ pub const VkQwen4Engine = struct {
             spv(&spv_q4_gemv_sn, 5, 20),
             spv(&spv_q4_gemv_m2, 5, 24),
             spv(&spv_q4_gemv_sn_m2, 5, 24),
-            spv(&spv_moe_gate_up_silu_m2, 8, 36),
-            spv(&spv_moe_nvfp4_m2, 7, 36),
+            if (exp_q2) spv(&spv_moe_gate_up_silu_q2_m2, 8, 36) else spv(&spv_moe_gate_up_silu_m2, 8, 36),
+            if (exp_q2) spv(&spv_moe_q2_m2, 7, 36) else spv(&spv_moe_nvfp4_m2, 7, 36),
             spv(&spv_shared_gua_q4, 8, 8),
             spv(&spv_shared_gua_q4_m2, 8, 8),
             spv(&spv_hc_up_mix_q4, 6, 12),
@@ -1556,7 +1633,7 @@ pub const VkQwen4Engine = struct {
         @memset(b_ple_tail.asU16(), 0);
         const b_logits = try VkBuf.alloc(vk, m2_mult * VOCAB * 2);
 
-        const ec = try ExpertCache.init(a, vk, cache_mb, MI, D);
+        const ec = try ExpertCache.init(a, vk, cache_mb, MI, D, exp_q2);
         const load_scratch = try a.alloc(u8, 34 * 1024 * 1024);
         defer a.free(load_scratch);
 
@@ -1957,7 +2034,7 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
-        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} pf={d} chunks={d} evict={s}\n", .{ eng.mc.layers, eng.ec.slots, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), pf_max, eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru" });
+        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_q2={d} pf={d} chunks={d} evict={s}\n", .{ eng.mc.layers, eng.ec.slots, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), @intFromBool(exp_q2), pf_max, eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru" });
         return eng;
     }
 
