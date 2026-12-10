@@ -27,6 +27,9 @@ int tf_hmx_gemm_q4_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t 
 #else
 
 #include <dlfcn.h>
+#if defined(__aarch64__)
+#include <arm_neon.h>
+#endif
 
 typedef uint32_t remote_handle;
 typedef struct {
@@ -273,6 +276,40 @@ void tf_hmx_free_weight(void *ptr) {
     if (ptr && p_rpcmem_free) p_rpcmem_free(ptr);
 }
 
+static void convert_bf16_to_fp16_row(uint16_t *dst, const uint16_t *src, uint32_t n) {
+    uint32_t i = 0;
+#if defined(__aarch64__)
+    for (; i + 8u <= n; i += 8u) {
+        uint16x8_t b = vld1q_u16(src + i);
+        uint32x4_t lo32 = vshll_n_u16(vget_low_u16(b), 16);
+        uint32x4_t hi32 = vshll_n_u16(vget_high_u16(b), 16);
+        float16x4_t lo16 = vcvt_f16_f32(vreinterpretq_f32_u32(lo32));
+        float16x4_t hi16 = vcvt_f16_f32(vreinterpretq_f32_u32(hi32));
+        vst1q_u16(dst + i, vreinterpretq_u16_f16(vcombine_f16(lo16, hi16)));
+    }
+#endif
+    for (; i < n; i++) dst[i] = bf16_to_fp16(src[i]);
+}
+
+static void convert_fp16_to_bf16_row(uint16_t *dst, const uint16_t *src, uint32_t n) {
+    uint32_t i = 0;
+#if defined(__aarch64__)
+    const uint32x4_t c_7fff = vdupq_n_u32(0x7FFFu);
+    const uint32x4_t c_1 = vdupq_n_u32(1u);
+    for (; i + 8u <= n; i += 8u) {
+        float16x8_t h = vreinterpretq_f16_u16(vld1q_u16(src + i));
+        uint32x4_t u0 = vreinterpretq_u32_f32(vcvt_f32_f16(vget_low_f16(h)));
+        uint32x4_t u1 = vreinterpretq_u32_f32(vcvt_f32_f16(vget_high_f16(h)));
+        u0 = vaddq_u32(u0, vaddq_u32(c_7fff, vandq_u32(vshrq_n_u32(u0, 16), c_1)));
+        u1 = vaddq_u32(u1, vaddq_u32(c_7fff, vandq_u32(vshrq_n_u32(u1, 16), c_1)));
+        uint16x4_t b0 = vshrn_n_u32(u0, 16);
+        uint16x4_t b1 = vshrn_n_u32(u1, 16);
+        vst1q_u16(dst + i, vcombine_u16(b0, b1));
+    }
+#endif
+    for (; i < n; i++) dst[i] = fp16_to_bf16(src[i]);
+}
+
 int tf_hmx_gemm_q4_bf16(
     const uint16_t *A_bf16,
     uint32_t a_row_stride_elems,
@@ -292,9 +329,7 @@ int tf_hmx_gemm_q4_bf16(
     if (a_len > g_a_cap || c_len > g_c_cap || q4_bytes == 0) return -3;
 
     for (uint32_t r = 0; r < M; r++) {
-        const uint16_t *src = A_bf16 + (size_t)r * a_row_stride_elems;
-        uint16_t *dst = g_a_buf + (size_t)r * K;
-        for (uint32_t k = 0; k < K; k++) dst[k] = bf16_to_fp16(src[k]);
+        convert_bf16_to_fp16_row(g_a_buf + (size_t)r * K, A_bf16 + (size_t)r * a_row_stride_elems, K);
     }
 
     uint32_t primIn[6];
@@ -320,9 +355,7 @@ int tf_hmx_gemm_q4_bf16(
     if (rc != 0) return rc;
 
     for (uint32_t r = 0; r < M; r++) {
-        const uint16_t *src = g_c_buf + (size_t)r * N;
-        uint16_t *dst = C_bf16 + (size_t)r * c_row_stride_elems + c_col_offset;
-        for (uint32_t j = 0; j < N; j++) dst[j] = fp16_to_bf16(src[j]);
+        convert_fp16_to_bf16_row(C_bf16 + (size_t)r * c_row_stride_elems + c_col_offset, g_c_buf + (size_t)r * N, N);
     }
     return 0;
 }

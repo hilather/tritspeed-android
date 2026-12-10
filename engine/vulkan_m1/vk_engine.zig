@@ -1356,6 +1356,12 @@ const ExpertCache = struct {
     }
 };
 
+fn nowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
 const LayerSets = struct {
     is_linear: bool,
     has_ple: bool,
@@ -2900,8 +2906,18 @@ pub const VkQwen4Engine = struct {
         const tk: usize = eng.TK;
         const picks_tok_stride: usize = if (ut == 2) PICKS_STRIDE_B else 0;
 
+        var t_a1_ns: u64 = 0;
+        var t_a2_ns: u64 = 0;
+        var t_a3_ns: u64 = 0;
+        var t_a4_ns: u64 = 0;
+        var t_a5_ns: u64 = 0;
+        var t_b_ns: u64 = 0;
+        var t_c_ns: u64 = 0;
+        const do_prof = (std.c.getenv("TF_VK_PROFILE") != null);
+
         for (0..eng.mc.layers) |L| {
             const ls = eng.layers[L];
+            const tp0: u64 = if (do_prof) nowNs() else 0;
 
             // Phase A: attention / GDN half of layer L for every unit, in order (the recurrent state, the
             // KV cache and the conv banks advance unit by unit), then snapshot what the MLP half reads.
@@ -2943,6 +2959,8 @@ pub const VkQwen4Engine = struct {
                     c.tf_vk_l0_barrier(vk);
                 }
                 if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                const tp1: u64 = if (do_prof) nowNs() else 0;
+                t_a1_ns += tp1 - tp0;
 
                 // A2 (Hexagon v81 HMX Q4->FP16): batched qkv/z (GDN) or q/k/v (QSA)
                 if (ls.is_linear) {
@@ -2955,6 +2973,8 @@ pub const VkQwen4Engine = struct {
                 }
 
                 // A3 (GPU): sequential Conv1D + GDN recurrence or QSA prep + attn -> b_hmx_attn_out
+                const tp2: u64 = if (do_prof) nowNs() else 0;
+                t_a2_ns += tp2 - tp1;
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 for (0..n_units) |u| {
                     eng.pos = @intCast(pos0 + u * 2);
@@ -2997,12 +3017,16 @@ pub const VkQwen4Engine = struct {
                     c.tf_vk_l0_barrier(vk);
                 }
                 if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                const tp3: u64 = if (do_prof) nowNs() else 0;
+                t_a3_ns += tp3 - tp2;
 
                 // A4 (Hexagon v81 HMX Q4->FP16): batched out_proj -> b_hmx_branch[n_tok, D]
                 const out_k: u32 = if (ls.is_linear) eng.VW else eng.NQ * eng.HD;
                 if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_attn_out.asU16().ptr, out_k, ls.hmx_wout, ck.b_hmx_branch.asU16().ptr, eng.D, 0, n_tok, out_k, eng.D) != 0) return error.HmxGemmFailed;
 
                 // A5 (GPU): Attn writeback + MLP HC mix + Router -> snapshot
+                const tp4: u64 = if (do_prof) nowNs() else 0;
+                t_a4_ns += tp4 - tp3;
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 for (0..n_units) |u| {
                     const sb = u * ck.snap_stride;
@@ -3035,6 +3059,7 @@ pub const VkQwen4Engine = struct {
                     c.tf_vk_l0_barrier(vk);
                 }
                 if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                if (do_prof) t_a5_ns += nowNs() - tp4;
             } else {
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 for (0..n_units) |u| {
@@ -3061,6 +3086,7 @@ pub const VkQwen4Engine = struct {
             }
 
             // Phase B: union of the chunk's routed experts for layer L, loaded once and pinned.
+            const tpb0: u64 = if (do_prof) nowNs() else 0;
             var counts: [256]u16 = @splat(0);
             var order: [256]u32 = undefined;
             var n_u: usize = 0;
@@ -3135,6 +3161,8 @@ pub const VkQwen4Engine = struct {
             }
 
             // Phase C: MLP half of layer L for every unit from its snapshot; the new hidden goes back.
+            const tpc0: u64 = if (do_prof) nowNs() else 0;
+            t_b_ns += tpc0 - tpb0;
             if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
             for (0..n_units) |u| {
                 const sb = u * ck.snap_stride;
@@ -3153,6 +3181,19 @@ pub const VkQwen4Engine = struct {
                 c.tf_vk_l0_barrier(vk);
             }
             if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+            if (do_prof) t_c_ns += nowNs() - tpc0;
+        }
+        if (do_prof) {
+            std.debug.print("VK_PREFILL_PROF tok={d} a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms c_moe={d}ms\n", .{
+                toks.len,
+                t_a1_ns / 1_000_000,
+                t_a2_ns / 1_000_000,
+                t_a3_ns / 1_000_000,
+                t_a4_ns / 1_000_000,
+                t_a5_ns / 1_000_000,
+                t_b_ns / 1_000_000,
+                t_c_ns / 1_000_000,
+            });
         }
 
         eng.pos = @intCast(pos0 + toks.len);

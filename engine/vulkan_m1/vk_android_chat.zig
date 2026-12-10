@@ -162,6 +162,45 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         }
     }.check;
 
+    // Optional teacher-forced prefill+decode quality gate: prefill first 128 ids via prefillChunk,
+    // then step remaining ids[128..] with want_logits=true and write BF16 logits to TF_VK_TEACHER_LOGITS_OUT.
+    if (std.c.getenv("TF_VK_TEACHER_IDS")) |ep_t| {
+        if (std.c.getenv("TF_VK_TEACHER_LOGITS_OUT")) |ep_out| {
+            var tids: [256]u32 = undefined;
+            var tlen: usize = 0;
+            var tit = std.mem.splitScalar(u8, std.mem.span(ep_t), ',');
+            while (tit.next()) |tok_s| {
+                const tr = std.mem.trim(u8, tok_s, " \t\r\n");
+                if (tr.len == 0) continue;
+                if (tlen < tids.len) {
+                    tids[tlen] = std.fmt.parseInt(u32, tr, 10) catch 0;
+                    tlen += 1;
+                }
+            }
+            if (tlen >= 130) {
+                const pf_n: usize = 128;
+                try eng.prefillChunk(tids[0..pf_n], tids[pf_n]);
+                const out_path = std.mem.span(ep_out);
+                const fd = std.c.open(out_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+                if (fd < 0) return error.TeacherOutOpenFailed;
+                defer _ = std.c.close(fd);
+                var i: usize = pf_n;
+                while (i + 1 < tlen) : (i += 2) {
+                    _ = try eng.stepPair(tids[i], tids[i + 1], true, true);
+                    const bytes = std.mem.sliceAsBytes(eng.b_logits.asU16()[0 .. 2 * eng.VOCAB]);
+                    var off: usize = 0;
+                    while (off < bytes.len) {
+                        const nw = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
+                        if (nw <= 0) return error.TeacherOutWriteFailed;
+                        off += @intCast(nw);
+                    }
+                }
+                std.debug.print("VK_TEACHER_GATE_DONE prefill={d} eval={d} hmx={d}\n", .{ pf_n, tlen - pf_n, @intFromBool(eng.hmx_prefill) });
+                return;
+            }
+        }
+    }
+
     // Prefill new prompt tokens (2 per pass when MTP is active; skipping lm_head until final token!).
     var next_tok: u32 = 0;
     var last_stream_idx: u32 = 0;

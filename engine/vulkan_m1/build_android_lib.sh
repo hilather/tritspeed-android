@@ -9,7 +9,7 @@ compile_shaders
 write_libc 28 "$VK_OUT_DIR/libc28.txt"
 
 "$CLANG28" -O3 -fPIC -c "$ROOT/vulkan_m1/vk_layer0.c" -o "$VK_OUT_DIR/vk_layer0_pic.o"
-"$CLANG28" -O3 -fPIC -c "$ROOT/vulkan_m1/vk_hmx_bridge.c" -o "$VK_OUT_DIR/vk_hmx_bridge_pic.o"
+"$CLANG28" -O3 -fPIC -march=armv8.2-a+fp16 -c "$ROOT/vulkan_m1/vk_hmx_bridge.c" -o "$VK_OUT_DIR/vk_hmx_bridge_pic.o"
 
 "$ZIG" build-lib -dynamic --name tensorfold_vulkan -O ReleaseFast \
   -target aarch64-linux-android \
