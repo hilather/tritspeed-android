@@ -1585,9 +1585,9 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: 
     }
     if (avail_mb > 0) {
         // With Q4_ALL dense (~1.1 GB) + 2048-ctx KV (~180 MB) + tokenizer (~80 MB), 16 GB phones fit 4608 MB cleanly.
-        // On 12 GB phones (total_mb < 13500) with HMX (+860 MB ION weights), cap expert cache at 3072 MB (~3276 Q2 slots)
+        // On 12 GB phones (total_mb < 13500) with HMX (+860 MB ION weights), cap expert cache at 3584 MB
         // so Android kswapd/zram never evicts engine RSS into swap and causes thermal spikes.
-        const cap: usize = if (total_mb >= 13500) 4608 else if (hmx_prefill) 3072 else if (q4_mode) 4608 else 2560;
+        const cap: usize = if (total_mb >= 13500) 4608 else if (hmx_prefill) 3584 else if (q4_mode) 4608 else 2560;
         const hmx_res: usize = if (hmx_prefill) 900 else 0;
         const reserve: usize = (if (q4_mode) @as(usize, 1200) else 2500) + hmx_res;
         if (avail_mb <= reserve + 512) return 512;

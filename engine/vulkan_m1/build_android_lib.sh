@@ -38,6 +38,7 @@ write_libc 28 "$VK_OUT_DIR/libc28.txt"
   -Mprofile="$ROOT/zig/src/core/profile.zig" \
   -Msave_guard="$ROOT/zig/src/core/save_guard.zig" \
   -Mcheckpoint_config="$ROOT/zig/src/core/checkpoint_config.zig" \
+  -z max-page-size=16384 -z common-page-size=16384 \
   -femit-bin="$VK_OUT_DIR/libtensorfold_vulkan.so"
 
 # A small command-line chat that calls the library the way an app's JNI bridge does: one process, one turn per argument.
