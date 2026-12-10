@@ -73,6 +73,12 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_submit_async(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_wait(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_thermal_status() c_int;
+    pub extern "c" fn tf_hmx_init() c_int;
+    pub extern "c" fn tf_hmx_ready() c_int;
+    pub extern "c" fn tf_hmx_shutdown() void;
+    pub extern "c" fn tf_hmx_pack_q4_from_vk(w_q4: [*]const u8, sc_bf16: [*]const u16, bi_bf16: [*]const u16, n_out: u32, k_in: u32) ?*anyopaque;
+    pub extern "c" fn tf_hmx_free_weight(ptr: ?*anyopaque) void;
+    pub extern "c" fn tf_hmx_gemm_q4_bf16(a_bf16: [*]const u16, a_stride: u32, b_q4: ?*const anyopaque, c_bf16: [*]u16, c_stride: u32, c_col_off: u32, m: u32, k: u32, n: u32) c_int;
 };
 
 const spv_hc_wb_norm align(4) = @embedFile("shaders/spv/hc_wb_norm.spv").*;
@@ -1394,6 +1400,12 @@ const LayerSets = struct {
     s_sh_gua_t1: i32 = -1,
     b_conv: ?VkBuf = null,
     b_state: ?VkBuf = null,
+    hmx_qkv: ?*anyopaque = null,
+    hmx_z: ?*anyopaque = null,
+    hmx_wout: ?*anyopaque = null,
+    hmx_q: ?*anyopaque = null,
+    hmx_k: ?*anyopaque = null,
+    hmx_v: ?*anyopaque = null,
 };
 
 const MtpSets = struct {
@@ -1514,6 +1526,23 @@ const ChunkPrefill = struct {
     pin_list: []i32,
     n_uniq: []u32,
     flash_loads: u64 = 0,
+    // Optional Hexagon v81 HMX dense-prefill staging (allocated only when TF_VK_HMX_PREFILL=1).
+    hmx_on: bool = false,
+    b_hmx_mixed: VkBuf = undefined,
+    b_hmx_gdn_in: VkBuf = undefined,
+    b_hmx_qsa_in: VkBuf = undefined,
+    b_hmx_attn_out: VkBuf = undefined,
+    b_hmx_branch: VkBuf = undefined,
+    b_hmx_inj: VkBuf = undefined,
+    s_hmx_mixed_out: i32 = -1,
+    s_hmx_mixed_in: i32 = -1,
+    s_hmx_gdn_in: i32 = -1,
+    s_hmx_qsa_in: i32 = -1,
+    s_hmx_gdn_out: i32 = -1,
+    s_hmx_qsa_out: i32 = -1,
+    s_hmx_branch_in: i32 = -1,
+    s_hmx_inj_out: i32 = -1,
+    s_hmx_inj_in: i32 = -1,
 };
 
 fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool) usize {
@@ -1646,6 +1675,7 @@ pub const VkQwen4Engine = struct {
     spec_topk: usize = 8,
     spec_max: usize = 2,
     spec_margin: f32 = 0.10,
+    hmx_prefill: bool = false,
     thermal_st: c_int = 0,
     step_count: u64 = 0,
     pos: u32 = 0,
@@ -1781,6 +1811,18 @@ pub const VkQwen4Engine = struct {
         };
         const m2_mult: usize = if (want_mtp) 2 else 1;
 
+        const ck_tok_pre = envPrefillChunk();
+        const want_hmx_prefill: bool = blk: {
+            if (ck_tok_pre == 0 or !q4_mode) break :blk false;
+            if (std.c.getenv("TF_VK_HMX_PREFILL")) |ep| {
+                const s = std.mem.span(ep);
+                if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) {
+                    break :blk (c.tf_hmx_init() == 0);
+                }
+            }
+            break :blk false;
+        };
+
         const b_h = try VkBuf.alloc(vk, m2_mult * W * 2);
         const b_normed = try VkBuf.alloc(vk, m2_mult * W * 2);
         const b_low = try VkBuf.alloc(vk, m2_mult * LR * 2);
@@ -1896,6 +1938,11 @@ pub const VkQwen4Engine = struct {
                 ls.s_gdn_front = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_GDN_FRONT_M2 else c.VK_PIPE_GDN_FRONT, &[_]i32{ b_gdn_in.id, b_conv.id, cw.id, b_gdn_front.id }, 4);
                 ls.s_gdn_recur = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_GDN_RECUR_M2 else c.VK_PIPE_GDN_RECUR, &[_]i32{ b_gdn_in.id, b_gdn_front.id, b_state.id, alog.id, dt.id, gnorm.id, b_gdn_out.id }, 7);
                 ls.s_wout = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, &[_]i32{ b_gdn_out.id, wout.w.id, wout.s.id, wout.b.id, b_branch.id }, 5);
+                if (want_hmx_prefill) {
+                    ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr, wqkv.s.asU16().ptr, wqkv.b.asU16().ptr, wqkv.n, wqkv.k);
+                    ls.hmx_z = c.tf_hmx_pack_q4_from_vk(wz.w.ptr, wz.s.asU16().ptr, wz.b.asU16().ptr, wz.n, wz.k);
+                    ls.hmx_wout = c.tf_hmx_pack_q4_from_vk(wout.w.ptr, wout.s.asU16().ptr, wout.b.asU16().ptr, wout.n, wout.k);
+                }
             } else {
                 const wq = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{L}), NQ * 2 * HD, D, load_scratch, q4_mode);
                 const wk = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{L}), NKV * HD, D, load_scratch, q4_mode);
@@ -1913,6 +1960,12 @@ pub const VkQwen4Engine = struct {
                 ls.s_qsa_prep = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP, &[_]i32{ b_qsa_in.id, qn.id, kn.id, b_qsa_q.id, b_kc.id, b_vc.id }, 6);
                 ls.s_qsa_attn = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_kc.id, b_vc.id, b_qsa_out.id }, 5);
                 ls.s_wout = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_qsa_out.id, wo.w.id, wo.s.id, wo.b.id, b_branch.id }, 5);
+                if (want_hmx_prefill) {
+                    ls.hmx_q = c.tf_hmx_pack_q4_from_vk(wq.w.ptr, wq.s.asU16().ptr, wq.b.asU16().ptr, wq.n, wq.k);
+                    ls.hmx_k = c.tf_hmx_pack_q4_from_vk(wk.w.ptr, wk.s.asU16().ptr, wk.b.asU16().ptr, wk.n, wk.k);
+                    ls.hmx_v = c.tf_hmx_pack_q4_from_vk(wv.w.ptr, wv.s.asU16().ptr, wv.b.asU16().ptr, wv.n, wv.k);
+                    ls.hmx_wout = c.tf_hmx_pack_q4_from_vk(wo.w.ptr, wo.s.asU16().ptr, wo.b.asU16().ptr, wo.n, wo.k);
+                }
                 if (want_mtp) {
                     const o_qp = [_]u64{ QSA_PW * 2, 0, 0, NQ * HD * 2, 0, 0 };
                     const r_qp = [_]u64{ QSA_PW * 2, 0, 0, NQ * HD * 2, 0, 0 };
@@ -2158,6 +2211,33 @@ pub const VkQwen4Engine = struct {
                 .pin_list = try a.alloc(i32, 256),
                 .n_uniq = try a.alloc(u32, units),
             };
+            if (want_hmx_prefill and units * ut <= 128) {
+                const max_t: usize = @as(usize, units) * ut;
+                const gdn_stride: usize = if (want_mtp) PW_STRIDE else PW;
+                const attn_dim: usize = @max(@as(usize, VW), @as(usize, NQ * HD));
+                const b_hm = try VkBuf.alloc(vk, max_t * D * 2);
+                const b_hg = try VkBuf.alloc(vk, max_t * gdn_stride * 2);
+                const b_hq = try VkBuf.alloc(vk, max_t * QSA_PW * 2);
+                const b_ha = try VkBuf.alloc(vk, max_t * attn_dim * 2);
+                const b_hb = try VkBuf.alloc(vk, max_t * D * 2);
+                const b_hi = try VkBuf.alloc(vk, @as(usize, units) * sz_inj);
+                ck.?.hmx_on = true;
+                ck.?.b_hmx_mixed = b_hm;
+                ck.?.b_hmx_gdn_in = b_hg;
+                ck.?.b_hmx_qsa_in = b_hq;
+                ck.?.b_hmx_attn_out = b_ha;
+                ck.?.b_hmx_branch = b_hb;
+                ck.?.b_hmx_inj = b_hi;
+                ck.?.s_hmx_mixed_out = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_mixed.id, b_hm.id }, 2);
+                ck.?.s_hmx_mixed_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hm.id, b_mixed.id }, 2);
+                ck.?.s_hmx_gdn_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hg.id, b_gdn_in.id }, 2);
+                ck.?.s_hmx_qsa_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hq.id, b_qsa_in.id }, 2);
+                ck.?.s_hmx_gdn_out = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_gdn_out.id, b_ha.id }, 2);
+                ck.?.s_hmx_qsa_out = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_qsa_out.id, b_ha.id }, 2);
+                ck.?.s_hmx_branch_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hb.id, b_branch.id }, 2);
+                ck.?.s_hmx_inj_out = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_inj.id, b_hi.id }, 2);
+                ck.?.s_hmx_inj_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hi.id, b_inj.id }, 2);
+            }
             ck_pinned = try a.alloc(bool, ec.slots);
             @memset(ck_pinned, false);
         }
@@ -2254,6 +2334,7 @@ pub const VkQwen4Engine = struct {
             .spec_topk = spec_topk,
             .spec_max = spec_max,
             .spec_margin = spec_margin,
+            .hmx_prefill = want_hmx_prefill and (ck != null) and ck.?.hmx_on,
         };
         eng.ec.pinned = ck_pinned;
         try eng.ec.startWorkers(a, dir, &eng.r);
@@ -2282,11 +2363,22 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
-        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} pf={d} chunks={d} evict={s} prefill_chunk={d}\n", .{ eng.mc.layers, eng.ec.slots, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, pf_max, eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0 });
+        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} pf={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, pf_max, eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
         return eng;
     }
 
     pub fn deinit(eng: *VkQwen4Engine) void {
+        if (eng.hmx_prefill) {
+            for (eng.layers) |ls| {
+                c.tf_hmx_free_weight(ls.hmx_qkv);
+                c.tf_hmx_free_weight(ls.hmx_z);
+                c.tf_hmx_free_weight(ls.hmx_wout);
+                c.tf_hmx_free_weight(ls.hmx_q);
+                c.tf_hmx_free_weight(ls.hmx_k);
+                c.tf_hmx_free_weight(ls.hmx_v);
+            }
+            c.tf_hmx_shutdown();
+        }
         if (eng.ck) |k| {
             eng.a.free(k.pin_list);
             eng.a.free(k.n_uniq);
@@ -2813,28 +2905,160 @@ pub const VkQwen4Engine = struct {
 
             // Phase A: attention / GDN half of layer L for every unit, in order (the recurrent state, the
             // KV cache and the conv banks advance unit by unit), then snapshot what the MLP half reads.
-            if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
-            for (0..n_units) |u| {
-                eng.copyBytes(ck.s_h_in, u * ck.h_bytes, 0, ck.h_bytes);
-                if (ls.has_ple) eng.copyBytes(ck.s_ple_in, u * ck.ple_bytes, 0, ck.ple_bytes);
-                c.tf_vk_l0_barrier(vk);
-                eng.pos = @intCast(pos0 + u * ut);
-                if (ut == 2) {
+            if (eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 2) {
+                const n_tok: u32 = @intCast(n_units * 2);
+                // A1 (GPU): PLE + Attn HC mix -> b_hmx_mixed[n_tok, D]
+                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                for (0..n_units) |u| {
+                    eng.copyBytes(ck.s_h_in, u * ck.h_bytes, 0, ck.h_bytes);
+                    if (ls.has_ple) eng.copyBytes(ck.s_ple_in, u * ck.ple_bytes, 0, ck.ple_bytes);
+                    c.tf_vk_l0_barrier(vk);
                     eng.cur_bank = bank0 ^ @as(u32, @intCast(u & 1));
-                    eng.recordFrontM2(ls);
-                } else {
-                    eng.recordFront(ls, false);
+                    if (ls.has_ple) {
+                        const pc_pk: PcQ8M2 = .{ .n = eng.W, .k = @intCast(eng.mc.ple_dim), .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
+                        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_ple_key, &pc_pk, @sizeOf(PcQ8M2), (eng.W + 15) / 16, 1, 1);
+                        const pc_pv: PcQ8M2 = .{ .n = eng.D, .k = @intCast(eng.mc.ple_dim), .out_off = eng.W, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
+                        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_ple_val, &pc_pv, @sizeOf(PcQ8M2), (eng.D + 15) / 16, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_pg: PcPleGate = .{ .hidden = eng.D, .streams = eng.S, .eps = eng.mc.eps };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_PLE_GATE, ls.s_ple_gate, &pc_pg, @sizeOf(PcPleGate), eng.S, 1, 1);
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_PLE_GATE, ls.s_ple_gate_t1, &pc_pg, @sizeOf(PcPleGate), eng.S, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_pc: PcPleConvM2 = .{ .wide = eng.W, .taps = @intCast(eng.mc.ple_conv), .dil = @intCast(eng.mc.ngram), .cur_bank = eng.cur_bank };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_PLE_CONV_M2, ls.s_ple_conv, &pc_pc, @sizeOf(PcPleConvM2), (eng.W + 255) / 256, 1, 1);
+                    }
+                    const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_attn_norm, &pc_an, @sizeOf(PcWbNormM2), eng.S, 2, 1);
+                    const pc_ad: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
+                    c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_attn_down, &pc_ad, @sizeOf(PcQ8M2), (eng.LR + 3) / 4, 1, 1);
+                    const pc_ai: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_attn_inj, &pc_ai, @sizeOf(PcBf16M2), eng.S, 1, 1);
+                    c.tf_vk_l0_barrier(vk);
+                    const pc_au: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls.s_attn_up, &pc_au, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+                    c.tf_vk_l0_barrier(vk);
+                    eng.copyBytes(ck.s_snap_h, 0, u * ck.snap_stride, ck.h_bytes);
+                    eng.copyBytes(ck.s_hmx_inj_out, 0, u * ck.sz_inj, ck.sz_inj);
+                    eng.copyBytes(ck.s_hmx_mixed_out, 0, u * ck.sz_mixed, ck.sz_mixed);
+                    c.tf_vk_l0_barrier(vk);
                 }
-                c.tf_vk_l0_barrier(vk);
-                const sb = u * ck.snap_stride;
-                eng.copyBytes(ck.s_snap_h, 0, sb, ck.h_bytes);
-                eng.copyBytes(ck.s_snap_mixed, 0, sb + ck.off_mixed, ck.sz_mixed);
-                eng.copyBytes(ck.s_snap_picks, 0, sb + ck.off_picks, ck.sz_picks);
-                eng.copyBytes(ck.s_snap_wts, 0, sb + ck.off_wts, ck.sz_picks);
-                eng.copyBytes(ck.s_snap_inj, 0, sb + ck.off_inj, ck.sz_inj);
-                c.tf_vk_l0_barrier(vk);
+                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+
+                // A2 (Hexagon v81 HMX Q4->FP16): batched qkv/z (GDN) or q/k/v (QSA)
+                if (ls.is_linear) {
+                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qkv, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, 0, n_tok, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
+                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_z, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, eng.CH, n_tok, eng.D, eng.VW) != 0) return error.HmxGemmFailed;
+                } else {
+                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_q, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, 0, n_tok, eng.D, eng.NQ * 2 * eng.HD) != 0) return error.HmxGemmFailed;
+                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_k, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD, n_tok, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_v, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, n_tok, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                }
+
+                // A3 (GPU): sequential Conv1D + GDN recurrence or QSA prep + attn -> b_hmx_attn_out
+                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                for (0..n_units) |u| {
+                    eng.pos = @intCast(pos0 + u * 2);
+                    eng.cur_bank = bank0 ^ @as(u32, @intCast(u & 1));
+                    if (ls.is_linear) {
+                        const gdn_in_b: usize = 2 * @as(usize, eng.PW_STRIDE) * 2;
+                        const gdn_out_b: usize = 2 * @as(usize, eng.VW) * 2;
+                        eng.copyBytes(ck.s_hmx_gdn_in, u * gdn_in_b, 0, gdn_in_b);
+                        eng.copyBytes(ck.s_hmx_mixed_in, u * ck.sz_mixed, 0, ck.sz_mixed);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_b: PcQ8M2 = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
+                        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_b, &pc_b, @sizeOf(PcQ8M2), (eng.VH + 15) / 16, 1, 1);
+                        const pc_a: PcQ8M2 = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW + eng.VH, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
+                        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_a, &pc_a, @sizeOf(PcQ8M2), (eng.VH + 15) / 16, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_gf: PcGdnFrontM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_M2, ls.s_gdn_front, &pc_gf, @sizeOf(PcGdnFrontM2), eng.CH / 128, 1, 1);
+                        const pc_gr: PcGdnRecurM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR_M2, ls.s_gdn_recur, &pc_gr, @sizeOf(PcGdnRecurM2), eng.VH, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        eng.copyBytes(ck.s_hmx_gdn_out, 0, u * gdn_out_b, gdn_out_b);
+                    } else {
+                        const qsa_in_b: usize = 2 * @as(usize, eng.QSA_PW) * 2;
+                        const qsa_out_b: usize = 2 * @as(usize, eng.NQ * eng.HD) * 2;
+                        eng.copyBytes(ck.s_hmx_qsa_in, u * qsa_in_b, 0, qsa_in_b);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_qp0: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.pos, .eps = eng.mc.eps, .log2base = eng.log2_theta };
+                        const pc_qp1: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.pos + 1, .eps = eng.mc.eps, .log2base = eng.log2_theta };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_PREP, ls.s_qsa_prep, &pc_qp0, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_PREP, ls.s_qsa_prep_t1, &pc_qp1, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
+                        const pc_qa0: PcQsaAttn = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .ntok = eng.pos + 1, .scale = sc };
+                        const pc_qa1: PcQsaAttn = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .ntok = eng.pos + 2, .scale = sc };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_ATTN, ls.s_qsa_attn, &pc_qa0, @sizeOf(PcQsaAttn), eng.NQ, 1, 1);
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_ATTN, ls.s_qsa_attn_t1, &pc_qa1, @sizeOf(PcQsaAttn), eng.NQ, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        eng.copyBytes(ck.s_hmx_qsa_out, 0, u * qsa_out_b, qsa_out_b);
+                    }
+                    c.tf_vk_l0_barrier(vk);
+                }
+                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+
+                // A4 (Hexagon v81 HMX Q4->FP16): batched out_proj -> b_hmx_branch[n_tok, D]
+                const out_k: u32 = if (ls.is_linear) eng.VW else eng.NQ * eng.HD;
+                if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_attn_out.asU16().ptr, out_k, ls.hmx_wout, ck.b_hmx_branch.asU16().ptr, eng.D, 0, n_tok, out_k, eng.D) != 0) return error.HmxGemmFailed;
+
+                // A5 (GPU): Attn writeback + MLP HC mix + Router -> snapshot
+                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                for (0..n_units) |u| {
+                    const sb = u * ck.snap_stride;
+                    eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
+                    eng.copyBytes(ck.s_hmx_inj_in, u * ck.sz_inj, 0, ck.sz_inj);
+                    eng.copyBytes(ck.s_hmx_branch_in, u * ck.sz_mixed, 0, ck.sz_mixed);
+                    c.tf_vk_l0_barrier(vk);
+                    const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm, &pc_mn, @sizeOf(PcWbNormM2), eng.S, 2, 1);
+                    const pc_md: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
+                    c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_mlp_down, &pc_md, @sizeOf(PcQ8M2), (eng.LR + 3) / 4, 1, 1);
+                    const pc_mi: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_mlp_inj, &pc_mi, @sizeOf(PcBf16M2), eng.S, 1, 1);
+                    c.tf_vk_l0_barrier(vk);
+                    const pc_mu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+                    const pc_rl_m2: PcRouterLogitsM2 = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4 };
+                    const r_wg: u32 = (eng.NE + 2) / 2;
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls.s_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), r_wg, 1, 1);
+                    c.tf_vk_l0_barrier(vk);
+                    const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk_t1, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
+                    c.tf_vk_l0_barrier(vk);
+                    eng.copyBytes(ck.s_snap_h, 0, sb, ck.h_bytes);
+                    eng.copyBytes(ck.s_snap_mixed, 0, sb + ck.off_mixed, ck.sz_mixed);
+                    eng.copyBytes(ck.s_snap_picks, 0, sb + ck.off_picks, ck.sz_picks);
+                    eng.copyBytes(ck.s_snap_wts, 0, sb + ck.off_wts, ck.sz_picks);
+                    eng.copyBytes(ck.s_snap_inj, 0, sb + ck.off_inj, ck.sz_inj);
+                    c.tf_vk_l0_barrier(vk);
+                }
+                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+            } else {
+                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                for (0..n_units) |u| {
+                    eng.copyBytes(ck.s_h_in, u * ck.h_bytes, 0, ck.h_bytes);
+                    if (ls.has_ple) eng.copyBytes(ck.s_ple_in, u * ck.ple_bytes, 0, ck.ple_bytes);
+                    c.tf_vk_l0_barrier(vk);
+                    eng.pos = @intCast(pos0 + u * ut);
+                    if (ut == 2) {
+                        eng.cur_bank = bank0 ^ @as(u32, @intCast(u & 1));
+                        eng.recordFrontM2(ls);
+                    } else {
+                        eng.recordFront(ls, false);
+                    }
+                    c.tf_vk_l0_barrier(vk);
+                    const sb = u * ck.snap_stride;
+                    eng.copyBytes(ck.s_snap_h, 0, sb, ck.h_bytes);
+                    eng.copyBytes(ck.s_snap_mixed, 0, sb + ck.off_mixed, ck.sz_mixed);
+                    eng.copyBytes(ck.s_snap_picks, 0, sb + ck.off_picks, ck.sz_picks);
+                    eng.copyBytes(ck.s_snap_wts, 0, sb + ck.off_wts, ck.sz_picks);
+                    eng.copyBytes(ck.s_snap_inj, 0, sb + ck.off_inj, ck.sz_inj);
+                    c.tf_vk_l0_barrier(vk);
+                }
+                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
             }
-            if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
 
             // Phase B: union of the chunk's routed experts for layer L, loaded once and pinned.
             var counts: [256]u16 = @splat(0);
