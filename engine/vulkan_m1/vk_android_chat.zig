@@ -173,8 +173,27 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         break :blk false;
     };
 
+    // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
+    // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
+    const loads_pre = eng.ec.loads;
+    var chunked_tokens: usize = 0;
+    const chunk_max: usize = eng.prefillChunkTokens();
+    var ck_i: usize = prefill_start;
+    if (chunk_max > 0 and ids.len > prefill_start) {
+        const n_new = ids.len - prefill_start;
+        const body = if (eng.has_mtp) 2 * ((n_new - 1) / 2) else n_new - 1;
+        const body_end = prefill_start + body;
+        while (ck_i < body_end) {
+            if (stopped.load(.acquire)) return;
+            const n = @min(chunk_max, body_end - ck_i);
+            try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
+            ck_i += n;
+        }
+        chunked_tokens = body;
+    }
+
     if (eng.has_mtp) {
-        var i: usize = prefill_start;
+        var i: usize = ck_i;
         while (i < ids.len) {
             if (stopped.load(.acquire)) return;
             if (i + 1 < ids.len) {
@@ -204,7 +223,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             eng.mtpSaveLastStreams(last_stream_idx);
         }
     } else {
-        for (ids[prefill_start..], prefill_start..) |pid, i| {
+        for (ids[ck_i..], ck_i..) |pid, i| {
             if (stopped.load(.acquire)) return;
             const is_last = (i + 1 == ids.len);
             next_tok = try eng.step(pid, is_last);
@@ -212,12 +231,18 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
         if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
     }
     const t_prefilled = nowNs();
-    std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} prefill_ms={d} mtp={d}\n", .{
+    const prefill_ms = (t_prefilled - t_loaded) / 1_000_000;
+    const prefill_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(ids.len - prefill_start)) * 1000.0 / @as(f64, @floatFromInt(prefill_ms)) else 0.0;
+    std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_expert_loads={d}\n", .{
         (t_loaded - t_load0) / 1_000_000,
         ids.len - prefill_start,
         prefill_start,
-        (t_prefilled - t_loaded) / 1_000_000,
+        prefill_ms,
+        prefill_tps,
         @intFromBool(eng.has_mtp),
+        chunk_max,
+        chunked_tokens,
+        eng.ec.loads - loads_pre,
     });
 
     var generated: std.ArrayList(u32) = .empty;
@@ -296,6 +321,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     }
     var digest: [32]u8 = undefined;
     sha.final(&digest);
+    if (std.c.getenv("TF_VK_PRINT_IDS")) |ep| {
+        if (std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1') std.debug.print("VK_CHAT_IDS {any}\n", .{generated.items});
+    }
     const gen_n = generated.items.len;
     const dec_ms = if (t_last > t_first) (t_last - t_first) / 1_000_000 else 0;
     const dec_tps: f64 = if (gen_n > 1 and dec_ms > 0) @as(f64, @floatFromInt(gen_n - 1)) * 1000.0 / @as(f64, @floatFromInt(dec_ms)) else 0.0;

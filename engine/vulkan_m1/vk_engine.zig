@@ -1,4 +1,5 @@
 const std = @import("std");
+const builtin = @import("builtin");
 const qwen4 = @import("qwen4");
 const cfg = qwen4.config;
 const reader_mod = qwen4.reader;
@@ -50,6 +51,7 @@ const c = struct {
     pub const VK_PIPE_BF16_GEMV_M2: u32 = 41;
     pub const VK_PIPE_MOE_COMBINE_M2: u32 = 42;
     pub const VK_PIPE_WRITEBACK_M2: u32 = 43;
+    pub const VK_PIPE_COPY_U32: u32 = 44;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -125,6 +127,7 @@ const spv_hc_wb_norm_m2 align(4) = @embedFile("shaders/spv/hc_wb_norm_m2.spv").*
 const spv_bf16_gemv_m2 align(4) = @embedFile("shaders/spv/bf16_gemv_m2.spv").*;
 const spv_moe_combine_m2 align(4) = @embedFile("shaders/spv/moe_combine_shared_m2.spv").*;
 const spv_writeback_m2 align(4) = @embedFile("shaders/spv/writeback_m2.spv").*;
+const spv_copy_u32 align(4) = @embedFile("shaders/spv/copy_u32.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -345,13 +348,31 @@ const ProjLoc = struct {
 const MissProj = struct { layer: usize, eid: u32, pslot: usize, proj_idx: u8, chunk_idx: u8 = 0, is_stage: bool = false };
 
 fn futexWait(ptr: *const std.atomic.Value(u32), expected: u32) void {
+    if (comptime builtin.os.tag.isDarwin()) {
+        // Host test builds (MoltenVK); the phone build takes the Linux branch.
+        _ = std.c.__ulock_wait(.{ .op = .COMPARE_AND_WAIT, .NO_ERRNO = true }, &ptr.raw, expected, 0);
+        return;
+    }
     const linux = std.os.linux;
     _ = linux.syscall4(.futex, @intFromPtr(&ptr.raw), 128, expected, 0); // FUTEX_WAIT_PRIVATE
 }
 
 fn futexWakeAll(ptr: *std.atomic.Value(u32)) void {
+    if (comptime builtin.os.tag.isDarwin()) {
+        _ = std.c.__ulock_wake(.{ .op = .COMPARE_AND_WAIT, .WAKE_ALL = true, .NO_ERRNO = true }, &ptr.raw, 0);
+        return;
+    }
     const linux = std.os.linux;
     _ = linux.syscall3(.futex, @intFromPtr(&ptr.raw), 129, 0x7fffffff); // FUTEX_WAKE_PRIVATE
+}
+
+// O_DIRECT open; -1 where the platform has no O_DIRECT (macOS host builds), which falls back to pread.
+fn openDirect(path: [*:0]const u8) std.c.fd_t {
+    if (comptime @hasField(std.c.O, "DIRECT")) {
+        var flags: std.c.O = .{ .ACCMODE = .RDONLY };
+        @field(flags, "DIRECT") = true;
+        return std.c.open(path, flags);
+    } else return -1;
 }
 
 fn preadAll(fd: std.c.fd_t, dst: []u8, off: u64) bool {
@@ -512,6 +533,8 @@ const ExpertCache = struct {
     lru_tail: i32,
     hits: u64 = 0,
     misses: u64 = 0,
+    // Experts read from flash by any path (demand, union, prefetch, staging, chunk).
+    loads: u64 = 0,
     stage_w: []u8 = &.{},
     stage_s: []u8 = &.{},
     stage_gs: [max_stage_slots][3]f32 = @splat(.{ 0, 0, 0 }),
@@ -534,6 +557,8 @@ const ExpertCache = struct {
     gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
     n_bg: usize = 7,
+    // Slots the chunked prefill holds for the current layer; eviction skips them. Empty when chunking is off.
+    pinned: []bool = &.{},
     workers: [max_bg_workers]?std.Thread = @splat(null),
 
     fn startWorkers(ec: *ExpertCache, a: std.mem.Allocator, dir: []const u8, r: *reader_mod.Reader) !void {
@@ -558,8 +583,7 @@ const ExpertCache = struct {
         for (0..ec.n_shards) |i| {
             ec.buf_fds[i] = files[i].file.handle;
             if (want_odirect) {
-                const flags: std.c.O = .{ .ACCMODE = .RDONLY, .DIRECT = true };
-                const fd = std.c.open(files[i].path.ptr, flags);
+                const fd = openDirect(files[i].path.ptr);
                 if (fd >= 0) {
                     ec.dir_fds[i] = fd;
                     ec.use_odirect[i] = true;
@@ -609,7 +633,7 @@ const ExpertCache = struct {
                         ec.buf_fds[fi] = bfd;
                         ec.mtp_sidecar_fd = bfd;
                         if (want_odirect) {
-                            const dfd = std.c.open(p.ptr, .{ .ACCMODE = .RDONLY, .DIRECT = true });
+                            const dfd = openDirect(p.ptr);
                             if (dfd >= 0) {
                                 ec.dir_fds[fi] = dfd;
                                 ec.use_odirect[fi] = true;
@@ -900,6 +924,7 @@ const ExpertCache = struct {
 
     fn deinit(ec: *ExpertCache, a: std.mem.Allocator) void {
         ec.stopWorkers(a);
+        if (ec.pinned.len > 0) a.free(ec.pinned);
         a.free(ec.slot_key);
         a.free(ec.lru_prev);
         a.free(ec.lru_next);
@@ -921,7 +946,7 @@ const ExpertCache = struct {
     fn evictLru(ec: *ExpertCache, prot: []const i32) i32 {
         var cur = ec.lru_tail;
         while (cur >= 0) {
-            var is_prot = false;
+            var is_prot = ec.pinned.len > 0 and ec.pinned[@intCast(cur)];
             for (prot) |ps| if (ps == cur) {
                 is_prot = true;
                 break;
@@ -954,6 +979,7 @@ const ExpertCache = struct {
         const here: u64 = ec.heat_here;
         for (0..ec.slots) |i| {
             const si: i32 = @intCast(i);
+            if (ec.pinned.len > 0 and ec.pinned[i]) continue;
             var is_prot = false;
             for (prot) |ps| if (ps == si) {
                 is_prot = true;
@@ -1020,6 +1046,7 @@ const ExpertCache = struct {
                     ec.hits += 1;
                 } else {
                     ec.misses += 1;
+                    ec.loads += 1;
                     inline for (0..3) |pidx| {
                         for (0..ec.io_chunks) |cidx| {
                             ec.miss_jobs[n_jobs] = .{ .layer = layer, .eid = eid, .pslot = psu, .proj_idx = pidx, .chunk_idx = @intCast(cidx) };
@@ -1089,6 +1116,7 @@ const ExpertCache = struct {
                 ec.key_to_slot[key] = pslot;
                 protected[i] = pslot;
                 ec.misses += 1;
+                ec.loads += 1;
                 inline for (0..3) |pidx| {
                     for (0..ec.io_chunks) |cidx| {
                         ec.miss_jobs[n_jobs] = .{ .layer = layer, .eid = eid, .pslot = psu, .proj_idx = pidx, .chunk_idx = @intCast(cidx) };
@@ -1110,6 +1138,69 @@ const ExpertCache = struct {
         ec.stage_count = 0;
         try ec.runJobs(r, n_jobs);
         return n_uniq;
+    }
+
+    // Chunked prefill: makes every expert in `eids` (one layer, unique ids) resident at the same time and
+    // pins its slot until unpin(). `counts[eid]` is how many tokens of the chunk picked it (heat only).
+    // Reads go out in batches that fit miss_jobs, so one call can load the whole layer union.
+    fn demandChunk(ec: *ExpertCache, r: *reader_mod.Reader, layer: usize, eids: []const u32, counts: []const u16, pin_list: []i32) !usize {
+        ec.ageHeat(layer);
+        ec.stage_count = 0;
+        var n_pin: usize = 0;
+        errdefer ec.unpin(pin_list[0..n_pin]);
+        for (eids) |eid| {
+            const key: usize = layer * 256 + eid;
+            const s = ec.key_to_slot[key];
+            if (s >= 0) {
+                ec.pinned[@intCast(s)] = true;
+                pin_list[n_pin] = s;
+                n_pin += 1;
+                ec.touchLru(s);
+                ec.hits += 1;
+            }
+        }
+        const per_exp: usize = 3 * (ec.io_chunks + 1);
+        const max_batch: usize = ec.miss_jobs.len / per_exp;
+        var n_jobs: usize = 0;
+        var in_batch: usize = 0;
+        for (eids) |eid| {
+            const key: usize = layer * 256 + eid;
+            if (ec.evict_lfu) ec.heat[key] +|= @as(u32, counts[eid]) << 16;
+            if (ec.key_to_slot[key] >= 0) continue;
+            const pslot = ec.evictVictim(&.{});
+            const psu: usize = @intCast(pslot);
+            if (ec.pinned[psu]) return error.ExpertCacheTooSmall;
+            if (ec.slot_key[psu] >= 0) {
+                ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
+            }
+            ec.slot_key[psu] = @intCast(key);
+            ec.key_to_slot[key] = pslot;
+            ec.pinned[psu] = true;
+            pin_list[n_pin] = pslot;
+            n_pin += 1;
+            ec.misses += 1;
+            ec.loads += 1;
+            inline for (0..3) |pidx| {
+                for (0..ec.io_chunks) |cidx| {
+                    ec.miss_jobs[n_jobs] = .{ .layer = layer, .eid = eid, .pslot = psu, .proj_idx = pidx, .chunk_idx = @intCast(cidx) };
+                    n_jobs += 1;
+                }
+                ec.miss_jobs[n_jobs] = .{ .layer = layer, .eid = eid, .pslot = psu, .proj_idx = pidx, .chunk_idx = 255 };
+                n_jobs += 1;
+            }
+            in_batch += 1;
+            if (in_batch == max_batch) {
+                try ec.runJobs(r, n_jobs);
+                n_jobs = 0;
+                in_batch = 0;
+            }
+        }
+        try ec.runJobs(r, n_jobs);
+        return n_pin;
+    }
+
+    fn unpin(ec: *ExpertCache, pin_list: []const i32) void {
+        for (pin_list) |s| ec.pinned[@intCast(s)] = false;
     }
 
     fn prefetchNextM2(ec: *ExpertCache, r: *reader_mod.Reader, next_layer: usize, pf0: []const u32, pf1: []const u32, max_pf: usize) void {
@@ -1185,6 +1276,7 @@ const ExpertCache = struct {
                 n_jobs += 1;
             }
             n_pf += 1;
+            ec.loads += 1;
         }
         ec.runJobs(r, n_jobs) catch {};
     }
@@ -1242,6 +1334,7 @@ const ExpertCache = struct {
             const si = ec.stage_count;
             ec.stage_key[si] = @intCast(key);
             ec.stage_count += 1;
+            ec.loads += 1;
             inline for (0..3) |pidx| {
                 for (0..ec.io_chunks) |cidx| {
                     ec.miss_jobs[n_jobs] = .{ .layer = next_layer, .eid = eid, .pslot = si, .proj_idx = pidx, .chunk_idx = @intCast(cidx), .is_stage = true };
@@ -1368,9 +1461,60 @@ const PcBf16M2 = extern struct { n: u32, k: u32, act: u32, streams: u32, y_strid
 const PcCombM2 = extern struct { hidden: u32, topk: u32, wt_stride: u32 };
 const PcWbM2 = extern struct { hidden: u32, streams: u32, round_hf: u32, inj_stride: u32 };
 
+const PcCopy = extern struct { src_off: u32, dst_off: u32, n: u32 };
+
 const INJ_STRIDE_B: usize = 256;
 const RLOG_STRIDE_B: usize = 1280;
 const PICKS_STRIDE_B: usize = 256;
+
+/// TF_VK_PREFILL_CHUNK=N: prefill N prompt tokens per layer pass (layer-major), so each layer's routed
+/// experts are read once per chunk instead of once per token pair. 0 or unset = off (token-major path).
+pub fn envPrefillChunk() u32 {
+    const ep = std.c.getenv("TF_VK_PREFILL_CHUNK") orelse return 0;
+    const v = std.fmt.parseInt(u32, std.mem.span(ep), 10) catch return 0;
+    if (v == 0) return 0;
+    return @max(@as(u32, 2), @min(v, 512));
+}
+
+/// Layer-major prefill state. A "unit" is what one decode pass carries: a token pair when the draft head
+/// is loaded (M2 kernels), one token otherwise. Each unit's activations live here between layers and are
+/// copied in and out of the fixed scratch buffers, so every unit runs the exact decode kernels.
+const ChunkPrefill = struct {
+    max_tok: u32,
+    unit_tok: u32,
+    max_units: u32,
+    h_bytes: u32, // b_h per unit
+    ple_bytes: u32, // b_ple_emb per unit
+    snap_stride: u32,
+    off_mixed: u32,
+    off_picks: u32,
+    off_wts: u32,
+    off_inj: u32,
+    sz_mixed: u32,
+    sz_picks: u32,
+    sz_inj: u32,
+    b_h: VkBuf,
+    b_snap: VkBuf,
+    b_ple: VkBuf,
+    b_umap: VkBuf,
+    s_h_in: i32,
+    s_h_out: i32,
+    s_ple_in: i32,
+    s_snap_h: i32,
+    s_snap_mixed: i32,
+    s_snap_picks: i32,
+    s_snap_wts: i32,
+    s_snap_inj: i32,
+    s_rest_h: i32,
+    s_rest_mixed: i32,
+    s_rest_picks: i32,
+    s_rest_wts: i32,
+    s_rest_inj: i32,
+    s_umap_in: i32,
+    pin_list: []i32,
+    n_uniq: []u32,
+    flash_loads: u64 = 0,
+};
 
 fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool) usize {
     if (std.c.getenv("TF_VK_CACHE_MB")) |env| {
@@ -1456,6 +1600,7 @@ pub const VkQwen4Engine = struct {
     p_hc_up_m2: u32 = c.VK_PIPE_HC_UP_MIX_Q4_M2,
     pf_max: usize = 2,
     mtp: ?MtpSets = null,
+    ck: ?ChunkPrefill = null,
     cur_bank: u32 = 0,
     mtp_pos: u32 = 0,
     mtp_accepted: u64 = 0,
@@ -1554,6 +1699,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_bf16_gemv_m2, 3, 20),
             spv(&spv_moe_combine_m2, 3, 12),
             spv(&spv_writeback_m2, 3, 16),
+            spv(&spv_copy_u32, 2, 12),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -1954,6 +2100,68 @@ pub const VkQwen4Engine = struct {
             };
         }
 
+        var ck: ?ChunkPrefill = null;
+        var ck_pinned: []bool = &.{};
+        const ck_tok = envPrefillChunk();
+        if (ck_tok > 0 and ec.slots < 256 + 64) {
+            std.debug.print("VK_PREFILL_CHUNK off: expert cache has {d} slots, needs >= 320\n", .{ec.slots});
+        } else if (ck_tok > 0) {
+            const ut: u32 = if (want_mtp) 2 else 1;
+            const units: u32 = @max(@as(u32, 1), ck_tok / ut);
+            const h_bytes: u32 = ut * W * 2;
+            const sz_mixed: u32 = ut * D * 2;
+            const sz_picks: u32 = if (want_mtp) 2 * PICKS_STRIDE_B else (TK + 1) * 4;
+            const sz_inj: u32 = if (want_mtp) 2 * INJ_STRIDE_B else S * 2;
+            const off_mixed: u32 = h_bytes;
+            const off_picks: u32 = off_mixed + sz_mixed;
+            const off_wts: u32 = off_picks + sz_picks;
+            const off_inj: u32 = off_wts + sz_picks;
+            const snap_stride: u32 = ((off_inj + sz_inj + 255) / 256) * 256;
+            const ple_bytes: u32 = ut * @as(u32, @intCast(mc.ple_dim)) * 2;
+            const ck_h = try VkBuf.alloc(vk, @as(usize, units) * h_bytes);
+            const ck_snap = try VkBuf.alloc(vk, @as(usize, units) * snap_stride);
+            const ck_ple = try VkBuf.alloc(vk, @as(usize, units) * ple_bytes);
+            const ck_umap = try VkBuf.alloc(vk, @as(usize, units) * 256);
+            const P = c.VK_PIPE_COPY_U32;
+            ck = .{
+                .max_tok = units * ut,
+                .unit_tok = ut,
+                .max_units = units,
+                .h_bytes = h_bytes,
+                .ple_bytes = ple_bytes,
+                .snap_stride = snap_stride,
+                .off_mixed = off_mixed,
+                .off_picks = off_picks,
+                .off_wts = off_wts,
+                .off_inj = off_inj,
+                .sz_mixed = sz_mixed,
+                .sz_picks = sz_picks,
+                .sz_inj = sz_inj,
+                .b_h = ck_h,
+                .b_snap = ck_snap,
+                .b_ple = ck_ple,
+                .b_umap = ck_umap,
+                .s_h_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_h.id, b_h.id }, 2),
+                .s_h_out = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_h.id, ck_h.id }, 2),
+                .s_ple_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_ple.id, b_ple_emb.id }, 2),
+                .s_snap_h = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_h.id, ck_snap.id }, 2),
+                .s_snap_mixed = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_mixed.id, ck_snap.id }, 2),
+                .s_snap_picks = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_picks.id, ck_snap.id }, 2),
+                .s_snap_wts = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_wts.id, ck_snap.id }, 2),
+                .s_snap_inj = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_inj.id, ck_snap.id }, 2),
+                .s_rest_h = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_snap.id, b_h.id }, 2),
+                .s_rest_mixed = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_snap.id, b_mixed.id }, 2),
+                .s_rest_picks = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_snap.id, b_picks.id }, 2),
+                .s_rest_wts = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_snap.id, b_wts.id }, 2),
+                .s_rest_inj = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_snap.id, b_inj.id }, 2),
+                .s_umap_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_umap.id, ec.b_union.id }, 2),
+                .pin_list = try a.alloc(i32, 256),
+                .n_uniq = try a.alloc(u32, units),
+            };
+            ck_pinned = try a.alloc(bool, ec.slots);
+            @memset(ck_pinned, false);
+        }
+
         var spec_topk: usize = 8;
         if (std.c.getenv("TF_VK_SPEC_TOPK")) |ep| spec_topk = @min(@as(usize, 12), std.fmt.parseInt(usize, std.mem.span(ep), 10) catch 8);
         var spec_max: usize = 2;
@@ -2008,6 +2216,7 @@ pub const VkQwen4Engine = struct {
             .p_hc_up_m2 = p_hc_up_m2,
             .pf_max = pf_max,
             .mtp = mtp_sets,
+            .ck = ck,
             .b_h = b_h,
             .b_picks = b_picks,
             .b_ple_emb = b_ple_emb,
@@ -2046,6 +2255,7 @@ pub const VkQwen4Engine = struct {
             .spec_max = spec_max,
             .spec_margin = spec_margin,
         };
+        eng.ec.pinned = ck_pinned;
         try eng.ec.startWorkers(a, dir, &eng.r);
         var rss_mb: usize = 0;
         var swap_mb: usize = 0;
@@ -2072,11 +2282,15 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
-        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} pf={d} chunks={d} evict={s}\n", .{ eng.mc.layers, eng.ec.slots, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, pf_max, eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru" });
+        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} pf={d} chunks={d} evict={s} prefill_chunk={d}\n", .{ eng.mc.layers, eng.ec.slots, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, pf_max, eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0 });
         return eng;
     }
 
     pub fn deinit(eng: *VkQwen4Engine) void {
+        if (eng.ck) |k| {
+            eng.a.free(k.pin_list);
+            eng.a.free(k.n_uniq);
+        }
         eng.ec.deinit(eng.a);
         eng.ple_policy.deinit();
         eng.r.close();
@@ -2177,6 +2391,47 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
     }
 
+    // Routed + shared expert MLP and the hidden writeback for one token (s_moe_* read b_picks/b_slot_map).
+    fn recordMoe(eng: *VkQwen4Engine, ls: LayerSets) void {
+        const pc_gus: PcMoeGus = .{ .slots = eng.TK, .n = eng.MI, .k = eng.D, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .up_w_off = eng.ec.gate_w, .up_s_off = eng.ec.gate_s, .half_slots = eng.ec.half_slots };
+        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_GATE_UP_SILU, eng.s_moe_gus, &pc_gus, @sizeOf(PcMoeGus), (eng.MI + 1) / 2, eng.TK, 1);
+        const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
+        c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_sh_gua, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
+        c.tf_vk_l0_barrier(eng.vk);
+        const pc_md2: PcMoe = .{ .slots = eng.TK, .n = eng.D, .k = eng.MI, .repeat = 1, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .w_off = eng.ec.gate_w + eng.ec.up_w, .s_off = eng.ec.gate_s + eng.ec.up_s, .half_slots = eng.ec.half_slots };
+        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_NVFP4, eng.s_moe_down, &pc_md2, @sizeOf(PcMoe), (eng.D + 3) / 4, eng.TK, 1);
+        const pc_sd: PcQ8 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S };
+        c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_sn, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
+        c.tf_vk_l0_barrier(eng.vk);
+        const pc_cb: PcComb = .{ .hidden = eng.D, .topk = eng.TK };
+        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE, eng.s_combine, &pc_cb, @sizeOf(PcComb), eng.D / 128, 1, 1);
+        const pc_wb: PcWb = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1 };
+        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK, eng.s_wb, &pc_wb, @sizeOf(PcWb), eng.D / 128, eng.S, 1);
+    }
+
+    // Same for a token pair (M2 kernels, expert union in ec.b_union).
+    fn recordMoeM2(eng: *VkQwen4Engine, ls: LayerSets, n_uniq: usize) void {
+        const pc_gus_m2: PcMoeGusM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.MI, .k = eng.D, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .up_w_off = eng.ec.gate_w, .up_s_off = eng.ec.gate_s, .half_slots = eng.ec.half_slots };
+        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_GATE_UP_SILU_M2, eng.s_moe_gus_m2, &pc_gus_m2, @sizeOf(PcMoeGusM2), (eng.MI + 7) / 8, @intCast(n_uniq), 1);
+        const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
+        if (eng.q4_mode) {
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_M2, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
+        } else {
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua_t1, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
+        }
+        c.tf_vk_l0_barrier(eng.vk);
+        const pc_md_m2: PcMoeM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.D, .k = eng.MI, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .w_off = eng.ec.gate_w + eng.ec.up_w, .s_off = eng.ec.gate_s + eng.ec.up_s, .half_slots = eng.ec.half_slots };
+        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_NVFP4_M2, eng.s_moe_down_m2, &pc_md_m2, @sizeOf(PcMoeM2), (eng.D + 15) / 16, @intCast(n_uniq), 1);
+        const pc_sd: PcQ8M2 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
+        c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), (eng.D + 15) / 16, 1, 1);
+        c.tf_vk_l0_barrier(eng.vk);
+        const pc_cb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
+        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE_M2, eng.s_combine_m2, &pc_cb, @sizeOf(PcCombM2), eng.D / 128, 2, 1);
+        const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
+    }
+
     pub fn step(eng: *VkQwen4Engine, tok: u32, want_logits: bool) !u32 {
         if (eng.has_mtp) {
             const res = try eng.stepPair(tok, tok, false, want_logits);
@@ -2243,20 +2498,7 @@ pub const VkQwen4Engine = struct {
             }
 
             if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
-            const pc_gus: PcMoeGus = .{ .slots = eng.TK, .n = eng.MI, .k = eng.D, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .up_w_off = eng.ec.gate_w, .up_s_off = eng.ec.gate_s, .half_slots = eng.ec.half_slots };
-            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_GATE_UP_SILU, eng.s_moe_gus, &pc_gus, @sizeOf(PcMoeGus), (eng.MI + 1) / 2, eng.TK, 1);
-            const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
-            c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_sh_gua, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-            c.tf_vk_l0_barrier(eng.vk);
-            const pc_md2: PcMoe = .{ .slots = eng.TK, .n = eng.D, .k = eng.MI, .repeat = 1, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .w_off = eng.ec.gate_w + eng.ec.up_w, .s_off = eng.ec.gate_s + eng.ec.up_s, .half_slots = eng.ec.half_slots };
-            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_NVFP4, eng.s_moe_down, &pc_md2, @sizeOf(PcMoe), (eng.D + 3) / 4, eng.TK, 1);
-            const pc_sd: PcQ8 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_sn, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
-            c.tf_vk_l0_barrier(eng.vk);
-            const pc_cb: PcComb = .{ .hidden = eng.D, .topk = eng.TK };
-            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE, eng.s_combine, &pc_cb, @sizeOf(PcComb), eng.D / 128, 1, 1);
-            const pc_wb: PcWb = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1 };
-            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK, eng.s_wb, &pc_wb, @sizeOf(PcWb), eng.D / 128, eng.S, 1);
+            eng.recordMoe(ls);
 
             if (L + 1 < eng.mc.layers) {
                 eng.recordFront(eng.layers[L + 1], step_spec);
@@ -2442,25 +2684,7 @@ pub const VkQwen4Engine = struct {
             const n_uniq = try eng.ec.demandUnionM2(&eng.r, L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
 
             if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
-            const pc_gus_m2: PcMoeGusM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.MI, .k = eng.D, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .up_w_off = eng.ec.gate_w, .up_s_off = eng.ec.gate_s, .half_slots = eng.ec.half_slots };
-            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_GATE_UP_SILU_M2, eng.s_moe_gus_m2, &pc_gus_m2, @sizeOf(PcMoeGusM2), (eng.MI + 7) / 8, @intCast(n_uniq), 1);
-            const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
-            if (eng.q4_mode) {
-                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_M2, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-            } else {
-                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua_t1, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-            }
-            c.tf_vk_l0_barrier(eng.vk);
-            const pc_md_m2: PcMoeM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.D, .k = eng.MI, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .w_off = eng.ec.gate_w + eng.ec.up_w, .s_off = eng.ec.gate_s + eng.ec.up_s, .half_slots = eng.ec.half_slots };
-            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_NVFP4_M2, eng.s_moe_down_m2, &pc_md_m2, @sizeOf(PcMoeM2), (eng.D + 15) / 16, @intCast(n_uniq), 1);
-            const pc_sd: PcQ8M2 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-            c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), (eng.D + 15) / 16, 1, 1);
-            c.tf_vk_l0_barrier(eng.vk);
-            const pc_cb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
-            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_MOE_COMBINE_M2, eng.s_combine_m2, &pc_cb, @sizeOf(PcCombM2), eng.D / 128, 2, 1);
-            const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
-            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
+            eng.recordMoeM2(ls, n_uniq);
 
             if (L + 1 < eng.mc.layers) {
                 eng.recordFrontM2(eng.layers[L + 1]);
@@ -2525,6 +2749,207 @@ pub const VkQwen4Engine = struct {
             if (force_accept == null) eng.mtp_rejected += 1;
         }
         return .{ .id0 = id0, .id1 = id1, .accepted = is_accept };
+    }
+
+    fn copyBytes(eng: *VkQwen4Engine, set: i32, src_off: usize, dst_off: usize, bytes: usize) void {
+        const pc: PcCopy = .{ .src_off = @intCast(src_off / 4), .dst_off = @intCast(dst_off / 4), .n = @intCast(bytes / 4) };
+        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_COPY_U32, set, &pc, @sizeOf(PcCopy), (pc.n + 255) / 256, 1, 1);
+    }
+
+    pub fn prefillChunkTokens(eng: *VkQwen4Engine) u32 {
+        return if (eng.ck) |k| k.max_tok else 0;
+    }
+
+    /// Layer-major prefill of `toks` (no logits). Leaves the engine exactly where the token-major loop
+    /// would: same KV / GDN / PLE state, pos, cur_bank and stepped ids; with the draft head loaded it also
+    /// runs the same mtpAbsorb calls (stream 0 with the pair's second token, stream 1 with the token after
+    /// the pair, `mtp_next` for the last pair). Every unit (pair with the draft head, token without) runs
+    /// the identical decode kernels with identical inputs, so results are bit-identical to stepPair/step;
+    /// only the expert reads change: per layer, the union of the chunk's picks is loaded once.
+    /// toks.len must be a multiple of the unit size and <= prefillChunkTokens().
+    pub fn prefillChunk(eng: *VkQwen4Engine, toks: []const u32, mtp_next: u32) !void {
+        const ck: *ChunkPrefill = if (eng.ck) |*k| k else return error.PrefillChunkOff;
+        if (toks.len == 0) return;
+        const ut: usize = ck.unit_tok;
+        if (toks.len % ut != 0 or toks.len > ck.max_tok) return error.BadPrefillChunk;
+        if (eng.pos + toks.len >= eng.MAX_CTX) return error.ContextOverflow;
+        const n_units = toks.len / ut;
+        const pos0 = eng.pos;
+        const bank0 = eng.cur_bank;
+        const D2: usize = @as(usize, eng.D) * 2;
+        const W2: usize = @as(usize, eng.W) * 2;
+        const ple_dim: usize = eng.mc.ple_dim;
+
+        // Host side, in token order: embeddings (replicated over the S streams) and PLE n-gram rows.
+        for (0..n_units) |u| {
+            for (0..ut) |j| {
+                const tok = toks[u * ut + j];
+                const dst = ck.b_h.ptr[u * ck.h_bytes + j * W2 ..][0..W2];
+                var emb: [4096]u8 = undefined;
+                const raw = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, tok) * D2, D2, emb[0..D2]);
+                for (0..eng.S) |s_idx| @memcpy(dst[s_idx * D2 ..][0..D2], raw);
+                if (eng.mc.ple[1]) {
+                    var ple_ids: [16]usize = undefined;
+                    try eng.ple_policy.step(&eng.ple_tail_toks, tok, &ple_ids);
+                    const head_w = ple_dim / ple_ids.len;
+                    const pbytes: []align(2) u8 = @alignCast(ck.b_ple.ptr[u * ck.ple_bytes + j * ple_dim * 2 ..][0 .. ple_dim * 2]);
+                    const pd = std.mem.bytesAsSlice(u16, pbytes);
+                    for (ple_ids, 0..) |pid, jj| {
+                        try lookupPleRow(&eng.r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, pd[jj * head_w ..][0..head_w], eng.ple_weight_scale);
+                    }
+                }
+            }
+        }
+
+        const saved_pf = eng.pf_max;
+        eng.pf_max = 0; // no next-layer prefetch inside a chunk (it only warms the cache)
+        defer eng.pf_max = saved_pf;
+        const vk = eng.vk;
+        const tk: usize = eng.TK;
+        const picks_tok_stride: usize = if (ut == 2) PICKS_STRIDE_B else 0;
+
+        for (0..eng.mc.layers) |L| {
+            const ls = eng.layers[L];
+
+            // Phase A: attention / GDN half of layer L for every unit, in order (the recurrent state, the
+            // KV cache and the conv banks advance unit by unit), then snapshot what the MLP half reads.
+            if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+            for (0..n_units) |u| {
+                eng.copyBytes(ck.s_h_in, u * ck.h_bytes, 0, ck.h_bytes);
+                if (ls.has_ple) eng.copyBytes(ck.s_ple_in, u * ck.ple_bytes, 0, ck.ple_bytes);
+                c.tf_vk_l0_barrier(vk);
+                eng.pos = @intCast(pos0 + u * ut);
+                if (ut == 2) {
+                    eng.cur_bank = bank0 ^ @as(u32, @intCast(u & 1));
+                    eng.recordFrontM2(ls);
+                } else {
+                    eng.recordFront(ls, false);
+                }
+                c.tf_vk_l0_barrier(vk);
+                const sb = u * ck.snap_stride;
+                eng.copyBytes(ck.s_snap_h, 0, sb, ck.h_bytes);
+                eng.copyBytes(ck.s_snap_mixed, 0, sb + ck.off_mixed, ck.sz_mixed);
+                eng.copyBytes(ck.s_snap_picks, 0, sb + ck.off_picks, ck.sz_picks);
+                eng.copyBytes(ck.s_snap_wts, 0, sb + ck.off_wts, ck.sz_picks);
+                eng.copyBytes(ck.s_snap_inj, 0, sb + ck.off_inj, ck.sz_inj);
+                c.tf_vk_l0_barrier(vk);
+            }
+            if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+
+            // Phase B: union of the chunk's routed experts for layer L, loaded once and pinned.
+            var counts: [256]u16 = @splat(0);
+            var order: [256]u32 = undefined;
+            var n_u: usize = 0;
+            for (0..n_units) |u| {
+                for (0..ut) |j| {
+                    const pb: []align(4) u8 = @alignCast(ck.b_snap.ptr[u * ck.snap_stride + ck.off_picks + j * picks_tok_stride ..][0 .. tk * 4]);
+                    for (std.mem.bytesAsSlice(u32, pb)) |e| {
+                        if (e >= 256) return error.BadExpertPick;
+                        if (counts[e] == 0) {
+                            order[n_u] = e;
+                            n_u += 1;
+                        }
+                        counts[e] += 1;
+                    }
+                }
+            }
+            const misses0 = eng.ec.misses;
+            const n_pin = try eng.ec.demandChunk(&eng.r, L, order[0..n_u], &counts, ck.pin_list);
+            defer eng.ec.unpin(ck.pin_list[0..n_pin]);
+            ck.flash_loads += eng.ec.misses - misses0;
+            const k2s = eng.ec.key_to_slot[L * 256 ..][0..256];
+            if (ut == 2) {
+                // Per pair: the same unique-expert table demandUnionM2 builds (tok0 picks in order, then
+                // tok1's new ones), staged per unit and copied into ec.b_union before its MoE.
+                for (0..n_units) |u| {
+                    const base = ck.b_snap.ptr[u * ck.snap_stride + ck.off_picks ..];
+                    const p0 = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(base[0 .. tk * 4])));
+                    const p1 = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(base[PICKS_STRIDE_B..][0 .. tk * 4])));
+                    var ue: [16]u32 = undefined;
+                    var us0: [16]u32 = @splat(0xffffffff);
+                    var us1: [16]u32 = @splat(0xffffffff);
+                    var nu: usize = 0;
+                    for (p0, 0..) |eid, si| {
+                        ue[nu] = eid;
+                        us0[nu] = @intCast(si);
+                        nu += 1;
+                    }
+                    for (p1, 0..) |eid, si| {
+                        var found = false;
+                        for (ue[0..nu], 0..) |x, ui| {
+                            if (x == eid) {
+                                us1[ui] = @intCast(si);
+                                found = true;
+                                break;
+                            }
+                        }
+                        if (!found) {
+                            ue[nu] = eid;
+                            us1[nu] = @intCast(si);
+                            nu += 1;
+                        }
+                    }
+                    const um = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(ck.b_umap.ptr[u * 256 ..][0..256])));
+                    for (0..nu) |i| {
+                        const sl = k2s[ue[i]];
+                        if (sl < 0) return error.ExpertNotResident;
+                        um[i * 4 + 0] = @intCast(sl);
+                        um[i * 4 + 1] = us0[i];
+                        um[i * 4 + 2] = us1[i];
+                        um[i * 4 + 3] = 0;
+                    }
+                    ck.n_uniq[u] = @intCast(nu);
+                }
+            } else {
+                // Single-token kernels look experts up by id, so one map covers the whole chunk.
+                const smap = eng.ec.b_slot_map.asU32();
+                for (order[0..n_u]) |e| {
+                    const sl = k2s[e];
+                    if (sl < 0) return error.ExpertNotResident;
+                    smap[e] = @intCast(sl);
+                }
+            }
+
+            // Phase C: MLP half of layer L for every unit from its snapshot; the new hidden goes back.
+            if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+            for (0..n_units) |u| {
+                const sb = u * ck.snap_stride;
+                eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
+                eng.copyBytes(ck.s_rest_mixed, sb + ck.off_mixed, 0, ck.sz_mixed);
+                eng.copyBytes(ck.s_rest_wts, sb + ck.off_wts, 0, ck.sz_picks);
+                eng.copyBytes(ck.s_rest_inj, sb + ck.off_inj, 0, ck.sz_inj);
+                if (ut == 2) {
+                    eng.copyBytes(ck.s_umap_in, u * 256, 0, 256);
+                } else {
+                    eng.copyBytes(ck.s_rest_picks, sb + ck.off_picks, 0, ck.sz_picks);
+                }
+                c.tf_vk_l0_barrier(vk);
+                if (ut == 2) eng.recordMoeM2(ls, ck.n_uniq[u]) else eng.recordMoe(ls);
+                eng.copyBytes(ck.s_h_out, 0, u * ck.h_bytes, ck.h_bytes);
+                c.tf_vk_l0_barrier(vk);
+            }
+            if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+        }
+
+        eng.pos = @intCast(pos0 + toks.len);
+        if (ut == 2) eng.cur_bank = bank0 ^ @as(u32, @intCast(n_units & 1));
+        for (toks, 0..) |t, k| {
+            const p = pos0 + k;
+            if (p < eng.stepped_ids.len) {
+                eng.stepped_ids[p] = t;
+                eng.stepped_len = @intCast(p + 1);
+            }
+        }
+
+        if (ut == 2 and eng.mtp != null) {
+            for (0..n_units) |u| {
+                @memcpy(eng.b_h.ptr[0..ck.h_bytes], ck.b_h.ptr[u * ck.h_bytes ..][0..ck.h_bytes]);
+                try eng.mtpAbsorb(0, toks[2 * u + 1]);
+                try eng.mtpAbsorb(1, if (2 * u + 2 < toks.len) toks[2 * u + 2] else mtp_next);
+            }
+        } else if (ut == 1) {
+            @memcpy(eng.b_h.ptr[0..ck.h_bytes], ck.b_h.ptr[(n_units - 1) * ck.h_bytes ..][0..ck.h_bytes]);
+        }
     }
 
     pub fn mtpSaveLastStreams(eng: *VkQwen4Engine, stream_idx: u32) void {
