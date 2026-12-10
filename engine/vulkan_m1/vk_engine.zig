@@ -1557,7 +1557,7 @@ const ChunkPrefill = struct {
     s_hmx_inj_in: i32 = -1,
 };
 
-fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool) usize {
+fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: bool) usize {
     if (std.c.getenv("TF_VK_CACHE_MB")) |env| {
         if (std.fmt.parseInt(usize, std.mem.span(env), 10)) |v| return @max(@as(usize, 256), @min(v, 4608)) else |_| {}
     }
@@ -1586,7 +1586,8 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool) usize {
     if (avail_mb > 0) {
         // With Q4_ALL dense (~1.1 GB) + 2048-ctx KV (~180 MB) + tokenizer (~80 MB), 12 GB Fold8 & 16 GB S26 Ultra fit 4608 MB (2720 slots) cleanly.
         const cap: usize = if (total_mb >= 13500) 4608 else if (q4_mode) 4608 else 2560;
-        const reserve: usize = if (q4_mode) 1200 else 2500;
+        const hmx_res: usize = if (hmx_prefill) 900 else 0;
+        const reserve: usize = (if (q4_mode) @as(usize, 1200) else 2500) + hmx_res;
         if (avail_mb <= reserve + 512) return 512;
         return @min(cap, avail_mb - reserve);
     }
@@ -1785,7 +1786,7 @@ pub const VkQwen4Engine = struct {
         var pf_max: usize = 2;
         if (std.c.getenv("TF_VK_PF_MAX")) |ep| pf_max = @min(@as(usize, 8), std.fmt.parseInt(usize, std.mem.span(ep), 10) catch 2);
 
-        const cache_mb = pickSafeCacheMb(io, a, q4_mode);
+        const cache_mb = pickSafeCacheMb(io, a, q4_mode, envHmxPrefill() and envPrefillChunk() > 0);
         const D: u32 = @intCast(mc.hidden);
         const S: u32 = @intCast(mc.streams);
         const W: u32 = D * S;
@@ -2923,7 +2924,7 @@ pub const VkQwen4Engine = struct {
 
             // Phase A: attention / GDN half of layer L for every unit, in order (the recurrent state, the
             // KV cache and the conv banks advance unit by unit), then snapshot what the MLP half reads.
-            if (eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 2) {
+            if (eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 32) {
                 const n_tok: u32 = @intCast(n_units * 2);
                 // A1 (GPU): PLE + Attn HC mix -> b_hmx_mixed[n_tok, D]
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
