@@ -25,7 +25,11 @@ layout(push_constant) uniform PC {
     uint half_slots;
 } pc;
 
-const float Q2_LUT[4] = float[4](1.0772, 3.9342, -1.0772, -3.9342);
+// Bit-exact branchless Q2 decode: {+1.0772, +3.9342, -1.0772, -3.9342}.
+float q2_val(uint b2) {
+    uint mag = ((b2 & 1u) != 0u) ? 0x407bc9efu : 0x3f89e1b1u;
+    return uintBitsToFloat(mag ^ ((b2 & 2u) << 30u));
+}
 
 float fp8_e4m3_pos(uint8_t code) {
     uint c = uint(code);
@@ -44,14 +48,14 @@ float xor_reduce16(float v) {
 
 float dot8_q2(uint w, float a0, float a1, float a2, float a3,
                       float a4, float a5, float a6, float a7) {
-    float s = Q2_LUT[w & 3u] * a0;
-    s = fma(Q2_LUT[(w >> 2u) & 3u], a1, s);
-    s = fma(Q2_LUT[(w >> 4u) & 3u], a2, s);
-    s = fma(Q2_LUT[(w >> 6u) & 3u], a3, s);
-    s = fma(Q2_LUT[(w >> 8u) & 3u], a4, s);
-    s = fma(Q2_LUT[(w >> 10u) & 3u], a5, s);
-    s = fma(Q2_LUT[(w >> 12u) & 3u], a6, s);
-    s = fma(Q2_LUT[(w >> 14u) & 3u], a7, s);
+    float s = q2_val(w) * a0;
+    s = fma(q2_val(w >> 2u), a1, s);
+    s = fma(q2_val(w >> 4u), a2, s);
+    s = fma(q2_val(w >> 6u), a3, s);
+    s = fma(q2_val(w >> 8u), a4, s);
+    s = fma(q2_val(w >> 10u), a5, s);
+    s = fma(q2_val(w >> 12u), a6, s);
+    s = fma(q2_val(w >> 14u), a7, s);
     return s;
 }
 
