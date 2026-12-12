@@ -56,6 +56,11 @@ const c = struct {
     pub const VK_PIPE_MOE_DOWN_MB: u32 = 46;
     pub const VK_PIPE_QSA_PREP_MB: u32 = 47;
     pub const VK_PIPE_QSA_ATTN_MB: u32 = 48;
+    pub const VK_PIPE_Q4_GEMV_SN_MB: u32 = 49;
+    pub const VK_PIPE_BF16_GEMV_MB: u32 = 50;
+    pub const VK_PIPE_HC_UP_MIX_Q4_MB: u32 = 51;
+    pub const VK_PIPE_ROUTER_LOGITS_MB: u32 = 52;
+    pub const VK_PIPE_ROUTE_TOPK_MB: u32 = 53;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -142,6 +147,11 @@ const spv_moe_gate_up_silu_q2_mb align(4) = @embedFile("shaders/spv/moe_gate_up_
 const spv_moe_q2_down_mb align(4) = @embedFile("shaders/spv/moe_q2_down_mb.spv").*;
 const spv_qsa_prep_mb align(4) = @embedFile("shaders/spv/qsa_prep_mb.spv").*;
 const spv_qsa_attn_mb align(4) = @embedFile("shaders/spv/qsa_attn_mb.spv").*;
+const spv_q4_gemv_sn_mb align(4) = @embedFile("shaders/spv/q4_gemv_sn_mb.spv").*;
+const spv_bf16_gemv_mb align(4) = @embedFile("shaders/spv/bf16_gemv_mb.spv").*;
+const spv_hc_up_mix_q4_mb align(4) = @embedFile("shaders/spv/hc_up_mix_q4_mb.spv").*;
+const spv_router_logits_mb align(4) = @embedFile("shaders/spv/router_logits_mb.spv").*;
+const spv_route_topk_mb align(4) = @embedFile("shaders/spv/route_topk_mb.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -1426,6 +1436,15 @@ const LayerSets = struct {
     b_kn_id: i32 = -1,
     s_qsa_prep_mb: i32 = -1,
     s_qsa_attn_mb: i32 = -1,
+    s_attn_norm_mb: i32 = -1,
+    s_attn_down_mb: i32 = -1,
+    s_attn_inj_mb: i32 = -1,
+    s_attn_up_mb: i32 = -1,
+    s_mlp_wbnorm_mb: i32 = -1,
+    s_mlp_down_mb: i32 = -1,
+    s_mlp_inj_mb: i32 = -1,
+    s_mlp_up_mb: i32 = -1,
+    s_router_logits_mb: i32 = -1,
 };
 
 const MtpSets = struct {
@@ -1491,6 +1510,11 @@ const PcMoeGusMb = extern struct { n_tiles: u32, n: u32, k: u32, w_stride: u32, 
 const PcMoeDownMb = extern struct { n_tiles: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32 };
 const PcQsaPrepMb = extern struct { nq: u32, nkv: u32, hd: u32, rd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, eps: f32, log2base: f32 };
 const PcQsaAttnMb = extern struct { nq: u32, nkv: u32, hd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, scale: f32, _pad: u32 = 0 };
+const PcQ4SnMb = extern struct { n: u32, k: u32, out_off: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32 };
+const PcBf16Mb = extern struct { n: u32, k: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32 };
+const PcUpMixMb = extern struct { hidden: u32, streams: u32, k: u32, n_tok: u32 };
+const PcRouterLogitsMb = extern struct { k: u32, experts: u32, out_stride: u32, n_tok: u32 };
+const PcRouteTopkMb = extern struct { experts: u32, topk: u32, log_stride: u32, pick_stride: u32, n_tok: u32 };
 const PcRouterLogitsM2 = extern struct { k: u32, experts: u32, out_stride: u32 };
 const PcWbNormM2 = extern struct { hidden: u32, streams: u32, do_wb: u32, round_hf: u32, eps: f32, inj_stride: u32 };
 const PcBf16M2 = extern struct { n: u32, k: u32, act: u32, streams: u32, y_stride: u32 };
@@ -1536,6 +1560,20 @@ pub fn envPrefillMoeMb() bool {
 /// Controlled by TF_VK_PREFILL_QSA_MB=1 (or TF_VK_PREFILL_MB=1 unless TF_VK_PREFILL_QSA_MB=0).
 pub fn envPrefillQsaMb() bool {
     if (std.c.getenv("TF_VK_PREFILL_QSA_MB")) |ep| {
+        const s = std.mem.span(ep);
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+    }
+    if (std.c.getenv("TF_VK_PREFILL_MB")) |ep| {
+        const s = std.mem.span(ep);
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+    }
+    return false;
+}
+
+/// Enable batched A1/A5 HC + router kernels in HMX chunked prefill.
+/// Controlled by TF_VK_PREFILL_HC_MB=1 (or TF_VK_PREFILL_MB=1 unless TF_VK_PREFILL_HC_MB=0).
+pub fn envPrefillHcMb() bool {
+    if (std.c.getenv("TF_VK_PREFILL_HC_MB")) |ep| {
         const s = std.mem.span(ep);
         return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
     }
@@ -1614,6 +1652,16 @@ const ChunkPrefill = struct {
     // Optional batched QSA prefill (TF_VK_PREFILL_QSA_MB=1 / TF_VK_PREFILL_MB=1).
     qsa_mb_on: bool = false,
     b_qsa_q_mb: VkBuf = undefined,
+    // Optional batched A1/A5 HC + router prefill (TF_VK_PREFILL_HC_MB=1 / TF_VK_PREFILL_MB=1).
+    hc_mb_on: bool = false,
+    b_hc_normed: VkBuf = undefined,
+    b_hc_low: VkBuf = undefined,
+    b_mlp_mixed_mb: VkBuf = undefined,
+    b_mlp_inj_mb: VkBuf = undefined,
+    b_rlog_mb: VkBuf = undefined,
+    b_picks_mb: VkBuf = undefined,
+    b_wts_mb: VkBuf = undefined,
+    s_route_topk_mb: i32 = -1,
 };
 
 fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: bool) usize {
@@ -1810,6 +1858,11 @@ pub const VkQwen4Engine = struct {
             spv(&spv_moe_q2_down_mb, 8, 32),
             spv(&spv_qsa_prep_mb, 6, 36),
             spv(&spv_qsa_attn_mb, 5, 32),
+            spv(&spv_q4_gemv_sn_mb, 5, 28),
+            spv(&spv_bf16_gemv_mb, 3, 24),
+            spv(&spv_hc_up_mix_q4_mb, 6, 16),
+            spv(&spv_router_logits_mb, 4, 16),
+            spv(&spv_route_topk_mb, 3, 20),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -1919,6 +1972,22 @@ pub const VkQwen4Engine = struct {
         const b_pf_wts = try VkBuf.alloc(vk, if (want_mtp) 2 * PICKS_STRIDE_B else (TK + 1) * 4);
         var wr_ids: [40]i32 = @splat(-1);
         var wg_ids: [40]i32 = @splat(-1);
+        var an_ids: [40]i32 = @splat(-1);
+        var ad_w_ids: [40]i32 = @splat(-1);
+        var ad_s_ids: [40]i32 = @splat(-1);
+        var ad_b_ids: [40]i32 = @splat(-1);
+        var ai_ids: [40]i32 = @splat(-1);
+        var au_w_ids: [40]i32 = @splat(-1);
+        var au_s_ids: [40]i32 = @splat(-1);
+        var au_b_ids: [40]i32 = @splat(-1);
+        var mn_ids: [40]i32 = @splat(-1);
+        var md_w_ids: [40]i32 = @splat(-1);
+        var md_s_ids: [40]i32 = @splat(-1);
+        var md_b_ids: [40]i32 = @splat(-1);
+        var mi_ids: [40]i32 = @splat(-1);
+        var mu_w_ids: [40]i32 = @splat(-1);
+        var mu_s_ids: [40]i32 = @splat(-1);
+        var mu_b_ids: [40]i32 = @splat(-1);
         const b_moe_act = try VkBuf.alloc(vk, m2_mult * TK * MI * 2);
         const b_moe_ys = try VkBuf.alloc(vk, m2_mult * TK * D * 2);
         const b_sh_act = try VkBuf.alloc(vk, m2_mult * MI * 2);
@@ -1970,6 +2039,10 @@ pub const VkQwen4Engine = struct {
             const ad = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.input_mix_weight_down.weight", .{L}), LR, W, load_scratch, q4_mode);
             const au = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.input_mix_weight_up.weight", .{L}), W, LR, load_scratch, q4_mode);
             const ai = try loadBf16(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.block_inject_weight.weight", .{L}), S * W, load_scratch);
+            an_ids[L] = an.id;
+            ad_w_ids[L] = ad.w.id; ad_s_ids[L] = ad.s.id; ad_b_ids[L] = ad.b.id;
+            ai_ids[L] = ai.id;
+            au_w_ids[L] = au.w.id; au_s_ids[L] = au.s.id; au_b_ids[L] = au.b.id;
             ls.s_attn_norm = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_HC_WB_NORM_M2 else c.VK_PIPE_HC_WB_NORM, &[_]i32{ b_h.id, b_branch.id, b_inj.id, an.id, b_normed.id }, 5);
             ls.s_attn_down = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, &[_]i32{ b_normed.id, ad.w.id, ad.s.id, ad.b.id, b_low.id }, 5);
             ls.s_attn_inj = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_BF16_GEMV_M2 else c.VK_PIPE_BF16_GEMV, &[_]i32{ b_normed.id, ai.id, b_inj.id }, 3);
@@ -2069,6 +2142,10 @@ pub const VkQwen4Engine = struct {
             ls.s_router_logits = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_ROUTER_LOGITS_M2 else c.VK_PIPE_ROUTER_LOGITS, &[_]i32{ b_mixed.id, wr.id, wg.id, b_rlog.id }, 4);
             wr_ids[L] = wr.id;
             wg_ids[L] = wg.id;
+            mn_ids[L] = mn.id;
+            md_w_ids[L] = md.w.id; md_s_ids[L] = md.s.id; md_b_ids[L] = md.b.id;
+            mi_ids[L] = mi.id;
+            mu_w_ids[L] = mu.w.id; mu_s_ids[L] = mu.s.id; mu_b_ids[L] = mu.b.id;
             ls.s_sh_gua = c.tf_vk_l0_make_set(vk, if (want_mtp) p_sh_gua_m2 else p_sh_gua, &[_]i32{ b_mixed.id, sg.w.id, sg.s.id, sg.b.id, su.w.id, su.s.id, su.b.id, b_sh_act.id }, 8);
             ls.s_sh_down = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, &[_]i32{ b_sh_act.id, sd.w.id, sd.s.id, sd.b.id, b_mlp_out.id }, 5);
             if (want_mtp) {
@@ -2324,6 +2401,36 @@ pub const VkQwen4Engine = struct {
                         }
                     }
                     std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (4-tok KV-reuse + subgroupAdd)\n", .{max_t});
+                }
+                if (q4_mode and envPrefillHcMb()) {
+                    const b_hcn = try VkBuf.alloc(vk, max_t * W * 2);
+                    const b_hcl = try VkBuf.alloc(vk, max_t * LR * 2);
+                    const b_mmx = try VkBuf.alloc(vk, max_t * D * 2);
+                    const b_minj = try VkBuf.alloc(vk, max_t * INJ_STRIDE_B);
+                    const b_mrl = try VkBuf.alloc(vk, max_t * RLOG_STRIDE_B);
+                    const b_mpk = try VkBuf.alloc(vk, max_t * PICKS_STRIDE_B);
+                    const b_mwt = try VkBuf.alloc(vk, max_t * PICKS_STRIDE_B);
+                    ck.?.hc_mb_on = true;
+                    ck.?.b_hc_normed = b_hcn;
+                    ck.?.b_hc_low = b_hcl;
+                    ck.?.b_mlp_mixed_mb = b_mmx;
+                    ck.?.b_mlp_inj_mb = b_minj;
+                    ck.?.b_rlog_mb = b_mrl;
+                    ck.?.b_picks_mb = b_mpk;
+                    ck.?.b_wts_mb = b_mwt;
+                    ck.?.s_route_topk_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTE_TOPK_MB, &[_]i32{ b_mrl.id, b_mpk.id, b_mwt.id }, 3);
+                    for (0..mc.layers) |Li| {
+                        layers[Li].s_attn_norm_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_WB_NORM_M2, &[_]i32{ ck_h.id, b_hb.id, b_hi.id, an_ids[Li], b_hcn.id }, 5);
+                        layers[Li].s_attn_down_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hcn.id, ad_w_ids[Li], ad_s_ids[Li], ad_b_ids[Li], b_hcl.id }, 5);
+                        layers[Li].s_attn_inj_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_BF16_GEMV_MB, &[_]i32{ b_hcn.id, ai_ids[Li], b_hi.id }, 3);
+                        layers[Li].s_attn_up_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, &[_]i32{ b_hcl.id, au_w_ids[Li], au_s_ids[Li], au_b_ids[Li], b_hcn.id, b_hm.id }, 6);
+                        layers[Li].s_mlp_wbnorm_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_WB_NORM_M2, &[_]i32{ ck_h.id, b_hb.id, b_hi.id, mn_ids[Li], b_hcn.id }, 5);
+                        layers[Li].s_mlp_down_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hcn.id, md_w_ids[Li], md_s_ids[Li], md_b_ids[Li], b_hcl.id }, 5);
+                        layers[Li].s_mlp_inj_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_BF16_GEMV_MB, &[_]i32{ b_hcn.id, mi_ids[Li], b_minj.id }, 3);
+                        layers[Li].s_mlp_up_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, &[_]i32{ b_hcl.id, mu_w_ids[Li], mu_s_ids[Li], mu_b_ids[Li], b_hcn.id, b_mmx.id }, 6);
+                        layers[Li].s_router_logits_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTER_LOGITS_MB, &[_]i32{ b_mmx.id, wr_ids[Li], wg_ids[Li], b_mrl.id }, 4);
+                    }
+                    std.debug.print("VK_PREFILL_HC_MB on: max_tok={d} (batched A1/A5 HC + router)\n", .{max_t});
                 }
             }
             if (exp_bits == 2 and envPrefillMoeMb()) {
@@ -3057,38 +3164,50 @@ pub const VkQwen4Engine = struct {
                 const n_tok: u32 = @intCast(n_units * 2);
                 // A1 (GPU): PLE + Attn HC mix -> b_hmx_mixed[n_tok, D]
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
-                for (0..n_units) |u| {
-                    eng.copyBytes(ck.s_h_in, u * ck.h_bytes, 0, ck.h_bytes);
-                    if (ls.has_ple) eng.copyBytes(ck.s_ple_in, u * ck.ple_bytes, 0, ck.ple_bytes);
-                    c.tf_vk_l0_barrier(vk);
-                    eng.cur_bank = bank0 ^ @as(u32, @intCast(u & 1));
-                    if (ls.has_ple) {
-                        const pc_pk: PcQ8M2 = .{ .n = eng.W, .k = @intCast(eng.mc.ple_dim), .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
-                        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_ple_key, &pc_pk, @sizeOf(PcQ8M2), (eng.W + 15) / 16, 1, 1);
-                        const pc_pv: PcQ8M2 = .{ .n = eng.D, .k = @intCast(eng.mc.ple_dim), .out_off = eng.W, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
-                        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_ple_val, &pc_pv, @sizeOf(PcQ8M2), (eng.D + 15) / 16, 1, 1);
-                        c.tf_vk_l0_barrier(vk);
-                        const pc_pg: PcPleGate = .{ .hidden = eng.D, .streams = eng.S, .eps = eng.mc.eps };
-                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_PLE_GATE, ls.s_ple_gate, &pc_pg, @sizeOf(PcPleGate), eng.S, 1, 1);
-                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_PLE_GATE, ls.s_ple_gate_t1, &pc_pg, @sizeOf(PcPleGate), eng.S, 1, 1);
-                        c.tf_vk_l0_barrier(vk);
-                        const pc_pc: PcPleConvM2 = .{ .wide = eng.W, .taps = @intCast(eng.mc.ple_conv), .dil = @intCast(eng.mc.ngram), .cur_bank = eng.cur_bank };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_PLE_CONV_M2, ls.s_ple_conv, &pc_pc, @sizeOf(PcPleConvM2), (eng.W + 255) / 256, 1, 1);
-                    }
+                if (!ls.has_ple and ck.hc_mb_on) {
                     const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_attn_norm, &pc_an, @sizeOf(PcWbNormM2), eng.S, 2, 1);
-                    const pc_ad: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
-                    c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_attn_down, &pc_ad, @sizeOf(PcQ8M2), (eng.LR + 3) / 4, 1, 1);
-                    const pc_ai: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
-                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_attn_inj, &pc_ai, @sizeOf(PcBf16M2), eng.S, 1, 1);
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_attn_norm_mb, &pc_an, @sizeOf(PcWbNormM2), eng.S, n_tok, 1);
+                    const pc_ad: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_attn_down_mb, &pc_ad, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, (n_tok + 3) / 4, 1);
+                    const pc_ai: PcBf16Mb = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_MB, ls.s_attn_inj_mb, &pc_ai, @sizeOf(PcBf16Mb), eng.S, (n_tok + 3) / 4, 1);
                     c.tf_vk_l0_barrier(vk);
-                    const pc_au: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls.s_attn_up, &pc_au, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-                    c.tf_vk_l0_barrier(vk);
-                    eng.copyBytes(ck.s_snap_h, 0, u * ck.snap_stride, ck.h_bytes);
-                    eng.copyBytes(ck.s_hmx_inj_out, 0, u * ck.sz_inj, ck.sz_inj);
-                    eng.copyBytes(ck.s_hmx_mixed_out, 0, u * ck.sz_mixed, ck.sz_mixed);
-                    c.tf_vk_l0_barrier(vk);
+                    const pc_au: PcUpMixMb = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, ls.s_attn_up_mb, &pc_au, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, (n_tok + 1) / 2, 1);
+                } else {
+                    for (0..n_units) |u| {
+                        eng.copyBytes(ck.s_h_in, u * ck.h_bytes, 0, ck.h_bytes);
+                        if (ls.has_ple) eng.copyBytes(ck.s_ple_in, u * ck.ple_bytes, 0, ck.ple_bytes);
+                        c.tf_vk_l0_barrier(vk);
+                        eng.cur_bank = bank0 ^ @as(u32, @intCast(u & 1));
+                        if (ls.has_ple) {
+                            const pc_pk: PcQ8M2 = .{ .n = eng.W, .k = @intCast(eng.mc.ple_dim), .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
+                            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_ple_key, &pc_pk, @sizeOf(PcQ8M2), (eng.W + 15) / 16, 1, 1);
+                            const pc_pv: PcQ8M2 = .{ .n = eng.D, .k = @intCast(eng.mc.ple_dim), .out_off = eng.W, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
+                            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_ple_val, &pc_pv, @sizeOf(PcQ8M2), (eng.D + 15) / 16, 1, 1);
+                            c.tf_vk_l0_barrier(vk);
+                            const pc_pg: PcPleGate = .{ .hidden = eng.D, .streams = eng.S, .eps = eng.mc.eps };
+                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_PLE_GATE, ls.s_ple_gate, &pc_pg, @sizeOf(PcPleGate), eng.S, 1, 1);
+                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_PLE_GATE, ls.s_ple_gate_t1, &pc_pg, @sizeOf(PcPleGate), eng.S, 1, 1);
+                            c.tf_vk_l0_barrier(vk);
+                            const pc_pc: PcPleConvM2 = .{ .wide = eng.W, .taps = @intCast(eng.mc.ple_conv), .dil = @intCast(eng.mc.ngram), .cur_bank = eng.cur_bank };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_PLE_CONV_M2, ls.s_ple_conv, &pc_pc, @sizeOf(PcPleConvM2), (eng.W + 255) / 256, 1, 1);
+                        }
+                        const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_attn_norm, &pc_an, @sizeOf(PcWbNormM2), eng.S, 2, 1);
+                        const pc_ad: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
+                        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_attn_down, &pc_ad, @sizeOf(PcQ8M2), (eng.LR + 3) / 4, 1, 1);
+                        const pc_ai: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_attn_inj, &pc_ai, @sizeOf(PcBf16M2), eng.S, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_au: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls.s_attn_up, &pc_au, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        eng.copyBytes(ck.s_snap_h, 0, u * ck.snap_stride, ck.h_bytes);
+                        eng.copyBytes(ck.s_hmx_inj_out, 0, u * ck.sz_inj, ck.sz_inj);
+                        eng.copyBytes(ck.s_hmx_mixed_out, 0, u * ck.sz_mixed, ck.sz_mixed);
+                        c.tf_vk_l0_barrier(vk);
+                    }
                 }
                 if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
                 const tp1: u64 = if (do_prof) nowNs() else 0;
@@ -3186,37 +3305,64 @@ pub const VkQwen4Engine = struct {
                 const tp4: u64 = if (do_prof) nowNs() else 0;
                 t_a4_ns += tp4 - tp3;
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
-                for (0..n_units) |u| {
-                    const sb = u * ck.snap_stride;
-                    eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
-                    eng.copyBytes(ck.s_hmx_inj_in, u * ck.sz_inj, 0, ck.sz_inj);
-                    eng.copyBytes(ck.s_hmx_branch_in, u * ck.sz_mixed, 0, ck.sz_mixed);
-                    c.tf_vk_l0_barrier(vk);
+                if (!ls.has_ple and ck.hc_mb_on) {
                     const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm, &pc_mn, @sizeOf(PcWbNormM2), eng.S, 2, 1);
-                    const pc_md: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
-                    c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_mlp_down, &pc_md, @sizeOf(PcQ8M2), (eng.LR + 3) / 4, 1, 1);
-                    const pc_mi: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
-                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_mlp_inj, &pc_mi, @sizeOf(PcBf16M2), eng.S, 1, 1);
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm_mb, &pc_mn, @sizeOf(PcWbNormM2), eng.S, n_tok, 1);
+                    const pc_md: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_mlp_down_mb, &pc_md, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, (n_tok + 3) / 4, 1);
+                    const pc_mi: PcBf16Mb = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_MB, ls.s_mlp_inj_mb, &pc_mi, @sizeOf(PcBf16Mb), eng.S, (n_tok + 3) / 4, 1);
                     c.tf_vk_l0_barrier(vk);
-                    const pc_mu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-                    const pc_rl_m2: PcRouterLogitsM2 = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4 };
+                    const pc_mu: PcUpMixMb = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, ls.s_mlp_up_mb, &pc_mu, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, (n_tok + 1) / 2, 1);
+                    const pc_rl_mb: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = n_tok };
                     const r_wg: u32 = (eng.NE + 2) / 2;
-                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls.s_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), r_wg, 1, 1);
-                    c.tf_vk_l0_barrier(vk);
-                    const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK };
-                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
-                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk_t1, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
-                    c.tf_vk_l0_barrier(vk);
-                    eng.copyBytes(ck.s_snap_h, 0, sb, ck.h_bytes);
-                    eng.copyBytes(ck.s_snap_mixed, 0, sb + ck.off_mixed, ck.sz_mixed);
-                    eng.copyBytes(ck.s_snap_picks, 0, sb + ck.off_picks, ck.sz_picks);
-                    eng.copyBytes(ck.s_snap_wts, 0, sb + ck.off_wts, ck.sz_picks);
-                    eng.copyBytes(ck.s_snap_inj, 0, sb + ck.off_inj, ck.sz_inj);
-                    c.tf_vk_l0_barrier(vk);
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (n_tok + 3) / 4, 1);
+                    const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, ck.s_route_topk_mb, &pc_tk_mb, @sizeOf(PcRouteTopkMb), n_tok, 1, 1);
+                } else {
+                    for (0..n_units) |u| {
+                        const sb = u * ck.snap_stride;
+                        eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
+                        eng.copyBytes(ck.s_hmx_inj_in, u * ck.sz_inj, 0, ck.sz_inj);
+                        eng.copyBytes(ck.s_hmx_branch_in, u * ck.sz_mixed, 0, ck.sz_mixed);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm, &pc_mn, @sizeOf(PcWbNormM2), eng.S, 2, 1);
+                        const pc_md: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
+                        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_mlp_down, &pc_md, @sizeOf(PcQ8M2), (eng.LR + 3) / 4, 1, 1);
+                        const pc_mi: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_mlp_inj, &pc_mi, @sizeOf(PcBf16M2), eng.S, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_mu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+                        const pc_rl_m2: PcRouterLogitsM2 = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4 };
+                        const r_wg: u32 = (eng.NE + 2) / 2;
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls.s_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), r_wg, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk_t1, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        eng.copyBytes(ck.s_snap_h, 0, sb, ck.h_bytes);
+                        eng.copyBytes(ck.s_snap_mixed, 0, sb + ck.off_mixed, ck.sz_mixed);
+                        eng.copyBytes(ck.s_snap_picks, 0, sb + ck.off_picks, ck.sz_picks);
+                        eng.copyBytes(ck.s_snap_wts, 0, sb + ck.off_wts, ck.sz_picks);
+                        eng.copyBytes(ck.s_snap_inj, 0, sb + ck.off_inj, ck.sz_inj);
+                        c.tf_vk_l0_barrier(vk);
+                    }
                 }
                 if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                if (!ls.has_ple and ck.hc_mb_on) {
+                    for (0..n_units) |u| {
+                        const sb = u * ck.snap_stride;
+                        @memcpy(ck.b_snap.ptr[sb..][0..ck.h_bytes], ck.b_h.ptr[u * ck.h_bytes ..][0..ck.h_bytes]);
+                        @memcpy(ck.b_snap.ptr[sb + ck.off_mixed ..][0..ck.sz_mixed], ck.b_mlp_mixed_mb.ptr[u * ck.sz_mixed ..][0..ck.sz_mixed]);
+                        @memcpy(ck.b_snap.ptr[sb + ck.off_picks ..][0..ck.sz_picks], ck.b_picks_mb.ptr[u * ck.sz_picks ..][0..ck.sz_picks]);
+                        @memcpy(ck.b_snap.ptr[sb + ck.off_wts ..][0..ck.sz_picks], ck.b_wts_mb.ptr[u * ck.sz_picks ..][0..ck.sz_picks]);
+                        @memcpy(ck.b_snap.ptr[sb + ck.off_inj ..][0..ck.sz_inj], ck.b_mlp_inj_mb.ptr[u * ck.sz_inj ..][0..ck.sz_inj]);
+                    }
+                }
                 if (do_prof) t_a5_ns += nowNs() - tp4;
             } else {
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;

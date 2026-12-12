@@ -1,0 +1,112 @@
+#version 450
+#include "common.glsl"
+
+// Batched multi-token (BM <= 4) small-N Q4 (group=64, bf16 scales & biases) GEMM for Adreno 840.
+// Reads Q4 weights ONCE per 4 tokens (bit-exact with q4_gemv_sn_m2.comp).
+// Dispatch: ((N + 3) / 4, (n_tok + 3) / 4, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint X2[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W8[]; };
+layout(set = 0, binding = 2) readonly buffer SBuf { uint16_t SC[]; };
+layout(set = 0, binding = 3) readonly buffer BBuf { uint16_t BI[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+    uint n_tok;
+} pc;
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float dot8_q4_from_x(uint w8, float sc, float bi, uint base_x2) {
+    uint x01 = X2[base_x2];      uint x23 = X2[base_x2 + 1u];
+    uint x45 = X2[base_x2 + 2u]; uint x67 = X2[base_x2 + 3u];
+    float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
+    float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
+    float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
+    float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
+    float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    float s = float(w8 & 15u) * a0;
+    s = fma(float((w8 >> 4u) & 15u), a1, s);
+    s = fma(float((w8 >> 8u) & 15u), a2, s);
+    s = fma(float((w8 >> 12u) & 15u), a3, s);
+    s = fma(float((w8 >> 16u) & 15u), a4, s);
+    s = fma(float((w8 >> 20u) & 15u), a5, s);
+    s = fma(float((w8 >> 24u) & 15u), a6, s);
+    s = fma(float(w8 >> 28u), a7, s);
+    return fma(s, sc, bi * asum);
+}
+
+void main() {
+    uint sub = gl_LocalInvocationID.x >> 4u;
+    uint lane = gl_LocalInvocationID.x & 15u;
+    uint c0 = gl_WorkGroupID.x * 4u + sub;
+    uint tok0 = gl_WorkGroupID.y * 4u;
+    if (c0 >= pc.n || tok0 >= pc.n_tok) return;
+
+    uint cnt = min(4u, pc.n_tok - tok0);
+    uint K2 = pc.k >> 1u;
+    uint K8 = pc.k >> 3u;
+    uint G = pc.k >> 6u;
+    uint G2 = pc.k >> 7u;
+    uint half_g = lane >> 3u;
+
+    uint w_row = c0 * K8;
+    uint g_row = c0 * G;
+    uint xb0 = tok0 * K2;
+    uint xb1 = (tok0 + 1u) * K2;
+    uint xb2 = (tok0 + 2u) * K2;
+    uint xb3 = (tok0 + 3u) * K2;
+
+    float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+    for (uint g2 = 0u; g2 < G2; ++g2) {
+        uint x_idx = (g2 << 6u) + (lane << 2u);
+        uint gi0 = g_row + (g2 << 1u) + half_g;
+        uint w = W8[w_row + (g2 << 4u) + lane];
+        float sc = bf(SC[gi0]);
+        float bi = bf(BI[gi0]);
+
+        t0 += dot8_q4_from_x(w, sc, bi, xb0 + x_idx);
+        if (cnt > 1u) t1 += dot8_q4_from_x(w, sc, bi, xb1 + x_idx);
+        if (cnt > 2u) t2 += dot8_q4_from_x(w, sc, bi, xb2 + x_idx);
+        if (cnt > 3u) t3 += dot8_q4_from_x(w, sc, bi, xb3 + x_idx);
+    }
+
+    t0 = xor_reduce16(t0);
+    if (cnt > 1u) t1 = xor_reduce16(t1);
+    if (cnt > 2u) t2 = xor_reduce16(t2);
+    if (cnt > 3u) t3 = xor_reduce16(t3);
+
+    if (lane == 0u) {
+        uint16_t r0 = to_bf16(t0);
+        if (pc.act_mode == 1u) r0 = to_bf16(tf_silu(cut(bf(r0) / float(pc.streams))));
+        Y[tok0 * pc.y_stride + pc.out_offset + c0] = r0;
+        if (cnt > 1u) {
+            uint16_t r1 = to_bf16(t1);
+            if (pc.act_mode == 1u) r1 = to_bf16(tf_silu(cut(bf(r1) / float(pc.streams))));
+            Y[(tok0 + 1u) * pc.y_stride + pc.out_offset + c0] = r1;
+        }
+        if (cnt > 2u) {
+            uint16_t r2 = to_bf16(t2);
+            if (pc.act_mode == 1u) r2 = to_bf16(tf_silu(cut(bf(r2) / float(pc.streams))));
+            Y[(tok0 + 2u) * pc.y_stride + pc.out_offset + c0] = r2;
+        }
+        if (cnt > 3u) {
+            uint16_t r3 = to_bf16(t3);
+            if (pc.act_mode == 1u) r3 = to_bf16(tf_silu(cut(bf(r3) / float(pc.streams))));
+            Y[(tok0 + 3u) * pc.y_stride + pc.out_offset + c0] = r3;
+        }
+    }
+}

@@ -52,7 +52,12 @@ enum {
     VK_PIPE_MOE_DOWN_MB = 46,
     VK_PIPE_QSA_PREP_MB = 47,
     VK_PIPE_QSA_ATTN_MB = 48,
-    VK_PIPE_COUNT = 49
+    VK_PIPE_Q4_GEMV_SN_MB = 49,
+    VK_PIPE_BF16_GEMV_MB = 50,
+    VK_PIPE_HC_UP_MIX_Q4_MB = 51,
+    VK_PIPE_ROUTER_LOGITS_MB = 52,
+    VK_PIPE_ROUTE_TOPK_MB = 53,
+    VK_PIPE_COUNT = 54
 };
 
 typedef struct TfVkSpv {
