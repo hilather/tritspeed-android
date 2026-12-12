@@ -413,6 +413,32 @@ fn preadAll(fd: std.c.fd_t, dst: []u8, off: u64) bool {
     return true;
 }
 
+fn pwriteAll(fd: std.c.fd_t, src: []const u8, off: u64) bool {
+    var done: usize = 0;
+    while (done < src.len) {
+        const n = std.c.pwrite(fd, src.ptr + done, src.len - done, @intCast(off + done));
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        done += @intCast(n);
+    }
+    return true;
+}
+
+const Q2_PACK_MAGIC = "TFVQ2PK1".*;
+const Q2_PACK_VERSION: u32 = 1;
+const Q2_PACK_HEADER_BYTES: usize = 4096;
+
+fn envBoolQ2Pack() bool {
+    if (std.c.getenv("TF_VK_Q2_PACK")) |ep| {
+        const sv = std.mem.span(ep);
+        return sv.len > 0 and sv[0] != '0';
+    }
+    return false;
+}
+
 fn preadAligned(fd: std.c.fd_t, dst: []u8, off: u64, scratch: []align(4096) u8) bool {
     const lo = off & ~@as(u64, 4095);
     const lead: usize = @intCast(off - lo);
@@ -569,8 +595,14 @@ const ExpertCache = struct {
     buf_fds: [max_shards]std.c.fd_t = @splat(-1),
     dir_fds: [max_shards]std.c.fd_t = @splat(-1),
     use_odirect: [max_shards]bool = @splat(false),
+    q2_pack_buf_fd: std.c.fd_t = -1,
+    q2_pack_dir_fd: std.c.fd_t = -1,
+    q2_pack_odirect: bool = false,
+    q2_pack_rec_stride: u32 = 0,
+    q2_pack_layers: u32 = 0,
     proj_locs: []ProjLoc = &.{},
     worker_scratch: [max_bg_workers + 1]?[]align(4096) u8 = @splat(null),
+    pack_scratch: [max_bg_workers + 1]?[]align(4096) u8 = @splat(null),
     miss_jobs: [256]MissProj = undefined,
     io_chunks: usize = 2,
     n_jobs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
@@ -693,12 +725,260 @@ const ExpertCache = struct {
                 ec.worker_scratch[ti] = try a.alignedAlloc(u8, .fromByteUnits(4096), scratch_bytes);
             }
         }
+        if (ec.exp_bits == 2 and envBoolQ2Pack()) {
+            ec.tryOpenOrBuildQ2Pack(a, dir, total_th, want_odirect);
+        }
         ec.stage_w = try a.alloc(u8, max_stage_slots * ec.w_stride);
         ec.stage_s = try a.alloc(u8, max_stage_slots * ec.s_stride);
         ec.n_bg = total_th - 1;
         for (0..ec.n_bg) |i| {
             ec.workers[i] = try std.Thread.spawn(.{}, workerMain, .{ ec, i + 1 });
         }
+    }
+
+    fn computeQ2PackSourceSig(ec: *const ExpertCache) u64 {
+        var h: u64 = 0xcbf29ce484222325;
+        const mix = struct {
+            fn f(state: *u64, bytes: []const u8) void {
+                for (bytes) |b| {
+                    state.* ^= b;
+                    state.* *%= 0x100000001b3;
+                }
+            }
+        }.f;
+        var meta: [24]u8 = undefined;
+        std.mem.writeInt(u32, meta[0..4], @intCast(ec.n_shards), .little);
+        std.mem.writeInt(u32, meta[4..8], if (ec.has_mtp_sidecar) 1 else 0, .little);
+        std.mem.writeInt(u32, meta[8..12], ec.gate_w, .little);
+        std.mem.writeInt(u32, meta[12..16], ec.down_w, .little);
+        std.mem.writeInt(u32, meta[16..20], ec.gate_s, .little);
+        std.mem.writeInt(u32, meta[20..24], ec.down_s, .little);
+        mix(&h, &meta);
+        var head_buf: [64]u8 = undefined;
+        var sz_buf: [8]u8 = undefined;
+        for (0..ec.n_shards) |i| {
+            const fd = ec.buf_fds[i];
+            const sz_raw = std.c.lseek(fd, 0, std.c.SEEK.END);
+            const sz: u64 = if (sz_raw > 0) @intCast(sz_raw) else 0;
+            std.mem.writeInt(u64, &sz_buf, sz, .little);
+            mix(&h, &sz_buf);
+            if (preadAll(fd, &head_buf, 0)) mix(&h, &head_buf);
+        }
+        return h;
+    }
+
+    fn tryOpenOrBuildQ2Pack(ec: *ExpertCache, a: std.mem.Allocator, dir: []const u8, total_th: usize, want_odirect: bool) void {
+        const n_layers: u32 = if (ec.has_mtp_sidecar) 41 else 40;
+        const rec_stride: u32 = (ec.w_stride + ec.s_stride + 12 + 4095) & ~@as(u32, 4095);
+        const expected_size: u64 = Q2_PACK_HEADER_BYTES + @as(u64, n_layers) * 256 * @as(u64, rec_stride);
+        const sig = ec.computeQ2PackSourceSig();
+
+        const pack_path = std.fmt.allocPrintSentinel(a, "{s}/experts_q2.bin", .{dir}, 0) catch return;
+        defer a.free(pack_path);
+
+        var need_build = true;
+        var bfd = std.c.open(pack_path.ptr, .{ .ACCMODE = .RDONLY });
+        if (bfd >= 0) {
+            var hdr: [40]u8 = undefined;
+            const fsz_raw = std.c.lseek(bfd, 0, std.c.SEEK.END);
+            const fsz: u64 = if (fsz_raw > 0) @intCast(fsz_raw) else 0;
+            if (fsz == expected_size and preadAll(bfd, &hdr, 0)) {
+                const ok = std.mem.eql(u8, hdr[0..8], &Q2_PACK_MAGIC) and
+                    std.mem.readInt(u32, hdr[8..12], .little) == Q2_PACK_VERSION and
+                    std.mem.readInt(u32, hdr[12..16], .little) == n_layers and
+                    std.mem.readInt(u32, hdr[16..20], .little) == 256 and
+                    std.mem.readInt(u32, hdr[20..24], .little) == ec.w_stride and
+                    std.mem.readInt(u32, hdr[24..28], .little) == ec.s_stride and
+                    std.mem.readInt(u32, hdr[28..32], .little) == rec_stride and
+                    std.mem.readInt(u64, hdr[32..40], .little) == sig;
+                if (ok) {
+                    need_build = false;
+                } else {
+                    std.debug.print("[vk_q2_pack] existing experts_q2.bin header/sig mismatch, rebuilding...\n", .{});
+                }
+            } else {
+                std.debug.print("[vk_q2_pack] existing experts_q2.bin size mismatch ({d} vs {d}), rebuilding...\n", .{ fsz, expected_size });
+            }
+            if (need_build) {
+                _ = std.c.close(bfd);
+                bfd = -1;
+            }
+        }
+
+        if (need_build) {
+            if (!ec.buildQ2Pack(a, dir, pack_path, n_layers, rec_stride, sig, total_th)) {
+                return;
+            }
+            bfd = std.c.open(pack_path.ptr, .{ .ACCMODE = .RDONLY });
+            if (bfd < 0) return;
+        }
+
+        for (0..total_th) |ti| {
+            ec.pack_scratch[ti] = a.alignedAlloc(u8, .fromByteUnits(4096), rec_stride) catch {
+                for (0..ti) |j| {
+                    if (ec.pack_scratch[j]) |s| a.free(s);
+                    ec.pack_scratch[j] = null;
+                }
+                _ = std.c.close(bfd);
+                return;
+            };
+        }
+
+        ec.q2_pack_buf_fd = bfd;
+        ec.q2_pack_rec_stride = rec_stride;
+        ec.q2_pack_layers = n_layers;
+        if (want_odirect) {
+            const dfd = openDirect(pack_path.ptr);
+            if (dfd >= 0) {
+                ec.q2_pack_dir_fd = dfd;
+                ec.q2_pack_odirect = true;
+            }
+        }
+        std.debug.print("[vk_q2_pack] active: {s} ({d} layers, rec={d}B, odirect={})\n", .{
+            pack_path, n_layers, rec_stride, ec.q2_pack_odirect,
+        });
+    }
+
+    fn buildQ2Pack(
+        ec: *ExpertCache,
+        a: std.mem.Allocator,
+        dir: []const u8,
+        pack_path: [:0]const u8,
+        n_layers: u32,
+        rec_stride: u32,
+        sig: u64,
+        total_th: usize,
+    ) bool {
+        const tmp_path = std.fmt.allocPrintSentinel(a, "{s}/experts_q2.bin.tmp", .{dir}, 0) catch return false;
+        defer a.free(tmp_path);
+
+        const t0 = nowNs();
+        const tmp_fd = std.c.open(tmp_path.ptr, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        if (tmp_fd < 0) {
+            std.debug.print("[vk_q2_pack] cannot create {s} (errno={d}), falling back to safetensors\n", .{ tmp_path, std.c._errno().* });
+            return false;
+        }
+
+        const total_experts: u32 = n_layers * 256;
+        const n_workers: usize = @max(@as(usize, 1), @min(total_th, @as(usize, 8)));
+
+        const PackCtx = struct {
+            ec: *ExpertCache,
+            tmp_fd: std.c.fd_t,
+            rec_stride: u32,
+            total_experts: u32,
+            next_idx: std.atomic.Value(u32),
+            err_flag: std.atomic.Value(u32),
+            alloc: std.mem.Allocator,
+
+            fn run(ctx: *@This()) void {
+                const max_w: usize = @max(ctx.ec.gate_w, ctx.ec.down_w);
+                const raw_buf = ctx.alloc.alloc(u8, max_w * 2) catch {
+                    ctx.err_flag.store(1, .release);
+                    return;
+                };
+                defer ctx.alloc.free(raw_buf);
+                const rec_buf = ctx.alloc.alloc(u8, ctx.rec_stride) catch {
+                    ctx.err_flag.store(1, .release);
+                    return;
+                };
+                defer ctx.alloc.free(rec_buf);
+                @memset(rec_buf, 0);
+
+                while (true) {
+                    if (ctx.err_flag.load(.acquire) != 0) return;
+                    const idx = ctx.next_idx.fetchAdd(1, .acq_rel);
+                    if (idx >= ctx.total_experts) return;
+                    const layer: usize = idx / 256;
+                    const eid: usize = idx % 256;
+                    const w_offs = [3]usize{ 0, ctx.ec.gate_w, ctx.ec.gate_w + ctx.ec.up_w };
+                    const w_lens = [3]usize{ ctx.ec.gate_w, ctx.ec.up_w, ctx.ec.down_w };
+                    const s_offs = [3]usize{ 0, ctx.ec.gate_s, ctx.ec.gate_s + ctx.ec.up_s };
+                    const s_lens = [3]usize{ ctx.ec.gate_s, ctx.ec.up_s, ctx.ec.down_s };
+                    for (0..3) |pidx| {
+                        const loc = &ctx.ec.proj_locs[(layer * 256 + eid) * 3 + pidx];
+                        if (loc.file_idx >= ctx.ec.n_shards) {
+                            ctx.err_flag.store(2, .release);
+                            return;
+                        }
+                        const bfd = ctx.ec.buf_fds[loc.file_idx];
+                        const src_len = w_lens[pidx] * 2;
+                        if (!preadAll(bfd, raw_buf[0..src_len], loc.w_off)) {
+                            ctx.err_flag.store(3, .release);
+                            return;
+                        }
+                        transcodeFp4ToQ2(rec_buf[w_offs[pidx]..][0..w_lens[pidx]], raw_buf[0..src_len]);
+                        if (!preadAll(bfd, rec_buf[ctx.ec.w_stride + s_offs[pidx] ..][0..s_lens[pidx]], loc.s_off)) {
+                            ctx.err_flag.store(4, .release);
+                            return;
+                        }
+                        if (!preadAll(bfd, rec_buf[ctx.ec.w_stride + ctx.ec.s_stride + pidx * 4 ..][0..4], loc.g_off)) {
+                            ctx.err_flag.store(5, .release);
+                            return;
+                        }
+                    }
+                    const file_off: u64 = Q2_PACK_HEADER_BYTES + @as(u64, idx) * @as(u64, ctx.rec_stride);
+                    if (!pwriteAll(ctx.tmp_fd, rec_buf, file_off)) {
+                        ctx.err_flag.store(6, .release);
+                        return;
+                    }
+                }
+            }
+        };
+
+        var ctx = PackCtx{
+            .ec = ec,
+            .tmp_fd = tmp_fd,
+            .rec_stride = rec_stride,
+            .total_experts = total_experts,
+            .next_idx = std.atomic.Value(u32).init(0),
+            .err_flag = std.atomic.Value(u32).init(0),
+            .alloc = a,
+        };
+
+        var threads: [8]?std.Thread = @splat(null);
+        for (1..n_workers) |i| {
+            threads[i] = std.Thread.spawn(.{}, PackCtx.run, .{&ctx}) catch null;
+        }
+        ctx.run();
+        for (1..n_workers) |i| {
+            if (threads[i]) |th| th.join();
+        }
+
+        if (ctx.err_flag.load(.acquire) != 0) {
+            std.debug.print("[vk_q2_pack] build failed (code={d}, errno={d}), removing tmp and falling back\n", .{
+                ctx.err_flag.load(.acquire), std.c._errno().*,
+            });
+            _ = std.c.close(tmp_fd);
+            _ = std.c.unlink(tmp_path.ptr);
+            return false;
+        }
+
+        var hdr: [Q2_PACK_HEADER_BYTES]u8 = @splat(0);
+        @memcpy(hdr[0..8], &Q2_PACK_MAGIC);
+        std.mem.writeInt(u32, hdr[8..12], Q2_PACK_VERSION, .little);
+        std.mem.writeInt(u32, hdr[12..16], n_layers, .little);
+        std.mem.writeInt(u32, hdr[16..20], 256, .little);
+        std.mem.writeInt(u32, hdr[20..24], ec.w_stride, .little);
+        std.mem.writeInt(u32, hdr[24..28], ec.s_stride, .little);
+        std.mem.writeInt(u32, hdr[28..32], rec_stride, .little);
+        std.mem.writeInt(u64, hdr[32..40], sig, .little);
+        if (!pwriteAll(tmp_fd, &hdr, 0) or std.c.fsync(tmp_fd) != 0) {
+            _ = std.c.close(tmp_fd);
+            _ = std.c.unlink(tmp_path.ptr);
+            return false;
+        }
+        _ = std.c.close(tmp_fd);
+        if (std.c.rename(tmp_path.ptr, pack_path.ptr) != 0) {
+            _ = std.c.unlink(tmp_path.ptr);
+            return false;
+        }
+        const elapsed_ms: f64 = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+        const mb: f64 = @as(f64, @floatFromInt(Q2_PACK_HEADER_BYTES + @as(u64, total_experts) * @as(u64, rec_stride))) / (1024.0 * 1024.0);
+        std.debug.print("[vk_q2_pack] built {s} ({d:.0} MB, {d} layers) in {d:.2} s\n", .{
+            pack_path, mb, n_layers, elapsed_ms / 1000.0,
+        });
+        return true;
     }
 
     fn stopWorkers(ec: *ExpertCache, a: std.mem.Allocator) void {
@@ -722,10 +1002,23 @@ const ExpertCache = struct {
             _ = std.c.close(ec.mtp_sidecar_fd);
             ec.mtp_sidecar_fd = -1;
         }
+        if (ec.q2_pack_dir_fd >= 0) {
+            _ = std.c.close(ec.q2_pack_dir_fd);
+            ec.q2_pack_dir_fd = -1;
+            ec.q2_pack_odirect = false;
+        }
+        if (ec.q2_pack_buf_fd >= 0) {
+            _ = std.c.close(ec.q2_pack_buf_fd);
+            ec.q2_pack_buf_fd = -1;
+        }
         for (0..max_bg_workers + 1) |ti| {
             if (ec.worker_scratch[ti]) |s| {
                 a.free(s);
                 ec.worker_scratch[ti] = null;
+            }
+            if (ec.pack_scratch[ti]) |s| {
+                a.free(s);
+                ec.pack_scratch[ti] = null;
             }
         }
         if (ec.proj_locs.len > 0) {
@@ -744,6 +1037,45 @@ const ExpertCache = struct {
 
     fn loadOneProj(ec: *ExpertCache, r: *reader_mod.Reader, m: MissProj, tid: usize) void {
         const sl = m.pslot;
+        if (m.chunk_idx == 254) {
+            const pbuf = ec.pack_scratch[tid].?;
+            const off: u64 = Q2_PACK_HEADER_BYTES + (@as(u64, m.layer) * 256 + m.eid) * @as(u64, ec.q2_pack_rec_stride);
+            var ok = false;
+            if (ec.q2_pack_odirect) {
+                ok = preadAll(ec.q2_pack_dir_fd, pbuf, off);
+            }
+            if (!ok) ok = preadAll(ec.q2_pack_buf_fd, pbuf, off);
+            if (!ok) {
+                std.debug.print("FATAL: packed q2 expert pread failed layer={d} eid={d}\n", .{ m.layer, m.eid });
+                ec.io_err.store(1, .release);
+                return;
+            }
+            const wdst: []u8 = if (m.is_stage)
+                ec.stage_w[sl * ec.w_stride ..][0..ec.w_stride]
+            else blk: {
+                const wbuf = if (sl >= ec.half_slots) ec.b_w1 else ec.b_w0;
+                const local_sl: usize = if (sl >= ec.half_slots) sl - ec.half_slots else sl;
+                break :blk wbuf.ptr[local_sl * ec.w_stride ..][0..ec.w_stride];
+            };
+            const sdst: []u8 = if (m.is_stage)
+                ec.stage_s[sl * ec.s_stride ..][0..ec.s_stride]
+            else
+                ec.b_s.ptr[sl * ec.s_stride ..][0..ec.s_stride];
+            @memcpy(wdst, pbuf[0..ec.w_stride]);
+            @memcpy(sdst, pbuf[ec.w_stride..][0..ec.s_stride]);
+            const gs_bytes = pbuf[ec.w_stride + ec.s_stride ..][0..12];
+            const g0: f32 = @bitCast(std.mem.readInt(u32, gs_bytes[0..4], .little));
+            const g1: f32 = @bitCast(std.mem.readInt(u32, gs_bytes[4..8], .little));
+            const g2: f32 = @bitCast(std.mem.readInt(u32, gs_bytes[8..12], .little));
+            if (m.is_stage) {
+                ec.stage_gs[sl] = .{ g0, g1, g2 };
+            } else {
+                ec.b_gs_gate.asF32()[sl] = g0;
+                ec.b_gs_up.asF32()[sl] = g1;
+                ec.b_gs_down.asF32()[sl] = g2;
+            }
+            return;
+        }
         const w_off: u32 = switch (m.proj_idx) {
             0 => 0,
             1 => ec.gate_w,
@@ -1025,6 +1357,22 @@ const ExpertCache = struct {
         return if (best >= 0) best else 0;
     }
 
+    inline fn enqueueExpert(ec: *ExpertCache, layer: usize, eid: u32, pslot: usize, is_stage: bool, n_jobs: *usize) void {
+        if (ec.q2_pack_buf_fd >= 0 and layer < ec.q2_pack_layers) {
+            ec.miss_jobs[n_jobs.*] = .{ .layer = layer, .eid = eid, .pslot = pslot, .proj_idx = 0, .chunk_idx = 254, .is_stage = is_stage };
+            n_jobs.* += 1;
+            return;
+        }
+        inline for (0..3) |pidx| {
+            for (0..ec.io_chunks) |cidx| {
+                ec.miss_jobs[n_jobs.*] = .{ .layer = layer, .eid = eid, .pslot = pslot, .proj_idx = pidx, .chunk_idx = @intCast(cidx), .is_stage = is_stage };
+                n_jobs.* += 1;
+            }
+            ec.miss_jobs[n_jobs.*] = .{ .layer = layer, .eid = eid, .pslot = pslot, .proj_idx = pidx, .chunk_idx = 255, .is_stage = is_stage };
+            n_jobs.* += 1;
+        }
+    }
+
     fn demand8(ec: *ExpertCache, r: *reader_mod.Reader, layer: usize, picks: []const u32) !void {
         ec.ageHeat(layer);
         var protected: [8]i32 = @splat(-1);
@@ -1071,14 +1419,7 @@ const ExpertCache = struct {
                 } else {
                     ec.misses += 1;
                     ec.loads += 1;
-                    inline for (0..3) |pidx| {
-                        for (0..ec.io_chunks) |cidx| {
-                            ec.miss_jobs[n_jobs] = .{ .layer = layer, .eid = eid, .pslot = psu, .proj_idx = pidx, .chunk_idx = @intCast(cidx) };
-                            n_jobs += 1;
-                        }
-                        ec.miss_jobs[n_jobs] = .{ .layer = layer, .eid = eid, .pslot = psu, .proj_idx = pidx, .chunk_idx = 255 };
-                        n_jobs += 1;
-                    }
+                    ec.enqueueExpert(layer, eid, psu, false, &n_jobs);
                 }
             }
             smap[eid] = @intCast(pslot);
@@ -1141,14 +1482,7 @@ const ExpertCache = struct {
                 protected[i] = pslot;
                 ec.misses += 1;
                 ec.loads += 1;
-                inline for (0..3) |pidx| {
-                    for (0..ec.io_chunks) |cidx| {
-                        ec.miss_jobs[n_jobs] = .{ .layer = layer, .eid = eid, .pslot = psu, .proj_idx = pidx, .chunk_idx = @intCast(cidx) };
-                        n_jobs += 1;
-                    }
-                    ec.miss_jobs[n_jobs] = .{ .layer = layer, .eid = eid, .pslot = psu, .proj_idx = pidx, .chunk_idx = 255 };
-                    n_jobs += 1;
-                }
+                ec.enqueueExpert(layer, eid, psu, false, &n_jobs);
             }
             smap[eid] = @intCast(pslot);
             umap[i * 4 + 0] = @intCast(pslot);
@@ -1183,7 +1517,7 @@ const ExpertCache = struct {
                 ec.hits += 1;
             }
         }
-        const per_exp: usize = 3 * (ec.io_chunks + 1);
+        const per_exp: usize = if (ec.q2_pack_buf_fd >= 0 and layer < ec.q2_pack_layers) 1 else 3 * (ec.io_chunks + 1);
         const max_batch: usize = ec.miss_jobs.len / per_exp;
         var n_jobs: usize = 0;
         var in_batch: usize = 0;
@@ -1204,14 +1538,7 @@ const ExpertCache = struct {
             n_pin += 1;
             ec.misses += 1;
             ec.loads += 1;
-            inline for (0..3) |pidx| {
-                for (0..ec.io_chunks) |cidx| {
-                    ec.miss_jobs[n_jobs] = .{ .layer = layer, .eid = eid, .pslot = psu, .proj_idx = pidx, .chunk_idx = @intCast(cidx) };
-                    n_jobs += 1;
-                }
-                ec.miss_jobs[n_jobs] = .{ .layer = layer, .eid = eid, .pslot = psu, .proj_idx = pidx, .chunk_idx = 255 };
-                n_jobs += 1;
-            }
+            ec.enqueueExpert(layer, eid, psu, false, &n_jobs);
             in_batch += 1;
             if (in_batch == max_batch) {
                 try ec.runJobs(r, n_jobs);
@@ -1291,14 +1618,7 @@ const ExpertCache = struct {
                 pf_prot[pcnt] = pslot;
                 pcnt += 1;
             }
-            inline for (0..3) |pidx| {
-                for (0..ec.io_chunks) |cidx| {
-                    ec.miss_jobs[n_jobs] = .{ .layer = next_layer, .eid = eid, .pslot = psu, .proj_idx = pidx, .chunk_idx = @intCast(cidx) };
-                    n_jobs += 1;
-                }
-                ec.miss_jobs[n_jobs] = .{ .layer = next_layer, .eid = eid, .pslot = psu, .proj_idx = pidx, .chunk_idx = 255 };
-                n_jobs += 1;
-            }
+            ec.enqueueExpert(next_layer, eid, psu, false, &n_jobs);
             n_pf += 1;
             ec.loads += 1;
         }
@@ -1359,14 +1679,7 @@ const ExpertCache = struct {
             ec.stage_key[si] = @intCast(key);
             ec.stage_count += 1;
             ec.loads += 1;
-            inline for (0..3) |pidx| {
-                for (0..ec.io_chunks) |cidx| {
-                    ec.miss_jobs[n_jobs] = .{ .layer = next_layer, .eid = eid, .pslot = si, .proj_idx = pidx, .chunk_idx = @intCast(cidx), .is_stage = true };
-                    n_jobs += 1;
-                }
-                ec.miss_jobs[n_jobs] = .{ .layer = next_layer, .eid = eid, .pslot = si, .proj_idx = pidx, .chunk_idx = 255, .is_stage = true };
-                n_jobs += 1;
-            }
+            ec.enqueueExpert(next_layer, eid, si, true, &n_jobs);
         }
         ec.runJobs(r, n_jobs) catch {
             ec.stage_count = 0;
