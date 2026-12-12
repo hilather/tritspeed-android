@@ -1,0 +1,139 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+#include "common.glsl"
+
+// Batched QSA causal prefill attention (4 query tokens per workgroup, 4x KV reuse) + sigmoid output gate.
+// Replaces 10 barriers/token tree reduction in qsa_attn.comp with double-buffered subgroupAdd()
+// (1 barrier per KV token shared across 4 query tokens = 40x fewer barriers/query token).
+// Dispatch: (NQ, (n_tok + 3) / 4, 1) with 256 threads/group (1 thread per head_dim d=0..255).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };      // [n_tok * NQ * HD]
+layout(set = 0, binding = 1) readonly buffer QkvBuf { uint16_t P[]; };    // [n_tok * qsa_pw] (gates at head*2*HD + HD + d)
+layout(set = 0, binding = 2) readonly buffer KcBuf { uint16_t KC[]; };    // [max_ctx * NKV * HD]
+layout(set = 0, binding = 3) readonly buffer VcBuf { uint16_t VC[]; };    // [max_ctx * NKV * HD]
+layout(set = 0, binding = 4) writeonly buffer OutBuf { uint16_t OUT[]; }; // [n_tok * NQ * HD]
+
+layout(push_constant) uniform PC {
+    uint nq;     // 16
+    uint nkv;    // 2
+    uint hd;     // 256
+    uint pos0;   // first token position in chunk
+    uint n_tok;  // tokens in chunk
+    uint qsa_pw; // stride of P per token
+    float scale; // 1 / sqrt(256) = 0.0625
+    uint _pad;
+} pc;
+
+// Double-buffered subgroup reduction scratch (supports subgroup sizes >= 16, i.e. <= 16 subgroups/WG).
+shared float sh_sg[2][16][4];
+
+void main() {
+    uint d = gl_LocalInvocationID.x; // 0..255
+    uint head = gl_WorkGroupID.x;    // 0..15
+    uint t0 = gl_WorkGroupID.y * 4u;
+    if (t0 >= pc.n_tok) return;
+
+    uint kvh = head / (pc.nq / pc.nkv);
+    uint q_stride = pc.nq * pc.hd;
+    uint cnt = min(4u, pc.n_tok - t0);
+    uint t1 = (cnt > 1u) ? (t0 + 1u) : t0;
+    uint t2 = (cnt > 2u) ? (t0 + 2u) : t0;
+    uint t3 = (cnt > 3u) ? (t0 + 3u) : t0;
+
+    float q0 = bf(Q[t0 * q_stride + head * pc.hd + d]);
+    float q1 = (cnt > 1u) ? bf(Q[t1 * q_stride + head * pc.hd + d]) : 0.0;
+    float q2 = (cnt > 2u) ? bf(Q[t2 * q_stride + head * pc.hd + d]) : 0.0;
+    float q3 = (cnt > 3u) ? bf(Q[t3 * q_stride + head * pc.hd + d]) : 0.0;
+
+    float m0 = -3.402823466e38, l0 = 0.0, acc0 = 0.0;
+    float m1 = -3.402823466e38, l1 = 0.0, acc1 = 0.0;
+    float m2 = -3.402823466e38, l2 = 0.0, acc2 = 0.0;
+    float m3 = -3.402823466e38, l3 = 0.0, acc3 = 0.0;
+
+    uint p0_lim = pc.pos0 + t0;
+    uint p1_lim = pc.pos0 + t1;
+    uint p2_lim = pc.pos0 + t2;
+    uint p3_lim = pc.pos0 + t3;
+    uint ntok_max = pc.pos0 + t0 + cnt; // exclusive upper bound
+
+    uint sg_id = gl_SubgroupID;
+    uint n_sg = gl_NumSubgroups;
+    bool is_sg0 = (gl_SubgroupInvocationID == 0u);
+
+    for (uint t = 0u; t < ntok_max; ++t) {
+        uint kv_idx = (t * pc.nkv + kvh) * pc.hd + d;
+        float kv = bf(KC[kv_idx]);
+        float s0 = subgroupAdd(q0 * kv);
+        float s1 = subgroupAdd(q1 * kv);
+        float s2 = subgroupAdd(q2 * kv);
+        float s3 = subgroupAdd(q3 * kv);
+
+        uint buf = t & 1u;
+        if (is_sg0) {
+            sh_sg[buf][sg_id][0] = s0;
+            sh_sg[buf][sg_id][1] = s1;
+            sh_sg[buf][sg_id][2] = s2;
+            sh_sg[buf][sg_id][3] = s3;
+        }
+        barrier();
+
+        float dot0 = 0.0, dot1 = 0.0, dot2 = 0.0, dot3 = 0.0;
+        for (uint i = 0u; i < n_sg; ++i) {
+            dot0 += sh_sg[buf][i][0];
+            dot1 += sh_sg[buf][i][1];
+            dot2 += sh_sg[buf][i][2];
+            dot3 += sh_sg[buf][i][3];
+        }
+
+        float vv = bf(VC[kv_idx]);
+        if (t <= p0_lim) {
+            float sc = dot0 * pc.scale;
+            float mn = max(m0, sc);
+            float al = exp(m0 - mn);
+            float p = exp(sc - mn);
+            acc0 = fma(acc0, al, p * vv);
+            l0 = fma(l0, al, p);
+            m0 = mn;
+        }
+        if (cnt > 1u && t <= p1_lim) {
+            float sc = dot1 * pc.scale;
+            float mn = max(m1, sc);
+            float al = exp(m1 - mn);
+            float p = exp(sc - mn);
+            acc1 = fma(acc1, al, p * vv);
+            l1 = fma(l1, al, p);
+            m1 = mn;
+        }
+        if (cnt > 2u && t <= p2_lim) {
+            float sc = dot2 * pc.scale;
+            float mn = max(m2, sc);
+            float al = exp(m2 - mn);
+            float p = exp(sc - mn);
+            acc2 = fma(acc2, al, p * vv);
+            l2 = fma(l2, al, p);
+            m2 = mn;
+        }
+        if (cnt > 3u && t <= p3_lim) {
+            float sc = dot3 * pc.scale;
+            float mn = max(m3, sc);
+            float al = exp(m3 - mn);
+            float p = exp(sc - mn);
+            acc3 = fma(acc3, al, p * vv);
+            l3 = fma(l3, al, p);
+            m3 = mn;
+        }
+    }
+
+    uint g_off = head * 2u * pc.hd + pc.hd + d;
+    OUT[t0 * q_stride + head * pc.hd + d] = to_bf16(cut(acc0 / l0) * cut(tf_sigmoid(bf(P[t0 * pc.qsa_pw + g_off]))));
+    if (cnt > 1u) {
+        OUT[t1 * q_stride + head * pc.hd + d] = to_bf16(cut(acc1 / l1) * cut(tf_sigmoid(bf(P[t1 * pc.qsa_pw + g_off]))));
+    }
+    if (cnt > 2u) {
+        OUT[t2 * q_stride + head * pc.hd + d] = to_bf16(cut(acc2 / l2) * cut(tf_sigmoid(bf(P[t2 * pc.qsa_pw + g_off]))));
+    }
+    if (cnt > 3u) {
+        OUT[t3 * q_stride + head * pc.hd + d] = to_bf16(cut(acc3 / l3) * cut(tf_sigmoid(bf(P[t3 * pc.qsa_pw + g_off]))));
+    }
+}
