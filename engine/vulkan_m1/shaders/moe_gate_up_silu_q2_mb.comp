@@ -1,0 +1,218 @@
+#version 450
+#include "common.glsl"
+
+// Grouped-by-expert multi-row (BM <= 8) fused 2-bit cached MoE gate_proj + up_proj + SwiGLU.
+// Each tile groups up to 8 tokens routed to the same expert so 2-bit weights and FP8 block
+// scales are fetched and decoded once per tile instead of once per 1-2 tokens.
+// Bit-exact reduction order with moe_gate_up_silu_q2_m2.comp (16-lane xor_reduce16).
+// Dispatch: ((N + 3) / 4, n_tiles, 1) with 64 threads/group (4 sub-warps x 16 lanes).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W4_0[]; };
+layout(set = 0, binding = 2) readonly buffer SBuf { uint8_t S[]; };
+layout(set = 0, binding = 3) readonly buffer GsGBuf { float GS_G[]; };
+layout(set = 0, binding = 4) readonly buffer GsUBuf { float GS_U[]; };
+layout(set = 0, binding = 5) readonly buffer TileBuf { uvec4 TILES[]; };
+layout(set = 0, binding = 6) readonly buffer PairBuf { uvec2 PAIRS[]; };
+layout(set = 0, binding = 7) writeonly buffer OutBuf { uint16_t OUT[]; };
+layout(set = 0, binding = 8) readonly buffer WBuf1 { uint W4_1[]; };
+
+layout(push_constant) uniform PC {
+    uint n_tiles;
+    uint n;
+    uint k;
+    uint w_stride_bytes;
+    uint s_stride_bytes;
+    uint up_w_off;
+    uint up_s_off;
+    uint half_slots;
+} pc;
+
+const float Q2_LUT[4] = float[4](1.0772, 3.9342, -1.0772, -3.9342);
+
+float fp8_e4m3_pos(uint8_t code) {
+    uint c = uint(code);
+    uint e = c >> 3u;
+    uint m = c & 7u;
+    return (e == 0u) ? (float(m) * (1.0 / 512.0)) : uintBitsToFloat(((e + 120u) << 23u) | (m << 20u));
+}
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float dot8_pre(float w0, float w1, float w2, float w3,
+               float w4, float w5, float w6, float w7,
+               uvec4 x) {
+    float a0 = uintBitsToFloat((x.x & 0xffffu) << 16u), a1 = uintBitsToFloat(x.x & 0xffff0000u);
+    float a2 = uintBitsToFloat((x.y & 0xffffu) << 16u), a3 = uintBitsToFloat(x.y & 0xffff0000u);
+    float a4 = uintBitsToFloat((x.z & 0xffffu) << 16u), a5 = uintBitsToFloat(x.z & 0xffff0000u);
+    float a6 = uintBitsToFloat((x.w & 0xffffu) << 16u), a7 = uintBitsToFloat(x.w & 0xffff0000u);
+    float s = w0 * a0;
+    s = fma(w1, a1, s);
+    s = fma(w2, a2, s);
+    s = fma(w3, a3, s);
+    s = fma(w4, a4, s);
+    s = fma(w5, a5, s);
+    s = fma(w6, a6, s);
+    s = fma(w7, a7, s);
+    return s;
+}
+
+void main() {
+    uint sub = gl_LocalInvocationID.x >> 4u;
+    uint lane = gl_LocalInvocationID.x & 15u;
+    uint c0 = gl_WorkGroupID.x * 4u + sub;
+    uint tid = gl_WorkGroupID.y;
+    if (c0 >= pc.n || tid >= pc.n_tiles) return;
+
+    uvec4 tile = TILES[tid];
+    uint pslot = tile.x;
+    uint pair_off = tile.y;
+    uint cnt = min(tile.z, 8u);
+    if (cnt == 0u) return;
+
+    uint ks = pc.k >> 4u;
+    uint x8_stride = pc.k >> 3u;
+
+    uint tok_x8[8];
+    uint out_row[8];
+    float acc_g[8];
+    float acc_u[8];
+    for (uint r = 0u; r < cnt; ++r) {
+        uvec2 pr = PAIRS[pair_off + r];
+        tok_x8[r] = pr.x * x8_stride;
+        out_row[r] = pr.y;
+        acc_g[r] = 0.0;
+        acc_u[r] = 0.0;
+    }
+
+    if (pslot == 0xffffffffu) {
+        if (lane == 0u) {
+            for (uint r = 0u; r < cnt; ++r) {
+                OUT[out_row[r] * pc.n + c0] = uint16_t(0u);
+            }
+        }
+        return;
+    }
+
+    bool use_hi = (pslot >= pc.half_slots);
+    uint local_slot = use_hi ? (pslot - pc.half_slots) : pslot;
+    uint wg0 = ((local_slot * pc.w_stride_bytes) >> 2u) + c0 * ks;
+    uint wu0 = ((local_slot * pc.w_stride_bytes + pc.up_w_off) >> 2u) + c0 * ks;
+    uint sg0 = pslot * pc.s_stride_bytes + c0 * ks;
+    uint su0 = sg0 + pc.up_s_off;
+    float gs_g = GS_G[pslot];
+    float gs_u = GS_U[pslot];
+
+    if (!use_hi) {
+        for (uint blk = lane; blk < ks; blk += 16u) {
+            uint pg = W4_0[wg0 + blk];
+            uint pu = W4_0[wu0 + blk];
+            float sg = fp8_e4m3_pos(S[sg0 + blk]);
+            float su = fp8_e4m3_pos(S[su0 + blk]);
+
+            // Unpack low 8 weights once and reuse across all cnt tokens in this tile.
+            float wg_0 = Q2_LUT[pg & 3u],         wg_1 = Q2_LUT[(pg >> 2u) & 3u];
+            float wg_2 = Q2_LUT[(pg >> 4u) & 3u], wg_3 = Q2_LUT[(pg >> 6u) & 3u];
+            float wg_4 = Q2_LUT[(pg >> 8u) & 3u], wg_5 = Q2_LUT[(pg >> 10u) & 3u];
+            float wg_6 = Q2_LUT[(pg >> 12u) & 3u], wg_7 = Q2_LUT[(pg >> 14u) & 3u];
+
+            float wu_0 = Q2_LUT[pu & 3u],         wu_1 = Q2_LUT[(pu >> 2u) & 3u];
+            float wu_2 = Q2_LUT[(pu >> 4u) & 3u], wu_3 = Q2_LUT[(pu >> 6u) & 3u];
+            float wu_4 = Q2_LUT[(pu >> 8u) & 3u], wu_5 = Q2_LUT[(pu >> 10u) & 3u];
+            float wu_6 = Q2_LUT[(pu >> 12u) & 3u], wu_7 = Q2_LUT[(pu >> 14u) & 3u];
+
+            uint b2 = blk << 1u;
+            float dg[8];
+            float du[8];
+            for (uint r = 0u; r < cnt; ++r) {
+                uvec4 xa = X8[tok_x8[r] + b2];
+                dg[r] = dot8_pre(wg_0, wg_1, wg_2, wg_3, wg_4, wg_5, wg_6, wg_7, xa);
+                du[r] = dot8_pre(wu_0, wu_1, wu_2, wu_3, wu_4, wu_5, wu_6, wu_7, xa);
+            }
+
+            // Unpack high 8 weights once and accumulate bit-identically.
+            uint pgh = pg >> 16u;
+            uint puh = pu >> 16u;
+            wg_0 = Q2_LUT[pgh & 3u];         wg_1 = Q2_LUT[(pgh >> 2u) & 3u];
+            wg_2 = Q2_LUT[(pgh >> 4u) & 3u]; wg_3 = Q2_LUT[(pgh >> 6u) & 3u];
+            wg_4 = Q2_LUT[(pgh >> 8u) & 3u]; wg_5 = Q2_LUT[(pgh >> 10u) & 3u];
+            wg_6 = Q2_LUT[(pgh >> 12u) & 3u]; wg_7 = Q2_LUT[(pgh >> 14u) & 3u];
+
+            wu_0 = Q2_LUT[puh & 3u];         wu_1 = Q2_LUT[(puh >> 2u) & 3u];
+            wu_2 = Q2_LUT[(puh >> 4u) & 3u]; wu_3 = Q2_LUT[(puh >> 6u) & 3u];
+            wu_4 = Q2_LUT[(puh >> 8u) & 3u]; wu_5 = Q2_LUT[(puh >> 10u) & 3u];
+            wu_6 = Q2_LUT[(puh >> 12u) & 3u]; wu_7 = Q2_LUT[(puh >> 14u) & 3u];
+
+            uint b2p1 = b2 + 1u;
+            for (uint r = 0u; r < cnt; ++r) {
+                uvec4 xb = X8[tok_x8[r] + b2p1];
+                dg[r] += dot8_pre(wg_0, wg_1, wg_2, wg_3, wg_4, wg_5, wg_6, wg_7, xb);
+                du[r] += dot8_pre(wu_0, wu_1, wu_2, wu_3, wu_4, wu_5, wu_6, wu_7, xb);
+                acc_g[r] = fma(dg[r], sg, acc_g[r]);
+                acc_u[r] = fma(du[r], su, acc_u[r]);
+            }
+        }
+    } else {
+        for (uint blk = lane; blk < ks; blk += 16u) {
+            uint pg = W4_1[wg0 + blk];
+            uint pu = W4_1[wu0 + blk];
+            float sg = fp8_e4m3_pos(S[sg0 + blk]);
+            float su = fp8_e4m3_pos(S[su0 + blk]);
+
+            float wg_0 = Q2_LUT[pg & 3u],         wg_1 = Q2_LUT[(pg >> 2u) & 3u];
+            float wg_2 = Q2_LUT[(pg >> 4u) & 3u], wg_3 = Q2_LUT[(pg >> 6u) & 3u];
+            float wg_4 = Q2_LUT[(pg >> 8u) & 3u], wg_5 = Q2_LUT[(pg >> 10u) & 3u];
+            float wg_6 = Q2_LUT[(pg >> 12u) & 3u], wg_7 = Q2_LUT[(pg >> 14u) & 3u];
+
+            float wu_0 = Q2_LUT[pu & 3u],         wu_1 = Q2_LUT[(pu >> 2u) & 3u];
+            float wu_2 = Q2_LUT[(pu >> 4u) & 3u], wu_3 = Q2_LUT[(pu >> 6u) & 3u];
+            float wu_4 = Q2_LUT[(pu >> 8u) & 3u], wu_5 = Q2_LUT[(pu >> 10u) & 3u];
+            float wu_6 = Q2_LUT[(pu >> 12u) & 3u], wu_7 = Q2_LUT[(pu >> 14u) & 3u];
+
+            uint b2 = blk << 1u;
+            float dg[8];
+            float du[8];
+            for (uint r = 0u; r < cnt; ++r) {
+                uvec4 xa = X8[tok_x8[r] + b2];
+                dg[r] = dot8_pre(wg_0, wg_1, wg_2, wg_3, wg_4, wg_5, wg_6, wg_7, xa);
+                du[r] = dot8_pre(wu_0, wu_1, wu_2, wu_3, wu_4, wu_5, wu_6, wu_7, xa);
+            }
+
+            uint pgh = pg >> 16u;
+            uint puh = pu >> 16u;
+            wg_0 = Q2_LUT[pgh & 3u];         wg_1 = Q2_LUT[(pgh >> 2u) & 3u];
+            wg_2 = Q2_LUT[(pgh >> 4u) & 3u]; wg_3 = Q2_LUT[(pgh >> 6u) & 3u];
+            wg_4 = Q2_LUT[(pgh >> 8u) & 3u]; wg_5 = Q2_LUT[(pgh >> 10u) & 3u];
+            wg_6 = Q2_LUT[(pgh >> 12u) & 3u]; wg_7 = Q2_LUT[(pgh >> 14u) & 3u];
+
+            wu_0 = Q2_LUT[puh & 3u];         wu_1 = Q2_LUT[(puh >> 2u) & 3u];
+            wu_2 = Q2_LUT[(puh >> 4u) & 3u]; wu_3 = Q2_LUT[(puh >> 6u) & 3u];
+            wu_4 = Q2_LUT[(puh >> 8u) & 3u]; wu_5 = Q2_LUT[(puh >> 10u) & 3u];
+            wu_6 = Q2_LUT[(puh >> 12u) & 3u]; wu_7 = Q2_LUT[(puh >> 14u) & 3u];
+
+            uint b2p1 = b2 + 1u;
+            for (uint r = 0u; r < cnt; ++r) {
+                uvec4 xb = X8[tok_x8[r] + b2p1];
+                dg[r] += dot8_pre(wg_0, wg_1, wg_2, wg_3, wg_4, wg_5, wg_6, wg_7, xb);
+                du[r] += dot8_pre(wu_0, wu_1, wu_2, wu_3, wu_4, wu_5, wu_6, wu_7, xb);
+                acc_g[r] = fma(dg[r], sg, acc_g[r]);
+                acc_u[r] = fma(du[r], su, acc_u[r]);
+            }
+        }
+    }
+
+    for (uint r = 0u; r < cnt; ++r) {
+        float gv = xor_reduce16(acc_g[r]) * gs_g;
+        float uv = xor_reduce16(acc_u[r]) * gs_u;
+        if (lane == 0u) {
+            OUT[out_row[r] * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(gv)))) * bf(to_bf16(uv)));
+        }
+    }
+}

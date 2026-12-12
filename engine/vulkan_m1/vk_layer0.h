@@ -48,7 +48,9 @@ enum {
     VK_PIPE_MOE_COMBINE_M2 = 42,
     VK_PIPE_WRITEBACK_M2 = 43,
     VK_PIPE_COPY_U32 = 44,
-    VK_PIPE_COUNT = 45
+    VK_PIPE_MOE_GATE_UP_SILU_MB = 45,
+    VK_PIPE_MOE_DOWN_MB = 46,
+    VK_PIPE_COUNT = 47
 };
 
 typedef struct TfVkSpv {
