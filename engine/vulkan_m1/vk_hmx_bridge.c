@@ -322,7 +322,18 @@ int tf_hmx_gemm_q4_bf16(
     uint32_t N
 ) {
     if (!g_ready || !B_q4_rpcmem) return -1;
-    if (M == 0 || M > 128u || (K % 512u) != 0 || (N & 63u) != 0) return -2;
+    if (M > 128u) {
+        /* The DSP scratch holds 128 rows: a longer chunk runs as 128-row blocks against the same weights. */
+        for (uint32_t r0 = 0; r0 < M; r0 += 128u) {
+            uint32_t m = (M - r0 < 128u) ? (M - r0) : 128u;
+            int rc = tf_hmx_gemm_q4_bf16(A_bf16 + (size_t)r0 * a_row_stride_elems, a_row_stride_elems, B_q4_rpcmem,
+                                         C_bf16 + (size_t)r0 * c_row_stride_elems, c_row_stride_elems, c_col_offset,
+                                         m, K, N);
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+    if (M == 0 || (K % 512u) != 0 || (N & 63u) != 0) return -2;
     size_t a_len = (size_t)M * (size_t)K;
     size_t c_len = (size_t)M * (size_t)N;
     size_t q4_bytes = tf_hmx_q4_bytes(N, K);
