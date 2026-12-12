@@ -1,10 +1,11 @@
 #version 450
-#extension GL_KHR_shader_subgroup_arithmetic : require
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 
 // Batched QSA causal prefill attention (4 query tokens per workgroup, 4x KV reuse) + sigmoid output gate.
-// Replaces 10 barriers/token tree reduction in qsa_attn.comp with double-buffered subgroupAdd()
-// (1 barrier per KV token shared across 4 query tokens = 40x fewer barriers/query token).
+// 100% bit-exact binary-tree reduction order with qsa_attn.comp:
+//   s=128,64 in shared vec4[256] + s=32,16,8,4,2,1 via subgroupShuffleXor in subgroup 0 (when sg>=64)
+//   -> 3 barriers per KV token shared across 4 query tokens (0.75 barriers/query token vs 10 in qsa_attn.comp).
 // Dispatch: (NQ, (n_tok + 3) / 4, 1) with 256 threads/group (1 thread per head_dim d=0..255).
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,8 +26,8 @@ layout(push_constant) uniform PC {
     uint _pad;
 } pc;
 
-// Double-buffered subgroup reduction scratch (supports subgroup sizes >= 16, i.e. <= 16 subgroups/WG).
-shared float sh_sg[2][16][4];
+shared vec4 sh_dot[256];
+shared vec4 sh_res;
 
 void main() {
     uint d = gl_LocalInvocationID.x; // 0..255
@@ -41,10 +42,12 @@ void main() {
     uint t2 = (cnt > 2u) ? (t0 + 2u) : t0;
     uint t3 = (cnt > 3u) ? (t0 + 3u) : t0;
 
-    float q0 = bf(Q[t0 * q_stride + head * pc.hd + d]);
-    float q1 = (cnt > 1u) ? bf(Q[t1 * q_stride + head * pc.hd + d]) : 0.0;
-    float q2 = (cnt > 2u) ? bf(Q[t2 * q_stride + head * pc.hd + d]) : 0.0;
-    float q3 = (cnt > 3u) ? bf(Q[t3 * q_stride + head * pc.hd + d]) : 0.0;
+    vec4 qv = vec4(
+        bf(Q[t0 * q_stride + head * pc.hd + d]),
+        (cnt > 1u) ? bf(Q[t1 * q_stride + head * pc.hd + d]) : 0.0,
+        (cnt > 2u) ? bf(Q[t2 * q_stride + head * pc.hd + d]) : 0.0,
+        (cnt > 3u) ? bf(Q[t3 * q_stride + head * pc.hd + d]) : 0.0
+    );
 
     float m0 = -3.402823466e38, l0 = 0.0, acc0 = 0.0;
     float m1 = -3.402823466e38, l1 = 0.0, acc1 = 0.0;
@@ -56,39 +59,42 @@ void main() {
     uint p2_lim = pc.pos0 + t2;
     uint p3_lim = pc.pos0 + t3;
     uint ntok_max = pc.pos0 + t0 + cnt; // exclusive upper bound
-
-    uint sg_id = gl_SubgroupID;
-    uint n_sg = gl_NumSubgroups;
-    bool is_sg0 = (gl_SubgroupInvocationID == 0u);
+    bool fast_sg64 = (gl_SubgroupSize >= 64u);
 
     for (uint t = 0u; t < ntok_max; ++t) {
         uint kv_idx = (t * pc.nkv + kvh) * pc.hd + d;
         float kv = bf(KC[kv_idx]);
-        float s0 = subgroupAdd(q0 * kv);
-        float s1 = subgroupAdd(q1 * kv);
-        float s2 = subgroupAdd(q2 * kv);
-        float s3 = subgroupAdd(q3 * kv);
-
-        uint buf = t & 1u;
-        if (is_sg0) {
-            sh_sg[buf][sg_id][0] = s0;
-            sh_sg[buf][sg_id][1] = s1;
-            sh_sg[buf][sg_id][2] = s2;
-            sh_sg[buf][sg_id][3] = s3;
-        }
+        sh_dot[d] = qv * kv;
         barrier();
 
-        float dot0 = 0.0, dot1 = 0.0, dot2 = 0.0, dot3 = 0.0;
-        for (uint i = 0u; i < n_sg; ++i) {
-            dot0 += sh_sg[buf][i][0];
-            dot1 += sh_sg[buf][i][1];
-            dot2 += sh_sg[buf][i][2];
-            dot3 += sh_sg[buf][i][3];
+        if (d < 128u) sh_dot[d] += sh_dot[d + 128u];
+        barrier();
+
+        if (fast_sg64) {
+            if (d < 64u) {
+                vec4 v = sh_dot[d] + sh_dot[d + 64u];
+                v += subgroupShuffleXor(v, 32u);
+                v += subgroupShuffleXor(v, 16u);
+                v += subgroupShuffleXor(v, 8u);
+                v += subgroupShuffleXor(v, 4u);
+                v += subgroupShuffleXor(v, 2u);
+                v += subgroupShuffleXor(v, 1u);
+                if (d == 0u) sh_res = v;
+            }
+            barrier();
+        } else {
+            for (uint s = 64u; s > 0u; s >>= 1u) {
+                if (d < s) sh_dot[d] += sh_dot[d + s];
+                barrier();
+            }
+            if (d == 0u) sh_res = sh_dot[0];
+            barrier();
         }
 
+        vec4 dots = sh_res;
         float vv = bf(VC[kv_idx]);
         if (t <= p0_lim) {
-            float sc = dot0 * pc.scale;
+            float sc = dots.x * pc.scale;
             float mn = max(m0, sc);
             float al = exp(m0 - mn);
             float p = exp(sc - mn);
@@ -97,7 +103,7 @@ void main() {
             m0 = mn;
         }
         if (cnt > 1u && t <= p1_lim) {
-            float sc = dot1 * pc.scale;
+            float sc = dots.y * pc.scale;
             float mn = max(m1, sc);
             float al = exp(m1 - mn);
             float p = exp(sc - mn);
@@ -106,7 +112,7 @@ void main() {
             m1 = mn;
         }
         if (cnt > 2u && t <= p2_lim) {
-            float sc = dot2 * pc.scale;
+            float sc = dots.z * pc.scale;
             float mn = max(m2, sc);
             float al = exp(m2 - mn);
             float p = exp(sc - mn);
@@ -115,7 +121,7 @@ void main() {
             m2 = mn;
         }
         if (cnt > 3u && t <= p3_lim) {
-            float sc = dot3 * pc.scale;
+            float sc = dots.w * pc.scale;
             float mn = max(m3, sc);
             float al = exp(m3 - mn);
             float p = exp(sc - mn);
