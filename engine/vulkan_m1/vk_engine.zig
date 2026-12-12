@@ -1626,7 +1626,8 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: 
         // so Android's LMK does not kill the process under memory pressure.
         const is_8gb = total_mb > 0 and total_mb < 9500;
         const cap: usize = if (is_8gb) (if (q4_mode) @as(usize, 1280) else 512) else if (total_mb >= 13500) 4608 else if (hmx_prefill) 3584 else if (q4_mode) 4608 else 2560;
-        const hmx_res: usize = if (hmx_prefill and !is_8gb) 900 else 0;
+        // The NPU's ~860 MB of ION weights are there whenever HMX prefill is on, whatever the phone's size.
+        const hmx_res: usize = if (hmx_prefill) 900 else 0;
         const base_res: usize = if (is_8gb) (if (q4_mode) @as(usize, 1600) else 2500) else (if (q4_mode) @as(usize, 1200) else 2500);
         const reserve: usize = base_res + hmx_res;
         const floor_mb: usize = if (is_8gb) 384 else 512;
