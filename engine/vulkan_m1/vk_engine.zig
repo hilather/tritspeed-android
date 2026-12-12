@@ -63,6 +63,7 @@ const c = struct {
     pub const VK_PIPE_ROUTE_TOPK_MB: u32 = 53;
     pub const VK_PIPE_GDN_FRONT_MB: u32 = 54;
     pub const VK_PIPE_GDN_RECUR_MB: u32 = 55;
+    pub const VK_PIPE_SHARED_GUA_Q4_MB: u32 = 56;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -156,6 +157,7 @@ const spv_router_logits_mb align(4) = @embedFile("shaders/spv/router_logits_mb.s
 const spv_route_topk_mb align(4) = @embedFile("shaders/spv/route_topk_mb.spv").*;
 const spv_gdn_front_mb align(4) = @embedFile("shaders/spv/gdn_front_mb.spv").*;
 const spv_gdn_recur_mb align(4) = @embedFile("shaders/spv/gdn_recur_mb.spv").*;
+const spv_shared_gua_q4_mb align(4) = @embedFile("shaders/spv/shared_gate_up_act_q4_mb.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -1786,6 +1788,17 @@ const LayerSets = struct {
     s_a_mb: i32 = -1,
     s_gdn_front_mb: i32 = -1,
     s_gdn_recur_mb: i32 = -1,
+    sg_w_id: i32 = -1,
+    sg_s_id: i32 = -1,
+    sg_b_id: i32 = -1,
+    su_w_id: i32 = -1,
+    su_s_id: i32 = -1,
+    su_b_id: i32 = -1,
+    sd_w_id: i32 = -1,
+    sd_s_id: i32 = -1,
+    sd_b_id: i32 = -1,
+    s_sh_gua_mb: i32 = -1,
+    s_sh_down_mb: i32 = -1,
 };
 
 const MtpSets = struct {
@@ -1858,6 +1871,7 @@ const PcRouterLogitsMb = extern struct { k: u32, experts: u32, out_stride: u32, 
 const PcRouteTopkMb = extern struct { experts: u32, topk: u32, log_stride: u32, pick_stride: u32, n_tok: u32 };
 const PcGdnFrontMb = extern struct { keys: u32, values: u32, conv_bf16: u32, cur_bank: u32, x_stride: u32, n_tok: u32 };
 const PcGdnRecurMb = extern struct { keys: u32, values: u32, gate_sig: u32, norm_mid: u32, eps: f32, cur_bank: u32, x_stride: u32, n_tok: u32 };
+const PcShGuaMb = extern struct { n: u32, k: u32, n_tok: u32 };
 const PcRouterLogitsM2 = extern struct { k: u32, experts: u32, out_stride: u32 };
 const PcWbNormM2 = extern struct { hidden: u32, streams: u32, do_wb: u32, round_hf: u32, eps: f32, inj_stride: u32 };
 const PcBf16M2 = extern struct { n: u32, k: u32, act: u32, streams: u32, y_stride: u32 };
@@ -2025,6 +2039,11 @@ const ChunkPrefill = struct {
     b_picks_mb: VkBuf = undefined,
     b_wts_mb: VkBuf = undefined,
     s_route_topk_mb: i32 = -1,
+    // Batched c_moe rest (shared MLP + combine + writeback) when hc_mb_on & moe_mb_on.
+    b_sh_act_mb: VkBuf = undefined,
+    b_sh_out_mb: VkBuf = undefined,
+    s_combine_mb: i32 = -1,
+    s_wb_mb: i32 = -1,
 };
 
 fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: bool) usize {
@@ -2228,6 +2247,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_route_topk_mb, 3, 20),
             spv(&spv_gdn_front_mb, 4, 24),
             spv(&spv_gdn_recur_mb, 7, 32),
+            spv(&spv_shared_gua_q4_mb, 8, 12),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -2523,6 +2543,15 @@ pub const VkQwen4Engine = struct {
             mu_w_ids[L] = mu.w.id; mu_s_ids[L] = mu.s.id; mu_b_ids[L] = mu.b.id;
             ls.s_sh_gua = c.tf_vk_l0_make_set(vk, if (want_mtp) p_sh_gua_m2 else p_sh_gua, &[_]i32{ b_mixed.id, sg.w.id, sg.s.id, sg.b.id, su.w.id, su.s.id, su.b.id, b_sh_act.id }, 8);
             ls.s_sh_down = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, &[_]i32{ b_sh_act.id, sd.w.id, sd.s.id, sd.b.id, b_mlp_out.id }, 5);
+            ls.sg_w_id = sg.w.id;
+            ls.sg_s_id = sg.s.id;
+            ls.sg_b_id = sg.b.id;
+            ls.su_w_id = su.w.id;
+            ls.su_s_id = su.s.id;
+            ls.su_b_id = su.b.id;
+            ls.sd_w_id = sd.w.id;
+            ls.sd_s_id = sd.s.id;
+            ls.sd_b_id = sd.b.id;
             if (want_mtp) {
                 const o_mn = [_]u64{ W * 2, D * 2, INJ_STRIDE_B, 0, W * 2 };
                 const r_mn = [_]u64{ W * 2, D * 2, INJ_STRIDE_B, 0, W * 2 };
@@ -2844,6 +2873,18 @@ pub const VkQwen4Engine = struct {
                 ck.?.s_moe_gus_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, &[_]i32{ b_mx.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_mt.id, b_mp.id, b_ma.id, ec.b_w1.id }, 9);
                 ck.?.s_moe_down_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_DOWN_MB, &[_]i32{ b_ma.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_mt.id, b_mp.id, b_my.id, ec.b_w1.id }, 8);
                 ck.?.s_moe_ys_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_my.id, b_moe_ys.id }, 2);
+                if (ck.?.hc_mb_on and q4_mode) {
+                    const b_sact = try VkBuf.alloc(vk, max_t * MI * 2);
+                    const b_sout = try VkBuf.alloc(vk, max_t * D * 2);
+                    ck.?.b_sh_act_mb = b_sact;
+                    ck.?.b_sh_out_mb = b_sout;
+                    ck.?.s_combine_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_COMBINE_M2, &[_]i32{ b_my.id, ck.?.b_wts_mb.id, b_sout.id }, 3);
+                    ck.?.s_wb_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_WRITEBACK_M2, &[_]i32{ ck_h.id, b_sout.id, ck.?.b_mlp_inj_mb.id }, 3);
+                    for (0..mc.layers) |Li| {
+                        layers[Li].s_sh_gua_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, &[_]i32{ ck.?.b_mlp_mixed_mb.id, layers[Li].sg_w_id, layers[Li].sg_s_id, layers[Li].sg_b_id, layers[Li].su_w_id, layers[Li].su_s_id, layers[Li].su_b_id, b_sact.id }, 8);
+                        layers[Li].s_sh_down_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_sact.id, layers[Li].sd_w_id, layers[Li].sd_s_id, layers[Li].sd_b_id, b_sout.id }, 5);
+                    }
+                }
                 std.debug.print("VK_PREFILL_MOE_MB on: max_tok={d} (grouped-by-expert Q2 BM<=4)\n", .{max_t});
             }
             ck_pinned = try a.alloc(bool, ec.slots);
@@ -4107,18 +4148,30 @@ pub const VkQwen4Engine = struct {
                     t_c_routed_ns += nowNs() - tpc0;
                     if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 }
-                const unit_ys_bytes: usize = ut * @as(usize, eng.TK) * @as(usize, eng.D) * 2;
-                for (0..n_units) |u| {
-                    const sb = u * ck.snap_stride;
-                    eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
-                    eng.copyBytes(ck.s_rest_mixed, sb + ck.off_mixed, 0, ck.sz_mixed);
-                    eng.copyBytes(ck.s_rest_wts, sb + ck.off_wts, 0, ck.sz_picks);
-                    eng.copyBytes(ck.s_rest_inj, sb + ck.off_inj, 0, ck.sz_inj);
-                    eng.copyBytes(ck.s_moe_ys_in, u * unit_ys_bytes, 0, unit_ys_bytes);
-                    c.tf_vk_l0_barrier(vk);
-                    if (ut == 2) eng.recordSharedCombineWbM2(ls) else eng.recordSharedCombineWb(ls);
-                    eng.copyBytes(ck.s_h_out, 0, u * ck.h_bytes, ck.h_bytes);
-                    c.tf_vk_l0_barrier(vk);
+                if (ck.hc_mb_on and !ls.has_ple and ck.s_combine_mb >= 0 and ut == 2 and eng.hmx_prefill and ck.hmx_on and n_units >= 8) {
+                    const n_tok_c: u32 = @intCast(n_units * 2);
+                    const pc_sg_mb: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok_c };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua_mb, &pc_sg_mb, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok_c + 3) / 4, 1);
+                    const pc_sd_mb: PcQ4SnMb = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok_c };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_sh_down_mb, &pc_sd_mb, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (n_tok_c + 3) / 4, 1);
+                    const pc_cb_mb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_COMBINE_M2, ck.s_combine_mb, &pc_cb_mb, @sizeOf(PcCombM2), eng.D / 128, n_tok_c, 1);
+                    const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
+                } else {
+                    const unit_ys_bytes: usize = ut * @as(usize, eng.TK) * @as(usize, eng.D) * 2;
+                    for (0..n_units) |u| {
+                        const sb = u * ck.snap_stride;
+                        eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
+                        eng.copyBytes(ck.s_rest_mixed, sb + ck.off_mixed, 0, ck.sz_mixed);
+                        eng.copyBytes(ck.s_rest_wts, sb + ck.off_wts, 0, ck.sz_picks);
+                        eng.copyBytes(ck.s_rest_inj, sb + ck.off_inj, 0, ck.sz_inj);
+                        eng.copyBytes(ck.s_moe_ys_in, u * unit_ys_bytes, 0, unit_ys_bytes);
+                        c.tf_vk_l0_barrier(vk);
+                        if (ut == 2) eng.recordSharedCombineWbM2(ls) else eng.recordSharedCombineWb(ls);
+                        eng.copyBytes(ck.s_h_out, 0, u * ck.h_bytes, ck.h_bytes);
+                        c.tf_vk_l0_barrier(vk);
+                    }
                 }
             } else {
                 for (0..n_units) |u| {
