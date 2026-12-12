@@ -3303,7 +3303,7 @@ pub const VkQwen4Engine = struct {
                     .up_s_off = eng.ec.gate_s,
                     .half_slots = eng.ec.half_slots,
                 };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, ck.s_moe_gus_mb, &pc_gus_mb, @sizeOf(PcMoeGusMb), (eng.MI + 7) / 8, n_moe_tiles, 1);
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, ck.s_moe_gus_mb, &pc_gus_mb, @sizeOf(PcMoeGusMb), (eng.MI + 3) / 4, n_moe_tiles, 1);
                 const pc_md_mb: PcMoeDownMb = .{
                     .n_tiles = n_moe_tiles,
                     .n = eng.D,
@@ -3314,7 +3314,7 @@ pub const VkQwen4Engine = struct {
                     .s_off = eng.ec.gate_s + eng.ec.up_s,
                     .half_slots = eng.ec.half_slots,
                 };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, ck.s_moe_down_mb, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 15) / 16, n_moe_tiles, 1);
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, ck.s_moe_down_mb, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 3) / 4, n_moe_tiles, 1);
                 if (do_prof) {
                     if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
                     t_c_routed_ns += nowNs() - tpc0;
