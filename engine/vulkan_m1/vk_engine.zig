@@ -2252,7 +2252,7 @@ pub const VkQwen4Engine = struct {
                 .pin_list = try a.alloc(i32, 256),
                 .n_uniq = try a.alloc(u32, units),
             };
-            if (want_hmx_prefill and units * ut <= 128) {
+            if (want_hmx_prefill and units * ut <= 512) {
                 const max_t: usize = @as(usize, units) * ut;
                 const gdn_stride: usize = if (want_mtp) PW_STRIDE else PW;
                 const attn_dim: usize = @max(@as(usize, VW), @as(usize, NQ * HD));
