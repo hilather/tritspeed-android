@@ -2295,7 +2295,7 @@ pub const VkQwen4Engine = struct {
                 ck.?.s_moe_gus_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, &[_]i32{ b_mx.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_mt.id, b_mp.id, b_ma.id, ec.b_w1.id }, 9);
                 ck.?.s_moe_down_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_DOWN_MB, &[_]i32{ b_ma.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_mt.id, b_mp.id, b_my.id, ec.b_w1.id }, 8);
                 ck.?.s_moe_ys_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_my.id, b_moe_ys.id }, 2);
-                std.debug.print("VK_PREFILL_MOE_MB on: max_tok={d} (grouped-by-expert Q2 BM<=8)\n", .{max_t});
+                std.debug.print("VK_PREFILL_MOE_MB on: max_tok={d} (grouped-by-expert Q2 BM<=4)\n", .{max_t});
             }
             ck_pinned = try a.alloc(bool, ec.slots);
             @memset(ck_pinned, false);
@@ -2997,6 +2997,7 @@ pub const VkQwen4Engine = struct {
         var t_a5_ns: u64 = 0;
         var t_b_ns: u64 = 0;
         var t_c_ns: u64 = 0;
+        var t_c_routed_ns: u64 = 0;
         const do_prof = (std.c.getenv("TF_VK_PROFILE") != null);
 
         for (0..eng.mc.layers) |L| {
@@ -3225,7 +3226,7 @@ pub const VkQwen4Engine = struct {
                     var pos_e: u32 = exp_off[e];
                     var rem_e: u32 = counts[e];
                     while (rem_e > 0) {
-                        const cnt: u32 = @min(rem_e, 8);
+                        const cnt: u32 = @min(rem_e, 4);
                         tiles_u32[n_moe_tiles * 4 + 0] = @intCast(sl);
                         tiles_u32[n_moe_tiles * 4 + 1] = pos_e;
                         tiles_u32[n_moe_tiles * 4 + 2] = cnt;
@@ -3302,7 +3303,7 @@ pub const VkQwen4Engine = struct {
                     .up_s_off = eng.ec.gate_s,
                     .half_slots = eng.ec.half_slots,
                 };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, ck.s_moe_gus_mb, &pc_gus_mb, @sizeOf(PcMoeGusMb), (eng.MI + 3) / 4, n_moe_tiles, 1);
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, ck.s_moe_gus_mb, &pc_gus_mb, @sizeOf(PcMoeGusMb), (eng.MI + 7) / 8, n_moe_tiles, 1);
                 const pc_md_mb: PcMoeDownMb = .{
                     .n_tiles = n_moe_tiles,
                     .n = eng.D,
@@ -3313,7 +3314,12 @@ pub const VkQwen4Engine = struct {
                     .s_off = eng.ec.gate_s + eng.ec.up_s,
                     .half_slots = eng.ec.half_slots,
                 };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, ck.s_moe_down_mb, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 3) / 4, n_moe_tiles, 1);
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, ck.s_moe_down_mb, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 15) / 16, n_moe_tiles, 1);
+                if (do_prof) {
+                    if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                    t_c_routed_ns += nowNs() - tpc0;
+                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                }
                 const unit_ys_bytes: usize = ut * @as(usize, eng.TK) * @as(usize, eng.D) * 2;
                 for (0..n_units) |u| {
                     const sb = u * ck.snap_stride;
@@ -3349,7 +3355,7 @@ pub const VkQwen4Engine = struct {
             if (do_prof) t_c_ns += nowNs() - tpc0;
         }
         if (do_prof) {
-            std.debug.print("VK_PREFILL_PROF tok={d} a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms c_moe={d}ms\n", .{
+            std.debug.print("VK_PREFILL_PROF tok={d} a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms c_moe={d}ms (routed={d}ms rest={d}ms)\n", .{
                 toks.len,
                 t_a1_ns / 1_000_000,
                 t_a2_ns / 1_000_000,
@@ -3358,6 +3364,8 @@ pub const VkQwen4Engine = struct {
                 t_a5_ns / 1_000_000,
                 t_b_ns / 1_000_000,
                 t_c_ns / 1_000_000,
+                t_c_routed_ns / 1_000_000,
+                (t_c_ns -| t_c_routed_ns) / 1_000_000,
             });
         }
 
