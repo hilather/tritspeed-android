@@ -3546,7 +3546,7 @@ pub const VkQwen4Engine = struct {
 
             // Phase A: attention / GDN half of layer L for every unit, in order (the recurrent state, the
             // KV cache and the conv banks advance unit by unit), then snapshot what the MLP half reads.
-            if (eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 32) {
+            if (eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8) {
                 const n_tok: u32 = @intCast(n_units * 2);
                 // A1 (GPU): PLE + Attn HC mix -> b_hmx_mixed[n_tok, D]
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
