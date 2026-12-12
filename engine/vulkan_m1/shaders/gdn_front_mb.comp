@@ -1,0 +1,90 @@
+#version 450
+#include "common.glsl"
+
+// Batched multi-token (n_tok = 2 * n_units, n_units >= 1) GDN Part 1 (Conv1D + SiLU + L2 norm).
+// Keeps the 3-tap conv history in registers across the entire chunk (loads CONV and CW ONCE,
+// writes final S_{n_tok-1} -> last_bank and S_{n_tok} -> alt_bank ONCE).
+// Bit-exact with running gdn_front_m2.comp n_units times sequentially.
+// Dispatch: (ch / 128, 1, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };        // [n_tok * x_stride]
+layout(set = 0, binding = 1) buffer ConvBuf { uint16_t CONV[]; };          // [2 * 3 * ch]
+layout(set = 0, binding = 2) readonly buffer CwBuf { float CW[]; };        // [ch * 4]
+layout(set = 0, binding = 3) writeonly buffer FrontBuf { float FRONT[]; }; // [n_tok * ch]
+
+layout(push_constant) uniform PC {
+    uint keys;      // 16
+    uint values;    // 32
+    uint conv_bf16; // 0 or 1
+    uint cur_bank;  // 0 or 1 (starting bank)
+    uint x_stride;  // element stride between tokens in X (PW_STRIDE)
+    uint n_tok;     // even, >= 2
+} pc;
+
+shared float sh_sq[128];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..127
+    uint blk = gl_WorkGroupID.x;       // 0..(ch/128 - 1)
+    uint ch = pc.keys * 256u + pc.values * 128u;
+    uint i = blk * 128u + tid;
+    uint cur_off = pc.cur_bank * (3u * ch);
+
+    uint16_t c0 = CONV[cur_off + i];
+    uint16_t c1 = CONV[cur_off + ch + i];
+    uint16_t c2 = CONV[cur_off + 2u * ch + i];
+
+    float w0 = CW[i * 4u + 0u];
+    float w1 = CW[i * 4u + 1u];
+    float w2 = CW[i * 4u + 2u];
+    float w3 = CW[i * 4u + 3u];
+
+    uint16_t prev0 = c0;
+    uint16_t prev1 = c1;
+    uint16_t prev2 = c2;
+
+    bool do_norm = (blk < 2u * pc.keys);
+    float q_sc = (blk < pc.keys) ? (1.0 / sqrt(128.0)) : 1.0;
+
+    for (uint t = 0u; t < pc.n_tok; ++t) {
+        uint16_t xt = X[t * pc.x_stride + i];
+        float sum = w0 * bf(c0) + w1 * bf(c1) + w2 * bf(c2) + w3 * bf(xt);
+        float val = cut(tf_silu(pc.conv_bf16 != 0u ? cut(sum) : sum));
+
+        if (do_norm) {
+            sh_sq[tid] = val * val;
+            barrier();
+            float ss = 0.0;
+            for (uint d = 0u; d < 128u; ++d) {
+                ss += sh_sq[d];
+            }
+            float inv = (1.0 / sqrt(ss + 1e-6)) * q_sc;
+            val *= inv;
+            barrier();
+        }
+        FRONT[t * ch + i] = val;
+
+        prev0 = c0;
+        prev1 = c1;
+        prev2 = c2;
+        c0 = c1;
+        c1 = c2;
+        c2 = xt;
+    }
+
+    // After n_units = n_tok / 2 steps, last_bank holds S_{n_tok-1} and alt_bank holds S_{n_tok}.
+    uint n_units = pc.n_tok >> 1u;
+    uint last_bank = pc.cur_bank ^ ((n_units - 1u) & 1u);
+    uint alt_bank = 1u - last_bank;
+    uint last_off = last_bank * (3u * ch);
+    uint alt_off = alt_bank * (3u * ch);
+
+    CONV[last_off + i] = prev0;
+    CONV[last_off + ch + i] = prev1;
+    CONV[last_off + 2u * ch + i] = prev2;
+
+    CONV[alt_off + i] = c0;
+    CONV[alt_off + ch + i] = c1;
+    CONV[alt_off + 2u * ch + i] = c2;
+}

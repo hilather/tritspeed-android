@@ -61,6 +61,8 @@ const c = struct {
     pub const VK_PIPE_HC_UP_MIX_Q4_MB: u32 = 51;
     pub const VK_PIPE_ROUTER_LOGITS_MB: u32 = 52;
     pub const VK_PIPE_ROUTE_TOPK_MB: u32 = 53;
+    pub const VK_PIPE_GDN_FRONT_MB: u32 = 54;
+    pub const VK_PIPE_GDN_RECUR_MB: u32 = 55;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -152,6 +154,8 @@ const spv_bf16_gemv_mb align(4) = @embedFile("shaders/spv/bf16_gemv_mb.spv").*;
 const spv_hc_up_mix_q4_mb align(4) = @embedFile("shaders/spv/hc_up_mix_q4_mb.spv").*;
 const spv_router_logits_mb align(4) = @embedFile("shaders/spv/router_logits_mb.spv").*;
 const spv_route_topk_mb align(4) = @embedFile("shaders/spv/route_topk_mb.spv").*;
+const spv_gdn_front_mb align(4) = @embedFile("shaders/spv/gdn_front_mb.spv").*;
+const spv_gdn_recur_mb align(4) = @embedFile("shaders/spv/gdn_recur_mb.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -754,7 +758,7 @@ const ExpertCache = struct {
         std.mem.writeInt(u32, meta[16..20], ec.gate_s, .little);
         std.mem.writeInt(u32, meta[20..24], ec.down_s, .little);
         mix(&h, &meta);
-        var head_buf: [64]u8 = undefined;
+        var sample_buf: [4096]u8 = undefined;
         var sz_buf: [8]u8 = undefined;
         for (0..ec.n_shards) |i| {
             const fd = ec.buf_fds[i];
@@ -762,7 +766,17 @@ const ExpertCache = struct {
             const sz: u64 = if (sz_raw > 0) @intCast(sz_raw) else 0;
             std.mem.writeInt(u64, &sz_buf, sz, .little);
             mix(&h, &sz_buf);
-            if (preadAll(fd, &head_buf, 0)) mix(&h, &head_buf);
+            // Sample 16 evenly-spaced 4 KB slices across the full shard (header, interior weights, tail)
+            // so same-size shard replacements (e.g. abliterated weights) always invalidate stale packs.
+            if (sz > 0) {
+                const n_samples: u64 = 16;
+                for (0..n_samples) |si| {
+                    const max_off: u64 = if (sz > sample_buf.len) sz - sample_buf.len else 0;
+                    const off: u64 = if (n_samples > 1) (max_off * si) / (n_samples - 1) else 0;
+                    const want: usize = @intCast(@min(@as(u64, sample_buf.len), sz - off));
+                    if (preadAll(fd, sample_buf[0..want], off)) mix(&h, sample_buf[0..want]);
+                }
+            }
         }
         return h;
     }
@@ -1758,6 +1772,20 @@ const LayerSets = struct {
     s_mlp_inj_mb: i32 = -1,
     s_mlp_up_mb: i32 = -1,
     s_router_logits_mb: i32 = -1,
+    wb_w_id: i32 = -1,
+    wb_s_id: i32 = -1,
+    wb_b_id: i32 = -1,
+    wa_w_id: i32 = -1,
+    wa_s_id: i32 = -1,
+    wa_b_id: i32 = -1,
+    cw_id: i32 = -1,
+    alog_id: i32 = -1,
+    dt_id: i32 = -1,
+    gnorm_id: i32 = -1,
+    s_b_mb: i32 = -1,
+    s_a_mb: i32 = -1,
+    s_gdn_front_mb: i32 = -1,
+    s_gdn_recur_mb: i32 = -1,
 };
 
 const MtpSets = struct {
@@ -1828,6 +1856,8 @@ const PcBf16Mb = extern struct { n: u32, k: u32, act: u32, streams: u32, y_strid
 const PcUpMixMb = extern struct { hidden: u32, streams: u32, k: u32, n_tok: u32 };
 const PcRouterLogitsMb = extern struct { k: u32, experts: u32, out_stride: u32, n_tok: u32 };
 const PcRouteTopkMb = extern struct { experts: u32, topk: u32, log_stride: u32, pick_stride: u32, n_tok: u32 };
+const PcGdnFrontMb = extern struct { keys: u32, values: u32, conv_bf16: u32, cur_bank: u32, x_stride: u32, n_tok: u32 };
+const PcGdnRecurMb = extern struct { keys: u32, values: u32, gate_sig: u32, norm_mid: u32, eps: f32, cur_bank: u32, x_stride: u32, n_tok: u32 };
 const PcRouterLogitsM2 = extern struct { k: u32, experts: u32, out_stride: u32 };
 const PcWbNormM2 = extern struct { hidden: u32, streams: u32, do_wb: u32, round_hf: u32, eps: f32, inj_stride: u32 };
 const PcBf16M2 = extern struct { n: u32, k: u32, act: u32, streams: u32, y_stride: u32 };
@@ -1887,6 +1917,20 @@ pub fn envPrefillQsaMb() bool {
 /// Controlled by TF_VK_PREFILL_HC_MB=1 (or TF_VK_PREFILL_MB=1 unless TF_VK_PREFILL_HC_MB=0).
 pub fn envPrefillHcMb() bool {
     if (std.c.getenv("TF_VK_PREFILL_HC_MB")) |ep| {
+        const s = std.mem.span(ep);
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+    }
+    if (std.c.getenv("TF_VK_PREFILL_MB")) |ep| {
+        const s = std.mem.span(ep);
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+    }
+    return false;
+}
+
+/// Enable batched GDN conv1d + L2-hot recurrence in HMX chunked prefill.
+/// Controlled by TF_VK_PREFILL_GDN_MB=1 (or TF_VK_PREFILL_MB=1 unless TF_VK_PREFILL_GDN_MB=0).
+pub fn envPrefillGdnMb() bool {
+    if (std.c.getenv("TF_VK_PREFILL_GDN_MB")) |ep| {
         const s = std.mem.span(ep);
         return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
     }
@@ -1965,6 +2009,9 @@ const ChunkPrefill = struct {
     // Optional batched QSA prefill (TF_VK_PREFILL_QSA_MB=1 / TF_VK_PREFILL_MB=1).
     qsa_mb_on: bool = false,
     b_qsa_q_mb: VkBuf = undefined,
+    // Optional batched GDN prefill (TF_VK_PREFILL_GDN_MB=1 / TF_VK_PREFILL_MB=1).
+    gdn_mb_on: bool = false,
+    b_gdn_front_mb: VkBuf = undefined,
     // Optional batched A1/A5 HC + router prefill (TF_VK_PREFILL_HC_MB=1 / TF_VK_PREFILL_MB=1).
     hc_mb_on: bool = false,
     b_hc_normed: VkBuf = undefined,
@@ -2176,6 +2223,8 @@ pub const VkQwen4Engine = struct {
             spv(&spv_hc_up_mix_q4_mb, 6, 16),
             spv(&spv_router_logits_mb, 4, 16),
             spv(&spv_route_topk_mb, 3, 20),
+            spv(&spv_gdn_front_mb, 4, 24),
+            spv(&spv_gdn_recur_mb, 7, 32),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -2388,6 +2437,16 @@ pub const VkQwen4Engine = struct {
                 @memset(b_state.asF32(), 0);
                 ls.b_conv = b_conv;
                 ls.b_state = b_state;
+                ls.wb_w_id = wb.w.id;
+                ls.wb_s_id = wb.s.id;
+                ls.wb_b_id = wb.b.id;
+                ls.wa_w_id = wa.w.id;
+                ls.wa_s_id = wa.s.id;
+                ls.wa_b_id = wa.b.id;
+                ls.cw_id = cw.id;
+                ls.alog_id = alog.id;
+                ls.dt_id = dt.id;
+                ls.gnorm_id = gnorm.id;
                 const q8p = if (want_mtp) p_gemv_m2 else p_gemv;
                 ls.s_qkv = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wqkv.w.id, wqkv.s.id, wqkv.b.id, b_gdn_in.id }, 5);
                 ls.s_z = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wz.w.id, wz.s.id, wz.b.id, b_gdn_in.id }, 5);
@@ -2714,6 +2773,20 @@ pub const VkQwen4Engine = struct {
                         }
                     }
                     std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (4-tok KV-reuse + subgroupAdd)\n", .{max_t});
+                }
+                if (q4_mode and envPrefillGdnMb()) {
+                    const b_gfm = try VkBuf.alloc(vk, max_t * CH * 4);
+                    ck.?.gdn_mb_on = true;
+                    ck.?.b_gdn_front_mb = b_gfm;
+                    for (&layers) |*ls_g| {
+                        if (ls_g.is_linear) {
+                            ls_g.s_b_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_g.wb_w_id, ls_g.wb_s_id, ls_g.wb_b_id, b_hg.id }, 5);
+                            ls_g.s_a_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_g.wa_w_id, ls_g.wa_s_id, ls_g.wa_b_id, b_hg.id }, 5);
+                            ls_g.s_gdn_front_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_GDN_FRONT_MB, &[_]i32{ b_hg.id, ls_g.b_conv.?.id, ls_g.cw_id, b_gfm.id }, 4);
+                            ls_g.s_gdn_recur_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_GDN_RECUR_MB, &[_]i32{ b_hg.id, b_gfm.id, ls_g.b_state.?.id, ls_g.alog_id, ls_g.dt_id, ls_g.gnorm_id, b_ha.id }, 7);
+                        }
+                    }
+                    std.debug.print("VK_PREFILL_GDN_MB on: max_tok={d} (batched GDN conv + L2-hot recurrence)\n", .{max_t});
                 }
                 if (q4_mode and envPrefillHcMb()) {
                     const b_hcn = try VkBuf.alloc(vk, max_t * W * 2);
@@ -3540,7 +3613,19 @@ pub const VkQwen4Engine = struct {
                 const tp2: u64 = if (do_prof) nowNs() else 0;
                 t_a2_ns += tp2 - tp1;
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
-                if (!ls.is_linear and ck.qsa_mb_on) {
+                if (ls.is_linear and ck.gdn_mb_on) {
+                    const pc_b_mb: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_b_mb, &pc_b_mb, @sizeOf(PcQ4SnMb), (eng.VH + 3) / 4, (n_tok + 3) / 4, 1);
+                    const pc_a_mb: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW + eng.VH, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_a_mb, &pc_a_mb, @sizeOf(PcQ4SnMb), (eng.VH + 3) / 4, (n_tok + 3) / 4, 1);
+                    c.tf_vk_l0_barrier(vk);
+                    const pc_gf_mb: PcGdnFrontMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, 1, 1);
+                    const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR_MB, ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
+                    eng.pos = @intCast(pos0 + (n_units - 1) * 2);
+                    eng.cur_bank = bank0 ^ @as(u32, @intCast((n_units - 1) & 1));
+                } else if (!ls.is_linear and ck.qsa_mb_on) {
                     const pc_qp_mb: PcQsaPrepMb = .{
                         .nq = eng.NQ,
                         .nkv = eng.NKV,

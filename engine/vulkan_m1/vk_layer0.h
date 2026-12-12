@@ -57,7 +57,9 @@ enum {
     VK_PIPE_HC_UP_MIX_Q4_MB = 51,
     VK_PIPE_ROUTER_LOGITS_MB = 52,
     VK_PIPE_ROUTE_TOPK_MB = 53,
-    VK_PIPE_COUNT = 54
+    VK_PIPE_GDN_FRONT_MB = 54,
+    VK_PIPE_GDN_RECUR_MB = 55,
+    VK_PIPE_COUNT = 56
 };
 
 typedef struct TfVkSpv {

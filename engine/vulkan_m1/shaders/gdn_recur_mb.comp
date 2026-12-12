@@ -1,0 +1,154 @@
+#version 450
+#include "common.glsl"
+
+// Batched multi-token (n_tok = 2 * n_units, n_units >= 1) GDN Part 2 (Recurrent Delta Rule).
+// Runs all n_units pairs in ONE dispatch, keeping the 2 MB working STATE hot in L2 cache
+// (updating cur_bank in-place without redundant alt_bank writes until the final pair).
+// Bit-exact with running gdn_recur_m2.comp n_units times sequentially.
+// Dispatch: (values, 1, 1) = (32, 1, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };        // [n_tok * x_stride]
+layout(set = 0, binding = 1) readonly buffer FrontBuf { float FRONT[]; };  // [n_tok * ch]
+layout(set = 0, binding = 2) buffer StateBuf { float STATE[]; };           // [2 * values * 128 * 128]
+layout(set = 0, binding = 3) readonly buffer AlogBuf { float ALOG[]; };    // [values]
+layout(set = 0, binding = 4) readonly buffer DtBuf { float DT[]; };        // [values]
+layout(set = 0, binding = 5) readonly buffer NormBuf { float NORM[]; };    // [128]
+layout(set = 0, binding = 6) writeonly buffer OutBuf { uint16_t OUT[]; };  // [n_tok * values * 128]
+
+layout(push_constant) uniform PC {
+    uint keys;          // 16
+    uint values;        // 32
+    uint gate_sigmoid;  // 1 = sigmoid, 0 = silu
+    uint norm_mid_bf16; // 1 = true
+    float eps;
+    uint cur_bank;      // 0 or 1 (starting bank)
+    uint x_stride;      // element stride between tokens in X (PW_STRIDE)
+    uint n_tok;         // even, >= 2
+} pc;
+
+shared float sh_q0[128];
+shared float sh_k0[128];
+shared float sh_q1[128];
+shared float sh_k1[128];
+shared float sh_ys0[128];
+shared float sh_ys1[128];
+
+void main() {
+    uint d = gl_LocalInvocationID.x; // 0..127
+    uint head = gl_WorkGroupID.x;    // 0..31
+    uint ch = pc.keys * 256u + pc.values * 128u;
+    uint kh = head / (pc.values / pc.keys);
+    uint out_stride = pc.values * 128u;
+
+    float alog = exp(ALOG[head]);
+    float dt = DT[head];
+    float norm_d = NORM[d];
+
+    uint bank_elems = pc.values * 128u * 128u;
+    uint work_base = pc.cur_bank * bank_elems + head * 128u * 128u;
+
+    uint n_units = pc.n_tok >> 1u;
+    uint last_bank = pc.cur_bank ^ ((n_units - 1u) & 1u);
+    uint alt_bank = 1u - last_bank;
+    uint last_base = last_bank * bank_elems + head * 128u * 128u;
+    uint alt_base = alt_bank * bank_elems + head * 128u * 128u;
+
+    for (uint u = 0u; u < n_units; ++u) {
+        uint t0 = u << 1u;
+        uint t1 = t0 + 1u;
+        uint f0 = t0 * ch;
+        uint f1 = t1 * ch;
+        uint x0 = t0 * pc.x_stride;
+        uint x1 = t1 * pc.x_stride;
+
+        sh_q0[d] = FRONT[f0 + kh * 128u + d];
+        sh_k0[d] = FRONT[f0 + pc.keys * 128u + kh * 128u + d];
+        sh_q1[d] = FRONT[f1 + kh * 128u + d];
+        sh_k1[d] = FRONT[f1 + pc.keys * 128u + kh * 128u + d];
+        barrier();
+
+        float ap0 = bf(X[x0 + ch + pc.values * 129u + head]) + dt;
+        float sp0 = ap0 > 20.0 ? ap0 : log(1.0 + exp(ap0));
+        float decay0 = exp(-alog * sp0);
+        float beta0 = cut(tf_sigmoid(bf(X[x0 + ch + pc.values * 128u + head])));
+        float vd0 = cut(FRONT[f0 + 2u * pc.keys * 128u + head * 128u + d]);
+
+        float ap1 = bf(X[x1 + ch + pc.values * 129u + head]) + dt;
+        float sp1 = ap1 > 20.0 ? ap1 : log(1.0 + exp(ap1));
+        float decay1 = exp(-alog * sp1);
+        float beta1 = cut(tf_sigmoid(bf(X[x1 + ch + pc.values * 128u + head])));
+        float vd1 = cut(FRONT[f1 + 2u * pc.keys * 128u + head * 128u + d]);
+
+        // Pass 1: exact 2-token fused prediction from work_base
+        float dot_k0_k1 = 0.0;
+        float p0_raw = 0.0;
+        float p1_s0 = 0.0;
+        for (uint j = 0u; j < 128u; ++j) {
+            float k0j = sh_k0[j];
+            float k1j = sh_k1[j];
+            float s0 = STATE[work_base + j * 128u + d];
+            dot_k0_k1 = fma(k0j, k1j, dot_k0_k1);
+            p0_raw = fma(s0, k0j, p0_raw);
+            p1_s0 = fma(s0, k1j, p1_s0);
+        }
+        float predicted0 = p0_raw * decay0;
+        float correction0 = (vd0 - predicted0) * beta0;
+        float predicted1 = fma(p1_s0 * decay0, decay1, (dot_k0_k1 * correction0) * decay1);
+        float correction1 = (vd1 - predicted1) * beta1;
+
+        // Pass 2: update STATE and compute y0, y1
+        float y0 = 0.0;
+        float y1 = 0.0;
+        if (u + 1u < n_units) {
+            for (uint j = 0u; j < 128u; ++j) {
+                uint off = j * 128u + d;
+                float s1 = fma(STATE[work_base + off], decay0, sh_k0[j] * correction0);
+                y0 = fma(s1, sh_q0[j], y0);
+                float s2 = fma(s1, decay1, sh_k1[j] * correction1);
+                STATE[work_base + off] = s2;
+                y1 = fma(s2, sh_q1[j], y1);
+            }
+        } else {
+            for (uint j = 0u; j < 128u; ++j) {
+                uint off = j * 128u + d;
+                float s1 = fma(STATE[work_base + off], decay0, sh_k0[j] * correction0);
+                STATE[last_base + off] = s1;
+                y0 = fma(s1, sh_q0[j], y0);
+                float s2 = fma(s1, decay1, sh_k1[j] * correction1);
+                STATE[alt_base + off] = s2;
+                y1 = fma(s2, sh_q1[j], y1);
+            }
+        }
+
+        float yf0 = bf(to_bf16(y0));
+        float yf1 = bf(to_bf16(y1));
+        sh_ys0[d] = yf0 * yf0;
+        sh_ys1[d] = yf1 * yf1;
+        barrier();
+
+        float ss0 = 0.0;
+        float ss1 = 0.0;
+        for (uint j = 0u; j < 128u; ++j) {
+            ss0 += sh_ys0[j];
+            ss1 += sh_ys1[j];
+        }
+        float inv0 = 1.0 / sqrt(ss0 / 128.0 + pc.eps);
+        float inv1 = 1.0 / sqrt(ss1 / 128.0 + pc.eps);
+
+        float w0 = cut(yf0 * inv0) * norm_d;
+        float w1 = cut(yf1 * inv1) * norm_d;
+        if (pc.norm_mid_bf16 != 0u) {
+            w0 = cut(w0);
+            w1 = cut(w1);
+        }
+        float z0 = bf(X[x0 + ch + head * 128u + d]);
+        float z1 = bf(X[x1 + ch + head * 128u + d]);
+        float g0 = pc.gate_sigmoid != 0u ? tf_sigmoid(z0) : tf_silu(z0);
+        float g1 = pc.gate_sigmoid != 0u ? tf_sigmoid(z1) : tf_silu(z1);
+
+        OUT[t0 * out_stride + head * 128u + d] = to_bf16(w0 * g0);
+        OUT[t1 * out_stride + head * 128u + d] = to_bf16(w1 * g1);
+        barrier();
+    }
+}
