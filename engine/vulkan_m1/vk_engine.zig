@@ -2012,6 +2012,9 @@ const ChunkPrefill = struct {
     // Optional batched GDN prefill (TF_VK_PREFILL_GDN_MB=1 / TF_VK_PREFILL_MB=1).
     gdn_mb_on: bool = false,
     b_gdn_front_mb: VkBuf = undefined,
+    // Single-submit MTP absorb staging (allocated when mtp != null).
+    b_mtp_emb_ck: VkBuf = undefined,
+    s_mtp_emb_in: i32 = -1,
     // Optional batched A1/A5 HC + router prefill (TF_VK_PREFILL_HC_MB=1 / TF_VK_PREFILL_MB=1).
     hc_mb_on: bool = false,
     b_hc_normed: VkBuf = undefined,
@@ -2736,6 +2739,12 @@ pub const VkQwen4Engine = struct {
                 .pin_list = try a.alloc(i32, 256),
                 .n_uniq = try a.alloc(u32, units),
             };
+            if (mtp_sets) |ms_ck| {
+                const max_t_mtp: usize = @as(usize, units) * ut;
+                const b_mec = try VkBuf.alloc(vk, max_t_mtp * D * 2);
+                ck.?.b_mtp_emb_ck = b_mec;
+                ck.?.s_mtp_emb_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_mec.id, ms_ck.b_emb.id }, 2);
+            }
             if (want_hmx_prefill and units * ut <= 512) {
                 const max_t: usize = @as(usize, units) * ut;
                 const gdn_stride: usize = if (want_mtp) PW_STRIDE else PW;
@@ -3502,26 +3511,188 @@ pub const VkQwen4Engine = struct {
         const W2: usize = @as(usize, eng.W) * 2;
         const ple_dim: usize = eng.mc.ple_dim;
 
-        // Host side, in token order: embeddings (replicated over the S streams) and PLE n-gram rows.
-        for (0..n_units) |u| {
-            for (0..ut) |j| {
-                const tok = toks[u * ut + j];
-                const dst = ck.b_h.ptr[u * ck.h_bytes + j * W2 ..][0..W2];
-                var emb: [4096]u8 = undefined;
-                const raw = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, tok) * D2, D2, emb[0..D2]);
-                for (0..eng.S) |s_idx| @memcpy(dst[s_idx * D2 ..][0..D2], raw);
-                if (eng.mc.ple[1]) {
-                    var ple_ids: [16]usize = undefined;
-                    try eng.ple_policy.step(&eng.ple_tail_toks, tok, &ple_ids);
-                    const head_w = ple_dim / ple_ids.len;
-                    const pbytes: []align(2) u8 = @alignCast(ck.b_ple.ptr[u * ck.ple_bytes + j * ple_dim * 2 ..][0 .. ple_dim * 2]);
-                    const pd = std.mem.bytesAsSlice(u16, pbytes);
-                    for (ple_ids, 0..) |pid, jj| {
-                        try lookupPleRow(&eng.r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, pd[jj * head_w ..][0..head_w], eng.ple_weight_scale);
+        const do_prof = (std.c.getenv("TF_VK_PROFILE") != null);
+        const t_ple0: u64 = if (do_prof) nowNs() else 0;
+
+        // Host side: compute sequential PLE n-gram IDs first, then load all embeddings + PLE rows in parallel.
+        const n_tok_all: usize = toks.len;
+        const max_ple_shards = 16;
+        const ShardLoc = struct { fd: std.c.fd_t = -1, base: u64 = 0, rows: usize = 0 };
+        var emb_loc: ShardLoc = .{};
+        var ple_locs: [max_ple_shards]ShardLoc = @splat(.{});
+        var n_ple_shards: usize = 0;
+        var can_fast_pread = eng.r.lazy;
+        if (can_fast_pread) {
+            const files = eng.r.checkpoint.files.items;
+            for (files) |*f| {
+                if (f.names.get("model.language_model.embed_tokens.weight")) |ew| {
+                    emb_loc = .{ .fd = f.file.handle, .base = f.data + ew.begin, .rows = 0 };
+                    break;
+                }
+            }
+            if (emb_loc.fd < 0) can_fast_pread = false;
+            if (can_fast_pread and eng.mc.ple[1]) {
+                var nb_ple: [200]u8 = undefined;
+                for (0..max_ple_shards) |si| {
+                    const wn = std.fmt.bufPrint(&nb_ple, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{si}) catch break;
+                    const t_hdr = eng.r.header.get(wn) orelse break;
+                    var found_fd: std.c.fd_t = -1;
+                    var found_base: u64 = 0;
+                    for (files) |*f| {
+                        if (f.names.get(wn)) |ew| {
+                            found_fd = f.file.handle;
+                            found_base = f.data + ew.begin;
+                            break;
+                        }
+                    }
+                    if (found_fd < 0) {
+                        can_fast_pread = false;
+                        break;
+                    }
+                    ple_locs[si] = .{ .fd = found_fd, .base = found_base, .rows = t_hdr.shape[0] };
+                    n_ple_shards += 1;
+                }
+                if (n_ple_shards == 0) can_fast_pread = false;
+            }
+        }
+
+        if (can_fast_pread) {
+            var all_ple_ids: [512][16]usize = undefined;
+            if (eng.mc.ple[1]) {
+                for (0..n_tok_all) |ti| {
+                    try eng.ple_policy.step(&eng.ple_tail_toks, toks[ti], &all_ple_ids[ti]);
+                }
+            }
+            const has_mtp_stage = (ut == 2 and eng.mtp != null and ck.s_mtp_emb_in >= 0);
+            const LoadCtx = struct {
+                eng: *VkQwen4Engine,
+                ck: *ChunkPrefill,
+                toks: []const u32,
+                mtp_next: u32,
+                has_mtp_stage: bool,
+                ut: usize,
+                D2: usize,
+                W2: usize,
+                ple_dim: usize,
+                emb_loc: ShardLoc,
+                ple_locs: [max_ple_shards]ShardLoc,
+                n_ple_shards: usize,
+                all_ple_ids: *const [512][16]usize,
+                next_ti: std.atomic.Value(usize),
+                err_flag: std.atomic.Value(u32),
+
+                fn run(ctx: *@This()) void {
+                    var emb: [4096]u8 = undefined;
+                    var ple_raw: [512]u8 = undefined;
+                    const head_w = ctx.ple_dim / 16;
+                    while (true) {
+                        if (ctx.err_flag.load(.acquire) != 0) return;
+                        const ti = ctx.next_ti.fetchAdd(1, .acq_rel);
+                        if (ti >= ctx.toks.len) return;
+                        const u = ti / ctx.ut;
+                        const j = ti % ctx.ut;
+                        const tok = ctx.toks[ti];
+                        if (!preadAll(ctx.emb_loc.fd, emb[0..ctx.D2], ctx.emb_loc.base + @as(u64, tok) * ctx.D2)) {
+                            ctx.err_flag.store(1, .release);
+                            return;
+                        }
+                        const dst = ctx.ck.b_h.ptr[u * ctx.ck.h_bytes + j * ctx.W2 ..][0..ctx.W2];
+                        for (0..ctx.eng.S) |s_idx| @memcpy(dst[s_idx * ctx.D2 ..][0..ctx.D2], emb[0..ctx.D2]);
+
+                        if (ctx.has_mtp_stage) {
+                            const next_t = if (ti + 1 < ctx.toks.len) ctx.toks[ti + 1] else ctx.mtp_next;
+                            const mdst = ctx.ck.b_mtp_emb_ck.ptr[ti * ctx.D2 ..][0..ctx.D2];
+                            if (!preadAll(ctx.emb_loc.fd, mdst, ctx.emb_loc.base + @as(u64, next_t) * ctx.D2)) {
+                                ctx.err_flag.store(2, .release);
+                                return;
+                            }
+                        }
+
+                        if (ctx.eng.mc.ple[1]) {
+                            const pbytes: []align(2) u8 = @alignCast(ctx.ck.b_ple.ptr[u * ctx.ck.ple_bytes + j * ctx.ple_dim * 2 ..][0 .. ctx.ple_dim * 2]);
+                            const pd = std.mem.bytesAsSlice(u16, pbytes);
+                            const rows0 = ctx.ple_locs[0].rows;
+                            for (ctx.all_ple_ids[ti], 0..) |pid, jj| {
+                                var shard = pid / rows0;
+                                var row = pid - shard * rows0;
+                                while (shard < ctx.n_ple_shards and row >= ctx.ple_locs[shard].rows) {
+                                    row -= ctx.ple_locs[shard].rows;
+                                    shard += 1;
+                                }
+                                if (shard >= ctx.n_ple_shards) {
+                                    ctx.err_flag.store(3, .release);
+                                    return;
+                                }
+                                const sloc = ctx.ple_locs[shard];
+                                if (!preadAll(sloc.fd, ple_raw[0..head_w], sloc.base + @as(u64, row) * head_w)) {
+                                    ctx.err_flag.store(4, .release);
+                                    return;
+                                }
+                                const out = pd[jj * head_w ..][0..head_w];
+                                for (out, 0..) |*o, k| {
+                                    o.* = roundBf16(fp8E4M3(ple_raw[k]) * ctx.eng.ple_weight_scale);
+                                }
+                            }
+                        }
+                    }
+                }
+            };
+            var lctx = LoadCtx{
+                .eng = eng,
+                .ck = ck,
+                .toks = toks,
+                .mtp_next = mtp_next,
+                .has_mtp_stage = has_mtp_stage,
+                .ut = ut,
+                .D2 = D2,
+                .W2 = W2,
+                .ple_dim = ple_dim,
+                .emb_loc = emb_loc,
+                .ple_locs = ple_locs,
+                .n_ple_shards = n_ple_shards,
+                .all_ple_ids = &all_ple_ids,
+                .next_ti = std.atomic.Value(usize).init(0),
+                .err_flag = std.atomic.Value(u32).init(0),
+            };
+            const n_load_th: usize = @min(n_tok_all, @as(usize, 8));
+            var lth: [8]?std.Thread = @splat(null);
+            for (1..n_load_th) |i| {
+                lth[i] = std.Thread.spawn(.{}, LoadCtx.run, .{&lctx}) catch null;
+            }
+            lctx.run();
+            for (1..n_load_th) |i| {
+                if (lth[i]) |th| th.join();
+            }
+            if (lctx.err_flag.load(.acquire) != 0) return error.ShortRead;
+        } else {
+            for (0..n_units) |u| {
+                for (0..ut) |j| {
+                    const ti = u * ut + j;
+                    const tok = toks[ti];
+                    const dst = ck.b_h.ptr[u * ck.h_bytes + j * W2 ..][0..W2];
+                    var emb: [4096]u8 = undefined;
+                    const raw = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, tok) * D2, D2, emb[0..D2]);
+                    for (0..eng.S) |s_idx| @memcpy(dst[s_idx * D2 ..][0..D2], raw);
+                    if (ut == 2 and eng.mtp != null and ck.s_mtp_emb_in >= 0) {
+                        const next_t = if (ti + 1 < toks.len) toks[ti + 1] else mtp_next;
+                        const mdst = ck.b_mtp_emb_ck.ptr[ti * D2 ..][0..D2];
+                        const mraw = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, next_t) * D2, D2, mdst);
+                        if (mraw.ptr != mdst.ptr) @memcpy(mdst, mraw);
+                    }
+                    if (eng.mc.ple[1]) {
+                        var ple_ids: [16]usize = undefined;
+                        try eng.ple_policy.step(&eng.ple_tail_toks, tok, &ple_ids);
+                        const head_w = ple_dim / ple_ids.len;
+                        const pbytes: []align(2) u8 = @alignCast(ck.b_ple.ptr[u * ck.ple_bytes + j * ple_dim * 2 ..][0 .. ple_dim * 2]);
+                        const pd = std.mem.bytesAsSlice(u16, pbytes);
+                        for (ple_ids, 0..) |pid, jj| {
+                            try lookupPleRow(&eng.r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", pid, pd[jj * head_w ..][0..head_w], eng.ple_weight_scale);
+                        }
                     }
                 }
             }
         }
+        const t_ple_ns: u64 = if (do_prof) nowNs() - t_ple0 else 0;
 
         const saved_pf = eng.pf_max;
         eng.pf_max = 0; // no next-layer prefetch inside a chunk (it only warms the cache)
@@ -3538,7 +3709,6 @@ pub const VkQwen4Engine = struct {
         var t_b_ns: u64 = 0;
         var t_c_ns: u64 = 0;
         var t_c_routed_ns: u64 = 0;
-        const do_prof = (std.c.getenv("TF_VK_PROFILE") != null);
 
         for (0..eng.mc.layers) |L| {
             const ls = eng.layers[L];
@@ -3971,21 +4141,6 @@ pub const VkQwen4Engine = struct {
             if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
             if (do_prof) t_c_ns += nowNs() - tpc0;
         }
-        if (do_prof) {
-            std.debug.print("VK_PREFILL_PROF tok={d} a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms c_moe={d}ms (routed={d}ms rest={d}ms)\n", .{
-                toks.len,
-                t_a1_ns / 1_000_000,
-                t_a2_ns / 1_000_000,
-                t_a3_ns / 1_000_000,
-                t_a4_ns / 1_000_000,
-                t_a5_ns / 1_000_000,
-                t_b_ns / 1_000_000,
-                t_c_ns / 1_000_000,
-                t_c_routed_ns / 1_000_000,
-                (t_c_ns -| t_c_routed_ns) / 1_000_000,
-            });
-        }
-
         eng.pos = @intCast(pos0 + toks.len);
         if (ut == 2) eng.cur_bank = bank0 ^ @as(u32, @intCast(n_units & 1));
         for (toks, 0..) |t, k| {
@@ -3996,14 +4151,52 @@ pub const VkQwen4Engine = struct {
             }
         }
 
+        const t_mtp0: u64 = if (do_prof) nowNs() else 0;
         if (ut == 2 and eng.mtp != null) {
-            for (0..n_units) |u| {
-                @memcpy(eng.b_h.ptr[0..ck.h_bytes], ck.b_h.ptr[u * ck.h_bytes ..][0..ck.h_bytes]);
-                try eng.mtpAbsorb(0, toks[2 * u + 1]);
-                try eng.mtpAbsorb(1, if (2 * u + 2 < toks.len) toks[2 * u + 2] else mtp_next);
+            if (ck.s_mtp_emb_in >= 0) {
+                const ms = eng.mtp.?;
+                if (eng.mtp_pos + toks.len > eng.MAX_CTX) return error.ContextOverflow;
+                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                for (0..n_units) |u| {
+                    eng.copyBytes(ck.s_h_in, u * ck.h_bytes, 0, ck.h_bytes);
+                    eng.copyBytes(ck.s_mtp_emb_in, (2 * u) * D2, 0, D2);
+                    c.tf_vk_l0_barrier(vk);
+                    eng.recordMtpAbsorb(ms.s_pre_norm0);
+                    eng.mtp_pos += 1;
+                    c.tf_vk_l0_barrier(vk);
+                    eng.copyBytes(ck.s_mtp_emb_in, (2 * u + 1) * D2, 0, D2);
+                    c.tf_vk_l0_barrier(vk);
+                    eng.recordMtpAbsorb(ms.s_pre_norm1);
+                    eng.mtp_pos += 1;
+                    c.tf_vk_l0_barrier(vk);
+                }
+                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+            } else {
+                for (0..n_units) |u| {
+                    @memcpy(eng.b_h.ptr[0..ck.h_bytes], ck.b_h.ptr[u * ck.h_bytes ..][0..ck.h_bytes]);
+                    try eng.mtpAbsorb(0, toks[2 * u + 1]);
+                    try eng.mtpAbsorb(1, if (2 * u + 2 < toks.len) toks[2 * u + 2] else mtp_next);
+                }
             }
         } else if (ut == 1) {
             @memcpy(eng.b_h.ptr[0..ck.h_bytes], ck.b_h.ptr[(n_units - 1) * ck.h_bytes ..][0..ck.h_bytes]);
+        }
+        if (do_prof) {
+            const t_mtp_ns: u64 = nowNs() - t_mtp0;
+            std.debug.print("VK_PREFILL_PROF tok={d} ple={d}ms a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
+                toks.len,
+                t_ple_ns / 1_000_000,
+                t_a1_ns / 1_000_000,
+                t_a2_ns / 1_000_000,
+                t_a3_ns / 1_000_000,
+                t_a4_ns / 1_000_000,
+                t_a5_ns / 1_000_000,
+                t_b_ns / 1_000_000,
+                t_c_ns / 1_000_000,
+                t_c_routed_ns / 1_000_000,
+                (t_c_ns -| t_c_routed_ns) / 1_000_000,
+                t_mtp_ns / 1_000_000,
+            });
         }
     }
 
@@ -4011,6 +4204,39 @@ pub const VkQwen4Engine = struct {
         const ms = eng.mtp orelse return;
         const off: usize = if (stream_idx == 0) 0 else eng.W * 2;
         @memcpy(ms.b_saved_h.ptr[0 .. eng.W * 2], eng.b_h.ptr[off..][0 .. eng.W * 2]);
+    }
+
+    fn recordMtpAbsorb(eng: *VkQwen4Engine, pre_set: i32) void {
+        const ms = eng.mtp orelse return;
+        const vk = eng.vk;
+        const pc_pn: PcMtpPreNorm = .{ .hidden = eng.D, .wide = eng.W, .eps = eng.mc.eps };
+        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MTP_PRE_NORM, pre_set, &pc_pn, @sizeOf(PcMtpPreNorm), 2, 1, 1);
+        const pc_fc: PcQ8 = .{ .n = eng.D, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
+        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ms.s_fc_emb, &pc_fc, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
+        for (0..4) |si| {
+            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ms.s_fc_hid[si], &pc_fc, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
+        }
+        c.tf_vk_l0_barrier(vk);
+        const pc_af: PcMtpAddFe = .{ .hidden = eng.D };
+        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MTP_ADD_FE, ms.s_add_fe, &pc_af, @sizeOf(PcMtpAddFe), eng.D / 128, eng.S, 1);
+
+        const pc_an: PcWbNorm = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps };
+        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM, ms.s_attn_norm, &pc_an, @sizeOf(PcWbNorm), 1, 1, 1);
+        const pc_ad: PcQ8 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S };
+        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ms.s_attn_down, &pc_ad, @sizeOf(PcQ8), (eng.LR + 3) / 4, 1, 1);
+        const pc_ai: PcBf16 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S };
+        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV, ms.s_attn_inj, &pc_ai, @sizeOf(PcBf16), eng.S, 1, 1);
+        c.tf_vk_l0_barrier(vk);
+        const pc_au: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
+        c.tf_vk_l0_dispatch(vk, eng.p_hc_up, ms.s_attn_up, &pc_au, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+
+        const pc_k: PcQ8 = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD, .act = 0, .streams = eng.S };
+        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ms.s_k, &pc_k, @sizeOf(PcQ8), (eng.NKV * eng.HD + 3) / 4, 1, 1);
+        const pc_v: PcQ8 = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, .act = 0, .streams = eng.S };
+        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ms.s_v, &pc_v, @sizeOf(PcQ8), (eng.NKV * eng.HD + 3) / 4, 1, 1);
+        c.tf_vk_l0_barrier(vk);
+        const pc_qp: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.mtp_pos, .eps = eng.mc.eps, .log2base = eng.log2_theta };
+        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP, ms.s_qsa_prep, &pc_qp, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
     }
 
     fn mtpRun(eng: *VkQwen4Engine, pre_set: i32, next_tok: u32, do_draft: bool) !u32 {
