@@ -20,6 +20,7 @@ layout(push_constant) uniform PC {
     uint cur_bank;  // 0 or 1 (starting bank)
     uint x_stride;  // element stride between tokens in X (PW_STRIDE)
     uint n_tok;     // even, >= 2
+    uint tok_off;   // starting token offset in X and FRONT
 } pc;
 
 shared float sh_sq[128];
@@ -48,7 +49,7 @@ void main() {
     float q_sc = (blk < pc.keys) ? (1.0 / sqrt(128.0)) : 1.0;
 
     for (uint t = 0u; t < pc.n_tok; ++t) {
-        uint16_t xt = X[t * pc.x_stride + i];
+        uint16_t xt = X[(pc.tok_off + t) * pc.x_stride + i];
         float sum = w0 * bf(c0) + w1 * bf(c1) + w2 * bf(c2) + w3 * bf(xt);
         float val = cut(tf_silu(pc.conv_bf16 != 0u ? cut(sum) : sum));
 
@@ -63,7 +64,7 @@ void main() {
             val *= inv;
             barrier();
         }
-        FRONT[t * ch + i] = val;
+        FRONT[(pc.tok_off + t) * ch + i] = val;
 
         prev0 = c0;
         prev1 = c1;

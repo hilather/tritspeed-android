@@ -24,6 +24,7 @@ layout(push_constant) uniform PC {
     uint qsa_pw;    // stride of P per token (NQ*2*HD + 2*NKV*HD)
     float eps;      // 1e-6
     float log2base; // log2(1e7)
+    uint tok_off;   // starting token offset in P and Q
 } pc;
 
 shared float sh_ss[256];
@@ -36,7 +37,8 @@ void main() {
     if (tok >= pc.n_tok) return;
 
     uint pos = pc.pos0 + tok;
-    uint p_base = tok * pc.qsa_pw;
+    uint g_tok = pc.tok_off + tok;
+    uint p_base = g_tok * pc.qsa_pw;
     bool isq = head < pc.nq;
     uint src = p_base + (isq ? (head * 2u * pc.hd + d) : (pc.nq * 2u * pc.hd + (head - pc.nq) * pc.hd + d));
 
@@ -65,7 +67,7 @@ void main() {
     }
 
     if (isq) {
-        Q[(tok * pc.nq + head) * pc.hd + d] = to_bf16(out_v);
+        Q[(g_tok * pc.nq + head) * pc.hd + d] = to_bf16(out_v);
     } else {
         uint kvh = head - pc.nq;
         uint kv_idx = (pos * pc.nkv + kvh) * pc.hd + d;

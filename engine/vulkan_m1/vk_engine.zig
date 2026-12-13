@@ -1862,15 +1862,15 @@ const PcMoeGusM2 = extern struct { n_uniq: u32, topk: u32, n: u32, k: u32, w_str
 const PcMoeM2 = extern struct { n_uniq: u32, topk: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32 };
 const PcMoeGusMb = extern struct { n_tiles: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, up_w_off: u32, up_s_off: u32, half_slots: u32 };
 const PcMoeDownMb = extern struct { n_tiles: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32 };
-const PcQsaPrepMb = extern struct { nq: u32, nkv: u32, hd: u32, rd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, eps: f32, log2base: f32 };
-const PcQsaAttnMb = extern struct { nq: u32, nkv: u32, hd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, scale: f32, _pad: u32 = 0 };
+const PcQsaPrepMb = extern struct { nq: u32, nkv: u32, hd: u32, rd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, eps: f32, log2base: f32, tok_off: u32 = 0 };
+const PcQsaAttnMb = extern struct { nq: u32, nkv: u32, hd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, scale: f32, tok_off: u32 = 0 };
 const PcQ4SnMb = extern struct { n: u32, k: u32, out_off: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32 };
 const PcBf16Mb = extern struct { n: u32, k: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32 };
 const PcUpMixMb = extern struct { hidden: u32, streams: u32, k: u32, n_tok: u32 };
 const PcRouterLogitsMb = extern struct { k: u32, experts: u32, out_stride: u32, n_tok: u32 };
 const PcRouteTopkMb = extern struct { experts: u32, topk: u32, log_stride: u32, pick_stride: u32, n_tok: u32 };
-const PcGdnFrontMb = extern struct { keys: u32, values: u32, conv_bf16: u32, cur_bank: u32, x_stride: u32, n_tok: u32 };
-const PcGdnRecurMb = extern struct { keys: u32, values: u32, gate_sig: u32, norm_mid: u32, eps: f32, cur_bank: u32, x_stride: u32, n_tok: u32 };
+const PcGdnFrontMb = extern struct { keys: u32, values: u32, conv_bf16: u32, cur_bank: u32, x_stride: u32, n_tok: u32, tok_off: u32 = 0 };
+const PcGdnRecurMb = extern struct { keys: u32, values: u32, gate_sig: u32, norm_mid: u32, eps: f32, cur_bank: u32, x_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcShGuaMb = extern struct { n: u32, k: u32, n_tok: u32 };
 const PcRouterLogitsM2 = extern struct { k: u32, experts: u32, out_stride: u32 };
 const PcWbNormM2 = extern struct { hidden: u32, streams: u32, do_wb: u32, round_hf: u32, eps: f32, inj_stride: u32 };
@@ -2253,15 +2253,15 @@ pub const VkQwen4Engine = struct {
             spv(&spv_copy_u32, 2, 12),
             spv(&spv_moe_gate_up_silu_q2_mb, 9, 32),
             spv(&spv_moe_q2_down_mb, 8, 32),
-            spv(&spv_qsa_prep_mb, 6, 36),
+            spv(&spv_qsa_prep_mb, 6, 40),
             spv(&spv_qsa_attn_mb, 5, 32),
             spv(&spv_q4_gemv_sn_mb, 5, 28),
             spv(&spv_bf16_gemv_mb, 3, 24),
             spv(&spv_hc_up_mix_q4_mb, 6, 16),
             spv(&spv_router_logits_mb, 4, 16),
             spv(&spv_route_topk_mb, 3, 20),
-            spv(&spv_gdn_front_mb, 4, 24),
-            spv(&spv_gdn_recur_mb, 7, 32),
+            spv(&spv_gdn_front_mb, 4, 28),
+            spv(&spv_gdn_recur_mb, 7, 36),
             spv(&spv_shared_gua_q4_mb, 8, 12),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
@@ -3947,6 +3947,81 @@ pub const VkQwen4Engine = struct {
                 const tp1: u64 = if (do_prof) nowNs() else 0;
                 t_a1_ns += tp1 - tp0;
 
+                // A2 (Hexagon v81 HMX) + A3 (Adreno GPU): pipeline in 128-token stripes so CDSP A2(s+1)
+                // runs concurrently with GPU A3(s) (100% bit-exact, zero extra VRAM).
+                const want_a23_pipe: bool = blk: {
+                    if (std.c.getenv("TF_VK_A23_PIPE")) |v| {
+                        if (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '0') break :blk false;
+                    }
+                    break :blk true;
+                };
+                const can_a23_pipe = want_a23_pipe and n_tok > 128 and ((ls.is_linear and ck.gdn_mb_on) or (!ls.is_linear and ck.qsa_mb_on));
+                if (can_a23_pipe) {
+                    const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
+                    const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
+                    var gpu_in_flight = false;
+                    var stripe_bank: u32 = bank0;
+                    if (ls.is_linear) {
+                        // Launch a/b projections for all n_tok tokens on GPU in parallel with CDSP stripe 0.
+                        const ta3_0: u64 = if (do_prof) nowNs() else 0;
+                        if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                        const pc_b_mb: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_b_mb, &pc_b_mb, @sizeOf(PcQ4SnMb), (eng.VH + 15) / 16, (n_tok + 3) / 4, 1);
+                        const pc_a_mb: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW + eng.VH, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_a_mb, &pc_a_mb, @sizeOf(PcQ4SnMb), (eng.VH + 15) / 16, (n_tok + 3) / 4, 1);
+                        if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
+                        if (do_prof) t_a3_ns += nowNs() - ta3_0;
+                        gpu_in_flight = true;
+                    }
+                    var r0: u32 = 0;
+                    while (r0 < n_tok) : (r0 += 128) {
+                        const m: u32 = @min(@as(u32, 128), n_tok - r0);
+                        const ta2_0: u64 = if (do_prof) nowNs() else 0;
+                        const a_ptr = ck.b_hmx_mixed.asU16().ptr + @as(usize, r0) * eng.D;
+                        if (ls.is_linear) {
+                            const c_ptr = ck.b_hmx_gdn_in.asU16().ptr + @as(usize, r0) * eng.PW_STRIDE;
+                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_qkv, c_ptr, eng.PW_STRIDE, 0, m, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
+                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_z, c_ptr, eng.PW_STRIDE, eng.CH, m, eng.D, eng.VW) != 0) return error.HmxGemmFailed;
+                        } else {
+                            const c_ptr = ck.b_hmx_qsa_in.asU16().ptr + @as(usize, r0) * eng.QSA_PW;
+                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_q, c_ptr, eng.QSA_PW, 0, m, eng.D, eng.NQ * 2 * eng.HD) != 0) return error.HmxGemmFailed;
+                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_k, c_ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD, m, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_v, c_ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, m, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                        }
+                        const ta3_1: u64 = if (do_prof) nowNs() else 0;
+                        if (do_prof) t_a2_ns += ta3_1 - ta2_0;
+
+                        if (gpu_in_flight) {
+                            if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                            gpu_in_flight = false;
+                        }
+                        if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                        if (ls.is_linear) {
+                            const pc_gf_mb: PcGdnFrontMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = stripe_bank, .x_stride = eng.PW_STRIDE, .n_tok = m, .tok_off = r0 };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, 1, 1);
+                            const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @as(u32, @intFromBool(eng.mc.gate == .sigmoid)) | (if (gdn_4tok) @as(u32, 2) else 0), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = stripe_bank, .x_stride = eng.PW_STRIDE, .n_tok = m, .tok_off = r0 };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR_MB, ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
+                            stripe_bank ^= @as(u32, @intCast((m / 2) & 1));
+                        } else {
+                            const pc_qp_mb: PcQsaPrepMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .eps = eng.mc.eps, .log2base = eng.log2_theta, .tok_off = r0 };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP_MB, ls.s_qsa_prep_mb, &pc_qp_mb, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, m, 1);
+                            const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = r0 };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (m + 3) / 4, 1);
+                        }
+                        if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
+                        gpu_in_flight = true;
+                        if (do_prof) t_a3_ns += nowNs() - ta3_1;
+                    }
+                    const ta3_end0: u64 = if (do_prof) nowNs() else 0;
+                    if (gpu_in_flight) {
+                        if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                    }
+                    if (ls.is_linear) {
+                        eng.pos = @intCast(pos0 + (n_units - 1) * 2);
+                        eng.cur_bank = bank0 ^ @as(u32, @intCast((n_units - 1) & 1));
+                    }
+                    if (do_prof) t_a3_ns += nowNs() - ta3_end0;
+                } else {
                 // A2 (Hexagon v81 HMX Q4->FP16): batched qkv/z (GDN) or q/k/v (QSA)
                 if (ls.is_linear) {
                     if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qkv, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, 0, n_tok, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
@@ -4043,6 +4118,8 @@ pub const VkQwen4Engine = struct {
                 if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
                 const tp3: u64 = if (do_prof) nowNs() else 0;
                 t_a3_ns += tp3 - tp2;
+                }
+                const tp3: u64 = if (do_prof) nowNs() else 0;
 
                 // A4 (Hexagon v81 HMX Q4->FP16): batched out_proj -> b_hmx_branch[n_tok, D]
                 const out_k: u32 = if (ls.is_linear) eng.VW else eng.NQ * eng.HD;
