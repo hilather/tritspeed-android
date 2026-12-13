@@ -3598,113 +3598,117 @@ pub const VkQwen4Engine = struct {
         }
 
         if (can_fast_pread) {
-            var all_ple_ids: [512][16]usize = undefined;
-            if (eng.mc.ple[1]) {
-                for (0..n_tok_all) |ti| {
-                    try eng.ple_policy.step(&eng.ple_tail_toks, toks[ti], &all_ple_ids[ti]);
-                }
-            }
             const has_mtp_stage = (ut == 2 and eng.mtp != null and ck.s_mtp_emb_in >= 0);
-            const LoadCtx = struct {
-                eng: *VkQwen4Engine,
-                ck: *ChunkPrefill,
-                toks: []const u32,
-                mtp_next: u32,
-                has_mtp_stage: bool,
-                ut: usize,
-                D2: usize,
-                W2: usize,
-                ple_dim: usize,
-                emb_loc: ShardLoc,
-                ple_locs: [max_ple_shards]ShardLoc,
-                n_ple_shards: usize,
-                all_ple_ids: *const [512][16]usize,
-                next_ti: std.atomic.Value(usize),
-                err_flag: std.atomic.Value(u32),
 
-                fn run(ctx: *@This()) void {
-                    var emb: [4096]u8 = undefined;
-                    var ple_raw: [512]u8 = undefined;
-                    const head_w = ctx.ple_dim / 16;
-                    while (true) {
-                        if (ctx.err_flag.load(.acquire) != 0) return;
-                        const ti = ctx.next_ti.fetchAdd(1, .acq_rel);
-                        if (ti >= ctx.toks.len) return;
-                        const u = ti / ctx.ut;
-                        const j = ti % ctx.ut;
-                        const tok = ctx.toks[ti];
-                        if (!preadAll(ctx.emb_loc.fd, emb[0..ctx.D2], ctx.emb_loc.base + @as(u64, tok) * ctx.D2)) {
-                            ctx.err_flag.store(1, .release);
-                            return;
-                        }
-                        const dst = ctx.ck.b_h.ptr[u * ctx.ck.h_bytes + j * ctx.W2 ..][0..ctx.W2];
-                        for (0..ctx.eng.S) |s_idx| @memcpy(dst[s_idx * ctx.D2 ..][0..ctx.D2], emb[0..ctx.D2]);
-
-                        if (ctx.has_mtp_stage) {
-                            const next_t = if (ti + 1 < ctx.toks.len) ctx.toks[ti + 1] else ctx.mtp_next;
-                            const mdst = ctx.ck.b_mtp_emb_ck.ptr[ti * ctx.D2 ..][0..ctx.D2];
-                            if (!preadAll(ctx.emb_loc.fd, mdst, ctx.emb_loc.base + @as(u64, next_t) * ctx.D2)) {
-                                ctx.err_flag.store(2, .release);
-                                return;
-                            }
-                        }
-
-                        if (ctx.eng.mc.ple[1]) {
-                            const pbytes: []align(2) u8 = @alignCast(ctx.ck.b_ple.ptr[u * ctx.ck.ple_bytes + j * ctx.ple_dim * 2 ..][0 .. ctx.ple_dim * 2]);
-                            const pd = std.mem.bytesAsSlice(u16, pbytes);
-                            const rows0 = ctx.ple_locs[0].rows;
-                            for (ctx.all_ple_ids[ti], 0..) |pid, jj| {
-                                var shard = pid / rows0;
-                                var row = pid - shard * rows0;
-                                while (shard < ctx.n_ple_shards and row >= ctx.ple_locs[shard].rows) {
-                                    row -= ctx.ple_locs[shard].rows;
-                                    shard += 1;
-                                }
-                                if (shard >= ctx.n_ple_shards) {
-                                    ctx.err_flag.store(3, .release);
-                                    return;
-                                }
-                                const sloc = ctx.ple_locs[shard];
-                                if (!preadAll(sloc.fd, ple_raw[0..head_w], sloc.base + @as(u64, row) * head_w)) {
-                                    ctx.err_flag.store(4, .release);
-                                    return;
-                                }
-                                const out = pd[jj * head_w ..][0..head_w];
-                                for (out, 0..) |*o, k| {
-                                    o.* = roundBf16(fp8E4M3(ple_raw[k]) * ctx.eng.ple_weight_scale);
-                                }
-                            }
-                        }
+            // 1. Embeddings: sort unique token IDs? Even simpler, read each tok once and reuse for mtp_emb[ti - 1].
+            const EmbReq = struct { tok: u32, ti: u16, is_mtp_tail: bool };
+            var emb_reqs: [513]EmbReq = undefined;
+            var n_emb_reqs: usize = 0;
+            for (0..n_tok_all) |ti| {
+                emb_reqs[n_emb_reqs] = .{ .tok = toks[ti], .ti = @intCast(ti), .is_mtp_tail = false };
+                n_emb_reqs += 1;
+            }
+            if (has_mtp_stage) {
+                emb_reqs[n_emb_reqs] = .{ .tok = mtp_next, .ti = @intCast(n_tok_all - 1), .is_mtp_tail = true };
+                n_emb_reqs += 1;
+            }
+            std.mem.sortUnstable(EmbReq, emb_reqs[0..n_emb_reqs], {}, struct {
+                fn lt(_: void, a: EmbReq, b: EmbReq) bool {
+                    return a.tok < b.tok;
+                }
+            }.lt);
+            var emb: [4096]u8 = undefined;
+            var last_tok: u32 = 0xFFFF_FFFF;
+            for (emb_reqs[0..n_emb_reqs]) |er| {
+                if (er.tok != last_tok) {
+                    if (!preadAll(emb_loc.fd, emb[0..D2], emb_loc.base + @as(u64, er.tok) * D2)) return error.ShortRead;
+                    last_tok = er.tok;
+                }
+                if (er.is_mtp_tail) {
+                    @memcpy(ck.b_mtp_emb_ck.ptr[@as(usize, er.ti) * D2 ..][0..D2], emb[0..D2]);
+                } else {
+                    const ti: usize = er.ti;
+                    const u = ti / ut;
+                    const j = ti % ut;
+                    const dst = ck.b_h.ptr[u * ck.h_bytes + j * W2 ..][0..W2];
+                    for (0..eng.S) |s_idx| @memcpy(dst[s_idx * D2 ..][0..D2], emb[0..D2]);
+                    if (has_mtp_stage and ti > 0) {
+                        @memcpy(ck.b_mtp_emb_ck.ptr[(ti - 1) * D2 ..][0..D2], emb[0..D2]);
                     }
                 }
-            };
-            var lctx = LoadCtx{
-                .eng = eng,
-                .ck = ck,
-                .toks = toks,
-                .mtp_next = mtp_next,
-                .has_mtp_stage = has_mtp_stage,
-                .ut = ut,
-                .D2 = D2,
-                .W2 = W2,
-                .ple_dim = ple_dim,
-                .emb_loc = emb_loc,
-                .ple_locs = ple_locs,
-                .n_ple_shards = n_ple_shards,
-                .all_ple_ids = &all_ple_ids,
-                .next_ti = std.atomic.Value(usize).init(0),
-                .err_flag = std.atomic.Value(u32).init(0),
-            };
-            const n_load_th: usize = @min(n_tok_all, @as(usize, 8));
-            var lth: [8]?std.Thread = @splat(null);
-            for (1..n_load_th) |i| {
-                lth[i] = std.Thread.spawn(.{}, LoadCtx.run, .{&lctx}) catch null;
             }
-            lctx.run();
-            for (1..n_load_th) |i| {
-                if (lth[i]) |th| th.join();
+
+            // 2. PLE n-gram rows: compute sequential IDs, then sort & deduplicate by (shard, row) with 4KB page coalescing
+            // on 1 thread to eliminate multi-thread Android /sdcard FUSE lock contention.
+            if (eng.mc.ple[1]) {
+                const PleReq = struct { pid: usize, ti: u16, jj: u8 };
+                var ple_reqs: [512 * 16]PleReq = undefined;
+                var n_ple_reqs: usize = 0;
+                for (0..n_tok_all) |ti| {
+                    var ple_ids: [16]usize = undefined;
+                    try eng.ple_policy.step(&eng.ple_tail_toks, toks[ti], &ple_ids);
+                    for (ple_ids, 0..) |pid, jj| {
+                        ple_reqs[n_ple_reqs] = .{ .pid = pid, .ti = @intCast(ti), .jj = @intCast(jj) };
+                        n_ple_reqs += 1;
+                    }
+                }
+                std.mem.sortUnstable(PleReq, ple_reqs[0..n_ple_reqs], {}, struct {
+                    fn lt(_: void, a: PleReq, b: PleReq) bool {
+                        return a.pid < b.pid;
+                    }
+                }.lt);
+                const head_w = ple_dim / 16;
+                const rows0 = ple_locs[0].rows;
+                var last_pid: usize = std.math.maxInt(usize);
+                var conv_row: [512]u16 = undefined;
+                var page_buf: [4096]u8 = undefined;
+                var page_fd: std.c.fd_t = -1;
+                var page_off: u64 = std.math.maxInt(u64);
+                for (ple_reqs[0..n_ple_reqs]) |pr| {
+                    if (pr.pid != last_pid) {
+                        var shard = pr.pid / rows0;
+                        var row = pr.pid - shard * rows0;
+                        while (shard < n_ple_shards and row >= ple_locs[shard].rows) {
+                            row -= ple_locs[shard].rows;
+                            shard += 1;
+                        }
+                        if (shard >= n_ple_shards) return error.TokenOutOfRange;
+                        const sloc = ple_locs[shard];
+                        const byte_off: u64 = sloc.base + @as(u64, row) * head_w;
+                        const pg_off: u64 = byte_off & ~@as(u64, 4095);
+                        const in_pg: usize = @intCast(byte_off - pg_off);
+                        var raw_slice: []const u8 = undefined;
+                        var tmp_raw: [512]u8 = undefined;
+                        if (in_pg + head_w <= page_buf.len) {
+                            if (sloc.fd != page_fd or pg_off != page_off) {
+                                if (!preadAll(sloc.fd, &page_buf, pg_off)) {
+                                    if (!preadAll(sloc.fd, tmp_raw[0..head_w], byte_off)) return error.ShortRead;
+                                    raw_slice = tmp_raw[0..head_w];
+                                } else {
+                                    page_fd = sloc.fd;
+                                    page_off = pg_off;
+                                    raw_slice = page_buf[in_pg..][0..head_w];
+                                }
+                            } else {
+                                raw_slice = page_buf[in_pg..][0..head_w];
+                            }
+                        } else {
+                            if (!preadAll(sloc.fd, tmp_raw[0..head_w], byte_off)) return error.ShortRead;
+                            raw_slice = tmp_raw[0..head_w];
+                        }
+                        for (0..head_w) |k| {
+                            conv_row[k] = roundBf16(fp8E4M3(raw_slice[k]) * eng.ple_weight_scale);
+                        }
+                        last_pid = pr.pid;
+                    }
+                    const ti: usize = pr.ti;
+                    const u = ti / ut;
+                    const j = ti % ut;
+                    const pbytes: []align(2) u8 = @alignCast(ck.b_ple.ptr[u * ck.ple_bytes + j * ple_dim * 2 ..][0 .. ple_dim * 2]);
+                    const pd = std.mem.bytesAsSlice(u16, pbytes);
+                    @memcpy(pd[@as(usize, pr.jj) * head_w ..][0..head_w], conv_row[0..head_w]);
+                }
             }
-            if (lctx.err_flag.load(.acquire) != 0) return error.ShortRead;
         } else {
             for (0..n_units) |u| {
                 for (0..ut) |j| {
