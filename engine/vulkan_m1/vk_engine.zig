@@ -3578,26 +3578,29 @@ pub const VkQwen4Engine = struct {
 
         // Host side: compute sequential PLE n-gram IDs first, then load all embeddings + PLE rows in parallel.
         const n_tok_all: usize = toks.len;
-        const max_ple_shards = 16;
+        const max_ple_shards = 256;
         const want_ple_odirect: bool = blk: {
             if (std.c.getenv("TF_VK_PLE_ODIRECT")) |v| {
                 const s = std.mem.span(v);
-                break :blk (s.len > 0 and s[0] == '1');
+                if (s.len > 0 and s[0] == '0') break :blk false;
+                if (s.len > 0 and s[0] == '1') break :blk true;
             }
-            break :blk false;
+            break :blk true;
         };
         const ple_threads_req: usize = blk: {
             if (std.c.getenv("TF_VK_PLE_THREADS")) |v| {
-                const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1;
+                const n = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 16;
                 break :blk @max(@as(usize, 1), @min(@as(usize, 16), n));
             }
-            break :blk if (want_ple_odirect) 8 else 1;
+            break :blk if (want_ple_odirect) 16 else 1;
         };
         const ShardLoc = struct { fd: std.c.fd_t = -1, dir_fd: std.c.fd_t = -1, use_odirect: bool = false, base: u64 = 0, rows: usize = 0 };
         var emb_loc: ShardLoc = .{};
         var ple_locs: [max_ple_shards]ShardLoc = @splat(.{});
         var n_ple_shards: usize = 0;
-        var can_fast_pread = eng.r.lazy;
+        var ple_uniq_dbg: usize = 0;
+        var ple_nth_dbg: usize = 0;
+        var can_fast_pread = true;
         if (can_fast_pread) {
             const files = eng.r.checkpoint.files.items;
             for (files, 0..) |*f, fi| {
@@ -3813,6 +3816,8 @@ pub const VkQwen4Engine = struct {
                     .err_flag = std.atomic.Value(u32).init(0),
                 };
                 const n_th: usize = if (n_uniq >= 32) @min(ple_threads_req, n_uniq) else 1;
+                ple_uniq_dbg = n_uniq;
+                ple_nth_dbg = n_th;
                 if (n_th <= 1) {
                     pctx.run(0, n_uniq);
                 } else {
@@ -4501,11 +4506,15 @@ pub const VkQwen4Engine = struct {
         }
         if (do_prof) {
             const t_mtp_ns: u64 = nowNs() - t_mtp0;
-            std.debug.print("VK_PREFILL_PROF tok={d} ple={d}ms (io={d}ms cpu={d}ms) a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms (b_load={d}ms b_gpu_wait={d}ms) c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
+            std.debug.print("VK_PREFILL_PROF tok={d} ple={d}ms (fast={d} shards={d} uniq={d} th={d} od={d} io_sum={d}ms) a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms (b_load={d}ms b_gpu_wait={d}ms) c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
                 toks.len,
                 t_ple_ns / 1_000_000,
+                @as(u32, if (can_fast_pread) 1 else 0),
+                n_ple_shards,
+                ple_uniq_dbg,
+                ple_nth_dbg,
+                @as(u32, if (want_ple_odirect) 1 else 0),
                 t_ple_io_ns / 1_000_000,
-                (t_ple_ns -| t_ple_io_ns) / 1_000_000,
                 t_a1_ns / 1_000_000,
                 t_a2_ns / 1_000_000,
                 t_a3_ns / 1_000_000,
