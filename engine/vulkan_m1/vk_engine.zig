@@ -2016,9 +2016,12 @@ const ChunkPrefill = struct {
     b_moe_act_mb: VkBuf = undefined,
     b_moe_ys_mb: VkBuf = undefined,
     b_moe_tiles: VkBuf = undefined,
+    b_moe_tiles_alt: VkBuf = undefined,
     b_moe_pairs: VkBuf = undefined,
     s_moe_gus_mb: i32 = -1,
+    s_moe_gus_mb_alt: i32 = -1,
     s_moe_down_mb: i32 = -1,
+    s_moe_down_mb_alt: i32 = -1,
     s_moe_ys_in: i32 = -1,
     // Optional batched QSA prefill (TF_VK_PREFILL_QSA_MB=1 / TF_VK_PREFILL_MB=1).
     qsa_mb_on: bool = false,
@@ -2863,15 +2866,19 @@ pub const VkQwen4Engine = struct {
                 const b_ma = try VkBuf.alloc(vk, max_t * TK * MI * 2);
                 const b_my = try VkBuf.alloc(vk, max_t * TK * D * 2);
                 const b_mt = try VkBuf.alloc(vk, max_t * TK * 16);
+                const b_mt_alt = try VkBuf.alloc(vk, max_t * TK * 16);
                 const b_mp = try VkBuf.alloc(vk, max_t * TK * 8);
                 ck.?.moe_mb_on = true;
                 ck.?.b_moe_x_mb = b_mx;
                 ck.?.b_moe_act_mb = b_ma;
                 ck.?.b_moe_ys_mb = b_my;
                 ck.?.b_moe_tiles = b_mt;
+                ck.?.b_moe_tiles_alt = b_mt_alt;
                 ck.?.b_moe_pairs = b_mp;
                 ck.?.s_moe_gus_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, &[_]i32{ b_mx.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_mt.id, b_mp.id, b_ma.id, ec.b_w1.id }, 9);
+                ck.?.s_moe_gus_mb_alt = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, &[_]i32{ b_mx.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_mt_alt.id, b_mp.id, b_ma.id, ec.b_w1.id }, 9);
                 ck.?.s_moe_down_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_DOWN_MB, &[_]i32{ b_ma.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_mt.id, b_mp.id, b_my.id, ec.b_w1.id }, 8);
+                ck.?.s_moe_down_mb_alt = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_DOWN_MB, &[_]i32{ b_ma.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_mt_alt.id, b_mp.id, b_my.id, ec.b_w1.id }, 8);
                 ck.?.s_moe_ys_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_my.id, b_moe_ys.id }, 2);
                 if (ck.?.hc_mb_on and q4_mode) {
                     const b_sact = try VkBuf.alloc(vk, max_t * MI * 2);
@@ -4020,15 +4027,15 @@ pub const VkQwen4Engine = struct {
                     }
                 }
             }
+            const use_overlap = ck.moe_mb_on and ck.hc_mb_on and !ls.has_ple and ck.s_combine_mb >= 0 and ut == 2 and eng.hmx_prefill and ck.hmx_on and n_units >= 8 and n_u >= 16;
             const misses0 = eng.ec.misses;
-            const n_pin = try eng.ec.demandChunk(&eng.r, L, order[0..n_u], &counts, ck.pin_list);
-            defer eng.ec.unpin(ck.pin_list[0..n_pin]);
-            ck.flash_loads += eng.ec.misses - misses0;
             const k2s = eng.ec.key_to_slot[L * 256 ..][0..256];
-            var n_moe_tiles: u32 = 0;
-            if (ck.moe_mb_on) {
-                // Group all (tok_idx, out_row = tok_idx * tk + slot) pairs across the chunk by expert id,
-                // then split each expert's list into tiles of <= 8 tokens so weights are read once per tile.
+            if (use_overlap) {
+                // Overlapped 4-batch ping-pong Phase B + Phase C (100% bit-exact):
+                // Step 0: Launch shared MLP async on GPU while CPU+UFS loads Batch 0 experts.
+                // Step b (0..3): Wait previous GPU batch, launch Batch b routed MoE async while loading Batch b+1.
+                // Final batch appends combine_mb + wb_mb and waits.
+                const n_tok_c: u32 = @intCast(n_units * 2);
                 var exp_off: [256]u32 = @splat(0);
                 var exp_cur: [256]u32 = @splat(0);
                 var running: u32 = 0;
@@ -4051,152 +4058,270 @@ pub const VkQwen4Engine = struct {
                         }
                     }
                 }
-                const tiles_u32 = ck.b_moe_tiles.asU32();
-                for (order[0..n_u]) |e| {
-                    const sl = k2s[e];
-                    if (sl < 0) return error.ExpertNotResident;
-                    var pos_e: u32 = exp_off[e];
-                    var rem_e: u32 = counts[e];
-                    while (rem_e > 0) {
-                        const cnt: u32 = @min(rem_e, 4);
-                        tiles_u32[n_moe_tiles * 4 + 0] = @intCast(sl);
-                        tiles_u32[n_moe_tiles * 4 + 1] = pos_e;
-                        tiles_u32[n_moe_tiles * 4 + 2] = cnt;
-                        tiles_u32[n_moe_tiles * 4 + 3] = 0;
-                        n_moe_tiles += 1;
-                        pos_e += cnt;
-                        rem_e -= cnt;
+
+                // Launch shared MLP async before Batch 0 b_io starts!
+                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                const pc_sg_mb: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok_c };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua_mb, &pc_sg_mb, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok_c + 3) / 4, 1);
+                const pc_sd_mb: PcQ4SnMb = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok_c };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_sh_down_mb, &pc_sd_mb, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (n_tok_c + 3) / 4, 1);
+                if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
+
+                var total_pin: usize = 0;
+                defer eng.ec.unpin(ck.pin_list[0..total_pin]);
+                var gpu_in_flight = true;
+                errdefer if (gpu_in_flight) {
+                    _ = c.tf_vk_l0_wait(vk);
+                };
+
+                const n_batches: usize = 4;
+                for (0..n_batches) |bi| {
+                    const b0 = (bi * n_u) / n_batches;
+                    const b1 = ((bi + 1) * n_u) / n_batches;
+                    const np = try eng.ec.demandChunk(&eng.r, L, order[b0..b1], &counts, ck.pin_list[total_pin..]);
+                    total_pin += np;
+
+                    const use_alt = (bi & 1) == 1;
+                    const tiles_u32 = if (use_alt) ck.b_moe_tiles_alt.asU32() else ck.b_moe_tiles.asU32();
+                    const s_gus = if (use_alt) ck.s_moe_gus_mb_alt else ck.s_moe_gus_mb;
+                    const s_down = if (use_alt) ck.s_moe_down_mb_alt else ck.s_moe_down_mb;
+                    var nb_tiles: u32 = 0;
+                    for (order[b0..b1]) |e| {
+                        const sl = k2s[e];
+                        if (sl < 0) return error.ExpertNotResident;
+                        var pos_e: u32 = exp_off[e];
+                        var rem_e: u32 = counts[e];
+                        while (rem_e > 0) {
+                            const cnt: u32 = @min(rem_e, 4);
+                            tiles_u32[nb_tiles * 4 + 0] = @intCast(sl);
+                            tiles_u32[nb_tiles * 4 + 1] = pos_e;
+                            tiles_u32[nb_tiles * 4 + 2] = cnt;
+                            tiles_u32[nb_tiles * 4 + 3] = 0;
+                            nb_tiles += 1;
+                            pos_e += cnt;
+                            rem_e -= cnt;
+                        }
+                    }
+
+                    if (gpu_in_flight) {
+                        if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                        gpu_in_flight = false;
+                    }
+                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                    if (nb_tiles > 0) {
+                        const pc_gus_mb: PcMoeGusMb = .{
+                            .n_tiles = nb_tiles,
+                            .n = eng.MI,
+                            .k = eng.D,
+                            .w_stride = eng.ec.w_stride,
+                            .s_stride = eng.ec.s_stride,
+                            .up_w_off = eng.ec.gate_w,
+                            .up_s_off = eng.ec.gate_s,
+                            .half_slots = eng.ec.half_slots,
+                        };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, s_gus, &pc_gus_mb, @sizeOf(PcMoeGusMb), (eng.MI + 3) / 4, nb_tiles, 1);
+                        const pc_md_mb: PcMoeDownMb = .{
+                            .n_tiles = nb_tiles,
+                            .n = eng.D,
+                            .k = eng.MI,
+                            .w_stride = eng.ec.w_stride,
+                            .s_stride = eng.ec.s_stride,
+                            .w_off = eng.ec.gate_w + eng.ec.up_w,
+                            .s_off = eng.ec.gate_s + eng.ec.up_s,
+                            .half_slots = eng.ec.half_slots,
+                        };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, s_down, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 3) / 4, nb_tiles, 1);
+                    }
+                    if (bi + 1 < n_batches) {
+                        if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
+                        gpu_in_flight = true;
+                    } else {
+                        const pc_cb_mb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_COMBINE_M2, ck.s_combine_mb, &pc_cb_mb, @sizeOf(PcCombM2), eng.D / 128, n_tok_c, 1);
+                        const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
+                        if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
                     }
                 }
-            } else if (ut == 2) {
-                // Per pair: the same unique-expert table demandUnionM2 builds (tok0 picks in order, then
-                // tok1's new ones), staged per unit and copied into ec.b_union before its MoE.
-                for (0..n_units) |u| {
-                    const base = ck.b_snap.ptr[u * ck.snap_stride + ck.off_picks ..];
-                    const p0 = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(base[0 .. tk * 4])));
-                    const p1 = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(base[PICKS_STRIDE_B..][0 .. tk * 4])));
-                    var ue: [16]u32 = undefined;
-                    var us0: [16]u32 = @splat(0xffffffff);
-                    var us1: [16]u32 = @splat(0xffffffff);
-                    var nu: usize = 0;
-                    for (p0, 0..) |eid, si| {
-                        ue[nu] = eid;
-                        us0[nu] = @intCast(si);
-                        nu += 1;
+                ck.flash_loads += eng.ec.misses - misses0;
+                if (do_prof) t_b_ns += nowNs() - tpb0;
+            } else {
+                const n_pin = try eng.ec.demandChunk(&eng.r, L, order[0..n_u], &counts, ck.pin_list);
+                defer eng.ec.unpin(ck.pin_list[0..n_pin]);
+                ck.flash_loads += eng.ec.misses - misses0;
+                var n_moe_tiles: u32 = 0;
+                if (ck.moe_mb_on) {
+                    // Group all (tok_idx, out_row = tok_idx * tk + slot) pairs across the chunk by expert id,
+                    // then split each expert's list into tiles of <= 8 tokens so weights are read once per tile.
+                    var exp_off: [256]u32 = @splat(0);
+                    var exp_cur: [256]u32 = @splat(0);
+                    var running: u32 = 0;
+                    for (order[0..n_u]) |e| {
+                        exp_off[e] = running;
+                        exp_cur[e] = running;
+                        running += counts[e];
                     }
-                    for (p1, 0..) |eid, si| {
-                        var found = false;
-                        for (ue[0..nu], 0..) |x, ui| {
-                            if (x == eid) {
-                                us1[ui] = @intCast(si);
-                                found = true;
-                                break;
+                    const pairs_u32 = ck.b_moe_pairs.asU32();
+                    for (0..n_units) |u| {
+                        @memcpy(ck.b_moe_x_mb.ptr[u * ck.sz_mixed ..][0..ck.sz_mixed], ck.b_snap.ptr[u * ck.snap_stride + ck.off_mixed ..][0..ck.sz_mixed]);
+                        for (0..ut) |j| {
+                            const tok_idx: u32 = @intCast(u * ut + j);
+                            const pb: []align(4) u8 = @alignCast(ck.b_snap.ptr[u * ck.snap_stride + ck.off_picks + j * picks_tok_stride ..][0 .. tk * 4]);
+                            for (std.mem.bytesAsSlice(u32, pb), 0..) |e, si| {
+                                const idx = exp_cur[e];
+                                exp_cur[e] = idx + 1;
+                                pairs_u32[idx * 2 + 0] = tok_idx;
+                                pairs_u32[idx * 2 + 1] = tok_idx * @as(u32, @intCast(tk)) + @as(u32, @intCast(si));
                             }
                         }
-                        if (!found) {
-                            ue[nu] = eid;
-                            us1[nu] = @intCast(si);
-                            nu += 1;
+                    }
+                    const tiles_u32 = ck.b_moe_tiles.asU32();
+                    for (order[0..n_u]) |e| {
+                        const sl = k2s[e];
+                        if (sl < 0) return error.ExpertNotResident;
+                        var pos_e: u32 = exp_off[e];
+                        var rem_e: u32 = counts[e];
+                        while (rem_e > 0) {
+                            const cnt: u32 = @min(rem_e, 4);
+                            tiles_u32[n_moe_tiles * 4 + 0] = @intCast(sl);
+                            tiles_u32[n_moe_tiles * 4 + 1] = pos_e;
+                            tiles_u32[n_moe_tiles * 4 + 2] = cnt;
+                            tiles_u32[n_moe_tiles * 4 + 3] = 0;
+                            n_moe_tiles += 1;
+                            pos_e += cnt;
+                            rem_e -= cnt;
                         }
                     }
-                    const um = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(ck.b_umap.ptr[u * 256 ..][0..256])));
-                    for (0..nu) |i| {
-                        const sl = k2s[ue[i]];
-                        if (sl < 0) return error.ExpertNotResident;
-                        um[i * 4 + 0] = @intCast(sl);
-                        um[i * 4 + 1] = us0[i];
-                        um[i * 4 + 2] = us1[i];
-                        um[i * 4 + 3] = 0;
+                } else if (ut == 2) {
+                    // Per pair: the same unique-expert table demandUnionM2 builds (tok0 picks in order, then
+                    // tok1's new ones), staged per unit and copied into ec.b_union before its MoE.
+                    for (0..n_units) |u| {
+                        const base = ck.b_snap.ptr[u * ck.snap_stride + ck.off_picks ..];
+                        const p0 = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(base[0 .. tk * 4])));
+                        const p1 = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(base[PICKS_STRIDE_B..][0 .. tk * 4])));
+                        var ue: [16]u32 = undefined;
+                        var us0: [16]u32 = @splat(0xffffffff);
+                        var us1: [16]u32 = @splat(0xffffffff);
+                        var nu: usize = 0;
+                        for (p0, 0..) |eid, si| {
+                            ue[nu] = eid;
+                            us0[nu] = @intCast(si);
+                            nu += 1;
+                        }
+                        for (p1, 0..) |eid, si| {
+                            var found = false;
+                            for (ue[0..nu], 0..) |x, ui| {
+                                if (x == eid) {
+                                    us1[ui] = @intCast(si);
+                                    found = true;
+                                    break;
+                                }
+                            }
+                            if (!found) {
+                                ue[nu] = eid;
+                                us1[nu] = @intCast(si);
+                                nu += 1;
+                            }
+                        }
+                        const um = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(ck.b_umap.ptr[u * 256 ..][0..256])));
+                        for (0..nu) |i| {
+                            const sl = k2s[ue[i]];
+                            if (sl < 0) return error.ExpertNotResident;
+                            um[i * 4 + 0] = @intCast(sl);
+                            um[i * 4 + 1] = us0[i];
+                            um[i * 4 + 2] = us1[i];
+                            um[i * 4 + 3] = 0;
+                        }
+                        ck.n_uniq[u] = @intCast(nu);
                     }
-                    ck.n_uniq[u] = @intCast(nu);
-                }
-            } else {
-                // Single-token kernels look experts up by id, so one map covers the whole chunk.
-                const smap = eng.ec.b_slot_map.asU32();
-                for (order[0..n_u]) |e| {
-                    const sl = k2s[e];
-                    if (sl < 0) return error.ExpertNotResident;
-                    smap[e] = @intCast(sl);
-                }
-            }
-
-            // Phase C: MLP half of layer L for every unit from its snapshot; the new hidden goes back.
-            const tpc0: u64 = if (do_prof) nowNs() else 0;
-            t_b_ns += tpc0 - tpb0;
-            if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
-            if (ck.moe_mb_on) {
-                const pc_gus_mb: PcMoeGusMb = .{
-                    .n_tiles = n_moe_tiles,
-                    .n = eng.MI,
-                    .k = eng.D,
-                    .w_stride = eng.ec.w_stride,
-                    .s_stride = eng.ec.s_stride,
-                    .up_w_off = eng.ec.gate_w,
-                    .up_s_off = eng.ec.gate_s,
-                    .half_slots = eng.ec.half_slots,
-                };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, ck.s_moe_gus_mb, &pc_gus_mb, @sizeOf(PcMoeGusMb), (eng.MI + 3) / 4, n_moe_tiles, 1);
-                const pc_md_mb: PcMoeDownMb = .{
-                    .n_tiles = n_moe_tiles,
-                    .n = eng.D,
-                    .k = eng.MI,
-                    .w_stride = eng.ec.w_stride,
-                    .s_stride = eng.ec.s_stride,
-                    .w_off = eng.ec.gate_w + eng.ec.up_w,
-                    .s_off = eng.ec.gate_s + eng.ec.up_s,
-                    .half_slots = eng.ec.half_slots,
-                };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, ck.s_moe_down_mb, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 3) / 4, n_moe_tiles, 1);
-                if (do_prof) {
-                    if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
-                    t_c_routed_ns += nowNs() - tpc0;
-                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
-                }
-                if (ck.hc_mb_on and !ls.has_ple and ck.s_combine_mb >= 0 and ut == 2 and eng.hmx_prefill and ck.hmx_on and n_units >= 8) {
-                    const n_tok_c: u32 = @intCast(n_units * 2);
-                    const pc_sg_mb: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok_c };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua_mb, &pc_sg_mb, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok_c + 3) / 4, 1);
-                    const pc_sd_mb: PcQ4SnMb = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok_c };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_sh_down_mb, &pc_sd_mb, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (n_tok_c + 3) / 4, 1);
-                    const pc_cb_mb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_COMBINE_M2, ck.s_combine_mb, &pc_cb_mb, @sizeOf(PcCombM2), eng.D / 128, n_tok_c, 1);
-                    const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
                 } else {
-                    const unit_ys_bytes: usize = ut * @as(usize, eng.TK) * @as(usize, eng.D) * 2;
+                    // Single-token kernels look experts up by id, so one map covers the whole chunk.
+                    const smap = eng.ec.b_slot_map.asU32();
+                    for (order[0..n_u]) |e| {
+                        const sl = k2s[e];
+                        if (sl < 0) return error.ExpertNotResident;
+                        smap[e] = @intCast(sl);
+                    }
+                }
+
+                // Phase C: MLP half of layer L for every unit from its snapshot; the new hidden goes back.
+                const tpc0: u64 = if (do_prof) nowNs() else 0;
+                t_b_ns += tpc0 - tpb0;
+                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                if (ck.moe_mb_on) {
+                    const pc_gus_mb: PcMoeGusMb = .{
+                        .n_tiles = n_moe_tiles,
+                        .n = eng.MI,
+                        .k = eng.D,
+                        .w_stride = eng.ec.w_stride,
+                        .s_stride = eng.ec.s_stride,
+                        .up_w_off = eng.ec.gate_w,
+                        .up_s_off = eng.ec.gate_s,
+                        .half_slots = eng.ec.half_slots,
+                    };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, ck.s_moe_gus_mb, &pc_gus_mb, @sizeOf(PcMoeGusMb), (eng.MI + 3) / 4, n_moe_tiles, 1);
+                    const pc_md_mb: PcMoeDownMb = .{
+                        .n_tiles = n_moe_tiles,
+                        .n = eng.D,
+                        .k = eng.MI,
+                        .w_stride = eng.ec.w_stride,
+                        .s_stride = eng.ec.s_stride,
+                        .w_off = eng.ec.gate_w + eng.ec.up_w,
+                        .s_off = eng.ec.gate_s + eng.ec.up_s,
+                        .half_slots = eng.ec.half_slots,
+                    };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, ck.s_moe_down_mb, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 3) / 4, n_moe_tiles, 1);
+                    if (do_prof) {
+                        if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                        t_c_routed_ns += nowNs() - tpc0;
+                        if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                    }
+                    if (ck.hc_mb_on and !ls.has_ple and ck.s_combine_mb >= 0 and ut == 2 and eng.hmx_prefill and ck.hmx_on and n_units >= 8) {
+                        const n_tok_c: u32 = @intCast(n_units * 2);
+                        const pc_sg_mb: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok_c };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua_mb, &pc_sg_mb, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok_c + 3) / 4, 1);
+                        const pc_sd_mb: PcQ4SnMb = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok_c };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_sh_down_mb, &pc_sd_mb, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (n_tok_c + 3) / 4, 1);
+                        const pc_cb_mb: PcCombM2 = .{ .hidden = eng.D, .topk = eng.TK, .wt_stride = PICKS_STRIDE_B / 4 };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_COMBINE_M2, ck.s_combine_mb, &pc_cb_mb, @sizeOf(PcCombM2), eng.D / 128, n_tok_c, 1);
+                        const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
+                    } else {
+                        const unit_ys_bytes: usize = ut * @as(usize, eng.TK) * @as(usize, eng.D) * 2;
+                        for (0..n_units) |u| {
+                            const sb = u * ck.snap_stride;
+                            eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
+                            eng.copyBytes(ck.s_rest_mixed, sb + ck.off_mixed, 0, ck.sz_mixed);
+                            eng.copyBytes(ck.s_rest_wts, sb + ck.off_wts, 0, ck.sz_picks);
+                            eng.copyBytes(ck.s_rest_inj, sb + ck.off_inj, 0, ck.sz_inj);
+                            eng.copyBytes(ck.s_moe_ys_in, u * unit_ys_bytes, 0, unit_ys_bytes);
+                            c.tf_vk_l0_barrier(vk);
+                            if (ut == 2) eng.recordSharedCombineWbM2(ls) else eng.recordSharedCombineWb(ls);
+                            eng.copyBytes(ck.s_h_out, 0, u * ck.h_bytes, ck.h_bytes);
+                            c.tf_vk_l0_barrier(vk);
+                        }
+                    }
+                } else {
                     for (0..n_units) |u| {
                         const sb = u * ck.snap_stride;
                         eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
                         eng.copyBytes(ck.s_rest_mixed, sb + ck.off_mixed, 0, ck.sz_mixed);
                         eng.copyBytes(ck.s_rest_wts, sb + ck.off_wts, 0, ck.sz_picks);
                         eng.copyBytes(ck.s_rest_inj, sb + ck.off_inj, 0, ck.sz_inj);
-                        eng.copyBytes(ck.s_moe_ys_in, u * unit_ys_bytes, 0, unit_ys_bytes);
+                        if (ut == 2) {
+                            eng.copyBytes(ck.s_umap_in, u * 256, 0, 256);
+                        } else {
+                            eng.copyBytes(ck.s_rest_picks, sb + ck.off_picks, 0, ck.sz_picks);
+                        }
                         c.tf_vk_l0_barrier(vk);
-                        if (ut == 2) eng.recordSharedCombineWbM2(ls) else eng.recordSharedCombineWb(ls);
+                        if (ut == 2) eng.recordMoeM2(ls, ck.n_uniq[u]) else eng.recordMoe(ls);
                         eng.copyBytes(ck.s_h_out, 0, u * ck.h_bytes, ck.h_bytes);
                         c.tf_vk_l0_barrier(vk);
                     }
                 }
-            } else {
-                for (0..n_units) |u| {
-                    const sb = u * ck.snap_stride;
-                    eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
-                    eng.copyBytes(ck.s_rest_mixed, sb + ck.off_mixed, 0, ck.sz_mixed);
-                    eng.copyBytes(ck.s_rest_wts, sb + ck.off_wts, 0, ck.sz_picks);
-                    eng.copyBytes(ck.s_rest_inj, sb + ck.off_inj, 0, ck.sz_inj);
-                    if (ut == 2) {
-                        eng.copyBytes(ck.s_umap_in, u * 256, 0, 256);
-                    } else {
-                        eng.copyBytes(ck.s_rest_picks, sb + ck.off_picks, 0, ck.sz_picks);
-                    }
-                    c.tf_vk_l0_barrier(vk);
-                    if (ut == 2) eng.recordMoeM2(ls, ck.n_uniq[u]) else eng.recordMoe(ls);
-                    eng.copyBytes(ck.s_h_out, 0, u * ck.h_bytes, ck.h_bytes);
-                    c.tf_vk_l0_barrier(vk);
-                }
+                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                if (do_prof) t_c_ns += nowNs() - tpc0;
             }
-            if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
-            if (do_prof) t_c_ns += nowNs() - tpc0;
         }
         eng.pos = @intCast(pos0 + toks.len);
         if (ut == 2) eng.cur_bank = bank0 ^ @as(u32, @intCast(n_units & 1));
