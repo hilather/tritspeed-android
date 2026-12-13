@@ -3934,7 +3934,8 @@ pub const VkQwen4Engine = struct {
                     c.tf_vk_l0_barrier(vk);
                     const pc_gf_mb: PcGdnFrontMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, 1, 1);
-                    const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
+                    const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @as(u32, @intFromBool(eng.mc.gate == .sigmoid)) | (if (gdn_4tok) @as(u32, 2) else 0), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR_MB, ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
                     eng.pos = @intCast(pos0 + (n_units - 1) * 2);
                     eng.cur_bank = bank0 ^ @as(u32, @intCast((n_units - 1) & 1));
