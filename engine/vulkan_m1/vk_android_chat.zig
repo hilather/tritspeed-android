@@ -109,15 +109,25 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     defer tokenizer.deinit();
     const ids = if (spans.len == 0) try tokenizer.encode(a, prompt) else try tokenizer.encodeMasked(a, prompt, spans);
     defer a.free(ids);
-    if (ids.len == 0 or ids.len > 1792) return error.PromptTooLong;
+    const want_max_ctx: u32 = blk: {
+        if (std.c.getenv("TF_VK_MAX_CTX")) |v| {
+            const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 2048;
+            break :blk @max(@as(u32, 256), @min(@as(u32, 4096), parsed));
+        }
+        break :blk 2048;
+    };
+    const prompt_cap: usize = @as(usize, want_max_ctx) -| 256;
+    if (ids.len == 0 or ids.len > prompt_cap) return error.PromptTooLong;
 
-    const max_tokens: usize = if (std.c.getenv("TF_VK_CHAT_MAX_TOKENS")) |v|
+    const max_tokens_req: usize = if (std.c.getenv("TF_VK_CHAT_MAX_TOKENS")) |v|
         try std.fmt.parseInt(usize, std.mem.span(v), 10)
     else if (std.c.getenv("TF_CPU_CHAT_MAX_TOKENS")) |v|
         try std.fmt.parseInt(usize, std.mem.span(v), 10)
     else
         256;
-    if (max_tokens == 0 or max_tokens > 1024) return error.InvalidSteps;
+    if (max_tokens_req == 0 or max_tokens_req > 2048) return error.InvalidSteps;
+    const ctx_room: usize = if (@as(usize, want_max_ctx) > ids.len + 2) @as(usize, want_max_ctx) - ids.len - 2 else 1;
+    const max_tokens: usize = @min(max_tokens_req, ctx_room);
 
     const want_exp_bits: u8 = engine_mod.envExpBits();
     const want_hmx: bool = engine_mod.envHmxPrefill();
@@ -126,6 +136,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const eng = blk: {
         if (cached_engine) |existing| {
             if (std.mem.eql(u8, existing.model_dir, model) and
+                existing.MAX_CTX == want_max_ctx and
                 existing.ec.exp_bits == want_exp_bits and
                 existing.want_hmx_prefill == want_hmx and
                 existing.want_prefill_chunk == want_chunk)
@@ -135,7 +146,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             existing.deinit();
             cached_engine = null;
         }
-        const created = try engine_mod.VkQwen4Engine.open(a, io, model, 2048);
+        const created = try engine_mod.VkQwen4Engine.open(a, io, model, want_max_ctx);
         cached_engine = created;
         break :blk created;
     };
@@ -295,6 +306,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
 
     var t_first: u64 = 0;
     var t_last: u64 = 0;
+    var tok_ns: [2049]u64 = undefined;
+    var n_tok_ns: usize = 0;
     const acc0 = eng.mtp_accepted;
     const rej0 = eng.mtp_rejected;
 
@@ -309,7 +322,12 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             callback(ctx, text0.ptr, text0.len);
             t_last = nowNs();
             if (t_first == 0) t_first = t_last;
+            if (n_tok_ns < tok_ns.len) {
+                tok_ns[n_tok_ns] = t_last;
+                n_tok_ns += 1;
+            }
             if (generated.items.len >= max_tokens) break;
+            if (eng.pos + 2 >= eng.MAX_CTX) break;
 
             const can_spec = has_draft and !isEos(draft_tok, eos_im_end, eos_eot) and (generated.items.len + 1 < max_tokens);
             const pr = if (can_spec)
@@ -327,6 +345,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                 defer a.free(text1);
                 callback(ctx, text1.ptr, text1.len);
                 t_last = nowNs();
+                if (n_tok_ns < tok_ns.len) {
+                    tok_ns[n_tok_ns] = t_last;
+                    n_tok_ns += 1;
+                }
                 if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[eng.VOCAB .. 2 * eng.VOCAB]));
                 next_tok = pr.id1;
                 try eng.mtpAbsorb(0, pr.id0);
@@ -359,7 +381,12 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
             callback(ctx, text.ptr, text.len);
             t_last = nowNs();
             if (t_first == 0) t_first = t_last;
+            if (n_tok_ns < tok_ns.len) {
+                tok_ns[n_tok_ns] = t_last;
+                n_tok_ns += 1;
+            }
             if (step_idx + 1 == max_tokens) break;
+            if (eng.pos + 1 >= eng.MAX_CTX) break;
             next_tok = try eng.step(next_tok, true);
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
         }
@@ -374,6 +401,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const dec_tps: f64 = if (gen_n > 1 and dec_ms > 0) @as(f64, @floatFromInt(gen_n - 1)) * 1000.0 / @as(f64, @floatFromInt(dec_ms)) else 0.0;
     const t_acc = eng.mtp_accepted - acc0;
     const t_rej = eng.mtp_rejected - rej0;
+    if (n_tok_ns >= 512) {
+        const dt_first = @as(f64, @floatFromInt(tok_ns[255] -| tok_ns[0])) / 1e9;
+        const dt_last = @as(f64, @floatFromInt(tok_ns[n_tok_ns - 1] -| tok_ns[n_tok_ns - 256])) / 1e9;
+        const f256_tps = if (dt_first > 0) 255.0 / dt_first else 0.0;
+        const l256_tps = if (dt_last > 0) 255.0 / dt_last else 0.0;
+        std.debug.print("VK_CHAT_WINDOW first256_tps={d:.2} last256_tps={d:.2} n={d}\n", .{ f256_tps, l256_tps, n_tok_ns });
+    }
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, eng.ec.hits, eng.ec.misses, digest[0..8],
     });
