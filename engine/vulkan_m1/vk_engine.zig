@@ -1890,7 +1890,7 @@ pub fn envPrefillChunk() u32 {
     const ep = std.c.getenv("TF_VK_PREFILL_CHUNK") orelse return 0;
     const v = std.fmt.parseInt(u32, std.mem.span(ep), 10) catch return 0;
     if (v == 0) return 0;
-    return @max(@as(u32, 2), @min(v, 512));
+    return @max(@as(u32, 2), @min(v, 1024));
 }
 
 pub fn envHmxPrefill() bool {
@@ -2789,7 +2789,7 @@ pub const VkQwen4Engine = struct {
                 ck.?.b_mtp_emb_ck = b_mec;
                 ck.?.s_mtp_emb_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_mec.id, ms_ck.b_emb.id }, 2);
             }
-            if (want_hmx_prefill and units * ut <= 512) {
+            if (want_hmx_prefill and units * ut <= 1024) {
                 const max_t: usize = @as(usize, units) * ut;
                 const gdn_stride: usize = if (want_mtp) PW_STRIDE else PW;
                 const attn_dim: usize = @max(@as(usize, VW), @as(usize, NQ * HD));
@@ -3646,7 +3646,7 @@ pub const VkQwen4Engine = struct {
 
             // 1. Embeddings: sort unique token IDs? Even simpler, read each tok once and reuse for mtp_emb[ti - 1].
             const EmbReq = struct { tok: u32, ti: u16, is_mtp_tail: bool };
-            var emb_reqs: [513]EmbReq = undefined;
+            var emb_reqs: [1025]EmbReq = undefined;
             var n_emb_reqs: usize = 0;
             for (0..n_tok_all) |ti| {
                 emb_reqs[n_emb_reqs] = .{ .tok = toks[ti], .ti = @intCast(ti), .is_mtp_tail = false };
@@ -3689,7 +3689,8 @@ pub const VkQwen4Engine = struct {
             // 512-byte FP8->BF16 LUT (100% bit-exact).
             if (eng.mc.ple[1]) {
                 const PleReq = struct { pid: usize, ti: u16, jj: u8 };
-                var ple_reqs: [512 * 16]PleReq = undefined;
+                const ple_reqs = try eng.a.alloc(PleReq, n_tok_all * 16);
+                defer eng.a.free(ple_reqs);
                 var n_ple_reqs: usize = 0;
                 for (0..n_tok_all) |ti| {
                     var ple_ids: [16]usize = undefined;
@@ -3704,7 +3705,8 @@ pub const VkQwen4Engine = struct {
                         return a.pid < b.pid;
                     }
                 }.lt);
-                var uniq_off: [512 * 16 + 1]u16 = undefined;
+                const uniq_off = try eng.a.alloc(u16, n_ple_reqs + 1);
+                defer eng.a.free(uniq_off);
                 var n_uniq: usize = 0;
                 for (0..n_ple_reqs) |i| {
                     if (i == 0 or ple_reqs[i].pid != ple_reqs[i - 1].pid) {
