@@ -3558,16 +3558,17 @@ pub const VkQwen4Engine = struct {
         // Host side: compute sequential PLE n-gram IDs first, then load all embeddings + PLE rows in parallel.
         const n_tok_all: usize = toks.len;
         const max_ple_shards = 16;
-        const ShardLoc = struct { fd: std.c.fd_t = -1, base: u64 = 0, rows: usize = 0 };
+        const ShardLoc = struct { fd: std.c.fd_t = -1, dir_fd: std.c.fd_t = -1, base: u64 = 0, rows: usize = 0 };
         var emb_loc: ShardLoc = .{};
         var ple_locs: [max_ple_shards]ShardLoc = @splat(.{});
         var n_ple_shards: usize = 0;
         var can_fast_pread = eng.r.lazy;
         if (can_fast_pread) {
             const files = eng.r.checkpoint.files.items;
-            for (files) |*f| {
+            for (files, 0..) |*f, fi| {
                 if (f.names.get("model.language_model.embed_tokens.weight")) |ew| {
-                    emb_loc = .{ .fd = f.file.handle, .base = f.data + ew.begin, .rows = 0 };
+                    const dfd: std.c.fd_t = if (fi < eng.ec.n_shards and eng.ec.use_odirect[fi]) eng.ec.dir_fds[fi] else -1;
+                    emb_loc = .{ .fd = f.file.handle, .dir_fd = dfd, .base = f.data + ew.begin, .rows = 0 };
                     break;
                 }
             }
@@ -3578,10 +3579,12 @@ pub const VkQwen4Engine = struct {
                     const wn = std.fmt.bufPrint(&nb_ple, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_{d}.weight", .{si}) catch break;
                     const t_hdr = eng.r.header.get(wn) orelse break;
                     var found_fd: std.c.fd_t = -1;
+                    var found_dfd: std.c.fd_t = -1;
                     var found_base: u64 = 0;
-                    for (files) |*f| {
+                    for (files, 0..) |*f, fi| {
                         if (f.names.get(wn)) |ew| {
                             found_fd = f.file.handle;
+                            if (fi < eng.ec.n_shards and eng.ec.use_odirect[fi]) found_dfd = eng.ec.dir_fds[fi];
                             found_base = f.data + ew.begin;
                             break;
                         }
@@ -3590,7 +3593,7 @@ pub const VkQwen4Engine = struct {
                         can_fast_pread = false;
                         break;
                     }
-                    ple_locs[si] = .{ .fd = found_fd, .base = found_base, .rows = t_hdr.shape[0] };
+                    ple_locs[si] = .{ .fd = found_fd, .dir_fd = found_dfd, .base = found_base, .rows = t_hdr.shape[0] };
                     n_ple_shards += 1;
                 }
                 if (n_ple_shards == 0) can_fast_pread = false;
@@ -3661,7 +3664,7 @@ pub const VkQwen4Engine = struct {
                 const rows0 = ple_locs[0].rows;
                 var last_pid: usize = std.math.maxInt(usize);
                 var conv_row: [512]u16 = undefined;
-                var page_buf: [4096]u8 = undefined;
+                var page_buf: [4096]u8 align(4096) = undefined;
                 var page_fd: std.c.fd_t = -1;
                 var page_off: u64 = std.math.maxInt(u64);
                 for (ple_reqs[0..n_ple_reqs]) |pr| {
@@ -3681,7 +3684,10 @@ pub const VkQwen4Engine = struct {
                         var tmp_raw: [512]u8 = undefined;
                         if (in_pg + head_w <= page_buf.len) {
                             if (sloc.fd != page_fd or pg_off != page_off) {
-                                if (!preadAll(sloc.fd, &page_buf, pg_off)) {
+                                var pg_ok = false;
+                                if (sloc.dir_fd >= 0) pg_ok = preadAll(sloc.dir_fd, &page_buf, pg_off);
+                                if (!pg_ok) pg_ok = preadAll(sloc.fd, &page_buf, pg_off);
+                                if (!pg_ok) {
                                     if (!preadAll(sloc.fd, tmp_raw[0..head_w], byte_off)) return error.ShortRead;
                                     raw_slice = tmp_raw[0..head_w];
                                 } else {
