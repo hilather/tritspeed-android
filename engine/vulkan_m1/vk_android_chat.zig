@@ -132,6 +132,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
     const want_exp_bits: u8 = engine_mod.envExpBits();
     const want_hmx: bool = engine_mod.envHmxPrefill();
     const want_chunk: u32 = engine_mod.envPrefillChunk();
+    const want_cache_mb: ?usize = engine_mod.envCacheMb();
     const t_load0 = nowNs();
     const eng = blk: {
         if (cached_engine) |existing| {
@@ -139,7 +140,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, call
                 existing.MAX_CTX == want_max_ctx and
                 existing.ec.exp_bits == want_exp_bits and
                 existing.want_hmx_prefill == want_hmx and
-                existing.want_prefill_chunk == want_chunk)
+                existing.want_prefill_chunk == want_chunk and
+                existing.want_cache_mb == want_cache_mb)
             {
                 break :blk existing;
             }

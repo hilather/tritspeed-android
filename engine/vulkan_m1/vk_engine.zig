@@ -2049,10 +2049,15 @@ const ChunkPrefill = struct {
     s_wb_mb: i32 = -1,
 };
 
-fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: bool) usize {
+pub fn envCacheMb() ?usize {
     if (std.c.getenv("TF_VK_CACHE_MB")) |env| {
         if (std.fmt.parseInt(usize, std.mem.span(env), 10)) |v| return @max(@as(usize, 256), @min(v, 4608)) else |_| {}
     }
+    return null;
+}
+
+fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: bool) usize {
+    if (envCacheMb()) |v| return v;
     const fd = std.c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY });
     if (fd < 0) return 1280;
     defer _ = std.c.close(fd);
@@ -2079,10 +2084,16 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: 
         // With Q4_ALL dense (~1.1 GB) + 2048-ctx KV (~180 MB) + tokenizer (~80 MB), 16 GB phones fit 4608 MB cleanly.
         // On 12 GB phones (total_mb < 13500) with HMX (+860 MB ION weights), cap expert cache at 3584 MB
         // so Android kswapd/zram never evicts engine RSS into swap and causes thermal spikes.
-        const cap: usize = if (total_mb >= 13500) 4608 else if (hmx_prefill) 3584 else if (q4_mode) 4608 else 2560;
+        // On 8 GB phones (total_mb < 9500, e.g. Galaxy S24), cap expert cache at 1280 MB and leave a larger reserve
+        // so Android's LMK does not kill the process under memory pressure.
+        const is_8gb = total_mb > 0 and total_mb < 9500;
+        const cap: usize = if (is_8gb) (if (q4_mode) @as(usize, 1280) else 512) else if (total_mb >= 13500) 4608 else if (hmx_prefill) 3584 else if (q4_mode) 4608 else 2560;
+        // The NPU's ~860 MB of ION weights are there whenever HMX prefill is on, whatever the phone's size.
         const hmx_res: usize = if (hmx_prefill) 900 else 0;
-        const reserve: usize = (if (q4_mode) @as(usize, 1200) else 2500) + hmx_res;
-        if (avail_mb <= reserve + 512) return 512;
+        const base_res: usize = if (is_8gb) (if (q4_mode) @as(usize, 1600) else 2500) else (if (q4_mode) @as(usize, 1200) else 2500);
+        const reserve: usize = base_res + hmx_res;
+        const floor_mb: usize = if (is_8gb) 384 else 512;
+        if (avail_mb <= reserve + floor_mb) return floor_mb;
         return @min(cap, avail_mb - reserve);
     }
     return 1280;
@@ -2185,6 +2196,7 @@ pub const VkQwen4Engine = struct {
     hmx_prefill: bool = false,
     want_hmx_prefill: bool = false,
     want_prefill_chunk: u32 = 0,
+    want_cache_mb: ?usize = null,
     thermal_st: c_int = 0,
     step_count: u64 = 0,
     pos: u32 = 0,
@@ -2993,6 +3005,7 @@ pub const VkQwen4Engine = struct {
             .hmx_prefill = want_hmx_prefill and (ck != null) and ck.?.hmx_on,
             .want_hmx_prefill = req_hmx_prefill,
             .want_prefill_chunk = ck_tok_pre,
+            .want_cache_mb = envCacheMb(),
         };
         eng.ec.pinned = ck_pinned;
         try eng.ec.startWorkers(a, dir, &eng.r);
