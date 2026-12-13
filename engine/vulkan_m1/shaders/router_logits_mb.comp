@@ -16,16 +16,18 @@ layout(push_constant) uniform PC {
     uint experts;    // 256
     uint out_stride; // floats per token (RLOG_STRIDE_B / 4)
     uint n_tok;
+    uint tok_off;
 } pc;
 
 void main() {
     uint warp = gl_LocalInvocationID.x >> 5u; // 0..1
     uint lane = gl_LocalInvocationID.x & 31u; // 0..31
     uint col = gl_WorkGroupID.x * 2u + warp;
-    uint tok0 = gl_WorkGroupID.y * 4u;
-    if (col > pc.experts || tok0 >= pc.n_tok) return;
+    uint loc0 = gl_WorkGroupID.y * 4u;
+    if (col > pc.experts || loc0 >= pc.n_tok) return;
 
-    uint cnt = min(4u, pc.n_tok - tok0);
+    uint cnt = min(4u, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
     uint k2 = pc.k >> 1u;
     uint xb0 = tok0 * k2;
     uint xb1 = (tok0 + 1u) * k2;

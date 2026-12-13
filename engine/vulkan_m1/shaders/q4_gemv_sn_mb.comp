@@ -20,6 +20,7 @@ layout(push_constant) uniform PC {
     uint streams;
     uint y_stride;
     uint n_tok;
+    uint tok_off;
 } pc;
 
 float xor_reduce16(float v) {
@@ -48,11 +49,12 @@ void main() {
     uint sub = gl_LocalInvocationID.x >> 4u;  // 0..3
     uint lane = gl_LocalInvocationID.x & 15u; // 0..15
     uint c_base = gl_WorkGroupID.x * 16u + sub * 4u;
-    uint tok0 = gl_WorkGroupID.y * 4u;
-    if (c_base >= pc.n || tok0 >= pc.n_tok) return;
+    uint loc0 = gl_WorkGroupID.y * 4u;
+    if (c_base >= pc.n || loc0 >= pc.n_tok) return;
 
     uint n_rows = min(4u, pc.n - c_base);
-    uint cnt = min(4u, pc.n_tok - tok0);
+    uint cnt = min(4u, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
     uint K2 = pc.k >> 1u;
     uint K8 = pc.k >> 3u;
     uint G = pc.k >> 6u;

@@ -16,14 +16,16 @@ layout(push_constant) uniform PC {
     uint log_stride;  // floats per token (RLOG_STRIDE_B / 4)
     uint pick_stride; // uints/floats per token (PICKS_STRIDE_B / 4)
     uint n_tok;
+    uint tok_off;
 } pc;
 
 shared float sh_v[64];
 shared uint sh_i[64];
 
 void main() {
-    uint tok = gl_WorkGroupID.x;
-    if (tok >= pc.n_tok) return;
+    uint loc = gl_WorkGroupID.x;
+    if (loc >= pc.n_tok) return;
+    uint tok = pc.tok_off + loc;
     uint tid = gl_LocalInvocationID.x; // 0..63
     uint lb = tok * pc.log_stride;
     uint pb = tok * pc.pick_stride;

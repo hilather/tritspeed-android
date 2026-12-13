@@ -18,6 +18,7 @@ layout(push_constant) uniform PC {
     uint round_hf;   // 1 = hf
     float eps;
     uint inj_stride; // uint16s between tok0 and tok1 (INJ_STRIDE_B / 2 = 128)
+    uint tok_off;    // starting token offset
 } pc;
 
 shared float warp_part[8];
@@ -27,7 +28,7 @@ void main() {
     uint lane = tid & 31u;
     uint warp = tid >> 5u;             // 0..7
     uint s = gl_WorkGroupID.x;         // 0..streams-1
-    uint tok = gl_WorkGroupID.y;       // 0..1
+    uint tok = pc.tok_off + gl_WorkGroupID.y;
     uint D = pc.hidden;
     uint S = pc.streams;
     if (s >= S) return;

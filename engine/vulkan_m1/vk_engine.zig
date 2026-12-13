@@ -1864,16 +1864,16 @@ const PcMoeGusMb = extern struct { n_tiles: u32, n: u32, k: u32, w_stride: u32, 
 const PcMoeDownMb = extern struct { n_tiles: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32 };
 const PcQsaPrepMb = extern struct { nq: u32, nkv: u32, hd: u32, rd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, eps: f32, log2base: f32, tok_off: u32 = 0 };
 const PcQsaAttnMb = extern struct { nq: u32, nkv: u32, hd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, scale: f32, tok_off: u32 = 0 };
-const PcQ4SnMb = extern struct { n: u32, k: u32, out_off: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32 };
-const PcBf16Mb = extern struct { n: u32, k: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32 };
-const PcUpMixMb = extern struct { hidden: u32, streams: u32, k: u32, n_tok: u32 };
-const PcRouterLogitsMb = extern struct { k: u32, experts: u32, out_stride: u32, n_tok: u32 };
-const PcRouteTopkMb = extern struct { experts: u32, topk: u32, log_stride: u32, pick_stride: u32, n_tok: u32 };
+const PcQ4SnMb = extern struct { n: u32, k: u32, out_off: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32, tok_off: u32 = 0 };
+const PcBf16Mb = extern struct { n: u32, k: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32, tok_off: u32 = 0 };
+const PcUpMixMb = extern struct { hidden: u32, streams: u32, k: u32, n_tok: u32, tok_off: u32 = 0 };
+const PcRouterLogitsMb = extern struct { k: u32, experts: u32, out_stride: u32, n_tok: u32, tok_off: u32 = 0 };
+const PcRouteTopkMb = extern struct { experts: u32, topk: u32, log_stride: u32, pick_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcGdnFrontMb = extern struct { keys: u32, values: u32, conv_bf16: u32, cur_bank: u32, x_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcGdnRecurMb = extern struct { keys: u32, values: u32, gate_sig: u32, norm_mid: u32, eps: f32, cur_bank: u32, x_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcShGuaMb = extern struct { n: u32, k: u32, n_tok: u32 };
 const PcRouterLogitsM2 = extern struct { k: u32, experts: u32, out_stride: u32 };
-const PcWbNormM2 = extern struct { hidden: u32, streams: u32, do_wb: u32, round_hf: u32, eps: f32, inj_stride: u32 };
+const PcWbNormM2 = extern struct { hidden: u32, streams: u32, do_wb: u32, round_hf: u32, eps: f32, inj_stride: u32, tok_off: u32 = 0 };
 const PcBf16M2 = extern struct { n: u32, k: u32, act: u32, streams: u32, y_stride: u32 };
 const PcCombM2 = extern struct { hidden: u32, topk: u32, wt_stride: u32 };
 const PcWbM2 = extern struct { hidden: u32, streams: u32, round_hf: u32, inj_stride: u32 };
@@ -2246,7 +2246,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_hc_up_mix_q4, 6, 12),
             spv(&spv_hc_up_mix_q4_m2, 6, 12),
             spv(&spv_router_logits_m2, 4, 12),
-            spv(&spv_hc_wb_norm_m2, 5, 24),
+            spv(&spv_hc_wb_norm_m2, 5, 28),
             spv(&spv_bf16_gemv_m2, 3, 20),
             spv(&spv_moe_combine_m2, 3, 12),
             spv(&spv_writeback_m2, 3, 16),
@@ -2255,11 +2255,11 @@ pub const VkQwen4Engine = struct {
             spv(&spv_moe_q2_down_mb, 8, 32),
             spv(&spv_qsa_prep_mb, 6, 40),
             spv(&spv_qsa_attn_mb, 5, 32),
-            spv(&spv_q4_gemv_sn_mb, 5, 28),
-            spv(&spv_bf16_gemv_mb, 3, 24),
-            spv(&spv_hc_up_mix_q4_mb, 6, 16),
-            spv(&spv_router_logits_mb, 4, 16),
-            spv(&spv_route_topk_mb, 3, 20),
+            spv(&spv_q4_gemv_sn_mb, 5, 32),
+            spv(&spv_bf16_gemv_mb, 3, 28),
+            spv(&spv_hc_up_mix_q4_mb, 6, 20),
+            spv(&spv_router_logits_mb, 4, 20),
+            spv(&spv_route_topk_mb, 3, 24),
             spv(&spv_gdn_front_mb, 4, 28),
             spv(&spv_gdn_recur_mb, 7, 36),
             spv(&spv_shared_gua_q4_mb, 8, 12),
@@ -4121,8 +4121,58 @@ pub const VkQwen4Engine = struct {
                 }
                 const tp3: u64 = if (do_prof) nowNs() else 0;
 
-                // A4 (Hexagon v81 HMX Q4->FP16): batched out_proj -> b_hmx_branch[n_tok, D]
+                // A4 (Hexagon v81 HMX) + A5 (Adreno GPU): pipeline in 128-token stripes so CDSP A4(s+1)
+                // runs concurrently with GPU A5(s) (100% bit-exact, zero extra VRAM).
                 const out_k: u32 = if (ls.is_linear) eng.VW else eng.NQ * eng.HD;
+                const want_a45_pipe: bool = blk: {
+                    if (std.c.getenv("TF_VK_A45_PIPE")) |v| {
+                        if (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '0') break :blk false;
+                    }
+                    break :blk true;
+                };
+                const can_a45_pipe = want_a45_pipe and n_tok > 128 and !ls.has_ple and ck.hc_mb_on;
+                if (can_a45_pipe) {
+                    const r_wg: u32 = (eng.NE + 2) / 2;
+                    var gpu_in_flight = false;
+                    var r0: u32 = 0;
+                    while (r0 < n_tok) : (r0 += 128) {
+                        const m: u32 = @min(@as(u32, 128), n_tok - r0);
+                        const ta4_0: u64 = if (do_prof) nowNs() else 0;
+                        const a_ptr = ck.b_hmx_attn_out.asU16().ptr + @as(usize, r0) * out_k;
+                        const c_ptr = ck.b_hmx_branch.asU16().ptr + @as(usize, r0) * eng.D;
+                        if (c.tf_hmx_gemm_q4_bf16(a_ptr, out_k, ls.hmx_wout, c_ptr, eng.D, 0, m, out_k, eng.D) != 0) return error.HmxGemmFailed;
+                        const ta5_0: u64 = if (do_prof) nowNs() else 0;
+                        if (do_prof) t_a4_ns += ta5_0 - ta4_0;
+
+                        if (gpu_in_flight) {
+                            if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                            gpu_in_flight = false;
+                        }
+                        if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                        const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2, .tok_off = r0 };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm_mb, &pc_mn, @sizeOf(PcWbNormM2), eng.S, m, 1);
+                        const pc_md: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = m, .tok_off = r0 };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_mlp_down_mb, &pc_md, @sizeOf(PcQ4SnMb), (eng.LR + 15) / 16, (m + 3) / 4, 1);
+                        const pc_mi: PcBf16Mb = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2, .n_tok = m, .tok_off = r0 };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_MB, ls.s_mlp_inj_mb, &pc_mi, @sizeOf(PcBf16Mb), eng.S, (m + 3) / 4, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_mu: PcUpMixMb = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR, .n_tok = m, .tok_off = r0 };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, ls.s_mlp_up_mb, &pc_mu, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, (m + 3) / 4, 1);
+                        const pc_rl_mb: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = m, .tok_off = r0 };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (m + 3) / 4, 1);
+                        const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = m, .tok_off = r0 };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, ck.s_route_topk_mb, &pc_tk_mb, @sizeOf(PcRouteTopkMb), m, 1, 1);
+                        if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
+                        gpu_in_flight = true;
+                        if (do_prof) t_a5_ns += nowNs() - ta5_0;
+                    }
+                    const ta5_end0: u64 = if (do_prof) nowNs() else 0;
+                    if (gpu_in_flight) {
+                        if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                    }
+                    if (do_prof) t_a5_ns += nowNs() - ta5_end0;
+                } else {
+                // A4 (Hexagon v81 HMX Q4->FP16): batched out_proj -> b_hmx_branch[n_tok, D]
                 if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_attn_out.asU16().ptr, out_k, ls.hmx_wout, ck.b_hmx_branch.asU16().ptr, eng.D, 0, n_tok, out_k, eng.D) != 0) return error.HmxGemmFailed;
 
                 // A5 (GPU): Attn writeback + MLP HC mix + Router -> snapshot
@@ -4178,6 +4228,7 @@ pub const VkQwen4Engine = struct {
                 }
                 if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
                 if (do_prof) t_a5_ns += nowNs() - tp4;
+                }
             } else {
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 for (0..n_units) |u| {

@@ -17,15 +17,17 @@ layout(push_constant) uniform PC {
     uint streams;
     uint y_stride;   // uint16s per token (INJ_STRIDE_B / 2 = 128)
     uint n_tok;
+    uint tok_off;
 } pc;
 
 void main() {
     uint lane = gl_LocalInvocationID.x;
     uint col = gl_WorkGroupID.x;
-    uint tok0 = gl_WorkGroupID.y * 4u;
-    if (col >= pc.n || tok0 >= pc.n_tok) return;
+    uint loc0 = gl_WorkGroupID.y * 4u;
+    if (col >= pc.n || loc0 >= pc.n_tok) return;
 
-    uint cnt = min(4u, pc.n_tok - tok0);
+    uint cnt = min(4u, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
     uint K = pc.k;
     uint G = K >> 6u;
     uint wbase = col * K;
