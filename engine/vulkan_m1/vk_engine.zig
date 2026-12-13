@@ -3574,6 +3574,7 @@ pub const VkQwen4Engine = struct {
 
         const do_prof = (std.c.getenv("TF_VK_PROFILE") != null);
         const t_ple0: u64 = if (do_prof) nowNs() else 0;
+        var t_ple_io_ns: u64 = 0;
 
         // Host side: compute sequential PLE n-gram IDs first, then load all embeddings + PLE rows in parallel.
         const n_tok_all: usize = toks.len;
@@ -3661,7 +3662,9 @@ pub const VkQwen4Engine = struct {
             var last_tok: u32 = 0xFFFF_FFFF;
             for (emb_reqs[0..n_emb_reqs]) |er| {
                 if (er.tok != last_tok) {
+                    const tio0: u64 = if (do_prof) nowNs() else 0;
                     if (!preadAll(emb_loc.fd, emb[0..D2], emb_loc.base + @as(u64, er.tok) * D2)) return error.ShortRead;
+                    if (do_prof) t_ple_io_ns += nowNs() - tio0;
                     last_tok = er.tok;
                 }
                 if (er.is_mtp_tail) {
@@ -3726,6 +3729,8 @@ pub const VkQwen4Engine = struct {
                     head_w: usize,
                     rows0: usize,
                     ut: usize,
+                    do_prof: bool,
+                    io_ns: std.atomic.Value(u64),
                     err_flag: std.atomic.Value(u32),
 
                     fn run(self: *@This(), lo: usize, hi: usize) void {
@@ -3760,17 +3765,22 @@ pub const VkQwen4Engine = struct {
                                 raw_slice = page_buf[in_pg..][0..self.head_w];
                             } else if (rfd == page_fd and page_valid == 8192 and pg_off == page_off + 4096 and need_len == 4096) {
                                 raw_slice = page_buf[4096 + in_pg ..][0..self.head_w];
-                            } else if (preadAll(rfd, page_buf[0..need_len], pg_off)) {
-                                page_fd = rfd;
-                                page_off = pg_off;
-                                page_valid = need_len;
-                                raw_slice = page_buf[in_pg..][0..self.head_w];
                             } else {
-                                if (!preadAll(sloc.fd, tmp_raw[0..self.head_w], byte_off)) {
-                                    self.err_flag.store(2, .release);
-                                    return;
+                                const tio0: u64 = if (self.do_prof) nowNs() else 0;
+                                if (preadAll(rfd, page_buf[0..need_len], pg_off)) {
+                                    if (self.do_prof) _ = self.io_ns.fetchAdd(nowNs() - tio0, .monotonic);
+                                    page_fd = rfd;
+                                    page_off = pg_off;
+                                    page_valid = need_len;
+                                    raw_slice = page_buf[in_pg..][0..self.head_w];
+                                } else {
+                                    if (!preadAll(sloc.fd, tmp_raw[0..self.head_w], byte_off)) {
+                                        self.err_flag.store(2, .release);
+                                        return;
+                                    }
+                                    if (self.do_prof) _ = self.io_ns.fetchAdd(nowNs() - tio0, .monotonic);
+                                    raw_slice = tmp_raw[0..self.head_w];
                                 }
-                                raw_slice = tmp_raw[0..self.head_w];
                             }
                             for (0..self.head_w) |k| {
                                 conv_row[k] = self.ple_lut[raw_slice[k]];
@@ -3798,6 +3808,8 @@ pub const VkQwen4Engine = struct {
                     .head_w = head_w,
                     .rows0 = rows0,
                     .ut = ut,
+                    .do_prof = do_prof,
+                    .io_ns = std.atomic.Value(u64).init(0),
                     .err_flag = std.atomic.Value(u32).init(0),
                 };
                 const n_th: usize = if (n_uniq >= 32) @min(ple_threads_req, n_uniq) else 1;
@@ -3819,6 +3831,7 @@ pub const VkQwen4Engine = struct {
                 const ef = pctx.err_flag.load(.acquire);
                 if (ef == 1) return error.TokenOutOfRange;
                 if (ef == 2) return error.ShortRead;
+                if (do_prof) t_ple_io_ns += pctx.io_ns.load(.monotonic);
             }
         } else {
             for (0..n_units) |u| {
@@ -3863,6 +3876,8 @@ pub const VkQwen4Engine = struct {
         var t_a4_ns: u64 = 0;
         var t_a5_ns: u64 = 0;
         var t_b_ns: u64 = 0;
+        var t_b_load_ns: u64 = 0;
+        var t_b_gpu_wait_ns: u64 = 0;
         var t_c_ns: u64 = 0;
         var t_c_routed_ns: u64 = 0;
 
@@ -4193,7 +4208,9 @@ pub const VkQwen4Engine = struct {
                 for (0..n_batches) |bi| {
                     const b0 = (bi * n_u) / n_batches;
                     const b1 = ((bi + 1) * n_u) / n_batches;
+                    const tbl0: u64 = if (do_prof) nowNs() else 0;
                     const np = try eng.ec.demandChunk(&eng.r, L, order[b0..b1], &counts, ck.pin_list[total_pin..]);
+                    if (do_prof) t_b_load_ns += nowNs() - tbl0;
                     total_pin += np;
 
                     const use_alt = (bi & 1) == 1;
@@ -4219,7 +4236,9 @@ pub const VkQwen4Engine = struct {
                     }
 
                     if (gpu_in_flight) {
+                        const tgw0: u64 = if (do_prof) nowNs() else 0;
                         if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                        if (do_prof) t_b_gpu_wait_ns += nowNs() - tgw0;
                         gpu_in_flight = false;
                     }
                     if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
@@ -4255,7 +4274,9 @@ pub const VkQwen4Engine = struct {
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_COMBINE_M2, ck.s_combine_mb, &pc_cb_mb, @sizeOf(PcCombM2), eng.D / 128, n_tok_c, 1);
                         const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
+                        const tgw1: u64 = if (do_prof) nowNs() else 0;
                         if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                        if (do_prof) t_b_gpu_wait_ns += nowNs() - tgw1;
                     }
                 }
                 ck.flash_loads += eng.ec.misses - misses0;
@@ -4480,15 +4501,19 @@ pub const VkQwen4Engine = struct {
         }
         if (do_prof) {
             const t_mtp_ns: u64 = nowNs() - t_mtp0;
-            std.debug.print("VK_PREFILL_PROF tok={d} ple={d}ms a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
+            std.debug.print("VK_PREFILL_PROF tok={d} ple={d}ms (io={d}ms cpu={d}ms) a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms (b_load={d}ms b_gpu_wait={d}ms) c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
                 toks.len,
                 t_ple_ns / 1_000_000,
+                t_ple_io_ns / 1_000_000,
+                (t_ple_ns -| t_ple_io_ns) / 1_000_000,
                 t_a1_ns / 1_000_000,
                 t_a2_ns / 1_000_000,
                 t_a3_ns / 1_000_000,
                 t_a4_ns / 1_000_000,
                 t_a5_ns / 1_000_000,
                 t_b_ns / 1_000_000,
+                t_b_load_ns / 1_000_000,
+                t_b_gpu_wait_ns / 1_000_000,
                 t_c_ns / 1_000_000,
                 t_c_routed_ns / 1_000_000,
                 (t_c_ns -| t_c_routed_ns) / 1_000_000,
