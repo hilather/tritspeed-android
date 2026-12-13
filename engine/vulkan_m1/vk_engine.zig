@@ -3963,9 +3963,14 @@ pub const VkQwen4Engine = struct {
                     errdefer if (gpu_in_flight) {
                         _ = c.tf_vk_l0_wait(vk);
                     };
+                    const TestFailA23 = struct {
+                        var fired: bool = false;
+                    };
                     const test_hmx_fail: bool = blk_tf: {
-                        if (std.c.getenv("TF_VK_TEST_HMX_FAIL")) |v| {
-                            if (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') break :blk_tf true;
+                        if (!TestFailA23.fired) {
+                            if (std.c.getenv("TF_VK_TEST_HMX_FAIL")) |v| {
+                                if (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') break :blk_tf true;
+                            }
                         }
                         break :blk_tf false;
                     };
@@ -3986,6 +3991,7 @@ pub const VkQwen4Engine = struct {
                     while (r0 < n_tok) : (r0 += 128) {
                         const m: u32 = @min(@as(u32, 128), n_tok - r0);
                         if (test_hmx_fail and r0 == 128 and gpu_in_flight) {
+                            TestFailA23.fired = true;
                             std.debug.print("VK_HMX_TEST_INJECT_FAIL stage=a23 L={d} r0={d} gpu_in_flight=1\n", .{ L, r0 });
                             return error.HmxGemmFailed;
                         }
@@ -4150,9 +4156,14 @@ pub const VkQwen4Engine = struct {
                     errdefer if (gpu_in_flight) {
                         _ = c.tf_vk_l0_wait(vk);
                     };
+                    const TestFailA45 = struct {
+                        var fired: bool = false;
+                    };
                     const test_hmx_fail_a45: bool = blk_tf2: {
-                        if (std.c.getenv("TF_VK_TEST_HMX_FAIL")) |v| {
-                            if (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '2') break :blk_tf2 true;
+                        if (!TestFailA45.fired) {
+                            if (std.c.getenv("TF_VK_TEST_HMX_FAIL")) |v| {
+                                if (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '2') break :blk_tf2 true;
+                            }
                         }
                         break :blk_tf2 false;
                     };
@@ -4160,6 +4171,7 @@ pub const VkQwen4Engine = struct {
                     while (r0 < n_tok) : (r0 += 128) {
                         const m: u32 = @min(@as(u32, 128), n_tok - r0);
                         if (test_hmx_fail_a45 and r0 == 128 and gpu_in_flight) {
+                            TestFailA45.fired = true;
                             std.debug.print("VK_HMX_TEST_INJECT_FAIL stage=a45 L={d} r0={d} gpu_in_flight=1\n", .{ L, r0 });
                             return error.HmxGemmFailed;
                         }

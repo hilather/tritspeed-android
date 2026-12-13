@@ -92,6 +92,15 @@ fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const templa
     run(std.mem.span(model), prompt, spans, callback, ctx) catch |err| {
         const name = @errorName(err);
         std.debug.print("VK_CHAT_ERROR {s}\n", .{name});
+        if (cached_engine) |existing| {
+            if (err == error.HmxGemmFailed or err == error.VkSubmitFailed or err == error.VkBeginFailed) {
+                existing.deinit();
+                cached_engine = null;
+            } else {
+                existing.stepped_len = 0;
+                existing.reset();
+            }
+        }
         if (silent_on_vk_fail and (err == error.VkOpenFailed or err == error.VkAllocFailed)) return -2;
         callback(ctx, name.ptr, name.len);
         return 1;
