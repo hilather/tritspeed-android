@@ -3960,6 +3960,15 @@ pub const VkQwen4Engine = struct {
                     const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
                     const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
                     var gpu_in_flight = false;
+                    errdefer if (gpu_in_flight) {
+                        _ = c.tf_vk_l0_wait(vk);
+                    };
+                    const test_hmx_fail: bool = blk_tf: {
+                        if (std.c.getenv("TF_VK_TEST_HMX_FAIL")) |v| {
+                            if (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') break :blk_tf true;
+                        }
+                        break :blk_tf false;
+                    };
                     var stripe_bank: u32 = bank0;
                     if (ls.is_linear) {
                         // Launch a/b projections for all n_tok tokens on GPU in parallel with CDSP stripe 0.
@@ -3976,6 +3985,10 @@ pub const VkQwen4Engine = struct {
                     var r0: u32 = 0;
                     while (r0 < n_tok) : (r0 += 128) {
                         const m: u32 = @min(@as(u32, 128), n_tok - r0);
+                        if (test_hmx_fail and r0 == 128 and gpu_in_flight) {
+                            std.debug.print("VK_HMX_TEST_INJECT_FAIL stage=a23 L={d} r0={d} gpu_in_flight=1\n", .{ L, r0 });
+                            return error.HmxGemmFailed;
+                        }
                         const ta2_0: u64 = if (do_prof) nowNs() else 0;
                         const a_ptr = ck.b_hmx_mixed.asU16().ptr + @as(usize, r0) * eng.D;
                         if (ls.is_linear) {
@@ -4134,9 +4147,22 @@ pub const VkQwen4Engine = struct {
                 if (can_a45_pipe) {
                     const r_wg: u32 = (eng.NE + 2) / 2;
                     var gpu_in_flight = false;
+                    errdefer if (gpu_in_flight) {
+                        _ = c.tf_vk_l0_wait(vk);
+                    };
+                    const test_hmx_fail_a45: bool = blk_tf2: {
+                        if (std.c.getenv("TF_VK_TEST_HMX_FAIL")) |v| {
+                            if (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '2') break :blk_tf2 true;
+                        }
+                        break :blk_tf2 false;
+                    };
                     var r0: u32 = 0;
                     while (r0 < n_tok) : (r0 += 128) {
                         const m: u32 = @min(@as(u32, 128), n_tok - r0);
+                        if (test_hmx_fail_a45 and r0 == 128 and gpu_in_flight) {
+                            std.debug.print("VK_HMX_TEST_INJECT_FAIL stage=a45 L={d} r0={d} gpu_in_flight=1\n", .{ L, r0 });
+                            return error.HmxGemmFailed;
+                        }
                         const ta4_0: u64 = if (do_prof) nowNs() else 0;
                         const a_ptr = ck.b_hmx_attn_out.asU16().ptr + @as(usize, r0) * out_k;
                         const c_ptr = ck.b_hmx_branch.asU16().ptr + @as(usize, r0) * eng.D;
