@@ -5,8 +5,9 @@
 //   - Shift-add *3 + direct bitfield float() decode (beats unpack8 on Adreno)
 //   - Exact plane-by-plane accumulation (bit-exact 1.45e-6 match to baseline)
 //   - Streaming 1 row at a time for lower register pressure & higher wave occupancy
-//   - 3-SSBO pool support (W0/W1 for 2-plane full slots, W2 via SINFO bit 29 for 1-plane half slots)
-// Needs: W0[], W1[], W2[] storage buffers, vec4 XV(uint vec4_index).
+//   - 4-SSBO pool: buf_id = (bit29 << 1) | bit31 picks W0/W1/W2/W3. Mixed packs: full slots in W0/W1/W3,
+//     1-plane half slots in W2. All-one-plane packs: full-stride 1-plane slots in W0/W1/W3.
+// Needs: W0[], W1[], W2[], W3[] storage buffers, vec4 XV(uint vec4_index).
 
 struct LaneMap { uint word; uint emask; uint mpk; };
 
@@ -117,6 +118,9 @@ void rows4_two_p1_b2(uvec4 row_w, uint nb, LaneMap m, uint lane, uint xa4, uint 
 void rows4_one_p1_b0(uvec4 row_w, uint nb, LaneMap m, uint lane, uint xa4, uint xb4, inout vec4 ra, inout vec4 rb) { TS_ROWS4_BODY(1u, false, 0u) }
 void rows4_one_p1_b1(uvec4 row_w, uint nb, LaneMap m, uint lane, uint xa4, uint xb4, inout vec4 ra, inout vec4 rb) { TS_ROWS4_BODY(1u, false, 1u) }
 void rows4_one_p1_b2(uvec4 row_w, uint nb, LaneMap m, uint lane, uint xa4, uint xb4, inout vec4 ra, inout vec4 rb) { TS_ROWS4_BODY(1u, false, 2u) }
+// One-plane records in W3: an all-one-plane pack fills W0/W1/W3 with full-stride one-plane slots.
+void rows4_two_p1_b3(uvec4 row_w, uint nb, LaneMap m, uint lane, uint xa4, uint xb4, inout vec4 ra, inout vec4 rb) { TS_ROWS4_BODY(1u, true,  3u) }
+void rows4_one_p1_b3(uvec4 row_w, uint nb, LaneMap m, uint lane, uint xa4, uint xb4, inout vec4 ra, inout vec4 rb) { TS_ROWS4_BODY(1u, false, 3u) }
 
 void rows4_dot(uvec4 row_w, uint nb, uint planes, uint buf_id, bool two, LaneMap m, uint lane, uint xa4, uint xb4, out vec4 ra, out vec4 rb) {
     ra = vec4(0.0);
@@ -135,10 +139,12 @@ void rows4_dot(uvec4 row_w, uint nb, uint planes, uint buf_id, bool two, LaneMap
         if (two) {
             if (buf_id == 2u) rows4_two_p1_b2(row_w, nb, m, lane, xa4, xb4, ra, rb);
             else if (buf_id == 0u) rows4_two_p1_b0(row_w, nb, m, lane, xa4, xb4, ra, rb);
+            else if (buf_id == 3u) rows4_two_p1_b3(row_w, nb, m, lane, xa4, xb4, ra, rb);
             else rows4_two_p1_b1(row_w, nb, m, lane, xa4, xb4, ra, rb);
         } else {
             if (buf_id == 2u) rows4_one_p1_b2(row_w, nb, m, lane, xa4, xb4, ra, rb);
             else if (buf_id == 0u) rows4_one_p1_b0(row_w, nb, m, lane, xa4, xb4, ra, rb);
+            else if (buf_id == 3u) rows4_one_p1_b3(row_w, nb, m, lane, xa4, xb4, ra, rb);
             else rows4_one_p1_b1(row_w, nb, m, lane, xa4, xb4, ra, rb);
         }
     }
