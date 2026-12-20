@@ -3187,6 +3187,13 @@ fn projGy(n_tok: u32) u32 {
     };
 }
 
+/// Overlapped expert batches: resident experts first (TF_VK_OVERLAP_HITS_FIRST=0 turns it off).
+pub fn envOverlapHitsFirst() bool {
+    const ep = std.c.getenv("TF_VK_OVERLAP_HITS_FIRST") orelse return true;
+    const s = std.mem.span(ep);
+    return !(s.len > 0 and s[0] == '0');
+}
+
 pub fn envPrefillOverlap() bool {
     const ep = std.c.getenv("TF_VK_PREFILL_OVERLAP") orelse return true;
     const s = std.mem.span(ep);
@@ -7722,6 +7729,28 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 // Step b (0..3): Wait previous GPU batch, launch Batch b routed MoE async while loading Batch b+1.
                 // Final batch appends combine_mb + wb_mb and waits.
                 const n_tok_c: u32 = @intCast(n_units * 2);
+                // Resident experts first (stable): batch 0 starts on the GPU without waiting for flash, and every
+                // hit is pinned by an earlier demandChunk before later batches load misses, so loading cannot evict
+                // this layer's own experts that are still to run. Output rows are fixed per (token, slot), so the
+                // processing order does not change any value.
+                if (envOverlapHitsFirst()) {
+                    var tmp: [256]u32 = undefined;
+                    var nh: usize = 0;
+                    for (order[0..n_u]) |e| {
+                        if (k2s[e] >= 0) {
+                            tmp[nh] = e;
+                            nh += 1;
+                        }
+                    }
+                    var nm: usize = nh;
+                    for (order[0..n_u]) |e| {
+                        if (k2s[e] < 0) {
+                            tmp[nm] = e;
+                            nm += 1;
+                        }
+                    }
+                    @memcpy(order[0..n_u], tmp[0..n_u]);
+                }
                 var exp_off: [256]u32 = @splat(0);
                 var exp_cur: [256]u32 = @splat(0);
                 var running: u32 = 0;
