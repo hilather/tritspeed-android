@@ -400,6 +400,66 @@ pub const PrefetchGate = struct {
     }
 };
 
+/// Miss-rate gate for multi-token speculative verification (`TF_VK_SPEC_M=3..4`, `stepSpecM`).
+/// When enabled (`TF_VK_SPEC_MISS_GATE=<max_misses_per_step>`), falls back to M=2 (`stepPair`)
+/// whenever a decode step incurs more than `max_misses` expert flash misses (preventing wrong
+/// guesses from pulling extra experts off flash), and smoothly re-engages M=3..4 once
+/// `cooldown_steps` + `engage_streak` consecutive steps stay within budget.
+pub const SpecMissGate = struct {
+    enabled: bool = false,
+    max_misses: u64 = 0,
+    engage_streak: u32 = 2,
+    cooldown_steps: u32 = 4,
+    throttled: bool = false,
+    cooldown_left: u32 = 0,
+    clean_streak: u32 = 0,
+    trips: u64 = 0,
+    throttled_steps: u64 = 0,
+
+    pub fn init(enabled: bool, max_misses: u64, engage_streak: u32, cooldown_steps: u32) SpecMissGate {
+        return .{
+            .enabled = enabled,
+            .max_misses = max_misses,
+            .engage_streak = @max(@as(u32, 1), engage_streak),
+            .cooldown_steps = cooldown_steps,
+        };
+    }
+
+    pub fn allowSpecM(self: *const SpecMissGate) bool {
+        if (!self.enabled) return true;
+        return !self.throttled;
+    }
+
+    pub fn observeStep(self: *SpecMissGate, step_misses: u64) void {
+        if (!self.enabled) return;
+        if (step_misses > self.max_misses) {
+            if (!self.throttled) self.trips += 1;
+            self.throttled = true;
+            self.cooldown_left = self.cooldown_steps;
+            self.clean_streak = 0;
+            return;
+        }
+        if (self.throttled) {
+            self.throttled_steps += 1;
+            if (self.cooldown_left > 0) {
+                self.cooldown_left -= 1;
+            } else {
+                self.clean_streak += 1;
+                if (self.clean_streak >= self.engage_streak) {
+                    self.throttled = false;
+                    self.clean_streak = 0;
+                }
+            }
+        }
+    }
+
+    pub fn reset(self: *SpecMissGate) void {
+        self.throttled = false;
+        self.cooldown_left = 0;
+        self.clean_streak = 0;
+    }
+};
+
 // ---------- Host unit tests (5a, 5b, 5e) ----------
 
 test "5a: Pacer fixed 5 tok/s over 100 tokens (singles and pairs) equals 20s +/- 2%" {
@@ -544,4 +604,42 @@ test "PrefetchGate pauses after idle_steps_req zero-miss steps and wakes on firs
     try std.testing.expect(!g.shouldPrefetch(2));
     g.reset();
     try std.testing.expect(g.shouldPrefetch(2));
+}
+
+test "SpecMissGate trips to M=2 on flash misses and re-engages once RAM-resident" {
+    var off = SpecMissGate.init(false, 0, 2, 4);
+    try std.testing.expect(off.allowSpecM());
+    off.observeStep(50);
+    try std.testing.expect(off.allowSpecM());
+
+    var g = SpecMissGate.init(true, 0, 2, 3);
+    // RAM-resident from step 1: never trips
+    try std.testing.expect(g.allowSpecM());
+    g.observeStep(0);
+    try std.testing.expect(g.allowSpecM());
+    try std.testing.expectEqual(@as(u64, 0), g.trips);
+
+    // Flash miss trips immediately to M=2
+    g.observeStep(1);
+    try std.testing.expect(!g.allowSpecM());
+    try std.testing.expectEqual(@as(u64, 1), g.trips);
+
+    // Needs 3 cooldown + 2 clean streak = 5 zero-miss steps to re-engage
+    for (0..4) |_| {
+        g.observeStep(0);
+        try std.testing.expect(!g.allowSpecM());
+    }
+    g.observeStep(0);
+    try std.testing.expect(g.allowSpecM());
+
+    // Another miss during cooldown resets cooldown without double-counting trip
+    g.observeStep(2);
+    try std.testing.expectEqual(@as(u64, 2), g.trips);
+    g.observeStep(0);
+    g.observeStep(3); // still throttled -> resets cooldown, same trip
+    try std.testing.expectEqual(@as(u64, 2), g.trips);
+    try std.testing.expect(!g.allowSpecM());
+
+    g.reset();
+    try std.testing.expect(g.allowSpecM());
 }

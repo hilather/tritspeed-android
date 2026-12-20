@@ -1,0 +1,142 @@
+#version 450
+
+// GPU Zero-Miss Multi-Layer Chaining planner for M=2..4 speculative verification (`stepSpecM`)!
+// Checks if ALL unique routed experts of `layer` across `n_tok` (2..4) tokens are resident in K2S[layer*256 + eid].
+// If prev_ok != 0 and zero misses: builds batched TILES[slot*32..] + PAIRS[slot*32..] for moe_ptq_*_mb
+// and populates 19 vkCmdDispatchIndirect args for MoE[layer] + front_spec[layer+1] (or final HC + lm_head + argmax).
+// Otherwise: zeroes all 19 indirect dispatch args so the chained layer executes 0 workgroups (hardware no-op!).
+// Dispatch: (1, 1, 1) with 1 thread/group.
+layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer PickBuf  { uint  PICKS[]; };
+layout(set = 0, binding = 1) readonly buffer K2sBuf   { int   K2S[];   };
+layout(set = 0, binding = 2) writeonly buffer TileBuf { uvec4 TILES[]; };
+layout(set = 0, binding = 3) writeonly buffer PairBuf { uvec2 PAIRS[]; };
+layout(set = 0, binding = 4) buffer IndBuf            { uint  IND[];   };
+
+layout(push_constant) uniform PC {
+    uint layer;
+    uint slot;        // 0..5
+    uint n_tok;       // 2..4
+    uint topk;        // 8
+    uint pick_stride; // PICKS_STRIDE_B / 4
+    uint D;           // 2048
+    uint MI;          // 512
+    uint S;           // 4
+    uint LR;          // 128
+    uint CH;          // 8192
+    uint VH;          // 32
+    uint NQ;          // 16
+    uint NKV;         // 2
+    uint NE;          // 256
+    uint gdn_proj_gx; // (CH + VW + 2*VH + 3) / 4, or ceil(r/4) on layer 39 when SVD lm_head active
+    uint qsa_qkv_gx;  // (QSA_PW + 3) / 4, or (VOCAB + 3) / 4 on layer 39
+    uint rot_in;      // 128
+    uint rot_mid;     // 128
+} pc;
+
+void set_ind(uint base, uint idx, uint gx, uint gy, uint gz) {
+    uint o = base + idx * 4u;
+    IND[o + 0u] = gx;
+    IND[o + 1u] = gy;
+    IND[o + 2u] = gz;
+    IND[o + 3u] = 0u;
+}
+
+void main() {
+    uint base = pc.slot * 128u;
+    bool ok = (pc.n_tok >= 2u && pc.n_tok <= 4u && pc.n_tok * pc.topk <= 32u);
+    if (ok && pc.slot > 0u) {
+        if (IND[(pc.slot - 1u) * 128u + 76u] == 0u) ok = false;
+    }
+
+    uint eids[32];
+    uint pslots[32];
+    uint cnts[32];
+    uint pair_tok[32][4];
+    uint pair_row[32][4];
+    uint n_uniq = 0u;
+    uint lbase = pc.layer * 256u;
+
+    if (ok) {
+        for (uint t = 0u; t < pc.n_tok && ok; ++t) {
+            uint pb = t * pc.pick_stride;
+            for (uint i = 0u; i < pc.topk; ++i) {
+                uint eid = PICKS[pb + i];
+                if (eid >= 256u) { ok = false; break; }
+                uint out_row = t * pc.topk + i;
+                bool found = false;
+                for (uint u = 0u; u < n_uniq; ++u) {
+                    if (eids[u] == eid) {
+                        uint c = cnts[u];
+                        if (c < 4u) {
+                            pair_tok[u][c] = t;
+                            pair_row[u][c] = out_row;
+                            cnts[u] = c + 1u;
+                        }
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found) {
+                    int ps = K2S[lbase + eid];
+                    if (ps < 0) { ok = false; break; }
+                    eids[n_uniq] = eid;
+                    pslots[n_uniq] = uint(ps);
+                    cnts[n_uniq] = 1u;
+                    pair_tok[n_uniq][0] = t;
+                    pair_row[n_uniq][0] = out_row;
+                    n_uniq += 1u;
+                }
+            }
+        }
+    }
+
+    if (ok && n_uniq > 0u) {
+        uint tbase = pc.slot * 32u;
+        uint p_off = 0u;
+        for (uint u = 0u; u < n_uniq; ++u) {
+            uint cnt = cnts[u];
+            TILES[tbase + u] = uvec4(pslots[u], p_off, cnt, 0u);
+            for (uint c = 0u; c < cnt; ++c) {
+                PAIRS[tbase + p_off + c] = uvec2(pair_tok[u][c], pair_row[u][c]);
+            }
+            p_off += cnt;
+            IND[base + 80u + u] = (cnt << 16u) | eids[u];
+        }
+
+        set_ind(base,  0u, pc.D / pc.rot_in,       pc.n_tok,           1u); // ts_rot_bf16
+        set_ind(base,  1u, (pc.MI + 1u) / 2u,      n_uniq,             1u); // moe_ptq_gate_up_mb
+        set_ind(base,  2u, (pc.MI + 3u) / 4u,      1u,                 1u); // shared_gate_up_act_q4_mb
+        set_ind(base,  3u, pc.MI / pc.rot_mid,     pc.n_tok * pc.topk, 1u); // ts_rot_f32
+        set_ind(base,  4u, (pc.D + 3u) / 4u,       n_uniq,             1u); // moe_ptq_down_mb
+        set_ind(base,  5u, (pc.D + 3u) / 4u,       1u,                 1u); // q4_gemv_sn_mb (sh_down / wout)
+        set_ind(base,  6u, pc.D / 128u,            pc.n_tok,           1u); // moe_combine_m2
+        set_ind(base,  7u, pc.S,                   pc.n_tok,           1u); // hc_wb_norm_m2
+        set_ind(base,  8u, (pc.LR + 3u) / 4u,      1u,                 1u); // q4_gemv_sn_mb (down)
+        set_ind(base, 10u, (pc.D + 3u) / 4u,       1u,                 1u); // hc_up_mix_q4_mb (up)
+        set_ind(base, 14u, pc.qsa_qkv_gx,          1u,                 1u); // qsa_qkv_mb OR dense lm_head_mb
+        if (pc.layer == 39u) {
+            set_ind(base,  9u, pc.gdn_proj_gx,     pc.n_tok,           1u); // svd_lm S0
+            set_ind(base, 11u, 1u,                 pc.n_tok,           1u); // svd_lm S1 & S4
+            set_ind(base, 12u, 64u,                pc.n_tok,           1u); // svd_lm S3
+            set_ind(base, 13u, 256u,               pc.n_tok,           1u); // svd_lm S5
+            set_ind(base, 15u, 256u,               1u,                 1u); // argmax_p1 & svd_lm S2
+            set_ind(base, 16u, 1u,                 1u,                 1u); // argmax_p2
+            set_ind(base, 17u, 128u,               pc.n_tok,           1u); // svd_lm S6
+        } else {
+            set_ind(base,  9u, pc.S,               1u,                 1u); // bf16_gemv_mb (inj)
+            set_ind(base, 11u, pc.gdn_proj_gx,     1u,                 1u); // gdn_proj_mb
+            set_ind(base, 12u, pc.CH / 128u,       1u,                 1u); // gdn_front_spec
+            set_ind(base, 13u, pc.VH,              1u,                 1u); // gdn_recur_spec
+            set_ind(base, 15u, pc.NQ + pc.NKV,     pc.n_tok,           1u); // qsa_prep_mb
+            set_ind(base, 16u, pc.NQ,              1u,                 1u); // qsa_attn_mb
+            set_ind(base, 17u, (pc.NE + 2u) / 2u,  1u,                 1u); // router_logits_mb
+        }
+        set_ind(base, 18u, pc.n_tok,               1u,                 1u); // route_topk_mb / heretic combine
+        IND[base + 76u] = n_uniq;
+    } else {
+        for (uint e = 0u; e < 19u; ++e) set_ind(base, e, 0u, 0u, 0u);
+        IND[base + 76u] = 0u;
+    }
+}

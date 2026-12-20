@@ -81,7 +81,8 @@ enum {
     VK_PIPE_SVD_LM_S4 = 75,
     VK_PIPE_SVD_LM_S5 = 76,
     VK_PIPE_SVD_LM_S6 = 77,
-    VK_PIPE_COUNT = 78
+    VK_PIPE_TS_CHAIN_PLAN_SPEC = 78,
+    VK_PIPE_COUNT = 79
 };
 
 typedef struct TfVkSpv {
