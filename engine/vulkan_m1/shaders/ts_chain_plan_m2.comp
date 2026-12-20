@@ -124,21 +124,26 @@ void main() {
             set_ind(base,  6u, pc.D / 128u,              2u,              1u); // combine_m2
             set_ind(base,  7u, pc.S,                     2u,              1u); // hc_wb_norm_m2
             set_ind(base,  8u, pc.LR,                    1u,              1u); // down_m2 (snM2Grid(LR) = LR in Q4 mode!)
-            set_ind(base,  9u, pc.S,                     1u,              1u); // inj_m2
             set_ind(base, 10u, (pc.D + 3u) / 4u,         1u,              1u); // hc_up_m2
-            set_ind(base, 11u, pc.gdn_proj_gx,           1u,              1u); // gdn_proj_m2
-            set_ind(base, 12u, pc.CH / 128u,             1u,              1u); // gdn_front_m2
-            set_ind(base, 13u, pc.VH,                    1u,              1u); // gdn_recur_m2
             set_ind(base, 14u, pc.qsa_qkv_gx,            1u,              1u); // qsa_qkv_m2 OR lm_head_m2 (when layer==39)
             if (pc.layer == 39u) {
-                set_ind(base, 15u, 256u,                 1u,              1u); // argmax_p1
-                set_ind(base, 16u, 1u,                   1u,              1u); // argmax_p2
+                set_ind(base,  9u, pc.gdn_proj_gx,       2u,              1u); // svd_lm S0 (ceil(r/4), 2, 1)
+                set_ind(base, 11u, 1u,                   2u,              1u); // svd_lm S1 & S4 (1, 2, 1)
+                set_ind(base, 12u, 64u,                  2u,              1u); // svd_lm S3 (64, 2, 1)
+                set_ind(base, 13u, 256u,                 2u,              1u); // svd_lm S5 (256, 2, 1)
+                set_ind(base, 15u, 256u,                 1u,              1u); // argmax_p1 & svd_lm S2 (256, 1, 1)
+                set_ind(base, 16u, 1u,                   1u,              1u); // argmax_p2 (1, 1, 1)
+                set_ind(base, 17u, 128u,                 2u,              1u); // svd_lm S6 (128, 2, 1)
             } else {
+                set_ind(base,  9u, pc.S,                 1u,              1u); // inj_m2
+                set_ind(base, 11u, pc.gdn_proj_gx,       1u,              1u); // gdn_proj_m2
+                set_ind(base, 12u, pc.CH / 128u,         1u,              1u); // gdn_front_m2
+                set_ind(base, 13u, pc.VH,                1u,              1u); // gdn_recur_m2
                 set_ind(base, 15u, pc.NQ + pc.NKV,       2u,              1u); // qsa_prep_m2
                 set_ind(base, 16u, pc.NQ,                1u,              1u); // qsa_attn_m2
+                set_ind(base, 17u, (pc.NE + 2u) / 2u,    1u,              1u); // router_logits_m2
             }
-            set_ind(base, 17u, (pc.NE + 2u) / 2u,        1u,              1u); // router_logits_m2
-            set_ind(base, 18u, 2u,                       1u,              1u); // route_topk_m2
+            set_ind(base, 18u, 2u,                       1u,              1u); // route_topk_m2 / heretic combine
         }
         IND[base + 76u] = n_uniq;
     } else {
