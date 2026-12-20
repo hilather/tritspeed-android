@@ -75,7 +75,9 @@ enum {
     VK_PIPE_HERETIC_MOE_COMBINE = 69,
     VK_PIPE_HERETIC_COL_SCALE = 70,
     VK_PIPE_Q4_GEMM_T16_MB = 71,
-    VK_PIPE_COUNT = 72
+    VK_PIPE_QSA_ATTN_MB8 = 72,
+    VK_PIPE_QSA_ATTN_MB16 = 73,
+    VK_PIPE_COUNT = 74
 };
 
 typedef struct TfVkSpv {

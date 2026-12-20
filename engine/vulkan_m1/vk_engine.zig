@@ -84,6 +84,8 @@ const c = struct {
     pub const VK_PIPE_HERETIC_MOE_COMBINE: u32 = 69;
     pub const VK_PIPE_HERETIC_COL_SCALE: u32 = 70;
     pub const VK_PIPE_Q4_GEMM_T16_MB: u32 = 71;
+    pub const VK_PIPE_QSA_ATTN_MB8: u32 = 72;
+    pub const VK_PIPE_QSA_ATTN_MB16: u32 = 73;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -201,6 +203,8 @@ const spv_heretic_attn_proj align(4) = @embedFile("shaders/spv/heretic_attn_proj
 const spv_heretic_moe_combine align(4) = @embedFile("shaders/spv/heretic_moe_combine.spv").*;
 const spv_heretic_col_scale align(4) = @embedFile("shaders/spv/heretic_col_scale.spv").*;
 const spv_q4_gemm_t16_mb align(4) = @embedFile("shaders/spv/q4_gemm_t16_mb.spv").*;
+const spv_qsa_attn_mb8 align(4) = @embedFile("shaders/spv/qsa_attn_mb8.spv").*;
+const spv_qsa_attn_mb16 align(4) = @embedFile("shaders/spv/qsa_attn_mb16.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -2866,6 +2870,7 @@ const LayerSets = struct {
     b_kn_id: i32 = -1,
     s_qsa_prep_mb: i32 = -1,
     s_qsa_attn_mb: i32 = -1,
+    s_qsa_attn_mbw: i32 = -1,
     s_attn_norm_mb: i32 = -1,
     s_attn_down_mb: i32 = -1,
     s_attn_inj_mb: i32 = -1,
@@ -3120,6 +3125,13 @@ pub fn envPrefillChunk() u32 {
 }
 
 /// Whole-chunk attention half on the GPU without the NPU (TF_VK_PREFILL_GPU_MB=1). Needs chunked prefill.
+/// Query tokens per workgroup for whole-chunk attention: 4 (original kernel), 8 or 16 (TF_VK_QSA_TB).
+pub fn envQsaTb() u32 {
+    const ep = std.c.getenv("TF_VK_QSA_TB") orelse return 8;
+    const v = std.fmt.parseInt(u32, std.mem.span(ep), 10) catch return 8;
+    return if (v >= 16) 16 else if (v >= 8) 8 else 4;
+}
+
 pub fn envPrefillGpuMb() bool {
     const ep = std.c.getenv("TF_VK_PREFILL_GPU_MB") orelse return false;
     const s = std.mem.span(ep);
@@ -3613,6 +3625,8 @@ pub const VkQwen4Engine = struct {
             spv(&spv_heretic_moe_combine, 6, 32),
             spv(&spv_heretic_col_scale, 3, 20),
             spv(&spv_q4_gemm_t16_mb, 5, 32),
+            spv(&spv_qsa_attn_mb8, 5, 32),
+            spv(&spv_qsa_attn_mb16, 5, 32),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -4423,6 +4437,7 @@ pub const VkQwen4Engine = struct {
                         if (!ls_q.is_linear) {
                             ls_q.s_qsa_prep_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP_MB, &[_]i32{ b_hq.id, ls_q.b_qn_id, ls_q.b_kn_id, b_qm.id, ls_q.b_kc_id, ls_q.b_vc_id }, 6);
                             ls_q.s_qsa_attn_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id }, 5);
+                            if (envQsaTb() != 4) ls_q.s_qsa_attn_mbw = c.tf_vk_l0_make_set(vk, if (envQsaTb() == 16) c.VK_PIPE_QSA_ATTN_MB16 else c.VK_PIPE_QSA_ATTN_MB8, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id }, 5);
                         }
                     }
                     std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (4-tok KV-reuse + subgroupAdd)\n", .{max_t});
@@ -7372,7 +7387,12 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         .qsa_pw = eng.QSA_PW,
                         .scale = sc,
                     };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + 3) / 4, 1);
+                    if (ls.s_qsa_attn_mbw >= 0) {
+                        const tb: u32 = envQsaTb();
+                        c.tf_vk_l0_dispatch(vk, if (tb == 16) c.VK_PIPE_QSA_ATTN_MB16 else c.VK_PIPE_QSA_ATTN_MB8, ls.s_qsa_attn_mbw, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + tb - 1) / tb, 1);
+                    } else {
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + 3) / 4, 1);
+                    }
                 } else {
                     for (0..n_units) |u| {
                         eng.pos = @intCast(pos0 + u * 2);
