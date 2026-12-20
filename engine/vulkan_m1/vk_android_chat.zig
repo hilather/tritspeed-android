@@ -29,6 +29,7 @@ var live_stats: perf.LiveStats = .{};
 const MAX_CTX_LIMIT: u32 = 32768;
 const KV_BYTES_PER_TOKEN: u32 = 11 * 2 * 256 * 2 * 2;
 var prompt_total: u32 = 0;
+var prompt_prefill_npu: u32 = 0;
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
@@ -89,6 +90,7 @@ fn publishPromptProgress(done: usize) void {
     var ps = live_stats.load();
     ps.prompt_tokens_done = @intCast(done);
     ps.prompt_tokens_total = prompt_total;
+    ps.prefill_npu = prompt_prefill_npu;
     live_stats.store(ps);
 }
 
@@ -246,11 +248,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const hits0 = eng.ec.hits;
     const misses0 = eng.ec.misses;
     prompt_total = @intCast(ids.len);
+    prompt_prefill_npu = @intFromBool(eng.hmx_prefill);
     live_stats.store(.{
         .pace_tps = perf.getGlobalPace(),
         .pinned_slots = @intCast(eng.ec.perm_pinned_count),
         .cache_slots = eng.ec.slots,
         .prompt_tokens_total = prompt_total,
+        .prefill_npu = prompt_prefill_npu,
     });
 
     // Configure DRY repetition sampler from environment (mult=0/unset = off, zero GPU dispatch).
@@ -491,6 +495,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 .cache_slots = slots_n,
                 .prompt_tokens_done = prompt_total,
                 .prompt_tokens_total = prompt_total,
+                .prefill_npu = prompt_prefill_npu,
             });
         }
     }.call;

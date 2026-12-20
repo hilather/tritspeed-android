@@ -139,28 +139,49 @@ final class EngineSetup {
         return PROMPT_AUTO;
     }
 
-    /** True when the NPU skeleton library (libhmx_prefill_skel.so) is packaged with the app. */
-    static boolean npuSupported(Context c) {
+    static final String NPU_SKEL_NAME = "libhmx_prefill_skel.so";
+
+    /**
+     * Resolves the directory containing libhmx_prefill_skel.so: checks nativeLibraryDir first
+     * (local SDK APK build), then filesDir/npu (locally imported module). Returns null if absent.
+     */
+    static File resolveNpuLibDir(File nativeLibDir, File filesDir) {
+        if (nativeLibDir != null && new File(nativeLibDir, NPU_SKEL_NAME).isFile()) {
+            return nativeLibDir;
+        }
+        if (filesDir != null) {
+            File npuDir = new File(filesDir, "npu");
+            if (new File(npuDir, NPU_SKEL_NAME).isFile()) {
+                return npuDir;
+            }
+        }
+        return null;
+    }
+
+    /** Directory containing libhmx_prefill_skel.so on this install, or null if absent. */
+    static File npuLibDir(Context c) {
         try {
             String dir = c.getApplicationInfo().nativeLibraryDir;
-            return dir != null && new File(dir, "libhmx_prefill_skel.so").isFile();
+            return resolveNpuLibDir(dir != null ? new File(dir) : null, c.getFilesDir());
         } catch (Exception ignored) {
-            return false;
+            return null;
         }
+    }
+
+    /** True when the NPU skeleton library (libhmx_prefill_skel.so) is present locally. */
+    static boolean npuSupported(Context c) {
+        return npuLibDir(c) != null;
     }
 
     /**
      * Effective NPU prefill choice:
      *  - "gpu"  -> false
-     *  - "npu"  -> npuSupported(c)
-     *  - "auto" -> npuSupported(c) && expertBits == 2 (per plan 5d: Auto uses GPU for 4-bit until 4-bit+NPU is validated)
+     *  - "npu"  -> npuSupported(c) (opt-in; engine falls back to GPU without reload if DSP init fails)
+     *  - "auto" -> false (NPU stays off by default until coding and trivia reads pass)
      */
     static boolean effectiveNpuPrefill(Context c) {
         if (!npuSupported(c)) return false;
-        String dev = promptDevice(c);
-        if (PROMPT_GPU.equals(dev)) return false;
-        if (PROMPT_NPU.equals(dev)) return true;
-        return expertBits(c) == 2;
+        return PROMPT_NPU.equals(promptDevice(c));
     }
 
     /** Clears GPU self-check so it re-runs after changing expert precision or prompt-reading device (5d). */
@@ -463,7 +484,9 @@ final class EngineSetup {
                       int maxCtxOverride, int extraVisionMb) {
         File tsPack = twoBitExperts ? null : twinplanePackFile(c);
         boolean useTwinplane = (tsPack != null);
-        boolean npu = !useTwinplane && effectiveNpuPrefill(c);
+        boolean npu = effectiveNpuPrefill(c);
+        File npuDir = npu ? npuLibDir(c) : null;
+        if (npuDir == null) npu = false;
         boolean draft = draftingOn(c);
         int effectiveMaxCtx = maxCtxOverride > 0 ? ContextWindow.normalize(maxCtxOverride) : maxCtx(c);
         EngineCaps caps = EngineBridge.caps(modelPath(c));
@@ -474,6 +497,11 @@ final class EngineSetup {
             Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(maxTokens), true);
             Os.setenv("TF_VK_EXP_Q2", twoBitExperts ? "1" : "0", true);
             Os.setenv("TF_VK_HMX_PREFILL", npu ? "1" : "0", true);
+            if (npu && npuDir != null) {
+                String dspPath = npuDir.getAbsolutePath() + ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
+                Os.setenv("ADSP_LIBRARY_PATH", dspPath, true);
+                Os.setenv("DSP_LIBRARY_PATH", dspPath, true);
+            }
             if (useTwinplane) {
                 Os.setenv("TF_VK_TS_PACK", tsPack.getAbsolutePath(), true);
                 Os.setenv("TF_VK_PREFILL_CHUNK", "512", true);

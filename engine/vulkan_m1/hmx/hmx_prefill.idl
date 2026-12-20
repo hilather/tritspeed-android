@@ -1,0 +1,29 @@
+#ifndef HMX_PREFILL_IDL
+#define HMX_PREFILL_IDL
+
+#include "AEEStdDef.idl"
+
+interface hmx_prefill {
+    /* Power up CDSP turbo + acquire persistent 2 MB VTCM context. */
+    AEEResult open_session(rout long lock_api_used);
+
+    /*
+     * Compute C[M x N] = A[M x K] * dequant_q4(B_q4) on Hexagon v81 HMX.
+     * Supports any 1 <= M <= 128 (internally padded to multiple of 32),
+     * K % 512 == 0, N % 64 == 0.
+     * B_q4 is packed in HMX crouton Q4 layout (20,480 bytes per 512x64 tile).
+     */
+    AEEResult gemm_q4(
+        in sequence<unsigned short> A_fp16,
+        in sequence<octet> B_q4,
+        rout sequence<unsigned short> C_fp16,
+        in long M,
+        in long K,
+        in long N
+    );
+
+    /* Release persistent VTCM context. */
+    AEEResult close_session();
+};
+
+#endif
