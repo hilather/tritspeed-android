@@ -13,7 +13,7 @@ var cached_load_sig: u64 = 0;
 /// Load-time settings the cached-engine check below does not otherwise compare: the expert pack, the Heretic
 /// edit and the expert count. A change in any of them needs a fresh engine (e.g. a settings toggle in the app).
 fn loadSig() u64 {
-    const names = [_][*:0]const u8{ "TF_VK_TS_PACK", "TF_VK_HERETIC_EDIT", "TF_VK_HERETIC_EXPERTS_ONLY", "TF_VK_HERETIC_SCALE", "TF_VK_TOPK", "TF_VK_TOPK_NORM_K", "TRITSPEED_TOPK_NORM_K" };
+    const names = [_][*:0]const u8{ "TF_VK_TS_PACK", "TF_VK_HERETIC_EDIT", "TF_VK_HERETIC_EXPERTS_ONLY", "TF_VK_HERETIC_SCALE", "TF_VK_TOPK", "TF_VK_TOPK_NORM_K", "TRITSPEED_TOPK_NORM_K", "TF_VK_PF_AUTO", "TF_VK_SVD_LM_HEAD", "TF_VK_SVD_DENSE_THRESH", "TF_VK_SPEC_CHAIN" };
     var h = std.hash.Wyhash.init(0x7f5c);
     for (names) |n| {
         if (std.c.getenv(n)) |v| {
@@ -525,6 +525,16 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             }
             break :blk_g3 0.0;
         };
+        var spec_miss_gate: perf.SpecMissGate = blk_mg: {
+            if (std.c.getenv("TF_VK_SPEC_MISS_GATE")) |v| {
+                const s = std.mem.span(v);
+                if (s.len > 0) {
+                    const max_m = std.fmt.parseInt(u64, s, 10) catch 0;
+                    break :blk_mg perf.SpecMissGate.init(true, max_m, 2, 4);
+                }
+            }
+            break :blk_mg perf.SpecMissGate.init(false, 0, 2, 4);
+        };
         const chain_probe: bool = blk_cp: {
             if (std.c.getenv("TF_VK_CHAIN_PROBE")) |v| {
                 const s = std.mem.span(v);
@@ -610,9 +620,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
 
                 const rem_ctx: u32 = @intCast(eng.MAX_CTX - eng.pos - 1);
                 const rem_tok: u32 = @intCast(max_tokens - generated.items.len);
-                const use_d: u32 = @min(n_drafts, @min(spec_m_cfg - 1, @min(rem_ctx, rem_tok)));
+                const allow_spec_m = spec_miss_gate.allowSpecM();
+                const max_d: u32 = if (allow_spec_m) spec_m_cfg - 1 else 1;
+                const use_d: u32 = @min(n_drafts, @min(max_d, @min(rem_ctx, rem_tok)));
                 if (use_d == 0) {
+                    const step_miss0 = eng.ec.misses;
                     const pr = try eng.stepPair(next_tok, next_tok, false, true);
+                    spec_miss_gate.observeStep(eng.ec.misses -| step_miss0);
                     if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
                     next_tok = pr.id0;
                     n_drafts = 0;
@@ -624,9 +638,14 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 const n_tok: u32 = 1 + use_d;
                 m_hist[n_tok - 2] += 1;
                 const max_acc: u32 = @min(n_tok, rem_tok + 1);
+                const step_miss0 = eng.ec.misses;
                 const t_st0 = nowNs();
-                const sr = try eng.stepSpecM(toks_in, n_tok, max_acc, eos_im_end orelse std.math.maxInt(u32), eos_eot orelse std.math.maxInt(u32));
+                const sr: engine_mod.VkQwen4Engine.SpecResult = if (n_tok == 2 and !allow_spec_m) blk_fb: {
+                    const pr = try eng.stepPair(toks_in[0], toks_in[1], null, true);
+                    break :blk_fb .{ .ids = .{ pr.id0, pr.id1, 0, 0 }, .accepted = if (pr.accepted) 2 else 1 };
+                } else try eng.stepSpecM(toks_in, n_tok, max_acc, eos_im_end orelse std.math.maxInt(u32), eos_eot orelse std.math.maxInt(u32));
                 spec_step_ns += nowNs() - t_st0;
+                spec_miss_gate.observeStep(eng.ec.misses -| step_miss0);
                 const k: u32 = sr.accepted; // 1..n_tok
                 spec_steps += 1;
                 spec_toks_emitted += k;
@@ -681,7 +700,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                         const saved_mp = eng.mtp_pos;
                         var used_ng2 = false;
                         const d1_margin = eng.last_draft_margin;
-                        if (spec_m_cfg >= 3 and eng.mtp_pos + 2 < eng.MAX_CTX and d1_margin >= spec_gate2) {
+                        if (spec_m_cfg >= 3 and spec_miss_gate.allowSpecM() and eng.mtp_pos + 2 < eng.MAX_CTX and d1_margin >= spec_gate2) {
                             var d2: u32 = 0;
                             if (ngram_draft and generated.items.len >= 2) {
                                 var tail4 = [4]u32{ generated.items[generated.items.len - 2], generated.items[generated.items.len - 1], next_tok, d1 };
@@ -743,8 +762,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             const mean_t: f64 = if (spec_steps > 0) @as(f64, @floatFromInt(spec_toks_emitted)) / @as(f64, @floatFromInt(spec_steps)) else 0.0;
             const st_ms: f64 = if (spec_steps > 0) @as(f64, @floatFromInt(spec_step_ns)) / @as(f64, @floatFromInt(spec_steps)) / 1e6 else 0.0;
             const mt_ms: f64 = if (spec_steps > 0) @as(f64, @floatFromInt(spec_mtp_ns)) / @as(f64, @floatFromInt(spec_steps)) / 1e6 else 0.0;
-            std.debug.print("VK_SPEC_M m={d} steps={d} mean_tok_per_step={d:.2} m_hist=[{d},{d},{d}] accept_hist=[{d},{d},{d},{d}] ngram_hits={d} step_ms={d:.1} mtp_ms={d:.1}\n", .{
-                spec_m_cfg, spec_steps, mean_t, m_hist[0], m_hist[1], m_hist[2], accept_hist[0], accept_hist[1], accept_hist[2], accept_hist[3], ngram_hits, st_ms, mt_ms,
+            std.debug.print("VK_SPEC_M m={d} steps={d} mean_tok_per_step={d:.2} m_hist=[{d},{d},{d}] accept_hist=[{d},{d},{d},{d}] ngram_hits={d} miss_gate_trips={d} step_ms={d:.1} mtp_ms={d:.1}\n", .{
+                spec_m_cfg, spec_steps, mean_t, m_hist[0], m_hist[1], m_hist[2], accept_hist[0], accept_hist[1], accept_hist[2], accept_hist[3], ngram_hits, spec_miss_gate.trips, st_ms, mt_ms,
             });
         } else {
         var chain_d2: u32 = 0;
