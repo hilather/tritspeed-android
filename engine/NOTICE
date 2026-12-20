@@ -5,19 +5,31 @@ https://github.com/ashhart/TensorFold
 TensorFold is licensed under the Apache License, Version 2.0 (LICENSE) from 0.6.0.
 Releases up to 0.5.0 were MIT-licensed, and code written before 0.6.0 keeps its
 MIT notice in LICENSES/MIT.txt. Third-party code and its licenses are listed in
-THIRD_PARTY_NOTICES.md.
+../THIRD_PARTY_NOTICES.md.
 
-Local fork modifications (2026-12-14, branch fork/heretic-thinking-dry-ple4):
-- Added reasoning_effort / preserve_thinking=false template handling and <think>/</think>
-  preserving decode (vulkan_m1/think_template.zig, vulkan_m1/vk_android_chat.zig).
-- Added DRY repetition penalty sampler and Vulkan shader (vulkan_m1/dry.zig,
-  vulkan_m1/shaders/dry_penalty.comp, vulkan_m1/vk_layer0.h, vulkan_m1/vk_engine.zig).
-- Added 4-bit NVFP4 group-16 PLE n-gram table admission and decode plus offline
-  requantize tool (vulkan_m1/ple_decode.zig, vulkan_m1/vk_engine.zig,
-  vulkan_m1/model40_main.zig, zig/src/families/qwen4/weights.zig,
-  zig/src/families/qwen4/device_weights.zig, tools/requant_ngram_nvfp4.py).
-- Added Linux host detection and glslc fallback in vulkan_m1/toolchain.sh.
-- Added performance & heat runtime controls: mid-run token pacer (tf_vk_chat_set_pace),
-  live per-reply stats export (tf_vk_chat_stats), persistent expert heat tracking and
-  permanent cache slot pinning (vulkan_m1/perf_runtime.zig, vulkan_m1/vk_engine.zig,
-  vulkan_m1/vk_android_chat.zig).
+Modified for TritSpeed (2026)
+-----------------------------
+This directory holds the Vulkan Android engine subset imported from
+hilather/TensorFold (commit f3462f83d, based on ThinkOffApp/TensorFold branch
+android-0.4.3 at 98508fb81). Per Apache License 2.0 §4(b), the following files
+were added or modified for TritSpeed:
+
+- vulkan_m1/build_android_lib.sh, vulkan_m1/toolchain.sh: Linux host detection,
+  glslc fallback, and Android shared-library build flags.
+- vulkan_m1/think_template.zig, vulkan_m1/vk_android_chat.zig: reasoning_effort /
+  preserve_thinking=false template handling, <think>/</think> decode, engine
+  reload-on-env (pack, Heretic edit, top-k, window), windows up to 32,768 tokens,
+  tf_vk_caps, tf_vk_count_tokens, and per-chunk prompt progress reporting.
+- vulkan_m1/dry.zig, vulkan_m1/shaders/dry_penalty.comp: DRY repetition penalty
+  sampler and Vulkan shader.
+- vulkan_m1/ple_decode.zig, zig/src/families/qwen4/weights.zig,
+  zig/src/families/qwen4/device_weights.zig: 4-bit NVFP4 group-16 PLE n-gram table
+  admission and decode.
+- vulkan_m1/perf_runtime.zig: mid-run token pacer (tf_vk_chat_set_pace), live
+  per-reply stats (tf_vk_chat_stats with prompt_tokens_done/prompt_tokens_total),
+  and persistent expert heat pinning.
+- vulkan_m1/ts_gears.zig, vulkan_m1/ts_pack.zig, vulkan_m1/heretic_edit.zig,
+  vulkan_m1/vk_engine.zig, vulkan_m1/vk_layer0.c, vulkan_m1/vk_layer0.h, and
+  vulkan_m1/shaders/*.comp / *.glsl: Adreno twinplane ternary expert pack support
+  (experts_ts.bin), one-plane slot sizing, configurable top-k with wider norm-k
+  weighting, and runtime Heretic refusal-removal pack support (.tshe).

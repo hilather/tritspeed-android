@@ -1,35 +1,52 @@
-tritspeed (Android) — Modified Fork Notice
-==========================================
+TritSpeed for Android
+=====================
 
-This software is a modified fork based on LocalFrontier (ThinkOffApp/tensorfold-android),
-using the TensorFold engine (ThinkOffApp/TensorFold, originally forked from ashhart/TensorFold).
+Based on LocalFrontier (ThinkOffApp/tensorfold-android, AGPL-3.0-only) and the
+TensorFold engine (ThinkOffApp/TensorFold, Apache-2.0, originally ashhart/TensorFold).
 
-Modifications:
-- Date: 2026-12-14
-- Modified by: Matt Brewer / hilather fork contributors
+Modified Fork Notice
+--------------------
+- Dates: 2026-12-14 through 2026-12-20
+- Modified by: Matt Brewer / hilather contributors
 - Summary of changes:
-  1. Rebranded application identity (Cinder, io.hilather.cinder), launcher icon, artwork,
-     and Connect intent actions in compliance with upstream TRADEMARKS.md.
-  2. Added schema-2 mixed-repository model manifest support and pointed the default manifest
-     at yanauto/Qwen4-35B-A3B-Heretic-NVFP4 (Apache-2.0).
-  3. Added on-device thinking / reasoning effort controls (off, low, high, xhigh) with
-     collapsible reasoning display and Connect API reasoning_content support.
-  4. Added DRY repetition penalty sampler controls (off by default) in app settings,
-     Connect API, and Vulkan engine.
-  5. Added opt-in web lookup tools (web_search, fetch_page; off by default) with
-     configurable character limits and prompt-injection/SSRF/exfiltration mitigations.
-  6. Added 4-bit NVFP4 n-gram PLE table decode support in the engine and offline
-     requantization tooling.
-  7. 2026-12-19: renamed the app from Cinder to tritspeed with new original launcher
-     icon and in-app mark. The application id and Connect intent actions moved from
-     io.hilather.cinder to io.hilather.tritspeed.
+  1. Rebranded application identity to TritSpeed (io.hilather.tritspeed) with original
+     trit-glyph launcher icon, in-app mark, and Connect intent actions in compliance with
+     upstream TRADEMARKS.md.
+  2. Combined the Android app and the compiled Vulkan Android subset of the TensorFold
+     engine into one self-contained repository (tritspeed-android) with preserved Git
+     authorship history and one-command APK build (scripts/build-apk.sh).
+  3. Added schema-2 mixed-repository model manifest support, LAN custom mirror downloads
+     with SHA-256 verification, and pointed the default manifest at
+     yanauto/Qwen4-35B-A3B-Heretic-NVFP4 (Apache-2.0).
+  4. Added on-device thinking / reasoning effort controls (off, low, high, xhigh),
+     collapsible reasoning display, DRY repetition penalty controls, performance & heat
+     controls (speed readout, thermal pace cap, drafting toggle, cache slider & pinning,
+     6-expert mode, and free-memory readout/cleaner), and runtime Heretic refusal-removal
+     pack loading (.tshe).
+  5. Added opt-in web lookup tools (web_search, fetch_page) with prompt-injection, SSRF,
+     and exfiltration mitigations plus verified clickable source citations.
+  6. Added file attachments (text, Markdown, CSV, JSON, code, and PDF text extraction via
+     pdfbox-android), Share-to-app support, configurable context windows up to 32,768
+     tokens with over-limit wait estimation and trim-to-fit, and screenshot paste/vision
+     message plumbing.
+  7. Added twinplane ternary expert pack support (experts_ts.bin), 4-bit NVFP4 PLE n-gram
+     decode, runtime Heretic edits, engine reload-on-env, capabilities & token-counting
+     C ABI (tf_vk_caps, tf_vk_count_tokens), and per-chunk prompt progress reporting in
+     engine/vulkan_m1/.
 
-Licences:
-- App source code (app/, scripts/, tests/, build files): GNU Affero General Public License
-  v3.0 only (AGPL-3.0-only). Original copyright (C) 2026 ThinkOff; modifications (C) 2026
-  fork contributors. See LICENSE. Corresponding source is made available per AGPL-3.0 §13.
-- TensorFold engine (separate repository): Apache License 2.0.
-- Hexagon NPU prefill kernels: MIT License (adapted from llama.cpp ggml-hexagon).
-- Connect documentation and example client (connect/): MIT License.
-- Model (Qwen4-35B-A3B-Heretic-NVFP4): Apache License 2.0. Qwen4-35B-A3B by Qwen;
+Licences
+--------
+- Combined Android application (whole work): GNU Affero General Public License v3.0 only
+  (AGPL-3.0-only). Original app copyright (C) 2026 ThinkOff; modifications (C) 2026
+  TritSpeed contributors. See LICENSE. Corresponding source is made available per
+  AGPL-3.0 §13 at https://github.com/hilather/tritspeed-android.
+- Engine sources (engine/): Apache License 2.0 (pre-0.6.0 TensorFold code keeps its MIT
+  notice in engine/LICENSES/MIT.txt). See engine/LICENSE and engine/NOTICE.
+- PDF text extraction (com.tom-roush:pdfbox-android): Apache License 2.0.
+- Connect documentation and example client (connect/): MIT License, Copyright (C) 2026
+  ThinkOff. See connect/LICENSE.
+- Hexagon NPU prefill bridge: MIT License (adapted from llama.cpp ggml-hexagon).
+- Default model (Qwen4-35B-A3B-Heretic-NVFP4): Apache License 2.0. Qwen4-35B-A3B by Qwen;
   NVFP4 quantization by RadixArk; Heretic abliteration by yanauto.
+- See THIRD_PARTY_NOTICES.md and TRADEMARKS.md for complete attributions and trademark
+  terms.

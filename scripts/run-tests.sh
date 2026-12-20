@@ -2,8 +2,22 @@
 set -eu
 cd "$(dirname "$0")/.."
 
+# Auto-detect JDK if javac is not directly runnable (e.g. mise-managed JDK).
+if [ -z "${JAVA_HOME:-}" ]; then
+    if ! javac -version >/dev/null 2>&1; then
+        for cand in "$HOME/.local/share/mise/installs/java"/*; do
+            if [ -x "$cand/bin/javac" ]; then
+                JAVA_HOME="$cand"
+                export JAVA_HOME
+                break
+            fi
+        done
+    fi
+fi
+
 JAVAC="${JAVA_HOME:+$JAVA_HOME/bin/}javac"
 JAVA="${JAVA_HOME:+$JAVA_HOME/bin/}java"
+JAR="${JAVA_HOME:+$JAVA_HOME/bin/}jar"
 
 ANDROID_JAR="${ANDROID_JAR:-}"
 if [ -z "$ANDROID_JAR" ]; then
@@ -39,7 +53,7 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 
 mkdir -p "$out/pdfbox"
-(cd "$out/pdfbox" && "$JAVA_HOME/bin/jar" xf "$PDFBOX_AAR" classes.jar assets 2>/dev/null || jar xf "$PDFBOX_AAR" classes.jar assets)
+(cd "$out/pdfbox" && "$JAR" xf "$PDFBOX_AAR" classes.jar assets)
 PDFBOX_CP="$out/pdfbox/classes.jar:$out/pdfbox/assets"
 
 # Minimal Android shims so pdfbox-android's PDFTextStripper can run on host JVM in unit tests.
@@ -62,6 +76,7 @@ package android.graphics;
 public class Path {
     public enum FillType { WINDING, EVEN_ODD, INVERSE_WINDING, INVERSE_EVEN_ODD }
     public enum Op { DIFFERENCE, INTERSECT, UNION, XOR, REVERSE_DIFFERENCE }
+    public enum Direction { CW, CCW }
     public Path() {}
     public Path(Path src) {}
     public void moveTo(float x, float y) {}
@@ -78,7 +93,6 @@ public class Path {
     public boolean op(Path path, Op op) { return true; }
     public void addPath(Path src) {}
     public void addRect(float l, float t, float r, float b, Direction dir) {}
-    public enum Direction { CW, CCW }
 }
 EOF
 cat > "$out/shim/android/graphics/RectF.java" <<'EOF'
@@ -190,9 +204,36 @@ SRC="app/src/main/java/com/thinkoff/tensorfold"
     tests/FilesAndScreenshotsTest.java \
     tests/PdfExtractionTest.java
 
+echo "=== App unit tests ==="
 for cls in SpeechTextTest RichTextTest AgentToolsParseTest ChatContextTest ChatStoreTest ConnectHttpTest ModelCheckTest ManifestSchemaTest ThinkParserTest WebToolsTest PerfSettingsTest DraftHeadBuilderTest MemoryCleanerTest FilesAndScreenshotsTest; do
     "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" "com.thinkoff.tensorfold.$cls"
 done
 "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.PdfExtractionTest tests/sample.pdf
 "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.NotesMemoryTest tests/notes-golden.json
 sh scripts/test-voice-text.sh
+
+echo "=== Engine host tests (Zig) ==="
+if [ -z "${ZIG:-}" ]; then
+    if [ -x "$HOME/.local/share/mise/installs/zig/0.17.0/zig" ]; then
+        ZIG="$HOME/.local/share/mise/installs/zig/0.17.0/zig"
+    elif command -v zig >/dev/null 2>&1; then
+        ZIG=$(command -v zig)
+    fi
+fi
+if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
+    for tf in \
+        engine/vulkan_m1/dry.zig \
+        engine/vulkan_m1/heretic_edit.zig \
+        engine/vulkan_m1/perf_runtime.zig \
+        engine/vulkan_m1/ple_decode.zig \
+        engine/vulkan_m1/think_template.zig \
+        engine/vulkan_m1/ts_gears.zig \
+        engine/vulkan_m1/ts_pack.zig \
+        engine/zig/src/families/flashnext/ngram_geometry.zig; do
+        echo "zig test $tf"
+        "$ZIG" test -lc "$tf"
+    done
+else
+    echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2
+    exit 1
+fi

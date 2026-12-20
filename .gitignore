@@ -1,7 +1,39 @@
+# Build outputs & Gradle / Zig caches
 .gradle/
 **/build/
 .native/
-local.properties
+.zig-cache/
+zig-out/
+engine/vulkan_m1/shaders/spv/
 app/src/main/jniLibs/
+
+# Local config, credentials, and signing keys
+local.properties
 *.jks
 *.keystore
+*.p12
+*.pem
+*.key
+.env
+.env.*
+
+# Model weights, expert packs, and quantized sidecars (never commit)
+*.safetensors
+*.gguf
+*.tshe
+experts_ts.bin
+experts_q2.bin
+expert_heat.bin
+mtp_experts_nvfp4.safetensors
+
+# Phone logs, benchmark runs, archives, and temporary files
+*.log
+*.zip
+*.tar
+*.tar.gz
+*.tgz
+*.apk
+*.aab
+runs/
+phone-logs/
+evals/
