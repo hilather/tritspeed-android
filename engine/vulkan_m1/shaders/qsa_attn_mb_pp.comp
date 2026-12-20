@@ -1,0 +1,151 @@
+#version 450
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// Batched QSA causal attention, position-parallel form (up to 4 query tokens per workgroup) + sigmoid gate.
+// Same arithmetic as qsa_attn_mb.comp, reorganised so no per-position subgroup shuffle chain is needed:
+//   phase 1: lane j scores position (block + j) for every token. Its 64 per-lane partials
+//            (q[i]k[i] + q[i+128]k[i+128]) + (q[i+64]k[i+64] + q[i+192]k[i+192]) are summed in the exact
+//            xor-butterfly tree of qsa_attn_mb (pairs differing in bit 5 first, bit 0 last) by visiting the
+//            leaves in bit-reversed order with a 6-deep pairwise stack.
+//   phase 2: lane k (< cnt) runs the online-softmax max/exp chain for token k over the block, in order.
+//   phase 3: every lane applies acc = fma(acc, al, p * v) for its 4 head dims, in position order.
+// Dispatch: (NQ, (n_tok + 3) / 4, 1) with 64 threads/group. Requires hd == 256.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };
+layout(set = 0, binding = 1) readonly buffer QkvBuf { uint16_t P[]; };
+layout(set = 0, binding = 2) readonly buffer KcBuf { uint16_t KC[]; };
+layout(set = 0, binding = 3) readonly buffer VcBuf { uint16_t VC[]; };
+layout(set = 0, binding = 4) writeonly buffer OutBuf { uint16_t OUT[]; };
+
+layout(push_constant) uniform PC {
+    uint nq;
+    uint nkv;
+    uint hd;
+    uint pos0;
+    uint n_tok;
+    uint qsa_pw;
+    float scale;
+    uint tok_off;
+} pc;
+
+shared vec4 sh_q4[256];   // [dim] -> the 4 tokens' query values, like q0..q3 in qsa_attn_mb
+shared float sh_dot[4][64];
+shared float sh_al[4][64];
+shared float sh_p[4][64];   // p < 0 marks a position the token does not attend to
+shared float sh_l[4];
+
+uint brev6(uint c) { return bitfieldReverse(c) >> 26u; }
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint head = gl_WorkGroupID.x;
+    uint t0 = gl_WorkGroupID.y * 4u;
+    if (t0 >= pc.n_tok) return;
+
+    uint kvh = head / (pc.nq / pc.nkv);
+    uint q_stride = pc.nq * pc.hd;
+    uint cnt = min(4u, pc.n_tok - t0);
+    uint d0 = t, d1 = t + 64u, d2 = t + 128u, d3 = t + 192u;
+
+    {
+        vec4 a = vec4(0.0), b = vec4(0.0), c2 = vec4(0.0), d = vec4(0.0);
+        [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+            if (k < cnt) {
+                uint qbk = (pc.tok_off + t0 + k) * q_stride + head * pc.hd;
+                a[k] = bf(Q[qbk + d0]); b[k] = bf(Q[qbk + d1]); c2[k] = bf(Q[qbk + d2]); d[k] = bf(Q[qbk + d3]);
+            }
+        }
+        sh_q4[d0] = a; sh_q4[d1] = b; sh_q4[d2] = c2; sh_q4[d3] = d;
+    }
+    barrier();
+
+    float m_run = -3.402823466e38, l_run = 0.0;   // softmax state, used by lane k < cnt for token k
+    vec4 acc[4];
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) acc[k] = vec4(0.0);
+
+    uint ntok_max = pc.pos0 + t0 + cnt;
+    for (uint pb = 0u; pb < ntok_max; pb += 64u) {
+        uint nb = min(64u, ntok_max - pb);
+        // Phase 1: scores for position pb + t, exact butterfly tree order.
+        if (t < nb) {
+            uint kb = ((pb + t) * pc.nkv + kvh) * pc.hd;
+            vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0), r3 = vec4(0.0), r4 = vec4(0.0), s = vec4(0.0);
+            for (uint q = 0u; q < 32u; ++q) {
+                vec4 lf[2];
+                [[unroll]] for (uint h = 0u; h < 2u; ++h) {
+                    uint i = brev6(2u * q + h);
+                    float k0 = bf(KC[kb + i]);
+                    float k1 = bf(KC[kb + i + 64u]);
+                    float k2 = bf(KC[kb + i + 128u]);
+                    float k3 = bf(KC[kb + i + 192u]);
+                    vec4 q0 = sh_q4[i], q1 = sh_q4[i + 64u], q2 = sh_q4[i + 128u], q3 = sh_q4[i + 192u];
+                    lf[h] = (q0 * k0 + q2 * k2) + (q1 * k1 + q3 * k3);
+                }
+                // Merge up the butterfly tree: level 1 pairs adjacent leaves, level 6 is the full sum.
+                s = lf[0] + lf[1];
+                if ((q & 1u) == 0u) { r0 = s; continue; }
+                s = r0 + s;
+                if ((q & 2u) == 0u) { r1 = s; continue; }
+                s = r1 + s;
+                if ((q & 4u) == 0u) { r2 = s; continue; }
+                s = r2 + s;
+                if ((q & 8u) == 0u) { r3 = s; continue; }
+                s = r3 + s;
+                if ((q & 16u) == 0u) { r4 = s; continue; }
+                s = r4 + s;
+            }
+            sh_dot[0][t] = s.x; sh_dot[1][t] = s.y; sh_dot[2][t] = s.z; sh_dot[3][t] = s.w;
+        }
+        barrier();
+        // Phase 2: online-softmax chain per token, in position order.
+        if (t < cnt) {
+            uint plim = pc.pos0 + t0 + t;
+            for (uint j = 0u; j < nb; ++j) {
+                if (pb + j <= plim) {
+                    float sc = sh_dot[t][j] * pc.scale;
+                    float mn = max(m_run, sc);
+                    float al = exp(m_run - mn);
+                    float p = exp(sc - mn);
+                    l_run = fma(l_run, al, p);
+                    m_run = mn;
+                    sh_al[t][j] = al;
+                    sh_p[t][j] = p;
+                } else {
+                    sh_p[t][j] = -1.0;
+                }
+            }
+        }
+        barrier();
+        // Phase 3: accumulate values in position order.
+        for (uint j = 0u; j < nb; ++j) {
+            uint vb = ((pb + j) * pc.nkv + kvh) * pc.hd;
+            vec4 vv = vec4(bf(VC[vb + d0]), bf(VC[vb + d1]), bf(VC[vb + d2]), bf(VC[vb + d3]));
+            [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+                if (k < cnt) {
+                    float p = sh_p[k][j];
+                    if (p >= 0.0) acc[k] = fma(acc[k], vec4(sh_al[k][j]), p * vv);
+                }
+            }
+        }
+        barrier();
+    }
+    if (t < cnt) sh_l[t] = l_run;
+    barrier();
+
+    uint g_off = head * 2u * pc.hd + pc.hd;
+    [[unroll]] for (uint k = 0u; k < 4u; ++k) {
+        if (k < cnt) {
+            uint gk = pc.tok_off + t0 + k;
+            uint qbk = gk * q_stride + head * pc.hd;
+            uint gbk = gk * pc.qsa_pw + g_off;
+            float lk = sh_l[k];
+            OUT[qbk + d0] = to_bf16(cut(acc[k].x / lk) * cut(tf_sigmoid(bf(P[gbk + d0]))));
+            OUT[qbk + d1] = to_bf16(cut(acc[k].y / lk) * cut(tf_sigmoid(bf(P[gbk + d1]))));
+            OUT[qbk + d2] = to_bf16(cut(acc[k].z / lk) * cut(tf_sigmoid(bf(P[gbk + d2]))));
+            OUT[qbk + d3] = to_bf16(cut(acc[k].w / lk) * cut(tf_sigmoid(bf(P[gbk + d3]))));
+        }
+    }
+}
