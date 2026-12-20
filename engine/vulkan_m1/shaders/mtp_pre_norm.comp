@@ -1,23 +1,24 @@
 #version 450
 #include "common.glsl"
 
-// MTP-1 head pre-FC norms:
-//   WG 0: RMSNorm over embed[D=2048], scale by (1 + norm_embedding[d]) -> E_NORM[2048]
-//   WG 1: ONE RMSNorm over ALL streams[W=8192], scale by (1 + norm_hidden[e]) -> H_NORM[8192]
-// Dispatch: (2, 1, 1) with 256 threads/group.
+// MTP-1 head pre-FC norms (supports single-token grid.y == 1 and batched grid.y == n_tok):
+//   WG (0, loc): RMSNorm over embed[src_tok, D=2048], scale by (1 + norm_embedding[d]) -> E_NORM[loc, 2048]
+//   WG (1, loc): ONE RMSNorm over ALL streams[src_tok, W=8192], scale by (1 + norm_hidden[e]) -> H_NORM[loc, 8192]
+// Dispatch: (2, n_tok, 1) with 256 threads/group.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer EmbBuf { uint16_t EMB[]; };       // [D]
-layout(set = 0, binding = 1) readonly buffer StrBuf { uint16_t STREAMS[]; };   // [W]
+layout(set = 0, binding = 0) readonly buffer EmbBuf { uint16_t EMB[]; };       // [n_src * D]
+layout(set = 0, binding = 1) readonly buffer StrBuf { uint16_t STREAMS[]; };   // [n_src * W]
 layout(set = 0, binding = 2) readonly buffer NeBuf { float NE_W[]; };          // [D] (already 1+w)
 layout(set = 0, binding = 3) readonly buffer NhBuf { float NH_W[]; };          // [W] (already 1+w)
-layout(set = 0, binding = 4) writeonly buffer EoBuf { uint16_t E_NORM[]; };    // [D]
-layout(set = 0, binding = 5) writeonly buffer HoBuf { uint16_t H_NORM[]; };    // [W]
+layout(set = 0, binding = 4) writeonly buffer EoBuf { uint16_t E_NORM[]; };    // [n_tok * D]
+layout(set = 0, binding = 5) writeonly buffer HoBuf { uint16_t H_NORM[]; };    // [n_tok * W]
 
 layout(push_constant) uniform PC {
     uint hidden;  // 2048
     uint wide;    // 8192
     float eps;    // 1e-6
+    uint tok_off; // starting token offset in EMB and STREAMS (0 for single-token / decode)
 } pc;
 
 shared float sh_ss[256];
@@ -25,10 +26,14 @@ shared float sh_ss[256];
 void main() {
     uint tid = gl_LocalInvocationID.x;
     uint wg = gl_WorkGroupID.x;
+    uint loc = gl_WorkGroupID.y;
+    uint src_tok = pc.tok_off + loc;
     if (wg == 0u) {
+        uint sb = src_tok * pc.hidden;
+        uint db = loc * pc.hidden;
         float ss = 0.0;
         for (uint i = tid; i < pc.hidden; i += 256u) {
-            float v = bf(EMB[i]);
+            float v = bf(EMB[sb + i]);
             ss = fma(v, v, ss);
         }
         sh_ss[tid] = ss;
@@ -39,12 +44,14 @@ void main() {
         }
         float inv = inversesqrt(sh_ss[0] / float(pc.hidden) + pc.eps);
         for (uint i = tid; i < pc.hidden; i += 256u) {
-            E_NORM[i] = to_bf16(cut(bf(EMB[i]) * inv) * NE_W[i]);
+            E_NORM[db + i] = to_bf16(cut(bf(EMB[sb + i]) * inv) * NE_W[i]);
         }
     } else {
+        uint sb = src_tok * pc.wide;
+        uint db = loc * pc.wide;
         float ss = 0.0;
         for (uint i = tid; i < pc.wide; i += 256u) {
-            float v = bf(STREAMS[i]);
+            float v = bf(STREAMS[sb + i]);
             ss = fma(v, v, ss);
         }
         sh_ss[tid] = ss;
@@ -55,7 +62,7 @@ void main() {
         }
         float inv = inversesqrt(sh_ss[0] / float(pc.wide) + pc.eps);
         for (uint i = tid; i < pc.wide; i += 256u) {
-            H_NORM[i] = to_bf16(cut(bf(STREAMS[i]) * inv) * NH_W[i]);
+            H_NORM[db + i] = to_bf16(cut(bf(STREAMS[sb + i]) * inv) * NH_W[i]);
         }
     }
 }
