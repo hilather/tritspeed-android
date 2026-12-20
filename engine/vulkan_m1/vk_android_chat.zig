@@ -394,7 +394,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     try eng.mtpAbsorb(1, ids[i + 2]);
                 }
                 i += 2;
-                if (i % 32 == 0) publishPromptProgress(i);
+                if ((i - ck_i) % 32 == 0) publishPromptProgress(i);
             } else {
                 const pr = try eng.stepPair(ids[i], ids[i], false, true);
                 next_tok = pr.id0;
