@@ -2841,6 +2841,17 @@ const LayerSets = struct {
     b_conv: ?VkBuf = null,
     b_state: ?VkBuf = null,
     b_undo: ?VkBuf = null,
+    // GPU batched prefill projections (TF_VK_PREFILL_GPU_MB): Q4 weights of the fused in-projection
+    // (rows 0..n_in: qkv+z for linear layers, q+k+v for full attention) and of the out-projection.
+    pin_w_id: i32 = -1,
+    pin_s_id: i32 = -1,
+    pin_b_id: i32 = -1,
+    pin_n: u32 = 0,
+    pout_w_id: i32 = -1,
+    pout_s_id: i32 = -1,
+    pout_b_id: i32 = -1,
+    s_pin_mb: i32 = -1,
+    s_pout_mb: i32 = -1,
     hmx_qkv: ?*anyopaque = null,
     hmx_z: ?*anyopaque = null,
     hmx_wout: ?*anyopaque = null,
@@ -3104,6 +3115,13 @@ pub fn envPrefillChunk() u32 {
     const v = std.fmt.parseInt(u32, std.mem.span(ep), 10) catch return 0;
     if (v == 0) return 0;
     return @max(@as(u32, 2), @min(v, 1024));
+}
+
+/// Whole-chunk attention half on the GPU without the NPU (TF_VK_PREFILL_GPU_MB=1). Needs chunked prefill.
+pub fn envPrefillGpuMb() bool {
+    const ep = std.c.getenv("TF_VK_PREFILL_GPU_MB") orelse return false;
+    const s = std.mem.span(ep);
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
 }
 
 pub fn envHmxPrefill() bool {
@@ -3504,6 +3522,8 @@ pub const VkQwen4Engine = struct {
     spec_max: usize = 2,
     spec_margin: f32 = 0.10,
     hmx_prefill: bool = false,
+    // Whole-chunk attention half on the GPU, the NPU path with its two matrix multiplies on the GPU instead.
+    gpu_mb: bool = false,
     want_hmx_prefill: bool = false,
     want_prefill_chunk: u32 = 0,
     want_cache_mb: ?usize = null,
@@ -3706,6 +3726,7 @@ pub const VkQwen4Engine = struct {
         const ck_tok_pre = envPrefillChunk();
         const req_hmx_prefill: bool = envHmxPrefill();
         const want_hmx_prefill: bool = (ck_tok_pre > 0 and q4_mode and req_hmx_prefill and c.tf_hmx_init() == 0);
+        const want_gpu_mb: bool = !want_hmx_prefill and q4_mode and want_mtp and envPrefillGpuMb();
 
         const b_h = try VkBuf.alloc(vk, m4_mult * W * 2);
         const b_normed = try VkBuf.alloc(vk, m4_mult * W * 2);
@@ -3899,10 +3920,16 @@ pub const VkQwen4Engine = struct {
                     const ns = [_]u32{ CH, VW, VH, VH };
                     const wproj = try loadDenseConcat(vk, &r, &names, &ns, D, load_scratch, q4_mode);
                     ls.s_gdn_proj = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wproj.w.id, wproj.s.id, wproj.b.id, b_gdn_in.id }, 5);
-                    if (want_hmx_prefill) {
-                        const row_b: usize = @as(usize, D) / 2;
-                        ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr, wproj.s.asU16().ptr, wproj.b.asU16().ptr, CH, D);
-                        ls.hmx_z = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr + @as(usize, CH) * row_b, wproj.s.asU16().ptr + CH, wproj.b.asU16().ptr + CH, VW, D);
+                    ls.pin_w_id = wproj.w.id;
+                    ls.pin_s_id = wproj.s.id;
+                    ls.pin_b_id = wproj.b.id;
+                    ls.pin_n = CH + VW;
+                    if (want_hmx_prefill or want_gpu_mb) {
+                        if (want_hmx_prefill) {
+                            const row_b: usize = @as(usize, D) / 2;
+                            ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr, wproj.s.asU16().ptr, wproj.b.asU16().ptr, CH, D);
+                            ls.hmx_z = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr + @as(usize, CH) * row_b, wproj.s.asU16().ptr + CH, wproj.b.asU16().ptr + CH, VW, D);
+                        }
                         // Tiny b/a projections (VH=32/48, ~32-48 KB each) needed separately for HMX prefill's GPU a/b pass.
                         const wb = try loadDenseChunked(vk, &r, names[2], VH, D, load_scratch, q4_mode);
                         const wa = try loadDenseChunked(vk, &r, names[3], VH, D, load_scratch, q4_mode);
@@ -3959,6 +3986,9 @@ pub const VkQwen4Engine = struct {
                 else
                     c.tf_vk_l0_make_set(vk, c.VK_PIPE_GDN_RECUR, &[_]i32{ b_gdn_in.id, b_gdn_front.id, b_state.id, alog.id, dt.id, gnorm.id, b_gdn_out.id }, 7);
                 ls.s_wout = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, &[_]i32{ b_gdn_out.id, wout.w.id, wout.s.id, wout.b.id, b_branch.id }, 5);
+                ls.pout_w_id = wout.w.id;
+                ls.pout_s_id = wout.s.id;
+                ls.pout_b_id = wout.b.id;
                 if (want_hmx_prefill) {
                     ls.hmx_wout = c.tf_hmx_pack_q4_from_vk(wout.w.ptr, wout.s.asU16().ptr, wout.b.asU16().ptr, wout.n, wout.k);
                 }
@@ -3979,6 +4009,10 @@ pub const VkQwen4Engine = struct {
                     const ns = [_]u32{ nq2, nkv, nkv };
                     const wqkv = try loadDenseConcat(vk, &r, &names, &ns, D, load_scratch, q4_mode);
                     ls.s_qsa_qkv = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wqkv.w.id, wqkv.s.id, wqkv.b.id, b_qsa_in.id }, 5);
+                    ls.pin_w_id = wqkv.w.id;
+                    ls.pin_s_id = wqkv.s.id;
+                    ls.pin_b_id = wqkv.b.id;
+                    ls.pin_n = nq2 + 2 * nkv;
                     if (want_hmx_prefill) {
                         const row_b: usize = @as(usize, D) / 2;
                         ls.hmx_q = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr, wqkv.s.asU16().ptr, wqkv.b.asU16().ptr, nq2, D);
@@ -4010,6 +4044,9 @@ pub const VkQwen4Engine = struct {
                 ls.s_qsa_prep = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP, &[_]i32{ b_qsa_in.id, qn.id, kn.id, b_qsa_q.id, b_kc.id, b_vc.id }, 6);
                 ls.s_qsa_attn = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_kc.id, b_vc.id, b_qsa_out.id }, 5);
                 ls.s_wout = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_qsa_out.id, wo.w.id, wo.s.id, wo.b.id, b_branch.id }, 5);
+                ls.pout_w_id = wo.w.id;
+                ls.pout_s_id = wo.s.id;
+                ls.pout_b_id = wo.b.id;
                 if (want_hmx_prefill) {
                     ls.hmx_wout = c.tf_hmx_pack_q4_from_vk(wo.w.ptr, wo.s.asU16().ptr, wo.b.asU16().ptr, wo.n, wo.k);
                 }
@@ -4342,7 +4379,7 @@ pub const VkQwen4Engine = struct {
                 ck.?.b_mtp_emb_ck = b_mec;
                 ck.?.s_mtp_emb_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_mec.id, ms_ck.b_emb.id }, 2);
             }
-            if (want_hmx_prefill and units * ut <= 1024) {
+            if ((want_hmx_prefill or want_gpu_mb) and units * ut <= 1024) {
                 const max_t: usize = @as(usize, units) * ut;
                 const gdn_stride: usize = if (want_mtp) PW_STRIDE else PW;
                 const attn_dim: usize = @max(@as(usize, VW), @as(usize, NQ * HD));
@@ -4368,6 +4405,13 @@ pub const VkQwen4Engine = struct {
                 ck.?.s_hmx_branch_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hb.id, b_branch.id }, 2);
                 ck.?.s_hmx_inj_out = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_inj.id, b_hi.id }, 2);
                 ck.?.s_hmx_inj_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hi.id, b_inj.id }, 2);
+                if (want_gpu_mb) {
+                    for (&layers) |*lp| {
+                        lp.s_pin_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, lp.pin_w_id, lp.pin_s_id, lp.pin_b_id, if (lp.is_linear) b_hg.id else b_hq.id }, 5);
+                        lp.s_pout_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_ha.id, lp.pout_w_id, lp.pout_s_id, lp.pout_b_id, b_hb.id }, 5);
+                    }
+                    std.debug.print("VK_PREFILL_GPU_MB on: max_tok={d} (whole-chunk attention half, projections on the GPU)\n", .{max_t});
+                }
                 if (envPrefillQsaMb()) {
                     const b_qm = try VkBuf.alloc(vk, max_t * NQ * HD * 2);
                     ck.?.qsa_mb_on = true;
@@ -4586,7 +4630,8 @@ pub const VkQwen4Engine = struct {
             .spec_topk = spec_topk,
             .spec_max = spec_max,
             .spec_margin = spec_margin,
-            .hmx_prefill = want_hmx_prefill and (ck != null) and ck.?.hmx_on,
+            .hmx_prefill = (want_hmx_prefill or want_gpu_mb) and (ck != null) and ck.?.hmx_on,
+            .gpu_mb = want_gpu_mb and (ck != null) and ck.?.hmx_on,
             .want_hmx_prefill = req_hmx_prefill,
             .want_prefill_chunk = ck_tok_pre,
             .want_cache_mb = envCacheMb(),
@@ -4739,7 +4784,7 @@ pub const VkQwen4Engine = struct {
     }
 
     pub fn deinit(eng: *VkQwen4Engine) void {
-        if (eng.hmx_prefill) {
+        if (eng.hmx_prefill and !eng.gpu_mb) {
             for (eng.layers) |ls| {
                 c.tf_hmx_free_weight(ls.hmx_qkv);
                 c.tf_hmx_free_weight(ls.hmx_z);
@@ -7175,7 +7220,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
                     break :blk true;
                 };
-                const can_a23_pipe = want_a23_pipe and n_tok > 128 and ((ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending) or (!ls.is_linear and ck.qsa_mb_on));
+                const can_a23_pipe = want_a23_pipe and !eng.gpu_mb and n_tok > 128 and ((ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending) or (!ls.is_linear and ck.qsa_mb_on));
                 if (can_a23_pipe) {
                     const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
                     const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
@@ -7270,7 +7315,12 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     if (do_prof) t_a3_ns += nowNs() - ta3_end0;
                 } else {
                 // A2 (Hexagon v81 HMX Q4->FP16): batched qkv/z (GDN) or q/k/v (QSA)
-                if (ls.is_linear) {
+                if (eng.gpu_mb) {
+                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                    const pc_pin: PcQ4SnMb = .{ .n = ls.pin_n, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = if (ls.is_linear) eng.PW_STRIDE else eng.QSA_PW, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_pin_mb, &pc_pin, @sizeOf(PcQ4SnMb), (ls.pin_n + 3) / 4, (n_tok + 3) / 4, 1);
+                    if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                } else if (ls.is_linear) {
                     if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qkv, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, 0, n_tok, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
                     if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_z, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, eng.CH, n_tok, eng.D, eng.VW) != 0) return error.HmxGemmFailed;
                 } else {
@@ -7379,7 +7429,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
                     break :blk true;
                 };
-                const can_a45_pipe = want_a45_pipe and n_tok > 128 and !ls.has_ple and ck.hc_mb_on;
+                const can_a45_pipe = want_a45_pipe and !eng.gpu_mb and n_tok > 128 and !ls.has_ple and ck.hc_mb_on;
                 if (can_a45_pipe) {
                     const r_wg: u32 = (eng.NE + 2) / 2;
                     var gpu_in_flight = false;
@@ -7450,7 +7500,12 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 } else {
                 // A4 (Hexagon v81 HMX Q4->FP16): batched out_proj -> b_hmx_branch[n_tok, D]
                 eng.applyHereticHmxAttnColCpu(ls, ck.b_hmx_attn_out.asU16().ptr, n_tok, out_k);
-                if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_attn_out.asU16().ptr, out_k, ls.hmx_wout, ck.b_hmx_branch.asU16().ptr, eng.D, 0, n_tok, out_k, eng.D) != 0) return error.HmxGemmFailed;
+                if (eng.gpu_mb) {
+                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                    const pc_pout: PcQ4SnMb = .{ .n = eng.D, .k = out_k, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_pout_mb, &pc_pout, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (n_tok + 3) / 4, 1);
+                    if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                } else if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_attn_out.asU16().ptr, out_k, ls.hmx_wout, ck.b_hmx_branch.asU16().ptr, eng.D, 0, n_tok, out_k, eng.D) != 0) return error.HmxGemmFailed;
 
                 // A5 (GPU): Attn writeback + MLP HC mix + Router -> snapshot
                 const tp4: u64 = if (do_prof) nowNs() else 0;
