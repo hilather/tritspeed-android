@@ -547,6 +547,7 @@ const TsPackInfo = struct {
 
 fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPackInfo {
     const ep = std.c.getenv("TF_VK_TS_PACK") orelse return null;
+    if (std.mem.span(ep).len == 0) return null;
     const fd = std.c.open(ep, .{ .ACCMODE = .RDONLY });
     if (fd < 0) {
         std.debug.print("VK_TS_PACK open failed: {s}\n", .{std.mem.span(ep)});
@@ -845,9 +846,10 @@ const ExpertCache = struct {
     mtp_sidecar_fd: std.c.fd_t = -1,
     has_mtp_sidecar: bool = false,
     // Ternary experts from an experts_ts.bin pack (TF_VK_TS_PACK):
-    // 2-plane experts live in b_w0 / b_w1 (slots 0..slots_p2-1, stride w_stride = 1344 KB);
-    // 1-plane experts live in b_w2 (slots slots_p2..slots-1, half-stride w_stride_p1 = 672 KB).
-    // ts_sinfo[slot]: bits 0..28 word offset | 1<<29 W2 | 1<<30 two planes | 1<<31 W1 over W0.
+    // Mixed packs: full slots (stride w_stride) in b_w0 / b_w1 / b_w3 (slots 0..slots_p2-1); 1-plane experts
+    // in b_w2 (slots slots_p2..slots-1, half-stride w_stride_p1). All-one-plane packs: every slot is full-stride
+    // in b_w0 / b_w1 / b_w3 and holds a 1-plane record (w_stride_p1 = 0).
+    // ts_sinfo[slot]: bits 0..28 word offset | 1<<30 two planes | buffer (bit29 << 1) | bit31: 0 W0, 1 W1, 2 W2, 3 W3.
     ts_on: bool = false,
     ts_fd: std.c.fd_t = -1,
     ts_dir_fd: std.c.fd_t = -1,
@@ -1423,6 +1425,7 @@ const ExpertCache = struct {
             }
             if (ci == 0 and !m.is_stage) {
                 const words: u32 = @intCast((local_sl * stride_u) / 4);
+                std.debug.assert(words <= 0x1fff_ffff); // bits 29..31 of SINFO hold the buffer and plane flags
                 const flags: u32 = (if (is_p1_pool or is_w3) @as(u32, 1 << 29) else 0) |
                     (if (e.two) @as(u32, 1 << 30) else 0) |
                     (if (is_w1 or is_w3) @as(u32, 1 << 31) else 0);
@@ -3509,7 +3512,8 @@ pub const VkQwen4Engine = struct {
     thermal_st: c_int = 0,
     step_count: u64 = 0,
     pos: u32 = 0,
-    stepped_ids: [4096]u32 = undefined,
+    // Every fed token, for prefix reuse and DRY. Sized for the largest window (MAX_CTX_LIMIT in vk_android_chat.zig).
+    stepped_ids: [32768]u32 = undefined,
     stepped_len: u32 = 0,
 
     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, max_ctx_in: u32) !*VkQwen4Engine {

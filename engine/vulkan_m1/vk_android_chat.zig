@@ -84,19 +84,31 @@ export fn tf_vk_chat_stats(out: ?*perf.TfStats) void {
     }
 }
 
+/// Prompt reading progress for the app's wait line: tokens of the prompt already in the engine.
+fn publishPromptProgress(done: usize) void {
+    var ps = live_stats.load();
+    ps.prompt_tokens_done = @intCast(done);
+    ps.prompt_tokens_total = prompt_total;
+    live_stats.store(ps);
+}
+
 /// Engine capabilities as JSON (app handoff section 4.2). Returns the length written, or -1 if it does not fit.
-export fn tf_vk_caps(model: [*:0]const u8, out: [*]u8, cap: usize) c_int {
+export fn tf_vk_caps(model: ?[*:0]const u8, out: ?[*]u8, cap: usize) c_int {
     _ = model;
+    const dst = out orelse return -1;
     var buf: [256]u8 = undefined;
     const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, KV_BYTES_PER_TOKEN }) catch return -1;
-    if (s.len > cap) return -1;
-    @memcpy(out[0..s.len], s);
+    if (s.len + 1 > cap) return -1;
+    @memcpy(dst[0..s.len], s);
+    dst[s.len] = 0;
     return @intCast(s.len);
 }
 
 /// Exact prompt length the engine would build for these messages (template, thinking setting from the
 /// environment). Tokenizer only, no GPU; safe while a generation runs. Negative on error.
-export fn tf_vk_count_tokens(model: [*:0]const u8, messages: [*]const u8, len: usize) i64 {
+export fn tf_vk_count_tokens(model_c: ?[*:0]const u8, messages_c: ?[*]const u8, len: usize) i64 {
+    const model = model_c orelse return -1;
+    const messages: [*]const u8 = messages_c orelse (if (len == 0) @as([*]const u8, "") else return -1);
     const a = std.heap.c_allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
@@ -126,6 +138,9 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
     const a = std.heap.c_allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
+    // Clear the previous reply's stats before rendering, which can take a moment on long documents.
+    prompt_total = 0;
+    live_stats.store(.{ .pace_tps = perf.getGlobalPace() });
     var prompt = renderMessages(a, threaded.io(), std.mem.span(model), messages[0..len]) catch |err| {
         const name = @errorName(err);
         std.debug.print("VK_CHAT_TEMPLATE_ERROR {s}\n", .{name});
@@ -174,8 +189,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     defer a.free(ids);
     const want_max_ctx: u32 = blk: {
         if (std.c.getenv("TF_VK_MAX_CTX")) |v| {
-            const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 2048;
-            break :blk @max(@as(u32, 256), @min(MAX_CTX_LIMIT, parsed));
+            const parsed = std.fmt.parseInt(u64, std.mem.span(v), 10) catch |err| switch (err) {
+                error.Overflow => MAX_CTX_LIMIT,
+                else => 2048,
+            };
+            break :blk @intCast(@max(@as(u64, 512), @min(@as(u64, MAX_CTX_LIMIT), parsed)));
         }
         break :blk 2048;
     };
@@ -269,7 +287,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         if (std.c.getenv("TF_VK_DISABLE_PREFIX_REUSE")) |v| break :blk std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1';
         break :blk false;
     };
-    if (!disable_reuse and prev_len > 0 and ids.len > prev_len and std.mem.eql(u32, ids[0..prev_len], eng.stepped_ids[0..prev_len]) and (!eng.has_mtp or eng.mtp_pos + 1 == prev_len)) {
+    if (!disable_reuse and prev_len > 0 and ids.len > prev_len and eng.pos == prev_len and std.mem.eql(u32, ids[0..prev_len], eng.stepped_ids[0..prev_len]) and (!eng.has_mtp or eng.mtp_pos + 1 == prev_len)) {
         prefill_start = prev_len;
         if (eng.has_mtp) {
             try eng.mtpAbsorbSaved(ids[prefill_start]);
@@ -277,6 +295,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     } else {
         eng.reset();
     }
+    publishPromptProgress(prefill_start);
 
     const eos_im_end = tokenizer.specialTokenId("<|im_end|>");
     const eos_eot = tokenizer.specialTokenId("<|endoftext|>");
@@ -354,10 +373,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
             ck_i += n;
             // Prompt progress for the app's "Reading the file: X of N tokens" line, once per chunk.
-            var ps = live_stats.load();
-            ps.prompt_tokens_done = @intCast(ck_i);
-            ps.prompt_tokens_total = prompt_total;
-            live_stats.store(ps);
+            publishPromptProgress(ck_i);
         }
         chunked_tokens = body;
     }
@@ -378,6 +394,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     try eng.mtpAbsorb(1, ids[i + 2]);
                 }
                 i += 2;
+                if (i % 32 == 0) publishPromptProgress(i);
             } else {
                 const pr = try eng.stepPair(ids[i], ids[i], false, true);
                 next_tok = pr.id0;

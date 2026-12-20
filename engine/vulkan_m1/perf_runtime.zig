@@ -33,32 +33,28 @@ pub const TfStats = extern struct {
     prompt_tokens_total: u32 = 0,
 };
 
-/// Thread-safe stats snapshot using a simple seq-lock so `tf_vk_chat_stats` can be called
-/// every second from Android's UI/background poller while the engine decodes with zero lock contention.
+/// Thread-safe stats snapshot for `tf_vk_chat_stats`, polled about once a second while the engine decodes.
+/// A tiny spin lock (acquire/release) instead of the earlier seq-lock, whose plain data copy could tear on
+/// ARM64 and whose fallback returned an unchecked copy. Writers store once per token or prefill chunk.
 pub const LiveStats = struct {
-    seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    lock: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     data: TfStats = .{},
 
-    pub fn store(self: *LiveStats, s: TfStats) void {
-        const v0 = self.seq.load(.monotonic);
-        self.seq.store(v0 +% 1, .release); // odd = writing
-        self.data = s;
-        self.seq.store(v0 +% 2, .release); // even = stable
+    fn acquire(self: *LiveStats) void {
+        while (self.lock.cmpxchgWeak(0, 1, .acquire, .monotonic) != null) std.atomic.spinLoopHint();
     }
 
-    pub fn load(self: *const LiveStats) TfStats {
-        var spin: usize = 0;
-        while (spin < 1024) : (spin += 1) {
-            const v0 = self.seq.load(.acquire);
-            if ((v0 & 1) != 0) {
-                std.atomic.spinLoopHint();
-                continue;
-            }
-            const copy = self.data;
-            const v1 = self.seq.load(.acquire);
-            if (v0 == v1) return copy;
-        }
-        return self.data;
+    pub fn store(self: *LiveStats, s: TfStats) void {
+        self.acquire();
+        self.data = s;
+        self.lock.store(0, .release);
+    }
+
+    pub fn load(self: *LiveStats) TfStats {
+        self.acquire();
+        const copy = self.data;
+        self.lock.store(0, .release);
+        return copy;
     }
 };
 

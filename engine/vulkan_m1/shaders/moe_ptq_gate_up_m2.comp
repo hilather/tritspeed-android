@@ -3,7 +3,7 @@
 
 // Ternary-plane cached MoE gate_proj + up_proj + SiLU for a token pair (or one position).
 // X: rotated expert inputs, FP32 [2][k]. UNION[u] = (slot, slot0 or ~0, slot1 or ~0, -).
-// SINFO[slot]: bits 0..28 record word offset, bit 29 picks W2 (1-plane pool), bit 30 two planes, bit 31 picks W1 over W0.
+// SINFO[slot]: bits 0..28 record word offset, bit 30 two planes, buffer = (bit29 << 1) | bit31 (0 W0, 1 W1, 2 W2, 3 W3).
 // Dispatch: (ceil(n / 4), n_uniq, 1) with 64 threads; each 32-lane half takes two columns (gate and up rows).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
