@@ -349,6 +349,57 @@ pub fn pickEvictVictimLfu(
     return pickEvictVictimLfuRange(0, slots, slot_key, heat, pinned, perm_pinned, prot, here);
 }
 
+/// Adaptive flash-idle gate for the speculative prefetch router (`s_pf_router_logits`).
+/// When enabled (`TF_VK_PF_AUTO=1` or `=N` consecutive zero-miss steps), pauses the next-layer
+/// prefetch router once `idle_steps_req` consecutive decode steps incur zero demand flash misses,
+/// saving ~39.2 MB/step of BF16 router reads when experts are resident in RAM. Re-enables immediately
+/// on the first demand miss (zero lag on topic shifts).
+pub const PrefetchGate = struct {
+    enabled: bool = false,
+    idle_steps_req: u32 = 2,
+    zero_miss_streak: u32 = 0,
+    active: bool = true,
+    steps_skipped: u64 = 0,
+
+    pub fn init(enabled: bool, idle_steps_req: u32) PrefetchGate {
+        return .{
+            .enabled = enabled,
+            .idle_steps_req = @max(@as(u32, 1), idle_steps_req),
+            .zero_miss_streak = 0,
+            .active = true,
+            .steps_skipped = 0,
+        };
+    }
+
+    pub fn reset(self: *PrefetchGate) void {
+        self.zero_miss_streak = 0;
+        self.active = true;
+    }
+
+    pub fn observeStep(self: *PrefetchGate, step_misses: u64) void {
+        if (!self.enabled) {
+            self.active = true;
+            return;
+        }
+        if (!self.active) self.steps_skipped +|= 1;
+        if (step_misses == 0) {
+            self.zero_miss_streak +|= 1;
+            if (self.zero_miss_streak >= self.idle_steps_req) {
+                self.active = false;
+            }
+        } else {
+            self.zero_miss_streak = 0;
+            self.active = true;
+        }
+    }
+
+    pub fn shouldPrefetch(self: *const PrefetchGate, pf_max: usize) bool {
+        if (pf_max == 0) return false;
+        if (!self.enabled) return true;
+        return self.active;
+    }
+};
+
 // ---------- Host unit tests (5a, 5b, 5e) ----------
 
 test "5a: Pacer fixed 5 tok/s over 100 tokens (singles and pairs) equals 20s +/- 2%" {
@@ -608,4 +659,36 @@ test "resolveTopK normalizes defaults and redundant norm_k" {
     try std.testing.expectEqual(@as(u32, 6), t6a.tk);
     try std.testing.expectEqual(@as(u32, 8), t6a.norm_k);
     try std.testing.expectEqual(t6a, t6b);
+}
+
+test "PrefetchGate pauses after idle_steps_req zero-miss steps and wakes on first miss" {
+    // Disabled gate always allows prefetch when pf_max > 0.
+    var off = PrefetchGate.init(false, 2);
+    try std.testing.expect(off.shouldPrefetch(2));
+    try std.testing.expect(!off.shouldPrefetch(0));
+    off.observeStep(0);
+    off.observeStep(0);
+    off.observeStep(0);
+    try std.testing.expect(off.shouldPrefetch(2));
+
+    // Enabled gate pauses after 2 zero-miss steps and wakes immediately on any miss.
+    var g = PrefetchGate.init(true, 2);
+    try std.testing.expect(g.shouldPrefetch(2));
+    g.observeStep(3);
+    try std.testing.expect(g.shouldPrefetch(2));
+    g.observeStep(0);
+    try std.testing.expect(g.shouldPrefetch(2));
+    g.observeStep(0);
+    try std.testing.expect(!g.shouldPrefetch(2)); // paused
+    g.observeStep(0);
+    try std.testing.expect(!g.shouldPrefetch(2));
+    try std.testing.expectEqual(@as(u64, 1), g.steps_skipped);
+    g.observeStep(1);
+    try std.testing.expect(g.shouldPrefetch(2)); // immediately awake
+    g.observeStep(0);
+    try std.testing.expect(g.shouldPrefetch(2));
+    g.observeStep(0);
+    try std.testing.expect(!g.shouldPrefetch(2));
+    g.reset();
+    try std.testing.expect(g.shouldPrefetch(2));
 }
