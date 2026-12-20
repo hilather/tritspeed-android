@@ -78,7 +78,9 @@ enum {
     VK_PIPE_QSA_ATTN_MB8 = 72,
     VK_PIPE_QSA_ATTN_MB16 = 73,
     VK_PIPE_QSA_ATTN_MB_PP = 74,
-    VK_PIPE_COUNT = 75
+    VK_PIPE_Q4_GEMM_SX4_MB = 75,
+    VK_PIPE_Q4_GEMM_SX8_MB = 76,
+    VK_PIPE_COUNT = 77
 };
 
 typedef struct TfVkSpv {

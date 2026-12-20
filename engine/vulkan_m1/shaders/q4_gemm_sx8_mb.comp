@@ -1,0 +1,146 @@
+#version 450
+#extension GL_EXT_control_flow_attributes : require
+#include "common.glsl"
+
+// Batched multi-token (BM <= 4) Q4 (group=64, bf16 scales & biases) GEMM tuned for Adreno 840.
+// Zero-spill B1 layout: uvec2 W16 (8B/lane = 256B coalesced bursts), 32 lanes x 2 rows/half-wave (4 rows/WG),
+// streaming 1 token at a time across both rows (single X8 load shared across 2 rows, <= 28 peak regs!).
+// Uses exact same 16-element FMA association order as q4_gemv_m2.comp for bit-exact M=2/M=3/M=4 outputs.
+// Dispatch: ((N + 3) / 4, (n_tok + 3) / 4, 1) with 64 threads/group. Requires K % 512 == 0.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+// Shared-X variant: 8 half-waves x 2 rows = 16 rows per workgroup share each token's activations through
+// shared memory (4x less activation traffic than 4 rows per workgroup). Per (row, token) arithmetic is
+// unchanged from q4_gemv_sn_mb.comp, so outputs are bit-identical.
+// Dispatch: ((N + 15) / 16, (n_tok + TB - 1) / TB, 1) with 256 threads/group. Requires K % 512 == 0.
+#define TB 8u
+#ifndef TB
+#define TB 4u
+#endif
+shared uvec4 sh_x[TB][64];
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uvec2 W16[]; };
+layout(set = 0, binding = 2) readonly buffer SBuf { uint16_t SC[]; };
+layout(set = 0, binding = 3) readonly buffer BBuf { uint16_t BI[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+    uint n_tok;
+    uint tok_off;
+} pc;
+
+void dot8_2r_lo(uvec4 xv, uint wa, uint wb, out float sa, out float sb, out float asum) {
+    float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv.x & 0xffff0000u);
+    float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv.y & 0xffff0000u);
+    float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv.z & 0xffff0000u);
+    float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv.w & 0xffff0000u);
+    asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    sa = fma(float(wa >> 28u), a7, fma(float((wa >> 24u) & 15u), a6,
+         fma(float((wa >> 20u) & 15u), a5, fma(float((wa >> 16u) & 15u), a4,
+         fma(float((wa >> 12u) & 15u), a3, fma(float((wa >> 8u) & 15u), a2,
+         fma(float((wa >> 4u) & 15u), a1, float(wa & 15u) * a0)))))));
+    sb = fma(float(wb >> 28u), a7, fma(float((wb >> 24u) & 15u), a6,
+         fma(float((wb >> 20u) & 15u), a5, fma(float((wb >> 16u) & 15u), a4,
+         fma(float((wb >> 12u) & 15u), a3, fma(float((wb >> 8u) & 15u), a2,
+         fma(float((wb >> 4u) & 15u), a1, float(wb & 15u) * a0)))))));
+}
+
+void dot8_2r_hi(uvec4 xv, uint wa, uint wb, inout float sa, inout float sb, inout float asum) {
+    float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv.x & 0xffff0000u);
+    float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv.y & 0xffff0000u);
+    float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv.z & 0xffff0000u);
+    float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv.w & 0xffff0000u);
+    asum += ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    sa = fma(float(wa >> 28u), a7, fma(float((wa >> 24u) & 15u), a6,
+         fma(float((wa >> 20u) & 15u), a5, fma(float((wa >> 16u) & 15u), a4,
+         fma(float((wa >> 12u) & 15u), a3, fma(float((wa >> 8u) & 15u), a2,
+         fma(float((wa >> 4u) & 15u), a1, fma(float(wa & 15u), a0, sa))))))));
+    sb = fma(float(wb >> 28u), a7, fma(float((wb >> 24u) & 15u), a6,
+         fma(float((wb >> 20u) & 15u), a5, fma(float((wb >> 16u) & 15u), a4,
+         fma(float((wb >> 12u) & 15u), a3, fma(float((wb >> 8u) & 15u), a2,
+         fma(float((wb >> 4u) & 15u), a1, fma(float(wb & 15u), a0, sb))))))));
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint hw = lid >> 5u;   // 0..7
+    uint lane = lid & 31u; // 0..31
+    uint c0 = (gl_WorkGroupID.x * 8u + hw) * 2u;
+    uint loc0 = gl_WorkGroupID.y * TB;
+    if (loc0 >= pc.n_tok) return;   // uniform across the workgroup
+    bool live = c0 < pc.n;
+
+    bool has1 = (c0 + 1u < pc.n);
+    uint c1 = has1 ? (c0 + 1u) : c0;
+    uint cr0 = live ? c0 : 0u;
+    uint cr1 = live ? c1 : 0u;
+    uint cnt = min(TB, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
+    uint K8 = pc.k >> 3u;
+    uint K16 = pc.k >> 4u;
+    uint G = pc.k >> 6u;
+    uint G8 = pc.k >> 9u;
+    uint qg = lane >> 2u;
+
+    float a[TB];
+    float b[TB];
+    [[unroll]] for (uint t = 0u; t < TB; ++t) { a[t] = 0.0; b[t] = 0.0; }
+
+    for (uint g8 = 0u; g8 < G8; ++g8) {
+        // Stage this step's activations: TB tokens x 64 uvec4 (512 bf16 each).
+        barrier();
+        [[unroll]] for (uint r = 0u; r < (TB * 64u + 255u) / 256u; ++r) {
+            uint e = r * 256u + lid;
+            if (e < TB * 64u) {
+                uint tt = e >> 6u, xx = e & 63u;
+                sh_x[tt][xx] = (tt < cnt) ? X8[(tok0 + tt) * K8 + (g8 << 6u) + xx] : uvec4(0u);
+            }
+        }
+        barrier();
+
+        uint wi = (g8 << 5u) + lane;
+        uint g = (g8 << 3u) + qg;
+        uint gi0 = cr0 * G + g;
+        uint gi1 = cr1 * G + g;
+        uvec2 w0 = W16[cr0 * K16 + wi];
+        float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
+        uvec2 w1 = W16[cr1 * K16 + wi];
+        float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
+
+        [[unroll]] for (uint t = 0u; t < TB; ++t) {
+            if (t < cnt) {
+                float sa, sb, as;
+                dot8_2r_lo(sh_x[t][lane << 1u],      w0.x, w1.x, sa, sb, as);
+                dot8_2r_hi(sh_x[t][(lane << 1u) + 1u], w0.y, w1.y, sa, sb, as);
+                a[t] += fma(sa, sc0, bi0 * as);
+                b[t] += fma(sb, sc1, bi1 * as);
+            }
+        }
+    }
+    if (!live) return;
+
+    float f_streams = float(pc.streams);
+    [[unroll]] for (uint t = 0u; t < TB; ++t) {
+        if (t < cnt) {
+            float ra = xor_reduce32(a[t]);
+            float rb = has1 ? xor_reduce32(b[t]) : 0.0;
+            if (lane == 0u) {
+                uint yb = (tok0 + t) * pc.y_stride + pc.out_offset;
+                uint16_t va = to_bf16(ra);
+                if (pc.act_mode == 1u) va = to_bf16(tf_silu(cut(bf(va) / f_streams)));
+                Y[yb + c0] = va;
+                if (has1) {
+                    uint16_t vb = to_bf16(rb);
+                    if (pc.act_mode == 1u) vb = to_bf16(tf_silu(cut(bf(vb) / f_streams)));
+                    Y[yb + c1] = vb;
+                }
+            }
+        }
+    }
+}
