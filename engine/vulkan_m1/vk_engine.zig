@@ -83,6 +83,7 @@ const c = struct {
     pub const VK_PIPE_HERETIC_ATTN_PROJ: u32 = 68;
     pub const VK_PIPE_HERETIC_MOE_COMBINE: u32 = 69;
     pub const VK_PIPE_HERETIC_COL_SCALE: u32 = 70;
+    pub const VK_PIPE_Q4_GEMM_T16_MB: u32 = 71;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -199,6 +200,7 @@ const spv_ts_chain_plan_m2 align(4) = @embedFile("shaders/spv/ts_chain_plan_m2.s
 const spv_heretic_attn_proj align(4) = @embedFile("shaders/spv/heretic_attn_proj.spv").*;
 const spv_heretic_moe_combine align(4) = @embedFile("shaders/spv/heretic_moe_combine.spv").*;
 const spv_heretic_col_scale align(4) = @embedFile("shaders/spv/heretic_col_scale.spv").*;
+const spv_q4_gemm_t16_mb align(4) = @embedFile("shaders/spv/q4_gemm_t16_mb.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -3610,6 +3612,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_heretic_attn_proj, 2, 20),
             spv(&spv_heretic_moe_combine, 6, 32),
             spv(&spv_heretic_col_scale, 3, 20),
+            spv(&spv_q4_gemm_t16_mb, 5, 32),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -4407,8 +4410,8 @@ pub const VkQwen4Engine = struct {
                 ck.?.s_hmx_inj_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hi.id, b_inj.id }, 2);
                 if (want_gpu_mb) {
                     for (&layers) |*lp| {
-                        lp.s_pin_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, lp.pin_w_id, lp.pin_s_id, lp.pin_b_id, if (lp.is_linear) b_hg.id else b_hq.id }, 5);
-                        lp.s_pout_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_ha.id, lp.pout_w_id, lp.pout_s_id, lp.pout_b_id, b_hb.id }, 5);
+                        lp.s_pin_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMM_T16_MB, &[_]i32{ b_hm.id, lp.pin_w_id, lp.pin_s_id, lp.pin_b_id, if (lp.is_linear) b_hg.id else b_hq.id }, 5);
+                        lp.s_pout_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMM_T16_MB, &[_]i32{ b_ha.id, lp.pout_w_id, lp.pout_s_id, lp.pout_b_id, b_hb.id }, 5);
                     }
                     std.debug.print("VK_PREFILL_GPU_MB on: max_tok={d} (whole-chunk attention half, projections on the GPU)\n", .{max_t});
                 }
@@ -7318,7 +7321,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 if (eng.gpu_mb) {
                     if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     const pc_pin: PcQ4SnMb = .{ .n = ls.pin_n, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = if (ls.is_linear) eng.PW_STRIDE else eng.QSA_PW, .n_tok = n_tok };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_pin_mb, &pc_pin, @sizeOf(PcQ4SnMb), (ls.pin_n + 3) / 4, (n_tok + 3) / 4, 1);
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMM_T16_MB, ls.s_pin_mb, &pc_pin, @sizeOf(PcQ4SnMb), (ls.pin_n + 3) / 4, (n_tok + 15) / 16, 1);
                     if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
                 } else if (ls.is_linear) {
                     if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qkv, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, 0, n_tok, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
@@ -7503,7 +7506,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 if (eng.gpu_mb) {
                     if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     const pc_pout: PcQ4SnMb = .{ .n = eng.D, .k = out_k, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_pout_mb, &pc_pout, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (n_tok + 3) / 4, 1);
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMM_T16_MB, ls.s_pout_mb, &pc_pout, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (n_tok + 15) / 16, 1);
                     if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
                 } else if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_attn_out.asU16().ptr, out_k, ls.hmx_wout, ck.b_hmx_branch.asU16().ptr, eng.D, 0, n_tok, out_k, eng.D) != 0) return error.HmxGemmFailed;
 
