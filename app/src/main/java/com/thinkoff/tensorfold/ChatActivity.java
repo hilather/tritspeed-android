@@ -4549,7 +4549,10 @@ public final class ChatActivity extends Activity {
             int effectiveSafeMax = Math.max(EngineSetup.MIN_CACHE_MB,
                     EngineSetup.safeMaxCacheMb(memInfo[1], memInfo[0], 0, chosenNpuEff, chosenKvExtra));
             if (cacheMb > 0) {
-                cacheMb = Math.min(cacheMb, effectiveSafeMax);
+                // Keep a previously saved higher preference intact when live MemAvailable is temporarily low
+                // because our own engine is loaded; the engine clamps safely against /proc/meminfo at open time.
+                int saveCap = Math.min(EngineSetup.MAX_CACHE_MB, Math.max(effectiveSafeMax, curCachePref));
+                cacheMb = Math.min(cacheMb, saveCap);
             }
             // Only change/delete experts_q2.bin when the user explicitly toggles packBox (never delete on 4-bit switch).
             boolean packWas = EngineSetup.packOn(this), pack = packBox.isChecked();
@@ -4809,6 +4812,18 @@ public final class ChatActivity extends Activity {
         if (code == SpeechLoop.MICROPHONE_REQUEST) {
             voice.permissionResult(results.length > 0 && results[0] == android.content.pm.PackageManager.PERMISSION_GRANTED);
         }
+    }
+
+    @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        EngineBridge.trimMemory(level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        EngineBridge.trimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
     }
 
     @Override

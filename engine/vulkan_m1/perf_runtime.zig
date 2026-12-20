@@ -462,3 +462,150 @@ test "5e: Permanent pinned slots are never evicted under heavy synthetic expert 
         try std.testing.expectEqual(@as(i32, @intCast(i)), slot_key[i]);
     }
 }
+
+/// Pure normalized load-time signature inputs for `vk_android_chat.zig` cached-engine reuse.
+/// Empty strings normalize to null (same as unset), and inactive sub-options (e.g. Heretic scale/experts-only
+/// when Heretic is off, Q2 pack when not in 2-bit mode, heat file when pinning is off) are ignored so toggling
+/// unrelated or no-op env values never triggers a spurious engine reload.
+pub const LoadSigInput = struct {
+    ts_pack: ?[]const u8 = null,
+    heretic_edit: ?[]const u8 = null,
+    heretic_experts_only: ?[]const u8 = null,
+    heretic_scale: ?[]const u8 = null,
+    exp_bits: u8 = 4,
+    q2_pack: ?[]const u8 = null,
+    pin_pct: u32 = 0,
+    heat_file: ?[]const u8 = null,
+};
+
+fn nonEmpty(v: ?[]const u8) ?[]const u8 {
+    if (v) |s| if (s.len > 0) return s;
+    return null;
+}
+
+fn truthyEnv(v: ?[]const u8) bool {
+    if (nonEmpty(v)) |s| return s[0] != '0';
+    return false;
+}
+
+pub fn computeLoadSig(in: LoadSigInput) u64 {
+    var h = std.hash.Wyhash.init(0x7f5c);
+    if (nonEmpty(in.ts_pack)) |p| {
+        h.update(&[_]u8{1});
+        h.update(p);
+    } else {
+        h.update(&[_]u8{0});
+    }
+    h.update(&[_]u8{0xff});
+
+    if (nonEmpty(in.heretic_edit)) |hp| {
+        h.update(&[_]u8{1});
+        h.update(hp);
+        h.update(&[_]u8{0xff});
+        h.update(&[_]u8{@intFromBool(truthyEnv(in.heretic_experts_only))});
+        h.update(&[_]u8{0xff});
+        const scale_raw: f32 = if (nonEmpty(in.heretic_scale)) |sv|
+            std.fmt.parseFloat(f32, sv) catch 1.0
+        else
+            1.0;
+        const scale_norm: f32 = if (scale_raw == 0.0) 0.0 else scale_raw;
+        const bits: u32 = @bitCast(scale_norm);
+        h.update(std.mem.asBytes(&bits));
+    } else {
+        h.update(&[_]u8{0});
+    }
+    h.update(&[_]u8{0xff});
+
+    const q2_pack_active: bool = (in.exp_bits == 2) and truthyEnv(in.q2_pack);
+    h.update(&[_]u8{@intFromBool(q2_pack_active)});
+    h.update(&[_]u8{0xff});
+
+    if (in.pin_pct > 0) {
+        if (nonEmpty(in.heat_file)) |hf| {
+            h.update(&[_]u8{1});
+            h.update(hf);
+        } else {
+            h.update(&[_]u8{0});
+        }
+    } else {
+        h.update(&[_]u8{0});
+    }
+    h.update(&[_]u8{0xff});
+
+    return h.final();
+}
+
+/// Resolves effective (TK, TOPK_NORM_K) using the exact same rules as `VkQwen4Engine.open`, so
+/// e.g. `TF_VK_TOPK=8` matches unset on an 8-expert model and `TF_VK_TOPK_NORM_K=8` with `TK=8` resolves to 0.
+pub fn resolveTopK(default_tk: u32, n_experts: u32, topk_env: ?[]const u8, norm_k_env: ?[]const u8, alt_norm_k_env: ?[]const u8) struct { tk: u32, norm_k: u32 } {
+    const tk: u32 = blk: {
+        if (nonEmpty(topk_env)) |ep| {
+            if (std.fmt.parseInt(u32, ep, 10)) |v| {
+                if (v >= 1 and v <= default_tk and v <= 16) break :blk v;
+            } else |_| {}
+        }
+        break :blk default_tk;
+    };
+    const norm_k: u32 = blk: {
+        const raw = nonEmpty(norm_k_env) orelse nonEmpty(alt_norm_k_env);
+        if (raw) |ep| {
+            if (std.fmt.parseInt(u32, ep, 10)) |v| {
+                if (v > tk and v <= n_experts) break :blk v;
+            } else |_| {}
+        }
+        break :blk 0;
+    };
+    return .{ .tk = tk, .norm_k = norm_k };
+}
+
+test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
+    const base = computeLoadSig(.{});
+    // Empty strings equal unset
+    try std.testing.expectEqual(base, computeLoadSig(.{
+        .ts_pack = "",
+        .heretic_edit = "",
+        .heretic_experts_only = "1",
+        .heretic_scale = "0.5",
+        .exp_bits = 4,
+        .q2_pack = "1",
+        .pin_pct = 0,
+        .heat_file = "/tmp/heat.bin",
+    }));
+
+    // Active Heretic normalizes scale ("1" == "1.0" == unset) and experts_only ("0" == "" == unset)
+    const h_unset = computeLoadSig(.{ .heretic_edit = "/m/h.tshe" });
+    const h_equiv = computeLoadSig(.{
+        .heretic_edit = "/m/h.tshe",
+        .heretic_experts_only = "0",
+        .heretic_scale = "1.000",
+    });
+    try std.testing.expectEqual(h_unset, h_equiv);
+    try std.testing.expect(h_unset != base);
+
+    // Changing active experts_only or scale changes signature
+    const h_eo = computeLoadSig(.{ .heretic_edit = "/m/h.tshe", .heretic_experts_only = "1" });
+    try std.testing.expect(h_eo != h_unset);
+    const h_sc = computeLoadSig(.{ .heretic_edit = "/m/h.tshe", .heretic_scale = "0.8" });
+    try std.testing.expect(h_sc != h_unset);
+
+    // Q2 pack only affects 2-bit mode; heat_file only affects pin_pct > 0
+    try std.testing.expect(computeLoadSig(.{ .exp_bits = 2, .q2_pack = "1" }) != computeLoadSig(.{ .exp_bits = 2, .q2_pack = "0" }));
+    try std.testing.expect(computeLoadSig(.{ .pin_pct = 20, .heat_file = "/a" }) != computeLoadSig(.{ .pin_pct = 20, .heat_file = "/b" }));
+}
+
+test "resolveTopK normalizes defaults and redundant norm_k" {
+    const def = resolveTopK(8, 256, null, null, null);
+    try std.testing.expectEqual(@as(u32, 8), def.tk);
+    try std.testing.expectEqual(@as(u32, 0), def.norm_k);
+
+    // Explicit "8" + redundant norm_k "8" matches default
+    const red = resolveTopK(8, 256, "8", "8", null);
+    try std.testing.expectEqual(def, red);
+
+    // Top-6 with top-8 denominator (either env var name)
+    const t6a = resolveTopK(8, 256, "6", "8", null);
+    const t6b = resolveTopK(8, 256, "6", "", "8");
+    try std.testing.expectEqual(@as(u32, 6), t6a.tk);
+    try std.testing.expectEqual(@as(u32, 8), t6a.norm_k);
+    try std.testing.expectEqual(t6a, t6b);
+}

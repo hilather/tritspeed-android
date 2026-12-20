@@ -109,6 +109,52 @@ final class EngineBridge {
         }
     }
 
+    /**
+     * Maps Android {@link android.content.ComponentCallbacks2} trim levels to native trim depth:
+     * 0 = no-op, 1 = drop cached tokenizer (~80 MB), 2 = drop tokenizer + unload idle engine.
+     */
+    static int trimDepthForLevel(int androidTrimLevel) {
+        if (androidTrimLevel == android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL
+                || androidTrimLevel >= android.content.ComponentCallbacks2.TRIM_MEMORY_MODERATE) {
+            return 2;
+        }
+        if (androidTrimLevel >= android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_MODERATE) {
+            return 1;
+        }
+        return 0;
+    }
+
+    private static final java.util.concurrent.ExecutorService TRIM_EXEC =
+            java.util.concurrent.Executors.newSingleThreadExecutor(r -> {
+                Thread t = new Thread(r, "tf-trim");
+                t.setDaemon(true);
+                return t;
+            });
+
+    /**
+     * Releases native caches under Android memory pressure without ever blocking the UI thread or
+     * racing with an in-flight generation.
+     */
+    static void trimMemory(int androidTrimLevel) {
+        if (!loaded) return;
+        final int depth = trimDepthForLevel(androidTrimLevel);
+        if (depth <= 0) return;
+        TRIM_EXEC.execute(() -> {
+            if (depth >= 2 && LOCK.tryLock()) {
+                try {
+                    trimMemoryNative(2);
+                } catch (UnsatisfiedLinkError ignored) {
+                } finally {
+                    LOCK.unlock();
+                }
+            } else {
+                try {
+                    trimMemoryNative(1);
+                } catch (UnsatisfiedLinkError ignored) {}
+            }
+        });
+    }
+
     private static native void generateNative(String model, byte[] prompt, Stream stream);
     private static native void stopNative();
     private static native void resetNative();
@@ -116,4 +162,5 @@ final class EngineBridge {
     private static native long[] statsNative();
     private static native byte[] capsNative(String model);
     private static native long countTokensNative(String model, byte[] messages);
+    private static native void trimMemoryNative(int level);
 }

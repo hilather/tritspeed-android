@@ -3284,6 +3284,26 @@ pub fn envCacheMb() ?usize {
     return null;
 }
 
+/// Extra memory (MiB) to hold back when sizing the expert cache at engine open time (e.g. KV delta above
+/// 4,096 context or vision encoder weights). Reading this once at open time avoids recomputing TF_VK_CACHE_MB
+/// from live MemAvailable on every turn while the engine is already loaded.
+pub fn envCacheReserveMb() usize {
+    if (std.c.getenv("TF_VK_CACHE_RESERVE_MB")) |env| {
+        if (std.fmt.parseInt(usize, std.mem.span(env), 10)) |v| return @min(v, 4096) else |_| {}
+    }
+    return 0;
+}
+
+/// When set (e.g. by the Android app), clamp an explicit TF_VK_CACHE_MB against live /proc/meminfo at open time
+/// (after any prior engine has been freed). Unset/0 leaves explicit TF_VK_CACHE_MB untouched for CLI runs.
+pub fn envCacheSafeClamp() bool {
+    if (std.c.getenv("TF_VK_CACHE_SAFE_CLAMP")) |env| {
+        const s = std.mem.span(env);
+        return s.len > 0 and s[0] != '0';
+    }
+    return false;
+}
+
 pub fn envMtpAllowed() bool {
     if (std.c.getenv("TF_VK_MTP")) |ep| {
         const s = std.mem.span(ep);
@@ -3308,9 +3328,14 @@ pub fn envHeatFile() ?[]const u8 {
 }
 
 fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: bool) usize {
-    if (envCacheMb()) |v| return v;
+    const req_mb = envCacheMb();
+    const safe_clamp = envCacheSafeClamp();
+    if (req_mb) |v| {
+        if (!safe_clamp) return v;
+    }
+    const extra_res: usize = envCacheReserveMb();
     const fd = std.c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY });
-    if (fd < 0) return 1280;
+    if (fd < 0) return if (req_mb) |v| @min(v, 2048) else 1280;
     defer _ = std.c.close(fd);
     var buf: [4096]u8 = undefined;
     var used: usize = 0;
@@ -3332,22 +3357,39 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: 
         }
     }
     if (avail_mb > 0) {
-        // With Q4_ALL dense (~1.1 GB) + 2048-ctx KV (~180 MB) + tokenizer (~80 MB), 16 GB phones fit 4608 MB cleanly.
+        // With Q4_ALL dense (~1.1 GB) + 4096-ctx KV (~88 MiB) + tokenizer (~80 MB), 16 GB phones fit 5458 MB cleanly.
         // On 12 GB phones (total_mb < 13500) with HMX (+860 MB ION weights), cap expert cache at 3584 MB
         // so Android kswapd/zram never evicts engine RSS into swap and causes thermal spikes.
         // On 8 GB phones (total_mb < 9500, e.g. Galaxy S24), cap expert cache at 1280 MB and leave a larger reserve
         // so Android's LMK does not kill the process under memory pressure.
         const is_8gb = total_mb > 0 and total_mb < 9500;
-        const cap: usize = if (is_8gb) (if (q4_mode) @as(usize, 1280) else 512) else if (total_mb >= 13500) 5458 else if (hmx_prefill) 3584 else if (q4_mode) 5458 else 2560;
+        const cap: usize = if (req_mb != null)
+            (if (hmx_prefill and total_mb > 0 and total_mb < 13500) @as(usize, 3584) else 5458)
+        else if (is_8gb)
+            (if (q4_mode) @as(usize, 1280) else 512)
+        else if (total_mb >= 13500)
+            5458
+        else if (hmx_prefill)
+            3584
+        else if (q4_mode)
+            5458
+        else
+            2560;
         // The NPU's ~860 MB of ION weights are there whenever HMX prefill is on, whatever the phone's size.
         const hmx_res: usize = if (hmx_prefill) 900 else 0;
-        const base_res: usize = if (is_8gb) (if (q4_mode) @as(usize, 1600) else 2500) else (if (q4_mode) @as(usize, 1500) else 2500);
-        const reserve: usize = base_res + hmx_res;
-        const floor_mb: usize = if (is_8gb) 384 else 512;
-        if (avail_mb <= reserve + floor_mb) return floor_mb;
-        return @min(cap, avail_mb - reserve);
+        const base_res: usize = if (req_mb != null)
+            1536
+        else if (is_8gb)
+            (if (q4_mode) @as(usize, 1600) else 2500)
+        else
+            (if (q4_mode) @as(usize, 1500) else 2500);
+        const reserve: usize = base_res + hmx_res + extra_res;
+        const floor_mb: usize = if (req_mb != null) 256 else if (is_8gb) 384 else 512;
+        const safe_max: usize = if (avail_mb <= reserve + floor_mb) floor_mb else @min(cap, avail_mb - reserve);
+        if (req_mb) |v| return @max(floor_mb, @min(v, safe_max));
+        return safe_max;
     }
-    return 1280;
+    return if (req_mb) |v| @min(v, 2048) else 1280;
 }
 
 pub const VkQwen4Engine = struct {
@@ -3507,6 +3549,8 @@ pub const VkQwen4Engine = struct {
     want_hmx_prefill: bool = false,
     want_prefill_chunk: u32 = 0,
     want_cache_mb: ?usize = null,
+    want_cache_reserve_mb: usize = 0,
+    want_cache_safe_clamp: bool = false,
     want_mtp_allowed: bool = true,
     want_pin_pct: u32 = 0,
     thermal_st: c_int = 0,
@@ -4590,6 +4634,8 @@ pub const VkQwen4Engine = struct {
             .want_hmx_prefill = req_hmx_prefill,
             .want_prefill_chunk = ck_tok_pre,
             .want_cache_mb = envCacheMb(),
+            .want_cache_reserve_mb = envCacheReserveMb(),
+            .want_cache_safe_clamp = envCacheSafeClamp(),
             .want_mtp_allowed = envMtpAllowed(),
             .want_pin_pct = envPinPct(),
         };
