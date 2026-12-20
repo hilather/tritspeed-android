@@ -3127,12 +3127,19 @@ pub fn envPrefillChunk() u32 {
 /// Whole-chunk attention half on the GPU without the NPU (TF_VK_PREFILL_GPU_MB=1). Needs chunked prefill.
 /// Query tokens per workgroup for whole-chunk attention: 4 (original kernel), 8 or 16 (TF_VK_QSA_TB).
 pub fn envQsaTb() u32 {
-    const ep = std.c.getenv("TF_VK_QSA_TB") orelse return 8;
-    const v = std.fmt.parseInt(u32, std.mem.span(ep), 10) catch return 8;
+    const ep = std.c.getenv("TF_VK_QSA_TB") orelse return 4;
+    const v = std.fmt.parseInt(u32, std.mem.span(ep), 10) catch return 4;
     return if (v >= 16) 16 else if (v >= 8) 8 else 4;
 }
 
 /// Overlapped 4-batch expert loading in the whole-chunk path (TF_VK_PREFILL_OVERLAP=0 turns it off).
+/// 16-token projection kernel in the whole-chunk path (TF_VK_PROJ_T16=1); default is the 4-token kernel.
+pub fn envProjT16() bool {
+    const ep = std.c.getenv("TF_VK_PROJ_T16") orelse return false;
+    const s = std.mem.span(ep);
+    return s.len > 0 and s[0] == '1';
+}
+
 pub fn envPrefillOverlap() bool {
     const ep = std.c.getenv("TF_VK_PREFILL_OVERLAP") orelse return true;
     const s = std.mem.span(ep);
@@ -4431,8 +4438,8 @@ pub const VkQwen4Engine = struct {
                 ck.?.s_hmx_inj_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hi.id, b_inj.id }, 2);
                 if (want_gpu_mb) {
                     for (&layers) |*lp| {
-                        lp.s_pin_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMM_T16_MB, &[_]i32{ b_hm.id, lp.pin_w_id, lp.pin_s_id, lp.pin_b_id, if (lp.is_linear) b_hg.id else b_hq.id }, 5);
-                        lp.s_pout_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMM_T16_MB, &[_]i32{ b_ha.id, lp.pout_w_id, lp.pout_s_id, lp.pout_b_id, b_hb.id }, 5);
+                        lp.s_pin_mb = c.tf_vk_l0_make_set(vk, if (envProjT16()) c.VK_PIPE_Q4_GEMM_T16_MB else c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, lp.pin_w_id, lp.pin_s_id, lp.pin_b_id, if (lp.is_linear) b_hg.id else b_hq.id }, 5);
+                        lp.s_pout_mb = c.tf_vk_l0_make_set(vk, if (envProjT16()) c.VK_PIPE_Q4_GEMM_T16_MB else c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_ha.id, lp.pout_w_id, lp.pout_s_id, lp.pout_b_id, b_hb.id }, 5);
                     }
                     std.debug.print("VK_PREFILL_GPU_MB on: max_tok={d} (whole-chunk attention half, projections on the GPU)\n", .{max_t});
                 }
@@ -7343,7 +7350,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 if (eng.gpu_mb) {
                     if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     const pc_pin: PcQ4SnMb = .{ .n = ls.pin_n, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = if (ls.is_linear) eng.PW_STRIDE else eng.QSA_PW, .n_tok = n_tok };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMM_T16_MB, ls.s_pin_mb, &pc_pin, @sizeOf(PcQ4SnMb), (ls.pin_n + 3) / 4, (n_tok + 15) / 16, 1);
+                    c.tf_vk_l0_dispatch(vk, if (envProjT16()) c.VK_PIPE_Q4_GEMM_T16_MB else c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_pin_mb, &pc_pin, @sizeOf(PcQ4SnMb), (ls.pin_n + 3) / 4, if (envProjT16()) (n_tok + 15) / 16 else (n_tok + 3) / 4, 1);
                     if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
                 } else if (ls.is_linear) {
                     if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qkv, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, 0, n_tok, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
@@ -7533,7 +7540,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 if (eng.gpu_mb) {
                     if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     const pc_pout: PcQ4SnMb = .{ .n = eng.D, .k = out_k, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMM_T16_MB, ls.s_pout_mb, &pc_pout, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (n_tok + 15) / 16, 1);
+                    c.tf_vk_l0_dispatch(vk, if (envProjT16()) c.VK_PIPE_Q4_GEMM_T16_MB else c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_pout_mb, &pc_pout, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, if (envProjT16()) (n_tok + 15) / 16 else (n_tok + 3) / 4, 1);
                     if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
                 } else if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_attn_out.asU16().ptr, out_k, ls.hmx_wout, ck.b_hmx_branch.asU16().ptr, eng.D, 0, n_tok, out_k, eng.D) != 0) return error.HmxGemmFailed;
 
