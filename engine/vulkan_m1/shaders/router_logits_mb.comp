@@ -1,9 +1,10 @@
 #version 450
 #include "common.glsl"
 
-// Vectorized batched multi-token (BM <= 4) FP32 router_logits (256 experts + 1 shared gate, BF16 weights).
-// uvec4 (8x bf16) loads for both weights and inputs.
-// Dispatch: ((experts + 1 + 1) / 2, (n_tok + 3) / 4, 1) with 64 threads/group.
+// Vectorized batched multi-token (BM <= 16) FP32 router_logits (256 experts + 1 shared gate, BF16 weights).
+// uvec4 (8x bf16) loads for both weights and inputs; unpacks each weight uvec4 once across up to 16 tokens
+// (4x fewer weight reads & unpacks vs BM=4, ~28 peak regs, zero local arrays). Bit-identical to BM=4.
+// Dispatch: ((experts + 1 + 1) / 2, (n_tok + 15) / 16, 1) with 64 threads/group.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
@@ -19,82 +20,105 @@ layout(push_constant) uniform PC {
     uint tok_off;
 } pc;
 
+#define RL_TOK(M, ACC)                                                              \
+    {                                                                               \
+        uvec4 xv = X8[(tok0 + (M)) * k8 + i];                                       \
+        ACC = fma(uintBitsToFloat((xv.x & 0xffffu) << 16u), w0, ACC);               \
+        ACC = fma(uintBitsToFloat(xv.x & 0xffff0000u), w1, ACC);                    \
+        ACC = fma(uintBitsToFloat((xv.y & 0xffffu) << 16u), w2, ACC);               \
+        ACC = fma(uintBitsToFloat(xv.y & 0xffff0000u), w3, ACC);                    \
+        ACC = fma(uintBitsToFloat((xv.z & 0xffffu) << 16u), w4, ACC);               \
+        ACC = fma(uintBitsToFloat(xv.z & 0xffff0000u), w5, ACC);                    \
+        ACC = fma(uintBitsToFloat((xv.w & 0xffffu) << 16u), w6, ACC);               \
+        ACC = fma(uintBitsToFloat(xv.w & 0xffff0000u), w7, ACC);                    \
+    }
+
 void main() {
     uint warp = gl_LocalInvocationID.x >> 5u; // 0..1
     uint lane = gl_LocalInvocationID.x & 31u; // 0..31
     uint col = gl_WorkGroupID.x * 2u + warp;
-    uint loc0 = gl_WorkGroupID.y * 4u;
+    uint loc0 = gl_WorkGroupID.y * 16u;
     if (col > pc.experts || loc0 >= pc.n_tok) return;
 
-    uint cnt = min(4u, pc.n_tok - loc0);
+    uint cnt = min(16u, pc.n_tok - loc0);
     uint tok0 = pc.tok_off + loc0;
     uint k8 = pc.k >> 3u;
-    uint xb0 = tok0 * k8;
-    uint xb1 = (tok0 + 1u) * k8;
-    uint xb2 = (tok0 + 2u) * k8;
-    uint xb3 = (tok0 + 3u) * k8;
-
-    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
     uint base = col * k8;
-    for (uint i = lane; i < k8; i += 32u) {
-        uvec4 wv = (col < pc.experts) ? RW8[base + i] : GW8[i];
-        float w0 = uintBitsToFloat((wv.x & 0xffffu) << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
-        float w2 = uintBitsToFloat((wv.y & 0xffffu) << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
-        float w4 = uintBitsToFloat((wv.z & 0xffffu) << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
-        float w6 = uintBitsToFloat((wv.w & 0xffffu) << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
-        {
-            uvec4 xv = X8[xb0 + i];
-            acc0 = fma(uintBitsToFloat((xv.x & 0xffffu) << 16u), w0, acc0);
-            acc0 = fma(uintBitsToFloat(xv.x & 0xffff0000u), w1, acc0);
-            acc0 = fma(uintBitsToFloat((xv.y & 0xffffu) << 16u), w2, acc0);
-            acc0 = fma(uintBitsToFloat(xv.y & 0xffff0000u), w3, acc0);
-            acc0 = fma(uintBitsToFloat((xv.z & 0xffffu) << 16u), w4, acc0);
-            acc0 = fma(uintBitsToFloat(xv.z & 0xffff0000u), w5, acc0);
-            acc0 = fma(uintBitsToFloat((xv.w & 0xffffu) << 16u), w6, acc0);
-            acc0 = fma(uintBitsToFloat(xv.w & 0xffff0000u), w7, acc0);
+
+    vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
+
+    if (cnt == 16u) {
+        for (uint i = lane; i < k8; i += 32u) {
+            uvec4 wv = (col < pc.experts) ? RW8[base + i] : GW8[i];
+            float w0 = uintBitsToFloat((wv.x & 0xffffu) << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+            float w2 = uintBitsToFloat((wv.y & 0xffffu) << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+            float w4 = uintBitsToFloat((wv.z & 0xffffu) << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
+            float w6 = uintBitsToFloat((wv.w & 0xffffu) << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
+
+            RL_TOK( 0u, a0.x) RL_TOK( 1u, a0.y) RL_TOK( 2u, a0.z) RL_TOK( 3u, a0.w)
+            RL_TOK( 4u, a1.x) RL_TOK( 5u, a1.y) RL_TOK( 6u, a1.z) RL_TOK( 7u, a1.w)
+            RL_TOK( 8u, a2.x) RL_TOK( 9u, a2.y) RL_TOK(10u, a2.z) RL_TOK(11u, a2.w)
+            RL_TOK(12u, a3.x) RL_TOK(13u, a3.y) RL_TOK(14u, a3.z) RL_TOK(15u, a3.w)
         }
-        if (cnt > 1u) {
-            uvec4 xv = X8[xb1 + i];
-            acc1 = fma(uintBitsToFloat((xv.x & 0xffffu) << 16u), w0, acc1);
-            acc1 = fma(uintBitsToFloat(xv.x & 0xffff0000u), w1, acc1);
-            acc1 = fma(uintBitsToFloat((xv.y & 0xffffu) << 16u), w2, acc1);
-            acc1 = fma(uintBitsToFloat(xv.y & 0xffff0000u), w3, acc1);
-            acc1 = fma(uintBitsToFloat((xv.z & 0xffffu) << 16u), w4, acc1);
-            acc1 = fma(uintBitsToFloat(xv.z & 0xffff0000u), w5, acc1);
-            acc1 = fma(uintBitsToFloat((xv.w & 0xffffu) << 16u), w6, acc1);
-            acc1 = fma(uintBitsToFloat(xv.w & 0xffff0000u), w7, acc1);
-        }
-        if (cnt > 2u) {
-            uvec4 xv = X8[xb2 + i];
-            acc2 = fma(uintBitsToFloat((xv.x & 0xffffu) << 16u), w0, acc2);
-            acc2 = fma(uintBitsToFloat(xv.x & 0xffff0000u), w1, acc2);
-            acc2 = fma(uintBitsToFloat((xv.y & 0xffffu) << 16u), w2, acc2);
-            acc2 = fma(uintBitsToFloat(xv.y & 0xffff0000u), w3, acc2);
-            acc2 = fma(uintBitsToFloat((xv.z & 0xffffu) << 16u), w4, acc2);
-            acc2 = fma(uintBitsToFloat(xv.z & 0xffff0000u), w5, acc2);
-            acc2 = fma(uintBitsToFloat((xv.w & 0xffffu) << 16u), w6, acc2);
-            acc2 = fma(uintBitsToFloat(xv.w & 0xffff0000u), w7, acc2);
-        }
-        if (cnt > 3u) {
-            uvec4 xv = X8[xb3 + i];
-            acc3 = fma(uintBitsToFloat((xv.x & 0xffffu) << 16u), w0, acc3);
-            acc3 = fma(uintBitsToFloat(xv.x & 0xffff0000u), w1, acc3);
-            acc3 = fma(uintBitsToFloat((xv.y & 0xffffu) << 16u), w2, acc3);
-            acc3 = fma(uintBitsToFloat(xv.y & 0xffff0000u), w3, acc3);
-            acc3 = fma(uintBitsToFloat((xv.z & 0xffffu) << 16u), w4, acc3);
-            acc3 = fma(uintBitsToFloat(xv.z & 0xffff0000u), w5, acc3);
-            acc3 = fma(uintBitsToFloat((xv.w & 0xffffu) << 16u), w6, acc3);
-            acc3 = fma(uintBitsToFloat(xv.w & 0xffff0000u), w7, acc3);
+    } else {
+        for (uint i = lane; i < k8; i += 32u) {
+            uvec4 wv = (col < pc.experts) ? RW8[base + i] : GW8[i];
+            float w0 = uintBitsToFloat((wv.x & 0xffffu) << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+            float w2 = uintBitsToFloat((wv.y & 0xffffu) << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+            float w4 = uintBitsToFloat((wv.z & 0xffffu) << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
+            float w6 = uintBitsToFloat((wv.w & 0xffffu) << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
+
+            RL_TOK(0u, a0.x)
+            if (cnt >  1u) { RL_TOK( 1u, a0.y) }
+            if (cnt >  2u) { RL_TOK( 2u, a0.z) }
+            if (cnt >  3u) { RL_TOK( 3u, a0.w) }
+            if (cnt >  4u) { RL_TOK( 4u, a1.x) }
+            if (cnt >  5u) { RL_TOK( 5u, a1.y) }
+            if (cnt >  6u) { RL_TOK( 6u, a1.z) }
+            if (cnt >  7u) { RL_TOK( 7u, a1.w) }
+            if (cnt >  8u) { RL_TOK( 8u, a2.x) }
+            if (cnt >  9u) { RL_TOK( 9u, a2.y) }
+            if (cnt > 10u) { RL_TOK(10u, a2.z) }
+            if (cnt > 11u) { RL_TOK(11u, a2.w) }
+            if (cnt > 12u) { RL_TOK(12u, a3.x) }
+            if (cnt > 13u) { RL_TOK(13u, a3.y) }
+            if (cnt > 14u) { RL_TOK(14u, a3.z) }
         }
     }
-    float sum0 = xor_reduce32(acc0);
-    float sum1 = (cnt > 1u) ? xor_reduce32(acc1) : 0.0;
-    float sum2 = (cnt > 2u) ? xor_reduce32(acc2) : 0.0;
-    float sum3 = (cnt > 3u) ? xor_reduce32(acc3) : 0.0;
+
+    a0.x = xor_reduce32(a0.x);
+    if (cnt >  1u) a0.y = xor_reduce32(a0.y);
+    if (cnt >  2u) a0.z = xor_reduce32(a0.z);
+    if (cnt >  3u) a0.w = xor_reduce32(a0.w);
+    if (cnt >  4u) a1.x = xor_reduce32(a1.x);
+    if (cnt >  5u) a1.y = xor_reduce32(a1.y);
+    if (cnt >  6u) a1.z = xor_reduce32(a1.z);
+    if (cnt >  7u) a1.w = xor_reduce32(a1.w);
+    if (cnt >  8u) a2.x = xor_reduce32(a2.x);
+    if (cnt >  9u) a2.y = xor_reduce32(a2.y);
+    if (cnt > 10u) a2.z = xor_reduce32(a2.z);
+    if (cnt > 11u) a2.w = xor_reduce32(a2.w);
+    if (cnt > 12u) a3.x = xor_reduce32(a3.x);
+    if (cnt > 13u) a3.y = xor_reduce32(a3.y);
+    if (cnt > 14u) a3.z = xor_reduce32(a3.z);
+    if (cnt > 15u) a3.w = xor_reduce32(a3.w);
+
     if (lane == 0u) {
-        LOGS[tok0 * pc.out_stride + col] = sum0;
-        if (cnt > 1u) LOGS[(tok0 + 1u) * pc.out_stride + col] = sum1;
-        if (cnt > 2u) LOGS[(tok0 + 2u) * pc.out_stride + col] = sum2;
-        if (cnt > 3u) LOGS[(tok0 + 3u) * pc.out_stride + col] = sum3;
+        LOGS[(tok0 +  0u) * pc.out_stride + col] = a0.x;
+        if (cnt >  1u) LOGS[(tok0 +  1u) * pc.out_stride + col] = a0.y;
+        if (cnt >  2u) LOGS[(tok0 +  2u) * pc.out_stride + col] = a0.z;
+        if (cnt >  3u) LOGS[(tok0 +  3u) * pc.out_stride + col] = a0.w;
+        if (cnt >  4u) LOGS[(tok0 +  4u) * pc.out_stride + col] = a1.x;
+        if (cnt >  5u) LOGS[(tok0 +  5u) * pc.out_stride + col] = a1.y;
+        if (cnt >  6u) LOGS[(tok0 +  6u) * pc.out_stride + col] = a1.z;
+        if (cnt >  7u) LOGS[(tok0 +  7u) * pc.out_stride + col] = a1.w;
+        if (cnt >  8u) LOGS[(tok0 +  8u) * pc.out_stride + col] = a2.x;
+        if (cnt >  9u) LOGS[(tok0 +  9u) * pc.out_stride + col] = a2.y;
+        if (cnt > 10u) LOGS[(tok0 + 10u) * pc.out_stride + col] = a2.z;
+        if (cnt > 11u) LOGS[(tok0 + 11u) * pc.out_stride + col] = a2.w;
+        if (cnt > 12u) LOGS[(tok0 + 12u) * pc.out_stride + col] = a3.x;
+        if (cnt > 13u) LOGS[(tok0 + 13u) * pc.out_stride + col] = a3.y;
+        if (cnt > 14u) LOGS[(tok0 + 14u) * pc.out_stride + col] = a3.z;
+        if (cnt > 15u) LOGS[(tok0 + 15u) * pc.out_stride + col] = a3.w;
     }
 }
