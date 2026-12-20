@@ -144,13 +144,13 @@ void run_mb(uint rg, uint ru, uint nb, uint planes, uint buf_id, uint cnt, LaneM
         }
     } else {
         if (cnt == 4u) {
-            if (buf_id == 2u) { TS_MB_BODY(1u, 4u, 2u) } else if (buf_id == 0u) { TS_MB_BODY(1u, 4u, 0u) } else { TS_MB_BODY(1u, 4u, 1u) }
+            if (buf_id == 2u) { TS_MB_BODY(1u, 4u, 2u) } else if (buf_id == 0u) { TS_MB_BODY(1u, 4u, 0u) } else if (buf_id == 3u) { TS_MB_BODY(1u, 4u, 3u) } else { TS_MB_BODY(1u, 4u, 1u) }
         } else if (cnt == 3u) {
-            if (buf_id == 2u) { TS_MB_BODY(1u, 3u, 2u) } else if (buf_id == 0u) { TS_MB_BODY(1u, 3u, 0u) } else { TS_MB_BODY(1u, 3u, 1u) }
+            if (buf_id == 2u) { TS_MB_BODY(1u, 3u, 2u) } else if (buf_id == 0u) { TS_MB_BODY(1u, 3u, 0u) } else if (buf_id == 3u) { TS_MB_BODY(1u, 3u, 3u) } else { TS_MB_BODY(1u, 3u, 1u) }
         } else if (cnt == 2u) {
-            if (buf_id == 2u) { TS_MB_BODY(1u, 2u, 2u) } else if (buf_id == 0u) { TS_MB_BODY(1u, 2u, 0u) } else { TS_MB_BODY(1u, 2u, 1u) }
+            if (buf_id == 2u) { TS_MB_BODY(1u, 2u, 2u) } else if (buf_id == 0u) { TS_MB_BODY(1u, 2u, 0u) } else if (buf_id == 3u) { TS_MB_BODY(1u, 2u, 3u) } else { TS_MB_BODY(1u, 2u, 1u) }
         } else {
-            if (buf_id == 2u) { TS_MB_BODY(1u, 1u, 2u) } else if (buf_id == 0u) { TS_MB_BODY(1u, 1u, 0u) } else { TS_MB_BODY(1u, 1u, 1u) }
+            if (buf_id == 2u) { TS_MB_BODY(1u, 1u, 2u) } else if (buf_id == 0u) { TS_MB_BODY(1u, 1u, 0u) } else if (buf_id == 3u) { TS_MB_BODY(1u, 1u, 3u) } else { TS_MB_BODY(1u, 1u, 1u) }
         }
     }
 }
