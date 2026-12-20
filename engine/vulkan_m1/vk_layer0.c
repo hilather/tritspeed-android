@@ -124,7 +124,16 @@ typedef struct {
     uint32_t n_disp;        /* dispatches recorded into cmd since the last begin */
     uint32_t last_pipe;     /* cached bound compute pipeline id (UINT32_MAX = none) */
     int auto_flush_failed;  /* an automatic mid-buffer flush failed: the next submit reports it */
+    uint64_t submit_ns;     /* CLOCK_MONOTONIC at last vkQueueSubmit */
+    uint64_t gpu_active_ns; /* accumulated submit->fence-done time since last take */
+    uint64_t gpu_wait_ns;   /* accumulated CPU wait time in vkWaitForFences/spin since last take */
 } VkCtx;
+
+static inline uint64_t mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
 
 /* Very long command buffers lose the device on Adreno (VK_ERROR_DEVICE_LOST). When one buffer reaches
  * TF_VK_AUTO_FLUSH dispatches (default 1024, 0 = off), it is submitted and waited for and recording goes on
@@ -814,9 +823,14 @@ int tf_vk_l0_submit_static_wait(void *opaque, uint32_t slot) {
         .commandBufferCount = 1,
         .pCommandBuffers = &c->static_cmds[slot],
     };
+    uint64_t t_sub = mono_ns();
     if (vkQueueSubmit(c->queue, 1, &si, c->fence) != VK_SUCCESS) return -1;
+    uint64_t t_wait0 = mono_ns();
     VkResult wr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull);
+    uint64_t t_done = mono_ns();
     if (wr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkWaitForFences=%d\n", (int) wr); return -1; }
+    if (t_done >= t_sub) c->gpu_active_ns += (t_done - t_sub);
+    if (t_done >= t_wait0) c->gpu_wait_ns += (t_done - t_wait0);
     return 0;
 }
 
@@ -929,8 +943,9 @@ int tf_vk_l0_submit_async(void *opaque) {
         .commandBufferCount = 1,
         .pCommandBuffers = &c->cmd,
     };
+    c->submit_ns = mono_ns();
     VkResult sr = vkQueueSubmit(c->queue, 1, &si, c->fence);
-    if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkQueueSubmit=%d\n", (int) sr); return -1; }
+    if (sr != VK_SUCCESS) { c->submit_ns = 0; fprintf(stderr, "VK_L0 vkQueueSubmit=%d\n", (int) sr); return -1; }
     return 0;
 }
 
@@ -945,34 +960,52 @@ static uint64_t fence_spin_ns(void) {
     return ns;
 }
 
-static inline uint64_t mono_ns(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
-}
-
 int tf_vk_l0_wait(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
+    uint64_t t_wait0 = mono_ns();
     uint64_t spin = fence_spin_ns();
     if (spin > 0) {
-        uint64_t t0 = mono_ns();
         for (int it = 0; ; ++it) {
             VkResult sr = vkGetFenceStatus(c->device, c->fence);
-            if (sr == VK_SUCCESS) return 0;
+            if (sr == VK_SUCCESS) {
+                uint64_t t_done = mono_ns();
+                if (c->submit_ns > 0 && t_done >= c->submit_ns) c->gpu_active_ns += (t_done - c->submit_ns);
+                c->submit_ns = 0;
+                if (t_done >= t_wait0) c->gpu_wait_ns += (t_done - t_wait0);
+                return 0;
+            }
             if (sr != VK_NOT_READY) {
+                c->submit_ns = 0;
                 fprintf(stderr, "VK_L0 vkGetFenceStatus=%d\n", (int) sr);
                 return -1;
             }
             if ((it & 7) == 7) {
-                if (mono_ns() - t0 >= spin) break;
+                if (mono_ns() - t_wait0 >= spin) break;
                 sched_yield();
             }
         }
     }
     VkResult wr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull);
-    if (wr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkWaitForFences=%d\n", (int) wr); return -1; }
+    uint64_t t_done = mono_ns();
+    if (wr != VK_SUCCESS) { c->submit_ns = 0; fprintf(stderr, "VK_L0 vkWaitForFences=%d\n", (int) wr); return -1; }
+    if (c->submit_ns > 0 && t_done >= c->submit_ns) c->gpu_active_ns += (t_done - c->submit_ns);
+    c->submit_ns = 0;
+    if (t_done >= t_wait0) c->gpu_wait_ns += (t_done - t_wait0);
     return 0;
+}
+
+void tf_vk_l0_take_gpu_timing(void *opaque, uint64_t *out_active_ns, uint64_t *out_wait_ns) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) {
+        if (out_active_ns) *out_active_ns = 0;
+        if (out_wait_ns) *out_wait_ns = 0;
+        return;
+    }
+    if (out_active_ns) *out_active_ns = c->gpu_active_ns;
+    if (out_wait_ns) *out_wait_ns = c->gpu_wait_ns;
+    c->gpu_active_ns = 0;
+    c->gpu_wait_ns = 0;
 }
 
 int tf_vk_l0_submit_wait(void *opaque) {
