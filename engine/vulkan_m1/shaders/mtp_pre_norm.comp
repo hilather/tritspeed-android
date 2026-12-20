@@ -1,0 +1,61 @@
+#version 450
+#include "common.glsl"
+
+// MTP-1 head pre-FC norms:
+//   WG 0: RMSNorm over embed[D=2048], scale by (1 + norm_embedding[d]) -> E_NORM[2048]
+//   WG 1: ONE RMSNorm over ALL streams[W=8192], scale by (1 + norm_hidden[e]) -> H_NORM[8192]
+// Dispatch: (2, 1, 1) with 256 threads/group.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer EmbBuf { uint16_t EMB[]; };       // [D]
+layout(set = 0, binding = 1) readonly buffer StrBuf { uint16_t STREAMS[]; };   // [W]
+layout(set = 0, binding = 2) readonly buffer NeBuf { float NE_W[]; };          // [D] (already 1+w)
+layout(set = 0, binding = 3) readonly buffer NhBuf { float NH_W[]; };          // [W] (already 1+w)
+layout(set = 0, binding = 4) writeonly buffer EoBuf { uint16_t E_NORM[]; };    // [D]
+layout(set = 0, binding = 5) writeonly buffer HoBuf { uint16_t H_NORM[]; };    // [W]
+
+layout(push_constant) uniform PC {
+    uint hidden;  // 2048
+    uint wide;    // 8192
+    float eps;    // 1e-6
+} pc;
+
+shared float sh_ss[256];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint wg = gl_WorkGroupID.x;
+    if (wg == 0u) {
+        float ss = 0.0;
+        for (uint i = tid; i < pc.hidden; i += 256u) {
+            float v = bf(EMB[i]);
+            ss = fma(v, v, ss);
+        }
+        sh_ss[tid] = ss;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_ss[tid] += sh_ss[tid + s];
+            barrier();
+        }
+        float inv = inversesqrt(sh_ss[0] / float(pc.hidden) + pc.eps);
+        for (uint i = tid; i < pc.hidden; i += 256u) {
+            E_NORM[i] = to_bf16(cut(bf(EMB[i]) * inv) * NE_W[i]);
+        }
+    } else {
+        float ss = 0.0;
+        for (uint i = tid; i < pc.wide; i += 256u) {
+            float v = bf(STREAMS[i]);
+            ss = fma(v, v, ss);
+        }
+        sh_ss[tid] = ss;
+        barrier();
+        for (uint s = 128u; s > 0u; s >>= 1u) {
+            if (tid < s) sh_ss[tid] += sh_ss[tid + s];
+            barrier();
+        }
+        float inv = inversesqrt(sh_ss[0] / float(pc.wide) + pc.eps);
+        for (uint i = tid; i < pc.wide; i += 256u) {
+            H_NORM[i] = to_bf16(cut(bf(STREAMS[i]) * inv) * NH_W[i]);
+        }
+    }
+}

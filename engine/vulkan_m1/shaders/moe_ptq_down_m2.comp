@@ -1,0 +1,75 @@
+#version 450
+#include "common.glsl"
+
+// Ternary-plane cached MoE down_proj for a token pair (or one position).
+// X: rotated SiLU products, FP32 [2*topk][k]. UNION and SINFO as moe_ptq_gate_up_m2. BF16 out.
+// Dispatch: (ceil(n / 8), n_uniq, 1) with 64 threads; each 32-lane half takes four rows.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
+layout(set = 0, binding = 3) readonly buffer UnionBuf { uvec4 UNION[]; };
+layout(set = 0, binding = 4) readonly buffer SInfoBuf { uint SINFO[]; };
+layout(set = 0, binding = 5) writeonly buffer OutBuf { uint16_t YS[]; };
+layout(set = 0, binding = 6) readonly buffer WBuf2 { uint W2[]; };
+layout(set = 0, binding = 7) readonly buffer WBuf3 { uint W3[]; };
+
+layout(push_constant) uniform PC {
+    uint n_uniq;
+    uint topk;
+    uint n;  // d_model
+    uint k;  // d_ff (at most 2048)
+} pc;
+
+vec4 XV(uint i) { return X4[i]; }
+
+#include "ts_m2_common.glsl"
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint u = gl_WorkGroupID.y;
+    if (u >= pc.n_uniq) return;
+    uvec4 ent = UNION[u];
+    bool has0 = ent.y != 0xffffffffu;
+    bool has1 = ent.z != 0xffffffffu;
+    uint r0 = ent.y, r1 = pc.topk + ent.z;
+    uint info = SINFO[ent.x];
+    uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
+    uint planes = ((info >> 30u) & 1u) + 1u;
+    uint nb = pc.k >> 7u;
+    uint base = (info & 0x1fffffffu) + 2u * pc.k * (pc.n >> 7u) * 7u * planes;
+    uint lane = t & 31u;
+    uint c0 = (gl_WorkGroupID.x * 2u + (t >> 5u)) * 4u;
+    if (c0 >= pc.n) return;
+    uvec4 cs = min(uvec4(c0, c0 + 1u, c0 + 2u, c0 + 3u), uvec4(pc.n - 1u));
+    uint xb4 = has1 ? (r1 * pc.k) >> 2u : 0u;
+    uint xa4 = has0 ? (r0 * pc.k) >> 2u : xb4;
+    LaneMap m = lane_map(lane);
+    uint row_words = nb * 7u * planes;
+    vec4 ra, rb;
+    bool two = has0 && has1;
+    rows4_dot(uvec4(base) + cs * row_words, nb, planes, buf_id, two, m, lane, xa4, xb4, ra, rb);
+    ra.x = xor_reduce32(ra.x); ra.y = xor_reduce32(ra.y);
+    ra.z = xor_reduce32(ra.z); ra.w = xor_reduce32(ra.w);
+    if (two) {
+        rb.x = xor_reduce32(rb.x); rb.y = xor_reduce32(rb.y);
+        rb.z = xor_reduce32(rb.z); rb.w = xor_reduce32(rb.w);
+    } else {
+        rb = ra;
+    }
+    if (lane == 0u) {
+        if (has0) {
+            YS[r0 * pc.n + c0] = to_bf16(ra.x);
+            if (c0 + 1u < pc.n) YS[r0 * pc.n + c0 + 1u] = to_bf16(ra.y);
+            if (c0 + 2u < pc.n) YS[r0 * pc.n + c0 + 2u] = to_bf16(ra.z);
+            if (c0 + 3u < pc.n) YS[r0 * pc.n + c0 + 3u] = to_bf16(ra.w);
+        }
+        if (has1) {
+            YS[r1 * pc.n + c0] = to_bf16(rb.x);
+            if (c0 + 1u < pc.n) YS[r1 * pc.n + c0 + 1u] = to_bf16(rb.y);
+            if (c0 + 2u < pc.n) YS[r1 * pc.n + c0 + 2u] = to_bf16(rb.z);
+            if (c0 + 3u < pc.n) YS[r1 * pc.n + c0 + 3u] = to_bf16(rb.w);
+        }
+    }
+}

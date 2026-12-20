@@ -1,0 +1,77 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+
+// QSA single-token decode attention (exact binary-tree order) + sigmoid output gate.
+// 64 threads/group (1 full Adreno 840 wave), 4 dims/thread: ZERO shared memory and ZERO barriers in KV loop!
+// Dispatch: (NQ, 1, 1) = (16, 1, 1) with 64 threads/group. Requires hd == 256.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };     // [NQ * HD]
+layout(set = 0, binding = 1) readonly buffer QkvBuf { uint16_t P[]; };   // [NQ * 2 * HD]
+layout(set = 0, binding = 2) readonly buffer KcBuf { uint16_t KC[]; };   // [max_ctx * NKV * HD]
+layout(set = 0, binding = 3) readonly buffer VcBuf { uint16_t VC[]; };   // [max_ctx * NKV * HD]
+layout(set = 0, binding = 4) writeonly buffer OutBuf { uint16_t OUT[]; };// [NQ * HD]
+
+layout(push_constant) uniform PC {
+    uint nq;    // 16
+    uint nkv;   // 2
+    uint hd;    // 256
+    uint ntok;  // pos + 1
+    float scale;// 1 / sqrt(256) = 0.0625
+} pc;
+
+shared float sh_half[64];
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..63
+    uint head = gl_WorkGroupID.x;    // 0..15
+    uint kvh = head / (pc.nq / pc.nkv);
+    bool sg64 = (gl_SubgroupSize >= 64u);
+
+    uint d0 = t, d1 = t + 64u, d2 = t + 128u, d3 = t + 192u;
+    uint qb = head * pc.hd;
+    float q0 = bf(Q[qb + d0]);
+    float q1 = bf(Q[qb + d1]);
+    float q2 = bf(Q[qb + d2]);
+    float q3 = bf(Q[qb + d3]);
+
+    float m = -3.402823466e38;
+    float l = 0.0;
+    vec4 acc = vec4(0.0);
+
+    for (uint pos = 0u; pos < pc.ntok; ++pos) {
+        uint kv_base = (pos * pc.nkv + kvh) * pc.hd;
+        float v = (q0 * bf(KC[kv_base + d0]) + q2 * bf(KC[kv_base + d2]))
+                + (q1 * bf(KC[kv_base + d1]) + q3 * bf(KC[kv_base + d3]));
+        if (sg64) {
+            v += subgroupShuffleXor(v, 32u);
+        } else {
+            sh_half[t] = v;
+            barrier();
+            v += sh_half[t ^ 32u];
+            barrier();
+        }
+        v += subgroupShuffleXor(v, 16u);
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+
+        float score = v * pc.scale;
+        float m_new = max(m, score);
+        float alpha = exp(m - m_new);
+        float p = exp(score - m_new);
+        vec4 vv = vec4(bf(VC[kv_base + d0]), bf(VC[kv_base + d1]),
+                       bf(VC[kv_base + d2]), bf(VC[kv_base + d3]));
+        acc = fma(acc, vec4(alpha), p * vv);
+        l = fma(l, alpha, p);
+        m = m_new;
+    }
+
+    uint gb = head * 2u * pc.hd + pc.hd;
+    OUT[qb + d0] = to_bf16(cut(acc.x / l) * cut(tf_sigmoid(bf(P[gb + d0]))));
+    OUT[qb + d1] = to_bf16(cut(acc.y / l) * cut(tf_sigmoid(bf(P[gb + d1]))));
+    OUT[qb + d2] = to_bf16(cut(acc.z / l) * cut(tf_sigmoid(bf(P[gb + d2]))));
+    OUT[qb + d3] = to_bf16(cut(acc.w / l) * cut(tf_sigmoid(bf(P[gb + d3]))));
+}

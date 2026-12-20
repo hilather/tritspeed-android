@@ -1,0 +1,75 @@
+#version 450
+#include "common.glsl"
+
+// Fused FP32 router_logits (256 experts + 1 shared gate, BF16 weights) + top-8 softmax route.
+// Matches cpu_gpu.zig:334-364 + gpu_ops.zig:788-810 exactly!
+// Dispatch: (1, 1, 1) with 256 threads (8 warps of 32 lanes compute 257 logits, then thread 0 picks top-8).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };    // [2048]
+layout(set = 0, binding = 1) readonly buffer RwBuf { uint16_t RW[]; };  // [256 * 2048]
+layout(set = 0, binding = 2) readonly buffer GwBuf { uint16_t GW[]; };  // [1 * 2048]
+layout(set = 0, binding = 3) writeonly buffer PickBuf { uint PICKS[]; };// [9]
+layout(set = 0, binding = 4) writeonly buffer WtBuf { float WTS[]; };   // [9]
+
+layout(push_constant) uniform PC {
+    uint k;       // 2048
+    uint experts; // 256
+    uint topk;    // 8
+} pc;
+
+shared float sh_logits[257];
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u; // 0..7
+    uint total_cols = pc.experts + 1u;
+
+    for (uint col = warp; col < total_cols; col += 8u) {
+        float acc = 0.0;
+        if (col < pc.experts) {
+            uint base = col * pc.k;
+            for (uint i = lane; i < pc.k; i += 32u) {
+                acc = fma(bf(X[i]), bf(RW[base + i]), acc);
+            }
+        } else {
+            for (uint i = lane; i < pc.k; i += 32u) {
+                acc = fma(bf(X[i]), bf(GW[i]), acc);
+            }
+        }
+        float sum = xor_reduce32(acc);
+        if (lane == 0u) sh_logits[col] = sum;
+    }
+    barrier();
+
+    if (tid == 0u) {
+        bool taken[256];
+        for (uint i = 0u; i < pc.experts; ++i) taken[i] = false;
+        float ex[16];
+        float top_v = 0.0;
+        float total = 0.0;
+        for (uint t = 0u; t < pc.topk; ++t) {
+            float bv = -3.402823466e38;
+            uint bi = 0xffffffffu;
+            for (uint i = 0u; i < pc.experts; ++i) {
+                if (taken[i]) continue;
+                float v = sh_logits[i];
+                if (v > bv || (v == bv && i < bi)) {
+                    bv = v;
+                    bi = i;
+                }
+            }
+            taken[bi] = true;
+            PICKS[t] = bi;
+            if (t == 0u) top_v = bv;
+            ex[t] = exp(bv - top_v);
+            total += ex[t];
+        }
+        for (uint t = 0u; t < pc.topk; ++t) {
+            WTS[t] = cut(ex[t] / total);
+        }
+        PICKS[pc.topk] = pc.experts; // sentinel
+        WTS[pc.topk] = cut(tf_sigmoid(cut(sh_logits[pc.experts])));
+    }
+}

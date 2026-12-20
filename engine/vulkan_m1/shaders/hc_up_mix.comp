@@ -1,0 +1,86 @@
+#version 450
+#include "common.glsl"
+
+// Vectorized uint32 Fused HC up (Q8 [256 -> 8192]) + hcMix (4 streams -> [2048]) for Adreno subgroup=64.
+// 64 threads = 4 x 16-lane sub-warps; each sub-warp computes 1 hidden dim (4 dims/WG), reading 1 uint32 (4 weights)/lane.
+// Dispatch: ((hidden + 3) / 4, 1, 1) = (512, 1, 1).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LowBuf { uint LOW2[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W4[]; };
+layout(set = 0, binding = 2) readonly buffer SBuf { uint16_t SC[]; };
+layout(set = 0, binding = 3) readonly buffer BBuf { uint16_t BI[]; };
+layout(set = 0, binding = 4) readonly buffer NormBuf { uint16_t NORMED[]; };
+layout(set = 0, binding = 5) writeonly buffer MixBuf { uint16_t MIXED[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden;   // 2048
+    uint streams;  // 4
+    uint k;        // 256 (lowrank)
+} pc;
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float dot4_q8(uint w4, float sc, float bi, float asum, float a0, float a1, float a2, float a3) {
+    float s = float(w4 & 255u) * a0;
+    s = fma(float((w4 >> 8u) & 255u), a1, s);
+    s = fma(float((w4 >> 16u) & 255u), a2, s);
+    s = fma(float(w4 >> 24u), a3, s);
+    return fma(s, sc, bi * asum);
+}
+
+void main() {
+    uint sub = gl_LocalInvocationID.x >> 4u;  // 0..3
+    uint lane = gl_LocalInvocationID.x & 15u; // 0..15
+    uint j = gl_WorkGroupID.x * 4u + sub;
+    if (j >= pc.hidden) return;
+    uint K4 = pc.k >> 2u; // 64
+    uint G = pc.k >> 6u;  // 4
+
+    float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+    uint c0 = j;
+    uint c1 = pc.hidden + j;
+    uint c2 = 2u * pc.hidden + j;
+    uint c3 = 3u * pc.hidden + j;
+
+    for (uint g = 0u; g < G; ++g) {
+        uint x_idx = (g << 5u) + (lane << 1u);
+        uint x01 = LOW2[x_idx];
+        uint x23 = LOW2[x_idx + 1u];
+        float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u);
+        float a1 = uintBitsToFloat(x01 & 0xffff0000u);
+        float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u);
+        float a3 = uintBitsToFloat(x23 & 0xffff0000u);
+        float asum = (a0 + a1) + (a2 + a3);
+        uint w_off = (g << 4u) + lane;
+
+        uint gi0 = c0 * G + g;
+        t0 += dot4_q8(W4[c0 * K4 + w_off], bf(SC[gi0]), bf(BI[gi0]), asum, a0, a1, a2, a3);
+        uint gi1 = c1 * G + g;
+        t1 += dot4_q8(W4[c1 * K4 + w_off], bf(SC[gi1]), bf(BI[gi1]), asum, a0, a1, a2, a3);
+        uint gi2 = c2 * G + g;
+        t2 += dot4_q8(W4[c2 * K4 + w_off], bf(SC[gi2]), bf(BI[gi2]), asum, a0, a1, a2, a3);
+        uint gi3 = c3 * G + g;
+        t3 += dot4_q8(W4[c3 * K4 + w_off], bf(SC[gi3]), bf(BI[gi3]), asum, a0, a1, a2, a3);
+    }
+
+    t0 = xor_reduce16(t0);
+    t1 = xor_reduce16(t1);
+    t2 = xor_reduce16(t2);
+    t3 = xor_reduce16(t3);
+
+    if (lane == 0u) {
+        float sum_streams = 0.0;
+        sum_streams += cut(cut(tf_sigmoid(bf(to_bf16(t0)))) * bf(NORMED[c0]));
+        sum_streams += cut(cut(tf_sigmoid(bf(to_bf16(t1)))) * bf(NORMED[c1]));
+        sum_streams += cut(cut(tf_sigmoid(bf(to_bf16(t2)))) * bf(NORMED[c2]));
+        sum_streams += cut(cut(tf_sigmoid(bf(to_bf16(t3)))) * bf(NORMED[c3]));
+        MIXED[j] = to_bf16(sum_streams / float(pc.streams));
+    }
+}

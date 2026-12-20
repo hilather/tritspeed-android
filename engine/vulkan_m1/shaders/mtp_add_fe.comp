@@ -1,0 +1,21 @@
+#version 450
+#include "common.glsl"
+
+// Add fc_embedding output FE[D] into each stream s=0..S-1 of X[S * D] in place.
+// Dispatch: (D / 128, S, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer FeBuf { uint16_t FE[]; }; // [D]
+layout(set = 0, binding = 1) buffer XBuf { uint16_t X[]; };            // [S * D]
+
+layout(push_constant) uniform PC {
+    uint hidden; // 2048
+} pc;
+
+void main() {
+    uint d = gl_WorkGroupID.x * 128u + gl_LocalInvocationID.x;
+    uint s = gl_WorkGroupID.y;
+    if (d >= pc.hidden) return;
+    uint idx = s * pc.hidden + d;
+    X[idx] = to_bf16(bf(FE[d]) + bf(X[idx]));
+}

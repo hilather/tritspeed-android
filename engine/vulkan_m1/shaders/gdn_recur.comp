@@ -1,0 +1,77 @@
+#version 450
+#include "common.glsl"
+
+// GDN Part 2: 32 value heads in parallel, 128 threads/head (each thread owns 1 row d=0..127 of the 128x128 state).
+// Matches cpu_gdn.zig:5-22 and 81-103 line-for-line!
+// Dispatch: (values, 1, 1) = (32, 1, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };       // packed [qkv, z, b, a]
+layout(set = 0, binding = 1) readonly buffer FrontBuf { float FRONT[]; }; // [ch]
+layout(set = 0, binding = 2) buffer StateBuf { float STATE[]; };          // [values * 128 * 128]
+layout(set = 0, binding = 3) readonly buffer AlogBuf { float ALOG[]; };   // [values]
+layout(set = 0, binding = 4) readonly buffer DtBuf { float DT[]; };       // [values]
+layout(set = 0, binding = 5) readonly buffer NormBuf { float NORM[]; };   // [128]
+layout(set = 0, binding = 6) writeonly buffer OutBuf { uint16_t OUT[]; }; // [values * 128]
+
+layout(push_constant) uniform PC {
+    uint keys;          // 16
+    uint values;        // 32
+    uint gate_sigmoid;  // 1 = sigmoid, 0 = silu
+    uint norm_mid_bf16; // 1 = true
+    float eps;
+} pc;
+
+shared float sh_q[128];
+shared float sh_k[128];
+shared float sh_ys[128];
+
+void main() {
+    uint d = gl_LocalInvocationID.x; // 0..127
+    uint head = gl_WorkGroupID.x;    // 0..31
+    uint ch = pc.keys * 256u + pc.values * 128u;
+    uint kh = head / (pc.values / pc.keys);
+
+    sh_q[d] = FRONT[kh * 128u + d];
+    sh_k[d] = FRONT[pc.keys * 128u + kh * 128u + d];
+    barrier();
+
+    float ap = bf(X[ch + pc.values * 129u + head]) + DT[head];
+    float sp = ap > 20.0 ? ap : log(1.0 + exp(ap));
+    float decay = exp(-exp(ALOG[head]) * sp);
+    float beta = cut(tf_sigmoid(bf(X[ch + pc.values * 128u + head])));
+
+    float vd = cut(FRONT[2u * pc.keys * 128u + head * 128u + d]);
+    uint head_base = head * 128u * 128u;
+
+    // Coalesced [head, j, d] state layout: all 128 threads d=0..127 access contiguous 512B per j!
+    // Read-only pass 1 -> single read-modify-write pass 2 (cuts STATE global writes in half).
+    float predicted = 0.0;
+    for (uint j = 0u; j < 128u; ++j) {
+        uint idx = head_base + j * 128u + d;
+        float s = STATE[idx] * decay;
+        predicted += s * sh_k[j];
+    }
+    float correction = (vd - predicted) * beta;
+    float y = 0.0;
+    for (uint j = 0u; j < 128u; ++j) {
+        uint idx = head_base + j * 128u + d;
+        float s = STATE[idx] * decay + sh_k[j] * correction;
+        STATE[idx] = s;
+        y += s * sh_q[j];
+    }
+
+    uint16_t ybits = to_bf16(y);
+    float yf = bf(ybits);
+    sh_ys[d] = yf * yf;
+    barrier();
+
+    float ss = 0.0;
+    for (uint j = 0u; j < 128u; ++j) ss += sh_ys[j];
+    float inv = 1.0 / sqrt(ss / 128.0 + pc.eps);
+    float weighted = cut(yf * inv) * NORM[d];
+    if (pc.norm_mid_bf16 != 0u) weighted = cut(weighted);
+    float z = bf(X[ch + head * 128u + d]);
+    float g = pc.gate_sigmoid != 0u ? tf_sigmoid(z) : tf_silu(z);
+    OUT[head * 128u + d] = to_bf16(weighted * g);
+}

@@ -1,0 +1,130 @@
+#version 450
+#include "common.glsl"
+
+// Fused 3-bit cached MoE gate_proj + up_proj + SwiGLU (reuses NVFP4 e4m3 per-16 block scales).
+// 16 weights packed into 3 uint16_t (6 bytes = 48 bits): lo24 = w[0..7], hi24 = w[8..15].
+// Dispatch: ((N + 1) / 2, slots, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint16_t W3_0[]; };
+layout(set = 0, binding = 2) readonly buffer SBuf { uint8_t S[]; };
+layout(set = 0, binding = 3) readonly buffer GsGBuf { float GS_G[]; };
+layout(set = 0, binding = 4) readonly buffer GsUBuf { float GS_U[]; };
+layout(set = 0, binding = 5) readonly buffer IdBuf { uint IDS[]; };
+layout(set = 0, binding = 6) readonly buffer MapBuf { uint SLOT_MAP[]; };
+layout(set = 0, binding = 7) writeonly buffer OutBuf { uint16_t OUT[]; };
+layout(set = 0, binding = 8) readonly buffer WBuf1 { uint16_t W3_1[]; };
+
+layout(push_constant) uniform PC {
+    uint slots;
+    uint n;
+    uint k;
+    uint w_stride_bytes;
+    uint s_stride_bytes;
+    uint up_w_off;
+    uint up_s_off;
+    uint half_slots;
+} pc;
+
+const float Q3_LUT[8] = float[8](0.5847, 1.7624, 3.4508, 6.0, -0.5847, -1.7624, -3.4508, -6.0);
+
+float dot8_q3(uint w, float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7) {
+    float s = Q3_LUT[w & 7u] * a0;
+    s = fma(Q3_LUT[(w >> 3u) & 7u], a1, s);
+    s = fma(Q3_LUT[(w >> 6u) & 7u], a2, s);
+    s = fma(Q3_LUT[(w >> 9u) & 7u], a3, s);
+    s = fma(Q3_LUT[(w >> 12u) & 7u], a4, s);
+    s = fma(Q3_LUT[(w >> 15u) & 7u], a5, s);
+    s = fma(Q3_LUT[(w >> 18u) & 7u], a6, s);
+    s = fma(Q3_LUT[(w >> 21u) & 7u], a7, s);
+    return s;
+}
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint c0 = gl_WorkGroupID.x * 2u + warp;
+    uint slot = gl_WorkGroupID.y;
+    uint n_slots = pc.slots & 255u;
+    uint slot_mask = pc.slots >> 8u;
+    if (c0 >= pc.n || slot >= n_slots) return;
+    if (slot_mask != 0u && ((slot_mask >> slot) & 1u) == 0u) return;
+
+    uint eid = IDS[slot];
+    uint pslot = SLOT_MAP[eid];
+    if (pslot == 0xffffffffu) {
+        if (lane == 0u) OUT[slot * pc.n + c0] = uint16_t(0u);
+        return;
+    }
+
+    uint ks = pc.k >> 4u;
+    bool use_hi = (pslot >= pc.half_slots);
+    uint local_slot = use_hi ? (pslot - pc.half_slots) : pslot;
+    uint wg0 = ((local_slot * pc.w_stride_bytes) >> 1u) + c0 * ks * 3u;
+    uint wu0 = ((local_slot * pc.w_stride_bytes + pc.up_w_off) >> 1u) + c0 * ks * 3u;
+    uint sg0 = pslot * pc.s_stride_bytes + c0 * ks;
+    uint su0 = sg0 + pc.up_s_off;
+    float gs_g = GS_G[pslot];
+    float gs_u = GS_U[pslot];
+
+    float g0 = 0.0, u0 = 0.0;
+    if (use_hi) {
+        for (uint blk = lane; blk < ks; blk += 32u) {
+            uvec4 xa = X8[blk << 1u];
+            uvec4 xb = X8[(blk << 1u) + 1u];
+            float a0  = uintBitsToFloat((xa.x & 0xffffu) << 16u), a1  = uintBitsToFloat(xa.x & 0xffff0000u);
+            float a2  = uintBitsToFloat((xa.y & 0xffffu) << 16u), a3  = uintBitsToFloat(xa.y & 0xffff0000u);
+            float a4  = uintBitsToFloat((xa.z & 0xffffu) << 16u), a5  = uintBitsToFloat(xa.z & 0xffff0000u);
+            float a6  = uintBitsToFloat((xa.w & 0xffffu) << 16u), a7  = uintBitsToFloat(xa.w & 0xffff0000u);
+            float a8  = uintBitsToFloat((xb.x & 0xffffu) << 16u), a9  = uintBitsToFloat(xb.x & 0xffff0000u);
+            float a10 = uintBitsToFloat((xb.y & 0xffffu) << 16u), a11 = uintBitsToFloat(xb.y & 0xffff0000u);
+            float a12 = uintBitsToFloat((xb.z & 0xffffu) << 16u), a13 = uintBitsToFloat(xb.z & 0xffff0000u);
+            float a14 = uintBitsToFloat((xb.w & 0xffffu) << 16u), a15 = uintBitsToFloat(xb.w & 0xffff0000u);
+
+            uint idx_g = wg0 + blk * 3u;
+            uint gh0 = uint(W3_1[idx_g]), gh1 = uint(W3_1[idx_g + 1u]), gh2 = uint(W3_1[idx_g + 2u]);
+            float dg0 = dot8_q3(gh0 | ((gh1 & 0xffu) << 16u), a0, a1, a2, a3, a4, a5, a6, a7)
+                      + dot8_q3((gh1 >> 8u) | (gh2 << 8u), a8, a9, a10, a11, a12, a13, a14, a15);
+            g0 = fma(dg0, fp8_e4m3(S[sg0 + blk]), g0);
+
+            uint idx_u = wu0 + blk * 3u;
+            uint uh0 = uint(W3_1[idx_u]), uh1 = uint(W3_1[idx_u + 1u]), uh2 = uint(W3_1[idx_u + 2u]);
+            float du0 = dot8_q3(uh0 | ((uh1 & 0xffu) << 16u), a0, a1, a2, a3, a4, a5, a6, a7)
+                      + dot8_q3((uh1 >> 8u) | (uh2 << 8u), a8, a9, a10, a11, a12, a13, a14, a15);
+            u0 = fma(du0, fp8_e4m3(S[su0 + blk]), u0);
+        }
+    } else {
+        for (uint blk = lane; blk < ks; blk += 32u) {
+            uvec4 xa = X8[blk << 1u];
+            uvec4 xb = X8[(blk << 1u) + 1u];
+            float a0  = uintBitsToFloat((xa.x & 0xffffu) << 16u), a1  = uintBitsToFloat(xa.x & 0xffff0000u);
+            float a2  = uintBitsToFloat((xa.y & 0xffffu) << 16u), a3  = uintBitsToFloat(xa.y & 0xffff0000u);
+            float a4  = uintBitsToFloat((xa.z & 0xffffu) << 16u), a5  = uintBitsToFloat(xa.z & 0xffff0000u);
+            float a6  = uintBitsToFloat((xa.w & 0xffffu) << 16u), a7  = uintBitsToFloat(xa.w & 0xffff0000u);
+            float a8  = uintBitsToFloat((xb.x & 0xffffu) << 16u), a9  = uintBitsToFloat(xb.x & 0xffff0000u);
+            float a10 = uintBitsToFloat((xb.y & 0xffffu) << 16u), a11 = uintBitsToFloat(xb.y & 0xffff0000u);
+            float a12 = uintBitsToFloat((xb.z & 0xffffu) << 16u), a13 = uintBitsToFloat(xb.z & 0xffff0000u);
+            float a14 = uintBitsToFloat((xb.w & 0xffffu) << 16u), a15 = uintBitsToFloat(xb.w & 0xffff0000u);
+
+            uint idx_g = wg0 + blk * 3u;
+            uint gh0 = uint(W3_0[idx_g]), gh1 = uint(W3_0[idx_g + 1u]), gh2 = uint(W3_0[idx_g + 2u]);
+            float dg0 = dot8_q3(gh0 | ((gh1 & 0xffu) << 16u), a0, a1, a2, a3, a4, a5, a6, a7)
+                      + dot8_q3((gh1 >> 8u) | (gh2 << 8u), a8, a9, a10, a11, a12, a13, a14, a15);
+            g0 = fma(dg0, fp8_e4m3(S[sg0 + blk]), g0);
+
+            uint idx_u = wu0 + blk * 3u;
+            uint uh0 = uint(W3_0[idx_u]), uh1 = uint(W3_0[idx_u + 1u]), uh2 = uint(W3_0[idx_u + 2u]);
+            float du0 = dot8_q3(uh0 | ((uh1 & 0xffu) << 16u), a0, a1, a2, a3, a4, a5, a6, a7)
+                      + dot8_q3((uh1 >> 8u) | (uh2 << 8u), a8, a9, a10, a11, a12, a13, a14, a15);
+            u0 = fma(du0, fp8_e4m3(S[su0 + blk]), u0);
+        }
+    }
+
+    g0 = xor_reduce32(g0) * gs_g;
+    u0 = xor_reduce32(u0) * gs_u;
+
+    if (lane == 0u) {
+        OUT[slot * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(g0)))) * bf(to_bf16(u0)));
+    }
+}

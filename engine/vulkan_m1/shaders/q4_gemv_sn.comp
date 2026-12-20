@@ -1,0 +1,82 @@
+#version 450
+#include "common.glsl"
+
+// High-occupancy small-N Q4 (group=64, bf16 scales & biases) GEMV for Adreno 840 (subgroup=64).
+// 100% bit-identical to q4_gemv.comp, 1 output col per 16-lane sub-warp (4 cols/WG).
+// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint X2[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W8[]; };
+layout(set = 0, binding = 2) readonly buffer SBuf { uint16_t SC[]; };
+layout(set = 0, binding = 3) readonly buffer BBuf { uint16_t BI[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+} pc;
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float dot8_q4(uint w8, float sc, float bi, float asum,
+              float a0, float a1, float a2, float a3,
+              float a4, float a5, float a6, float a7) {
+    float s = float(w8 & 15u) * a0;
+    s = fma(float((w8 >> 4u) & 15u), a1, s);
+    s = fma(float((w8 >> 8u) & 15u), a2, s);
+    s = fma(float((w8 >> 12u) & 15u), a3, s);
+    s = fma(float((w8 >> 16u) & 15u), a4, s);
+    s = fma(float((w8 >> 20u) & 15u), a5, s);
+    s = fma(float((w8 >> 24u) & 15u), a6, s);
+    s = fma(float(w8 >> 28u), a7, s);
+    return fma(s, sc, bi * asum);
+}
+
+void main() {
+    uint sub = gl_LocalInvocationID.x >> 4u;
+    uint lane = gl_LocalInvocationID.x & 15u;
+    uint c0 = gl_WorkGroupID.x * 4u + sub;
+    if (c0 >= pc.n) return;
+    uint K8 = pc.k >> 3u;
+    uint G = pc.k >> 6u;
+    uint G2 = pc.k >> 7u;
+    uint half_g = lane >> 3u;
+
+    float t0 = 0.0;
+    uint w_row = c0 * K8;
+    uint g_row = c0 * G;
+
+    for (uint g2 = 0u; g2 < G2; ++g2) {
+        uint x_idx = (g2 << 6u) + (lane << 2u);
+        uint x01 = X2[x_idx];     uint x23 = X2[x_idx + 1u];
+        uint x45 = X2[x_idx + 2u]; uint x67 = X2[x_idx + 3u];
+        float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
+        float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
+        float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
+        float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
+        float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+
+        uint gi0 = g_row + (g2 << 1u) + half_g;
+        t0 += dot8_q4(W8[w_row + (g2 << 4u) + lane], bf(SC[gi0]), bf(BI[gi0]), asum, a0, a1, a2, a3, a4, a5, a6, a7);
+    }
+
+    t0 = xor_reduce16(t0);
+
+    if (lane == 0u) {
+        uint16_t r = to_bf16(t0);
+        if (pc.act_mode == 1u) {
+            r = to_bf16(tf_silu(cut(bf(r) / float(pc.streams))));
+        }
+        Y[pc.out_offset + c0] = r;
+    }
+}
