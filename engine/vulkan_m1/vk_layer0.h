@@ -87,8 +87,19 @@ typedef struct TfVkSpv {
 void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count);
 void tf_vk_l0_close(void *ctx);
 
+/* Allocation class flags for tf_vk_l0_alloc_ex(). */
+#ifndef TF_VK_ALLOC_DEFAULT
+#define TF_VK_ALLOC_DEFAULT      0u
+#define TF_VK_ALLOC_HOST_CACHED  1u
+#define TF_VK_ALLOC_DEVICE_ONLY  2u
+#endif
+
 /* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT storage buffer. Returns handle >= 0 or -1. */
 int32_t tf_vk_l0_alloc(void *ctx, size_t bytes, void **out_mapped);
+/* Allocate a storage buffer with explicit memory class (TF_VK_ALLOC_*). For DEVICE_ONLY, out_mapped may be NULL. */
+int32_t tf_vk_l0_alloc_ex(void *ctx, size_t bytes, uint32_t alloc_class, void **out_mapped);
+/* Returns the Vulkan memory type index chosen for `buf_id`, or -1 on invalid id (for diagnostics). */
+int32_t tf_vk_l0_buf_mem_type(void *ctx, int32_t buf_id);
 
 /* Allocate and write a descriptor set once at init. Returns set_id >= 0 or -1. */
 int32_t tf_vk_l0_make_set(void *ctx, uint32_t pipe_id, const int32_t *buf_ids, uint32_t count);
