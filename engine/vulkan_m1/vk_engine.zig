@@ -7232,6 +7232,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         var t_a1_ns: u64 = 0;
         var t_a2_ns: u64 = 0;
         var t_a3_ns: u64 = 0;
+        var t_a3_att_ns: u64 = 0;
         var t_a4_ns: u64 = 0;
         var t_a5_ns: u64 = 0;
         var t_b_ns: u64 = 0;
@@ -7511,6 +7512,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             }
                 const tp3: u64 = if (do_prof) nowNs() else 0;
                 t_a3_ns += tp3 - tp2;
+                if (!ls.is_linear) t_a3_att_ns += tp3 - tp2;
                 }
                 const tp3: u64 = if (do_prof) nowNs() else 0;
 
@@ -8147,7 +8149,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         }
         if (do_prof) {
             const t_mtp_ns: u64 = nowNs() - t_mtp0;
-            std.debug.print("VK_PREFILL_PROF tok={d} ple={d}ms (fast={d} shards={d} uniq={d} th={d} od={d} io_sum={d}ms) a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms (b_load={d}ms b_gpu_wait={d}ms) c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
+            std.debug.print("VK_PREFILL_PROF tok={d} ple={d}ms (fast={d} shards={d} uniq={d} th={d} od={d} io_sum={d}ms) a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms (att={d}ms) a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms (b_load={d}ms b_gpu_wait={d}ms) c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
                 toks.len,
                 t_ple_ns / 1_000_000,
                 @as(u32, if (can_fast_pread) 1 else 0),
@@ -8159,6 +8161,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 t_a1_ns / 1_000_000,
                 t_a2_ns / 1_000_000,
                 t_a3_ns / 1_000_000,
+                t_a3_att_ns / 1_000_000,
                 t_a4_ns / 1_000_000,
                 t_a5_ns / 1_000_000,
                 t_b_ns / 1_000_000,
