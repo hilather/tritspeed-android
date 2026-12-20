@@ -3132,6 +3132,13 @@ pub fn envQsaTb() u32 {
     return if (v >= 16) 16 else if (v >= 8) 8 else 4;
 }
 
+/// Overlapped 4-batch expert loading in the whole-chunk path (TF_VK_PREFILL_OVERLAP=0 turns it off).
+pub fn envPrefillOverlap() bool {
+    const ep = std.c.getenv("TF_VK_PREFILL_OVERLAP") orelse return true;
+    const s = std.mem.span(ep);
+    return !(s.len > 0 and s[0] == '0');
+}
+
 pub fn envPrefillGpuMb() bool {
     const ep = std.c.getenv("TF_VK_PREFILL_GPU_MB") orelse return false;
     const s = std.mem.span(ep);
@@ -7639,7 +7646,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
                 }
             }
-            const use_overlap = ck.moe_mb_on and fast_a5 and ck.s_combine_mb >= 0 and n_u >= 16;
+            const use_overlap = ck.moe_mb_on and fast_a5 and ck.s_combine_mb >= 0 and n_u >= 16 and envPrefillOverlap();
             if (fast_a5 and !use_overlap) {
                 for (0..n_units) |u| {
                     const sb = u * ck.snap_stride;
