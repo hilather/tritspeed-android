@@ -665,6 +665,56 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
     return id;
 }
 
+int32_t tf_vk_l0_alloc_cached(void *opaque, size_t bytes, void **out_mapped) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || c->buf_count >= MAX_BUFS || bytes == 0) return -1;
+    VkBuf b = {0};
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = bytes,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    };
+    if (vkCreateBuffer(c->device, &bci, NULL, &b.buffer) != VK_SUCCESS) return -1;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(c->device, b.buffer, &mr);
+    uint32_t idx = UINT32_MAX;
+    const VkMemoryPropertyFlags want_c = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+        if ((mr.memoryTypeBits & (1u << i)) &&
+            ((c->mem_props.memoryTypes[i].propertyFlags & (want_c | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) ==
+             (want_c | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) {
+            idx = i; break;
+        }
+    }
+    if (idx == UINT32_MAX) {
+        for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+            if ((mr.memoryTypeBits & (1u << i)) &&
+                ((c->mem_props.memoryTypes[i].propertyFlags & want_c) == want_c)) {
+                idx = i; break;
+            }
+        }
+    }
+    if (idx == UINT32_MAX) {
+        drop_buf(c, &b);
+        return tf_vk_l0_alloc(opaque, bytes, out_mapped);
+    }
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = idx,
+    };
+    if (vkAllocateMemory(c->device, &mai, NULL, &b.memory) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
+    if (vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
+    if (vkMapMemory(c->device, b.memory, 0, bytes, 0, &b.mapped) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
+    b.size = bytes;
+    int32_t id = (int32_t)c->buf_count++;
+    c->bufs[id] = b;
+    if (out_mapped) *out_mapped = b.mapped;
+    return id;
+}
+
 int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,
                                  const uint64_t *offsets, const uint64_t *ranges, uint32_t count) {
     VkCtx *c = (VkCtx *)opaque;
