@@ -23,6 +23,7 @@ final class EngineCaps {
             DEFAULT_MAX_CTX_LIMIT,
             DEFAULT_KV_BYTES_PER_TOKEN,
             DEFAULT_VISION_WEIGHT_BYTES,
+            false,
             false);
 
     final boolean vision;
@@ -31,16 +32,18 @@ final class EngineCaps {
     final int maxCtxLimit;
     final int kvBytesPerToken;
     final long visionWeightBytes;
+    final boolean stateSave;
     final boolean fromEngine;
 
     EngineCaps(boolean vision, int imageMaxPixels, int imageMultiple,
-               int maxCtxLimit, int kvBytesPerToken, long visionWeightBytes, boolean fromEngine) {
+               int maxCtxLimit, int kvBytesPerToken, long visionWeightBytes, boolean stateSave, boolean fromEngine) {
         this.vision = vision;
         this.imageMaxPixels = Math.max(64 * 64, imageMaxPixels);
         this.imageMultiple = Math.max(1, imageMultiple);
         this.maxCtxLimit = Math.max(4096, maxCtxLimit);
         this.kvBytesPerToken = Math.max(1024, kvBytesPerToken);
         this.visionWeightBytes = Math.max(0L, visionWeightBytes);
+        this.stateSave = stateSave;
         this.fromEngine = fromEngine;
     }
 
@@ -60,7 +63,8 @@ final class EngineCaps {
             int ctxLim = o.optInt("max_ctx_limit", DEFAULT_MAX_CTX_LIMIT);
             int kvBpt = o.optInt("kv_bytes_per_token", DEFAULT_KV_BYTES_PER_TOKEN);
             long visBytes = o.optLong("vision_weight_bytes", DEFAULT_VISION_WEIGHT_BYTES);
-            return new EngineCaps(vision, maxPx, mult, ctxLim, kvBpt, visBytes, true);
+            boolean stateSave = o.optBoolean("state_save", false);
+            return new EngineCaps(vision, maxPx, mult, ctxLim, kvBpt, visBytes, stateSave, true);
         } catch (Exception e) {
             return DEFAULT;
         }

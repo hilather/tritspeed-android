@@ -86,10 +86,14 @@ final class ChatStore {
     }
 
     static void save(File dir, String id, JSONArray history, JSONArray bubbles, boolean canvas, String canvasHtml) {
-        save(dir, id, history, bubbles, canvas, canvasHtml, null);
+        save(dir, id, history, bubbles, canvas, canvasHtml, null, 0);
     }
 
     static void save(File dir, String id, JSONArray history, JSONArray bubbles, boolean canvas, String canvasHtml, String reasoningEffort) {
+        save(dir, id, history, bubbles, canvas, canvasHtml, reasoningEffort, 0);
+    }
+
+    static void save(File dir, String id, JSONArray history, JSONArray bubbles, boolean canvas, String canvasHtml, String reasoningEffort, int windowOverride) {
         if (!validId(id)) return;
         try {
             File f = new File(chatsDir(dir), id + ".json");
@@ -105,6 +109,7 @@ final class ChatStore {
                     .put("canvas", canvas);
             if (canvasHtml != null) o.put("canvasHtml", canvasHtml);
             if (reasoningEffort != null) o.put("reasoningEffort", reasoningEffort);
+            if (windowOverride > 0) o.put("windowOverride", windowOverride);
             writeWhole(f, o.toString());
             setCurrent(dir, id);
         } catch (IOException | JSONException | NumberFormatException e) {
@@ -193,6 +198,7 @@ final class ChatStore {
             }
         }
         f.delete();
+        StateStore.delete(dir, id);
         if (id.equals(current(dir))) setCurrent(dir, null);
     }
 
