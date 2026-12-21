@@ -82,6 +82,45 @@ pub const TileCounts = struct {
     }
 };
 
+pub const TierKind = enum { none, t1, t2 };
+
+pub const MoeTileMode = struct {
+    bm8: TierKind = .none,
+    bm16: TierKind = .none,
+    bm64: TierKind = .none,
+
+    pub fn parse(t1_env: ?[]const u8, t2_env: ?[]const u8) MoeTileMode {
+        var m: MoeTileMode = .{};
+        if (t1_env) |s| {
+            if (std.mem.eql(u8, s, "8")) {
+                m.bm8 = .t1;
+            } else if (std.mem.eql(u8, s, "16")) {
+                m.bm16 = .t1;
+            } else if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "auto")) {
+                m.bm8 = .t1;
+                m.bm16 = .t1;
+            }
+        }
+        if (t2_env) |s| {
+            if (std.mem.eql(u8, s, "8")) {
+                m.bm8 = .t2;
+            } else if (std.mem.eql(u8, s, "16")) {
+                m.bm16 = .t2;
+            } else if (std.mem.eql(u8, s, "64")) {
+                m.bm64 = .t2;
+            } else if (std.mem.eql(u8, s, "16_64") or std.mem.eql(u8, s, "64_16")) {
+                m.bm16 = .t2;
+                m.bm64 = .t2;
+            } else if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "auto")) {
+                m.bm8 = .t2;
+                m.bm16 = .t2;
+                m.bm64 = .t2;
+            }
+        }
+        return m;
+    }
+};
+
 /// Build tiered expert tiles packed contiguously into `tiles_u32` (4 u32s per tile):
 ///   [0 .. n4)                       : BM <= 4 tiles (for existing moe_ptq_*_mb, tile_off = 0)
 ///   [n4 .. n4 + n8)                 : full BM == 8 tiles
