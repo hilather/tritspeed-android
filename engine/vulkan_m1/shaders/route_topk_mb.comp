@@ -18,7 +18,11 @@ layout(push_constant) uniform PC {
     uint n_tok;
     uint tok_off;
     uint norm_k;      // denominator width (0 or <= topk => topk; e.g. 8 for top-6 w/ top-8 sum)
+
+    uint keep[8];     // router keep mask: bit e set when expert e may be picked (all ones unless the pack drops experts)
 } pc;
+
+bool kept(uint e) { return ((pc.keep[e >> 5u] >> (e & 31u)) & 1u) != 0u; }
 
 shared float sh_v[64];
 shared uint sh_i[64];
@@ -36,10 +40,10 @@ void main() {
     uint idx1 = tid + 64u;
     uint idx2 = tid + 128u;
     uint idx3 = tid + 192u;
-    float v0 = idx0 < pc.experts ? LOGS[lb + idx0] : -3.402823466e38;
-    float v1 = idx1 < pc.experts ? LOGS[lb + idx1] : -3.402823466e38;
-    float v2 = idx2 < pc.experts ? LOGS[lb + idx2] : -3.402823466e38;
-    float v3 = idx3 < pc.experts ? LOGS[lb + idx3] : -3.402823466e38;
+    float v0 = (idx0 < pc.experts && kept(idx0)) ? LOGS[lb + idx0] : -3.402823466e38;
+    float v1 = (idx1 < pc.experts && kept(idx1)) ? LOGS[lb + idx1] : -3.402823466e38;
+    float v2 = (idx2 < pc.experts && kept(idx2)) ? LOGS[lb + idx2] : -3.402823466e38;
+    float v3 = (idx3 < pc.experts && kept(idx3)) ? LOGS[lb + idx3] : -3.402823466e38;
 
     uint nk = pc.norm_k > pc.topk ? min(pc.norm_k, pc.experts) : pc.topk;
     float ex[16];
