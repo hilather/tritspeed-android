@@ -13,7 +13,26 @@ var cached_load_sig: u64 = 0;
 /// Load-time settings the cached-engine check below does not otherwise compare: the expert pack, the Heretic
 /// edit and the expert count. A change in any of them needs a fresh engine (e.g. a settings toggle in the app).
 fn loadSig() u64 {
-    const names = [_][*:0]const u8{ "TF_VK_TS_PACK", "TF_VK_HERETIC_EDIT", "TF_VK_HERETIC_EXPERTS_ONLY", "TF_VK_HERETIC_SCALE", "TF_VK_TOPK", "TF_VK_TOPK_NORM_K", "TRITSPEED_TOPK_NORM_K" };
+    const names = [_][*:0]const u8{
+        "TF_VK_TS_PACK",
+        "TF_VK_HERETIC_EDIT",
+        "TF_VK_HERETIC_EXPERTS_ONLY",
+        "TF_VK_HERETIC_SCALE",
+        "TF_VK_TOPK",
+        "TF_VK_TOPK_NORM_K",
+        "TRITSPEED_TOPK_NORM_K",
+        "TF_VK_HMX_GPU_SITES",
+        "TF_VK_HMX_GPU_QKV",
+        "TF_VK_HMX_GPU_Z",
+        "TF_VK_HMX_GPU_WOUT",
+        "TF_VK_HMX_GPU_Q",
+        "TF_VK_HMX_GPU_K",
+        "TF_VK_HMX_GPU_V",
+        "TF_VK_HMX_GPU_O",
+        "TF_VK_HMX_CPU_REF",
+        "TF_VK_HMX_CPU_LAYERS",
+        "TF_VK_HMX_AUDIT",
+    };
     var h = std.hash.Wyhash.init(0x7f5c);
     for (names) |n| {
         if (std.c.getenv(n)) |v| {
@@ -24,11 +43,28 @@ fn loadSig() u64 {
     }
     return h.final();
 }
+
+/// TF_VK_LOGITS_DUMP=path: write the prompt-end logits (bf16, VOCAB values) for cross-path comparisons.
+fn dumpPromptLogits(l: []const u16) void {
+    const ep = std.c.getenv("TF_VK_LOGITS_DUMP") orelse return;
+    if (std.mem.span(ep).len == 0) return;
+    const fd = std.c.open(ep, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+    const b = std.mem.sliceAsBytes(l);
+    var off: usize = 0;
+    while (off < b.len) {
+        const nw = std.c.write(fd, b[off..].ptr, b.len - off);
+        if (nw <= 0) break;
+        off += @intCast(nw);
+    }
+}
 var live_stats: perf.LiveStats = .{};
 /// Largest window the app may ask for (TF_VK_MAX_CTX). KV cache: 11 attention layers x 2 KV heads x 256 x 2 (K, V) x f16.
 const MAX_CTX_LIMIT: u32 = 32768;
 const KV_BYTES_PER_TOKEN: u32 = 11 * 2 * 256 * 2 * 2;
 var prompt_total: u32 = 0;
+var prompt_prefill_npu: u32 = 0;
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
@@ -89,6 +125,7 @@ fn publishPromptProgress(done: usize) void {
     var ps = live_stats.load();
     ps.prompt_tokens_done = @intCast(done);
     ps.prompt_tokens_total = prompt_total;
+    ps.prefill_npu = prompt_prefill_npu;
     live_stats.store(ps);
 }
 
@@ -246,11 +283,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const hits0 = eng.ec.hits;
     const misses0 = eng.ec.misses;
     prompt_total = @intCast(ids.len);
+    prompt_prefill_npu = @intFromBool(eng.hmx_prefill);
     live_stats.store(.{
         .pace_tps = perf.getGlobalPace(),
         .pinned_slots = @intCast(eng.ec.perm_pinned_count),
         .cache_slots = eng.ec.slots,
         .prompt_tokens_total = prompt_total,
+        .prefill_npu = prompt_prefill_npu,
     });
 
     // Configure DRY repetition sampler from environment (mult=0/unset = off, zero GPU dispatch).
@@ -390,6 +429,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     next_tok = pr.id1;
                     last_stream_idx = 1;
                     if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[eng.VOCAB .. 2 * eng.VOCAB]));
+                    dumpPromptLogits(eng.b_logits.asU16()[eng.VOCAB .. 2 * eng.VOCAB]);
                 } else {
                     try eng.mtpAbsorb(1, ids[i + 2]);
                 }
@@ -400,6 +440,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 next_tok = pr.id0;
                 last_stream_idx = 0;
                 if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+                dumpPromptLogits(eng.b_logits.asU16()[0..eng.VOCAB]);
                 i += 1;
             }
         }
@@ -416,6 +457,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             next_tok = try eng.step(pid, is_last);
         }
         if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+        dumpPromptLogits(eng.b_logits.asU16()[0..eng.VOCAB]);
     }
     const t_prefilled = nowNs();
     const prefill_toks: u32 = @intCast(ids.len - prefill_start);
@@ -491,6 +533,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 .cache_slots = slots_n,
                 .prompt_tokens_done = prompt_total,
                 .prompt_tokens_total = prompt_total,
+                .prefill_npu = prompt_prefill_npu,
             });
         }
     }.call;

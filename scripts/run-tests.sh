@@ -237,3 +237,48 @@ else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2
     exit 1
 fi
+
+echo "=== HMX bridge host tests (C) ==="
+HOST_CC="${CC:-}"
+if [ -z "$HOST_CC" ]; then
+    if command -v clang >/dev/null 2>&1; then HOST_CC=clang
+    elif command -v gcc >/dev/null 2>&1; then HOST_CC=gcc
+    elif command -v cc >/dev/null 2>&1; then HOST_CC=cc
+    fi
+fi
+if [ -n "$HOST_CC" ]; then
+    "$HOST_CC" -O2 -DTF_HMX_HOST_TEST -I engine/vulkan_m1 \
+        engine/vulkan_m1/vk_hmx_bridge.c tests/hmx_bridge_ref_test.c \
+        -lm -lpthread -o "$out/hmx_bridge_ref_test"
+    "$out/hmx_bridge_ref_test"
+else
+    echo "WARNING: no host C compiler found; skipped hmx_bridge_ref_test" >&2
+fi
+if command -v python3 >/dev/null 2>&1; then
+    PYTHONDONTWRITEBYTECODE=1 python3 - "$out" <<'PY'
+import os, struct, subprocess, sys
+tmp = sys.argv[1]
+f1 = os.path.join(tmp, "dump_ref.bin")
+f2 = os.path.join(tmp, "dump_same.bin")
+f3 = os.path.join(tmp, "dump_diff.bin")
+fhdr = struct.pack("<8sII", b"TFLDUMP1", 1, 0)
+assert len(fhdr) == 16
+# Exact 48-byte RecHdr matching vk_engine.zig maybeDumpLayer extern struct:
+# 6x u32 (24B) + u64 sha64 (8B) + f64 l2_all (8B) + f32 max_abs (4B) + u32 flags (4B) = 48B
+rhdr_a = struct.pack("<IIIIIIQdfI", 0, 0, 4, 0, 4, 2, 0x1122334455667788, 2.5, 1.5, 0)
+rhdr_b = struct.pack("<IIIIIIQdfI", 0, 0, 4, 0, 4, 2, 0x99aabbccddeeff00, 2.6, 1.5, 1)
+assert len(rhdr_a) == 48
+idxs = struct.pack("<2I", 0, 3)
+vals_a = struct.pack("<8H", 0x3f80, 0x4000, 0x3f80, 0x0000, 0xbf80, 0x3f80, 0x0000, 0x3f80)
+vals_b = struct.pack("<8H", 0x3f80, 0x4001, 0x3f80, 0x0000, 0xbf80, 0x3f80, 0x0000, 0x3f80)
+with open(f1, "wb") as fp: fp.write(fhdr + rhdr_a + idxs + vals_a)
+with open(f2, "wb") as fp: fp.write(fhdr + rhdr_a + idxs + vals_a)
+with open(f3, "wb") as fp: fp.write(fhdr + rhdr_b + idxs + vals_b)
+env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1")
+r0 = subprocess.run([sys.executable, "scripts/cmp-layer-dump.py", f1, f2], env=env, capture_output=True, text=True)
+assert r0.returncode == 0 and "BIT-IDENTICAL" in r0.stdout, (r0.returncode, r0.stdout, r0.stderr)
+r1 = subprocess.run([sys.executable, "scripts/cmp-layer-dump.py", f1, f3], env=env, capture_output=True, text=True)
+assert r1.returncode == 1 and "FIRST SHA DIVERGENCE: chunk=0 layer=L00" in r1.stdout, (r1.returncode, r1.stdout, r1.stderr)
+print("cmp-layer-dump.py self-test OK")
+PY
+fi

@@ -1,0 +1,565 @@
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stdatomic.h>
+#include "AEEStdDef.h"
+#include "HAP_power.h"
+#include "HAP_compute_res.h"
+#include "qurt_thread.h"
+#include "qurt_futex.h"
+#include "qurt_hvx.h"
+#include <hexagon_types.h>
+#include <hexagon_protos.h>
+#include "hvx_hexagon_protos.h"
+#include "hmx_mit_kernels.h"
+#include "hmx_prefill.h"
+
+#define HMX_TILE_M 32U
+#define HMX_TILE_N 64U
+#define K_TILE     512U
+#define VTCM_6MB   (6U * 1024U * 1024U)
+#define VTCM_4MB   (4U * 1024U * 1024U)
+#define VTCM_2MB   (2U * 1024U * 1024U)
+#define N_WORKERS  3U
+#define WORKER_STACK_BYTES (16U * 1024U)
+#define SPIN_ITERS 6000U
+
+typedef enum {
+    LOCK_NONE = 0,
+    LOCK_LEGACY = 1,
+    LOCK_3 = 2,
+    LOCK_4 = 3
+} lock_kind_t;
+
+static int g_pstate = 0;
+static uint32_t g_ctx_id = 0;
+static uint8_t *g_vtcm = NULL;
+static uint32_t g_vtcm_size = 0;
+static lock_kind_t g_lkind = LOCK_NONE;
+
+static inline void hex_l2fetch_q4_tile(const uint8_t *p) {
+    const uint64_t ctrl = Q6_P_combine_RR(2560U, Q6_R_combine_RlRl(2560U, 8U));
+    Q6_l2fetch_AP((void *)p, ctrl);
+}
+
+static inline void hex_l2fetch_rows(const void *p, uint32_t row_bytes, uint32_t nrows) {
+    const uint8_t *cur = (const uint8_t *)p;
+    while (nrows > 0U) {
+        uint32_t h = nrows > 255U ? 255U : nrows;
+        Q6_l2fetch_AP((void *)cur, Q6_P_combine_RR(row_bytes, Q6_R_combine_RlRl(row_bytes, h)));
+        cur += (size_t)h * row_bytes;
+        nrows -= h;
+    }
+}
+
+static inline void hvx_dequant_q4_tile_split(uint8_t * restrict vtcm_b0, uint8_t * restrict vtcm_b1, const uint8_t * restrict src_q4) {
+    const HVX_Vector * restrict src = (const HVX_Vector *)src_q4;
+    const HVX_Vector v_mask0f = Q6_V_vsplat_R(0x0F0F0F0F);
+    for (int h = 0; h < 2; h++) {
+        HVX_Vector * restrict dst = (HVX_Vector *)(h == 0 ? vtcm_b0 : vtcm_b1);
+        for (int g = 0; g < 8; g++) {
+            HVX_Vector v_sc = *src++;
+            HVX_Vector v_bi = *src++;
+            for (int q = 0; q < 8; q += 2) {
+                HVX_Vector vp0 = src[0];
+                HVX_Vector vp1 = src[1];
+                src += 2;
+                HVX_VectorPair w01_a = Q6_Wuh_vunpack_Vub(Q6_V_vand_VV(vp0, v_mask0f));
+                HVX_VectorPair w23_a = Q6_Wuh_vunpack_Vub(Q6_Vub_vlsr_VubR(vp0, 4));
+                HVX_VectorPair w01_b = Q6_Wuh_vunpack_Vub(Q6_V_vand_VV(vp1, v_mask0f));
+                HVX_VectorPair w23_b = Q6_Wuh_vunpack_Vub(Q6_Vub_vlsr_VubR(vp1, 4));
+                HVX_Vector f0 = Q6_Vhf_equals_Vh(Q6_V_lo_W(w01_a));
+                HVX_Vector f1 = Q6_Vhf_equals_Vh(Q6_V_hi_W(w01_a));
+                HVX_Vector f2 = Q6_Vhf_equals_Vh(Q6_V_lo_W(w23_a));
+                HVX_Vector f3 = Q6_Vhf_equals_Vh(Q6_V_hi_W(w23_a));
+                HVX_Vector f4 = Q6_Vhf_equals_Vh(Q6_V_lo_W(w01_b));
+                HVX_Vector f5 = Q6_Vhf_equals_Vh(Q6_V_hi_W(w01_b));
+                HVX_Vector f6 = Q6_Vhf_equals_Vh(Q6_V_lo_W(w23_b));
+                HVX_Vector f7 = Q6_Vhf_equals_Vh(Q6_V_hi_W(w23_b));
+                dst[0] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f0, v_sc), v_bi));
+                dst[1] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f1, v_sc), v_bi));
+                dst[2] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f2, v_sc), v_bi));
+                dst[3] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f3, v_sc), v_bi));
+                dst[4] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f4, v_sc), v_bi));
+                dst[5] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f5, v_sc), v_bi));
+                dst[6] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f6, v_sc), v_bi));
+                dst[7] = Q6_Vhf_equals_Vqf16(Q6_Vqf16_vadd_Vqf16Vhf(Q6_Vqf16_vmpy_VhfVhf(f7, v_sc), v_bi));
+                dst += 8;
+            }
+        }
+    }
+}
+
+/* ---- Lock-free persistent 3-worker HVX pool (main thread exclusively owns HMX) ---- */
+typedef enum {
+    JOB_NONE = 0,
+    JOB_PACK_A = 1,
+    JOB_DEQUANT_B_3 = 2,
+    JOB_DEQUANT_B_4 = 3,
+    JOB_QUIT = 4
+} job_kind_t;
+
+typedef struct {
+    _Atomic uint32_t seq __attribute__((aligned(128)));
+    _Atomic uint32_t done_cnt __attribute__((aligned(128)));
+    _Atomic uint32_t sleeping __attribute__((aligned(128)));
+    uint32_t kind;
+    uint32_t n_workers_active;
+    /* JOB_PACK_A */
+    uint8_t *vtcm_a_all;
+    const __fp16 *a_in;
+    uint32_t M_cur, K, n_mtiles, n_ktiles;
+    /* JOB_DEQUANT_B */
+    uint8_t *vtcm_b0;
+    uint8_t *vtcm_b1;
+    const uint8_t *b_stripe;
+    uint32_t b_n_ktiles;
+} pool_state_t;
+
+static pool_state_t g_pool __attribute__((aligned(128)));
+static uint8_t g_worker_stacks[N_WORKERS][WORKER_STACK_BYTES] __attribute__((aligned(128)));
+static qurt_thread_t g_workers[N_WORKERS];
+static uint32_t g_n_workers = 0;
+
+static inline void pack_a_slice(uint32_t tid, uint32_t n_threads) {
+    uint32_t nm = g_pool.n_mtiles;
+    uint32_t nk = g_pool.n_ktiles;
+    uint32_t idx = 0;
+    uint32_t next_mine = tid;
+    const size_t a_tile_bytes = (size_t)HMX_TILE_M * K_TILE * sizeof(__fp16);
+    for (uint32_t mi = 0; mi < nm; mi++) {
+        uint32_t row0 = mi * HMX_TILE_M;
+        for (uint32_t kti = 0; kti < nk; kti++, idx++) {
+            if (idx == next_mine) {
+                uint8_t *dst_a = g_pool.vtcm_a_all + (size_t)idx * a_tile_bytes;
+                hmx_mit_interleave_act_32x512_direct(dst_a, g_pool.a_in, g_pool.M_cur, g_pool.K, row0, kti * K_TILE);
+                next_mine += n_threads;
+            }
+        }
+    }
+}
+
+static inline void dequant_b_slice(uint32_t tid, uint32_t n_threads) {
+    uint32_t nk = g_pool.b_n_ktiles;
+    for (uint32_t kti = tid; kti < nk; kti += n_threads) {
+        if (kti + n_threads < nk) {
+            hex_l2fetch_q4_tile(g_pool.b_stripe + (size_t)(kti + n_threads) * 20480U);
+        }
+        hvx_dequant_q4_tile_split(
+            g_pool.vtcm_b0 + (size_t)kti * 32768U,
+            g_pool.vtcm_b1 + (size_t)kti * 32768U,
+            g_pool.b_stripe + (size_t)kti * 20480U
+        );
+    }
+}
+
+static void hvx_worker_entry(void *arg) {
+    uint32_t wid = (uint32_t)(uintptr_t)arg;
+    uint32_t last_seq = 0;
+    for (;;) {
+        uint32_t cur = atomic_load_explicit(&g_pool.seq, memory_order_acquire);
+        if (cur == last_seq) {
+            uint32_t spins = SPIN_ITERS;
+            while (spins--) {
+                cur = atomic_load_explicit(&g_pool.seq, memory_order_acquire);
+                if (cur != last_seq) break;
+                asm volatile("pause(#16)" ::: "memory");
+            }
+            if (cur == last_seq) {
+                qurt_hvx_unlock();
+                atomic_fetch_add_explicit(&g_pool.sleeping, 1U, memory_order_seq_cst);
+                cur = atomic_load_explicit(&g_pool.seq, memory_order_seq_cst);
+                if (cur == last_seq) {
+                    qurt_futex_wait((void *)&g_pool.seq, (int)last_seq);
+                }
+                atomic_fetch_sub_explicit(&g_pool.sleeping, 1U, memory_order_seq_cst);
+                continue;
+            }
+        }
+        last_seq = cur;
+        uint32_t kind = g_pool.kind;
+        if (kind == JOB_QUIT) break;
+        if (kind == JOB_PACK_A) {
+            pack_a_slice(wid + 1U, g_pool.n_workers_active + 1U);
+        } else if (kind == JOB_DEQUANT_B_3) {
+            dequant_b_slice(wid, g_pool.n_workers_active);
+        } else if (kind == JOB_DEQUANT_B_4) {
+            dequant_b_slice(wid + 1U, g_pool.n_workers_active + 1U);
+        }
+        atomic_fetch_add_explicit(&g_pool.done_cnt, 1U, memory_order_release);
+    }
+    qurt_hvx_unlock();
+}
+
+static void pool_start(void) {
+    if (g_n_workers > 0) return;
+    memset(&g_pool, 0, sizeof(g_pool));
+    int prio = qurt_thread_get_priority(qurt_thread_get_id());
+    if (prio < 1) prio = 1;
+    if (prio > 254) prio = 254;
+    for (uint32_t i = 0; i < N_WORKERS; i++) {
+        qurt_thread_attr_t attr;
+        qurt_thread_attr_init(&attr);
+        qurt_thread_attr_set_stack_addr(&attr, g_worker_stacks[i]);
+        qurt_thread_attr_set_stack_size(&attr, WORKER_STACK_BYTES);
+        qurt_thread_attr_set_priority(&attr, prio);
+        if (qurt_thread_create(&g_workers[i], &attr, hvx_worker_entry, (void *)(uintptr_t)i) != 0) {
+            break;
+        }
+        g_n_workers++;
+    }
+}
+
+static void pool_stop(void) {
+    if (g_n_workers == 0) return;
+    g_pool.kind = JOB_QUIT;
+    atomic_fetch_add_explicit(&g_pool.seq, 1U, memory_order_seq_cst);
+    qurt_futex_wake((void *)&g_pool.seq, (int)g_n_workers);
+    for (uint32_t i = 0; i < g_n_workers; i++) {
+        int st = 0;
+        qurt_thread_join(g_workers[i], &st);
+    }
+    g_n_workers = 0;
+}
+
+static inline void pool_kick(uint32_t kind) {
+    g_pool.kind = kind;
+    g_pool.n_workers_active = g_n_workers;
+    atomic_store_explicit(&g_pool.done_cnt, 0U, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_pool.seq, 1U, memory_order_seq_cst);
+    if (atomic_load_explicit(&g_pool.sleeping, memory_order_seq_cst) > 0U) {
+        qurt_futex_wake((void *)&g_pool.seq, (int)g_n_workers);
+    }
+}
+
+static inline void pool_wait(void) {
+    uint32_t expect = g_pool.n_workers_active;
+    while (atomic_load_explicit(&g_pool.done_cnt, memory_order_acquire) < expect) {
+        asm volatile("pause(#16)" ::: "memory");
+    }
+}
+
+static lock_kind_t pick_lock_api(void) {
+    unsigned int cap = 0;
+    if (HAP_compute_res_query_capability(HAP_COMPUTE_RES_PREEMPTION_CAPABILITY, &cap) != AEE_SUCCESS)
+        return LOCK_LEGACY;
+    if (cap & HAP_COMPUTE_RES_HMX_LOCK4) return LOCK_4;
+    if (cap & HAP_COMPUTE_RES_AUTONOMOUS_PREEMPTION) return LOCK_3;
+    return LOCK_LEGACY;
+}
+
+static void power_up_turbo(void) {
+    HAP_power_request_t req;
+    memset(&req, 0, sizeof(req));
+    req.type = HAP_power_set_DCVS_v3;
+    req.dcvs_v3.set_dcvs_enable = TRUE;
+    req.dcvs_v3.dcvs_enable = TRUE;
+    req.dcvs_v3.dcvs_option = HAP_DCVS_V2_PERFORMANCE_MODE;
+    req.dcvs_v3.set_bus_params = TRUE;
+    req.dcvs_v3.bus_params.min_corner = HAP_DCVS_VCORNER_DISABLE;
+    req.dcvs_v3.bus_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.bus_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.set_core_params = TRUE;
+    req.dcvs_v3.core_params.min_corner = HAP_DCVS_VCORNER_DISABLE;
+    req.dcvs_v3.core_params.max_corner = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.core_params.target_corner = HAP_DCVS_VCORNER_MAX;
+    req.dcvs_v3.set_sleep_disable = FALSE;
+    req.dcvs_v3.sleep_disable = FALSE;
+    req.dcvs_v3.set_latency = TRUE;
+    req.dcvs_v3.latency = 100;
+    HAP_power_set((void *)&g_pstate, &req);
+
+    memset(&req, 0, sizeof(req));
+    req.type = HAP_power_set_HVX;
+    req.hvx.power_up = TRUE;
+    HAP_power_set((void *)&g_pstate, &req);
+
+    memset(&req, 0, sizeof(req));
+    req.type = HAP_power_set_HMX;
+    req.hmx.power_up = TRUE;
+    HAP_power_set((void *)&g_pstate, &req);
+}
+
+int hmx_prefill_open_session(int *lock_api_used) {
+    *lock_api_used = 0;
+    if (g_ctx_id != 0 && g_vtcm != NULL) {
+        *lock_api_used = (int)g_lkind;
+        return AEE_SUCCESS;
+    }
+
+    power_up_turbo();
+    g_lkind = pick_lock_api();
+    *lock_api_used = (int)g_lkind;
+
+    /* Acquire 6 MB VTCM on Hexagon v81 (8 MB total) so M=512 x K=4096 + double-buffered B fits in one pass;
+     * fall back to 4 MB and 2 MB on devices with smaller VTCM. */
+    static const struct { uint32_t bytes; unsigned char single_page; } reqs[5] = {
+        { VTCM_6MB, 1 },
+        { VTCM_6MB, 0 },
+        { VTCM_4MB, 1 },
+        { VTCM_4MB, 0 },
+        { VTCM_2MB, 1 },
+    };
+    for (int i = 0; i < 5; i++) {
+        compute_res_attr_t res_info;
+        int rc = HAP_compute_res_attr_init(&res_info);
+        if (rc != AEE_SUCCESS) return rc;
+        rc = HAP_compute_res_attr_set_vtcm_param(&res_info, reqs[i].bytes, reqs[i].single_page);
+        if (rc != AEE_SUCCESS) continue;
+        if (g_lkind == LOCK_LEGACY) {
+            rc = HAP_compute_res_attr_set_hmx_param(&res_info, 1);
+            if (rc != AEE_SUCCESS) return rc;
+        }
+        g_ctx_id = HAP_compute_res_acquire(&res_info, 100000);
+        if (g_ctx_id != 0) {
+            g_vtcm = (uint8_t *)HAP_compute_res_attr_get_vtcm_ptr(&res_info);
+            if (g_vtcm) {
+                g_vtcm_size = reqs[i].bytes;
+                break;
+            }
+            HAP_compute_res_release(g_ctx_id);
+            g_ctx_id = 0;
+        }
+    }
+    if (g_ctx_id == 0 || !g_vtcm) return AEE_ERESOURCENOTFOUND;
+
+    pool_start();
+    return AEE_SUCCESS;
+}
+
+int hmx_prefill_close_session(void) {
+    pool_stop();
+    if (g_ctx_id != 0) {
+        HAP_compute_res_release(g_ctx_id);
+        g_ctx_id = 0;
+        g_vtcm = NULL;
+        g_vtcm_size = 0;
+    }
+    return AEE_SUCCESS;
+}
+
+int hmx_prefill_gemm_q4(
+    const unsigned short *A_fp16, int A_fp16Len,
+    const unsigned char *B_q4, int B_q4Len,
+    unsigned short *C_fp16, int C_fp16Len,
+    int M, int K, int N
+) {
+    if (g_ctx_id == 0 || !g_vtcm) {
+        int dummy = 0;
+        int orc = hmx_prefill_open_session(&dummy);
+        if (orc != AEE_SUCCESS) return orc;
+    }
+    if (M <= 0 || M > 1024 || K <= 0 || N <= 0 || (K % (int)K_TILE) != 0 || (N & 63)) return AEE_EBADPARM;
+
+    uint32_t n_ktiles = (uint32_t)K / K_TILE;
+    uint32_t n_ntiles = (uint32_t)N / HMX_TILE_N;
+    const size_t q4_tile_bytes = 20480U;
+    size_t need_q4 = (size_t)n_ntiles * (size_t)n_ktiles * q4_tile_bytes;
+    if ((size_t)A_fp16Len < (size_t)M * (size_t)K ||
+        (size_t)B_q4Len < need_q4 ||
+        (size_t)C_fp16Len < (size_t)M * (size_t)N) return AEE_EBADPARM;
+
+    const size_t a_tile_bytes  = (size_t)HMX_TILE_M * K_TILE * sizeof(__fp16); /* 32 KB */
+    const size_t a_mtile_bytes = (size_t)n_ktiles * a_tile_bytes;             /* 128 KB (K=2048) or 256 KB (K=4096) */
+    const size_t b_tile_bytes  = (size_t)K_TILE * HMX_TILE_N * sizeof(__fp16); /* 64 KB */
+    const size_t c_tile_bytes  = (size_t)HMX_TILE_M * HMX_TILE_N * sizeof(__fp16); /* 4 KB */
+    const size_t b_fullk_bytes = (size_t)n_ktiles * b_tile_bytes;             /* 256 KB or 512 KB */
+    const size_t meta_bytes    = 4096U + 4096U + c_tile_bytes;                /* alignment pad + scales + c_hmx */
+
+    uint32_t total_mtiles = ((uint32_t)M + HMX_TILE_M - 1U) / HMX_TILE_M;
+    bool use_dbl_buf = false;
+    uint32_t blk_mtiles = 0;
+
+    /* Prefer fitting ALL M tiles with double-buffered B (1 pass over weights for full M=512 chunk!). */
+    if (g_n_workers > 0 && (size_t)total_mtiles * a_mtile_bytes + 2U * b_fullk_bytes + meta_bytes <= g_vtcm_size) {
+        use_dbl_buf = true;
+        blk_mtiles = total_mtiles;
+    } else if ((size_t)total_mtiles * a_mtile_bytes + b_fullk_bytes + meta_bytes <= g_vtcm_size) {
+        use_dbl_buf = false;
+        blk_mtiles = total_mtiles;
+    } else {
+        /* Fallback when VTCM < full-chunk requirement: maximize m_blk inside VTCM (division-free, no __hexagon_udivsi3) */
+        size_t dbl_fixed = 2U * b_fullk_bytes + meta_bytes;
+        size_t sgl_fixed = b_fullk_bytes + meta_bytes;
+        if (g_n_workers > 0 && g_vtcm_size > dbl_fixed) {
+            uint32_t fit = 0;
+            size_t rem = g_vtcm_size - dbl_fixed;
+            while (rem >= a_mtile_bytes && fit < total_mtiles) {
+                rem -= a_mtile_bytes;
+                fit++;
+            }
+            if (fit >= 4U) {
+                use_dbl_buf = true;
+                blk_mtiles = fit;
+            }
+        }
+        if (blk_mtiles == 0 && g_vtcm_size > sgl_fixed) {
+            size_t rem = g_vtcm_size - sgl_fixed;
+            while (rem >= a_mtile_bytes && blk_mtiles < total_mtiles) {
+                rem -= a_mtile_bytes;
+                blk_mtiles++;
+            }
+        }
+        if (blk_mtiles == 0) return AEE_ENOMEMORY;
+    }
+    if (blk_mtiles > total_mtiles) blk_mtiles = total_mtiles;
+
+    unsigned int *hmx_busy = NULL;
+    compute_res_hmx_mutex_t hmx_mutex;
+    memset(&hmx_mutex, 0, sizeof(hmx_mutex));
+    bool locked = false;
+    int rc = AEE_SUCCESS;
+
+    if (g_lkind == LOCK_4) {
+        rc = HAP_compute_res_hmx_lock4(g_ctx_id, &hmx_busy, 100000);
+        if (rc == AEE_SUCCESS && hmx_busy) {
+            *(volatile unsigned int *)hmx_busy = 1U;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            locked = true;
+        }
+    } else if (g_lkind == LOCK_3) {
+        rc = HAP_compute_res_hmx_lock3(g_ctx_id, HAP_COMPUTE_RES_HMX_NON_SHARED, &hmx_mutex, 100000);
+        if (rc == AEE_SUCCESS && hmx_mutex.lock) { hmx_mutex.lock(hmx_mutex.mutex); locked = true; }
+    } else {
+        rc = HAP_compute_res_hmx_lock(g_ctx_id);
+        if (rc == AEE_SUCCESS) locked = true;
+    }
+    if (!locked) return rc != AEE_SUCCESS ? rc : AEE_EFAILED;
+
+    const uint8_t *b_base = (const uint8_t *)B_q4;
+    const __fp16  *a_base = (const __fp16 *)A_fp16;
+    __fp16        *c_base = (__fp16 *)C_fp16;
+    const uint32_t full_k_sub = n_ktiles * (K_TILE / HMX_FP16_TILE_N_COLS);
+    const size_t half_k_bytes = (size_t)n_ktiles * 32768U;
+    const size_t stripe_q4_bytes = (size_t)n_ktiles * q4_tile_bytes;
+    const uint32_t m_blk_rows = blk_mtiles * HMX_TILE_M;
+
+    size_t a_all_bytes = (size_t)blk_mtiles * a_mtile_bytes;
+    size_t off_b0      = (a_all_bytes + 4095U) & ~4095U;
+    size_t b_region    = use_dbl_buf ? (2U * b_fullk_bytes) : b_fullk_bytes;
+    size_t off_scales  = off_b0 + b_region;
+    size_t off_c_hmx   = off_scales + 4096U;
+
+    uint8_t *vtcm_a_all     = g_vtcm;
+    uint8_t *vtcm_b_buf[2]  = { g_vtcm + off_b0, g_vtcm + off_b0 + (use_dbl_buf ? b_fullk_bytes : 0U) };
+    uint8_t *vtcm_scales    = g_vtcm + off_scales;
+    uint8_t *vtcm_c_hmx     = g_vtcm + off_c_hmx;
+
+    hmx_mit_init_unit_scales(vtcm_scales);
+    hmx_mit_set_bias(vtcm_scales);
+
+    for (uint32_t m0 = 0; m0 < (uint32_t)M; m0 += m_blk_rows) {
+        uint32_t m_cur = (uint32_t)M - m0;
+        if (m_cur > m_blk_rows) m_cur = m_blk_rows;
+        uint32_t n_mtiles = (m_cur + HMX_TILE_M - 1U) / HMX_TILE_M;
+        const __fp16 *a_in  = a_base + (size_t)m0 * (size_t)K;
+        __fp16       *c_out = c_base + (size_t)m0 * (size_t)N;
+
+        hex_l2fetch_rows(a_in, (uint32_t)K * sizeof(__fp16), m_cur);
+
+        /* 1. 4-way parallel zero-copy A interleave */
+        g_pool.vtcm_a_all = vtcm_a_all;
+        g_pool.a_in = a_in;
+        g_pool.M_cur = m_cur;
+        g_pool.K = (uint32_t)K;
+        g_pool.n_mtiles = n_mtiles;
+        g_pool.n_ktiles = n_ktiles;
+        if (g_n_workers > 0 && n_mtiles * n_ktiles >= 2U) {
+            pool_kick(JOB_PACK_A);
+            pack_a_slice(0U, g_n_workers + 1U);
+            pool_wait();
+        } else {
+            pack_a_slice(0U, 1U);
+        }
+
+        /* 2. Pipelined double-buffered B dequant (3 HVX workers) || HMX compute (main thread) */
+        if (use_dbl_buf) {
+            g_pool.vtcm_b0 = vtcm_b_buf[0];
+            g_pool.vtcm_b1 = vtcm_b_buf[0] + half_k_bytes;
+            g_pool.b_stripe = b_base;
+            g_pool.b_n_ktiles = n_ktiles;
+            pool_kick(JOB_DEQUANT_B_4);
+            dequant_b_slice(0U, g_n_workers + 1U);
+            pool_wait();
+
+            for (uint32_t ni = 0; ni < n_ntiles; ni++) {
+                uint32_t cur = ni & 1U;
+                uint32_t nxt = cur ^ 1U;
+                bool has_next = (ni + 1U < n_ntiles);
+
+                if (has_next) {
+                    g_pool.vtcm_b0 = vtcm_b_buf[nxt];
+                    g_pool.vtcm_b1 = vtcm_b_buf[nxt] + half_k_bytes;
+                    g_pool.b_stripe = b_base + (size_t)(ni + 1U) * stripe_q4_bytes;
+                    g_pool.b_n_ktiles = n_ktiles;
+                    pool_kick(JOB_DEQUANT_B_3);
+                }
+
+                uint8_t *b0 = vtcm_b_buf[cur];
+                uint8_t *b1 = b0 + half_k_bytes;
+                for (uint32_t mi = 0; mi < n_mtiles; mi++) {
+                    uint8_t *a_row = vtcm_a_all + (size_t)mi * a_mtile_bytes;
+                    hmx_mit_mpy_deep_32x32(a_row, b0, vtcm_c_hmx,         full_k_sub);
+                    hmx_mit_mpy_deep_32x32(a_row, b1, vtcm_c_hmx + 2048U, full_k_sub);
+
+                    uint32_t row0 = mi * HMX_TILE_M;
+                    uint32_t nrows = m_cur - row0;
+                    if (nrows > HMX_TILE_M) nrows = HMX_TILE_M;
+                    hmx_mit_deinterleave_store_32x64_strided(
+                        c_out + (size_t)row0 * (size_t)N + (size_t)ni * HMX_TILE_N,
+                        vtcm_c_hmx, vtcm_c_hmx + 2048U, (uint32_t)N, nrows
+                    );
+                }
+
+                if (has_next) {
+                    pool_wait();
+                }
+            }
+        } else {
+            uint8_t *b0 = vtcm_b_buf[0];
+            uint8_t *b1 = b0 + half_k_bytes;
+            for (uint32_t ni = 0; ni < n_ntiles; ni++) {
+                g_pool.vtcm_b0 = b0;
+                g_pool.vtcm_b1 = b1;
+                g_pool.b_stripe = b_base + (size_t)ni * stripe_q4_bytes;
+                g_pool.b_n_ktiles = n_ktiles;
+                if (g_n_workers > 0) {
+                    pool_kick(JOB_DEQUANT_B_4);
+                    dequant_b_slice(0U, g_n_workers + 1U);
+                    pool_wait();
+                } else {
+                    dequant_b_slice(0U, 1U);
+                }
+                for (uint32_t mi = 0; mi < n_mtiles; mi++) {
+                    uint8_t *a_row = vtcm_a_all + (size_t)mi * a_mtile_bytes;
+                    hmx_mit_mpy_deep_32x32(a_row, b0, vtcm_c_hmx,         full_k_sub);
+                    hmx_mit_mpy_deep_32x32(a_row, b1, vtcm_c_hmx + 2048U, full_k_sub);
+                    uint32_t row0 = mi * HMX_TILE_M;
+                    uint32_t nrows = m_cur - row0;
+                    if (nrows > HMX_TILE_M) nrows = HMX_TILE_M;
+                    hmx_mit_deinterleave_store_32x64_strided(
+                        c_out + (size_t)row0 * (size_t)N + (size_t)ni * HMX_TILE_N,
+                        vtcm_c_hmx, vtcm_c_hmx + 2048U, (uint32_t)N, nrows
+                    );
+                }
+            }
+        }
+    }
+
+    if (locked) {
+        if (g_lkind == LOCK_4) {
+            if (hmx_busy) {
+                __atomic_thread_fence(__ATOMIC_SEQ_CST);
+                *(volatile unsigned int *)hmx_busy = 0U;
+            }
+            HAP_compute_res_hmx_unlock4(g_ctx_id, hmx_busy);
+        } else if (g_lkind == LOCK_3) {
+            if (hmx_mutex.unlock) hmx_mutex.unlock(hmx_mutex.mutex);
+            HAP_compute_res_hmx_unlock3(g_ctx_id, HAP_COMPUTE_RES_HMX_NON_SHARED, &hmx_mutex);
+        } else {
+            HAP_compute_res_hmx_unlock(g_ctx_id);
+        }
+    }
+    return rc;
+}
