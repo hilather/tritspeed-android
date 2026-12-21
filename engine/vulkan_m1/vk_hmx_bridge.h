@@ -23,6 +23,9 @@ void tf_hmx_shutdown(void);
 /* Byte size required for a Q4 HMX weight matrix of shape [N_out x K_in] (K%512==0, N%64==0). */
 size_t tf_hmx_q4_bytes(uint32_t n_out, uint32_t k_in);
 
+/* Total ION weight bytes currently packed via tf_hmx_pack_q4_* (excludes freed weights). */
+size_t tf_hmx_packed_bytes(void);
+
 /*
  * Allocate ION rpcmem buffer and repack vk_engine loadQ4Chunked weights:
  *   w_q4: [n_out, k_in/2] packed uint4 (lo nibble = even k, hi nibble = odd k)

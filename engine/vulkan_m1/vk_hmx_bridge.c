@@ -12,6 +12,8 @@ size_t tf_hmx_q4_bytes(uint32_t n_out, uint32_t k_in) {
 
 #ifndef __ANDROID__
 
+size_t tf_hmx_packed_bytes(void) { return 0; }
+
 int tf_hmx_init(void) { return -1; }
 int tf_hmx_ready(void) { return 0; }
 void tf_hmx_shutdown(void) {}
@@ -128,6 +130,10 @@ typedef struct {
 } zc_buf_rec_t;
 static zc_buf_rec_t g_zc_bufs[MAX_ZC_BUFS];
 static int g_n_zc_bufs = 0;
+
+/* Track total packed ION weight bytes for accurate memory accounting. */
+static size_t g_packed_ion_bytes = 0;
+size_t tf_hmx_packed_bytes(void) { return g_packed_ion_bytes; }
 
 /* Per-chunk profiling counters */
 static uint64_t g_prof_cvt_in_ns = 0;
@@ -564,6 +570,41 @@ static void *hmx_rpcmem_alloc(size_t bytes) {
     return p;
 }
 
+static int ensure_scratch_bufs(void) {
+    if (g_a_buf && g_c_buf) return 0;
+    uint32_t cap_m = g_max_m;
+    g_a_cap = (size_t)cap_m * 4096u;
+    g_c_cap = (size_t)cap_m * 12288u;
+    g_a_buf = (uint16_t *)hmx_rpcmem_alloc(g_a_cap * 2u);
+    g_c_buf = (uint16_t *)hmx_rpcmem_alloc(g_c_cap * 2u);
+    if ((!g_a_buf || !g_c_buf) && cap_m > 256u) {
+        if (g_a_buf) { p_rpcmem_free(g_a_buf); g_a_buf = NULL; }
+        if (g_c_buf) { p_rpcmem_free(g_c_buf); g_c_buf = NULL; }
+        cap_m = 256u;
+        g_a_cap = 256u * 4096u;
+        g_c_cap = 256u * 12288u;
+        g_a_buf = (uint16_t *)hmx_rpcmem_alloc(g_a_cap * 2u);
+        g_c_buf = (uint16_t *)hmx_rpcmem_alloc(g_c_cap * 2u);
+    }
+    if ((!g_a_buf || !g_c_buf) && cap_m > 128u) {
+        if (g_a_buf) { p_rpcmem_free(g_a_buf); g_a_buf = NULL; }
+        if (g_c_buf) { p_rpcmem_free(g_c_buf); g_c_buf = NULL; }
+        cap_m = 128u;
+        g_a_cap = 128u * 4096u;
+        g_c_cap = 128u * 12288u;
+        g_a_buf = (uint16_t *)hmx_rpcmem_alloc(g_a_cap * 2u);
+        g_c_buf = (uint16_t *)hmx_rpcmem_alloc(g_c_cap * 2u);
+    }
+    if (!g_a_buf || !g_c_buf) {
+        if (g_a_buf) { p_rpcmem_free(g_a_buf); g_a_buf = NULL; }
+        if (g_c_buf) { p_rpcmem_free(g_c_buf); g_c_buf = NULL; }
+        g_a_cap = g_c_cap = 0;
+        return -5;
+    }
+    g_max_m = cap_m;
+    return 0;
+}
+
 int tf_hmx_init(void) {
     if (g_ready) return 0;
 
@@ -649,32 +690,14 @@ int tf_hmx_init(void) {
         if (v >= 32 && v <= 1024) want_max_m = (uint32_t)v;
     }
     g_max_m = want_max_m;
-    g_a_cap = (size_t)g_max_m * 4096u;
-    g_c_cap = (size_t)g_max_m * 12288u;
-    g_a_buf = (uint16_t *)hmx_rpcmem_alloc(g_a_cap * 2u);
-    g_c_buf = (uint16_t *)hmx_rpcmem_alloc(g_c_cap * 2u);
-    if ((!g_a_buf || !g_c_buf) && g_max_m > 256u) {
-        if (g_a_buf) { p_rpcmem_free(g_a_buf); g_a_buf = NULL; }
-        if (g_c_buf) { p_rpcmem_free(g_c_buf); g_c_buf = NULL; }
-        g_max_m = 256u;
-        g_a_cap = 256u * 4096u;
-        g_c_cap = 256u * 12288u;
-        g_a_buf = (uint16_t *)hmx_rpcmem_alloc(g_a_cap * 2u);
-        g_c_buf = (uint16_t *)hmx_rpcmem_alloc(g_c_cap * 2u);
-    }
-    if ((!g_a_buf || !g_c_buf) && g_max_m > 128u) {
-        if (g_a_buf) { p_rpcmem_free(g_a_buf); g_a_buf = NULL; }
-        if (g_c_buf) { p_rpcmem_free(g_c_buf); g_c_buf = NULL; }
-        g_max_m = 128u;
-        g_a_cap = 128u * 4096u;
-        g_c_cap = 128u * 12288u;
-        g_a_buf = (uint16_t *)hmx_rpcmem_alloc(g_a_cap * 2u);
-        g_c_buf = (uint16_t *)hmx_rpcmem_alloc(g_c_cap * 2u);
-    }
-    if (!g_a_buf || !g_c_buf) {
-        fprintf(stderr, "VK_HMX: rpcmem_alloc scratch failed\n");
-        tf_hmx_shutdown();
-        return -5;
+    /* Only pre-allocate 16 MiB ION staging scratch if zero-copy DMA-BUF is unavailable or disabled.
+     * Otherwise allocate lazily on first non-zero-copy call to save 16 MiB ION. */
+    if (!g_want_zerocopy || !p_rpcmem_to_fd || !g_dsp_bf16_ok || g_audit_mode) {
+        if (ensure_scratch_bufs() != 0) {
+            fprintf(stderr, "VK_HMX: rpcmem_alloc scratch failed\n");
+            tf_hmx_shutdown();
+            return -5;
+        }
     }
 
     g_ready = 1;
@@ -702,6 +725,7 @@ void tf_hmx_shutdown(void) {
     }
     g_nwrecs = 0;
     g_n_zc_bufs = 0;
+    g_packed_ion_bytes = 0;
     g_pack_layer = 0;
     g_pack_kv_seen = 0;
     g_call_seq = 0;
@@ -917,6 +941,7 @@ void *tf_hmx_pack_q4_from_vk(
     if (!dst_base) return NULL;
 
     pack_q4_tiles_into(dst_base, w_q4, sc_bf16, bi_bf16, n_out, k_in);
+    g_packed_ion_bytes += total;
     record_packed_wrec(dst_base, &sc_bf16, &bi_bf16, &n_out, 1u, n_out, k_in);
     return dst_base;
 }
@@ -946,6 +971,7 @@ void *tf_hmx_pack_q4_concat_from_vk(
         pack_q4_tiles_into(out, w_q4s[i], sc_bf16s[i], bi_bf16s[i], ns[i], k_in);
         out += tf_hmx_q4_bytes(ns[i], k_in);
     }
+    g_packed_ion_bytes += total;
     record_packed_wrec(dst_base, sc_bf16s, bi_bf16s, ns, count, n_total, k_in);
     return dst_base;
 }
@@ -1260,6 +1286,11 @@ int tf_hmx_gemm_q4_bf16(
         }
     }
 
+    if (ensure_scratch_bufs() != 0) return -5;
+    if (M > g_max_m) {
+        return tf_hmx_gemm_q4_bf16(A_bf16, a_row_stride_elems, B_q4_rpcmem,
+                                   C_bf16, c_row_stride_elems, c_col_offset, M, K, N);
+    }
     if (a_len > g_a_cap || c_len > g_c_cap) return -3;
 
     /* Path B: Staged ION scratch with DSP HVX BF16<->FP16 (4T CPU memcpy, zero CPU float conversion). */
