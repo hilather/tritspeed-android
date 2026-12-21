@@ -67,6 +67,8 @@ public final class ManifestSchemaTest {
         checkFails(s2.replace("deadbeef1234", "../../main"), "traversal revision");
         checkFails(s2.replace("config.json", "../secret.json"), "traversal path");
         checkFails(s2.replace("Qwen4-35B-A3B-Heretic-NVFP4", "../outside"), "traversal folder");
+        checkFails(s2.replace("Qwen4-35B-A3B-Heretic-NVFP4", "."), "dot folder must fail");
+        checkFails(s2.replace("Qwen4-35B-A3B-Heretic-NVFP4", ".hidden"), "leading-dot folder must fail");
         checkFails(s2.replace("\"schema\":2", "\"schema\":3"), "unsupported schema 3");
         checkFails(s2.replace("\"schema\":2", "\"schema\":1"), "override in schema 1 rejected");
 

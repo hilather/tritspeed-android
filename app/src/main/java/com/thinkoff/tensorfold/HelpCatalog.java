@@ -31,6 +31,7 @@ final class HelpCatalog {
             "tools",
             "web_lookups",
             "library",
+            "models",
             "custom_model_url",
             "model_files",
             "connect_server",

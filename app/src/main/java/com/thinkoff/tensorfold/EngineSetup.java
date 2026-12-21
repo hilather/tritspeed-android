@@ -32,7 +32,8 @@ final class EngineSetup {
     static final String PREF_EXPERT_BITS = "expert_bits";        // 4 (default) or 2
     static final String PREF_PROMPT_DEVICE = "prompt_device";    // "auto" | "gpu" | "npu"
     static final String PREF_EXPERT_MIGRATED = "perf_split_migrated_v1";
-    static final String PREF_CACHE_MB = "expert_cache_mb";       // 0 = auto, else 256..5458
+    static final String PREF_CACHE_MB = "expert_cache_mb";       // 0 = auto, else 256..5458 (legacy global)
+    static final String PREF_CACHE_MB_PREFIX = "expert_cache_mb_"; // per-model override keyed by model id
     static final String PREF_PIN_ENABLED = "expert_pin_enabled"; // default false
     static final String PREF_PIN_PCT = "expert_pin_pct";         // 0..80, default 50
     static final String PREF_TOP6 = "experts_top6";              // default false: top-8 experts
@@ -222,8 +223,48 @@ final class EngineSetup {
     // ---------- 5e: Expert cache slider & pinning ----------
 
     static int cacheMbPref(Context c) {
-        int v = prefs(c).getInt(PREF_CACHE_MB, 0);
+        return cacheMbForModel(c, activeModel(c));
+    }
+
+    /**
+     * Resolves the effective expert cache MB for a model:
+     *  - If the user saved a per-model override (>= 0), returns it (0 = Auto, else clamped to MIN..MAX).
+     *  - Otherwise uses {@code manifestRecommendedMb} from the model's manifest (0 = Auto, else clamped).
+     */
+    static int resolveModelCacheMb(int userOverrideMb, int manifestRecommendedMb) {
+        if (userOverrideMb == 0) return 0;
+        if (userOverrideMb > 0) return Math.max(MIN_CACHE_MB, Math.min(MAX_CACHE_MB, userOverrideMb));
+        if (manifestRecommendedMb <= 0) return 0;
+        return Math.max(MIN_CACHE_MB, Math.min(MAX_CACHE_MB, manifestRecommendedMb));
+    }
+
+    static int cacheMbForModel(Context c, ModelCatalog.ModelEntry entry) {
+        SharedPreferences p = prefs(c);
+        if (entry != null) {
+            String key = PREF_CACHE_MB_PREFIX + entry.id;
+            if (p.contains(key)) {
+                return resolveModelCacheMb(p.getInt(key, -1), entry.recommendedCacheMb);
+            }
+            if (ModelCatalog.ID_TWINPLANE.equals(entry.id) && p.contains(PREF_CACHE_MB)) {
+                int legacy = p.getInt(PREF_CACHE_MB, 0);
+                if (legacy > 0) return resolveModelCacheMb(legacy, entry.recommendedCacheMb);
+            }
+            return resolveModelCacheMb(-1, entry.recommendedCacheMb);
+        }
+        int v = p.getInt(PREF_CACHE_MB, 0);
         return v <= 0 ? 0 : Math.max(MIN_CACHE_MB, Math.min(MAX_CACHE_MB, v));
+    }
+
+    static void setCacheMbForModel(Context c, String modelId, int cacheMb) {
+        int norm = cacheMb <= 0 ? 0 : Math.max(MIN_CACHE_MB, Math.min(MAX_CACHE_MB, cacheMb));
+        SharedPreferences.Editor ed = prefs(c).edit();
+        if (modelId != null && !modelId.isEmpty()) {
+            ed.putInt(PREF_CACHE_MB_PREFIX + modelId, norm);
+        }
+        if (modelId == null || modelId.isEmpty() || ModelCatalog.ID_TWINPLANE.equals(modelId)) {
+            ed.putInt(PREF_CACHE_MB, norm);
+        }
+        ed.apply();
     }
 
     /** Six experts per token instead of eight, weighted by the top-8 sum (not renormalized). Off by default. */
@@ -341,20 +382,34 @@ final class EngineSetup {
         return (int) Math.min(cap, memAvailMb - reserve);
     }
 
-    /** Pure-Java helper: locates a readable experts_ts.bin in modelDir first, then fallbackFile. */
-    static File resolveTwinplanePack(File modelDir, File fallbackFile) {
+    /** Pure-Java helper: locates the active model's pack file (from manifest) in modelDir, with optional fallback. */
+    static File resolveModelPack(ModelCatalog.ModelEntry entry, File modelDir, File twinplaneFallbackFile) {
+        String packName = (entry != null && entry.packFile != null && !entry.packFile.isEmpty())
+                ? entry.packFile : TWINPLANE_PACK_NAME;
         if (modelDir != null) {
-            File local = new File(modelDir, TWINPLANE_PACK_NAME);
+            File local = new File(modelDir, packName);
             if (local.isFile() && local.canRead() && local.length() > 0L) return local;
         }
-        if (fallbackFile != null && fallbackFile.isFile() && fallbackFile.canRead() && fallbackFile.length() > 0L) {
-            return fallbackFile;
+        boolean allowFallback = (entry == null || entry.packKind == ModelCatalog.PackKind.TWINPLANE);
+        if (allowFallback && twinplaneFallbackFile != null
+                && twinplaneFallbackFile.isFile() && twinplaneFallbackFile.canRead() && twinplaneFallbackFile.length() > 0L) {
+            return twinplaneFallbackFile;
         }
         return null;
     }
 
+    /** Pure-Java helper: locates a readable experts_ts.bin in modelDir first, then fallbackFile. */
+    static File resolveTwinplanePack(File modelDir, File fallbackFile) {
+        return resolveModelPack(null, modelDir, fallbackFile);
+    }
+
+    static File activeModelPackFile(Context c) {
+        ModelCatalog.ModelEntry active = activeModel(c);
+        return resolveModelPack(active, modelDir(c), new File(TWINPLANE_FALLBACK_PATH));
+    }
+
     static File twinplanePackFile(Context c) {
-        return resolveTwinplanePack(modelDir(c), new File(TWINPLANE_FALLBACK_PATH));
+        return activeModelPackFile(c);
     }
 
     /**
@@ -404,7 +459,21 @@ final class EngineSetup {
 
     // ---------- Model folder, Thinking & DRY ----------
 
+    static ModelCatalog.ModelEntry activeModel(Context c) {
+        return ModelCatalog.activeModel(c, EngineBridge.currentCaps());
+    }
+
+    static ModelCatalog.ModelEntry activeModel(Context c, EngineCaps caps) {
+        return ModelCatalog.activeModel(c, caps);
+    }
+
     static String modelFolder(Context c) {
+        try {
+            ModelCatalog.ModelEntry active = activeModel(c);
+            if (active != null && active.folder != null && !active.folder.isEmpty()) {
+                return active.folder;
+            }
+        } catch (Exception ignored) {}
         String f = cachedModelFolder;
         if (f != null) return f;
         try {
@@ -516,32 +585,37 @@ final class EngineSetup {
     static void apply(Context c, boolean twoBitExperts, int maxTokens, String reasoningEffort,
                       Double dryMultiplierOverride, Integer dryAllowedOverride,
                       int maxCtxOverride, int extraVisionMb) {
-        File tsPack = twoBitExperts ? null : twinplanePackFile(c);
-        boolean useTwinplane = (tsPack != null);
+        EngineCaps caps = EngineBridge.caps(modelPath(c));
+        ModelCatalog.ModelEntry active = activeModel(c, caps);
+        File activeDir = modelDir(c);
+        boolean allowHeretic = active == null ? hereticOn(c) : (active.hereticEdit && hereticOn(c));
+        boolean isOnePlane = active != null && active.packKind == ModelCatalog.PackKind.ONEPLANE;
+        boolean effectiveTwoBit = !isOnePlane && twoBitExperts;
+        File packFile = effectiveTwoBit ? null : resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
+        boolean usePack = (packFile != null);
         boolean npu = effectiveNpuPrefill(c);
         File npuDir = npu ? npuLibDir(c) : null;
         if (npuDir == null) npu = false;
         boolean draft = draftingOn(c);
         int effectiveMaxCtx = maxCtxOverride > 0 ? ContextWindow.normalize(maxCtxOverride) : maxCtx(c);
-        EngineCaps caps = EngineBridge.caps(modelPath(c));
         int extraKvMb = ContextWindow.extraKvMb(effectiveMaxCtx, caps.kvBytesPerToken);
         int extraReserveMb = extraKvMb + Math.max(0, extraVisionMb);
         try {
             Os.setenv("TF_VK_MAX_CTX", String.valueOf(effectiveMaxCtx), true);
             Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(maxTokens), true);
-            Os.setenv("TF_VK_EXP_Q2", twoBitExperts ? "1" : "0", true);
+            Os.setenv("TF_VK_EXP_Q2", effectiveTwoBit ? "1" : "0", true);
             Os.setenv("TF_VK_HMX_PREFILL", npu ? "1" : "0", true);
             if (npu && npuDir != null) {
                 String dspPath = npuDir.getAbsolutePath() + ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
                 Os.setenv("ADSP_LIBRARY_PATH", dspPath, true);
                 Os.setenv("DSP_LIBRARY_PATH", dspPath, true);
             }
-            if (useTwinplane) {
-                Os.setenv("TF_VK_TS_PACK", tsPack.getAbsolutePath(), true);
+            if (usePack) {
+                Os.setenv("TF_VK_TS_PACK", packFile.getAbsolutePath(), true);
                 Os.setenv("TF_VK_PREFILL_CHUNK", "512", true);
                 Os.setenv("TF_VK_PREFILL_MOE_MB", "1", true);
                 Os.setenv("TF_VK_PREFILL_MB", "1", true);
-                File hereticPack = hereticOn(c) ? hereticExpertsPackFile(c) : null;
+                File hereticPack = allowHeretic ? hereticExpertsPackFile(c) : null;
                 if (hereticPack != null) {
                     Os.setenv("TF_VK_HERETIC_EDIT", hereticPack.getAbsolutePath(), true);
                     // Phone dense weights already carry the attention part of the Heretic edit;
@@ -556,15 +630,15 @@ final class EngineSetup {
                 Os.unsetenv("TF_VK_HERETIC_EDIT");
                 Os.unsetenv("TF_VK_HERETIC_EXPERTS_ONLY");
                 Os.setenv("TF_VK_PREFILL_CHUNK", npu ? "1024" : "0", true);
-                Os.setenv("TF_VK_PREFILL_MOE_MB", (twoBitExperts || npu) ? "1" : "0", true);
-                Os.setenv("TF_VK_PREFILL_MB", (twoBitExperts || npu) ? "1" : "0", true);
+                Os.setenv("TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
+                Os.setenv("TF_VK_PREFILL_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
             }
             Os.setenv("TF_VK_MTP", draft ? "1" : "0", true);
 
-            if (twoBitExperts && packOn(c)) Os.setenv("TF_VK_Q2_PACK", "1", true);
+            if (effectiveTwoBit && packOn(c)) Os.setenv("TF_VK_Q2_PACK", "1", true);
             else Os.unsetenv("TF_VK_Q2_PACK");
 
-            String[] cEnv = cacheEnv(cacheMbPref(c), extraReserveMb);
+            String[] cEnv = cacheEnv(cacheMbForModel(c, active), extraReserveMb);
             if (cEnv[0] != null) Os.setenv("TF_VK_CACHE_MB", cEnv[0], true);
             else Os.unsetenv("TF_VK_CACHE_MB");
             if (cEnv[1] != null) Os.setenv("TF_VK_CACHE_RESERVE_MB", cEnv[1], true);

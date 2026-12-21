@@ -24,11 +24,14 @@ public class DownloadService extends Service {
 
     static final String ACTION_START = AppInfo.ACTION_DOWNLOAD_START;
     static final String ACTION_PAUSE = AppInfo.ACTION_DOWNLOAD_PAUSE;
+    static final String ACTION_CANCEL = AppInfo.ACTION_DOWNLOAD_PAUSE + ".CANCEL";
+    static final String EXTRA_MODEL_ID = "model_id";
     private static final String CHANNEL = "model_download";
     private static final int NOTIFICATION_ID = 41;
 
     /** Progress listener of the visible activity, or null. */
     static volatile ModelDownloader.Listener ui;
+    private static volatile String activeModelLabel = "";
 
     private WifiManager.WifiLock wifiLock;
     private PowerManager.WakeLock wakeLock;
@@ -36,15 +39,35 @@ public class DownloadService extends Service {
     private long lastNotifyMs;
 
     static void start(Context ctx) {
+        start(ctx, null);
+    }
+
+    static void start(Context ctx, String modelId) {
         Intent i = new Intent(ctx, DownloadService.class).setAction(ACTION_START);
+        if (modelId != null && !modelId.isEmpty()) i.putExtra(EXTRA_MODEL_ID, modelId);
         if (Build.VERSION.SDK_INT >= 26) ctx.startForegroundService(i); else ctx.startService(i);
     }
 
     static void pause(Context ctx) {
         try {
-            ModelDownloader.get(ctx).pause();
+            ModelDownloader cur = ModelDownloader.currentInstance();
+            if (cur != null) cur.pause();
+            else ModelDownloader.get(ctx).pause();
         } catch (Exception ignored) {
         }
+    }
+
+    static void cancel(Context ctx) {
+        try {
+            ModelDownloader cur = ModelDownloader.currentInstance();
+            if (cur != null) cur.cancel();
+            else ModelDownloader.get(ctx).cancel();
+        } catch (Exception ignored) {
+        }
+    }
+
+    static String activeModelId() {
+        return ModelDownloader.activeModelId();
     }
 
     @Override
@@ -71,6 +94,11 @@ public class DownloadService extends Service {
             pause(this);
             return START_NOT_STICKY;
         }
+        if (ACTION_CANCEL.equals(action)) {
+            cancel(this);
+            return START_NOT_STICKY;
+        }
+        String modelId = intent == null ? null : intent.getStringExtra(EXTRA_MODEL_ID);
         Notification n = build("Starting download…", 0, true);
         if (Build.VERSION.SDK_INT >= 29) {
             startForeground(NOTIFICATION_ID, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_DATA_SYNC);
@@ -79,8 +107,18 @@ public class DownloadService extends Service {
         }
         ModelDownloader dl;
         try {
-            dl = ModelDownloader.get(this);
+            if (modelId != null && !modelId.isEmpty()) {
+                ModelCatalog.ModelEntry entry = ModelCatalog.findById(ModelCatalog.loadEntries(this), modelId);
+                if (entry == null) throw new java.io.IOException("Unknown model: " + modelId);
+                activeModelLabel = entry.name;
+                dl = ModelDownloader.forEntry(this, entry);
+            } else {
+                activeModelLabel = "";
+                dl = ModelDownloader.get(this);
+            }
         } catch (Exception e) {
+            ModelDownloader.Listener l = ui;
+            if (l != null) l.onError(e.getMessage() != null ? e.getMessage() : "Download could not start");
             finish("Download could not start: " + e.getMessage());
             return START_NOT_STICKY;
         }
@@ -147,8 +185,10 @@ public class DownloadService extends Service {
         Notification.Builder b = Build.VERSION.SDK_INT >= 26
                 ? new Notification.Builder(this, CHANNEL) : new Notification.Builder(this);
         Intent open = new Intent(this, ChatActivity.class).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP);
+        String title = (activeModelLabel != null && !activeModelLabel.isEmpty())
+                ? activeModelLabel : (AppInfo.APP_NAME + " model");
         b.setSmallIcon(android.R.drawable.stat_sys_download)
-                .setContentTitle(AppInfo.APP_NAME + " model")
+                .setContentTitle(title)
                 .setContentText(text)
                 .setOnlyAlertOnce(true)
                 .setContentIntent(PendingIntent.getActivity(this, 0, open, PendingIntent.FLAG_IMMUTABLE));
@@ -157,6 +197,9 @@ public class DownloadService extends Service {
             Intent p = new Intent(this, DownloadService.class).setAction(ACTION_PAUSE);
             b.addAction(new Notification.Action.Builder(null, "Pause",
                     PendingIntent.getService(this, 1, p, PendingIntent.FLAG_IMMUTABLE)).build());
+            Intent c = new Intent(this, DownloadService.class).setAction(ACTION_CANCEL);
+            b.addAction(new Notification.Action.Builder(null, "Cancel",
+                    PendingIntent.getService(this, 2, c, PendingIntent.FLAG_IMMUTABLE)).build());
         } else {
             b.setSmallIcon(android.R.drawable.stat_sys_download_done).setAutoCancel(true);
         }

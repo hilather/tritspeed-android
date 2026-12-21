@@ -140,6 +140,20 @@ Other apps on your phone can ask your permission to use the model locally. Serve
 **Example:** Turn on Server mode while on the charger to query your phone's model from your laptop.
 **Cost:** Runs a background service with a notification while Server mode is on; best used on the charger.
 
+<!-- id: model_manager; sections: models -->
+## Models and switching
+Download, import, or switch between models installed on your phone. You can keep the full-quality twinplane model, the smaller one-plane phone build (when supported by your engine), or both, and switch anytime without losing your chat text.
+**Where:** Settings → Models, or tap the model name in the chat header.
+**Example:** Download from your local Wi-Fi server or import a local folder, then tap the model name at the top of the chat to switch.
+**Cost:** Switching unloads the old model and keeps each model's saved readings separate; your conversation text stays and any chat without a saved reading for the new model is re-read only when you message it.
+
+<!-- id: one_plane_model; requires: one_plane_pack -->
+## One-plane phone build
+Your engine build supports the compact one-plane phone model (~5.2 GB), which keeps all experts resident in memory for faster replies and uses less storage than the ~13 GB twinplane model.
+**Where:** Settings → Models (shown alongside Twinplane).
+**Example:** Switch to the one-plane build for quick everyday chats and back to twinplane for long, detailed answers.
+**Cost:** Needs about 7 GB free to install; either model alone is a complete install.
+
 <!-- id: model_files_download; sections: model_files, custom_model_url -->
 ## Model files and local downloads
 Verify that your downloaded model files are intact anytime, or point the downloader at a server on your own Wi-Fi instead of Hugging Face. Every file is verified against its cryptographic checksum before use.

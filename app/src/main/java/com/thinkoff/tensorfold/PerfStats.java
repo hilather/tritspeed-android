@@ -272,9 +272,16 @@ final class PerfStats {
         final int generatedTokens;
         final double decodeTps;
         final Float peakTempC;
+        /** Active model short label (e.g. "Twinplane", "One-Plane"), or "" when omitted. */
+        final String modelName;
 
         ReplyStats(int prefillTokens, int prefillMs, boolean prefillNpu,
                    int generatedTokens, double decodeTps, Float peakTempC) {
+            this(prefillTokens, prefillMs, prefillNpu, generatedTokens, decodeTps, peakTempC, "");
+        }
+
+        ReplyStats(int prefillTokens, int prefillMs, boolean prefillNpu,
+                   int generatedTokens, double decodeTps, Float peakTempC, String modelName) {
             this.prefillTokens = prefillTokens < 0 ? -1 : prefillTokens;
             this.prefillMs = prefillTokens < 0 ? 0 : Math.max(0, prefillMs);
             this.prefillNpu = prefillTokens >= 0 && prefillNpu;
@@ -282,6 +289,7 @@ final class PerfStats {
             this.decodeTps = (Double.isFinite(decodeTps) && decodeTps > 0.0) ? decodeTps : 0.0;
             this.peakTempC = (peakTempC != null && Float.isFinite(peakTempC) && peakTempC > -40f && peakTempC < 120f)
                     ? peakTempC : null;
+            this.modelName = modelName == null ? "" : modelName.trim();
         }
 
         double prefillTps() {
@@ -313,6 +321,9 @@ final class PerfStats {
                 if (peakTempC != null) {
                     o.put("peakTempC", Math.round(peakTempC * 10.0) / 10.0);
                 }
+                if (!modelName.isEmpty()) {
+                    o.put("model", modelName);
+                }
                 return o;
             } catch (JSONException e) {
                 return null;
@@ -332,8 +343,9 @@ final class PerfStats {
                 double p = o.optDouble("peakTempC", Double.NaN);
                 if (Double.isFinite(p) && p > -40.0 && p < 120.0) peak = (float) p;
             }
+            String model = o.optString("model", "").trim();
             if (gen <= 0 && (pfTok < MIN_READ_TOKENS || pfMs <= 0)) return null;
-            return new ReplyStats(pfTok, pfMs, pfNpu, gen, decTps, peak);
+            return new ReplyStats(pfTok, pfMs, pfNpu, gen, decTps, peak, model);
         }
     }
 
@@ -376,6 +388,9 @@ final class PerfStats {
         }
         if (s.peakTempC != null) {
             sb.append(String.format(Locale.US, " · peak %.0f °C", s.peakTempC));
+        }
+        if (!s.modelName.isEmpty()) {
+            sb.append(" · ").append(s.modelName);
         }
         return sb.toString();
     }

@@ -94,10 +94,13 @@ public final class HelpCatalogTest {
                 && !hasId(visState, "cool_mode"),
                 "state_save-only caps shows only remembered_docs");
 
-        EngineCaps allOn = EngineCaps.parse("{\"vision\":true,\"state_save\":true,\"read_pace\":true}");
-        check(allOn.vision && allOn.stateSave && allOn.readPace, "EngineCaps.parse parsed all 3 flags");
+        EngineCaps allOn = EngineCaps.parse("{\"vision\":true,\"state_save\":true,\"read_pace\":true,\"one_plane_pack\":true}");
+        check(allOn.vision && allOn.stateSave && allOn.readPace && allOn.onePlanePack, "EngineCaps.parse parsed all 4 flags");
         List<HelpCatalog.Card> visAll = HelpCatalog.filterVisible(all, allOn);
         check(visAll.size() == all.size(), "all cards should be visible when all caps flags are true");
+        check(hasId(visNone, "model_manager"), "model_manager card always visible");
+        check(!hasId(visNone, "one_plane_model") && hasId(visAll, "one_plane_model"),
+                "one_plane_model gated on one_plane_pack capability");
 
         // 4. Search filtering edge cases
         check(HelpCatalog.search(visAll, null).size() == visAll.size(), "null query returns all");
