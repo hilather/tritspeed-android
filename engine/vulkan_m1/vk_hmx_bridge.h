@@ -54,6 +54,24 @@ void *tf_hmx_pack_q4_concat_from_vk(
 void tf_hmx_free_weight(void *ptr);
 
 /*
+ * Allocate a page-aligned rpcmem ION buffer suitable for zero-copy sharing with Vulkan via DMA-BUF.
+ * On success returns mapped pointer and writes DMA-BUF fd into *out_fd (>= 0).
+ * Free with tf_hmx_free_shared_buf() AFTER destroying any Vulkan buffer that imported the fd.
+ */
+void *tf_hmx_alloc_shared_buf(size_t bytes, int *out_fd);
+void tf_hmx_free_shared_buf(void *ptr);
+
+/* Profiling counters for HMX bridge (reset per chunk, read at end of chunk). */
+void tf_hmx_prof_reset(void);
+void tf_hmx_prof_read(
+    uint64_t *cvt_in_ns,
+    uint64_t *rpc_ns,
+    uint64_t *cvt_out_ns,
+    uint32_t *calls,
+    uint32_t *zc_calls
+);
+
+/*
  * Compute C_bf16[M x N_out] = A_bf16[M x K_in] @ W_q4^T on Hexagon v81 HMX.
  * Supports any 1 <= M <= 128, K_in % 512 == 0, N_out % 64 == 0.
  * out_stride_elems: row stride of C_bf16 in uint16 elements (>= N_out).

@@ -7,6 +7,7 @@
 #include <signal.h>
 #include <time.h>
 #include <sched.h>
+#include <unistd.h>
 
 #define MAX_BUFS 4096
 #define MAX_SETS 8192
@@ -24,9 +25,10 @@ typedef struct {
 
 typedef struct {
     VkBuffer buffer;
-    VkDeviceMemory memory; // non-null only for dedicated (> SLAB_BYTES) allocations
+    VkDeviceMemory memory; // non-null only for dedicated (> SLAB_BYTES) or imported external allocations
     void *mapped;
     VkDeviceSize size;
+    uint8_t external_mem;  // 1 if imported external DMA-BUF (caller owns mapped pointer & rpcmem_free)
 } VkBuf;
 
 typedef struct {
@@ -64,6 +66,8 @@ typedef struct {
     uint32_t n_disp;        /* dispatches recorded into cmd since the last begin */
     uint32_t last_pipe;     /* cached bound compute pipeline id (UINT32_MAX = none) */
     int auto_flush_failed;  /* an automatic mid-buffer flush failed: the next submit reports it */
+    int has_dmabuf;         /* 1 if VK_EXT_external_memory_dma_buf + VK_KHR_external_memory_fd enabled */
+    PFN_vkGetMemoryFdPropertiesKHR pfn_get_mem_fd_props;
 } VkCtx;
 
 /* Very long command buffers lose the device on Adreno (VK_ERROR_DEVICE_LOST). When one buffer reaches
@@ -82,7 +86,7 @@ int tf_vk_l0_begin(void *opaque);
 int tf_vk_l0_submit_wait(void *opaque);
 
 static void drop_buf(VkCtx *c, VkBuf *b) {
-    if (b->memory && b->mapped) vkUnmapMemory(c->device, b->memory);
+    if (b->memory && b->mapped && !b->external_mem) vkUnmapMemory(c->device, b->memory);
     if (b->buffer) vkDestroyBuffer(c->device, b->buffer, NULL);
     if (b->memory) vkFreeMemory(c->device, b->memory, NULL);
     memset(b, 0, sizeof(*b));
@@ -202,13 +206,41 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         .queueCount = 1,
         .pQueuePriorities = &prio,
     };
+    const char *dmabuf_exts[3] = {
+        VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,
+        VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME,
+        VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME,
+    };
+    uint32_t enabled_ext_count = 0;
+    {
+        uint32_t ext_cnt = 0;
+        if (vkEnumerateDeviceExtensionProperties(c->phys, NULL, &ext_cnt, NULL) == VK_SUCCESS && ext_cnt > 0) {
+            VkExtensionProperties *exts = (VkExtensionProperties *)malloc(ext_cnt * sizeof(VkExtensionProperties));
+            if (exts && vkEnumerateDeviceExtensionProperties(c->phys, NULL, &ext_cnt, exts) == VK_SUCCESS) {
+                int found = 0;
+                for (uint32_t k = 0; k < 3; ++k) {
+                    for (uint32_t i = 0; i < ext_cnt; ++i) {
+                        if (strcmp(exts[i].extensionName, dmabuf_exts[k]) == 0) { found++; break; }
+                    }
+                }
+                if (found == 3) enabled_ext_count = 3;
+            }
+            free(exts);
+        }
+    }
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
         .pNext = &en11,
         .queueCreateInfoCount = 1,
         .pQueueCreateInfos = &qci,
+        .enabledExtensionCount = enabled_ext_count,
+        .ppEnabledExtensionNames = enabled_ext_count ? dmabuf_exts : NULL,
     };
     CHECK(vkCreateDevice(c->phys, &dci, NULL, &c->device));
+    if (enabled_ext_count == 3) {
+        c->pfn_get_mem_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(c->device, "vkGetMemoryFdPropertiesKHR");
+        if (c->pfn_get_mem_fd_props) c->has_dmabuf = 1;
+    }
     vkGetDeviceQueue(c->device, c->family, 0, &c->queue);
 
     VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MAX_SETS * 8 };
@@ -391,6 +423,97 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
     int32_t id = (int32_t)c->buf_count++;
     c->bufs[id] = b;
     if (out_mapped) *out_mapped = b.mapped;
+    return id;
+}
+
+int32_t tf_vk_l0_alloc_dmabuf(void *opaque, size_t bytes, int dmabuf_fd, void *mapped_ptr) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || !c->has_dmabuf || !c->pfn_get_mem_fd_props || dmabuf_fd < 0 || !mapped_ptr ||
+        c->buf_count >= MAX_BUFS || bytes == 0) {
+        return -1;
+    }
+    VkBuf b = {0};
+    VkExternalMemoryBufferCreateInfo embci = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = &embci,
+        .size = bytes,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    };
+    if (vkCreateBuffer(c->device, &bci, NULL, &b.buffer) != VK_SUCCESS) return -1;
+
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(c->device, b.buffer, &mr);
+
+    VkMemoryFdPropertiesKHR fd_props = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+    };
+    if (c->pfn_get_mem_fd_props(c->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dmabuf_fd, &fd_props) != VK_SUCCESS) {
+        drop_buf(c, &b);
+        return -1;
+    }
+
+    uint32_t valid_bits = mr.memoryTypeBits & fd_props.memoryTypeBits;
+    uint32_t idx = UINT32_MAX;
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+        if ((valid_bits & (1u << i)) &&
+            ((c->mem_props.memoryTypes[i].propertyFlags & (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) {
+            idx = i; break;
+        }
+    }
+    if (idx == UINT32_MAX) {
+        for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+            if ((valid_bits & (1u << i)) &&
+                ((c->mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) != 0)) {
+                idx = i; break;
+            }
+        }
+    }
+    if (idx == UINT32_MAX) {
+        for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+            if (valid_bits & (1u << i)) { idx = i; break; }
+        }
+    }
+    if (idx == UINT32_MAX) { drop_buf(c, &b); return -1; }
+
+    int fd_dup = dup(dmabuf_fd);
+    if (fd_dup < 0) { drop_buf(c, &b); return -1; }
+
+    VkMemoryDedicatedAllocateInfo ded = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .buffer = b.buffer,
+    };
+    VkImportMemoryFdInfoKHR imp = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+        .pNext = &ded,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        .fd = fd_dup,
+    };
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &imp,
+        .allocationSize = mr.size > bytes ? mr.size : bytes,
+        .memoryTypeIndex = idx,
+    };
+    if (vkAllocateMemory(c->device, &mai, NULL, &b.memory) != VK_SUCCESS) {
+        close(fd_dup);
+        drop_buf(c, &b);
+        return -1;
+    }
+    /* vkAllocateMemory took ownership of fd_dup on success. */
+    if (vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS) {
+        drop_buf(c, &b);
+        return -1;
+    }
+    b.mapped = mapped_ptr;
+    b.size = bytes;
+    b.external_mem = 1;
+    int32_t id = (int32_t)c->buf_count++;
+    c->bufs[id] = b;
     return id;
 }
 

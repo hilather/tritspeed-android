@@ -111,6 +111,68 @@ static inline void hmx_mit_interleave_act_32x512_direct(
 }
 
 /*
+ * Zero-copy strided BF16->FP16 + HMX interleave: reads rows [row0 .. row0+31] cols [k0 .. k0+511]
+ * directly from 128B-aligned A_bf16[M x a_stride], converts BF16->FP16 and interleaves (row0, row1)
+ * directly into 16 contiguous 2KB HMX FP16 tiles in VTCM.
+ */
+static inline void hmx_mit_interleave_act_bf16_32x512_direct(
+    uint8_t * restrict vtcm_dst,
+    const uint16_t * restrict a_bf16,
+    uint32_t M,
+    uint32_t a_stride,
+    uint32_t row0,
+    uint32_t k0
+) {
+    const HVX_Vector vzero = Q6_V_vzero();
+    for (uint32_t r1 = 0; r1 < 16U; r1++) {
+        uint32_t ra = row0 + 2U * r1;
+        uint32_t rb = ra + 1U;
+        const HVX_Vector * restrict pv0 = (ra < M) ? (const HVX_Vector *)(a_bf16 + (size_t)ra * a_stride + k0) : NULL;
+        const HVX_Vector * restrict pv1 = (rb < M) ? (const HVX_Vector *)(a_bf16 + (size_t)rb * a_stride + k0) : NULL;
+        if (pv0 && pv1) {
+            for (uint32_t cv = 0; cv < 8U; cv++) {
+                HVX_VectorPair p0 = Q6_W_vshuff_VVR(pv0[cv], vzero, -2);
+                HVX_VectorPair p1 = Q6_W_vshuff_VVR(pv1[cv], vzero, -2);
+#if __HVX_ARCH__ >= 81
+                HVX_Vector q0_lo = Q6_Vqf32_equals_Vsf(Q6_V_lo_W(p0));
+                HVX_Vector q0_hi = Q6_Vqf32_equals_Vsf(Q6_V_hi_W(p0));
+                HVX_Vector q1_lo = Q6_Vqf32_equals_Vsf(Q6_V_lo_W(p1));
+                HVX_Vector q1_hi = Q6_Vqf32_equals_Vsf(Q6_V_hi_W(p1));
+#else
+                HVX_Vector q0_lo = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(p0), vzero);
+                HVX_Vector q0_hi = Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(p0), vzero);
+                HVX_Vector q1_lo = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(p1), vzero);
+                HVX_Vector q1_hi = Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(p1), vzero);
+#endif
+                ((HVX_Vector *)(vtcm_dst + (size_t)(2U * cv + 0U) * HMX_FP16_TILE_SIZE))[r1] =
+                    Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1_lo, q0_lo));
+                ((HVX_Vector *)(vtcm_dst + (size_t)(2U * cv + 1U) * HMX_FP16_TILE_SIZE))[r1] =
+                    Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1_hi, q0_hi));
+            }
+        } else if (pv0) {
+            for (uint32_t cv = 0; cv < 8U; cv++) {
+                HVX_VectorPair p0 = Q6_W_vshuff_VVR(pv0[cv], vzero, -2);
+#if __HVX_ARCH__ >= 81
+                HVX_Vector q0_lo = Q6_Vqf32_equals_Vsf(Q6_V_lo_W(p0));
+                HVX_Vector q0_hi = Q6_Vqf32_equals_Vsf(Q6_V_hi_W(p0));
+#else
+                HVX_Vector q0_lo = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(p0), vzero);
+                HVX_Vector q0_hi = Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(p0), vzero);
+#endif
+                ((HVX_Vector *)(vtcm_dst + (size_t)(2U * cv + 0U) * HMX_FP16_TILE_SIZE))[r1] =
+                    Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(vzero, q0_lo));
+                ((HVX_Vector *)(vtcm_dst + (size_t)(2U * cv + 1U) * HMX_FP16_TILE_SIZE))[r1] =
+                    Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(vzero, q0_hi));
+            }
+        } else {
+            for (uint32_t cv = 0; cv < 16U; cv++) {
+                ((HVX_Vector *)(vtcm_dst + (size_t)cv * HMX_FP16_TILE_SIZE))[r1] = vzero;
+            }
+        }
+    }
+}
+
+/*
  * Hardware-pipelined deep HMX matmul: [32 x 32*n_k_tiles] @ [32*n_k_tiles x 32] -> [32 x 32].
  * Explicitly clears accumulator via mxclracc.hf, then streams up to 32 K-tiles (64 KB) per HMX packet.
  */
@@ -192,6 +254,54 @@ static inline void hmx_mit_deinterleave_store_32x64_strided(
         uint32_t r1 = full_pairs;
         HVX_VectorPair vp = Q6_W_vdeal_VVR(t1[r1], t0[r1], -2);
         vd[(size_t)(2U * r1) * stride_v] = Q6_V_lo_W(vp);
+    }
+}
+
+/*
+ * Fused de-interleave + FP16->RNE-BF16 + strided store directly into C_bf16[nrows x c_stride].
+ * Uses Q6_Wsf_vmpy_VhfVhf(t, 1.0) to simultaneously convert FP16->FP32 and separate even (row0)
+ * and odd (row1) halfwords, then rounds FP32->BF16 (IEEE round-to-nearest-even) and packs via vpacko.
+ */
+static inline void hmx_mit_deinterleave_store_bf16_32x64_strided(
+    uint16_t * restrict dst_c_bf16,
+    const uint8_t * restrict vtcm_out0,
+    const uint8_t * restrict vtcm_out1,
+    uint32_t c_stride,
+    uint32_t nrows
+) {
+    HVX_Vector * restrict vd = (HVX_Vector *)dst_c_bf16;
+    const HVX_Vector * restrict t0 = (const HVX_Vector *)vtcm_out0;
+    const HVX_Vector * restrict t1 = (const HVX_Vector *)vtcm_out1;
+    const HVX_Vector vone = Q6_Vh_vsplat_R(0x3C00);
+    const HVX_Vector v7fff = Q6_V_vsplat_R(0x00007FFF);
+    const HVX_Vector v1 = Q6_V_vsplat_R(0x00000001);
+    uint32_t stride_v = c_stride >> 6;
+    uint32_t full_pairs = nrows >> 1;
+    for (uint32_t r1 = 0; r1 < full_pairs; r1++) {
+        HVX_VectorPair p0 = Q6_Wsf_vmpy_VhfVhf(t0[r1], vone);
+        HVX_VectorPair p1 = Q6_Wsf_vmpy_VhfVhf(t1[r1], vone);
+
+        HVX_Vector r0_lo = Q6_V_lo_W(p0);
+        HVX_Vector r0_hi = Q6_V_lo_W(p1);
+        r0_lo = Q6_Vw_vadd_VwVw(r0_lo, Q6_Vw_vadd_VwVw(v7fff, Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(r0_lo, 16), v1)));
+        r0_hi = Q6_Vw_vadd_VwVw(r0_hi, Q6_Vw_vadd_VwVw(v7fff, Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(r0_hi, 16), v1)));
+        vd[(size_t)(2U * r1 + 0U) * stride_v] = Q6_Vh_vpacko_VwVw(r0_hi, r0_lo);
+
+        HVX_Vector r1_lo = Q6_V_hi_W(p0);
+        HVX_Vector r1_hi = Q6_V_hi_W(p1);
+        r1_lo = Q6_Vw_vadd_VwVw(r1_lo, Q6_Vw_vadd_VwVw(v7fff, Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(r1_lo, 16), v1)));
+        r1_hi = Q6_Vw_vadd_VwVw(r1_hi, Q6_Vw_vadd_VwVw(v7fff, Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(r1_hi, 16), v1)));
+        vd[(size_t)(2U * r1 + 1U) * stride_v] = Q6_Vh_vpacko_VwVw(r1_hi, r1_lo);
+    }
+    if (nrows & 1U) {
+        uint32_t r1 = full_pairs;
+        HVX_VectorPair p0 = Q6_Wsf_vmpy_VhfVhf(t0[r1], vone);
+        HVX_VectorPair p1 = Q6_Wsf_vmpy_VhfVhf(t1[r1], vone);
+        HVX_Vector r0_lo = Q6_V_lo_W(p0);
+        HVX_Vector r0_hi = Q6_V_lo_W(p1);
+        r0_lo = Q6_Vw_vadd_VwVw(r0_lo, Q6_Vw_vadd_VwVw(v7fff, Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(r0_lo, 16), v1)));
+        r0_hi = Q6_Vw_vadd_VwVw(r0_hi, Q6_Vw_vadd_VwVw(v7fff, Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(r0_hi, 16), v1)));
+        vd[(size_t)(2U * r1) * stride_v] = Q6_Vh_vpacko_VwVw(r0_hi, r0_lo);
     }
 }
 

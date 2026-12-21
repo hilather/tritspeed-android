@@ -24,6 +24,16 @@ void *tf_hmx_pack_q4_concat_from_vk(const uint8_t *const *w, const uint16_t *con
     return NULL;
 }
 void tf_hmx_free_weight(void *p) { (void)p; }
+void *tf_hmx_alloc_shared_buf(size_t bytes, int *out_fd) { (void)bytes; if (out_fd) *out_fd = -1; return NULL; }
+void tf_hmx_free_shared_buf(void *p) { (void)p; }
+void tf_hmx_prof_reset(void) {}
+void tf_hmx_prof_read(uint64_t *ci, uint64_t *r, uint64_t *co, uint32_t *c, uint32_t *zc) {
+    if (ci) *ci = 0;
+    if (r)  *r  = 0;
+    if (co) *co = 0;
+    if (c)  *c  = 0;
+    if (zc) *zc = 0;
+}
 int tf_hmx_gemm_q4_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t *c, uint32_t cs, uint32_t co, uint32_t m, uint32_t k, uint32_t n) {
     (void)a; (void)as; (void)b; (void)c; (void)cs; (void)co; (void)m; (void)k; (void)n;
     return -1;
@@ -33,6 +43,8 @@ int tf_hmx_gemm_q4_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t 
 
 #include <dlfcn.h>
 #include <pthread.h>
+#include <stdatomic.h>
+#include <time.h>
 #if defined(__aarch64__)
 #include <arm_neon.h>
 #endif
@@ -74,6 +86,7 @@ typedef void (*fn_rpcmem_init)(void);
 typedef void (*fn_rpcmem_deinit)(void);
 typedef void *(*fn_rpcmem_alloc)(int heapid, uint32_t flags, int size);
 typedef void (*fn_rpcmem_free)(void *po);
+typedef int (*fn_rpcmem_to_fd)(void *po);
 
 static void *g_dl = NULL;
 static fn_remote_session_control p_session_control = NULL;
@@ -84,16 +97,72 @@ static fn_rpcmem_init p_rpcmem_init = NULL;
 static fn_rpcmem_deinit p_rpcmem_deinit = NULL;
 static fn_rpcmem_alloc p_rpcmem_alloc = NULL;
 static fn_rpcmem_free p_rpcmem_free = NULL;
+static fn_rpcmem_to_fd p_rpcmem_to_fd = NULL;
 
 static remote_handle g_h = (remote_handle)-1;
 static int g_ready = 0;
 
-/* Persistent ION scratch buffers for A_fp16 (up to 512*4096*2 = 4 MB) and C_fp16 (up to 512*8192*2 = 8 MB) */
+/* Persistent ION scratch buffers for fallback A (up to 512*4096*2 = 4 MB) and C (up to 512*12288*2 = 12 MB) */
 static uint16_t *g_a_buf = NULL;
 static size_t g_a_cap = 0;
 static uint16_t *g_c_buf = NULL;
 static size_t g_c_cap = 0;
 static uint32_t g_max_m = 512u;
+
+/* Runtime switches for BF16 DSP conversion, zero-copy DMA-BUF, and multi-threaded CPU conversion/copy */
+static int g_dsp_bf16_ok = 1;
+static int g_want_zerocopy = 1;
+static int g_zc_uncached = 0;
+static int g_cvt_threads = 4;
+
+/* Registered zero-copy DMA-BUF rpcmem ranges shared with Vulkan */
+#define MAX_ZC_BUFS 16
+typedef struct {
+    uintptr_t base;
+    size_t size;
+} zc_buf_rec_t;
+static zc_buf_rec_t g_zc_bufs[MAX_ZC_BUFS];
+static int g_n_zc_bufs = 0;
+
+/* Per-chunk profiling counters */
+static uint64_t g_prof_cvt_in_ns = 0;
+static uint64_t g_prof_rpc_ns = 0;
+static uint64_t g_prof_cvt_out_ns = 0;
+static uint32_t g_prof_calls = 0;
+static uint32_t g_prof_zc_calls = 0;
+
+static inline uint64_t hmx_now_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+
+void tf_hmx_prof_reset(void) {
+    g_prof_cvt_in_ns = 0;
+    g_prof_rpc_ns = 0;
+    g_prof_cvt_out_ns = 0;
+    g_prof_calls = 0;
+    g_prof_zc_calls = 0;
+}
+
+void tf_hmx_prof_read(uint64_t *ci, uint64_t *r, uint64_t *co, uint32_t *c, uint32_t *zc) {
+    if (ci) *ci = g_prof_cvt_in_ns;
+    if (r)  *r  = g_prof_rpc_ns;
+    if (co) *co = g_prof_cvt_out_ns;
+    if (c)  *c  = g_prof_calls;
+    if (zc) *zc = g_prof_zc_calls;
+}
+
+static int is_zc_range(const void *ptr, size_t bytes) {
+    uintptr_t p = (uintptr_t)ptr;
+    for (int i = 0; i < g_n_zc_bufs; i++) {
+        uintptr_t b = g_zc_bufs[i].base;
+        if (b && p >= b && (p - b) <= g_zc_bufs[i].size && bytes <= g_zc_bufs[i].size - (p - b)) {
+            return 1;
+        }
+    }
+    return 0;
+}
 
 /*
  * Diagnostic controls (zero runtime cost when unset):
@@ -510,6 +579,18 @@ int tf_hmx_init(void) {
     p_rpcmem_deinit   = (fn_rpcmem_deinit)dlsym(g_dl, "rpcmem_deinit");
     p_rpcmem_alloc    = (fn_rpcmem_alloc)dlsym(g_dl, "rpcmem_alloc");
     p_rpcmem_free     = (fn_rpcmem_free)dlsym(g_dl, "rpcmem_free");
+    p_rpcmem_to_fd    = (fn_rpcmem_to_fd)dlsym(g_dl, "rpcmem_to_fd");
+
+    const char *ed = getenv("TF_VK_HMX_DSP_BF16");
+    g_dsp_bf16_ok = !(ed && ed[0] == '0');
+    const char *ez = getenv("TF_VK_HMX_ZEROCOPY");
+    g_want_zerocopy = !(ez && ez[0] == '0');
+    const char *eu = getenv("TF_VK_HMX_ZC_UNCACHED");
+    g_zc_uncached = (eu && eu[0] == '1') ? 1 : 0;
+    const char *et = getenv("TF_VK_HMX_CVT_THREADS");
+    g_cvt_threads = (et && et[0]) ? atoi(et) : 4;
+    if (g_cvt_threads < 1) g_cvt_threads = 1;
+    if (g_cvt_threads > 8) g_cvt_threads = 8;
 
     if (!p_session_control || !p_handle_open || !p_handle_invoke || !p_handle_close ||
         !p_rpcmem_init || !p_rpcmem_alloc || !p_rpcmem_free) {
@@ -591,13 +672,17 @@ int tf_hmx_init(void) {
     }
 
     g_ready = 1;
-    fprintf(stderr, "VK_HMX_READY lock_api=%u max_m=%u (Hexagon v81 CDSP Q4->FP16 HMX active)\n", lock_api, g_max_m);
+    fprintf(stderr, "VK_HMX_READY lock_api=%u max_m=%u dsp_bf16=%d zerocopy=%d cvt_threads=%d (Hexagon v81 CDSP Q4->FP16 HMX active)\n",
+            lock_api, g_max_m, g_dsp_bf16_ok, (g_want_zerocopy && p_rpcmem_to_fd != NULL) ? 1 : 0, g_cvt_threads);
     return 0;
 }
 
 int tf_hmx_ready(void) { return g_ready; }
 
+static void cvt_pool_stop(void);
+
 void tf_hmx_shutdown(void) {
+    cvt_pool_stop();
     if (g_h != (remote_handle)-1 && p_handle_invoke && p_handle_close) {
         (void)p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 2, 0, 0, 0, 0), NULL);
         p_handle_close(g_h);
@@ -610,11 +695,47 @@ void tf_hmx_shutdown(void) {
         free(g_wrecs[i].orig_bi_bf16);
     }
     g_nwrecs = 0;
+    g_n_zc_bufs = 0;
     g_pack_layer = 0;
     g_pack_kv_seen = 0;
     g_call_seq = 0;
     g_a_cap = g_c_cap = 0;
     g_ready = 0;
+}
+
+void *tf_hmx_alloc_shared_buf(size_t bytes, int *out_fd) {
+    if (out_fd) *out_fd = -1;
+    if (!g_ready || !g_want_zerocopy || !p_rpcmem_alloc || !p_rpcmem_to_fd || bytes == 0) return NULL;
+    if (g_n_zc_bufs >= MAX_ZC_BUFS) return NULL;
+    size_t aligned = (bytes + 4095u) & ~(size_t)4095u;
+    if (aligned > 0x7FFFFFFFu) return NULL;
+    uint32_t flags = g_zc_uncached ? 0u : RPCMEM_DEFAULT_FLAGS;
+    void *p = p_rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, flags | RPCMEM_TRY_MAP_STATIC, (int)aligned);
+    if (!p) p = p_rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, flags, (int)aligned);
+    if (!p) return NULL;
+    int fd = p_rpcmem_to_fd(p);
+    if (fd < 0) {
+        p_rpcmem_free(p);
+        return NULL;
+    }
+    g_zc_bufs[g_n_zc_bufs].base = (uintptr_t)p;
+    g_zc_bufs[g_n_zc_bufs].size = aligned;
+    g_n_zc_bufs++;
+    if (out_fd) *out_fd = fd;
+    return p;
+}
+
+void tf_hmx_free_shared_buf(void *ptr) {
+    if (!ptr) return;
+    uintptr_t p = (uintptr_t)ptr;
+    for (int i = 0; i < g_n_zc_bufs; i++) {
+        if (g_zc_bufs[i].base == p) {
+            g_zc_bufs[i] = g_zc_bufs[g_n_zc_bufs - 1];
+            g_n_zc_bufs--;
+            break;
+        }
+    }
+    if (p_rpcmem_free) p_rpcmem_free(ptr);
 }
 
 static void pack_q4_tiles_into(
@@ -887,6 +1008,165 @@ static void convert_fp16_to_bf16_row(uint16_t * __restrict dst, const uint16_t *
     for (; i < n; i++) dst[i] = fp16_to_bf16(src[i]);
 }
 
+/* ---- Persistent CPU worker pool for multi-threaded BF16<->FP16 conversion / strided row copy ---- */
+enum {
+    CVT_OP_NONE = 0,
+    CVT_OP_BF16_TO_FP16 = 1,
+    CVT_OP_FP16_TO_BF16 = 2,
+    CVT_OP_COPY_U16 = 3,
+    CVT_OP_QUIT = 4
+};
+
+#define MAX_CVT_WORKERS 7
+typedef struct {
+    pthread_mutex_t mu;
+    pthread_cond_t cv_go;
+    pthread_cond_t cv_done;
+    pthread_t th[MAX_CVT_WORKERS];
+    int n_workers;
+    int started;
+    uint64_t seq;
+    int done_cnt;
+    int op;
+    uint16_t *dst;
+    const uint16_t *src;
+    uint32_t dst_stride;
+    uint32_t src_stride;
+    uint32_t rows;
+    uint32_t cols;
+} cvt_pool_t;
+
+static cvt_pool_t g_cvt_pool;
+
+static void cvt_run_slice(int op, uint16_t *dst, const uint16_t *src, uint32_t dst_stride, uint32_t src_stride, uint32_t r0, uint32_t r1, uint32_t cols) {
+    if (op == CVT_OP_BF16_TO_FP16) {
+        for (uint32_t r = r0; r < r1; r++) {
+            convert_bf16_to_fp16_row(dst + (size_t)r * dst_stride, src + (size_t)r * src_stride, cols);
+        }
+    } else if (op == CVT_OP_FP16_TO_BF16) {
+        for (uint32_t r = r0; r < r1; r++) {
+            convert_fp16_to_bf16_row(dst + (size_t)r * dst_stride, src + (size_t)r * src_stride, cols);
+        }
+    } else if (op == CVT_OP_COPY_U16) {
+        if (dst_stride == cols && src_stride == cols) {
+            memcpy(dst + (size_t)r0 * cols, src + (size_t)r0 * cols, (size_t)(r1 - r0) * cols * 2u);
+        } else {
+            size_t row_bytes = (size_t)cols * 2u;
+            for (uint32_t r = r0; r < r1; r++) {
+                memcpy(dst + (size_t)r * dst_stride, src + (size_t)r * src_stride, row_bytes);
+            }
+        }
+    }
+}
+
+static void *cvt_worker_main(void *arg) {
+    int wid = (int)(intptr_t)arg;
+    uint64_t last_seq = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_cvt_pool.mu);
+        while (g_cvt_pool.seq == last_seq) {
+            pthread_cond_wait(&g_cvt_pool.cv_go, &g_cvt_pool.mu);
+        }
+        last_seq = g_cvt_pool.seq;
+        int op = g_cvt_pool.op;
+        int n_total = g_cvt_pool.n_workers + 1;
+        uint16_t *dst = g_cvt_pool.dst;
+        const uint16_t *src = g_cvt_pool.src;
+        uint32_t ds = g_cvt_pool.dst_stride;
+        uint32_t ss = g_cvt_pool.src_stride;
+        uint32_t rows = g_cvt_pool.rows;
+        uint32_t cols = g_cvt_pool.cols;
+        pthread_mutex_unlock(&g_cvt_pool.mu);
+
+        if (op == CVT_OP_QUIT) break;
+
+        uint32_t tid = (uint32_t)(wid + 1);
+        uint32_t r0 = (uint32_t)(((uint64_t)rows * tid) / (uint64_t)n_total);
+        uint32_t r1 = (uint32_t)(((uint64_t)rows * (tid + 1u)) / (uint64_t)n_total);
+        if (r0 < r1) cvt_run_slice(op, dst, src, ds, ss, r0, r1, cols);
+
+        pthread_mutex_lock(&g_cvt_pool.mu);
+        g_cvt_pool.done_cnt++;
+        if (g_cvt_pool.done_cnt == g_cvt_pool.n_workers) {
+            pthread_cond_signal(&g_cvt_pool.cv_done);
+        }
+        pthread_mutex_unlock(&g_cvt_pool.mu);
+    }
+    return NULL;
+}
+
+static void cvt_pool_ensure(void) {
+    if (g_cvt_pool.started || g_cvt_threads <= 1) return;
+    int nw = g_cvt_threads - 1;
+    if (nw > MAX_CVT_WORKERS) nw = MAX_CVT_WORKERS;
+    memset(&g_cvt_pool, 0, sizeof(g_cvt_pool));
+    pthread_mutex_init(&g_cvt_pool.mu, NULL);
+    pthread_cond_init(&g_cvt_pool.cv_go, NULL);
+    pthread_cond_init(&g_cvt_pool.cv_done, NULL);
+    for (int i = 0; i < nw; i++) {
+        if (pthread_create(&g_cvt_pool.th[i], NULL, cvt_worker_main, (void *)(intptr_t)i) != 0) break;
+        g_cvt_pool.n_workers++;
+    }
+    g_cvt_pool.started = 1;
+}
+
+static void cvt_pool_stop(void) {
+    if (!g_cvt_pool.started) return;
+    if (g_cvt_pool.n_workers > 0) {
+        pthread_mutex_lock(&g_cvt_pool.mu);
+        g_cvt_pool.op = CVT_OP_QUIT;
+        g_cvt_pool.seq++;
+        pthread_cond_broadcast(&g_cvt_pool.cv_go);
+        pthread_mutex_unlock(&g_cvt_pool.mu);
+        for (int i = 0; i < g_cvt_pool.n_workers; i++) {
+            pthread_join(g_cvt_pool.th[i], NULL);
+        }
+    }
+    pthread_cond_destroy(&g_cvt_pool.cv_done);
+    pthread_cond_destroy(&g_cvt_pool.cv_go);
+    pthread_mutex_destroy(&g_cvt_pool.mu);
+    memset(&g_cvt_pool, 0, sizeof(g_cvt_pool));
+}
+
+static void cvt_dispatch(int op, uint16_t *dst, const uint16_t *src, uint32_t dst_stride, uint32_t src_stride, uint32_t rows, uint32_t cols) {
+    if (g_cvt_threads <= 1 || rows < 16u || (size_t)rows * cols < 32768u) {
+        cvt_run_slice(op, dst, src, dst_stride, src_stride, 0, rows, cols);
+        return;
+    }
+    cvt_pool_ensure();
+    if (g_cvt_pool.n_workers <= 0) {
+        cvt_run_slice(op, dst, src, dst_stride, src_stride, 0, rows, cols);
+        return;
+    }
+    int n_total = g_cvt_pool.n_workers + 1;
+    pthread_mutex_lock(&g_cvt_pool.mu);
+    g_cvt_pool.op = op;
+    g_cvt_pool.dst = dst;
+    g_cvt_pool.src = src;
+    g_cvt_pool.dst_stride = dst_stride;
+    g_cvt_pool.src_stride = src_stride;
+    g_cvt_pool.rows = rows;
+    g_cvt_pool.cols = cols;
+    g_cvt_pool.done_cnt = 0;
+    g_cvt_pool.seq++;
+    pthread_cond_broadcast(&g_cvt_pool.cv_go);
+    pthread_mutex_unlock(&g_cvt_pool.mu);
+
+    uint32_t r1 = (uint32_t)((uint64_t)rows / (uint64_t)n_total);
+    if (r1 > 0) cvt_run_slice(op, dst, src, dst_stride, src_stride, 0, r1, cols);
+
+    pthread_mutex_lock(&g_cvt_pool.mu);
+    while (g_cvt_pool.done_cnt < g_cvt_pool.n_workers) {
+        pthread_cond_wait(&g_cvt_pool.cv_done, &g_cvt_pool.mu);
+    }
+    pthread_mutex_unlock(&g_cvt_pool.mu);
+}
+
+static int is_method_unsupported_rc(int rc) {
+    uint32_t u = (uint32_t)rc;
+    return (u == 0x5u || u == 0x14u || u == 0x80000405u || u == 0x80000005u || u == 0x80000414u);
+}
+
 int tf_hmx_gemm_q4_bf16(
     const uint16_t *A_bf16,
     uint32_t a_row_stride_elems,
@@ -915,7 +1195,7 @@ int tf_hmx_gemm_q4_bf16(
     size_t a_len = (size_t)M * (size_t)K;
     size_t c_len = (size_t)M * (size_t)N;
     size_t q4_bytes = tf_hmx_q4_bytes(N, K);
-    if (a_len > g_a_cap || c_len > g_c_cap || q4_bytes == 0) return -3;
+    if (q4_bytes == 0) return -3;
 
     if (g_cpu_ref_mode) {
         hmx_wrec_t *rec = find_wrec(B_q4_rpcmem);
@@ -927,9 +1207,106 @@ int tf_hmx_gemm_q4_bf16(
         }
     }
 
-    for (uint32_t r = 0; r < M; r++) {
-        convert_bf16_to_fp16_row(g_a_buf + (size_t)r * K, A_bf16 + (size_t)r * a_row_stride_elems, K);
+    /* Path A: True zero-copy DSP BF16 directly on DMA-BUF Vulkan/rpcmem buffers (zero CPU copy, zero CPU cvt). */
+    if (g_dsp_bf16_ok && g_want_zerocopy && !g_audit_mode &&
+        (a_row_stride_elems & 63u) == 0 && (c_row_stride_elems & 63u) == 0 && (c_col_offset & 63u) == 0) {
+        size_t a_span = (size_t)(M - 1u) * (size_t)a_row_stride_elems + (size_t)K;
+        size_t c_span = (size_t)(M - 1u) * (size_t)c_row_stride_elems + (size_t)c_col_offset + (size_t)N;
+        if (is_zc_range(A_bf16, a_span * 2u) && is_zc_range(C_bf16, c_span * 2u)) {
+            uint32_t primIn[9];
+            primIn[0] = (uint32_t)a_span;
+            primIn[1] = (uint32_t)q4_bytes;
+            primIn[2] = (uint32_t)c_span;
+            primIn[3] = M;
+            primIn[4] = K;
+            primIn[5] = N;
+            primIn[6] = a_row_stride_elems;
+            primIn[7] = c_row_stride_elems;
+            primIn[8] = c_col_offset;
+
+            remote_arg pra[4];
+            memset(pra, 0, sizeof(pra));
+            pra[0].buf.pv = primIn;
+            pra[0].buf.nLen = sizeof(primIn);
+            pra[1].buf.pv = (void *)A_bf16;
+            pra[1].buf.nLen = a_span * 2u;
+            pra[2].buf.pv = (void *)B_q4_rpcmem;
+            pra[2].buf.nLen = q4_bytes;
+            pra[3].buf.pv = (void *)C_bf16;
+            pra[3].buf.nLen = c_span * 2u;
+
+            uint64_t t0 = hmx_now_ns();
+            int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 3, 3, 1, 0, 0), pra);
+            uint64_t t1 = hmx_now_ns();
+            if (rc == 0) {
+                g_prof_rpc_ns += (t1 - t0);
+                g_prof_calls++;
+                g_prof_zc_calls++;
+                return 0;
+            }
+            if (is_method_unsupported_rc(rc)) {
+                fprintf(stderr, "VK_HMX: DSP skeleton lacks gemm_q4_bf16 (rc=0x%x); falling back to FP16 RPC + %dT CPU cvt\n", rc, g_cvt_threads);
+                g_dsp_bf16_ok = 0;
+            } else {
+                fprintf(stderr, "VK_HMX: zero-copy DMA-BUF invoke rc=0x%x; falling back to staged ION scratch\n", rc);
+                g_want_zerocopy = 0;
+            }
+        }
     }
+
+    if (a_len > g_a_cap || c_len > g_c_cap) return -3;
+
+    /* Path B: Staged ION scratch with DSP HVX BF16<->FP16 (4T CPU memcpy, zero CPU float conversion). */
+    if (g_dsp_bf16_ok && !g_audit_mode) {
+        uint64_t t0 = hmx_now_ns();
+        cvt_dispatch(CVT_OP_COPY_U16, g_a_buf, A_bf16, K, a_row_stride_elems, M, K);
+        uint64_t t1 = hmx_now_ns();
+
+        uint32_t primIn[9];
+        primIn[0] = (uint32_t)a_len;
+        primIn[1] = (uint32_t)q4_bytes;
+        primIn[2] = (uint32_t)c_len;
+        primIn[3] = M;
+        primIn[4] = K;
+        primIn[5] = N;
+        primIn[6] = K;
+        primIn[7] = N;
+        primIn[8] = 0u;
+
+        remote_arg pra[4];
+        memset(pra, 0, sizeof(pra));
+        pra[0].buf.pv = primIn;
+        pra[0].buf.nLen = sizeof(primIn);
+        pra[1].buf.pv = g_a_buf;
+        pra[1].buf.nLen = a_len * 2u;
+        pra[2].buf.pv = (void *)B_q4_rpcmem;
+        pra[2].buf.nLen = q4_bytes;
+        pra[3].buf.pv = g_c_buf;
+        pra[3].buf.nLen = c_len * 2u;
+
+        int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 3, 3, 1, 0, 0), pra);
+        uint64_t t2 = hmx_now_ns();
+        if (rc == 0) {
+            cvt_dispatch(CVT_OP_COPY_U16, C_bf16 + c_col_offset, g_c_buf, c_row_stride_elems, N, M, N);
+            uint64_t t3 = hmx_now_ns();
+            g_prof_cvt_in_ns += (t1 - t0);
+            g_prof_rpc_ns += (t2 - t1);
+            g_prof_cvt_out_ns += (t3 - t2);
+            g_prof_calls++;
+            return 0;
+        }
+        if (is_method_unsupported_rc(rc)) {
+            fprintf(stderr, "VK_HMX: DSP skeleton lacks gemm_q4_bf16 (rc=0x%x); falling back to FP16 RPC + %dT CPU cvt\n", rc, g_cvt_threads);
+            g_dsp_bf16_ok = 0;
+        } else {
+            return rc;
+        }
+    }
+
+    /* Path C: Legacy FP16 RPC (method 1) with multi-threaded CPU NEON BF16<->FP16 conversion. */
+    uint64_t t0 = hmx_now_ns();
+    cvt_dispatch(CVT_OP_BF16_TO_FP16, g_a_buf, A_bf16, K, a_row_stride_elems, M, K);
+    uint64_t t1 = hmx_now_ns();
 
     uint32_t primIn[6];
     primIn[0] = (uint32_t)a_len;
@@ -951,6 +1328,7 @@ int tf_hmx_gemm_q4_bf16(
     pra[3].buf.nLen = c_len * 2u;
 
     int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 1, 3, 1, 0, 0), pra);
+    uint64_t t2 = hmx_now_ns();
     if (rc != 0) {
         /* Auto-fallback to M<=128 if an older DSP skel (M<=128 limit) returned AEE_EBADPARM. */
         if (M > 128u && ((uint32_t)rc == 0x6u || (uint32_t)rc == 0x80000406u || (uint32_t)rc == 0x80000006u)) {
@@ -969,9 +1347,12 @@ int tf_hmx_gemm_q4_bf16(
         audit_hmx_call(seq, rec, A_bf16, a_row_stride_elems, (const uint8_t *)B_q4_rpcmem, g_c_buf, M, K, N);
     }
 
-    for (uint32_t r = 0; r < M; r++) {
-        convert_fp16_to_bf16_row(C_bf16 + (size_t)r * c_row_stride_elems + c_col_offset, g_c_buf + (size_t)r * N, N);
-    }
+    cvt_dispatch(CVT_OP_FP16_TO_BF16, C_bf16 + c_col_offset, g_c_buf, c_row_stride_elems, N, M, N);
+    uint64_t t3 = hmx_now_ns();
+    g_prof_cvt_in_ns += (t1 - t0);
+    g_prof_rpc_ns += (t2 - t1);
+    g_prof_cvt_out_ns += (t3 - t2);
+    g_prof_calls++;
     return 0;
 }
 

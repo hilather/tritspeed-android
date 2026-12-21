@@ -24,6 +24,23 @@ interface hmx_prefill {
 
     /* Release persistent VTCM context. */
     AEEResult close_session();
+
+    /*
+     * Compute C_bf16[M x N] = A_bf16[M x K] * dequant_q4(B_q4) on Hexagon v81 HMX
+     * with BF16->FP16 input conversion and FP16->BF16 output conversion in HVX.
+     * Supports strided BF16 input/output (a_stride, c_stride, c_col_off multiples of 64).
+     */
+    AEEResult gemm_q4_bf16(
+        in sequence<unsigned short> A_bf16,
+        in sequence<octet> B_q4,
+        rout sequence<unsigned short> C_bf16,
+        in long M,
+        in long K,
+        in long N,
+        in long a_stride,
+        in long c_stride,
+        in long c_col_off
+    );
 };
 
 #endif

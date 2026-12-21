@@ -94,6 +94,7 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_open(pipes: [*]const TfVkSpv, pipe_count: u32) ?*anyopaque;
     pub extern "c" fn tf_vk_l0_close(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
+    pub extern "c" fn tf_vk_l0_alloc_dmabuf(ctx: *anyopaque, bytes: usize, dmabuf_fd: c_int, mapped_ptr: *anyopaque) i32;
     pub extern "c" fn tf_vk_l0_make_set(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, count: u32) i32;
     pub extern "c" fn tf_vk_l0_make_set_ranged(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, offsets: [*]const u64, ranges: [*]const u64, count: u32) i32;
     pub extern "c" fn tf_vk_l0_begin(ctx: *anyopaque) c_int;
@@ -118,6 +119,10 @@ const c = struct {
     pub extern "c" fn tf_hmx_pack_q4_from_vk(w_q4: [*]const u8, sc_bf16: [*]const u16, bi_bf16: [*]const u16, n_out: u32, k_in: u32) ?*anyopaque;
     pub extern "c" fn tf_hmx_pack_q4_concat_from_vk(w_q4s: [*]const [*]const u8, sc_bf16s: [*]const [*]const u16, bi_bf16s: [*]const [*]const u16, ns: [*]const u32, count: u32, k_in: u32) ?*anyopaque;
     pub extern "c" fn tf_hmx_free_weight(ptr: ?*anyopaque) void;
+    pub extern "c" fn tf_hmx_alloc_shared_buf(bytes: usize, out_fd: *c_int) ?*anyopaque;
+    pub extern "c" fn tf_hmx_free_shared_buf(ptr: ?*anyopaque) void;
+    pub extern "c" fn tf_hmx_prof_reset() void;
+    pub extern "c" fn tf_hmx_prof_read(cvt_in_ns: *u64, rpc_ns: *u64, cvt_out_ns: *u64, calls: *u32, zc_calls: *u32) void;
     pub extern "c" fn tf_hmx_gemm_q4_bf16(a_bf16: [*]const u16, a_stride: u32, b_q4: ?*const anyopaque, c_bf16: [*]u16, c_stride: u32, c_col_off: u32, m: u32, k: u32, n: u32) c_int;
 };
 
@@ -268,6 +273,19 @@ const VkBuf = struct {
         const id = c.tf_vk_l0_alloc(vk, bytes, &mapped);
         if (id < 0 or mapped == null) return error.VkAllocFailed;
         return .{ .id = id, .ptr = @ptrCast(mapped.?), .len = bytes };
+    }
+    fn allocHmxShared(vk: *anyopaque, bytes: usize, out_shared_ptr: *?*anyopaque) !VkBuf {
+        out_shared_ptr.* = null;
+        var fd: c_int = -1;
+        if (c.tf_hmx_alloc_shared_buf(bytes, &fd)) |p| {
+            const id = c.tf_vk_l0_alloc_dmabuf(vk, bytes, fd, p);
+            if (id >= 0) {
+                out_shared_ptr.* = p;
+                return .{ .id = id, .ptr = @ptrCast(p), .len = bytes };
+            }
+            c.tf_hmx_free_shared_buf(p);
+        }
+        return try VkBuf.alloc(vk, bytes);
     }
     pub fn asU16(b: VkBuf) []u16 {
         return std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(b.ptr[0..b.len])));
@@ -3223,6 +3241,7 @@ const ChunkPrefill = struct {
     b_hmx_attn_out: VkBuf = undefined,
     b_hmx_branch: VkBuf = undefined,
     b_hmx_inj: VkBuf = undefined,
+    hmx_shared_ptrs: [5]?*anyopaque = @splat(null),
     s_hmx_mixed_out: i32 = -1,
     s_hmx_mixed_in: i32 = -1,
     s_hmx_gdn_in: i32 = -1,
@@ -4420,11 +4439,12 @@ pub const VkQwen4Engine = struct {
                 const max_t: usize = @as(usize, units) * ut;
                 const gdn_stride: usize = if (want_mtp) PW_STRIDE else PW;
                 const attn_dim: usize = @max(@as(usize, VW), @as(usize, NQ * HD));
-                const b_hm = try VkBuf.alloc(vk, max_t * D * 2);
-                const b_hg = try VkBuf.alloc(vk, max_t * gdn_stride * 2);
-                const b_hq = try VkBuf.alloc(vk, max_t * QSA_PW * 2);
-                const b_ha = try VkBuf.alloc(vk, max_t * attn_dim * 2);
-                const b_hb = try VkBuf.alloc(vk, max_t * D * 2);
+                var zc_ptrs: [5]?*anyopaque = @splat(null);
+                const b_hm = try VkBuf.allocHmxShared(vk, max_t * D * 2, &zc_ptrs[0]);
+                const b_hg = try VkBuf.allocHmxShared(vk, max_t * gdn_stride * 2, &zc_ptrs[1]);
+                const b_hq = try VkBuf.allocHmxShared(vk, max_t * QSA_PW * 2, &zc_ptrs[2]);
+                const b_ha = try VkBuf.allocHmxShared(vk, max_t * attn_dim * 2, &zc_ptrs[3]);
+                const b_hb = try VkBuf.allocHmxShared(vk, max_t * D * 2, &zc_ptrs[4]);
                 const b_hi = try VkBuf.alloc(vk, @as(usize, units) * sz_inj);
                 ck.?.hmx_on = true;
                 ck.?.b_hmx_mixed = b_hm;
@@ -4433,6 +4453,14 @@ pub const VkQwen4Engine = struct {
                 ck.?.b_hmx_attn_out = b_ha;
                 ck.?.b_hmx_branch = b_hb;
                 ck.?.b_hmx_inj = b_hi;
+                ck.?.hmx_shared_ptrs = zc_ptrs;
+                var n_zc: u32 = 0;
+                for (zc_ptrs) |zp| {
+                    if (zp != null) n_zc += 1;
+                }
+                if (n_zc > 0) {
+                    std.debug.print("VK_HMX_ZEROCOPY on: {d}/5 DMA-BUF buffers shared with CDSP\n", .{n_zc});
+                }
                 ck.?.s_hmx_mixed_out = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_mixed.id, b_hm.id }, 2);
                 ck.?.s_hmx_mixed_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hm.id, b_mixed.id }, 2);
                 ck.?.s_hmx_gdn_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hg.id, b_gdn_in.id }, 2);
@@ -4814,20 +4842,9 @@ pub const VkQwen4Engine = struct {
     }
 
     pub fn deinit(eng: *VkQwen4Engine) void {
-        if (eng.hmx_prefill) {
-            for (eng.layers) |ls| {
-                c.tf_hmx_free_weight(ls.hmx_qkv);
-                c.tf_hmx_free_weight(ls.hmx_z);
-                c.tf_hmx_free_weight(ls.hmx_qkvz);
-                c.tf_hmx_free_weight(ls.hmx_wout);
-                c.tf_hmx_free_weight(ls.hmx_q);
-                c.tf_hmx_free_weight(ls.hmx_k);
-                c.tf_hmx_free_weight(ls.hmx_v);
-                c.tf_hmx_free_weight(ls.hmx_qsa_qkv);
-            }
-            c.tf_hmx_shutdown();
-        }
+        var zc_ptrs: [5]?*anyopaque = @splat(null);
         if (eng.ck) |k| {
+            zc_ptrs = k.hmx_shared_ptrs;
             eng.a.free(k.pin_list);
             eng.a.free(k.n_uniq);
         }
@@ -4840,6 +4857,20 @@ pub const VkQwen4Engine = struct {
         eng.r.close();
         eng.mc.deinit();
         c.tf_vk_l0_close(eng.vk);
+        if (eng.hmx_prefill) {
+            for (zc_ptrs) |zp| c.tf_hmx_free_shared_buf(zp);
+            for (eng.layers) |ls| {
+                c.tf_hmx_free_weight(ls.hmx_qkv);
+                c.tf_hmx_free_weight(ls.hmx_z);
+                c.tf_hmx_free_weight(ls.hmx_qkvz);
+                c.tf_hmx_free_weight(ls.hmx_wout);
+                c.tf_hmx_free_weight(ls.hmx_q);
+                c.tf_hmx_free_weight(ls.hmx_k);
+                c.tf_hmx_free_weight(ls.hmx_v);
+                c.tf_hmx_free_weight(ls.hmx_qsa_qkv);
+            }
+            c.tf_hmx_shutdown();
+        }
         eng.a.free(eng.model_dir);
         eng.a.destroy(eng);
     }
@@ -7182,6 +7213,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         var t_b_gpu_wait_ns: u64 = 0;
         var t_c_ns: u64 = 0;
         var t_c_routed_ns: u64 = 0;
+        if (do_prof and eng.hmx_prefill) c.tf_hmx_prof_reset();
 
         for (0..eng.mc.layers) |L| {
             const ls = eng.layers[L];
@@ -7238,6 +7270,12 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         c.tf_vk_l0_barrier(vk);
                     }
                 }
+                if (ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending) {
+                    const pc_b_mb: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_b_mb, &pc_b_mb, @sizeOf(PcQ4SnMb), (eng.VH + 3) / 4, (n_tok + 3) / 4, 1);
+                    const pc_a_mb: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW + eng.VH, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_a_mb, &pc_a_mb, @sizeOf(PcQ4SnMb), (eng.VH + 3) / 4, (n_tok + 3) / 4, 1);
+                }
                 if (c.tf_vk_l0_submit_wait(vk) != 0) {
                 return error.VkSubmitFailed;
             }
@@ -7272,20 +7310,6 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         break :blk_tf false;
                     };
                     var stripe_bank: u32 = bank0;
-                    if (ls.is_linear) {
-                        // Launch a/b projections for all n_tok tokens on GPU in parallel with CDSP stripe 0.
-                        const ta3_0: u64 = if (do_prof) nowNs() else 0;
-                        if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
-                        const pc_b_mb: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_b_mb, &pc_b_mb, @sizeOf(PcQ4SnMb), (eng.VH + 3) / 4, (n_tok + 3) / 4, 1);
-                        const pc_a_mb: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW + eng.VH, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_a_mb, &pc_a_mb, @sizeOf(PcQ4SnMb), (eng.VH + 3) / 4, (n_tok + 3) / 4, 1);
-                        if (c.tf_vk_l0_submit_async(vk) != 0) {
-                return error.VkSubmitFailed;
-            }
-                        if (do_prof) t_a3_ns += nowNs() - ta3_0;
-                        gpu_in_flight = true;
-                    }
                     var r0: u32 = 0;
                     while (r0 < n_tok) : (r0 += 128) {
                         const m: u32 = @min(@as(u32, 128), n_tok - r0);
@@ -7377,11 +7401,6 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 t_a2_ns += tp2 - tp1;
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 if (ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending) {
-                    const pc_b_mb: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_b_mb, &pc_b_mb, @sizeOf(PcQ4SnMb), (eng.VH + 3) / 4, (n_tok + 3) / 4, 1);
-                    const pc_a_mb: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW + eng.VH, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_a_mb, &pc_a_mb, @sizeOf(PcQ4SnMb), (eng.VH + 3) / 4, (n_tok + 3) / 4, 1);
-                    c.tf_vk_l0_barrier(vk);
                     const pc_gf_mb: PcGdnFrontMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, 1, 1);
                     const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
@@ -8069,7 +8088,13 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         }
         if (do_prof) {
             const t_mtp_ns: u64 = nowNs() - t_mtp0;
-            std.debug.print("VK_PREFILL_PROF tok={d} ple={d}ms (fast={d} shards={d} uniq={d} th={d} od={d} io_sum={d}ms) a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms (b_load={d}ms b_gpu_wait={d}ms) c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
+            var hmx_ci_ns: u64 = 0;
+            var hmx_rpc_ns: u64 = 0;
+            var hmx_co_ns: u64 = 0;
+            var hmx_calls: u32 = 0;
+            var hmx_zc: u32 = 0;
+            if (eng.hmx_prefill) c.tf_hmx_prof_read(&hmx_ci_ns, &hmx_rpc_ns, &hmx_co_ns, &hmx_calls, &hmx_zc);
+            std.debug.print("VK_PREFILL_PROF tok={d} ple={d}ms (fast={d} shards={d} uniq={d} th={d} od={d} io_sum={d}ms) a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms (hmx_cvt_in={d}ms hmx_rpc={d}ms hmx_cvt_out={d}ms hmx_calls={d} hmx_zc={d}) b_io={d}ms (b_load={d}ms b_gpu_wait={d}ms) c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
                 toks.len,
                 t_ple_ns / 1_000_000,
                 @as(u32, if (can_fast_pread) 1 else 0),
@@ -8083,6 +8108,11 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 t_a3_ns / 1_000_000,
                 t_a4_ns / 1_000_000,
                 t_a5_ns / 1_000_000,
+                hmx_ci_ns / 1_000_000,
+                hmx_rpc_ns / 1_000_000,
+                hmx_co_ns / 1_000_000,
+                hmx_calls,
+                hmx_zc,
                 t_b_ns / 1_000_000,
                 t_b_load_ns / 1_000_000,
                 t_b_gpu_wait_ns / 1_000_000,
