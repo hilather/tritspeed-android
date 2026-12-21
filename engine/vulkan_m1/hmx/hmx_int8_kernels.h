@@ -108,7 +108,7 @@ static inline int32_t hvx_sum128_s8(const int8_t *trits_128) {
  * (8192 B in VTCM), shifting q_u8 = q_i8 ^ 0x80 (= q_i8 + 128) and zero-padding rows >= M.
  * Layout per 32-K tile t in [0..3]: dst[(r >> 2) * 128 + k * 4 + (r & 3)] = q_u8[row0 + r][b*128 + t*32 + k].
  */
-static inline void hmx_int8_pack_act_64x128_u8(
+static __attribute__((noinline)) void hmx_int8_pack_act_64x128_u8(
     uint8_t * restrict vtcm_act_4tiles,
     const int8_t * restrict a_s8,
     uint32_t M,
@@ -118,9 +118,15 @@ static inline void hmx_int8_pack_act_64x128_u8(
 ) {
     uint32_t k_base = b128 << 7U;
     const HVX_Vector vzero = Q6_V_vzero();
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
     for (uint32_t rg = 0; rg < 16U; ++rg) {
         uint32_t rbase = row0 + (rg << 2U);
         if (rbase >= M) {
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
             for (uint32_t t = 0; t < 4U; ++t) {
                 ((HVX_Vector *)(vtcm_act_4tiles + (size_t)t * HMX_I8_ACT_TILE_BYTES))[rg] = vzero;
             }
@@ -130,9 +136,15 @@ static inline void hmx_int8_pack_act_64x128_u8(
         const int8_t *r1 = (rbase + 1U < M) ? (a_s8 + (size_t)(rbase + 1U) * K + k_base) : NULL;
         const int8_t *r2 = (rbase + 2U < M) ? (a_s8 + (size_t)(rbase + 2U) * K + k_base) : NULL;
         const int8_t *r3 = (rbase + 3U < M) ? (a_s8 + (size_t)(rbase + 3U) * K + k_base) : NULL;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
         for (uint32_t t = 0; t < 4U; ++t) {
             uint32_t ko = t << 5U;
             uint8_t *dst = vtcm_act_4tiles + (size_t)t * HMX_I8_ACT_TILE_BYTES + (size_t)rg * 128U;
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
+#endif
             for (uint32_t k = 0; k < 32U; ++k) {
                 dst[k * 4U + 0U] = (uint8_t)((uint8_t)r0[ko + k] ^ 0x80U);
                 dst[k * 4U + 1U] = r1 ? (uint8_t)((uint8_t)r1[ko + k] ^ 0x80U) : 0U;
@@ -148,7 +160,7 @@ static inline void hmx_int8_pack_act_64x128_u8(
  * and build the two 256 B HMX bias banks (bias_hi = 0x4000 (/256), bias_lo = 0x6000 (*1 mod 256)),
  * both carrying exact per-column zero-point bias ib[c] = 32768 - 128 * tsum[c].
  */
-static inline void hmx_int8_pack_wgt_128x32_s8(
+static __attribute__((noinline)) void hmx_int8_pack_wgt_128x32_s8(
     uint8_t * restrict vtcm_wgt_4tiles,
     uint8_t * restrict vtcm_bias_hi,
     uint8_t * restrict vtcm_bias_lo,
@@ -158,6 +170,9 @@ static inline void hmx_int8_pack_wgt_128x32_s8(
     int32_t  *hi_off = (int32_t *)(vtcm_bias_hi + 128U);
     uint32_t *lo_sc  = (uint32_t *)vtcm_bias_lo;
     int32_t  *lo_off = (int32_t *)(vtcm_bias_lo + 128U);
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
     for (uint32_t c = 0; c < 32U; ++c) {
         int32_t tsum = hvx_sum128_s8(trits_32x128[c]);
         int32_t ib = 32768 - (tsum << 7);
@@ -166,18 +181,23 @@ static inline void hmx_int8_pack_wgt_128x32_s8(
         lo_sc[c]  = 24U << 10U; /* 0x6000: FP16 512.0 -> 512/512 = 1 (low byte of biased u16) */
         lo_off[c] = ib;
     }
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
     for (uint32_t t = 0; t < 4U; ++t) {
         uint32_t ko = t << 5U;
         uint8_t *tile = vtcm_wgt_4tiles + (size_t)t * HMX_I8_WGT_TILE_BYTES;
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
         for (uint32_t kg = 0; kg < 8U; ++kg) {
             uint32_t k0 = ko + (kg << 2U);
-            uint8_t *dst = tile + (size_t)kg * 128U;
+            uint32_t *dst32 = (uint32_t *)(tile + (size_t)kg * 128U);
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
+#endif
             for (uint32_t c = 0; c < 32U; ++c) {
-                const int8_t *tc = trits_32x128[c] + k0;
-                dst[c * 4U + 0U] = (uint8_t)tc[0];
-                dst[c * 4U + 1U] = (uint8_t)tc[1];
-                dst[c * 4U + 2U] = (uint8_t)tc[2];
-                dst[c * 4U + 3U] = (uint8_t)tc[3];
+                dst32[c] = *(const uint32_t *)(trits_32x128[c] + k0);
             }
         }
     }

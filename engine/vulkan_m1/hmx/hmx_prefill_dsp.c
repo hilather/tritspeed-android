@@ -619,7 +619,7 @@ static inline float dsp_fp16_to_f32(uint16_t h) {
     return out;
 }
 
-static inline float dsp_unpack_ptq128_trits(const uint8_t *blk, int8_t trits_128[128]) {
+static __attribute__((noinline)) float dsp_unpack_ptq128_trits(const uint8_t *blk, int8_t trits_128[128]) {
     static const uint8_t pow3[5] = { 1U, 3U, 9U, 27U, 81U };
     for (uint32_t m = 0; m < 16U; ++m) {
         uint8_t b = blk[m];
@@ -776,6 +776,9 @@ static int run_ts_int8_hmx_v81(
                                          : A_sc[0];
                                 float *dst_c = C_f32 + (size_t)m * (size_t)uN + (size_t)n0;
                                 const int32_t *sq = sums_quad[qr];
+#if defined(__clang__)
+#pragma clang loop unroll_count(4)
+#endif
                                 for (uint32_t c = 0U; c < 32U; ++c) {
                                     float term = (float)sq[c] * (d_tile[c] * sa);
                                     dst_c[c] = dst_c[c] + term;
