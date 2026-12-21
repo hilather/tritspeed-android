@@ -3139,6 +3139,13 @@ fn envHmxFuse() bool {
     return !(s.len > 0 and (s[0] == '0' or std.mem.eql(u8, s, "false")));
 }
 
+fn envHmxStripe() u32 {
+    const ep = std.c.getenv("TF_VK_HMX_STRIPE") orelse return 128;
+    const v = std.fmt.parseInt(u32, std.mem.span(ep), 10) catch return 128;
+    const clamped = @max(@as(u32, 32), @min(v, 1024));
+    return clamped & ~@as(u32, 31);
+}
+
 /// Enable grouped-by-expert batched 2-bit MoE GEMM in chunked prefill.
 /// Controlled by TF_VK_PREFILL_MOE_MB=1 (or TF_VK_PREFILL_MB=1 unless TF_VK_PREFILL_MOE_MB=0).
 pub fn envPrefillMoeMb() bool {
@@ -3533,6 +3540,7 @@ pub const VkQwen4Engine = struct {
     spec_margin: f32 = 0.10,
     hmx_prefill: bool = false,
     hmx_fuse: bool = true,
+    hmx_stripe: u32 = 128,
     want_hmx_prefill: bool = false,
     want_prefill_chunk: u32 = 0,
     want_cache_mb: ?usize = null,
@@ -4690,6 +4698,7 @@ pub const VkQwen4Engine = struct {
             .spec_margin = spec_margin,
             .hmx_prefill = want_hmx_prefill and (ck != null) and ck.?.hmx_on,
             .hmx_fuse = want_hmx_fuse,
+            .hmx_stripe = envHmxStripe(),
             .want_hmx_prefill = req_hmx_prefill,
             .want_prefill_chunk = ck_tok_pre,
             .want_cache_mb = envCacheMb(),
@@ -7282,15 +7291,16 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 const tp1: u64 = if (do_prof) nowNs() else 0;
                 t_a1_ns += tp1 - tp0;
 
-                // A2 (Hexagon v81 HMX) + A3 (Adreno GPU): pipeline in 128-token stripes so CDSP A2(s+1)
-                // runs concurrently with GPU A3(s) (100% bit-exact, zero extra VRAM).
+                // A2 (Hexagon v81 HMX) + A3 (Adreno GPU): pipeline in hmx_stripe-token stripes (default 128,
+                // configurable via TF_VK_HMX_STRIPE=128|256|512) so CDSP A2(s+1) overlaps GPU A3(s).
+                const hmx_stripe: u32 = eng.hmx_stripe;
                 const want_a23_pipe: bool = blk: {
                     if (std.c.getenv("TF_VK_A23_PIPE")) |v| {
                         if (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '0') break :blk false;
                     }
                     break :blk true;
                 };
-                const can_a23_pipe = want_a23_pipe and n_tok > 128 and ((ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending) or (!ls.is_linear and ck.qsa_mb_on));
+                const can_a23_pipe = want_a23_pipe and n_tok > hmx_stripe and ((ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending) or (!ls.is_linear and ck.qsa_mb_on));
                 if (can_a23_pipe) {
                     const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
                     const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
@@ -7311,9 +7321,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     };
                     var stripe_bank: u32 = bank0;
                     var r0: u32 = 0;
-                    while (r0 < n_tok) : (r0 += 128) {
-                        const m: u32 = @min(@as(u32, 128), n_tok - r0);
-                        if (test_hmx_fail and r0 == 128 and gpu_in_flight) {
+                    while (r0 < n_tok) : (r0 += hmx_stripe) {
+                        const m: u32 = @min(hmx_stripe, n_tok - r0);
+                        if (test_hmx_fail and r0 == hmx_stripe and gpu_in_flight) {
                             TestFailA23.fired = true;
                             std.debug.print("VK_HMX_TEST_INJECT_FAIL stage=a23 L={d} r0={d} gpu_in_flight=1\n", .{ L, r0 });
                             return error.HmxGemmFailed;
@@ -7482,7 +7492,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 }
                 const tp3: u64 = if (do_prof) nowNs() else 0;
 
-                // A4 (Hexagon v81 HMX) + A5 (Adreno GPU): pipeline in 128-token stripes so CDSP A4(s+1)
+                // A4 (Hexagon v81 HMX) + A5 (Adreno GPU): pipeline in hmx_stripe-token stripes so CDSP A4(s+1)
                 // runs concurrently with GPU A5(s) (100% bit-exact, zero extra VRAM).
                 const out_k: u32 = if (ls.is_linear) eng.VW else eng.NQ * eng.HD;
                 const want_a45_pipe: bool = blk: {
@@ -7491,7 +7501,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
                     break :blk true;
                 };
-                const can_a45_pipe = want_a45_pipe and n_tok > 128 and !ls.has_ple and ck.hc_mb_on;
+                const can_a45_pipe = want_a45_pipe and n_tok > hmx_stripe and !ls.has_ple and ck.hc_mb_on;
                 if (can_a45_pipe) {
                     const r_wg: u32 = (eng.NE + 2) / 2;
                     var gpu_in_flight = false;
@@ -7510,9 +7520,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         break :blk_tf2 false;
                     };
                     var r0: u32 = 0;
-                    while (r0 < n_tok) : (r0 += 128) {
-                        const m: u32 = @min(@as(u32, 128), n_tok - r0);
-                        if (test_hmx_fail_a45 and r0 == 128 and gpu_in_flight) {
+                    while (r0 < n_tok) : (r0 += hmx_stripe) {
+                        const m: u32 = @min(hmx_stripe, n_tok - r0);
+                        if (test_hmx_fail_a45 and r0 == hmx_stripe and gpu_in_flight) {
                             TestFailA45.fired = true;
                             std.debug.print("VK_HMX_TEST_INJECT_FAIL stage=a45 L={d} r0={d} gpu_in_flight=1\n", .{ L, r0 });
                             return error.HmxGemmFailed;
@@ -8094,8 +8104,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             var hmx_calls: u32 = 0;
             var hmx_zc: u32 = 0;
             if (eng.hmx_prefill) c.tf_hmx_prof_read(&hmx_ci_ns, &hmx_rpc_ns, &hmx_co_ns, &hmx_calls, &hmx_zc);
-            std.debug.print("VK_PREFILL_PROF tok={d} ple={d}ms (fast={d} shards={d} uniq={d} th={d} od={d} io_sum={d}ms) a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms (hmx_cvt_in={d}ms hmx_rpc={d}ms hmx_cvt_out={d}ms hmx_calls={d} hmx_zc={d}) b_io={d}ms (b_load={d}ms b_gpu_wait={d}ms) c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
+            std.debug.print("VK_PREFILL_PROF tok={d} stripe={d} ple={d}ms (fast={d} shards={d} uniq={d} th={d} od={d} io_sum={d}ms) a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms (hmx_cvt_in={d}ms hmx_rpc={d}ms hmx_cvt_out={d}ms hmx_calls={d} hmx_zc={d}) b_io={d}ms (b_load={d}ms b_gpu_wait={d}ms) c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
                 toks.len,
+                eng.hmx_stripe,
                 t_ple_ns / 1_000_000,
                 @as(u32, if (can_fast_pread) 1 else 0),
                 n_ple_shards,
