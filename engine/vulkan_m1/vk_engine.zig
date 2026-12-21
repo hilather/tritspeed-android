@@ -527,7 +527,12 @@ const ProjLoc = struct {
     has_gs: bool = false,
 };
 
-const TsEnt = struct { off: u64, gu: u32, dn: u32, two: bool };
+const TsEnt = struct { off: u64, gu: u32, dn: u32, two: bool, absent: bool = false };
+
+/// Router keep mask for one layer: bit e of word e/32 set when expert e may be routed to. All ones unless the pack
+/// drops experts (absent entries), in which case the router's top-k never picks a dropped expert.
+pub const KeepMask = [8]u32;
+pub const keep_all: KeepMask = @splat(0xFFFF_FFFF);
 
 /// The experts_ts.bin pack named by TF_VK_TS_PACK, read and checked: index entries and the slot stride it needs.
 const TsPackInfo = struct {
@@ -543,6 +548,9 @@ const TsPackInfo = struct {
     source_sig: [32]u8,
     /// No two-plane record: the whole expert cache can go to the one-plane pool.
     all_one_plane: bool = false,
+    /// Per-layer router keep masks (41 layers incl. MTP); null when every expert is present.
+    keep: ?[]KeepMask = null,
+    kept_entries: usize = 0,
 };
 
 fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPackInfo {
@@ -575,8 +583,14 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
     var rec_max_one: usize = 0;
     var n_two: usize = 0;
     var part_max: usize = 0;
+    var n_absent: usize = 0;
     for (0..n) |i| {
         const e = try ts_pack.parseEntry(&h, idx, i);
+        if (e.absent) {
+            ents[i] = .{ .off = 0, .gu = 0, .dn = 0, .two = false, .absent = true };
+            n_absent += 1;
+            continue;
+        }
         const one = e.gate_up_gear == .ptq1_0 and e.down_gear == .ptq1_0;
         const two = e.gate_up_gear == .ptq2_0 and e.down_gear == .ptq2_0;
         if (!one and !two) {
@@ -602,6 +616,27 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
     if (h.rot_in_off != 0 and !preadAll(fd, @ptrCast(signs_in[0..rin]), h.rot_in_off)) return error.TsPackOpen;
     if (h.rot_mid_off != 0 and !preadAll(fd, @ptrCast(signs_mid[0..rmid]), h.rot_mid_off)) return error.TsPackOpen;
     const dfd = openDirect(ep);
+    // Dropped experts: a router keep mask per layer, so top-k never routes to an absent record.
+    var keep: ?[]KeepMask = null;
+    if (n_absent > 0) {
+        if (h.n_experts > 256) return error.TsPackIndex;
+        if (h.kept_entries != n - n_absent) return error.TsPackIndex;
+        const km = try a.alloc(KeepMask, h.n_layers);
+        for (km, 0..) |*m, L| {
+            m.* = @splat(0);
+            var kept_l: u32 = 0;
+            for (0..h.n_experts) |e| {
+                if (!ents[L * h.n_experts + e].absent) {
+                    m[e / 32] |= @as(u32, 1) << @intCast(e % 32);
+                    kept_l += 1;
+                }
+            }
+            // top-8 must always find kept experts; a layer with fewer than 16 left is refused as a bad pack.
+            if (kept_l < 16) return error.TsPackIndex;
+        }
+        keep = km;
+        std.debug.print("VK_TS_PACK pruned: kept {d} of {d} experts (router keep masks on)\n", .{ n - n_absent, n });
+    }
     std.debug.print("VK_TS_PACK {s}: {d} layers, slot {d} KB, rot {d}/{d}, odirect={}\n", .{ std.mem.span(ep), h.n_layers, (rec_max + 4095) / 4096 * 4, rin, rmid, dfd >= 0 });
     return .{
         .fd = fd,
@@ -618,6 +653,8 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         .signs_mid = signs_mid,
         .source_sig = h.source_sig,
         .all_one_plane = n_two == 0,
+        .keep = keep,
+        .kept_entries = n - n_absent,
     };
 }
 
@@ -2950,7 +2987,7 @@ const PcUpMix = extern struct { hidden: u32, streams: u32, k: u32 };
 const PcGdnFront = extern struct { keys: u32, values: u32, conv_bf16: u32 };
 const PcGdnRecur = extern struct { keys: u32, values: u32, gate_sig: u32, norm_mid: u32, eps: f32 };
 const PcRouterLogits = extern struct { k: u32, experts: u32 };
-const PcRouteTopk = extern struct { experts: u32, topk: u32, norm_k: u32 = 0 };
+const PcRouteTopk = extern struct { experts: u32, topk: u32, norm_k: u32 = 0, keep: KeepMask = keep_all };
 const PcMoe = extern struct { slots: u32, n: u32, k: u32, repeat: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32 };
 const PcMoeGus = extern struct { slots: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, up_w_off: u32, up_s_off: u32, half_slots: u32 };
 const PcArgmax = extern struct { vocab: u32 };
@@ -2978,7 +3015,7 @@ const PcQ4SnMb = extern struct { n: u32, k: u32, out_off: u32, act: u32, streams
 const PcBf16Mb = extern struct { n: u32, k: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcUpMixMb = extern struct { hidden: u32, streams: u32, k: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcRouterLogitsMb = extern struct { k: u32, experts: u32, out_stride: u32, n_tok: u32, tok_off: u32 = 0 };
-const PcRouteTopkMb = extern struct { experts: u32, topk: u32, log_stride: u32, pick_stride: u32, n_tok: u32, tok_off: u32 = 0, norm_k: u32 = 0 };
+const PcRouteTopkMb = extern struct { experts: u32, topk: u32, log_stride: u32, pick_stride: u32, n_tok: u32, tok_off: u32 = 0, norm_k: u32 = 0, keep: KeepMask = keep_all };
 const PcGdnFrontMb = extern struct { keys: u32, values: u32, conv_bf16: u32, cur_bank: u32, x_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcGdnRecurMb = extern struct { keys: u32, values: u32, gate_sig: u32, norm_mid: u32, eps: f32, cur_bank: u32, x_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcGdnFrontSpec = extern struct { keys: u32, values: u32, conv_bf16: u32, conv_bank: u32, x_stride: u32, n_tok: u32 };
@@ -3398,6 +3435,9 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: 
 }
 
 pub const VkQwen4Engine = struct {
+    /// Router keep masks per layer (from a pruned pack); null routes over every expert.
+    keep_masks: ?[]KeepMask = null,
+
     a: std.mem.Allocator,
     model_dir: []u8,
     vk: *anyopaque,
@@ -3565,6 +3605,11 @@ pub const VkQwen4Engine = struct {
     stepped_ids: [32768]u32 = undefined,
     stepped_len: u32 = 0,
 
+    fn keepOf(eng: *const VkQwen4Engine, L: usize) KeepMask {
+        const km = eng.keep_masks orelse return keep_all;
+        return if (L < km.len) km[L] else keep_all;
+    }
+
     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, max_ctx_in: u32) !*VkQwen4Engine {
         const exp_bits: u8 = envExpBits();
         const pipes = [_]c.TfVkSpv{
@@ -3585,7 +3630,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_ple_gate, 7, 12),
             spv(&spv_ple_conv, 5, 12),
             spv(&spv_router_logits, 4, 8),
-            spv(&spv_route_topk, 3, 12),
+            spv(&spv_route_topk, 3, 44),
             if (exp_bits == 2) spv(&spv_moe_gate_up_silu_q2, 9, 32) else if (exp_bits == 3) spv(&spv_moe_gate_up_silu_q3, 9, 32) else spv(&spv_moe_gate_up_silu, 9, 32),
             spv(&spv_argmax_p1, 4, 4),
             spv(&spv_argmax_p2, 4, 0),
@@ -3621,7 +3666,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_bf16_gemv_mb, 3, 28),
             spv(&spv_hc_up_mix_q4_mb, 6, 20),
             spv(&spv_router_logits_mb, 4, 20),
-            spv(&spv_route_topk_mb, 3, 28),
+            spv(&spv_route_topk_mb, 3, 60),
             spv(&spv_gdn_front_mb, 4, 28),
             spv(&spv_gdn_recur_mb, 7, 36),
             spv(&spv_shared_gua_q4_mb, 8, 12),
@@ -4687,6 +4732,7 @@ pub const VkQwen4Engine = struct {
         if (ts_info) |t| {
             if (!want_mtp) return error.TsPackNeedsDraftHead;
             eng.ts_on = true;
+            eng.keep_masks = t.keep;
             eng.hit_overlap = blk: {
                 if (std.c.getenv("TF_VK_HIT_OVERLAP")) |v| {
                     const s = std.mem.span(v);
@@ -4845,6 +4891,7 @@ pub const VkQwen4Engine = struct {
             eng.a.free(k.n_uniq);
         }
         if (eng.heretic_state) |*hs| hs.pack.deinit(eng.a);
+        if (eng.keep_masks) |km| eng.a.free(km);
         if (eng.ts_signs_in.len > 0) eng.a.free(eng.ts_signs_in);
         if (eng.ts_signs_mid.len > 0) eng.a.free(eng.ts_signs_mid);
         if (eng.dry_scratch) |ds| eng.a.destroy(ds);
@@ -5128,7 +5175,7 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTER_LOGITS, ls.s_pf_router_logits, &pc_rl, @sizeOf(PcRouterLogits), r_wg, 1, 1);
         }
         c.tf_vk_l0_barrier(vk);
-        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K };
+        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(ls.layer_idx) };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
     }
 
@@ -5577,6 +5624,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             const layer: usize = entry.key / 256;
             const eid: u32 = entry.key % 256;
             if (layer >= n_layers or eng.ec.key_to_slot[entry.key] >= 0) continue;
+            if (eng.ec.ts_on and eng.ec.ts_ents[entry.key].absent) continue; // a dropped expert has no record
             var slot: usize = 0;
             if (split_pools) {
                 if (eng.ec.ts_ents[entry.key].two) {
@@ -5921,18 +5969,18 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         }
         c.tf_vk_l0_barrier(vk);
         if (eng.s_route_topk_m2 >= 0) {
-            const pc_tk_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0, .norm_k = eng.TOPK_NORM_K };
+            const pc_tk_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(ls.layer_idx) };
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK_MB, eng.s_route_topk_m2, &pc_tk_m2, @sizeOf(PcRouteTopkMb), 2, 1, 1);
             if (pf_this) {
-                const pc_pf_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0, .norm_k = 0 };
+                const pc_pf_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0, .norm_k = 0, .keep = eng.keepOf(ls.layer_idx + 1) };
                 c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK_MB, eng.s_pf_topk_m2, &pc_pf_m2, @sizeOf(PcRouteTopkMb), 2, 1, 1);
             }
         } else {
-            const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K };
+            const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(ls.layer_idx) };
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk_t1, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
             if (pf_this) {
-                const pc_pf: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = 0 };
+                const pc_pf: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = 0, .keep = eng.keepOf(ls.layer_idx + 1) };
                 c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_pf_topk, &pc_pf, @sizeOf(PcRouteTopk), 1, 1, 1);
                 c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_pf_topk_t1, &pc_pf, @sizeOf(PcRouteTopk), 1, 1, 1);
             }
@@ -6042,10 +6090,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls_next.s_pf_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), ibuf, sb + 17 * 16);
         }
         c.tf_vk_l0_barrier(vk);
-        const pc_tk_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0, .norm_k = eng.TOPK_NORM_K };
+        const pc_tk_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(Lc + 1) };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ROUTE_TOPK_MB, eng.s_route_topk_m2, &pc_tk_m2, @sizeOf(PcRouteTopkMb), ibuf, sb + 18 * 16);
         if (pf_this) {
-            const pc_pf_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0, .norm_k = 0 };
+            const pc_pf_m2: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = 2, .tok_off = 0, .norm_k = 0, .keep = eng.keepOf(Lc + 2) };
             c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ROUTE_TOPK_MB, eng.s_pf_topk_m2, &pc_pf_m2, @sizeOf(PcRouteTopkMb), ibuf, sb + 18 * 16);
         }
     }
@@ -6693,7 +6741,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
         const pc_rl: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = n_tok };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits, &pc_rl, @sizeOf(PcRouterLogitsMb), (eng.NE + 2) / 2, 1, 1);
-        const pc_tk: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = n_tok, .norm_k = eng.TOPK_NORM_K };
+        const pc_tk: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = n_tok, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(ls.layer_idx) };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, eng.s_route_topk_m2, &pc_tk, @sizeOf(PcRouteTopkMb), n_tok, 1, 1);
     }
 
@@ -7685,7 +7733,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, ls.s_mlp_up_mb, &pc_mu, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, (m + 3) / 4, 1);
                         const pc_rl_mb: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = m, .tok_off = r0 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (m + 3) / 4, 1);
-                        const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = m, .tok_off = r0, .norm_k = eng.TOPK_NORM_K };
+                        const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = m, .tok_off = r0, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(L) };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, ck.s_route_topk_mb, &pc_tk_mb, @sizeOf(PcRouteTopkMb), m, 1, 1);
                         if (c.tf_vk_l0_submit_async(vk) != 0) {
                 return error.VkSubmitFailed;
@@ -7723,7 +7771,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     const pc_rl_mb: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = n_tok };
                     const r_wg: u32 = (eng.NE + 2) / 2;
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (n_tok + 3) / 4, 1);
-                    const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = n_tok, .norm_k = eng.TOPK_NORM_K };
+                    const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = n_tok, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(L) };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, ck.s_route_topk_mb, &pc_tk_mb, @sizeOf(PcRouteTopkMb), n_tok, 1, 1);
                 } else {
                     for (0..n_units) |u| {
@@ -7745,7 +7793,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         const r_wg: u32 = (eng.NE + 2) / 2;
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls.s_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), r_wg, 1, 1);
                         c.tf_vk_l0_barrier(vk);
-                        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K };
+                        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(L) };
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk_t1, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
                         c.tf_vk_l0_barrier(vk);
@@ -8550,7 +8598,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         c.tf_vk_l0_dispatch(vk, eng.p_hc_up, ms.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
         const pc_rl: PcRouterLogits = .{ .k = eng.D, .experts = eng.NE };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS, ms.s_router_logits, &pc_rl, @sizeOf(PcRouterLogits), (eng.NE + 2) / 2, 1, 1);
-        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K };
+        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(eng.mc.layers) };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
 
         const can_chain_mtp = eng.ts_on and eng.q4_mode and eng.s_chain_plan >= 0;
@@ -8613,7 +8661,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         c.tf_vk_l0_dispatch(vk, eng.p_hc_up, ms.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
         const pc_rl: PcRouterLogits = .{ .k = eng.D, .experts = eng.NE };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS, ms.s_router_logits, &pc_rl, @sizeOf(PcRouterLogits), (eng.NE + 2) / 2, 1, 1);
-        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K };
+        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(eng.mc.layers) };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
 
         const can_chain_mtp = eng.ts_on and eng.q4_mode and eng.s_chain_plan >= 0;

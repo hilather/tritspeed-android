@@ -26,7 +26,16 @@ pub const Header = struct {
     rot_in_off: u64,
     rot_mid_off: u64,
     source_sig: [32]u8,
+    /// Bit 0 (has_absent_flag): some experts are dropped (pruned) and stored as absent index entries.
+    flags: u32 = 0,
+    /// Present experts when `flags` has has_absent_flag; 0 otherwise.
+    kept_entries: u32 = 0,
 };
+
+/// Header flag: the pack holds absent (dropped) experts.
+pub const has_absent_flag: u32 = 1;
+/// Gear byte of an absent entry (both gears), with offset and byte counts 0.
+pub const absent_gear_byte: u8 = 0xFF;
 
 pub const Entry = struct {
     off: u64,
@@ -34,6 +43,8 @@ pub const Entry = struct {
     down_bytes: u32,
     gate_up_gear: gears.Gear,
     down_gear: gears.Gear,
+    /// A dropped expert: no record, never routed to (the engine masks it out of the router's top-k).
+    absent: bool = false,
 
     pub fn recordBytes(e: Entry) usize {
         return @as(usize, e.gate_up_bytes) + e.down_bytes;
@@ -73,7 +84,11 @@ pub fn parseHeader(b: []const u8, file_bytes: u64) Error!Header {
         .rot_in_off = rd64(b, 172),
         .rot_mid_off = rd64(b, 180),
         .source_sig = b[188..220].*,
+        .flags = rd32(b, 220),
+        .kept_entries = rd32(b, 224),
     };
+    if (h.flags & ~has_absent_flag != 0) return error.BadHeader;
+    if ((h.flags & has_absent_flag == 0) != (h.kept_entries == 0)) return error.BadHeader;
     for (0..9) |i| h.codebooks.lm9[i] = rdf32(b, 64 + 4 * i);
     for (0..16) |i| h.codebooks.lm16[i] = rdf32(b, 100 + 4 * i);
     for (h.codebooks.lm9) |v| if (!std.math.isFinite(v)) return error.BadHeader;
@@ -108,6 +123,13 @@ fn inRange(off: u64, len: u64, limit: u64) bool {
 pub fn parseEntry(h: *const Header, index: []const u8, i: usize) Error!Entry {
     const at = i * index_entry_bytes;
     if (at + index_entry_bytes > index.len) return error.BadIndex;
+    if (index[at + 16] == absent_gear_byte or index[at + 17] == absent_gear_byte) {
+        if (h.flags & has_absent_flag == 0) return error.BadIndex;
+        if (index[at + 16] != absent_gear_byte or index[at + 17] != absent_gear_byte) return error.BadIndex;
+        if (rd64(index, at) != 0 or rd32(index, at + 8) != 0 or rd32(index, at + 12) != 0) return error.BadIndex;
+        for (index[at + 18 .. at + 24]) |z| if (z != 0) return error.BadIndex;
+        return .{ .off = 0, .gate_up_bytes = 0, .down_bytes = 0, .gate_up_gear = .ptq1_0, .down_gear = .ptq1_0, .absent = true };
+    }
     const gu_g = std.enums.fromInt(gears.Gear, index[at + 16]) orelse return error.BadIndex;
     const dn_g = std.enums.fromInt(gears.Gear, index[at + 17]) orelse return error.BadIndex;
     const e: Entry = .{
@@ -194,6 +216,31 @@ test "index entries are checked against the dims" {
     idx[17] = @intFromEnum(gears.Gear.ptq2_0);
     std.mem.writeInt(u64, idx[0..8], 8192 + 4, .little); // unaligned record
     try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+}
+
+test "absent (pruned) entries need the header flag and a clean all-zero entry" {
+    var b: [header_bytes]u8 = undefined;
+    synthHeader(&b, 1 << 22);
+    var idx: [8 * index_entry_bytes]u8 = @splat(0);
+    idx[16] = absent_gear_byte;
+    idx[17] = absent_gear_byte;
+    const plain = try parseHeader(&b, 1 << 22);
+    try std.testing.expectError(error.BadIndex, parseEntry(&plain, &idx, 0)); // no HAS_ABSENT flag
+    std.mem.writeInt(u32, b[220..224], has_absent_flag, .little);
+    try std.testing.expectError(error.BadHeader, parseHeader(&b, 1 << 22)); // flag set but kept_entries 0
+    std.mem.writeInt(u32, b[224..228], 7, .little);
+    const h = try parseHeader(&b, 1 << 22);
+    try std.testing.expectEqual(@as(u32, 7), h.kept_entries);
+    const e = try parseEntry(&h, &idx, 0);
+    try std.testing.expect(e.absent);
+    try std.testing.expectEqual(@as(usize, 0), e.recordBytes());
+    idx[17] = @intFromEnum(gears.Gear.ptq1_0); // half-absent
+    try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+    idx[17] = absent_gear_byte;
+    std.mem.writeInt(u32, idx[8..12], 4096, .little); // absent but with bytes
+    try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+    std.mem.writeInt(u32, b[220..224], 2, .little); // unknown flag bit
+    try std.testing.expectError(error.BadHeader, parseHeader(&b, 1 << 22));
 }
 
 test "wrapping offsets and sizes are refused" {
