@@ -10,6 +10,9 @@ write_libc 28 "$VK_OUT_DIR/libc28.txt"
 
 "$CLANG28" -O3 -fPIC -c "$ROOT/vulkan_m1/vk_layer0.c" -o "$VK_OUT_DIR/vk_layer0_pic.o"
 "$CLANG28" -O3 -fPIC -march=armv8.2-a+fp16 -c "$ROOT/vulkan_m1/vk_hmx_bridge.c" -o "$VK_OUT_DIR/vk_hmx_bridge_pic.o"
+"$CLANG28" -O3 -fPIC -ffp-contract=off -c "$ROOT/vulkan_m1/ts_int8_ref.c" -o "$VK_OUT_DIR/ts_int8_ref_pic.o"
+"$CLANG28" -O3 -fPIC -ffp-contract=off -march=armv8.2-a+fp16+dotprod -c "$ROOT/vulkan_m1/ts_cpu_int8.c" -o "$VK_OUT_DIR/ts_cpu_int8_pic.o"
+"$CLANG28" -O3 -fPIC -ffp-contract=off -c "$ROOT/vulkan_m1/ts_hmx_int8.c" -o "$VK_OUT_DIR/ts_hmx_int8_pic.o"
 
 "$ZIG" build-lib -dynamic --name tensorfold_vulkan -O ReleaseFast \
   -target aarch64-linux-android \
@@ -21,6 +24,9 @@ write_libc 28 "$VK_OUT_DIR/libc28.txt"
   -lc -lvulkan -lm \
   "$VK_OUT_DIR/vk_layer0_pic.o" \
   "$VK_OUT_DIR/vk_hmx_bridge_pic.o" \
+  "$VK_OUT_DIR/ts_int8_ref_pic.o" \
+  "$VK_OUT_DIR/ts_cpu_int8_pic.o" \
+  "$VK_OUT_DIR/ts_hmx_int8_pic.o" \
   --dep qwen4 --dep hybrid_ngram --dep tokenizer --dep template \
   -Mroot="$ROOT/vulkan_m1/vk_android_chat.zig" \
   --dep core --dep hybrid_ngram --dep sys \

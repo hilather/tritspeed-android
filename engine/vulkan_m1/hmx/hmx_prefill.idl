@@ -4,11 +4,11 @@
 #include "AEEStdDef.idl"
 
 interface hmx_prefill {
-    /* Power up CDSP turbo + acquire persistent 2 MB VTCM context. */
+    /* Method 0: Power up CDSP turbo + acquire persistent 2-6 MB VTCM context. */
     AEEResult open_session(rout long lock_api_used);
 
     /*
-     * Compute C[M x N] = A[M x K] * dequant_q4(B_q4) on Hexagon v81 HMX.
+     * Method 1: Compute C[M x N] = A[M x K] * dequant_q4(B_q4) on Hexagon v81 HMX.
      * Supports any 1 <= M <= 128 (internally padded to multiple of 32),
      * K % 512 == 0, N % 64 == 0.
      * B_q4 is packed in HMX crouton Q4 layout (20,480 bytes per 512x64 tile).
@@ -22,8 +22,57 @@ interface hmx_prefill {
         in long N
     );
 
-    /* Release persistent VTCM context. */
+    /* Method 2: Release persistent VTCM context. */
     AEEResult close_session();
+
+    /*
+     * Method 3 (reserved for NPU exact-opts PR #25 so gemm_ts_int8 sits at method 5):
+     * BF16-I/O Q4 GEMM on Hexagon v81 HMX.
+     */
+    AEEResult gemm_q4_bf16(
+        in sequence<unsigned short> A_bf16,
+        in sequence<octet> B_q4,
+        rout sequence<unsigned short> C_bf16,
+        in long M,
+        in long K,
+        in long N,
+        in long a_stride,
+        in long c_stride,
+        in long c_col_off
+    );
+
+    /*
+     * Method 4 (reserved for NPU exact-opts PR #25 so gemm_ts_int8 sits at method 5):
+     * Batched 1..3 BF16-I/O Q4 GEMMs sharing A_bf16 and C_bf16.
+     */
+    AEEResult gemm_q4_bf16_list(
+        in sequence<unsigned short> A_bf16,
+        in sequence<octet> B0_q4,
+        in sequence<octet> B1_q4,
+        in sequence<octet> B2_q4,
+        rout sequence<unsigned short> C_bf16,
+        in sequence<long> ops
+    );
+
+    /*
+     * Method 5 (Piece 2): INT8-activation twinplane (ptq1_0 / ptq2_0) expert matmul on Hexagon v81 CDSP.
+     * Bit-exact against Piece 0 (ts_int8_ref.h) across all 4 activation grains (0=per_token, 1=per_128,
+     * 2=per_32, 3=per_expert_call). Uses the real Hexagon v81 HMX int8 path (activation.ub x weight.b +
+     * bias = mxmem2 + non-retain after.uh = acc:2x1) by default, with HVX vrmpy fallback when pass_mode
+     * bit 1 is set, grain == 2 (per_32), N % 32 != 0, or HMX lock is unavailable.
+     */
+    AEEResult gemm_ts_int8(
+        in sequence<octet> A_i8,
+        in sequence<float> A_sc,
+        in sequence<octet> B_ptq,
+        rout sequence<float> C_f32,
+        in long M,
+        in long K,
+        in long N,
+        in long planes,
+        in long grain,
+        in long pass_mode
+    );
 };
 
 #endif

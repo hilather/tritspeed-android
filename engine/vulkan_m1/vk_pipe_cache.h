@@ -194,4 +194,46 @@ static inline int tf_pipe_cache_save(const char *dir, const char *path, const Tf
     return 1;
 }
 
+/* Resolves a writable pipeline cache directory unless TF_VK_PIPELINE_CACHE=0.
+ * Priority: TF_VK_PIPELINE_CACHE_DIR -> XDG_CACHE_HOME/tensorfold_vk -> TMPDIR/tensorfold_vk_cache
+ *           -> /data/local/tmp/tensorfold_vk_cache (Android) or /tmp/tensorfold_vk_cache (Linux).
+ * Returns 1 if a writable directory was resolved into out_dir, else 0. */
+static inline int tf_pipe_cache_try_dir(const char *cand, char *out_dir, size_t cap) {
+    if (!cand || !cand[0] || !out_dir || cap == 0) return 0;
+    if (mkdir(cand, 0700) != 0 && errno != EEXIST) return 0;
+    if (access(cand, W_OK | R_OK | X_OK) != 0) return 0;
+    int n = snprintf(out_dir, cap, "%s", cand);
+    return (n > 0 && (size_t)n < cap) ? 1 : 0;
+}
+
+static inline int tf_pipe_cache_resolve_dir(char *out_dir, size_t cap) {
+    if (!out_dir || cap == 0) return 0;
+    out_dir[0] = '\0';
+    const char *toggle = getenv("TF_VK_PIPELINE_CACHE");
+    if (toggle && toggle[0] == '0') return 0;
+
+    const char *env_dir = getenv("TF_VK_PIPELINE_CACHE_DIR");
+    if (env_dir && env_dir[0] != '\0') {
+        return tf_pipe_cache_try_dir(env_dir, out_dir, cap);
+    }
+
+    char buf[768];
+    const char *xdg = getenv("XDG_CACHE_HOME");
+    if (xdg && xdg[0] != '\0') {
+        int n = snprintf(buf, sizeof(buf), "%s/tensorfold_vk", xdg);
+        if (n > 0 && (size_t)n < sizeof(buf) && tf_pipe_cache_try_dir(buf, out_dir, cap)) return 1;
+    }
+    const char *tmp = getenv("TMPDIR");
+    if (tmp && tmp[0] != '\0') {
+        int n = snprintf(buf, sizeof(buf), "%s/tensorfold_vk_cache", tmp);
+        if (n > 0 && (size_t)n < sizeof(buf) && tf_pipe_cache_try_dir(buf, out_dir, cap)) return 1;
+    }
+#ifdef __ANDROID__
+    if (tf_pipe_cache_try_dir("/data/local/tmp/tensorfold_vk_cache", out_dir, cap)) return 1;
+#else
+    if (tf_pipe_cache_try_dir("/tmp/tensorfold_vk_cache", out_dir, cap)) return 1;
+#endif
+    return 0;
+}
+
 #endif /* TF_VK_PIPE_CACHE_H */

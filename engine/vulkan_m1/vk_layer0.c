@@ -55,11 +55,19 @@ typedef struct {
     VkResult fail_res;
 } PipeCompileWorker;
 
+static int l0_pipe_requires_idot4x8(uint32_t pipe_id) {
+    return pipe_id == VK_PIPE_TS_GATE_UP_IDOT_M2 ||
+           pipe_id == VK_PIPE_TS_DOWN_IDOT_M2 ||
+           pipe_id == VK_PIPE_TS_GATE_UP_IDOT_MB ||
+           pipe_id == VK_PIPE_TS_DOWN_IDOT_MB;
+}
+
 static void *l0_pipe_worker(void *arg) {
     PipeCompileWorker *w = (PipeCompileWorker *)arg;
     for (;;) {
         uint32_t idx = __sync_fetch_and_add(w->next_idx, 1u);
         if (idx >= w->pipe_count) break;
+        if (w->cpcis[idx].stage.module == VK_NULL_HANDLE) continue;
         VkResult r = vkCreateComputePipelines(w->device, w->cache, 1, &w->cpcis[idx], NULL, &w->out_pipes[idx]);
         if (r != VK_SUCCESS && w->fail_res == VK_SUCCESS) {
             w->fail_res = r;
@@ -95,6 +103,8 @@ typedef struct {
     VkPipeline pipe;
     uint32_t bindings;
     uint32_t pc_bytes;
+    const uint32_t *spv_words;
+    size_t spv_byte_len;
 } VkPipe;
 
 typedef struct {
@@ -113,6 +123,10 @@ typedef struct {
     VkQueryPool qpool;
     float ts_period;
     VkDescriptorPool desc_pool;
+    VkPipelineCache pipe_cache;
+    TfPipeCacheKey cache_key;
+    char cache_dir[768];
+    char cache_path[1024];
     VkPipe pipes[MAX_PIPES];
     uint32_t pipe_count;
     VkSlab slabs[MAX_SLABS];
@@ -124,7 +138,80 @@ typedef struct {
     uint32_t n_disp;        /* dispatches recorded into cmd since the last begin */
     uint32_t last_pipe;     /* cached bound compute pipeline id (UINT32_MAX = none) */
     int auto_flush_failed;  /* an automatic mid-buffer flush failed: the next submit reports it */
+    int has_idot4x8;        /* VK_KHR_shader_integer_dot_product + 4x8-bit packed signed HW accel */
 } VkCtx;
+
+static int l0_pipe_is_lazy(uint32_t pipe_id) {
+    /* Optional default-off rot_* and idot_* pipelines (71..78): compile lazily on demand unless TF_VK_LAZY_PIPES=0. */
+    const char *e = getenv("TF_VK_LAZY_PIPES");
+    if (e && e[0] == '0') return 0;
+    return (pipe_id >= VK_PIPE_TS_GATE_UP_ROT_M2);
+}
+
+static size_t l0_save_pipe_cache(VkCtx *c) {
+    if (!c || c->cache_path[0] == '\0' || c->pipe_cache == VK_NULL_HANDLE) return 0;
+    size_t blob_sz = 0;
+    if (vkGetPipelineCacheData(c->device, c->pipe_cache, &blob_sz, NULL) != VK_SUCCESS ||
+        blob_sz == 0 || blob_sz > TF_PIPE_CACHE_MAX_BYTES) {
+        return 0;
+    }
+    uint8_t *blob = (uint8_t *)malloc(blob_sz);
+    if (!blob) return 0;
+    size_t got_sz = blob_sz;
+    size_t saved = 0;
+    VkResult gr = vkGetPipelineCacheData(c->device, c->pipe_cache, &got_sz, blob);
+    if ((gr == VK_SUCCESS || gr == VK_INCOMPLETE) && got_sz > 0) {
+        if (tf_pipe_cache_save(c->cache_dir, c->cache_path, &c->cache_key, blob, got_sz)) {
+            saved = got_sz;
+        }
+    }
+    free(blob);
+    return saved;
+}
+
+int tf_vk_l0_ensure_pipe(void *opaque, uint32_t pipe_id) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || pipe_id >= c->pipe_count) return -1;
+    if (c->pipes[pipe_id].pipe != VK_NULL_HANDLE) return 0;
+    if (!c->pipes[pipe_id].spv_words || c->pipes[pipe_id].spv_byte_len == 0) return -1;
+    if (!c->has_idot4x8 && l0_pipe_requires_idot4x8(pipe_id)) return -1;
+
+    uint64_t t0 = l0_now_ns();
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkShaderModuleCreateInfo smci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = c->pipes[pipe_id].spv_byte_len,
+        .pCode = c->pipes[pipe_id].spv_words,
+    };
+    if (vkCreateShaderModule(c->device, &smci, NULL, &mod) != VK_SUCCESS) return -1;
+    VkComputePipelineCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = mod,
+            .pName = "main",
+        },
+        .layout = c->pipes[pipe_id].pl,
+    };
+    VkPipeline out = VK_NULL_HANDLE;
+    VkResult r = vkCreateComputePipelines(c->device, c->pipe_cache, 1, &cpci, NULL, &out);
+    vkDestroyShaderModule(c->device, mod, NULL);
+    if (r != VK_SUCCESS || out == VK_NULL_HANDLE) {
+        fprintf(stderr, "VK_L0_LAZY_ERR pipe=%u res=%d\n", pipe_id, (int)r);
+        return -1;
+    }
+    c->pipes[pipe_id].pipe = out;
+    size_t saved = l0_save_pipe_cache(c);
+    fprintf(stderr, "VK_PIPE_LAZY pipe=%u compile_ms=%.1f save_kb=%.1f\n",
+            pipe_id, (double)(l0_now_ns() - t0) / 1e6, (double)saved / 1024.0);
+    return 0;
+}
+
+int tf_vk_l0_has_idot4x8(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->has_idot4x8 : 0;
+}
 
 /* Very long command buffers lose the device on Adreno (VK_ERROR_DEVICE_LOST). When one buffer reaches
  * TF_VK_AUTO_FLUSH dispatches (default 1024, 0 = off), it is submitted and waited for and recording goes on
@@ -162,6 +249,7 @@ void tf_vk_l0_close(void *opaque) {
     if (c->fence) vkDestroyFence(c->device, c->fence, NULL);
         if (c->cmd_pool) vkDestroyCommandPool(c->device, c->cmd_pool, NULL);
         if (c->desc_pool) vkDestroyDescriptorPool(c->device, c->desc_pool, NULL);
+        if (c->pipe_cache) vkDestroyPipelineCache(c->device, c->pipe_cache, NULL);
         for (uint32_t i = 0; i < c->pipe_count; ++i) {
             if (c->pipes[i].pipe) vkDestroyPipeline(c->device, c->pipes[i].pipe, NULL);
             if (c->pipes[i].pl) vkDestroyPipelineLayout(c->device, c->pipes[i].pl, NULL);
@@ -200,19 +288,35 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     CHECK(vkEnumeratePhysicalDevices(c->instance, &ndev, devs));
     c->phys = devs[0];
 
-    VkPhysicalDeviceSubgroupProperties sg = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+    const int has_idot_ext = l0_has_device_ext(c->phys, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+    VkPhysicalDeviceShaderIntegerDotProductProperties p_idot = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES,
+    };
+    VkPhysicalDeviceSubgroupProperties sg = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+        .pNext = has_idot_ext ? (void *)&p_idot : NULL,
+    };
     VkPhysicalDeviceProperties2 props2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg };
     vkGetPhysicalDeviceProperties2(c->phys, &props2);
 
-    VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    VkPhysicalDeviceShaderIntegerDotProductFeatures f_idot = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+    };
+    VkPhysicalDeviceVulkan12Features f12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = has_idot_ext ? (void *)&f_idot : NULL,
+    };
     VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12 };
     VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11 };
     vkGetPhysicalDeviceFeatures2(c->phys, &f2);
     vkGetPhysicalDeviceMemoryProperties(c->phys, &c->mem_props);
 
+    const int enable_idot = (has_idot_ext && f_idot.shaderIntegerDotProduct) ? 1 : 0;
+    c->has_idot4x8 = (enable_idot && p_idot.integerDotProduct4x8BitPackedSignedAccelerated) ? 1 : 0;
+
     c->ts_period = props2.properties.limits.timestampPeriod;
     fprintf(stderr, "VK_CAPS device=\"%s\" api=%u.%u.%u subgroup=%u sg_ops=0x%x "
-            "s8=%u s16=%u f16=%u i8=%u bda=%u timeline=%u max_ssbo=%u max_shm=%u\n",
+            "s8=%u s16=%u f16=%u i8=%u bda=%u timeline=%u idot=%u idot4x8=%u max_ssbo=%u max_shm=%u\n",
             props2.properties.deviceName,
             VK_VERSION_MAJOR(props2.properties.apiVersion),
             VK_VERSION_MINOR(props2.properties.apiVersion),
@@ -221,6 +325,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
             f12.storageBuffer8BitAccess, f11.storageBuffer16BitAccess,
             f12.shaderFloat16, f12.shaderInt8,
             f12.bufferDeviceAddress, f12.timelineSemaphore,
+            (uint32_t)enable_idot, (uint32_t)c->has_idot4x8,
             props2.properties.limits.maxStorageBufferRange,
             props2.properties.limits.maxComputeSharedMemorySize);
     for (uint32_t i = 0; i < c->mem_props.memoryHeapCount; ++i) {
@@ -240,8 +345,13 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     }
     if (c->family == nq) goto fail;
 
+    VkPhysicalDeviceShaderIntegerDotProductFeatures en_idot = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+        .shaderIntegerDotProduct = VK_TRUE,
+    };
     VkPhysicalDeviceVulkan12Features en12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = enable_idot ? (void *)&en_idot : NULL,
         .storageBuffer8BitAccess = f12.storageBuffer8BitAccess,
         .uniformAndStorageBuffer8BitAccess = f12.uniformAndStorageBuffer8BitAccess,
         .shaderInt8 = f12.shaderInt8,
@@ -263,9 +373,10 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         .pQueuePriorities = &prio,
     };
     const int has_fb_ext = l0_has_device_ext(c->phys, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
-    const char *dev_exts[1];
+    const char *dev_exts[2];
     uint32_t dev_ext_count = 0;
     if (has_fb_ext) dev_exts[dev_ext_count++] = VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME;
+    if (enable_idot) dev_exts[dev_ext_count++] = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
 
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -287,32 +398,29 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     };
     CHECK(vkCreateDescriptorPool(c->device, &dpci, NULL, &c->desc_pool));
 
-    /* Pipeline creation: timed, feedback-instrumented, persisted via VkPipelineCache, and parallelized on cold launch. */
+    /* Pipeline creation: timed, feedback-instrumented, persisted via VkPipelineCache (default ON),
+     * lazy-compiled for optional rot/idot pipelines, and parallelized on cold launch. */
     const uint64_t t_pipe0 = l0_now_ns();
-    const char *cache_dir = getenv("TF_VK_PIPELINE_CACHE_DIR");
-    const char *cache_toggle = getenv("TF_VK_PIPELINE_CACHE");
-    const int cache_persist = (cache_dir && cache_dir[0] != '\0') && !(cache_toggle && cache_toggle[0] == '0');
-    char cache_path[1024];
-    cache_path[0] = '\0';
-    if (cache_persist) {
-        int pn = snprintf(cache_path, sizeof(cache_path), "%s/pipelines.bin", cache_dir);
-        if (pn <= 0 || (size_t)pn >= sizeof(cache_path)) cache_path[0] = '\0';
+    c->cache_dir[0] = '\0';
+    c->cache_path[0] = '\0';
+    if (tf_pipe_cache_resolve_dir(c->cache_dir, sizeof(c->cache_dir))) {
+        int pn = snprintf(c->cache_path, sizeof(c->cache_path), "%s/pipelines.bin", c->cache_dir);
+        if (pn <= 0 || (size_t)pn >= sizeof(c->cache_path)) c->cache_path[0] = '\0';
     }
 
-    TfPipeCacheKey pkey;
-    memset(&pkey, 0, sizeof(pkey));
-    pkey.vendor_id = props2.properties.vendorID;
-    pkey.device_id = props2.properties.deviceID;
-    pkey.driver_version = props2.properties.driverVersion;
-    memcpy(pkey.uuid, props2.properties.pipelineCacheUUID, TF_PIPE_CACHE_UUID_LEN);
-    pkey.spv_hash = l0_hash_spv_pipes(pipes, pipe_count);
-    pkey.pipe_count = pipe_count;
+    memset(&c->cache_key, 0, sizeof(c->cache_key));
+    c->cache_key.vendor_id = props2.properties.vendorID;
+    c->cache_key.device_id = props2.properties.deviceID;
+    c->cache_key.driver_version = props2.properties.driverVersion;
+    memcpy(c->cache_key.uuid, props2.properties.pipelineCacheUUID, TF_PIPE_CACHE_UUID_LEN);
+    c->cache_key.spv_hash = l0_hash_spv_pipes(pipes, pipe_count);
+    c->cache_key.pipe_count = pipe_count;
 
     uint8_t *loaded_blob = NULL;
     size_t loaded_size = 0;
     int cache_loaded = 0;
-    if (cache_path[0] != '\0') {
-        cache_loaded = tf_pipe_cache_load(cache_path, &pkey, &loaded_blob, &loaded_size);
+    if (c->cache_path[0] != '\0') {
+        cache_loaded = tf_pipe_cache_load(c->cache_path, &c->cache_key, &loaded_blob, &loaded_size);
     }
 
     VkPipelineCache main_cache = VK_NULL_HANDLE;
@@ -333,6 +441,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     }
     free(loaded_blob);
     loaded_blob = NULL;
+    c->pipe_cache = main_cache;
 
     VkShaderModule mods[MAX_PIPES];
     VkComputePipelineCreateInfo cpcis[MAX_PIPES];
@@ -348,6 +457,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     memset(fb_cis, 0, sizeof(fb_cis));
 
     c->pipe_count = pipe_count;
+    uint32_t compiled_count = 0;
     VkResult pipe_prep_err = VK_SUCCESS;
     for (uint32_t i = 0; i < pipe_count; ++i) {
         VkDescriptorSetLayoutBinding b[16];
@@ -382,6 +492,17 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         pipe_prep_err = vkCreatePipelineLayout(c->device, &plci, NULL, &c->pipes[i].pl);
         if (pipe_prep_err != VK_SUCCESS) break;
 
+        c->pipes[i].bindings = pipes[i].binding_count;
+        c->pipes[i].pc_bytes = pipes[i].pc_bytes;
+        c->pipes[i].spv_words = pipes[i].words;
+        c->pipes[i].spv_byte_len = pipes[i].byte_len;
+        if (!c->has_idot4x8 && l0_pipe_requires_idot4x8(i)) {
+            continue;
+        }
+        if (l0_pipe_is_lazy(i)) {
+            continue;
+        }
+        compiled_count++;
         VkShaderModuleCreateInfo smci = {
             .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             .codeSize = pipes[i].byte_len,
@@ -409,8 +530,6 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
             },
             .layout = c->pipes[i].pl,
         };
-        c->pipes[i].bindings = pipes[i].binding_count;
-        c->pipes[i].pc_bytes = pipes[i].pc_bytes;
     }
 
     uint32_t use_threads = 1;
@@ -429,6 +548,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
 
         if (use_threads <= 1) {
             for (uint32_t i = 0; i < pipe_count; ++i) {
+                if (cpcis[i].stage.module == VK_NULL_HANDLE) continue;
                 VkResult pr = vkCreateComputePipelines(c->device, main_cache, 1, &cpcis[i], NULL, &out_pipes[i]);
                 if (pr != VK_SUCCESS) { pipe_prep_err = pr; break; }
             }
@@ -510,32 +630,20 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     }
 
     size_t saved_size = 0;
-    if (cache_path[0] != '\0' && main_cache != VK_NULL_HANDLE) {
+    if (c->cache_path[0] != '\0' && main_cache != VK_NULL_HANDLE) {
         size_t blob_sz = 0;
         if (vkGetPipelineCacheData(c->device, main_cache, &blob_sz, NULL) == VK_SUCCESS &&
             blob_sz > 0 && blob_sz <= TF_PIPE_CACHE_MAX_BYTES) {
-            const int need_save = !cache_loaded || (has_fb_ext && fb_hits < pipe_count) || (blob_sz != loaded_size);
+            const int need_save = !cache_loaded || (has_fb_ext && fb_hits < compiled_count) || (blob_sz != loaded_size);
             if (need_save) {
-                uint8_t *blob = (uint8_t *)malloc(blob_sz);
-                if (blob) {
-                    size_t got_sz = blob_sz;
-                    VkResult gr = vkGetPipelineCacheData(c->device, main_cache, &got_sz, blob);
-                    if ((gr == VK_SUCCESS || gr == VK_INCOMPLETE) && got_sz > 0) {
-                        if (tf_pipe_cache_save(cache_dir, cache_path, &pkey, blob, got_sz)) {
-                            saved_size = got_sz;
-                        }
-                    }
-                    free(blob);
-                }
+                saved_size = l0_save_pipe_cache(c);
             }
         }
     }
-    if (main_cache != VK_NULL_HANDLE) {
-        vkDestroyPipelineCache(c->device, main_cache, NULL);
-    }
     const uint64_t t_pipe2 = l0_now_ns();
-    fprintf(stderr, "VK_PIPE_TIMING pipes=%u wall_ms=%.1f drv_ms=%.1f save_ms=%.1f cache_loaded=%d load_kb=%.1f save_kb=%.1f fb_valid=%u fb_hits=%u threads=%u\n",
+    fprintf(stderr, "VK_PIPE_TIMING pipes=%u compiled=%u wall_ms=%.1f drv_ms=%.1f save_ms=%.1f cache_loaded=%d load_kb=%.1f save_kb=%.1f fb_valid=%u fb_hits=%u threads=%u cache_dir=\"%s\"\n",
             pipe_count,
+            compiled_count,
             (double)(t_pipe1 - t_pipe0) / 1e6,
             (double)drv_ns / 1e6,
             (double)(t_pipe2 - t_pipe1) / 1e6,
@@ -544,7 +652,8 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
             (double)saved_size / 1024.0,
             fb_valid,
             fb_hits,
-            use_threads);
+            use_threads,
+            c->cache_dir);
 
     VkCommandPoolCreateInfo cci = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -658,6 +767,56 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         if (vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
         if (vkMapMemory(c->device, b.memory, 0, bytes, 0, &b.mapped) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
     }
+    b.size = bytes;
+    int32_t id = (int32_t)c->buf_count++;
+    c->bufs[id] = b;
+    if (out_mapped) *out_mapped = b.mapped;
+    return id;
+}
+
+int32_t tf_vk_l0_alloc_cached(void *opaque, size_t bytes, void **out_mapped) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || c->buf_count >= MAX_BUFS || bytes == 0) return -1;
+    VkBuf b = {0};
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = bytes,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    };
+    if (vkCreateBuffer(c->device, &bci, NULL, &b.buffer) != VK_SUCCESS) return -1;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(c->device, b.buffer, &mr);
+    uint32_t idx = UINT32_MAX;
+    const VkMemoryPropertyFlags want_c = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_COHERENT_BIT |
+                                         VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+        if ((mr.memoryTypeBits & (1u << i)) &&
+            ((c->mem_props.memoryTypes[i].propertyFlags & (want_c | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) ==
+             (want_c | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) {
+            idx = i; break;
+        }
+    }
+    if (idx == UINT32_MAX) {
+        for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+            if ((mr.memoryTypeBits & (1u << i)) &&
+                ((c->mem_props.memoryTypes[i].propertyFlags & want_c) == want_c)) {
+                idx = i; break;
+            }
+        }
+    }
+    if (idx == UINT32_MAX) {
+        drop_buf(c, &b);
+        return tf_vk_l0_alloc(opaque, bytes, out_mapped);
+    }
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = idx,
+    };
+    if (vkAllocateMemory(c->device, &mai, NULL, &b.memory) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
+    if (vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
+    if (vkMapMemory(c->device, b.memory, 0, bytes, 0, &b.mapped) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
     b.size = bytes;
     int32_t id = (int32_t)c->buf_count++;
     c->bufs[id] = b;
@@ -842,6 +1001,12 @@ void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
         vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &fb, 0, NULL, 0, NULL);
     }
+    if (c->pipes[pipe_id].pipe == VK_NULL_HANDLE) {
+        if (tf_vk_l0_ensure_pipe(opaque, pipe_id) != 0) {
+            c->auto_flush_failed = 1;
+            return;
+        }
+    }
     if (pipe_id != c->last_pipe) {
         vkCmdBindPipeline(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pipe);
         c->last_pipe = pipe_id;
@@ -884,6 +1049,12 @@ void tf_vk_l0_dispatch_ind_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
                               int32_t ind_buf_id, uint64_t ind_off) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c || c->auto_flush_failed || ind_buf_id < 0 || (uint32_t)ind_buf_id >= c->buf_count) return;
+    if (c->pipes[pipe_id].pipe == VK_NULL_HANDLE) {
+        if (tf_vk_l0_ensure_pipe(opaque, pipe_id) != 0) {
+            c->auto_flush_failed = 1;
+            return;
+        }
+    }
     if (pipe_id != c->last_pipe) {
         vkCmdBindPipeline(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pipe);
         c->last_pipe = pipe_id;

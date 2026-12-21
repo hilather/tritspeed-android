@@ -1,0 +1,110 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#include "common.glsl"
+
+// Hardware-accelerated packed 4x8-bit INT8 ternary expert gate_proj + up_proj + SiLU (M=1/2 decode).
+// Exact Piece 0 semantics (all 4 activation grains, 0 ULP non-contracted scale-accumulate).
+// Dispatch: (ceil(n / 4), n_uniq, 1) with 64 threads (each 32-lane half takes 2 columns: gate + up).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XQBuf { int XQ4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
+layout(set = 0, binding = 3) readonly buffer UnionBuf { uvec4 UNION[]; };
+layout(set = 0, binding = 4) readonly buffer SInfoBuf { uint SINFO[]; };
+layout(set = 0, binding = 5) writeonly buffer OutBuf { float H[]; };
+layout(set = 0, binding = 6) readonly buffer WBuf2 { uint W2[]; };
+layout(set = 0, binding = 7) readonly buffer WBuf3 { uint W3[]; };
+layout(set = 0, binding = 8) readonly buffer ScBuf { float SC[]; };
+
+layout(push_constant) uniform PC {
+    uint n_uniq;
+    uint topk;
+    uint n;      // d_ff
+    uint k;      // d_model
+    uint grain;  // 0=per_token, 1=per_128, 2=per_32, 3=per_expert_call
+} pc;
+
+#include "ts_idot_common.glsl"
+
+#define IDOT_M2_ROW(BUF, ROW_BASE, PO, TWO, RA_C, RB_C)                                                             \
+    {                                                                                                               \
+        uint b = (ROW_BASE) + (PO);                                                                                 \
+        float d = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                                  \
+        int w4 = lane_trits_s8x4(TS_LOAD_W(BUF, b + m.word), m);                                                    \
+        ts_idot_accum_plane(w4, xa, d, blk, sca, pc.grain, lane, sb_base, RA_C);                                    \
+        if (TWO) ts_idot_accum_plane(w4, xb, d, blk, scb, pc.grain, lane, sb_base, RB_C);                           \
+    }
+
+#define IDOT_M2_BODY(PL, TWO, BUF)                                                                                  \
+    uint bw = 7u * PL;                                                                                              \
+    for (uint blk = 0u; blk < nb; ++blk) {                                                                          \
+        int xa = XQ4[xa4 + blk * 32u + lane];                                                                       \
+        int xb = TWO ? XQ4[xb4 + blk * 32u + lane] : 0;                                                             \
+        uint bo = blk * bw;                                                                                         \
+        for (uint p = 0u; p < PL; ++p) {                                                                            \
+            uint po = bo + 7u * p;                                                                                  \
+            IDOT_M2_ROW(BUF, rw.x, po, TWO, ra.x, rb.x)                                                             \
+            IDOT_M2_ROW(BUF, rw.y, po, TWO, ra.y, rb.y)                                                             \
+            IDOT_M2_ROW(BUF, rw.z, po, TWO, ra.z, rb.z)                                                             \
+            IDOT_M2_ROW(BUF, rw.w, po, TWO, ra.w, rb.w)                                                             \
+        }                                                                                                           \
+    }
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint u = gl_WorkGroupID.y;
+    if (u >= pc.n_uniq) return;
+    uvec4 ent = UNION[u];
+    bool has0 = ent.y != 0xffffffffu;
+    bool has1 = ent.z != 0xffffffffu;
+    if (!has0 && !has1) return;
+
+    uint info = SINFO[ent.x];
+    uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
+    uint planes = ((info >> 30u) & 1u) + 1u;
+    uint base = info & 0x1fffffffu;
+    uint nb = pc.k >> 7u;
+    uint lane = t & 31u;
+    uint sb_base = gl_SubgroupInvocationID & ~31u;
+    uint c0 = (gl_WorkGroupID.x * 2u + (t >> 5u)) * 2u;
+    if (c0 >= pc.n) return;
+    uint c1 = min(c0 + 1u, pc.n - 1u);
+
+    uint xb4 = has1 ? (pc.k >> 2u) : 0u;
+    uint xa4 = has0 ? 0u : xb4;
+    uint sca = ts_idot_sc_base(has0 ? 0u : 1u, nb, pc.grain);
+    uint scb = ts_idot_sc_base(1u, nb, pc.grain);
+    LaneMap m = lane_map(lane);
+    uint row_words = nb * 7u * planes;
+    uvec4 rw = uvec4(base) + uvec4(c0, c1, pc.n + c0, pc.n + c1) * row_words;
+    bool two = has0 && has1;
+
+    vec4 ra = vec4(0.0);
+    vec4 rb = vec4(0.0);
+    if (planes == 2u) {
+        if (two) {
+            if (buf_id == 0u) { IDOT_M2_BODY(2u, true, 0u) } else if (buf_id == 1u) { IDOT_M2_BODY(2u, true, 1u) } else { IDOT_M2_BODY(2u, true, 3u) }
+        } else {
+            if (buf_id == 0u) { IDOT_M2_BODY(2u, false, 0u) } else if (buf_id == 1u) { IDOT_M2_BODY(2u, false, 1u) } else { IDOT_M2_BODY(2u, false, 3u) }
+        }
+    } else {
+        if (two) {
+            if (buf_id == 2u) { IDOT_M2_BODY(1u, true, 2u) } else if (buf_id == 0u) { IDOT_M2_BODY(1u, true, 0u) } else if (buf_id == 3u) { IDOT_M2_BODY(1u, true, 3u) } else { IDOT_M2_BODY(1u, true, 1u) }
+        } else {
+            if (buf_id == 2u) { IDOT_M2_BODY(1u, false, 2u) } else if (buf_id == 0u) { IDOT_M2_BODY(1u, false, 0u) } else if (buf_id == 3u) { IDOT_M2_BODY(1u, false, 3u) } else { IDOT_M2_BODY(1u, false, 1u) }
+        }
+    }
+    if (!two) rb = ra;
+
+    if (lane == 0u) {
+        if (has0) {
+            H[ent.y * pc.n + c0] = tf_silu(ra.x) * ra.z;
+            if (c0 + 1u < pc.n) H[ent.y * pc.n + c1] = tf_silu(ra.y) * ra.w;
+        }
+        if (has1) {
+            H[(pc.topk + ent.z) * pc.n + c0] = tf_silu(rb.x) * rb.z;
+            if (c0 + 1u < pc.n) H[(pc.topk + ent.z) * pc.n + c1] = tf_silu(rb.y) * rb.w;
+        }
+    }
+}
