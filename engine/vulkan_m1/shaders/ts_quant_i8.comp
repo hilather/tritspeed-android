@@ -36,6 +36,21 @@ int quant_rne_clamp127(float x) {
     return clamp(q, -127, 127);
 }
 
+// Refine OpFDiv (up to 2.5 ULP in Vulkan spec) via 1 FMA residual step to <= 0.5 ULP vs IEEE-754.
+float exact_div_127_over(float amax) {
+    precise float inv0 = 127.0 / amax;
+    precise float r = fma(-inv0, amax, 127.0);
+    precise float inv = fma(r, 1.0 / amax, inv0);
+    return inv;
+}
+
+float exact_div_over_127(float amax) {
+    precise float sc0 = amax / 127.0;
+    precise float r = fma(-sc0, 127.0, amax);
+    precise float sc = fma(r, 1.0 / 127.0, sc0);
+    return sc;
+}
+
 float reduce_max128(uint t, float v) {
     sh_max[t] = v;
     barrier();
@@ -73,8 +88,8 @@ void main() {
         float v = IN[row * pc.K + blk * 128u + t];
         float amax = reduce_max128(t, abs(v));
         bool z = (amax == 0.0 || isinf(amax) || isnan(amax));
-        precise float sc = z ? 0.0 : (amax / 127.0);
-        precise float inv = z ? 0.0 : (127.0 / amax);
+        precise float sc = z ? 0.0 : exact_div_over_127(amax);
+        precise float inv = z ? 0.0 : exact_div_127_over(amax);
         if (t == 0u) OUT_SC[row * nb + blk] = sc;
         precise float prod = v * inv;
         sh_q[t] = z ? 0 : quant_rne_clamp127(prod);
@@ -102,8 +117,8 @@ void main() {
         }
         float amax = sh_max[qbase];
         bool z = (amax == 0.0 || isinf(amax) || isnan(amax));
-        precise float sc = z ? 0.0 : (amax / 127.0);
-        precise float inv = z ? 0.0 : (127.0 / amax);
+        precise float sc = z ? 0.0 : exact_div_over_127(amax);
+        precise float inv = z ? 0.0 : exact_div_127_over(amax);
         if (ql == 0u) OUT_SC[row * (nb * 4u) + blk * 4u + q] = sc;
         precise float prod = v * inv;
         sh_q[t] = z ? 0 : quant_rne_clamp127(prod);
@@ -123,8 +138,8 @@ void main() {
         }
         float amax = reduce_max128(t, lmax);
         bool z = (amax == 0.0 || isinf(amax) || isnan(amax));
-        precise float sc = z ? 0.0 : (amax / 127.0);
-        precise float inv = z ? 0.0 : (127.0 / amax);
+        precise float sc = z ? 0.0 : exact_div_over_127(amax);
+        precise float inv = z ? 0.0 : exact_div_127_over(amax);
         if (t == 0u) OUT_SC[row] = sc;
         uint word_row = row * (pc.K >> 2u);
         for (uint blk = 0u; blk < nb; ++blk) {
@@ -145,8 +160,8 @@ void main() {
     }
     float amax = reduce_max128(t, lmax);
     bool z = (amax == 0.0 || isinf(amax) || isnan(amax));
-    precise float sc = z ? 0.0 : (amax / 127.0);
-    precise float inv = z ? 0.0 : (127.0 / amax);
+    precise float sc = z ? 0.0 : exact_div_over_127(amax);
+    precise float inv = z ? 0.0 : exact_div_127_over(amax);
     if (t == 0u) OUT_SC[0] = sc;
     uint total_blks = total >> 7u;
     for (uint blk = 0u; blk < total_blks; ++blk) {
