@@ -196,9 +196,14 @@ int32_t tf_vk_adpf_current_tid(void) {
 #endif
 }
 
+static int adpf_pin_spec_is_off(const char *spec) {
+    return !spec || !spec[0] || tf_ascii_eq_ci(spec, "off") || tf_ascii_eq_ci(spec, "none") || strcmp(spec, "0") == 0;
+}
+
 void tf_vk_adpf_pin_io_worker(void) {
-    adpf_ensure_init();
     const char *spec = getenv("TF_VK_PIN_IO");
+    if (adpf_pin_spec_is_off(spec)) return;
+    adpf_ensure_init();
     uint64_t mask = 0;
     TfPinMode mode = tf_adpf_parse_pin_spec(spec, &g_rt.topo, &mask);
     if (mode != TF_PIN_OFF && mask != 0) {
@@ -245,13 +250,16 @@ static const char *pin_mode_name(TfPinMode m) {
 }
 
 TfVkAdpfSession *tf_vk_adpf_begin(const int32_t *extra_tids, size_t extra_count) {
+    const int adpf_on = adpf_env_bool("TF_VK_ADPF", 0);
+    const char *dec_spec = getenv("TF_VK_PIN_DECODE");
+    if (!adpf_on && adpf_pin_spec_is_off(dec_spec)) return NULL;
+
     adpf_ensure_init();
 
     TfVkAdpfSession *s = (TfVkAdpfSession *)calloc(1, sizeof(TfVkAdpfSession));
     if (!s) return NULL;
     s->cur_headroom = NAN;
 
-    const int adpf_on = adpf_env_bool("TF_VK_ADPF", 1);
     const int thermal_eff = adpf_env_bool("TF_VK_ADPF_THERMAL_EFF", 1);
     int64_t explicit_target_ns = 0;
     const char *tgt_env = getenv("TF_VK_ADPF_TARGET_MS");
@@ -260,7 +268,6 @@ TfVkAdpfSession *tf_vk_adpf_begin(const int32_t *extra_tids, size_t extra_count)
         if (ms >= 20.0 && ms <= 1000.0) explicit_target_ns = (int64_t)(ms * 1e6);
     }
 
-    const char *dec_spec = getenv("TF_VK_PIN_DECODE");
     const char *io_spec = getenv("TF_VK_PIN_IO");
     uint64_t dec_mask = 0;
     s->decode_pin_mode = tf_adpf_parse_pin_spec(dec_spec, &g_rt.topo, &dec_mask);
