@@ -857,7 +857,6 @@ static void ts_int8_hvx_slice(uint32_t tid, uint32_t n_threads) {
     if (n0 >= n1) return;
 
     int8_t trits_128[128] __attribute__((aligned(128)));
-    int8_t q_al[4][128] __attribute__((aligned(128)));
 
     for (uint32_t n = n0; n < n1; ++n) {
         const uint8_t *w_row = B_ptq + (size_t)n * row_bytes;
@@ -878,15 +877,10 @@ static void ts_int8_hvx_slice(uint32_t tid, uint32_t n_threads) {
                         const int8_t *p1 = a_s8 + (size_t)(m + 1U) * (size_t)uK + k_off;
                         const int8_t *p2 = a_s8 + (size_t)(m + 2U) * (size_t)uK + k_off;
                         const int8_t *p3 = a_s8 + (size_t)(m + 3U) * (size_t)uK + k_off;
-                        HVX_Vector vq0, vq1, vq2, vq3;
-                        if (((uintptr_t)p0 & 127U) == 0U) vq0 = *(const HVX_Vector *)p0;
-                        else { memcpy(q_al[0], p0, 128U); vq0 = *(const HVX_Vector *)q_al[0]; }
-                        if (((uintptr_t)p1 & 127U) == 0U) vq1 = *(const HVX_Vector *)p1;
-                        else { memcpy(q_al[1], p1, 128U); vq1 = *(const HVX_Vector *)q_al[1]; }
-                        if (((uintptr_t)p2 & 127U) == 0U) vq2 = *(const HVX_Vector *)p2;
-                        else { memcpy(q_al[2], p2, 128U); vq2 = *(const HVX_Vector *)q_al[2]; }
-                        if (((uintptr_t)p3 & 127U) == 0U) vq3 = *(const HVX_Vector *)p3;
-                        else { memcpy(q_al[3], p3, 128U); vq3 = *(const HVX_Vector *)q_al[3]; }
+                        HVX_Vector vq0 = *(const HVX_UVector *)p0;
+                        HVX_Vector vq1 = *(const HVX_UVector *)p1;
+                        HVX_Vector vq2 = *(const HVX_UVector *)p2;
+                        HVX_Vector vq3 = *(const HVX_UVector *)p3;
 
                         HVX_Vector va0 = Q6_Vw_vrmpy_VbVb(vt, vq0);
                         HVX_Vector va1 = Q6_Vw_vrmpy_VbVb(vt, vq1);
@@ -930,13 +924,14 @@ static void ts_int8_hvx_slice(uint32_t tid, uint32_t n_threads) {
                     }
                     for (; m < uM; ++m) {
                         const int8_t *qb = a_s8 + (size_t)m * (size_t)uK + k_off;
-                        int32_t sum128;
-                        if (((uintptr_t)qb & 127U) == 0U) {
-                            sum128 = hvx_dot128_s8s8(trits_128, qb);
-                        } else {
-                            memcpy(q_al[0], qb, 128U);
-                            sum128 = hvx_dot128_s8s8(trits_128, q_al[0]);
-                        }
+                        HVX_Vector vq = *(const HVX_UVector *)qb;
+                        HVX_Vector vacc = Q6_Vw_vrmpy_VbVb(vt, vq);
+                        vacc = Q6_Vw_vadd_VwVw(vacc, Q6_V_vror_VR(vacc, 64));
+                        vacc = Q6_Vw_vadd_VwVw(vacc, Q6_V_vror_VR(vacc, 32));
+                        vacc = Q6_Vw_vadd_VwVw(vacc, Q6_V_vror_VR(vacc, 16));
+                        vacc = Q6_Vw_vadd_VwVw(vacc, Q6_V_vror_VR(vacc, 8));
+                        vacc = Q6_Vw_vadd_VwVw(vacc, Q6_V_vror_VR(vacc, 4));
+                        int32_t sum128 = Q6_R_vextract_VR(vacc, 0);
                         float sa = (grain == 0U) ? A_sc[m]
                                  : (grain == 1U) ? A_sc[(size_t)m * (size_t)nb + (size_t)b]
                                  : A_sc[0];
