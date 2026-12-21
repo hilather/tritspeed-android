@@ -587,6 +587,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             if (tlen >= 130) {
                 const pf_n: usize = 128;
                 try eng.prefillChunk(tids[0..pf_n], tids[pf_n]);
+                eng.releasePrefillArena();
                 const out_path = std.mem.span(ep_out);
                 const fd = std.c.open(out_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
                 if (fd < 0) return error.TeacherOutOpenFailed;
@@ -626,6 +627,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const chunk_max: usize = eng.prefillChunkTokens();
     var ck_i: usize = prefill_start;
     if (chunk_max > 0 and ids.len > prefill_start) {
+        defer eng.releasePrefillArena();
         const n_new = ids.len - prefill_start;
         const body = if (eng.has_mtp) 2 * ((n_new - 1) / 2) else n_new - 1;
         const body_end = prefill_start + body;

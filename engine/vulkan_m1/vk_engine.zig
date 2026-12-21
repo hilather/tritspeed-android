@@ -7,6 +7,7 @@ const tensor_bytes = @import("tensor_bytes.zig");
 const ngram = @import("hybrid_ngram");
 const ple_decode = @import("ple_decode.zig");
 const ts_pack = @import("ts_pack.zig");
+const prefill_arena = @import("prefill_arena.zig");
 const heretic = @import("heretic_edit.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
@@ -94,6 +95,12 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_open(pipes: [*]const TfVkSpv, pipe_count: u32) ?*anyopaque;
     pub extern "c" fn tf_vk_l0_close(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
+    pub extern "c" fn tf_vk_l0_arena_align(ctx: *anyopaque) u64;
+    pub extern "c" fn tf_vk_l0_arena_max_bytes(ctx: *anyopaque) u64;
+    pub extern "c" fn tf_vk_l0_arena_create(ctx: *anyopaque, bytes: usize) i32;
+    pub extern "c" fn tf_vk_l0_arena_view(ctx: *anyopaque, arena_id: i32, offset: u64, bytes: usize) i32;
+    pub extern "c" fn tf_vk_l0_arena_acquire(ctx: *anyopaque, arena_id: i32, out_mapped: *?*anyopaque) c_int;
+    pub extern "c" fn tf_vk_l0_arena_free(ctx: *anyopaque, arena_id: i32) void;
     pub extern "c" fn tf_vk_l0_make_set(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, count: u32) i32;
     pub extern "c" fn tf_vk_l0_make_set_ranged(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, offsets: [*]const u64, ranges: [*]const u64, count: u32) i32;
     pub extern "c" fn tf_vk_l0_begin(ctx: *anyopaque) c_int;
@@ -267,6 +274,11 @@ const VkBuf = struct {
         const id = c.tf_vk_l0_alloc(vk, bytes, &mapped);
         if (id < 0 or mapped == null) return error.VkAllocFailed;
         return .{ .id = id, .ptr = @ptrCast(mapped.?), .len = bytes };
+    }
+    fn arenaView(vk: *anyopaque, arena_id: i32, span: prefill_arena.Span) !VkBuf {
+        const id = c.tf_vk_l0_arena_view(vk, arena_id, span.off, span.len);
+        if (id < 0) return error.VkAllocFailed;
+        return .{ .id = id, .ptr = @ptrFromInt(4096), .len = span.len };
     }
     pub fn asU16(b: VkBuf) []u16 {
         return std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(b.ptr[0..b.len])));
@@ -3117,6 +3129,12 @@ pub fn envHmxPrefill() bool {
     return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
 }
 
+pub fn envPrefillArena() bool {
+    const ep = std.c.getenv("TF_VK_PREFILL_ARENA") orelse return false;
+    const s = std.mem.span(ep);
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+
 /// Enable grouped-by-expert batched 2-bit MoE GEMM in chunked prefill.
 /// Controlled by TF_VK_PREFILL_MOE_MB=1 (or TF_VK_PREFILL_MB=1 unless TF_VK_PREFILL_MOE_MB=0).
 pub fn envPrefillMoeMb() bool {
@@ -3267,6 +3285,56 @@ const ChunkPrefill = struct {
     b_sh_out_mb: VkBuf = undefined,
     s_combine_mb: i32 = -1,
     s_wb_mb: i32 = -1,
+    // Optional aliased, in-place, freeable ChunkPrefill arena (TF_VK_PREFILL_ARENA=1, default off).
+    snap_has_h: bool = true,
+    arena_on: bool = false,
+    arena_id: i32 = -1,
+    arena_resident: bool = false,
+    arena_has_moe_mb: bool = false,
+    arena_acquires: u64 = 0,
+    arena_acquire_ns: u64 = 0,
+    arena_free_ns: u64 = 0,
+    arena_layout: prefill_arena.Layout = .{},
+
+    fn bindArenaPointers(ck: *ChunkPrefill, base: [*]u8) void {
+        const l = ck.arena_layout;
+        ck.b_h.ptr = base + l.b_h.off;
+        ck.b_snap.ptr = base + l.b_snap.off;
+        ck.b_ple.ptr = base + l.b_ple.off;
+        ck.b_umap.ptr = base + l.b_umap.off;
+        if (ck.s_mtp_emb_in >= 0) ck.b_mtp_emb_ck.ptr = base + l.b_mtp_emb_ck.off;
+        if (ck.hmx_on) {
+            ck.b_hmx_mixed.ptr = base + l.b_hmx_mixed.off;
+            ck.b_hmx_gdn_in.ptr = base + l.b_hmx_gdn_in.off;
+            ck.b_hmx_qsa_in.ptr = base + l.b_hmx_qsa_in.off;
+            ck.b_hmx_attn_out.ptr = base + l.b_hmx_attn_out.off;
+            ck.b_hmx_branch.ptr = base + l.b_hmx_branch.off;
+            ck.b_hmx_inj.ptr = base + l.b_hmx_inj.off;
+            if (ck.qsa_mb_on) ck.b_qsa_q_mb.ptr = base + l.b_qsa_q_mb.off;
+            if (ck.gdn_mb_on) ck.b_gdn_front_mb.ptr = base + l.b_gdn_front_mb.off;
+            if (ck.hc_mb_on) {
+                ck.b_hc_normed.ptr = base + l.b_hc_normed.off;
+                ck.b_hc_low.ptr = base + l.b_hc_low.off;
+                ck.b_mlp_mixed_mb.ptr = base + l.b_mlp_mixed_mb.off;
+                ck.b_mlp_inj_mb.ptr = base + l.b_mlp_inj_mb.off;
+                ck.b_rlog_mb.ptr = base + l.b_rlog_mb.off;
+                ck.b_picks_mb.ptr = base + l.b_picks_mb.off;
+                ck.b_wts_mb.ptr = base + l.b_wts_mb.off;
+            }
+        }
+        if (ck.moe_mb_on or ck.arena_has_moe_mb) {
+            ck.b_moe_x_mb.ptr = base + l.b_moe_x_mb.off;
+            ck.b_moe_act_mb.ptr = base + l.b_moe_act_mb.off;
+            ck.b_moe_ys_mb.ptr = base + l.b_moe_ys_mb.off;
+            ck.b_moe_tiles.ptr = base + l.b_moe_tiles.off;
+            ck.b_moe_tiles_alt.ptr = base + l.b_moe_tiles_alt.off;
+            ck.b_moe_pairs.ptr = base + l.b_moe_pairs.off;
+            if (ck.s_combine_mb >= 0) {
+                ck.b_sh_act_mb.ptr = base + l.b_sh_act_mb.off;
+                ck.b_sh_out_mb.ptr = base + l.b_sh_out_mb.off;
+            }
+        }
+    }
 };
 
 const HereticState = struct {
@@ -4374,20 +4442,74 @@ pub const VkQwen4Engine = struct {
         } else if (ck_tok > 0) {
             const ut: u32 = if (want_mtp) 2 else 1;
             const units: u32 = @max(@as(u32, 1), ck_tok / ut);
+            const max_t_all: usize = @as(usize, units) * ut;
             const h_bytes: u32 = ut * W * 2;
             const sz_mixed: u32 = ut * D * 2;
             const sz_picks: u32 = if (want_mtp) 2 * PICKS_STRIDE_B else (TK + 1) * 4;
             const sz_inj: u32 = if (want_mtp) 2 * INJ_STRIDE_B else S * 2;
-            const off_mixed: u32 = h_bytes;
-            const off_picks: u32 = off_mixed + sz_mixed;
-            const off_wts: u32 = off_picks + sz_picks;
-            const off_inj: u32 = off_wts + sz_picks;
-            const snap_stride: u32 = ((off_inj + sz_inj + 255) / 256) * 256;
             const ple_bytes: u32 = ut * @as(u32, @intCast(mc.ple_dim)) * 2;
-            const ck_h = try VkBuf.alloc(vk, @as(usize, units) * h_bytes);
-            const ck_snap = try VkBuf.alloc(vk, @as(usize, units) * snap_stride);
-            const ck_ple = try VkBuf.alloc(vk, @as(usize, units) * ple_bytes);
-            const ck_umap = try VkBuf.alloc(vk, @as(usize, units) * 256);
+
+            const want_ck_hmx = want_hmx_prefill and units * ut <= 1024;
+            const want_ck_qsa_mb = want_ck_hmx and envPrefillQsaMb();
+            const want_ck_gdn_mb = want_ck_hmx and q4_mode and envPrefillGdnMb();
+            const want_ck_hc_mb = want_ck_hmx and q4_mode and envPrefillHcMb();
+            const ts_moe_mb_default = (ts_info != null and std.c.getenv("TF_VK_PREFILL_MOE_MB") == null);
+            const want_ck_moe_mb = (exp_bits == 2 or ts_info != null) and (envPrefillMoeMb() or ts_moe_mb_default);
+            const want_ck_sh_mb = want_ck_moe_mb and want_ck_hc_mb and q4_mode;
+
+            var use_arena = envPrefillArena();
+            var arena_id: i32 = -1;
+            var arena_layout: prefill_arena.Layout = .{};
+            if (use_arena) {
+                const ar_align: usize = @intCast(c.tf_vk_l0_arena_align(vk));
+                arena_layout = prefill_arena.compute(.{
+                    .max_tok = max_t_all,
+                    .units = units,
+                    .h_bytes = h_bytes,
+                    .ple_bytes = ple_bytes,
+                    .sz_mixed = sz_mixed,
+                    .sz_picks = sz_picks,
+                    .sz_inj = sz_inj,
+                    .D = D,
+                    .W = W,
+                    .LR = LR,
+                    .CH = CH,
+                    .VW = VW,
+                    .NQ = NQ,
+                    .HD = HD,
+                    .PW_STRIDE = if (want_mtp) PW_STRIDE else PW,
+                    .QSA_PW = QSA_PW,
+                    .MI = MI,
+                    .TK = TK,
+                    .rlog_stride_b = RLOG_STRIDE_B,
+                    .picks_stride_b = PICKS_STRIDE_B,
+                    .inj_stride_b = INJ_STRIDE_B,
+                    .align_bytes = ar_align,
+                    .has_mtp = (mtp_sets != null),
+                    .hmx_on = want_ck_hmx,
+                    .qsa_mb_on = want_ck_qsa_mb,
+                    .gdn_mb_on = want_ck_gdn_mb,
+                    .hc_mb_on = want_ck_hc_mb,
+                    .moe_mb_on = want_ck_moe_mb,
+                    .ts_on = (ts_info != null),
+                    .has_sh_mb = want_ck_sh_mb,
+                });
+                arena_id = c.tf_vk_l0_arena_create(vk, arena_layout.total_bytes);
+                if (arena_id < 0) {
+                    std.debug.print("VK_PREFILL_ARENA fallback: arena_bytes={d} exceeds device max_ssbo_range={d}\n", .{ arena_layout.total_bytes, c.tf_vk_l0_arena_max_bytes(vk) });
+                    use_arena = false;
+                }
+            }
+
+            const off_mixed: u32 = if (use_arena) @intCast(arena_layout.off_mixed) else h_bytes;
+            const off_picks: u32 = if (use_arena) @intCast(arena_layout.off_picks) else off_mixed + sz_mixed;
+            const off_wts: u32 = if (use_arena) @intCast(arena_layout.off_wts) else off_picks + sz_picks;
+            const off_inj: u32 = if (use_arena) @intCast(arena_layout.off_inj) else off_wts + sz_picks;
+            const snap_stride: u32 = if (use_arena) @intCast(arena_layout.snap_stride) else ((off_inj + sz_inj + 255) / 256) * 256;
+            const ck_h = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_h) else try VkBuf.alloc(vk, @as(usize, units) * h_bytes);
+            const ck_snap = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_snap) else try VkBuf.alloc(vk, @as(usize, units) * snap_stride);
+            const ck_ple = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_ple) else try VkBuf.alloc(vk, @as(usize, units) * ple_bytes);
+            const ck_umap = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_umap) else try VkBuf.alloc(vk, @as(usize, units) * 256);
             const P = c.VK_PIPE_COPY_U32;
             ck = .{
                 .max_tok = units * ut,
@@ -4410,12 +4532,12 @@ pub const VkQwen4Engine = struct {
                 .s_h_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_h.id, b_h.id }, 2),
                 .s_h_out = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_h.id, ck_h.id }, 2),
                 .s_ple_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_ple.id, b_ple_emb.id }, 2),
-                .s_snap_h = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_h.id, ck_snap.id }, 2),
+                .s_snap_h = if (use_arena) -1 else c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_h.id, ck_snap.id }, 2),
                 .s_snap_mixed = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_mixed.id, ck_snap.id }, 2),
                 .s_snap_picks = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_picks.id, ck_snap.id }, 2),
                 .s_snap_wts = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_wts.id, ck_snap.id }, 2),
                 .s_snap_inj = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_inj.id, ck_snap.id }, 2),
-                .s_rest_h = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_snap.id, b_h.id }, 2),
+                .s_rest_h = if (use_arena) -1 else c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_snap.id, b_h.id }, 2),
                 .s_rest_mixed = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_snap.id, b_mixed.id }, 2),
                 .s_rest_picks = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_snap.id, b_picks.id }, 2),
                 .s_rest_wts = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_snap.id, b_wts.id }, 2),
@@ -4423,23 +4545,28 @@ pub const VkQwen4Engine = struct {
                 .s_umap_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ ck_umap.id, ec.b_union.id }, 2),
                 .pin_list = try a.alloc(i32, 256),
                 .n_uniq = try a.alloc(u32, units),
+                .snap_has_h = !use_arena,
+                .arena_on = use_arena,
+                .arena_id = arena_id,
+                .arena_resident = false,
+                .arena_has_moe_mb = want_ck_moe_mb,
+                .arena_layout = arena_layout,
             };
             if (mtp_sets) |ms_ck| {
-                const max_t_mtp: usize = @as(usize, units) * ut;
-                const b_mec = try VkBuf.alloc(vk, max_t_mtp * D * 2);
+                const b_mec = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_mtp_emb_ck) else try VkBuf.alloc(vk, max_t_all * D * 2);
                 ck.?.b_mtp_emb_ck = b_mec;
                 ck.?.s_mtp_emb_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_mec.id, ms_ck.b_emb.id }, 2);
             }
-            if (want_hmx_prefill and units * ut <= 1024) {
-                const max_t: usize = @as(usize, units) * ut;
+            if (want_ck_hmx) {
+                const max_t: usize = max_t_all;
                 const gdn_stride: usize = if (want_mtp) PW_STRIDE else PW;
                 const attn_dim: usize = @max(@as(usize, VW), @as(usize, NQ * HD));
-                const b_hm = try VkBuf.alloc(vk, max_t * D * 2);
-                const b_hg = try VkBuf.alloc(vk, max_t * gdn_stride * 2);
-                const b_hq = try VkBuf.alloc(vk, max_t * QSA_PW * 2);
-                const b_ha = try VkBuf.alloc(vk, max_t * attn_dim * 2);
-                const b_hb = try VkBuf.alloc(vk, max_t * D * 2);
-                const b_hi = try VkBuf.alloc(vk, @as(usize, units) * sz_inj);
+                const b_hm = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_hmx_mixed) else try VkBuf.alloc(vk, max_t * D * 2);
+                const b_hg = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_hmx_gdn_in) else try VkBuf.alloc(vk, max_t * gdn_stride * 2);
+                const b_hq = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_hmx_qsa_in) else try VkBuf.alloc(vk, max_t * QSA_PW * 2);
+                const b_ha = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_hmx_attn_out) else try VkBuf.alloc(vk, max_t * attn_dim * 2);
+                const b_hb = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_hmx_branch) else try VkBuf.alloc(vk, max_t * D * 2);
+                const b_hi = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_hmx_inj) else try VkBuf.alloc(vk, @as(usize, units) * sz_inj);
                 ck.?.hmx_on = true;
                 ck.?.b_hmx_mixed = b_hm;
                 ck.?.b_hmx_gdn_in = b_hg;
@@ -4456,8 +4583,8 @@ pub const VkQwen4Engine = struct {
                 ck.?.s_hmx_branch_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hb.id, b_branch.id }, 2);
                 ck.?.s_hmx_inj_out = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_inj.id, b_hi.id }, 2);
                 ck.?.s_hmx_inj_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hi.id, b_inj.id }, 2);
-                if (envPrefillQsaMb()) {
-                    const b_qm = try VkBuf.alloc(vk, max_t * NQ * HD * 2);
+                if (want_ck_qsa_mb) {
+                    const b_qm = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_qsa_q_mb) else try VkBuf.alloc(vk, max_t * NQ * HD * 2);
                     ck.?.qsa_mb_on = true;
                     ck.?.b_qsa_q_mb = b_qm;
                     for (&layers) |*ls_q| {
@@ -4468,8 +4595,8 @@ pub const VkQwen4Engine = struct {
                     }
                     std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (4-tok KV-reuse + subgroupAdd)\n", .{max_t});
                 }
-                if (q4_mode and envPrefillGdnMb()) {
-                    const b_gfm = try VkBuf.alloc(vk, max_t * CH * 4);
+                if (want_ck_gdn_mb) {
+                    const b_gfm = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_gdn_front_mb) else try VkBuf.alloc(vk, max_t * CH * 4);
                     ck.?.gdn_mb_on = true;
                     ck.?.b_gdn_front_mb = b_gfm;
                     for (&layers) |*ls_g| {
@@ -4482,14 +4609,14 @@ pub const VkQwen4Engine = struct {
                     }
                     std.debug.print("VK_PREFILL_GDN_MB on: max_tok={d} (batched GDN conv + L2-hot recurrence)\n", .{max_t});
                 }
-                if (q4_mode and envPrefillHcMb()) {
-                    const b_hcn = try VkBuf.alloc(vk, max_t * W * 2);
-                    const b_hcl = try VkBuf.alloc(vk, max_t * LR * 2);
-                    const b_mmx = try VkBuf.alloc(vk, max_t * D * 2);
-                    const b_minj = try VkBuf.alloc(vk, max_t * INJ_STRIDE_B);
-                    const b_mrl = try VkBuf.alloc(vk, max_t * RLOG_STRIDE_B);
-                    const b_mpk = try VkBuf.alloc(vk, max_t * PICKS_STRIDE_B);
-                    const b_mwt = try VkBuf.alloc(vk, max_t * PICKS_STRIDE_B);
+                if (want_ck_hc_mb) {
+                    const b_hcn = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_hc_normed) else try VkBuf.alloc(vk, max_t * W * 2);
+                    const b_hcl = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_hc_low) else try VkBuf.alloc(vk, max_t * LR * 2);
+                    const b_mmx = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_mlp_mixed_mb) else try VkBuf.alloc(vk, max_t * D * 2);
+                    const b_minj = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_mlp_inj_mb) else try VkBuf.alloc(vk, max_t * INJ_STRIDE_B);
+                    const b_mrl = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_rlog_mb) else try VkBuf.alloc(vk, max_t * RLOG_STRIDE_B);
+                    const b_mpk = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_picks_mb) else try VkBuf.alloc(vk, max_t * PICKS_STRIDE_B);
+                    const b_mwt = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_wts_mb) else try VkBuf.alloc(vk, max_t * PICKS_STRIDE_B);
                     ck.?.hc_mb_on = true;
                     ck.?.b_hc_normed = b_hcn;
                     ck.?.b_hc_low = b_hcl;
@@ -4513,14 +4640,13 @@ pub const VkQwen4Engine = struct {
                     std.debug.print("VK_PREFILL_HC_MB on: max_tok={d} (batched A1/A5 HC + router)\n", .{max_t});
                 }
             }
-            const ts_moe_mb_default = (ts_info != null and std.c.getenv("TF_VK_PREFILL_MOE_MB") == null);
-            if ((exp_bits == 2 or ts_info != null) and (envPrefillMoeMb() or ts_moe_mb_default)) {
-                const max_t: usize = @as(usize, units) * ut;
-                const b_mx = try VkBuf.alloc(vk, max_t * D * 2);
-                const b_my = try VkBuf.alloc(vk, max_t * TK * D * 2);
-                const b_mt = try VkBuf.alloc(vk, max_t * TK * 16);
-                const b_mt_alt = try VkBuf.alloc(vk, max_t * TK * 16);
-                const b_mp = try VkBuf.alloc(vk, max_t * TK * 8);
+            if (want_ck_moe_mb) {
+                const max_t: usize = max_t_all;
+                const b_mx = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_moe_x_mb) else try VkBuf.alloc(vk, max_t * D * 2);
+                const b_my = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_moe_ys_mb) else try VkBuf.alloc(vk, max_t * TK * D * 2);
+                const b_mt = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_moe_tiles) else try VkBuf.alloc(vk, max_t * TK * 16);
+                const b_mt_alt = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_moe_tiles_alt) else try VkBuf.alloc(vk, max_t * TK * 16);
+                const b_mp = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_moe_pairs) else try VkBuf.alloc(vk, max_t * TK * 8);
                 ck.?.moe_mb_on = true;
                 ck.?.b_moe_x_mb = b_mx;
                 ck.?.b_moe_ys_mb = b_my;
@@ -4528,9 +4654,10 @@ pub const VkQwen4Engine = struct {
                 ck.?.b_moe_tiles_alt = b_mt_alt;
                 ck.?.b_moe_pairs = b_mp;
                 if (ts_info != null) {
-                    const b_ts_xr_mb = try VkBuf.alloc(vk, max_t * D * 4);
-                    const b_ts_h_mb = try VkBuf.alloc(vk, max_t * TK * MI * 4);
-                    const b_ts_hr_mb = try VkBuf.alloc(vk, max_t * TK * MI * 4);
+                    const b_ts_xr_mb = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_ts_xr_mb) else try VkBuf.alloc(vk, max_t * D * 4);
+                    const b_ts_h_mb = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_moe_act_mb) else try VkBuf.alloc(vk, max_t * TK * MI * 4);
+                    // When TF_VK_PREFILL_ARENA=1, ts_rot_f32 runs in-place on b_ts_h_mb (bit-exact: each thread reads and writes only its own two lanes).
+                    const b_ts_hr_mb = if (use_arena) b_ts_h_mb else try VkBuf.alloc(vk, max_t * TK * MI * 4);
                     ck.?.b_moe_act_mb = b_ts_h_mb;
                     ck.?.s_ts_rot_in_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mx.id, ts_sin_id, b_ts_xr_mb.id }, 3);
                     ck.?.s_ts_rot_mid_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_F32, &[_]i32{ b_ts_h_mb.id, ts_smid_id, b_ts_hr_mb.id }, 3);
@@ -4539,7 +4666,7 @@ pub const VkQwen4Engine = struct {
                     ck.?.s_moe_down_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_DOWN_MB, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id }, 9);
                     ck.?.s_moe_down_mb_alt = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_DOWN_MB, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id }, 9);
                 } else {
-                    const b_ma = try VkBuf.alloc(vk, max_t * TK * MI * 2);
+                    const b_ma = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_moe_act_mb) else try VkBuf.alloc(vk, max_t * TK * MI * 2);
                     ck.?.b_moe_act_mb = b_ma;
                     ck.?.s_moe_gus_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, &[_]i32{ b_mx.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_mt.id, b_mp.id, b_ma.id, ec.b_w1.id }, 9);
                     ck.?.s_moe_gus_mb_alt = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, &[_]i32{ b_mx.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_gate.id, ec.b_gs_up.id, b_mt_alt.id, b_mp.id, b_ma.id, ec.b_w1.id }, 9);
@@ -4547,9 +4674,9 @@ pub const VkQwen4Engine = struct {
                     ck.?.s_moe_down_mb_alt = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_DOWN_MB, &[_]i32{ b_ma.id, ec.b_w0.id, ec.b_s.id, ec.b_gs_down.id, b_mt_alt.id, b_mp.id, b_my.id, ec.b_w1.id }, 8);
                 }
                 ck.?.s_moe_ys_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_my.id, b_moe_ys.id }, 2);
-                if (ck.?.hc_mb_on and q4_mode) {
-                    const b_sact = try VkBuf.alloc(vk, max_t * MI * 2);
-                    const b_sout = try VkBuf.alloc(vk, max_t * D * 2);
+                if (want_ck_sh_mb) {
+                    const b_sact = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_sh_act_mb) else try VkBuf.alloc(vk, max_t * MI * 2);
+                    const b_sout = if (use_arena) try VkBuf.arenaView(vk, arena_id, arena_layout.b_sh_out_mb) else try VkBuf.alloc(vk, max_t * D * 2);
                     ck.?.b_sh_act_mb = b_sact;
                     ck.?.b_sh_out_mb = b_sout;
                     ck.?.s_combine_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_COMBINE_M2, &[_]i32{ b_my.id, ck.?.b_wts_mb.id, b_sout.id }, 3);
@@ -4560,6 +4687,11 @@ pub const VkQwen4Engine = struct {
                     }
                 }
                 std.debug.print("VK_PREFILL_MOE_MB on: max_tok={d} (grouped-by-expert {s} BM<=4)\n", .{ max_t, if (ts_info != null) "TS" else "Q2" });
+            }
+            if (use_arena) {
+                const ar_mb = @as(f64, @floatFromInt(arena_layout.total_bytes)) / (1024.0 * 1024.0);
+                const nv_mb = @as(f64, @floatFromInt(arena_layout.naive_total_bytes)) / (1024.0 * 1024.0);
+                std.debug.print("VK_PREFILL_ARENA on: arena_mib={d:.2} naive_mib={d:.2} saved_read_mib={d:.2} saved_idle_mib={d:.2} hmx={d} max_tok={d} (lazy, freed after prefill)\n", .{ ar_mb, nv_mb, nv_mb - ar_mb, nv_mb, @intFromBool(want_ck_hmx), max_t_all });
             }
             ck_pinned = try a.alloc(bool, ec.slots);
             @memset(ck_pinned, false);
@@ -5690,6 +5822,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             const res = try eng.stepPair(tok, tok, false, want_logits);
             return res.id0;
         }
+        if (eng.ck) |*k| if (k.arena_on and k.arena_resident) eng.releasePrefillArena();
         if (eng.pos >= eng.MAX_CTX) return error.ContextOverflow;
         if (eng.step_count % 24 == 0) {
             eng.thermal_st = c.tf_vk_thermal_status();
@@ -6169,6 +6302,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
     }
 
     pub fn stepPair(eng: *VkQwen4Engine, tok0: u32, tok1: u32, force_accept: ?bool, want_logits: bool) !struct { id0: u32, id1: u32, accepted: bool } {
+        if (eng.ck) |*k| if (k.arena_on and k.arena_resident) eng.releasePrefillArena();
         eng.syncSpecToM2();
         if (eng.pos + 1 >= eng.MAX_CTX) return error.ContextOverflow;
         const dry_n0: u32 = if (want_logits) eng.prepareDrySlot(0, &.{tok0}) else 0;
@@ -6942,6 +7076,55 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_COPY_U32, set, &pc, @sizeOf(PcCopy), (pc.n + 255) / 256, 1, 1);
     }
 
+    inline fn ckSnapH(eng: *VkQwen4Engine, ck: *const ChunkPrefill, u: usize) void {
+        if (ck.snap_has_h) {
+            eng.copyBytes(ck.s_snap_h, 0, u * ck.snap_stride, ck.h_bytes);
+        } else {
+            eng.copyBytes(ck.s_h_out, 0, u * ck.h_bytes, ck.h_bytes);
+        }
+    }
+
+    inline fn ckRestH(eng: *VkQwen4Engine, ck: *const ChunkPrefill, u: usize) void {
+        if (ck.snap_has_h) {
+            eng.copyBytes(ck.s_rest_h, u * ck.snap_stride, 0, ck.h_bytes);
+        } else {
+            eng.copyBytes(ck.s_h_in, u * ck.h_bytes, 0, ck.h_bytes);
+        }
+    }
+
+    pub fn ensurePrefillArena(eng: *VkQwen4Engine) !void {
+        const ck = if (eng.ck) |*k| k else return;
+        if (!ck.arena_on or ck.arena_resident) return;
+        const t0 = nowNs();
+        var mapped: ?*anyopaque = null;
+        if (c.tf_vk_l0_arena_acquire(eng.vk, ck.arena_id, &mapped) != 0 or mapped == null) {
+            return error.VkAllocFailed;
+        }
+        ck.bindArenaPointers(@ptrCast(mapped.?));
+        ck.arena_resident = true;
+        ck.arena_acquires += 1;
+        const dt = nowNs() - t0;
+        ck.arena_acquire_ns += dt;
+        if (std.c.getenv("TF_VK_PROFILE") != null) {
+            const ar_mb = @as(f64, @floatFromInt(ck.arena_layout.total_bytes)) / (1024.0 * 1024.0);
+            std.debug.print("VK_PREFILL_ARENA acquire #{d} mib={d:.2} ms={d:.2}\n", .{ ck.arena_acquires, ar_mb, @as(f64, @floatFromInt(dt)) / 1e6 });
+        }
+    }
+
+    pub fn releasePrefillArena(eng: *VkQwen4Engine) void {
+        const ck = if (eng.ck) |*k| k else return;
+        if (!ck.arena_on or !ck.arena_resident) return;
+        const t0 = nowNs();
+        c.tf_vk_l0_arena_free(eng.vk, ck.arena_id);
+        ck.arena_resident = false;
+        const dt = nowNs() - t0;
+        ck.arena_free_ns += dt;
+        if (std.c.getenv("TF_VK_PROFILE") != null) {
+            const ar_mb = @as(f64, @floatFromInt(ck.arena_layout.total_bytes)) / (1024.0 * 1024.0);
+            std.debug.print("VK_PREFILL_ARENA free mib={d:.2} ms={d:.2}\n", .{ ar_mb, @as(f64, @floatFromInt(dt)) / 1e6 });
+        }
+    }
+
     pub fn prefillChunkTokens(eng: *VkQwen4Engine) u32 {
         return if (eng.ck) |k| k.max_tok else 0;
     }
@@ -6961,6 +7144,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const ut: usize = ck.unit_tok;
         if (toks.len % ut != 0 or toks.len > ck.max_tok) return error.BadPrefillChunk;
         if (eng.pos + toks.len >= eng.MAX_CTX) return error.ContextOverflow;
+        try eng.ensurePrefillArena();
         const n_units = toks.len / ut;
         const pos0 = eng.pos;
         const bank0 = eng.cur_bank;
@@ -7408,7 +7592,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         const pc_au: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls.s_attn_up, &pc_au, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
                         c.tf_vk_l0_barrier(vk);
-                        eng.copyBytes(ck.s_snap_h, 0, u * ck.snap_stride, ck.h_bytes);
+                        eng.ckSnapH(ck, u);
                         eng.copyBytes(ck.s_hmx_inj_out, 0, u * ck.sz_inj, ck.sz_inj);
                         eng.copyBytes(ck.s_hmx_mixed_out, 0, u * ck.sz_mixed, ck.sz_mixed);
                         c.tf_vk_l0_barrier(vk);
@@ -7728,7 +7912,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 } else {
                     for (0..n_units) |u| {
                         const sb = u * ck.snap_stride;
-                        eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
+                        eng.ckRestH(ck, u);
                         eng.copyBytes(ck.s_hmx_inj_in, u * ck.sz_inj, 0, ck.sz_inj);
                         eng.copyBytes(ck.s_hmx_branch_in, u * ck.sz_mixed, 0, ck.sz_mixed);
                         c.tf_vk_l0_barrier(vk);
@@ -7749,7 +7933,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk_t1, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
                         c.tf_vk_l0_barrier(vk);
-                        eng.copyBytes(ck.s_snap_h, 0, sb, ck.h_bytes);
+                        eng.ckSnapH(ck, u);
                         eng.copyBytes(ck.s_snap_mixed, 0, sb + ck.off_mixed, ck.sz_mixed);
                         eng.copyBytes(ck.s_snap_picks, 0, sb + ck.off_picks, ck.sz_picks);
                         eng.copyBytes(ck.s_snap_wts, 0, sb + ck.off_wts, ck.sz_picks);
@@ -7779,7 +7963,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
                     c.tf_vk_l0_barrier(vk);
                     const sb = u * ck.snap_stride;
-                    eng.copyBytes(ck.s_snap_h, 0, sb, ck.h_bytes);
+                    eng.ckSnapH(ck, u);
                     eng.copyBytes(ck.s_snap_mixed, 0, sb + ck.off_mixed, ck.sz_mixed);
                     eng.copyBytes(ck.s_snap_picks, 0, sb + ck.off_picks, ck.sz_picks);
                     eng.copyBytes(ck.s_snap_wts, 0, sb + ck.off_wts, ck.sz_picks);
@@ -7818,7 +8002,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             if (fast_a5 and !use_overlap) {
                 for (0..n_units) |u| {
                     const sb = u * ck.snap_stride;
-                    @memcpy(ck.b_snap.ptr[sb..][0..ck.h_bytes], ck.b_h.ptr[u * ck.h_bytes ..][0..ck.h_bytes]);
+                    if (ck.snap_has_h) @memcpy(ck.b_snap.ptr[sb..][0..ck.h_bytes], ck.b_h.ptr[u * ck.h_bytes ..][0..ck.h_bytes]);
                     @memcpy(ck.b_snap.ptr[sb + ck.off_mixed ..][0..ck.sz_mixed], ck.b_mlp_mixed_mb.ptr[u * ck.sz_mixed ..][0..ck.sz_mixed]);
                     @memcpy(ck.b_snap.ptr[sb + ck.off_picks ..][0..ck.sz_picks], ck.b_picks_mb.ptr[u * ck.sz_picks ..][0..ck.sz_picks]);
                     @memcpy(ck.b_snap.ptr[sb + ck.off_wts ..][0..ck.sz_picks], ck.b_wts_mb.ptr[u * ck.sz_picks ..][0..ck.sz_picks]);
@@ -8132,7 +8316,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         const unit_ys_bytes: usize = ut * @as(usize, eng.TK) * @as(usize, eng.D) * 2;
                         for (0..n_units) |u| {
                             const sb = u * ck.snap_stride;
-                            eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
+                            eng.ckRestH(ck, u);
                             eng.copyBytes(ck.s_rest_mixed, sb + ck.off_mixed, 0, ck.sz_mixed);
                             if (eng.heretic_state != null) eng.copyBytes(ck.s_rest_picks, sb + ck.off_picks, 0, ck.sz_picks);
                             eng.copyBytes(ck.s_rest_wts, sb + ck.off_wts, 0, ck.sz_picks);
@@ -8153,7 +8337,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 } else {
                     for (0..n_units) |u| {
                         const sb = u * ck.snap_stride;
-                        eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
+                        eng.ckRestH(ck, u);
                         eng.copyBytes(ck.s_rest_mixed, sb + ck.off_mixed, 0, ck.sz_mixed);
                         eng.copyBytes(ck.s_rest_wts, sb + ck.off_wts, 0, ck.sz_picks);
                         eng.copyBytes(ck.s_rest_inj, sb + ck.off_inj, 0, ck.sz_inj);

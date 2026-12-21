@@ -90,6 +90,20 @@ void tf_vk_l0_close(void *ctx);
 /* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT storage buffer. Returns handle >= 0 or -1. */
 int32_t tf_vk_l0_alloc(void *ctx, size_t bytes, void **out_mapped);
 
+/* Reusable, freeable Vulkan arena for transient workspaces (e.g. ChunkPrefill).
+ * - tf_vk_l0_arena_align / tf_vk_l0_arena_max_bytes: device alignment (>= 4096) and maxStorageBufferRange.
+ * - tf_vk_l0_arena_create: reserves an arena handle without allocating GPU memory yet.
+ * - tf_vk_l0_arena_view: creates a logical buffer handle at [offset, offset + bytes) inside arena_id.
+ *   Descriptor sets referencing arena views may be created before acquire; acquire updates them all.
+ * - tf_vk_l0_arena_acquire: allocates VkBuffer + VkDeviceMemory if not resident and updates arena sets.
+ * - tf_vk_l0_arena_free: waits for device idle and frees VkBuffer + VkDeviceMemory, keeping handles intact. */
+uint64_t tf_vk_l0_arena_align(void *ctx);
+uint64_t tf_vk_l0_arena_max_bytes(void *ctx);
+int32_t tf_vk_l0_arena_create(void *ctx, size_t bytes);
+int32_t tf_vk_l0_arena_view(void *ctx, int32_t arena_id, uint64_t offset, size_t bytes);
+int tf_vk_l0_arena_acquire(void *ctx, int32_t arena_id, void **out_mapped);
+void tf_vk_l0_arena_free(void *ctx, int32_t arena_id);
+
 /* Allocate and write a descriptor set once at init. Returns set_id >= 0 or -1. */
 int32_t tf_vk_l0_make_set(void *ctx, uint32_t pipe_id, const int32_t *buf_ids, uint32_t count);
 int32_t tf_vk_l0_make_set_ranged(void *ctx, uint32_t pipe_id, const int32_t *buf_ids,
