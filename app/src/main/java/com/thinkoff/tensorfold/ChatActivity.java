@@ -644,6 +644,7 @@ public final class ChatActivity extends Activity {
     private int activeTurnHistoryImageIndex = -1;
     private boolean activeTurnHasFile = false;
     private long activeTurnWaitEstimateSecs = 0L;
+    private final java.util.List<AgentTools.Step> pendingTurnSteps = new java.util.ArrayList<>();
 
     private final Runnable elapsedTicker = new Runnable() {
         @Override
@@ -2165,6 +2166,8 @@ public final class ChatActivity extends Activity {
                 : new android.text.SpannableStringBuilder(base);
         Matcher m = INLINE_CITE.matcher(sb.toString());
         while (m.find()) {
+            // Never turn array indices like arr[1] inside code blocks or inline code into hyperlinks.
+            if (sb.getSpans(m.start(), m.end(), android.text.style.TypefaceSpan.class).length > 0) continue;
             int n;
             try { n = Integer.parseInt(m.group(1)); } catch (NumberFormatException e) { continue; }
             final WebSecurity.Source src = byNum.get(n);
@@ -2185,22 +2188,72 @@ public final class ChatActivity extends Activity {
         return sb;
     }
 
+    /**
+     * Allows tapping {@link android.text.style.ClickableSpan} citations while preserving
+     * standard Android long-press text selection inside {@link TextView}.
+     */
+    private static final class SelectableLinkMovementMethod extends android.text.method.ArrowKeyMovementMethod {
+        private android.text.style.ClickableSpan downSpan;
+
+        @Override
+        public boolean onTouchEvent(TextView widget, android.text.Spannable buffer, android.view.MotionEvent event) {
+            int action = event.getAction();
+            if (action == android.view.MotionEvent.ACTION_CANCEL) {
+                downSpan = null;
+                return super.onTouchEvent(widget, buffer, event);
+            }
+            if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_DOWN) {
+                android.text.style.ClickableSpan hit = findSpan(widget, buffer, event);
+                if (action == android.view.MotionEvent.ACTION_DOWN) {
+                    downSpan = hit;
+                    // Let ArrowKeyMovementMethod also process DOWN so long-press text selection still starts.
+                    super.onTouchEvent(widget, buffer, event);
+                    return true;
+                }
+                android.text.style.ClickableSpan pressed = downSpan;
+                downSpan = null;
+                boolean isLongPress = (event.getEventTime() - event.getDownTime())
+                        >= android.view.ViewConfiguration.getLongPressTimeout();
+                if (pressed != null && pressed == hit && !isLongPress && !widget.hasSelection()) {
+                    pressed.onClick(widget);
+                    return true;
+                }
+            }
+            return super.onTouchEvent(widget, buffer, event);
+        }
+
+        private static android.text.style.ClickableSpan findSpan(TextView widget, android.text.Spannable buffer,
+                                                                 android.view.MotionEvent event) {
+            int x = (int) event.getX() - widget.getTotalPaddingLeft() + widget.getScrollX();
+            int y = (int) event.getY() - widget.getTotalPaddingTop() + widget.getScrollY();
+            android.text.Layout layout = widget.getLayout();
+            if (layout == null || y < 0 || y > layout.getHeight()) return null;
+            int line = layout.getLineForVertical(y);
+            if (x < layout.getLineLeft(line) || x > layout.getLineRight(line)) return null;
+            int off = layout.getOffsetForHorizontal(line, x);
+            android.text.style.ClickableSpan[] links = buffer.getSpans(off, off, android.text.style.ClickableSpan.class);
+            return (links != null && links.length > 0) ? links[0] : null;
+        }
+    }
+
     private static final class AssistantBubble {
         final TextView body;
         final ProgressBar spinner;
         final LinearLayout thinkBox;
         final TextView thinkHeader;
         final TextView thinkBody;
+        final LinearLayout stepsBox;
         final LinearLayout sourcesBox;
         boolean thinkExpanded;
 
         AssistantBubble(TextView body, ProgressBar spinner, LinearLayout thinkBox,
-                        TextView thinkHeader, TextView thinkBody, LinearLayout sourcesBox) {
+                        TextView thinkHeader, TextView thinkBody, LinearLayout stepsBox, LinearLayout sourcesBox) {
             this.body = body;
             this.spinner = spinner;
             this.thinkBox = thinkBox;
             this.thinkHeader = thinkHeader;
             this.thinkBody = thinkBody;
+            this.stepsBox = stepsBox;
             this.sourcesBox = sourcesBox;
         }
 
@@ -2284,6 +2337,15 @@ public final class ChatActivity extends Activity {
         tboxLp.topMargin = dp(6);
         card.addView(thinkBox, tboxLp);
 
+        // Collapsible lookup steps container ("Searched: <query> · 5 results", "Read: <domain>")
+        LinearLayout stepsBox = new LinearLayout(this);
+        stepsBox.setOrientation(LinearLayout.VERTICAL);
+        stepsBox.setVisibility(View.GONE);
+        LinearLayout.LayoutParams stepsLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        stepsLp.topMargin = dp(6);
+        card.addView(stepsBox, stepsLp);
+
         // Body
         TextView body = new TextView(this);
         body.setText(modelLoadedOnce ? "Thinking…" : "Loading model & thinking…");
@@ -2292,7 +2354,7 @@ public final class ChatActivity extends Activity {
         body.setTextColor(TEXT_MUTED);
         body.setTypeface(null, Typeface.ITALIC);
         body.setTextIsSelectable(true);
-        body.setMovementMethod(android.text.method.LinkMovementMethod.getInstance());
+        body.setMovementMethod(new SelectableLinkMovementMethod());
         LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         bodyLp.topMargin = dp(6);
@@ -2318,7 +2380,7 @@ public final class ChatActivity extends Activity {
         messages.addView(row, rowLp);
         scrollToBottom(true);
 
-        AssistantBubble bubble = new AssistantBubble(body, spinner, thinkBox, thinkHeader, thinkBody, sourcesBox);
+        AssistantBubble bubble = new AssistantBubble(body, spinner, thinkBox, thinkHeader, thinkBody, stepsBox, sourcesBox);
         thinkHeader.setOnClickListener(v -> {
             bubble.thinkExpanded = !bubble.thinkExpanded;
             thinkBody.setVisibility(bubble.thinkExpanded ? View.VISIBLE : View.GONE);
@@ -2328,6 +2390,68 @@ public final class ChatActivity extends Activity {
             }
         });
         return bubble;
+    }
+
+    /** Renders collapsed lookup steps ("Searched: ...", "Read: ...") in the thinking-block style. */
+    private void renderSteps(AssistantBubble reply, java.util.List<AgentTools.Step> steps) {
+        StringBuilder sig = new StringBuilder();
+        if (steps != null) {
+            for (AgentTools.Step st : steps) {
+                if (st != null && !st.summary.isEmpty()) sig.append(st.summary).append('\0').append(st.detail).append('\1');
+            }
+        }
+        String key = sig.toString();
+        if (key.equals(reply.stepsBox.getTag())) return;
+        reply.stepsBox.setTag(key);
+        reply.stepsBox.removeAllViews();
+        if (steps == null || steps.isEmpty()) {
+            reply.stepsBox.setVisibility(View.GONE);
+            return;
+        }
+        for (int i = 0; i < steps.size(); i++) {
+            final AgentTools.Step st = steps.get(i);
+            if (st == null || st.summary.isEmpty()) continue;
+            final boolean hasDetail = st.detail != null && !st.detail.trim().isEmpty();
+
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
+            box.setPadding(dp(10), dp(6), dp(10), dp(6));
+
+            TextView hdr = new TextView(this);
+            hdr.setTextSize(12f);
+            hdr.setTypeface(null, Typeface.BOLD);
+            hdr.setTextColor(LAVENDER);
+            hdr.setText(hasDetail ? (st.summary + " ▸") : st.summary);
+            box.addView(hdr);
+
+            if (hasDetail) {
+                TextView det = new TextView(this);
+                det.setTextSize(12f);
+                det.setTextColor(TEXT_MUTED);
+                det.setLineSpacing(dp(2), 1.0f);
+                det.setTextIsSelectable(true);
+                det.setText(st.detail);
+                det.setVisibility(View.GONE);
+                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                dlp.topMargin = dp(4);
+                box.addView(det, dlp);
+
+                final boolean[] expanded = {false};
+                hdr.setOnClickListener(v -> {
+                    expanded[0] = !expanded[0];
+                    det.setVisibility(expanded[0] ? View.VISIBLE : View.GONE);
+                    hdr.setText(st.summary + (expanded[0] ? " ▾" : " ▸"));
+                });
+            }
+
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            if (reply.stepsBox.getChildCount() > 0) blp.topMargin = dp(5);
+            reply.stepsBox.addView(box, blp);
+        }
+        reply.stepsBox.setVisibility(reply.stepsBox.getChildCount() > 0 ? View.VISIBLE : View.GONE);
     }
 
     private void renderSources(AssistantBubble reply, java.util.List<WebSecurity.Source> sources) {
@@ -2361,14 +2485,22 @@ public final class ChatActivity extends Activity {
         }
     }
 
-    /** A finished reply drawn the way generate() leaves it: no spinner, normal text, thinking box & verified sources. */
-    private void addFinishedAssistantBubble(String text, String thinking, int thinkTokens, java.util.List<WebSecurity.Source> sources) {
+    /** A finished reply drawn the way generate() leaves it: no spinner, normal text, thinking box, steps & verified sources. */
+    private void addFinishedAssistantBubble(String text, String thinking, int thinkTokens,
+                                            java.util.List<AgentTools.Step> steps,
+                                            java.util.List<WebSecurity.Source> sources) {
         AssistantBubble reply = addAssistantBubble();
         reply.spinner.setVisibility(View.GONE);
         reply.setThinking(thinking, thinkTokens);
-        reply.body.setTextColor(TEXT_SOFT);
-        reply.body.setTypeface(null, Typeface.NORMAL);
-        reply.body.setText(styledWithSources(text, sources));
+        renderSteps(reply, steps);
+        if (text == null || text.isEmpty()) {
+            reply.body.setVisibility(View.GONE);
+        } else {
+            reply.body.setVisibility(View.VISIBLE);
+            reply.body.setTextColor(TEXT_SOFT);
+            reply.body.setTypeface(null, Typeface.NORMAL);
+            reply.body.setText(styledWithSources(text, sources));
+        }
         renderSources(reply, sources);
     }
 
@@ -2412,8 +2544,9 @@ public final class ChatActivity extends Activity {
             } else {
                 String think = b.optString("thinking", "");
                 int tTok = b.optInt("thinkTokens", think.isEmpty() ? 0 : ChatContext.tokens(think));
-                java.util.List<WebSecurity.Source> srcs = WebSecurity.TurnGuard.sourcesFromJson(b.optJSONArray("sources"));
-                addFinishedAssistantBubble(b.optString("text"), think, tTok, srcs);
+                java.util.List<AgentTools.Step> steps = ChatStore.bubbleSteps(b);
+                java.util.List<WebSecurity.Source> srcs = ChatStore.bubbleSources(b);
+                addFinishedAssistantBubble(b.optString("text"), think, tTok, steps, srcs);
             }
         }
         if (saved.has("canvasHtml")) loadCanvasHtml(saved.optString("canvasHtml"));
@@ -2612,6 +2745,7 @@ public final class ChatActivity extends Activity {
         contextTrimNoted = false;
         chatWindowOverride = 0;
         clearPendingAttachment(true);
+        pendingTurnSteps.clear();
         turnGuard.startTurn("");
         reasoningEffort = EngineSetup.defaultReasoningEffort(this);
         updateThinkChip();
@@ -3161,7 +3295,8 @@ public final class ChatActivity extends Activity {
         }
 
         final boolean tools = !canvasMode && getPreferences(0).getBoolean(AgentTools.PREF, true);
-        final boolean webOn = tools && WebTools.enabled(this);
+        final String offlineWebNote = tools ? WebTools.availabilityNote(this) : null;
+        final boolean webOn = tools && WebTools.enabled(this) && offlineWebNote == null;
         final boolean thinkingOn = !EngineSetup.EFFORT_OFF.equals(reasoningEffort);
         final int currentWin = activeWindow();
         final EngineCaps caps = currentCaps();
@@ -3340,6 +3475,12 @@ public final class ChatActivity extends Activity {
         addUserBubble(prompt, attBubbleMeta, imgBubbleMeta);
 
         turnGuard.startTurn(prompt);
+        pendingTurnSteps.clear();
+        final String offlineNote = tools ? WebTools.availabilityNote(this) : null;
+        final boolean liveWebOn = tools && WebTools.enabled(this) && offlineNote == null;
+        if (offlineNote != null) {
+            pendingTurnSteps.add(new AgentTools.Step(offlineNote, ""));
+        }
         turnHistoryMark = history.length();
         turnBubbleMark = bubbles.length();
         turnPrompt = prompt;
@@ -3349,7 +3490,7 @@ public final class ChatActivity extends Activity {
         activeTurnWaitEstimateSecs = waitEstimateSecs;
         try {
             if (history.length() == 0) {
-                String system = buildInitialSystemText(tools, webOn);
+                String system = buildInitialSystemText(tools, liveWebOn);
                 if (!system.isEmpty()) {
                     history.put(new JSONObject().put("role", "system").put("content", system));
                 }
@@ -3466,7 +3607,11 @@ public final class ChatActivity extends Activity {
     }
 
     private void generate(final AssistantBubble reply, final int depth, final boolean tools, final int estimatedPromptTokens) {
-        final boolean webOn = tools && WebTools.enabled(this);
+        final boolean webPrefOn = tools && WebTools.enabled(this);
+        final boolean webOn = tools && WebTools.canUseWebNow(this);
+        if (!pendingTurnSteps.isEmpty()) {
+            renderSteps(reply, pendingTurnSteps);
+        }
         final int win = activeWindow();
         final boolean thinkingOn = !EngineSetup.EFFORT_OFF.equals(reasoningEffort);
         final int minReply = ContextWindow.minReplyRoom(thinkingOn);
@@ -3474,9 +3619,23 @@ public final class ChatActivity extends Activity {
         final int replyTokens = estimatedPromptTokens > 0
                 ? Math.max(1, Math.min(baseReplyTokens, Math.max(minReply, win - estimatedPromptTokens)))
                 : baseReplyTokens;
-        final int webMaxChars = webOn ? WebTools.maxFetchChars(this) : 0;
+        final int webMaxChars = (webOn || turnGuard.isTainted()) ? WebTools.maxFetchChars(this) : 0;
 
         JSONArray prepared = ThinkParser.stripThinkingFromHistory(history);
+        // Keep the system prompt synchronized with live online/offline state on multi-turn chats
+        // (so going offline mid-chat removes web_search/fetch_page and reconnecting restores them).
+        if (!canvasMode && tools && prepared.length() > 0) {
+            JSONObject sys0 = prepared.optJSONObject(0);
+            if (sys0 != null && "system".equals(sys0.optString("role"))
+                    && !CANVAS_SYSTEM.equals(sys0.optString("content"))) {
+                try {
+                    String synced = buildInitialSystemText(true, webOn);
+                    if (!synced.isEmpty()) {
+                        prepared.put(0, new JSONObject().put("role", "system").put("content", synced));
+                    }
+                } catch (JSONException ignored) {}
+            }
+        }
         if (depth > 0) {
             prepared = ChatContext.trimOlderToolResults(prepared, 600);
         }
@@ -3634,12 +3793,20 @@ public final class ChatActivity extends Activity {
                     uiHandler.removeCallbacks(elapsedTicker);
                     reply.spinner.setVisibility(View.GONE);
                     reply.setThinking(thinkingText, thinkTokens);
+                    java.util.List<AgentTools.Step> thinkSteps = new java.util.ArrayList<>(pendingTurnSteps);
+                    pendingTurnSteps.clear();
+                    renderSteps(reply, thinkSteps);
+                    java.util.List<WebSecurity.Source> thinkSrcs = turnGuard.finalSources(fallbackReply);
+                    renderSources(reply, thinkSrcs);
+                    reply.body.setVisibility(View.VISIBLE);
                     reply.body.setTextColor(TEXT_MUTED);
                     reply.body.setTypeface(null, Typeface.ITALIC);
                     reply.body.setText(fallbackReply);
                     try {
                         JSONObject b = new JSONObject().put("role", "assistant").put("text", fallbackReply);
                         if (!thinkingText.isEmpty()) b.put("thinking", thinkingText).put("thinkTokens", thinkTokens);
+                        if (!thinkSteps.isEmpty()) b.put("steps", AgentTools.Step.listToJson(thinkSteps));
+                        if (!thinkSrcs.isEmpty()) b.put("sources", WebSecurity.TurnGuard.sourcesToJson(thinkSrcs));
                         bubbles.put(b);
                     } catch (JSONException ignored) {}
                     failedTurns = 0;
@@ -3670,8 +3837,10 @@ public final class ChatActivity extends Activity {
                     if (stoppedByUser || destroyed || epoch != turn) break;
                     boolean isWeb = "web_search".equals(c.name) || "fetch_page".equals(c.name);
                     if (!isWeb && batchHasWeb) turnGuard.markTainted();
-                    AgentTools.Result r = AgentTools.run(ChatActivity.this, c, webOn, turnGuard,
-                            msg -> onUi(() -> setStatus(msg, HOTPINK, true)), confirmHost);
+                    AgentTools.Result r = AgentTools.run(ChatActivity.this, c, webPrefOn, turnGuard,
+                            msg -> onUi(() -> {
+                                if (epoch == turn && !stoppedByUser) setStatus(msg, HOTPINK, true);
+                            }), confirmHost);
                     results.add(r);
                     anyAnswer |= r.answer;
                 }
@@ -3682,6 +3851,7 @@ public final class ChatActivity extends Activity {
                     if (ts.hasThink) reply.setThinking(thinkingText, thinkTokens);
                     StringBuilder lines = new StringBuilder(parsed.text);
                     StringBuilder said = new StringBuilder(parsed.text);
+                    java.util.List<AgentTools.Step> batchSteps = new java.util.ArrayList<>();
                     try {
                         JSONArray callsJson = new JSONArray();
                         int ranCount = Math.min(callsToRun.size(), results.size());
@@ -3692,21 +3862,55 @@ public final class ChatActivity extends Activity {
                         history.put(am);
                         for (AgentTools.Result r : results) {
                             history.put(new JSONObject().put("role", "tool").put("content", r.forModel));
-                            lines.append(lines.length() > 0 ? "\n" : "").append(r.shown);
+                            if (!r.steps.isEmpty()) {
+                                batchSteps.addAll(r.steps);
+                            } else {
+                                lines.append(lines.length() > 0 ? "\n" : "").append(r.shown);
+                            }
                             if (!r.answer) said.append(said.length() > 0 ? ". " : "").append(r.shown.replaceFirst("^\\S+\\s", ""));
                         }
                     } catch (JSONException e) {
                         history = new JSONArray();
                         setStatus("Reply could not be saved", DOT_ERROR, false);
                     }
+                    for (AgentTools.Step st : batchSteps) {
+                        boolean dupOffline = st.summary.startsWith("Offline")
+                                && !pendingTurnSteps.isEmpty()
+                                && pendingTurnSteps.get(0).summary.toLowerCase(java.util.Locale.ROOT).contains("without web lookups");
+                        if (!dupOffline) pendingTurnSteps.add(st);
+                    }
                     String display = lines.toString();
+                    boolean reuseBubbleForFollowUp = doFollowUp && display.isEmpty() && thinkingText.isEmpty();
+                    if (reuseBubbleForFollowUp) {
+                        renderSteps(reply, pendingTurnSteps);
+                        reply.spinner.setVisibility(View.VISIBLE);
+                        reply.body.setVisibility(View.VISIBLE);
+                        reply.body.setTextColor(TEXT_MUTED);
+                        reply.body.setTypeface(null, Typeface.ITALIC);
+                        reply.body.setText("Reading results…");
+                        failedTurns = 0;
+                        busy = false;
+                        generate(reply, depth + 1, true);
+                        return;
+                    }
+                    java.util.List<AgentTools.Step> bubbleSteps = new java.util.ArrayList<>(pendingTurnSteps);
+                    pendingTurnSteps.clear();
                     java.util.List<WebSecurity.Source> stepSources = doFollowUp ? java.util.Collections.emptyList()
                             : turnGuard.finalSources(display);
-                    reply.body.setText(styledWithSources(display, stepSources));
+                    renderSteps(reply, bubbleSteps);
+                    if (display.isEmpty()) {
+                        reply.body.setVisibility(View.GONE);
+                    } else {
+                        reply.body.setVisibility(View.VISIBLE);
+                        reply.body.setTextColor(TEXT_SOFT);
+                        reply.body.setTypeface(null, Typeface.NORMAL);
+                        reply.body.setText(styledWithSources(display, stepSources));
+                    }
                     if (!stepSources.isEmpty()) renderSources(reply, stepSources);
                     try {
                         JSONObject b = new JSONObject().put("role", "assistant").put("text", display);
                         if (!thinkingText.isEmpty()) b.put("thinking", thinkingText).put("thinkTokens", thinkTokens);
+                        if (!bubbleSteps.isEmpty()) b.put("steps", AgentTools.Step.listToJson(bubbleSteps));
                         if (!stepSources.isEmpty()) b.put("sources", WebSecurity.TurnGuard.sourcesToJson(stepSources));
                         bubbles.put(b);
                     } catch (JSONException ignored) {}
@@ -3755,8 +3959,14 @@ public final class ChatActivity extends Activity {
                     setStatus("Reply could not be saved", DOT_ERROR, false);
                 }
 
+                java.util.List<AgentTools.Step> finalSteps = new java.util.ArrayList<>(pendingTurnSteps);
+                pendingTurnSteps.clear();
+                renderSteps(reply, finalSteps);
                 java.util.List<WebSecurity.Source> finalSrcs = nudgeFollowUp ? java.util.Collections.emptyList()
                         : turnGuard.finalSources(display);
+                reply.body.setVisibility(View.VISIBLE);
+                reply.body.setTextColor(TEXT_SOFT);
+                reply.body.setTypeface(null, Typeface.NORMAL);
                 reply.body.setText(styledWithSources(display, finalSrcs));
                 renderSources(reply, finalSrcs);
 
@@ -3772,6 +3982,7 @@ public final class ChatActivity extends Activity {
                 try {
                     JSONObject b = new JSONObject().put("role", "assistant").put("text", display);
                     if (!thinkingText.isEmpty()) b.put("thinking", thinkingText).put("thinkTokens", thinkTokens);
+                    if (!finalSteps.isEmpty()) b.put("steps", AgentTools.Step.listToJson(finalSteps));
                     if (!finalSrcs.isEmpty()) b.put("sources", WebSecurity.TurnGuard.sourcesToJson(finalSrcs));
                     bubbles.put(b);
                 } catch (JSONException ignored) {}
@@ -3826,6 +4037,7 @@ public final class ChatActivity extends Activity {
         activeTurnHistoryImageIndex = -1;
         activeTurnHasFile = false;
         activeTurnWaitEstimateSecs = 0L;
+        pendingTurnSteps.clear();
         if (epoch == turn) saveChat();
         getPreferences(0).edit().putBoolean("turn_active", false).apply();
         updateActionButton();
@@ -4295,7 +4507,35 @@ public final class ChatActivity extends Activity {
         webBox.setEnabled(toolsBox.isChecked());
         webBox.setPadding(dp(12), dp(6), 0, dp(4));
         fields.addView(webBox);
-        toolsBox.setOnCheckedChangeListener((cb, on) -> webBox.setEnabled(on));
+
+        android.widget.CheckBox autoFetchBox = new android.widget.CheckBox(this);
+        autoFetchBox.setText("Auto-read top 2 search results (fewer turns, faster cited answers)");
+        autoFetchBox.setTextColor(TEXT_SOFT);
+        autoFetchBox.setTextSize(13f);
+        autoFetchBox.setChecked(WebTools.autoFetchTop(this));
+        autoFetchBox.setEnabled(toolsBox.isChecked() && webBox.isChecked());
+        autoFetchBox.setPadding(dp(24), dp(4), 0, dp(2));
+        fields.addView(autoFetchBox);
+
+        android.widget.CheckBox wifiOnlyBox = new android.widget.CheckBox(this);
+        wifiOnlyBox.setText("Limit web lookups to Wi-Fi only");
+        wifiOnlyBox.setTextColor(TEXT_SOFT);
+        wifiOnlyBox.setTextSize(13f);
+        wifiOnlyBox.setChecked(WebTools.wifiOnly(this));
+        wifiOnlyBox.setEnabled(toolsBox.isChecked() && webBox.isChecked());
+        wifiOnlyBox.setPadding(dp(24), dp(2), 0, dp(4));
+        fields.addView(wifiOnlyBox);
+
+        Runnable syncWebSubChecks = () -> {
+            boolean subOn = toolsBox.isChecked() && webBox.isChecked();
+            autoFetchBox.setEnabled(subOn);
+            wifiOnlyBox.setEnabled(subOn);
+        };
+        toolsBox.setOnCheckedChangeListener((cb, on) -> {
+            webBox.setEnabled(on);
+            syncWebSubChecks.run();
+        });
+        webBox.setOnCheckedChangeListener((cb, on) -> syncWebSubChecks.run());
 
         TextView provLabel = new TextView(this);
         provLabel.setText("Search provider");
@@ -4614,6 +4854,8 @@ public final class ChatActivity extends Activity {
                     .putInt(EngineSetup.PREF_DRY_ALLOWED, dryAllowed)
                     .putBoolean(AgentTools.PREF, toolsBox.isChecked())
                     .putBoolean(WebTools.PREF_ENABLED, webBox.isChecked())
+                    .putBoolean(WebTools.PREF_AUTO_FETCH_TOP, autoFetchBox.isChecked())
+                    .putBoolean(WebTools.PREF_WIFI_ONLY, wifiOnlyBox.isChecked())
                     .putString(WebTools.PREF_PROVIDER, chosenProv)
                     .putInt(WebTools.PREF_MAX_CHARS, webMaxChars)
                     .putString(WebTools.PREF_SEARXNG_URL, searxVal);

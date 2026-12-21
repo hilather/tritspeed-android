@@ -204,6 +204,50 @@ final class AgentTools {
     /** Sent as a user turn, unseen, after such a reply. On the iPhone the model then made the call it had claimed. */
     static final String NUDGE = "[App] No tool was called, so nothing has been done yet. Call the tool now for what you just said you did.";
 
+    /** One visible tool step (e.g. "Searched: query · 5 results" or "Read: example.com") with expandable detail. */
+    static final class Step {
+        final String summary;
+        final String detail;
+
+        Step(String summary, String detail) {
+            this.summary = summary == null ? "" : summary;
+            this.detail = detail == null ? "" : detail;
+        }
+
+        JSONObject toJson() throws JSONException {
+            return new JSONObject()
+                    .put("summary", summary)
+                    .put("detail", detail);
+        }
+
+        static Step fromJson(JSONObject o) {
+            if (o == null) return null;
+            String s = o.optString("summary", "").trim();
+            if (s.isEmpty()) return null;
+            return new Step(s, o.optString("detail", ""));
+        }
+
+        static JSONArray listToJson(List<Step> steps) {
+            JSONArray arr = new JSONArray();
+            if (steps == null) return arr;
+            for (Step st : steps) {
+                if (st == null || st.summary.isEmpty()) continue;
+                try { arr.put(st.toJson()); } catch (JSONException ignored) {}
+            }
+            return arr;
+        }
+
+        static List<Step> listFromJson(JSONArray arr) {
+            List<Step> out = new ArrayList<>();
+            if (arr == null) return out;
+            for (int i = 0; i < arr.length(); i++) {
+                Step st = fromJson(arr.optJSONObject(i));
+                if (st != null) out.add(st);
+            }
+            return out;
+        }
+    }
+
     static final class Result {
         /** The tool message the model reads. */
         final String forModel;
@@ -211,11 +255,19 @@ final class AgentTools {
         final String shown;
         /** The model must read the result and answer (a lookup). */
         final boolean answer;
+        /** Optional structured lookup steps (collapsed in UI, expandable to the snippets/text the model saw). */
+        final List<Step> steps;
 
         Result(String forModel, String shown, boolean answer) {
+            this(forModel, shown, answer, java.util.Collections.emptyList());
+        }
+
+        Result(String forModel, String shown, boolean answer, List<Step> steps) {
             this.forModel = forModel;
             this.shown = shown;
             this.answer = answer;
+            this.steps = steps == null ? java.util.Collections.emptyList()
+                    : java.util.Collections.unmodifiableList(new ArrayList<>(steps));
         }
 
         static Result refused(String why) {
