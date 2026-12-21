@@ -10,6 +10,7 @@ const ts_pack = @import("ts_pack.zig");
 const heretic = @import("heretic_edit.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
+const hmx_release = @import("hmx_release.zig");
 
 const c = struct {
     pub const VK_PIPE_HC_WB_NORM: u32 = 0;
@@ -3654,7 +3655,7 @@ pub const VkQwen4Engine = struct {
     want_hmx_prefill: bool = false,
     want_hmx_release: bool = false,
     hmx_release_after_prefill: bool = false,
-    hmx_released: bool = false,
+    hmx_lifecycle: hmx_release.RepackLifecycle = .{},
     hmx_repack_threads: u32 = 4,
     want_prefill_chunk: u32 = 0,
     want_cache_mb: ?usize = null,
@@ -4991,6 +4992,7 @@ pub const VkQwen4Engine = struct {
         @memset(eng.b_ple_tail.asU16(), 0);
         eng.ple_tail_toks = .{ @intCast(eng.mc.ple_eos), @intCast(eng.mc.ple_eos) };
         eng.ec.stage_count = 0;
+        eng.hmx_lifecycle.onReset();
         eng.pos = 0;
         eng.cur_bank = 0;
         eng.conv_bank = 0;
@@ -6967,79 +6969,93 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         c.tf_hmx_free_scratch();
     }
 
+    fn packAllHmxWeights(eng: *VkQwen4Engine) bool {
+        const nth = eng.hmx_repack_threads;
+        for (0..eng.mc.layers) |L| {
+            const ls = &eng.layers[L];
+            if (ls.is_linear) {
+                if (ls.hmx_src_qkv.w == null or ls.hmx_src_z.w == null or ls.hmx_src_wout.w == null) return false;
+                ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_qkv.w.?, ls.hmx_src_qkv.s.?, ls.hmx_src_qkv.b.?, ls.hmx_src_qkv.n, ls.hmx_src_qkv.k, nth);
+                ls.hmx_z = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_z.w.?, ls.hmx_src_z.s.?, ls.hmx_src_z.b.?, ls.hmx_src_z.n, ls.hmx_src_z.k, nth);
+                ls.hmx_wout = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_wout.w.?, ls.hmx_src_wout.s.?, ls.hmx_src_wout.b.?, ls.hmx_src_wout.n, ls.hmx_src_wout.k, nth);
+                if (ls.hmx_qkv == null or ls.hmx_z == null or ls.hmx_wout == null) return false;
+            } else {
+                if (ls.hmx_src_q.w == null or ls.hmx_src_k.w == null or ls.hmx_src_v.w == null or ls.hmx_src_wout.w == null) return false;
+                ls.hmx_q = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_q.w.?, ls.hmx_src_q.s.?, ls.hmx_src_q.b.?, ls.hmx_src_q.n, ls.hmx_src_q.k, nth);
+                ls.hmx_k = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_k.w.?, ls.hmx_src_k.s.?, ls.hmx_src_k.b.?, ls.hmx_src_k.n, ls.hmx_src_k.k, nth);
+                ls.hmx_v = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_v.w.?, ls.hmx_src_v.s.?, ls.hmx_src_v.b.?, ls.hmx_src_v.n, ls.hmx_src_v.k, nth);
+                ls.hmx_wout = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_wout.w.?, ls.hmx_src_wout.s.?, ls.hmx_src_wout.b.?, ls.hmx_src_wout.n, ls.hmx_src_wout.k, nth);
+                if (ls.hmx_q == null or ls.hmx_k == null or ls.hmx_v == null or ls.hmx_wout == null) return false;
+            }
+        }
+        return true;
+    }
+
+    const HmxLifecycleAdapter = struct {
+        eng: *VkQwen4Engine,
+        w3_sets: []const ExpertCache.W3SetBinding,
+
+        pub fn freeHmxWeights(self: *@This()) void {
+            self.eng.freeHmxWeights();
+        }
+        pub fn isW3Active(self: *const @This()) bool {
+            return self.eng.ec.w3_active;
+        }
+        pub fn activateW3(self: *@This()) bool {
+            if (self.eng.ec.w3_reserved_slots == 0) return false;
+            return self.eng.ec.activateReservedW3(self.eng.vk, self.w3_sets);
+        }
+        pub fn deactivateW3(self: *@This()) void {
+            self.eng.ec.deactivateReservedW3(self.eng.vk, &self.eng.r, self.w3_sets);
+        }
+        pub fn repackAllWeights(self: *@This()) bool {
+            return self.eng.packAllHmxWeights();
+        }
+    };
+
     /// Release packed HMX ION weights + bridge scratch after prefill finishes and activate the
     /// reserved b_w3 ExpertCache slab for decode (opt-in via TF_VK_HMX_RELEASE_AFTER_PREFILL=1).
+    /// Also resets the per-prompt repack-failure latch so the next turn can retry HMX cleanly.
     /// Bit-identical in both modes; safe no-op when disabled or already released.
     pub fn releaseHmxForDecode(eng: *VkQwen4Engine) void {
-        if (!eng.hmx_release_after_prefill or !eng.hmx_prefill or eng.hmx_released) return;
         const t0 = nowNs();
-        eng.freeHmxWeights();
-        eng.hmx_released = true;
-        var w3_ok = false;
-        if (eng.ec.w3_reserved_slots > 0) {
-            var w3_buf: [24]ExpertCache.W3SetBinding = undefined;
-            const w3_sets = eng.collectW3Sets(&w3_buf);
-            w3_ok = eng.ec.activateReservedW3(eng.vk, w3_sets);
-        }
+        var w3_buf: [24]ExpertCache.W3SetBinding = undefined;
+        var adapter: HmxLifecycleAdapter = .{
+            .eng = eng,
+            .w3_sets = eng.collectW3Sets(&w3_buf),
+        };
+        const res = eng.hmx_lifecycle.releaseAfterPrefill(eng.hmx_release_after_prefill and eng.hmx_prefill, &adapter);
+        if (!res.released_now) return;
         const dt_ms = (nowNs() - t0) / 1_000_000;
         std.debug.print("VK_HMX_RELEASE released_ms={d} w3_activated={d} active_slots={d} (p2={d} p1={d})\n", .{
-            dt_ms, @intFromBool(w3_ok), eng.ec.activeSlots(), eng.ec.activeP2End(), eng.ec.slots - eng.ec.slots_p2,
+            dt_ms, @intFromBool(res.w3_activated), eng.ec.activeSlots(), eng.ec.activeP2End(), eng.ec.slots - eng.ec.slots_p2,
         });
     }
 
     /// Re-pack HMX ION weights from already-resident Vulkan Q4 buffers (zero flash I/O) when a later
     /// chunked prefill needs HMX. Deactivates the reserved b_w3 slab first so peak RAM stays bounded.
-    /// On ION OOM, cleans up partial packs, restores b_w3 if possible, and returns false (GPU fallback).
+    /// On ION OOM, cleans up partial packs, restores b_w3 if possible, latches failure for the rest
+    /// of this prompt so subsequent chunks stay on GPU without thrashing b_w3, and returns false.
     fn ensureHmxPackedForPrefill(eng: *VkQwen4Engine) bool {
-        if (!eng.hmx_released) return true;
         const t0 = nowNs();
         var w3_buf: [24]ExpertCache.W3SetBinding = undefined;
-        const w3_sets = eng.collectW3Sets(&w3_buf);
-        const had_w3 = eng.ec.w3_active;
-        if (had_w3) eng.ec.deactivateReservedW3(eng.vk, &eng.r, w3_sets);
-
-        const nth = eng.hmx_repack_threads;
-        var ok = true;
-        for (0..eng.mc.layers) |L| {
-            const ls = &eng.layers[L];
-            if (ls.is_linear) {
-                if (ls.hmx_src_qkv.w == null or ls.hmx_src_z.w == null or ls.hmx_src_wout.w == null) {
-                    ok = false;
-                    break;
-                }
-                ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_qkv.w.?, ls.hmx_src_qkv.s.?, ls.hmx_src_qkv.b.?, ls.hmx_src_qkv.n, ls.hmx_src_qkv.k, nth);
-                ls.hmx_z = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_z.w.?, ls.hmx_src_z.s.?, ls.hmx_src_z.b.?, ls.hmx_src_z.n, ls.hmx_src_z.k, nth);
-                ls.hmx_wout = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_wout.w.?, ls.hmx_src_wout.s.?, ls.hmx_src_wout.b.?, ls.hmx_src_wout.n, ls.hmx_src_wout.k, nth);
-                if (ls.hmx_qkv == null or ls.hmx_z == null or ls.hmx_wout == null) {
-                    ok = false;
-                    break;
-                }
-            } else {
-                if (ls.hmx_src_q.w == null or ls.hmx_src_k.w == null or ls.hmx_src_v.w == null or ls.hmx_src_wout.w == null) {
-                    ok = false;
-                    break;
-                }
-                ls.hmx_q = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_q.w.?, ls.hmx_src_q.s.?, ls.hmx_src_q.b.?, ls.hmx_src_q.n, ls.hmx_src_q.k, nth);
-                ls.hmx_k = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_k.w.?, ls.hmx_src_k.s.?, ls.hmx_src_k.b.?, ls.hmx_src_k.n, ls.hmx_src_k.k, nth);
-                ls.hmx_v = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_v.w.?, ls.hmx_src_v.s.?, ls.hmx_src_v.b.?, ls.hmx_src_v.n, ls.hmx_src_v.k, nth);
-                ls.hmx_wout = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_wout.w.?, ls.hmx_src_wout.s.?, ls.hmx_src_wout.b.?, ls.hmx_src_wout.n, ls.hmx_src_wout.k, nth);
-                if (ls.hmx_q == null or ls.hmx_k == null or ls.hmx_v == null or ls.hmx_wout == null) {
-                    ok = false;
-                    break;
-                }
-            }
+        var adapter: HmxLifecycleAdapter = .{
+            .eng = eng,
+            .w3_sets = eng.collectW3Sets(&w3_buf),
+        };
+        switch (eng.hmx_lifecycle.ensurePackedForChunk(&adapter)) {
+            .already_packed => return true,
+            .skipped_latched_fail => return false,
+            .repack_failed_now => {
+                std.debug.print("VK_HMX_REPACK failed (ION OOM); falling back to GPU chunked prefill for this prompt\n", .{});
+                return false;
+            },
+            .repacked_ok => {
+                const dt_ms = (nowNs() - t0) / 1_000_000;
+                std.debug.print("VK_HMX_REPACK ok repack_ms={d} threads={d} active_slots={d}\n", .{ dt_ms, eng.hmx_repack_threads, eng.ec.activeSlots() });
+                return true;
+            },
         }
-        if (!ok) {
-            eng.freeHmxWeights();
-            eng.hmx_released = true;
-            if (had_w3) _ = eng.ec.activateReservedW3(eng.vk, w3_sets);
-            std.debug.print("VK_HMX_REPACK failed (ION OOM); falling back to GPU chunked prefill\n", .{});
-            return false;
-        }
-        eng.hmx_released = false;
-        const dt_ms = (nowNs() - t0) / 1_000_000;
-        std.debug.print("VK_HMX_REPACK ok repack_ms={d} threads={d} active_slots={d}\n", .{ dt_ms, nth, eng.ec.activeSlots() });
-        return true;
     }
 
     pub fn prefillChunkTokens(eng: *VkQwen4Engine) u32 {
@@ -7460,7 +7476,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         var t_c_routed_ns: u64 = 0;
 
         var use_hmx_chunk: bool = eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8;
-        if (use_hmx_chunk and eng.hmx_released) {
+        if (use_hmx_chunk and eng.hmx_lifecycle.released) {
             use_hmx_chunk = eng.ensureHmxPackedForPrefill();
         }
 

@@ -806,6 +806,20 @@ static void *hmx_pack_worker(void *arg) {
     return NULL;
 }
 
+#if defined(TF_HMX_HOST_TEST)
+static int g_test_pack_fail_after = -1;
+static int g_test_pack_calls = 0;
+
+void tf_hmx_test_set_pack_fail_after(int limit) {
+    g_test_pack_fail_after = limit;
+    g_test_pack_calls = 0;
+}
+
+int tf_hmx_test_active_wrecs(void) {
+    return g_nwrecs;
+}
+#endif
+
 void *tf_hmx_pack_q4_from_vk_mt(
     const uint8_t *w_q4,
     const uint16_t *sc_bf16,
@@ -818,6 +832,8 @@ void *tf_hmx_pack_q4_from_vk_mt(
     if (!g_ready || !p_rpcmem_alloc) return NULL;
 #else
     if (!g_ready) return NULL;
+    if (g_test_pack_fail_after >= 0 && g_test_pack_calls >= g_test_pack_fail_after) return NULL;
+    g_test_pack_calls++;
 #endif
     size_t total = tf_hmx_q4_bytes(n_out, k_in);
     if (total == 0) return NULL;

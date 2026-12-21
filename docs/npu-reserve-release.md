@@ -83,9 +83,9 @@ Post-prefill release (`releaseHmxForDecode`) only frees ION buffers, allocates `
    - `deactivateReservedW3` runs first (waiting on background prefetch workers + GPU idle, evicting only `[p2_w1_end..slots_p2)`, rebinding `b_w3_dummy`, freeing `b_w3`).
    - If any of the 130 `tf_hmx_pack_q4_from_vk_mt()` calls returns `NULL`:
      - All already-packed weights from the partial pass are freed (`freeHmxWeights()` + `tf_hmx_free_scratch()`).
-     - `eng.hmx_released` stays `true`.
+     - `eng.hmx_lifecycle.released` stays `true`, and `repack_failed_prompt` latches `true` for the rest of the current prompt so subsequent chunks stay on the GPU path immediately without repeatedly deactivating/reallocating `b_w3` or retrying the failing ION allocation. The latch clears automatically at prompt end (`releaseHmxForDecode()`) and on `reset()`.
      - If `b_w3` was previously active, `activateReservedW3()` is called to restore the decode slab if possible.
-     - Logs: `VK_HMX_REPACK failed (ION OOM); falling back to GPU chunked prefill`.
+     - Logs: `VK_HMX_REPACK failed (ION OOM); falling back to GPU chunked prefill for this prompt`.
      - `prefillChunk()` sets `use_hmx_chunk = false` for that chunk and executes cleanly on the GPU chunked-prefill path (consistent across Phase A, A5 `fast_a5`, and `c_moe` combine).
 3. **Initial model-load HMX pack OOM**:
    - Existing fallback frees partial HMX weights, shuts down HMX, and sets `eng.hmx_prefill = false`.

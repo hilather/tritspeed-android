@@ -152,6 +152,96 @@ static int test_release_and_repack_cycle(void) {
     return 0;
 }
 
+static int test_oom_rollback_and_prompt_latch(void) {
+    const uint32_t K = 512u, N = 256u;
+    const size_t w_bytes = (size_t)N * (K / 2u);
+    const size_t ng = (size_t)N * (K / 64u);
+
+    uint8_t *w = (uint8_t *)malloc(w_bytes);
+    uint16_t *sc = (uint16_t *)malloc(ng * 2u);
+    uint16_t *bi = (uint16_t *)malloc(ng * 2u);
+    if (!w || !sc || !bi) return 1;
+    fill_q4_mat(w, sc, bi, N, K);
+
+    /* Simulate a 4-chunk prompt where re-pack OOMs on weight 2 of 4. */
+    int released = 1;
+    int repack_failed_prompt = 0;
+    int w3_active = 1;
+    int w3_deactivate_cnt = 0;
+    int w3_activate_cnt = 0;
+    int repack_attempt_cnt = 0;
+    void *packed[4] = { NULL, NULL, NULL, NULL };
+
+    tf_hmx_test_set_pack_fail_after(2); /* 2 packs succeed, 3rd returns NULL */
+    for (int chunk = 0; chunk < 4; chunk++) {
+        if (released && !repack_failed_prompt) {
+            repack_attempt_cnt++;
+            int had_w3 = w3_active;
+            if (had_w3) {
+                w3_active = 0;
+                w3_deactivate_cnt++;
+            }
+            int ok = 1;
+            for (int i = 0; i < 4; i++) {
+                packed[i] = tf_hmx_pack_q4_from_vk_mt(w, sc, bi, N, K, 4u);
+                if (!packed[i]) {
+                    ok = 0;
+                    break;
+                }
+            }
+            if (!ok) {
+                for (int i = 0; i < 4; i++) {
+                    tf_hmx_free_weight(packed[i]);
+                    packed[i] = NULL;
+                }
+                tf_hmx_free_scratch();
+                released = 1;
+                repack_failed_prompt = 1;
+                if (had_w3) {
+                    w3_active = 1;
+                    w3_activate_cnt++;
+                }
+            } else {
+                released = 0;
+            }
+        }
+    }
+
+    if (repack_attempt_cnt != 1 || w3_deactivate_cnt != 1 || w3_activate_cnt != 1 || !w3_active || !repack_failed_prompt) {
+        fprintf(stderr, "FAIL: OOM latch violated (attempts=%d deact=%d act=%d w3=%d latch=%d)\n",
+                repack_attempt_cnt, w3_deactivate_cnt, w3_activate_cnt, w3_active, repack_failed_prompt);
+        return 1;
+    }
+    if (tf_hmx_test_active_wrecs() != 0) {
+        fprintf(stderr, "FAIL: partial pack rollback leaked wrecs=%d\n", tf_hmx_test_active_wrecs());
+        return 1;
+    }
+
+    /* End of prompt clears latch; next prompt succeeds once memory is available. */
+    repack_failed_prompt = 0;
+    tf_hmx_test_set_pack_fail_after(-1);
+    for (int i = 0; i < 4; i++) {
+        packed[i] = tf_hmx_pack_q4_from_vk_mt(w, sc, bi, N, K, 4u);
+        if (!packed[i]) {
+            fprintf(stderr, "FAIL: next-prompt repack failed after OOM cleared\n");
+            return 1;
+        }
+    }
+    for (int i = 0; i < 4; i++) {
+        tf_hmx_free_weight(packed[i]);
+        packed[i] = NULL;
+    }
+    if (tf_hmx_test_active_wrecs() != 0) {
+        fprintf(stderr, "FAIL: final cleanup left wrecs=%d\n", tf_hmx_test_active_wrecs());
+        return 1;
+    }
+
+    free(w);
+    free(sc);
+    free(bi);
+    return 0;
+}
+
 int main(void) {
     setenv("TF_VK_HMX_CPU_REF", "1", 1);
     if (tf_hmx_init() != 0) {
@@ -164,8 +254,9 @@ int main(void) {
     if (test_mt_pack_bit_exact(2048u, 4096u) != 0) return 1;
     if (test_mt_pack_bit_exact(4096u, 2048u) != 0) return 1;
     if (test_release_and_repack_cycle() != 0) return 1;
+    if (test_oom_rollback_and_prompt_latch() != 0) return 1;
 
     tf_hmx_shutdown();
-    printf("hmx_reserve_release_test: PASS (MT pack + 4x release/repack cycles bit-identical)\n");
+    printf("hmx_reserve_release_test: PASS (MT pack + 4x release/repack cycles + multi-chunk OOM latch)\n");
     return 0;
 }

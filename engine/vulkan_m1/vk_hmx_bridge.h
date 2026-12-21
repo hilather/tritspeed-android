@@ -54,6 +54,12 @@ void *tf_hmx_pack_q4_from_vk_mt(
 
 void tf_hmx_free_weight(void *ptr);
 
+#if defined(TF_HMX_HOST_TEST)
+/* Host-test hook: fail tf_hmx_pack_q4_from_vk_mt() after `limit` successful calls (-1 disables). */
+void tf_hmx_test_set_pack_fail_after(int limit);
+int tf_hmx_test_active_wrecs(void);
+#endif
+
 /*
  * Compute C_bf16[M x N_out] = A_bf16[M x K_in] @ W_q4^T on Hexagon v81 HMX.
  * Supports any 1 <= M <= 128, K_in % 512 == 0, N_out % 64 == 0.
