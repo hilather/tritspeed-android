@@ -737,7 +737,8 @@ void *tf_hmx_alloc_shared_buf(size_t bytes, int *out_fd) {
     if (out_fd) *out_fd = -1;
     if (!g_ready || !g_want_zerocopy || !p_rpcmem_alloc || !p_rpcmem_to_fd || bytes == 0) return NULL;
     if (g_n_zc_bufs >= MAX_ZC_BUFS) return NULL;
-    size_t aligned = (bytes + 4095u) & ~(size_t)4095u;
+    /* Pad by 64 KiB (page-aligned) so DMA-BUF backing size >= Adreno VkMemoryRequirements.size. */
+    size_t aligned = (bytes + 65536u + 4095u) & ~(size_t)4095u;
     if (aligned > 0x7FFFFFFFu) return NULL;
     uint32_t flags = g_zc_uncached ? 0u : RPCMEM_DEFAULT_FLAGS;
     void *p = p_rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, flags | RPCMEM_TRY_MAP_STATIC, (int)aligned);

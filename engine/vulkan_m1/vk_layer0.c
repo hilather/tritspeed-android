@@ -483,13 +483,9 @@ int32_t tf_vk_l0_alloc_dmabuf(void *opaque, size_t bytes, int dmabuf_fd, void *m
     int fd_dup = dup(dmabuf_fd);
     if (fd_dup < 0) { drop_buf(c, &b); return -1; }
 
-    VkMemoryDedicatedAllocateInfo ded = {
-        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
-        .buffer = b.buffer,
-    };
     VkImportMemoryFdInfoKHR imp = {
         .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
-        .pNext = &ded,
+        .pNext = NULL,
         .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
         .fd = fd_dup,
     };
