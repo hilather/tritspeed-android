@@ -3741,9 +3741,9 @@ pub const VkQwen4Engine = struct {
         const cached_readback: bool = blk_cr: {
             if (std.c.getenv("TF_VK_CACHED_READBACK")) |v| {
                 const s = std.mem.span(v);
-                if (s.len > 0 and s[0] == '0') break :blk_cr false;
+                if (s.len > 0 and s[0] != '0') break :blk_cr true;
             }
-            break :blk_cr true;
+            break :blk_cr false;
         };
         const b_rlog = try VkBuf.alloc(vk, if (want_mtp) 4 * RLOG_STRIDE_B else (NE + 1) * 4);
         const b_picks = try VkBuf.allocReadback(vk, if (want_mtp) 4 * PICKS_STRIDE_B else (TK + 1) * 4, cached_readback);
