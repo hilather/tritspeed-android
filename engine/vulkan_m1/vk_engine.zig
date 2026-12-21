@@ -7642,6 +7642,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 t_a4_ns += tp4 - tp3;
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 if (ls.hmx_wout == null) {
+                    if (ls.s_wout_mb < 0) return error.HmxGemmFailed;
                     const pc_wo_mb: PcQ4SnMb = .{ .n = eng.D, .k = out_k, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_wout_mb, &pc_wo_mb, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (n_tok + 3) / 4, 1);
                 }

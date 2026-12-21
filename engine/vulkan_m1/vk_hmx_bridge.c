@@ -10,7 +10,7 @@ size_t tf_hmx_q4_bytes(uint32_t n_out, uint32_t k_in) {
     return (size_t)(n_out / 64u) * (size_t)(k_in / 512u) * 20480u;
 }
 
-#ifndef __ANDROID__
+#if !defined(__ANDROID__) && !defined(TF_HMX_HOST_TEST)
 
 size_t tf_hmx_packed_bytes(void) { return 0; }
 
@@ -564,10 +564,17 @@ static void audit_hmx_call(
 }
 
 static void *hmx_rpcmem_alloc(size_t bytes) {
+#if defined(TF_HMX_HOST_TEST)
+    if (bytes == 0 || bytes > 0x7FFFFFFFu) return NULL;
+    void *p = NULL;
+    if (posix_memalign(&p, 128, bytes) != 0) return NULL;
+    return p;
+#else
     if (!p_rpcmem_alloc || bytes == 0 || bytes > 0x7FFFFFFFu) return NULL;
     void *p = p_rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS | RPCMEM_TRY_MAP_STATIC, (int)bytes);
     if (!p) p = p_rpcmem_alloc(RPCMEM_HEAP_ID_SYSTEM, RPCMEM_DEFAULT_FLAGS, (int)bytes);
     return p;
+#endif
 }
 
 static int ensure_scratch_bufs(void) {
@@ -610,6 +617,18 @@ int tf_hmx_init(void) {
 
     init_diag_env();
 
+#if defined(TF_HMX_HOST_TEST)
+    const char *et = getenv("TF_VK_HMX_CVT_THREADS");
+    g_cvt_threads = (et && et[0]) ? atoi(et) : 4;
+    if (g_cvt_threads < 1) g_cvt_threads = 1;
+    if (g_cvt_threads > 8) g_cvt_threads = 8;
+    g_dsp_bf16_ok = 0;
+    g_dsp_list_ok = 0;
+    g_want_zerocopy = 0;
+    g_max_m = 512u;
+    g_ready = 1;
+    return 0;
+#else
     g_dl = dlopen("libcdsprpc.so", RTLD_NOW);
     if (!g_dl) g_dl = dlopen("/vendor/lib64/libcdsprpc.so", RTLD_NOW);
     if (!g_dl) {
@@ -704,6 +723,7 @@ int tf_hmx_init(void) {
     fprintf(stderr, "VK_HMX_READY lock_api=%u max_m=%u dsp_bf16=%d zerocopy=%d cvt_threads=%d (Hexagon v81 CDSP Q4->FP16 HMX active)\n",
             lock_api, g_max_m, g_dsp_bf16_ok, (g_want_zerocopy && p_rpcmem_to_fd != NULL) ? 1 : 0, g_cvt_threads);
     return 0;
+#endif
 }
 
 int tf_hmx_ready(void) { return g_ready; }
@@ -934,7 +954,11 @@ void *tf_hmx_pack_q4_from_vk(
     uint32_t n_out,
     uint32_t k_in
 ) {
+#if !defined(TF_HMX_HOST_TEST)
     if (!g_ready || !p_rpcmem_alloc) return NULL;
+#else
+    if (!g_ready) return NULL;
+#endif
     size_t total = tf_hmx_q4_bytes(n_out, k_in);
     if (total == 0) return NULL;
 
@@ -955,7 +979,11 @@ void *tf_hmx_pack_q4_concat_from_vk(
     uint32_t count,
     uint32_t k_in
 ) {
+#if !defined(TF_HMX_HOST_TEST)
     if (!g_ready || !p_rpcmem_alloc || count == 0 || (k_in % 512u) != 0) return NULL;
+#else
+    if (!g_ready || count == 0 || (k_in % 512u) != 0) return NULL;
+#endif
     uint32_t n_total = 0;
     for (uint32_t i = 0; i < count; i++) {
         if ((ns[i] & 63u) != 0) return NULL;
@@ -978,7 +1006,11 @@ void *tf_hmx_pack_q4_concat_from_vk(
 }
 
 void tf_hmx_free_weight(void *ptr) {
+#if defined(TF_HMX_HOST_TEST)
+    free(ptr);
+#else
     if (ptr && p_rpcmem_free) p_rpcmem_free(ptr);
+#endif
 }
 
 static void convert_bf16_to_fp16_row(uint16_t * __restrict dst, const uint16_t * __restrict src, uint32_t n) {
@@ -1242,6 +1274,7 @@ int tf_hmx_gemm_q4_bf16(
 
     /* Path A: True zero-copy DSP BF16 directly on DMA-BUF Vulkan/rpcmem buffers (zero CPU copy, zero CPU cvt). */
     if (g_dsp_bf16_ok && g_want_zerocopy && !g_audit_mode &&
+        ((uintptr_t)A_bf16 & 127u) == 0 && ((uintptr_t)C_bf16 & 127u) == 0 &&
         (a_row_stride_elems & 63u) == 0 && (c_row_stride_elems & 63u) == 0 && (c_col_offset & 63u) == 0) {
         size_t a_span = (size_t)(M - 1u) * (size_t)a_row_stride_elems + (size_t)K;
         size_t c_span = (size_t)(M - 1u) * (size_t)c_row_stride_elems + (size_t)c_col_offset + (size_t)N;
@@ -1427,6 +1460,7 @@ int tf_hmx_gemm_q4_bf16_list(
 
     /* Fast path: single RPC op-list on zero-copy DMA-BUF A and C (single hmx_lock4 + single VTCM A pack). */
     if (g_dsp_list_ok && g_dsp_bf16_ok && g_want_zerocopy && !g_audit_mode && !g_cpu_ref_mode &&
+        ((uintptr_t)A_bf16 & 127u) == 0 && ((uintptr_t)C_bf16 & 127u) == 0 &&
         M > 0 && (K % 512u) == 0 && (a_row_stride_elems & 63u) == 0 && (c_row_stride_elems & 63u) == 0) {
         uint32_t max_col_end = 0;
         size_t b_bytes[3] = { 0, 0, 0 };
@@ -1505,5 +1539,11 @@ int tf_hmx_gemm_q4_bf16_list(
     }
     return 0;
 }
+
+#if defined(TF_HMX_HOST_TEST)
+void tf_hmx_host_test_cvt(int op, uint16_t *dst, const uint16_t *src, uint32_t ds, uint32_t ss, uint32_t rows, uint32_t cols) {
+    cvt_dispatch(op, dst, src, ds, ss, rows, cols);
+}
+#endif
 
 #endif

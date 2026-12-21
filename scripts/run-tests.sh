@@ -237,3 +237,20 @@ else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2
     exit 1
 fi
+
+echo "=== HMX exact-opts host tests (C) ==="
+HOST_CC="${CC:-}"
+if [ -z "$HOST_CC" ]; then
+    if command -v clang >/dev/null 2>&1; then HOST_CC=clang
+    elif command -v gcc >/dev/null 2>&1; then HOST_CC=gcc
+    elif command -v cc >/dev/null 2>&1; then HOST_CC=cc
+    fi
+fi
+if [ -n "$HOST_CC" ]; then
+    "$HOST_CC" -O2 -DTF_HMX_HOST_TEST -I engine/vulkan_m1 \
+        engine/vulkan_m1/vk_hmx_bridge.c tests/hmx_exact_opts_test.c \
+        -lm -lpthread -o "$out/hmx_exact_opts_test"
+    "$out/hmx_exact_opts_test"
+else
+    echo "WARNING: no host C compiler found; skipped hmx_exact_opts_test" >&2
+fi

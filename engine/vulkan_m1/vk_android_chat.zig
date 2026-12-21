@@ -13,7 +13,24 @@ var cached_load_sig: u64 = 0;
 /// Load-time settings the cached-engine check below does not otherwise compare: the expert pack, the Heretic
 /// edit and the expert count. A change in any of them needs a fresh engine (e.g. a settings toggle in the app).
 fn loadSig() u64 {
-    const names = [_][*:0]const u8{ "TF_VK_TS_PACK", "TF_VK_HERETIC_EDIT", "TF_VK_HERETIC_EXPERTS_ONLY", "TF_VK_HERETIC_SCALE", "TF_VK_TOPK", "TF_VK_TOPK_NORM_K", "TRITSPEED_TOPK_NORM_K" };
+    const names = [_][*:0]const u8{
+        "TF_VK_TS_PACK",
+        "TF_VK_HERETIC_EDIT",
+        "TF_VK_HERETIC_EXPERTS_ONLY",
+        "TF_VK_HERETIC_SCALE",
+        "TF_VK_TOPK",
+        "TF_VK_TOPK_NORM_K",
+        "TRITSPEED_TOPK_NORM_K",
+        "TF_VK_HMX_FUSE",
+        "TF_VK_HMX_STRIPE",
+        "TF_VK_HMX_PACK_WOUT",
+        "TF_VK_HMX_RESERVE_MB",
+        "TF_VK_HMX_CAP_MB",
+        "TF_VK_HMX_DSP_BF16",
+        "TF_VK_HMX_ZEROCOPY",
+        "TF_VK_HMX_ZC_UNCACHED",
+        "TF_VK_HMX_CVT_THREADS",
+    };
     var h = std.hash.Wyhash.init(0x7f5c);
     for (names) |n| {
         if (std.c.getenv(n)) |v| {

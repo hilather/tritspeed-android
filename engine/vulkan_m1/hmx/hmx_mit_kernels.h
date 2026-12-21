@@ -133,17 +133,11 @@ static inline void hmx_mit_interleave_act_bf16_32x512_direct(
             for (uint32_t cv = 0; cv < 8U; cv++) {
                 HVX_VectorPair p0 = Q6_W_vshuff_VVR(pv0[cv], vzero, -2);
                 HVX_VectorPair p1 = Q6_W_vshuff_VVR(pv1[cv], vzero, -2);
-#if __HVX_ARCH__ >= 81
-                HVX_Vector q0_lo = Q6_Vqf32_equals_Vsf(Q6_V_lo_W(p0));
-                HVX_Vector q0_hi = Q6_Vqf32_equals_Vsf(Q6_V_hi_W(p0));
-                HVX_Vector q1_lo = Q6_Vqf32_equals_Vsf(Q6_V_lo_W(p1));
-                HVX_Vector q1_hi = Q6_Vqf32_equals_Vsf(Q6_V_hi_W(p1));
-#else
+                /* Use qf32 vadd with zero so exact 0.0f converts to exact 0.0f16 on Hexagon v81. */
                 HVX_Vector q0_lo = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(p0), vzero);
                 HVX_Vector q0_hi = Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(p0), vzero);
                 HVX_Vector q1_lo = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(p1), vzero);
                 HVX_Vector q1_hi = Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(p1), vzero);
-#endif
                 ((HVX_Vector *)(vtcm_dst + (size_t)(2U * cv + 0U) * HMX_FP16_TILE_SIZE))[r1] =
                     Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(q1_lo, q0_lo));
                 ((HVX_Vector *)(vtcm_dst + (size_t)(2U * cv + 1U) * HMX_FP16_TILE_SIZE))[r1] =
@@ -152,13 +146,8 @@ static inline void hmx_mit_interleave_act_bf16_32x512_direct(
         } else if (pv0) {
             for (uint32_t cv = 0; cv < 8U; cv++) {
                 HVX_VectorPair p0 = Q6_W_vshuff_VVR(pv0[cv], vzero, -2);
-#if __HVX_ARCH__ >= 81
-                HVX_Vector q0_lo = Q6_Vqf32_equals_Vsf(Q6_V_lo_W(p0));
-                HVX_Vector q0_hi = Q6_Vqf32_equals_Vsf(Q6_V_hi_W(p0));
-#else
                 HVX_Vector q0_lo = Q6_Vqf32_vadd_VsfVsf(Q6_V_lo_W(p0), vzero);
                 HVX_Vector q0_hi = Q6_Vqf32_vadd_VsfVsf(Q6_V_hi_W(p0), vzero);
-#endif
                 ((HVX_Vector *)(vtcm_dst + (size_t)(2U * cv + 0U) * HMX_FP16_TILE_SIZE))[r1] =
                     Q6_Vhf_equals_Wqf32(Q6_W_vcombine_VV(vzero, q0_lo));
                 ((HVX_Vector *)(vtcm_dst + (size_t)(2U * cv + 1U) * HMX_FP16_TILE_SIZE))[r1] =
@@ -278,27 +267,42 @@ static inline void hmx_mit_deinterleave_store_bf16_32x64_strided(
     uint32_t stride_v = c_stride >> 6;
     uint32_t full_pairs = nrows >> 1;
     for (uint32_t r1 = 0; r1 < full_pairs; r1++) {
+#if __HVX_ARCH__ >= 79
         HVX_VectorPair p0 = Q6_Wsf_vmpy_VhfVhf(t0[r1], vone);
         HVX_VectorPair p1 = Q6_Wsf_vmpy_VhfVhf(t1[r1], vone);
-
         HVX_Vector r0_lo = Q6_V_lo_W(p0);
         HVX_Vector r0_hi = Q6_V_lo_W(p1);
+        HVX_Vector r1_lo = Q6_V_hi_W(p0);
+        HVX_Vector r1_hi = Q6_V_hi_W(p1);
+#else
+        HVX_VectorPair p0 = Q6_Wqf32_vmpy_VhfVhf(t0[r1], vone);
+        HVX_VectorPair p1 = Q6_Wqf32_vmpy_VhfVhf(t1[r1], vone);
+        HVX_Vector r0_lo = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p0));
+        HVX_Vector r0_hi = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p1));
+        HVX_Vector r1_lo = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p0));
+        HVX_Vector r1_hi = Q6_Vsf_equals_Vqf32(Q6_V_hi_W(p1));
+#endif
         r0_lo = Q6_Vw_vadd_VwVw(r0_lo, Q6_Vw_vadd_VwVw(v7fff, Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(r0_lo, 16), v1)));
         r0_hi = Q6_Vw_vadd_VwVw(r0_hi, Q6_Vw_vadd_VwVw(v7fff, Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(r0_hi, 16), v1)));
         vd[(size_t)(2U * r1 + 0U) * stride_v] = Q6_Vh_vpacko_VwVw(r0_hi, r0_lo);
 
-        HVX_Vector r1_lo = Q6_V_hi_W(p0);
-        HVX_Vector r1_hi = Q6_V_hi_W(p1);
         r1_lo = Q6_Vw_vadd_VwVw(r1_lo, Q6_Vw_vadd_VwVw(v7fff, Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(r1_lo, 16), v1)));
         r1_hi = Q6_Vw_vadd_VwVw(r1_hi, Q6_Vw_vadd_VwVw(v7fff, Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(r1_hi, 16), v1)));
         vd[(size_t)(2U * r1 + 1U) * stride_v] = Q6_Vh_vpacko_VwVw(r1_hi, r1_lo);
     }
     if (nrows & 1U) {
         uint32_t r1 = full_pairs;
+#if __HVX_ARCH__ >= 79
         HVX_VectorPair p0 = Q6_Wsf_vmpy_VhfVhf(t0[r1], vone);
         HVX_VectorPair p1 = Q6_Wsf_vmpy_VhfVhf(t1[r1], vone);
         HVX_Vector r0_lo = Q6_V_lo_W(p0);
         HVX_Vector r0_hi = Q6_V_lo_W(p1);
+#else
+        HVX_VectorPair p0 = Q6_Wqf32_vmpy_VhfVhf(t0[r1], vone);
+        HVX_VectorPair p1 = Q6_Wqf32_vmpy_VhfVhf(t1[r1], vone);
+        HVX_Vector r0_lo = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p0));
+        HVX_Vector r0_hi = Q6_Vsf_equals_Vqf32(Q6_V_lo_W(p1));
+#endif
         r0_lo = Q6_Vw_vadd_VwVw(r0_lo, Q6_Vw_vadd_VwVw(v7fff, Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(r0_lo, 16), v1)));
         r0_hi = Q6_Vw_vadd_VwVw(r0_hi, Q6_Vw_vadd_VwVw(v7fff, Q6_V_vand_VV(Q6_Vuw_vlsr_VuwR(r0_hi, 16), v1)));
         vd[(size_t)(2U * r1) * stride_v] = Q6_Vh_vpacko_VwVw(r0_hi, r0_lo);

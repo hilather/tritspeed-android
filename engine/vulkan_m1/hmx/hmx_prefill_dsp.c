@@ -691,6 +691,7 @@ int hmx_prefill_gemm_q4_bf16(
     if (M <= 0 || M > 1024 || K <= 0 || N <= 0 || (K % (int)K_TILE) != 0 || (N & 63)) return AEE_EBADPARM;
     if (a_stride < K || (a_stride & 63) != 0) return AEE_EBADPARM;
     if (c_stride < N || (c_stride & 63) != 0 || c_col_off < 0 || (c_col_off & 63) != 0 || c_col_off + N > c_stride) return AEE_EBADPARM;
+    if (((uintptr_t)A_bf16 & 127U) != 0 || ((uintptr_t)C_bf16 & 127U) != 0) return AEE_EBADPARM;
 
     uint32_t n_ktiles = (uint32_t)K / K_TILE;
     uint32_t n_ntiles = (uint32_t)N / HMX_TILE_N;
@@ -731,6 +732,7 @@ int hmx_prefill_gemm_q4_bf16_list(
     if (n_ops <= 0 || n_ops > 3) return AEE_EBADPARM;
     if (M <= 0 || M > 1024 || K <= 0 || (K % (int)K_TILE) != 0) return AEE_EBADPARM;
     if (a_stride < K || (a_stride & 63) != 0 || c_stride <= 0 || (c_stride & 63) != 0) return AEE_EBADPARM;
+    if (((uintptr_t)A_bf16 & 127U) != 0 || ((uintptr_t)C_bf16 & 127U) != 0) return AEE_EBADPARM;
 
     size_t need_a = (size_t)(M - 1) * (size_t)a_stride + (size_t)K;
     if ((size_t)A_bf16Len < need_a) return AEE_EBADPARM;
