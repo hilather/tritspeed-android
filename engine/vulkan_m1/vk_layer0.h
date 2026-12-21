@@ -76,7 +76,12 @@ enum {
     VK_PIPE_HERETIC_COL_SCALE = 70,
     VK_PIPE_TS_GATE_UP_ROT_M2 = 71,
     VK_PIPE_TS_GATE_UP_ROT_MB = 72,
-    VK_PIPE_COUNT = 73
+    VK_PIPE_TS_QUANT_I8 = 73,
+    VK_PIPE_TS_GATE_UP_IDOT_M2 = 74,
+    VK_PIPE_TS_DOWN_IDOT_M2 = 75,
+    VK_PIPE_TS_GATE_UP_IDOT_MB = 76,
+    VK_PIPE_TS_DOWN_IDOT_MB = 77,
+    VK_PIPE_COUNT = 78
 };
 
 typedef struct TfVkSpv {
@@ -88,6 +93,7 @@ typedef struct TfVkSpv {
 
 void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count);
 void tf_vk_l0_close(void *ctx);
+int tf_vk_l0_has_idot4x8(void *ctx);
 
 /* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT storage buffer. Returns handle >= 0 or -1. */
 int32_t tf_vk_l0_alloc(void *ctx, size_t bytes, void **out_mapped);
