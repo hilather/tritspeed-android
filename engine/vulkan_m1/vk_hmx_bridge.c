@@ -108,6 +108,61 @@ static inline uint16_t fp16_to_bf16(uint16_t hbits) {
     return (uint16_t)(u >> 16);
 }
 
+static int tf_hmx_open_handle(uint32_t *lock_api_out) {
+    if (!p_session_control || !p_handle_open || !p_handle_invoke || !p_handle_close) return -2;
+
+    struct remote_rpc_control_unsigned_module req;
+    req.domain = CDSP_DOMAIN_ID;
+    req.enable = 1;
+    (void)p_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &req, sizeof(req));
+
+    int rc = p_handle_open("file:///libhmx_prefill_skel.so?hmx_prefill_skel_handle_invoke&_modver=1.0&_dom=cdsp", &g_h);
+    if (rc != 0) {
+        rc = p_handle_open("hmx_prefill", &g_h);
+    }
+    if (rc != 0 || g_h == (remote_handle)-1) {
+        fprintf(stderr, "VK_HMX: remote_handle_open(hmx_prefill) failed rc=0x%x\n", rc);
+        g_h = (remote_handle)-1;
+        return -3;
+    }
+
+    /* Call method 0: open_session(&lock_api) */
+    uint32_t lock_api = 0;
+    remote_arg pra[1];
+    memset(pra, 0, sizeof(pra));
+    pra[0].buf.pv = &lock_api;
+    pra[0].buf.nLen = sizeof(lock_api);
+    rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 0, 0, 1, 0, 0), pra);
+    if (rc != 0) {
+        fprintf(stderr, "VK_HMX: open_session failed rc=0x%x\n", rc);
+        p_handle_close(g_h);
+        g_h = (remote_handle)-1;
+        return -4;
+    }
+    if (lock_api_out) *lock_api_out = lock_api;
+    return 0;
+}
+
+/* Reconnect only the FastRPC CDSP session handle, keeping ION/rpcmem weight and scratch buffers intact. */
+static int tf_hmx_reconnect(void) {
+    if (!g_dl || !g_a_buf || !g_c_buf) return -1;
+    {   /* Test hook: TF_VK_TEST_HMX_DEAD=1 makes every reconnect fail (exercises the GPU fallback). */
+        const char *e = getenv("TF_VK_TEST_HMX_DEAD");
+        if (e && e[0] == '1') { g_ready = 0; return -9; }
+    }
+    if (g_h != (remote_handle)-1 && p_handle_close) {
+        (void)p_handle_close(g_h);
+        g_h = (remote_handle)-1;
+    }
+    g_ready = 0;
+    uint32_t lock_api = 0;
+    int rc = tf_hmx_open_handle(&lock_api);
+    if (rc != 0) return rc;
+    g_ready = 1;
+    fprintf(stderr, "VK_HMX_RECONNECT_OK lock_api=%u\n", lock_api);
+    return 0;
+}
+
 int tf_hmx_init(void) {
     if (g_ready) return 0;
 
@@ -135,33 +190,9 @@ int tf_hmx_init(void) {
 
     p_rpcmem_init();
 
-    struct remote_rpc_control_unsigned_module req;
-    req.domain = CDSP_DOMAIN_ID;
-    req.enable = 1;
-    (void)p_session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &req, sizeof(req));
-
-    int rc = p_handle_open("file:///libhmx_prefill_skel.so?hmx_prefill_skel_handle_invoke&_modver=1.0&_dom=cdsp", &g_h);
-    if (rc != 0) {
-        rc = p_handle_open("hmx_prefill", &g_h);
-    }
-    if (rc != 0 || g_h == (remote_handle)-1) {
-        fprintf(stderr, "VK_HMX: remote_handle_open(hmx_prefill) failed rc=0x%x\n", rc);
-        return -3;
-    }
-
-    /* Call method 0: open_session(&lock_api) */
     uint32_t lock_api = 0;
-    remote_arg pra[1];
-    memset(pra, 0, sizeof(pra));
-    pra[0].buf.pv = &lock_api;
-    pra[0].buf.nLen = sizeof(lock_api);
-    rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 0, 0, 1, 0, 0), pra);
-    if (rc != 0) {
-        fprintf(stderr, "VK_HMX: open_session failed rc=0x%x\n", rc);
-        p_handle_close(g_h);
-        g_h = (remote_handle)-1;
-        return -4;
-    }
+    int rc = tf_hmx_open_handle(&lock_api);
+    if (rc != 0) return rc;
 
     g_a_cap = 128u * 4096u;
     g_c_cap = 128u * 8192u;
@@ -321,7 +352,10 @@ int tf_hmx_gemm_q4_bf16(
     uint32_t K,
     uint32_t N
 ) {
-    if (!g_ready || !B_q4_rpcmem) return -1;
+    if (!B_q4_rpcmem) return -1;
+    if (!g_ready) {
+        if (tf_hmx_reconnect() != 0) return -1;
+    }
     if (M > 128u) {
         /* The DSP scratch holds 128 rows: a longer chunk runs as 128-row blocks against the same weights. */
         for (uint32_t r0 = 0; r0 < M; r0 += 128u) {
@@ -362,8 +396,28 @@ int tf_hmx_gemm_q4_bf16(
     pra[3].buf.pv = g_c_buf;
     pra[3].buf.nLen = c_len * 2u;
 
+    {   /* Test hook: TF_VK_TEST_HMX_DROP=1 closes the CDSP session once, before the first call (exercises reconnect). */
+        static int drop_fired = 0;
+        const char *e = getenv("TF_VK_TEST_HMX_DROP");
+        if (!drop_fired && e && e[0] == '1' && g_h != (remote_handle)-1) {
+            drop_fired = 1;
+            fprintf(stderr, "VK_HMX_TEST_DROP closing session\n");
+            p_handle_close(g_h);
+            g_h = (remote_handle)-1;
+        }
+    }
     int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 1, 3, 1, 0, 0), pra);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        fprintf(stderr, "VK_HMX_INVOKE_ERR rc=0x%x, attempting FastRPC reconnect\n", rc);
+        if (tf_hmx_reconnect() == 0) {
+            rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 1, 3, 1, 0, 0), pra);
+        }
+        if (rc != 0) {
+            fprintf(stderr, "VK_HMX_INVOKE_FAIL_AFTER_RECONNECT rc=0x%x\n", rc);
+            g_ready = 0;
+            return rc;
+        }
+    }
 
     for (uint32_t r = 0; r < M; r++) {
         convert_fp16_to_bf16_row(C_bf16 + (size_t)r * c_row_stride_elems + c_col_offset, g_c_buf + (size_t)r * N, N);

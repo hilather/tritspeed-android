@@ -7106,13 +7106,15 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         var t_c_ns: u64 = 0;
         var t_c_routed_ns: u64 = 0;
 
-        for (0..eng.mc.layers) |L| {
+        var use_hmx_chunk: bool = eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8;
+        var L: usize = 0;
+        layer_loop: while (L < eng.mc.layers) {
             const ls = eng.layers[L];
             const tp0: u64 = if (do_prof) nowNs() else 0;
 
             // Phase A: attention / GDN half of layer L for every unit, in order (the recurrent state, the
             // KV cache and the conv banks advance unit by unit), then snapshot what the MLP half reads.
-            if (eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8) {
+            if (use_hmx_chunk) {
                 const n_tok: u32 = @intCast(n_units * 2);
                 // A1 (GPU): PLE + Attn HC mix -> b_hmx_mixed[n_tok, D]
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
@@ -7219,15 +7221,30 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         }
                         const ta2_0: u64 = if (do_prof) nowNs() else 0;
                         const a_ptr = ck.b_hmx_mixed.asU16().ptr + @as(usize, r0) * eng.D;
+                        var hmx_rc: c_int = 0;
                         if (ls.is_linear) {
                             const c_ptr = ck.b_hmx_gdn_in.asU16().ptr + @as(usize, r0) * eng.PW_STRIDE;
-                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_qkv, c_ptr, eng.PW_STRIDE, 0, m, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
-                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_z, c_ptr, eng.PW_STRIDE, eng.CH, m, eng.D, eng.VW) != 0) return error.HmxGemmFailed;
+                            hmx_rc = c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_qkv, c_ptr, eng.PW_STRIDE, 0, m, eng.D, eng.CH);
+                            if (hmx_rc == 0) hmx_rc = c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_z, c_ptr, eng.PW_STRIDE, eng.CH, m, eng.D, eng.VW);
                         } else {
                             const c_ptr = ck.b_hmx_qsa_in.asU16().ptr + @as(usize, r0) * eng.QSA_PW;
-                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_q, c_ptr, eng.QSA_PW, 0, m, eng.D, eng.NQ * 2 * eng.HD) != 0) return error.HmxGemmFailed;
-                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_k, c_ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD, m, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
-                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_v, c_ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, m, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                            hmx_rc = c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_q, c_ptr, eng.QSA_PW, 0, m, eng.D, eng.NQ * 2 * eng.HD);
+                            if (hmx_rc == 0) hmx_rc = c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_k, c_ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD, m, eng.D, eng.NKV * eng.HD);
+                            if (hmx_rc == 0) hmx_rc = c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_v, c_ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, m, eng.D, eng.NKV * eng.HD);
+                        }
+                        if (hmx_rc != 0) {
+                            if (gpu_in_flight) {
+                                _ = c.tf_vk_l0_wait(vk);
+                                gpu_in_flight = false;
+                            }
+                            if (L == 0 and r0 == 0 and !ls.has_ple) {
+                                std.debug.print("VK_HMX_FALLBACK_GPU chunk_toks={d} rc={d} (running prompt on GPU)\n", .{ n_tok, hmx_rc });
+                                use_hmx_chunk = false;
+                                eng.pos = pos0;
+                                eng.cur_bank = bank0;
+                                continue :layer_loop;
+                            }
+                            return error.HmxGemmFailed;
                         }
                         const ta3_1: u64 = if (do_prof) nowNs() else 0;
                         if (do_prof) t_a2_ns += ta3_1 - ta2_0;
@@ -7270,13 +7287,24 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     if (do_prof) t_a3_ns += nowNs() - ta3_end0;
                 } else {
                 // A2 (Hexagon v81 HMX Q4->FP16): batched qkv/z (GDN) or q/k/v (QSA)
+                var hmx_rc2: c_int = 0;
                 if (ls.is_linear) {
-                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qkv, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, 0, n_tok, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
-                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_z, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, eng.CH, n_tok, eng.D, eng.VW) != 0) return error.HmxGemmFailed;
+                    hmx_rc2 = c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qkv, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, 0, n_tok, eng.D, eng.CH);
+                    if (hmx_rc2 == 0) hmx_rc2 = c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_z, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, eng.CH, n_tok, eng.D, eng.VW);
                 } else {
-                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_q, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, 0, n_tok, eng.D, eng.NQ * 2 * eng.HD) != 0) return error.HmxGemmFailed;
-                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_k, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD, n_tok, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
-                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_v, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, n_tok, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                    hmx_rc2 = c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_q, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, 0, n_tok, eng.D, eng.NQ * 2 * eng.HD);
+                    if (hmx_rc2 == 0) hmx_rc2 = c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_k, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD, n_tok, eng.D, eng.NKV * eng.HD);
+                    if (hmx_rc2 == 0) hmx_rc2 = c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_v, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, n_tok, eng.D, eng.NKV * eng.HD);
+                }
+                if (hmx_rc2 != 0) {
+                    if (L == 0 and !ls.has_ple) {
+                        std.debug.print("VK_HMX_FALLBACK_GPU chunk_toks={d} rc={d} (running prompt on GPU)\n", .{ n_tok, hmx_rc2 });
+                        use_hmx_chunk = false;
+                        eng.pos = pos0;
+                        eng.cur_bank = bank0;
+                        continue :layer_loop;
+                    }
+                    return error.HmxGemmFailed;
                 }
 
                 // A3 (GPU): sequential Conv1D + GDN recurrence or QSA prep + attn -> b_hmx_attn_out
@@ -7541,7 +7569,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
             // Phase B: union of the chunk's routed experts for layer L, loaded once and pinned.
             const tpb0: u64 = if (do_prof) nowNs() else 0;
-            const fast_a5 = eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8 and !ls.has_ple and ck.hc_mb_on;
+            const fast_a5 = use_hmx_chunk and !ls.has_ple and ck.hc_mb_on;
             var counts: [256]u16 = @splat(0);
             var order: [256]u32 = undefined;
             var n_u: usize = 0;
@@ -7866,7 +7894,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         t_c_routed_ns += nowNs() - tpc0;
                         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     }
-                    if (ck.hc_mb_on and !ls.has_ple and ck.s_combine_mb >= 0 and ut == 2 and eng.hmx_prefill and ck.hmx_on and n_units >= 8) {
+                    if (ck.hc_mb_on and !ls.has_ple and ck.s_combine_mb >= 0 and use_hmx_chunk) {
                         const n_tok_c: u32 = @intCast(n_units * 2);
                         const pc_sg_mb: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok_c };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua_mb, &pc_sg_mb, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok_c + 3) / 4, 1);
@@ -7927,6 +7955,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             }
                 if (do_prof) t_c_ns += nowNs() - tpc0;
             }
+            L += 1;
         }
         eng.pos = @intCast(pos0 + toks.len);
         if (ut == 2) eng.cur_bank = bank0 ^ @as(u32, @intCast(n_units & 1));
