@@ -107,9 +107,14 @@ typedef struct {
     VkCommandPool cmd_pool;
     VkCommandBuffer cmd;
     VkCommandBuffer cmd_aux;
+    VkCommandBuffer cmd_coexec;
     VkCommandBuffer cur_cmd;
     VkCommandBuffer static_cmds[42];
     VkFence fence;
+    VkSemaphore coexec_cpu_sem;
+    VkSemaphore coexec_gpu_sem;
+    uint64_t coexec_seq;
+    int has_timeline;
     VkQueryPool qpool;
     float ts_period;
     VkDescriptorPool desc_pool;
@@ -159,7 +164,9 @@ void tf_vk_l0_close(void *opaque) {
             if (c->slabs[i].memory) vkFreeMemory(c->device, c->slabs[i].memory, NULL);
         }
         if (c->qpool) vkDestroyQueryPool(c->device, c->qpool, NULL);
-    if (c->fence) vkDestroyFence(c->device, c->fence, NULL);
+        if (c->coexec_gpu_sem) vkDestroySemaphore(c->device, c->coexec_gpu_sem, NULL);
+        if (c->coexec_cpu_sem) vkDestroySemaphore(c->device, c->coexec_cpu_sem, NULL);
+        if (c->fence) vkDestroyFence(c->device, c->fence, NULL);
         if (c->cmd_pool) vkDestroyCommandPool(c->device, c->cmd_pool, NULL);
         if (c->desc_pool) vkDestroyDescriptorPool(c->device, c->desc_pool, NULL);
         for (uint32_t i = 0; i < c->pipe_count; ++i) {
@@ -556,12 +563,13 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->cmd_pool,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 2,
+        .commandBufferCount = 3,
     };
-    VkCommandBuffer dyn_cmds[2];
+    VkCommandBuffer dyn_cmds[3];
     CHECK(vkAllocateCommandBuffers(c->device, &cbai, dyn_cmds));
     c->cmd = dyn_cmds[0];
     c->cmd_aux = dyn_cmds[1];
+    c->cmd_coexec = dyn_cmds[2];
     c->cur_cmd = c->cmd;
     VkCommandBufferAllocateInfo scbai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
@@ -572,6 +580,22 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     CHECK(vkAllocateCommandBuffers(c->device, &scbai, c->static_cmds));
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     CHECK(vkCreateFence(c->device, &fci, NULL, &c->fence));
+    if (f12.timelineSemaphore) {
+        VkSemaphoreTypeCreateInfo tsci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+            .initialValue = 0,
+        };
+        VkSemaphoreCreateInfo sci = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+            .pNext = &tsci,
+        };
+        if (vkCreateSemaphore(c->device, &sci, NULL, &c->coexec_cpu_sem) == VK_SUCCESS &&
+            vkCreateSemaphore(c->device, &sci, NULL, &c->coexec_gpu_sem) == VK_SUCCESS) {
+            c->has_timeline = 1;
+            c->coexec_seq = 0;
+        }
+    }
     VkQueryPoolCreateInfo qpci = {
         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
         .queryType = VK_QUERY_TYPE_TIMESTAMP,
@@ -815,6 +839,117 @@ int tf_vk_l0_submit_aux(void *opaque) {
     };
     VkResult sr = vkQueueSubmit(c->queue, 1, &si, VK_NULL_HANDLE);
     if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 aux vkQueueSubmit=%d\n", (int) sr); return -1; }
+    return 0;
+}
+
+int tf_vk_l0_has_timeline(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->has_timeline : 0;
+}
+
+int tf_vk_l0_begin_coexec(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || !c->has_timeline) return -1;
+    c->cur_cmd = c->cmd_coexec;
+    if (vkResetCommandBuffer(c->cur_cmd, 0) != VK_SUCCESS) return -1;
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vkBeginCommandBuffer(c->cur_cmd, &bi) != VK_SUCCESS) return -1;
+    c->n_disp = 0;
+    c->last_pipe = UINT32_MAX;
+    c->auto_flush_failed = 0;
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+    };
+    vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    return 0;
+}
+
+int tf_vk_l0_end_coexec(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || !c->has_timeline) return -1;
+    VkResult er = vkEndCommandBuffer(c->cmd_coexec);
+    c->cur_cmd = c->cmd;
+    c->last_pipe = UINT32_MAX;
+    if (er != VK_SUCCESS) { fprintf(stderr, "VK_L0 coexec vkEndCommandBuffer=%d\n", (int) er); return -1; }
+    return 0;
+}
+
+int tf_vk_l0_submit_coexec_async(void *opaque, uint64_t *out_seq) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || !c->has_timeline) return -1;
+    if (c->auto_flush_failed) { c->auto_flush_failed = 0; return -1; }
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &mb, 0, NULL, 0, NULL);
+    VkResult er = vkEndCommandBuffer(c->cmd);
+    if (er != VK_SUCCESS) { fprintf(stderr, "VK_L0 coexec cmd vkEndCommandBuffer=%d\n", (int) er); return -1; }
+    if (vkResetFences(c->device, 1, &c->fence) != VK_SUCCESS) return -1;
+
+    uint64_t seq = ++c->coexec_seq;
+    VkTimelineSemaphoreSubmitInfo tsi0 = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .signalSemaphoreValueCount = 1,
+        .pSignalSemaphoreValues = &seq,
+    };
+    VkTimelineSemaphoreSubmitInfo tsi1 = {
+        .sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO,
+        .waitSemaphoreValueCount = 1,
+        .pWaitSemaphoreValues = &seq,
+    };
+    VkPipelineStageFlags wait_stage = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    VkSubmitInfo sis[2] = {
+        {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .pNext = &tsi0,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &c->cmd_coexec,
+            .signalSemaphoreCount = 1,
+            .pSignalSemaphores = &c->coexec_gpu_sem,
+        },
+        {
+            .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+            .pNext = &tsi1,
+            .waitSemaphoreCount = 1,
+            .pWaitSemaphores = &c->coexec_cpu_sem,
+            .pWaitDstStageMask = &wait_stage,
+            .commandBufferCount = 1,
+            .pCommandBuffers = &c->cmd,
+        },
+    };
+    VkResult sr = vkQueueSubmit(c->queue, 2, sis, c->fence);
+    if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 coexec vkQueueSubmit=%d\n", (int) sr); return -1; }
+    if (out_seq) *out_seq = seq;
+    return 0;
+}
+
+int tf_vk_l0_signal_coexec(void *opaque, uint64_t seq, int *out_gpu_was_idle) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || !c->has_timeline) return -1;
+    if (out_gpu_was_idle) {
+        uint64_t gval = 0;
+        if (vkGetSemaphoreCounterValue(c->device, c->coexec_gpu_sem, &gval) == VK_SUCCESS) {
+            *out_gpu_was_idle = (gval >= seq) ? 1 : 0;
+        } else {
+            *out_gpu_was_idle = 0;
+        }
+    }
+    VkSemaphoreSignalInfo ssi = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+        .semaphore = c->coexec_cpu_sem,
+        .value = seq,
+    };
+    VkResult sr = vkSignalSemaphore(c->device, &ssi);
+    if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 coexec vkSignalSemaphore=%d\n", (int) sr); return -1; }
     return 0;
 }
 

@@ -45,7 +45,8 @@ typedef enum TsCpuInt8Layout {
 } TsCpuInt8Layout;
 
 typedef struct TsCpuInt8Prof {
-    uint64_t quant_ns;   /* rot_in + quant_in + rot_mid + quant_mid */
+    uint64_t quant_ns;   /* rot_in + quant_in + tbl16/lut build + rot_mid + quant_mid */
+    uint64_t unpack_ns;  /* weight packing / unpacking prep outside fused loops */
     uint64_t sum_ns;     /* integer dot products (gate_up + down) */
     uint64_t scale_ns;   /* per-group fp32 scale/acc + SiLU + bf16 store */
     uint64_t experts;    /* expert invocations completed on CPU */
@@ -57,6 +58,8 @@ typedef struct TsCpuExpertJob {
     uint32_t planes;           /* 1 or 2 */
     uint32_t slot_t0;          /* output row index for token 0 (0..topk-1), or 0xFFFFFFFF if unused */
     uint32_t slot_t1;          /* output row index for token 1 (0..topk-1), or 0xFFFFFFFF if unused */
+    const uint8_t *packed_gu;  /* optional pre-packed gate+up buffer (2bit or ptq3_sm); NULL -> on-the-fly */
+    const uint8_t *packed_dn;  /* optional pre-packed down buffer (2bit or ptq3_sm); NULL -> on-the-fly */
 } TsCpuExpertJob;
 
 /* Parse layout name ("direct", "2bit", "lut243", "zero_skip", "tbl16", "ptq3_sm"). Returns 0 on success. */
@@ -102,6 +105,8 @@ void ts_cpu_int8_destroy(TsCpuInt8Ctx *ctx);
 /* Explicitly toggle Priority 1 optimizations (default: read from TF_VK_CPU_INT8_OPT env, default 0). */
 void ts_cpu_int8_set_opt(TsCpuInt8Ctx *ctx, int opt_enabled);
 int ts_cpu_int8_get_opt(const TsCpuInt8Ctx *ctx);
+/* Optional core pinning ("auto"/"1" = prime+big cores by max freq, or comma list e.g. "7,6,5,4"; "0"/NULL = off). */
+int ts_cpu_int8_set_pin_cores(TsCpuInt8Ctx *ctx, const char *spec);
 
 /*
  * Run a single expert for M tokens (1 <= M <= 2) with chosen grain and layout -> y_f32[M x d_model].

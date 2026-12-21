@@ -100,6 +100,11 @@ int32_t tf_vk_l0_make_set_ranged(void *ctx, uint32_t pipe_id, const int32_t *buf
 int tf_vk_l0_begin(void *ctx);
 int tf_vk_l0_begin_aux(void *ctx);
 int tf_vk_l0_submit_aux(void *ctx);
+int tf_vk_l0_has_timeline(void *ctx);
+int tf_vk_l0_begin_coexec(void *ctx);
+int tf_vk_l0_end_coexec(void *ctx);
+int tf_vk_l0_submit_coexec_async(void *ctx, uint64_t *out_seq);
+int tf_vk_l0_signal_coexec(void *ctx, uint64_t seq, int *out_gpu_was_idle);
 void tf_vk_l0_dispatch(void *ctx, uint32_t pipe_id, int32_t set_id,
                        const void *pc, uint32_t pc_bytes,
                        uint32_t gx, uint32_t gy, uint32_t gz);

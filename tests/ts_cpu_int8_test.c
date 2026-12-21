@@ -179,24 +179,36 @@ static int test_bit_exact_all_grains_and_layouts(void) {
             }
         }
 
-        /* Test step_jobs slot placement (both opt=0 row-parallel and opt=1 expert-per-core!) */
+        /* Test step_jobs slot placement (both opt=0 row-parallel and opt=1 expert-per-core,
+         * including pre-packed 2bit and tbl16/ptq3_sm with zero on-the-fly repack!) */
         const uint32_t topk = 8u;
         uint16_t ys_bf16[2 * 8 * 256];
-        TsCpuExpertJob jobs[4] = {
-            { .record = rec_mem, .planes = planes, .slot_t0 = 1u, .slot_t1 = 0xffffffffu },
-            { .record = rec_mem, .planes = planes, .slot_t0 = 0xffffffffu, .slot_t1 = 3u },
-            { .record = rec_mem, .planes = planes, .slot_t0 = 5u, .slot_t1 = 6u },
-            { .record = rec_mem, .planes = planes, .slot_t0 = 7u, .slot_t1 = 0u }
+        const TsCpuInt8Layout step_layouts[4] = {
+            TS_CPU_LAYOUT_DIRECT, TS_CPU_LAYOUT_2BIT, TS_CPU_LAYOUT_ZERO_SKIP, TS_CPU_LAYOUT_TBL16
         };
-        const TsCpuInt8Layout step_layouts[3] = { TS_CPU_LAYOUT_DIRECT, TS_CPU_LAYOUT_ZERO_SKIP, TS_CPU_LAYOUT_TBL16 };
         for (int opt_mode = 0; opt_mode <= 1; ++opt_mode) {
             ts_cpu_int8_set_opt(ctx, opt_mode);
-            for (int sli = 0; sli < 3; ++sli) {
+            for (int sli = 0; sli < 4; ++sli) {
+                const uint8_t *pgu = (step_layouts[sli] == TS_CPU_LAYOUT_2BIT) ? gu_2b
+                                   : (step_layouts[sli] == TS_CPU_LAYOUT_TBL16) ? gu_sm : NULL;
+                const uint8_t *pdn = (step_layouts[sli] == TS_CPU_LAYOUT_2BIT) ? dn_2b
+                                   : (step_layouts[sli] == TS_CPU_LAYOUT_TBL16) ? dn_sm : NULL;
+                TsCpuExpertJob jobs[4] = {
+                    { .record = rec_mem, .planes = planes, .slot_t0 = 1u, .slot_t1 = 0xffffffffu, .packed_gu = pgu, .packed_dn = pdn },
+                    { .record = rec_mem, .planes = planes, .slot_t0 = 0xffffffffu, .slot_t1 = 3u, .packed_gu = pgu, .packed_dn = pdn },
+                    { .record = rec_mem, .planes = planes, .slot_t0 = 5u, .slot_t1 = 6u, .packed_gu = pgu, .packed_dn = pdn },
+                    { .record = rec_mem, .planes = planes, .slot_t0 = 7u, .slot_t1 = 0u, .packed_gu = pgu, .packed_dn = pdn }
+                };
                 for (int gi = 0; gi < 4; ++gi) {
                     memset(ys_bf16, 0xA5, sizeof(ys_bf16));
                     TsCpuInt8Prof prof = {0};
                     if (ts_cpu_int8_run_step_jobs(ctx, x_bf16, 2u, D, MI, topk, 128u, 128u, signs_in, signs_mid,
                                                   grains[gi], step_layouts[sli], jobs, 4u, ys_bf16, &prof) != 0) return 1;
+                    if ((step_layouts[sli] == TS_CPU_LAYOUT_2BIT || step_layouts[sli] == TS_CPU_LAYOUT_TBL16) && prof.unpack_ns != 0) {
+                        fprintf(stderr, "FAIL pre-packed layout=%s still recorded unpack_ns=%llu\n",
+                                ts_cpu_int8_layout_name(step_layouts[sli]), (unsigned long long)prof.unpack_ns);
+                        return 1;
+                    }
                     float y0[256], y1[256], y01[2 * 256];
                     if (int8_expert_ref_batch(x_bf16, 1u, D, &rec, grains[gi], y0, D, NULL) != 0) return 1;
                     if (int8_expert_ref_batch(x_bf16 + D, 1u, D, &rec, grains[gi], y1, D, NULL) != 0) return 1;
@@ -212,6 +224,11 @@ static int test_bit_exact_all_grains_and_layouts(void) {
                 }
             }
         }
+
+        /* Verify core-pinning parser handles off/auto/explicit without error */
+        if (ts_cpu_int8_set_pin_cores(ctx, "0") != 0) return 1;
+        if (ts_cpu_int8_set_pin_cores(ctx, "0,1") != 1) return 1;
+        if (ts_cpu_int8_set_pin_cores(ctx, "0") != 0) return 1;
 
         free(rec_mem); free(gu_2b); free(dn_2b); free(gu_sm); free(dn_sm);
     }

@@ -4,6 +4,10 @@
  * Strictly disables FP contraction so every float multiply-add matches Piece 0 bit-for-bit.
  */
 
+#if defined(__linux__) && !defined(_GNU_SOURCE)
+#define _GNU_SOURCE
+#endif
+
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #elif defined(__GNUC__)
@@ -17,12 +21,14 @@
 #include <math.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
 #if defined(__linux__)
 #include <linux/futex.h>
+#include <sched.h>
 #include <sys/syscall.h>
 #include <unistd.h>
 #define TS_HAVE_LINUX_FUTEX 1
@@ -974,6 +980,8 @@ typedef struct RowTask {
     const int8_t *q1;
     const int16_t *act_lut0;
     const int16_t *act_lut1;
+    const TsTbl16Act *tbl16_0;
+    const TsTbl16Act *tbl16_1;
     const float *sc0;
     const float *sc1;
     TsInt8Grain grain;
@@ -996,10 +1004,12 @@ typedef struct ExpertBatchTask {
     TsInt8Grain grain;
     TsCpuInt8Layout layout;
     int use_i8mm;
+    int do_prof;
     const float *xr;          /* [vectors x d_model] */
     const int8_t *xq;         /* [vectors x d_model] (when grain != PER_EXPERT_CALL) */
     const float *xsc;         /* shared input scales (when grain != PER_EXPERT_CALL) */
     const int16_t *act_lut_in;
+    const TsTbl16Act *tbl16_in; /* [2] precomputed hoisted tbl16 input tables */
     uint16_t *ys_bf16;
 } ExpertBatchTask;
 
@@ -1012,8 +1022,15 @@ typedef struct ThreadScratch {
     float *hsc;               /* 2 * (d_ff/32) */
     int16_t *act_lut_in_priv; /* 2 * (d_model/128) * TS_ACT_LUT_STRIDE */
     int16_t *act_lut_mid;     /* 2 * (d_ff/128) * TS_ACT_LUT_STRIDE */
+    TsTbl16Act tbl16_in_priv[2];
+    TsTbl16Act tbl16_mid[2];
     uint8_t *tmp_pack;        /* reusable 2bit / ptq3_sm scratch */
     size_t tmp_pack_cap;
+    uint64_t prof_quant_ns;
+    uint64_t prof_unpack_ns;
+    uint64_t prof_sum_ns;
+    uint64_t prof_scale_ns;
+    uint64_t prof_experts;
 } ThreadScratch;
 
 struct TsCpuInt8Ctx {
@@ -1022,6 +1039,8 @@ struct TsCpuInt8Ctx {
     uint32_t d_ff;
     int opt_enabled;
     int use_i8mm;
+    int pin_enabled;
+    int pin_cpus[TS_CPU_MAX_THREADS];
     pthread_t threads[TS_CPU_MAX_THREADS];
 
     /* Lock-free hybrid spin-then-futex barrier (cache-line isolated) */
@@ -1051,12 +1070,113 @@ struct TsCpuInt8Ctx {
     float *hsc;
     int16_t *act_lut_in;
     int16_t *act_lut_mid;
+    TsTbl16Act tbl16_in[2];
+    TsTbl16Act tbl16_mid[2];
     uint8_t *tmp_pack;
     size_t tmp_pack_cap;
 
     /* Per-thread private scratch for expert-per-core execution (L1D-hot) */
     ThreadScratch tscratch[TS_CPU_MAX_THREADS];
 };
+
+static int alloc_tbl16_act(TsTbl16Act *a, uint32_t K) {
+    size_t n = (size_t)(K / 128u) * TS_PTQ3_SM_GROUPS_PER_128 * 16u;
+    a->lo = (int8_t *)malloc(n);
+    a->hi = (int8_t *)malloc(n);
+#if TS_HAVE_NEON
+    a->i16 = NULL;
+    return (a->lo && a->hi) ? 0 : -1;
+#else
+    a->i16 = (int16_t *)malloc(n * sizeof(int16_t));
+    return (a->lo && a->hi && a->i16) ? 0 : -1;
+#endif
+}
+
+static void free_tbl16_act(TsTbl16Act *a) {
+    free(a->lo);
+    free(a->hi);
+    free(a->i16);
+    a->lo = NULL;
+    a->hi = NULL;
+    a->i16 = NULL;
+}
+
+static void pin_current_thread_to_cpu(int cpu_id) {
+#if defined(__linux__)
+    if (cpu_id < 0 || cpu_id >= CPU_SETSIZE) return;
+    cpu_set_t cs;
+    CPU_ZERO(&cs);
+    CPU_SET(cpu_id, &cs);
+    (void)sched_setaffinity(0, sizeof(cs), &cs);
+#else
+    (void)cpu_id;
+#endif
+}
+
+static void resolve_pin_cores(const char *spec, uint32_t n_threads, int out_cpus[TS_CPU_MAX_THREADS], int *out_enabled) {
+    *out_enabled = 0;
+    for (uint32_t i = 0; i < TS_CPU_MAX_THREADS; ++i) out_cpus[i] = -1;
+    if (!spec || spec[0] == '\0' || strcmp(spec, "0") == 0 || strcmp(spec, "off") == 0) return;
+
+    if (strcmp(spec, "1") == 0 || strcmp(spec, "auto") == 0) {
+#if defined(__linux__)
+        typedef struct { int id; unsigned long freq; } CpuInfo;
+        CpuInfo infos[64];
+        int nc = 0;
+        for (int c = 0; c < 64; ++c) {
+            char path[128];
+            snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
+            FILE *f = fopen(path, "r");
+            if (!f) continue;
+            unsigned long fq = 0;
+            if (fscanf(f, "%lu", &fq) == 1 && fq > 0) {
+                infos[nc].id = c;
+                infos[nc].freq = fq;
+                nc++;
+            }
+            fclose(f);
+        }
+        /* Sort descending by (max_freq, cpu_id) so prime/big cores come first. */
+        for (int i = 0; i < nc; ++i) {
+            for (int j = i + 1; j < nc; ++j) {
+                if (infos[j].freq > infos[i].freq ||
+                    (infos[j].freq == infos[i].freq && infos[j].id > infos[i].id)) {
+                    CpuInfo tmp = infos[i];
+                    infos[i] = infos[j];
+                    infos[j] = tmp;
+                }
+            }
+        }
+        if (nc > 0) {
+            for (uint32_t t = 0; t < n_threads && t < TS_CPU_MAX_THREADS; ++t) {
+                out_cpus[t] = infos[t % (uint32_t)nc].id;
+            }
+            *out_enabled = 1;
+        }
+#else
+        (void)n_threads;
+#endif
+        return;
+    }
+
+    /* Parse explicit comma-separated CPU list e.g. "7,6,5,4" */
+    uint32_t count = 0;
+    const char *p = spec;
+    while (*p && count < TS_CPU_MAX_THREADS) {
+        char *end = NULL;
+        long v = strtol(p, &end, 10);
+        if (end == p) break;
+        if (v >= 0 && v < 256) out_cpus[count++] = (int)v;
+        p = end;
+        if (*p == ',' || *p == ':' || *p == ' ') p++;
+    }
+    if (count > 0) {
+        for (uint32_t t = count; t < n_threads && t < TS_CPU_MAX_THREADS; ++t) {
+            out_cpus[t] = out_cpus[t % count];
+        }
+        *out_enabled = 1;
+    }
+}
 
 static int ensure_pack_buf(uint8_t **buf, size_t *cap, size_t need) {
     if (*cap >= need) return 0;
@@ -1082,9 +1202,9 @@ static void run_row_slice_tbl16(const RowTask *t, uint32_t r0, uint32_t r1) {
         if (t->kind == 0) {
             float g0[16], g1[16], u0[16], u1[16];
             dot_tile16_ptq3_sm(t->w_base + (size_t)rt * tile_stride, valid, t->K, t->planes, t->M,
-                               t->q0, t->q1, t->sc0, t->sc1, t->grain, g0, g1);
+                               t->tbl16_0, t->tbl16_1, t->sc0, t->sc1, t->grain, g0, g1);
             dot_tile16_ptq3_sm(t->up_base + (size_t)rt * tile_stride, valid, t->K, t->planes, t->M,
-                               t->q0, t->q1, t->sc0, t->sc1, t->grain, u0, u1);
+                               t->tbl16_0, t->tbl16_1, t->sc0, t->sc1, t->grain, u0, u1);
             for (uint32_t i = lo; i < hi; ++i) {
                 t->out0[base_r + i] = ts_silu_f32(g0[i]) * u0[i];
                 if (t->M == 2u) t->out1[base_r + i] = ts_silu_f32(g1[i]) * u1[i];
@@ -1092,7 +1212,7 @@ static void run_row_slice_tbl16(const RowTask *t, uint32_t r0, uint32_t r1) {
         } else {
             float y0[16], y1[16];
             dot_tile16_ptq3_sm(t->w_base + (size_t)rt * tile_stride, valid, t->K, t->planes, t->M,
-                               t->q0, t->q1, t->sc0, t->sc1, t->grain, y0, y1);
+                               t->tbl16_0, t->tbl16_1, t->sc0, t->sc1, t->grain, y0, y1);
             for (uint32_t i = lo; i < hi; ++i) {
                 if (t->out0) t->out0[base_r + i] = y0[i];
                 if (t->out0_bf16) t->out0_bf16[base_r + i] = ts_f32_to_bf16_rne(y0[i]);
@@ -1283,6 +1403,7 @@ static void run_single_expert_on_core(const ExpertBatchTask *bt, ThreadScratch *
 
     uint32_t D = bt->d_model;
     uint32_t MI = bt->d_ff;
+    int dp = bt->do_prof;
     size_t raw_gu_row = (size_t)(D / 128u) * planes * 28u;
     size_t raw_gu_bytes = (size_t)(2u * MI) * raw_gu_row;
     const uint8_t *gu_ptr = job->record;
@@ -1291,38 +1412,57 @@ static void run_single_expert_on_core(const ExpertBatchTask *bt, ThreadScratch *
     size_t gu_stride = raw_gu_row;
     size_t dn_stride = (size_t)(MI / 128u) * planes * 28u;
 
+    uint64_t tp0 = dp ? ts_now_ns() : 0;
     if (bt->layout == TS_CPU_LAYOUT_2BIT) {
-        size_t gu_sz = (size_t)(2u * MI) * (D / 128u) * planes * 34u;
-        size_t dn_sz = (size_t)D * (MI / 128u) * planes * 34u;
-        if (ensure_pack_buf(&ts->tmp_pack, &ts->tmp_pack_cap, gu_sz + dn_sz) != 0) return;
-        ts_cpu_int8_pack_2bit(gu_ptr, 2u * MI, D, planes, ts->tmp_pack);
-        ts_cpu_int8_pack_2bit(dn_ptr, D, MI, planes, ts->tmp_pack + gu_sz);
-        gu_ptr = ts->tmp_pack;
         gu_stride = (size_t)(D / 128u) * planes * 34u;
-        up_ptr = gu_ptr + (size_t)MI * gu_stride;
-        dn_ptr = ts->tmp_pack + gu_sz;
         dn_stride = (size_t)(MI / 128u) * planes * 34u;
+        if (job->packed_gu && job->packed_dn) {
+            gu_ptr = job->packed_gu;
+            up_ptr = job->packed_gu + (size_t)MI * gu_stride;
+            dn_ptr = job->packed_dn;
+        } else {
+            size_t gu_sz = (size_t)(2u * MI) * gu_stride;
+            size_t dn_sz = (size_t)D * dn_stride;
+            if (ensure_pack_buf(&ts->tmp_pack, &ts->tmp_pack_cap, gu_sz + dn_sz) != 0) return;
+            ts_cpu_int8_pack_2bit(gu_ptr, 2u * MI, D, planes, ts->tmp_pack);
+            ts_cpu_int8_pack_2bit(dn_ptr, D, MI, planes, ts->tmp_pack + gu_sz);
+            gu_ptr = ts->tmp_pack;
+            up_ptr = gu_ptr + (size_t)MI * gu_stride;
+            dn_ptr = ts->tmp_pack + gu_sz;
+        }
     } else if (bt->layout == TS_CPU_LAYOUT_TBL16) {
         size_t g_sz = ts_cpu_int8_ptq3_sm_bytes(MI, D, planes);
-        size_t u_sz = g_sz;
         size_t d_sz = ts_cpu_int8_ptq3_sm_bytes(D, MI, planes);
-        if (ensure_pack_buf(&ts->tmp_pack, &ts->tmp_pack_cap, g_sz + u_sz + d_sz) != 0) return;
-        ts_cpu_int8_pack_ptq3_sm(gu_ptr, MI, D, planes, ts->tmp_pack);
-        ts_cpu_int8_pack_ptq3_sm(up_ptr, MI, D, planes, ts->tmp_pack + g_sz);
-        ts_cpu_int8_pack_ptq3_sm(dn_ptr, D, MI, planes, ts->tmp_pack + g_sz + u_sz);
-        gu_ptr = ts->tmp_pack;
-        up_ptr = ts->tmp_pack + g_sz;
-        dn_ptr = ts->tmp_pack + g_sz + u_sz;
         gu_stride = (size_t)(D / 128u) * planes * TS_PTQ3_SM_TILE16_BYTES;
         dn_stride = (size_t)(MI / 128u) * planes * TS_PTQ3_SM_TILE16_BYTES;
+        if (job->packed_gu && job->packed_dn) {
+            gu_ptr = job->packed_gu;
+            up_ptr = job->packed_gu + g_sz;
+            dn_ptr = job->packed_dn;
+        } else {
+            if (ensure_pack_buf(&ts->tmp_pack, &ts->tmp_pack_cap, 2u * g_sz + d_sz) != 0) return;
+            ts_cpu_int8_pack_ptq3_sm(gu_ptr, MI, D, planes, ts->tmp_pack);
+            ts_cpu_int8_pack_ptq3_sm(up_ptr, MI, D, planes, ts->tmp_pack + g_sz);
+            ts_cpu_int8_pack_ptq3_sm(dn_ptr, D, MI, planes, ts->tmp_pack + 2u * g_sz);
+            gu_ptr = ts->tmp_pack;
+            up_ptr = ts->tmp_pack + g_sz;
+            dn_ptr = ts->tmp_pack + 2u * g_sz;
+        }
+    }
+    uint64_t tp1 = dp ? ts_now_ns() : 0;
+    if (dp && (!job->packed_gu || !job->packed_dn) &&
+        (bt->layout == TS_CPU_LAYOUT_2BIT || bt->layout == TS_CPU_LAYOUT_TBL16)) {
+        ts->prof_unpack_ns += (tp1 - tp0);
     }
 
     const int use_act_lut = (bt->layout == TS_CPU_LAYOUT_ZERO_SKIP && bt->grain != TS_INT8_GRAIN_PER_32);
+    const int use_tbl16 = (bt->layout == TS_CPU_LAYOUT_TBL16);
     const size_t lut_in_tok = (size_t)(D / 128u) * TS_ACT_LUT_STRIDE;
     const size_t lut_mid_tok = (size_t)(MI / 128u) * TS_ACT_LUT_STRIDE;
 
     const int8_t *q0 = NULL, *q1 = NULL;
     const int16_t *al0 = NULL, *al1 = NULL;
+    const TsTbl16Act *tb0 = NULL, *tb1 = NULL;
     const float *sc0 = NULL, *sc1 = NULL;
     if (bt->grain == TS_INT8_GRAIN_PER_EXPERT_CALL) {
         if (has0 && has1) {
@@ -1335,6 +1475,12 @@ static void run_single_expert_on_core(const ExpertBatchTask *bt, ThreadScratch *
                 al0 = ts->act_lut_in_priv;
                 al1 = ts->act_lut_in_priv + lut_in_tok;
             }
+            if (use_tbl16) {
+                build_tbl16_act_k(q0, D, &ts->tbl16_in_priv[0]);
+                build_tbl16_act_k(q1, D, &ts->tbl16_in_priv[1]);
+                tb0 = &ts->tbl16_in_priv[0];
+                tb1 = &ts->tbl16_in_priv[1];
+            }
         } else {
             uint32_t v = has0 ? 0u : 1u;
             ts_int8_quantize_batch_opt(bt->xr + (size_t)v * D, 1u, D, bt->grain, ts->xq_priv, ts->xsc_priv);
@@ -1343,6 +1489,15 @@ static void run_single_expert_on_core(const ExpertBatchTask *bt, ThreadScratch *
                 build_act_lut_k(q0, D, ts->act_lut_in_priv);
                 al0 = ts->act_lut_in_priv;
             }
+            if (use_tbl16) {
+                build_tbl16_act_k(q0, D, &ts->tbl16_in_priv[0]);
+                tb0 = &ts->tbl16_in_priv[0];
+            }
+        }
+        if (dp) {
+            uint64_t tq = ts_now_ns();
+            ts->prof_quant_ns += (tq - tp1);
+            tp1 = tq;
         }
     } else {
         if (has0 && has1) {
@@ -1351,11 +1506,13 @@ static void run_single_expert_on_core(const ExpertBatchTask *bt, ThreadScratch *
             sc0 = scale_ptr_for(bt->xsc, 0u, D, bt->grain);
             sc1 = scale_ptr_for(bt->xsc, 1u, D, bt->grain);
             if (use_act_lut) { al0 = bt->act_lut_in; al1 = bt->act_lut_in + lut_in_tok; }
+            if (use_tbl16) { tb0 = &bt->tbl16_in[0]; tb1 = &bt->tbl16_in[1]; }
         } else {
             uint32_t v = has0 ? 0u : 1u;
             q0 = bt->xq + (size_t)v * D;
             sc0 = scale_ptr_for(bt->xsc, v, D, bt->grain);
             if (use_act_lut) al0 = bt->act_lut_in + (size_t)v * lut_in_tok;
+            if (use_tbl16) tb0 = &bt->tbl16_in[v];
         }
     }
 
@@ -1374,6 +1531,8 @@ static void run_single_expert_on_core(const ExpertBatchTask *bt, ThreadScratch *
         .q1 = q1,
         .act_lut0 = al0,
         .act_lut1 = al1,
+        .tbl16_0 = tb0,
+        .tbl16_1 = tb1,
         .sc0 = sc0,
         .sc1 = sc1,
         .grain = bt->grain,
@@ -1384,6 +1543,8 @@ static void run_single_expert_on_core(const ExpertBatchTask *bt, ThreadScratch *
         .out1_bf16 = NULL
     };
     run_row_slice(&t_gu, 0u, MI);
+    uint64_t t_gu_end = dp ? ts_now_ns() : 0;
+    if (dp) ts->prof_sum_ns += (t_gu_end - tp1);
 
     for (uint32_t m = 0; m < M; ++m) {
         ts_rot_f32_opt(ts->h + (size_t)m * MI, MI, bt->rot_mid_dim, bt->signs_mid, ts->hr + (size_t)m * MI);
@@ -1394,6 +1555,13 @@ static void run_single_expert_on_core(const ExpertBatchTask *bt, ThreadScratch *
             build_act_lut_k(ts->hq + (size_t)m * MI, MI, ts->act_lut_mid + (size_t)m * lut_mid_tok);
         }
     }
+    if (use_tbl16) {
+        for (uint32_t m = 0; m < M; ++m) {
+            build_tbl16_act_k(ts->hq + (size_t)m * MI, MI, &ts->tbl16_mid[m]);
+        }
+    }
+    uint64_t t_mid_end = dp ? ts_now_ns() : 0;
+    if (dp) ts->prof_quant_ns += (t_mid_end - t_gu_end);
 
     uint16_t *dst0 = NULL, *dst1 = NULL;
     if (has0 && has1) {
@@ -1420,6 +1588,8 @@ static void run_single_expert_on_core(const ExpertBatchTask *bt, ThreadScratch *
         .q1 = (M == 2u) ? (ts->hq + MI) : NULL,
         .act_lut0 = use_act_lut ? ts->act_lut_mid : NULL,
         .act_lut1 = (use_act_lut && M == 2u) ? (ts->act_lut_mid + lut_mid_tok) : NULL,
+        .tbl16_0 = use_tbl16 ? &ts->tbl16_mid[0] : NULL,
+        .tbl16_1 = (use_tbl16 && M == 2u) ? &ts->tbl16_mid[1] : NULL,
         .sc0 = scale_ptr_for(ts->hsc, 0u, MI, bt->grain),
         .sc1 = (M == 2u) ? scale_ptr_for(ts->hsc, 1u, MI, bt->grain) : NULL,
         .grain = bt->grain,
@@ -1430,11 +1600,20 @@ static void run_single_expert_on_core(const ExpertBatchTask *bt, ThreadScratch *
         .out1_bf16 = dst1
     };
     run_row_slice(&t_dn, 0u, D);
+    if (dp) {
+        ts->prof_sum_ns += (ts_now_ns() - t_mid_end);
+        ts->prof_experts += 1u;
+    }
 }
 
 static void run_expert_batch_worker(TsCpuInt8Ctx *ctx, uint32_t tid) {
     const ExpertBatchTask *bt = &ctx->batch_task;
     ThreadScratch *ts = &ctx->tscratch[tid];
+    ts->prof_quant_ns = 0;
+    ts->prof_unpack_ns = 0;
+    ts->prof_sum_ns = 0;
+    ts->prof_scale_ns = 0;
+    ts->prof_experts = 0;
     for (;;) {
         uint32_t ji = atomic_fetch_add_explicit(&ctx->next_job, 1u, memory_order_relaxed);
         if (ji >= bt->n_jobs) break;
@@ -1453,8 +1632,13 @@ static void *worker_main(void *arg) {
     TsCpuInt8Ctx *ctx = wa.ctx;
     uint32_t tid = wa.tid;
     uint32_t my_seq = 0;
+    int last_pin_cpu = -1;
 
     for (;;) {
+        if (ctx->pin_enabled && ctx->pin_cpus[tid] != last_pin_cpu) {
+            last_pin_cpu = ctx->pin_cpus[tid];
+            pin_current_thread_to_cpu(last_pin_cpu);
+        }
         uint32_t cur = atomic_load_explicit(&ctx->seq, memory_order_acquire);
         if (cur == my_seq) {
             uint32_t spins = ctx->opt_enabled ? TS_CPU_SPIN_ITERS : 0u;
@@ -1558,6 +1742,7 @@ static void dispatch_rows(TsCpuInt8Ctx *ctx, const RowTask *task) {
 }
 
 static int init_thread_scratch(ThreadScratch *ts, uint32_t d_model, uint32_t d_ff) {
+    memset(ts, 0, sizeof(*ts));
     ts->xq_priv = (int8_t *)malloc(2u * d_model);
     ts->xsc_priv = (float *)malloc(2u * (d_model / 32u) * sizeof(float));
     ts->h = (float *)malloc(2u * d_ff * sizeof(float));
@@ -1566,11 +1751,13 @@ static int init_thread_scratch(ThreadScratch *ts, uint32_t d_model, uint32_t d_f
     ts->hsc = (float *)malloc(2u * (d_ff / 32u) * sizeof(float));
     ts->act_lut_in_priv = (int16_t *)malloc(2u * (size_t)(d_model / 128u) * TS_ACT_LUT_STRIDE * sizeof(int16_t));
     ts->act_lut_mid = (int16_t *)malloc(2u * (size_t)(d_ff / 128u) * TS_ACT_LUT_STRIDE * sizeof(int16_t));
-    ts->tmp_pack = NULL;
-    ts->tmp_pack_cap = 0;
     if (!ts->xq_priv || !ts->xsc_priv || !ts->h || !ts->hr || !ts->hq || !ts->hsc ||
         !ts->act_lut_in_priv || !ts->act_lut_mid) {
         return -1;
+    }
+    for (int m = 0; m < 2; ++m) {
+        if (alloc_tbl16_act(&ts->tbl16_in_priv[m], d_model) != 0) return -1;
+        if (alloc_tbl16_act(&ts->tbl16_mid[m], d_ff) != 0) return -1;
     }
     return 0;
 }
@@ -1579,6 +1766,10 @@ static void free_thread_scratch(ThreadScratch *ts) {
     free(ts->xq_priv); free(ts->xsc_priv);
     free(ts->h); free(ts->hr); free(ts->hq); free(ts->hsc);
     free(ts->act_lut_in_priv); free(ts->act_lut_mid);
+    for (int m = 0; m < 2; ++m) {
+        free_tbl16_act(&ts->tbl16_in_priv[m]);
+        free_tbl16_act(&ts->tbl16_mid[m]);
+    }
     free(ts->tmp_pack);
     memset(ts, 0, sizeof(*ts));
 }
@@ -1591,6 +1782,23 @@ void ts_cpu_int8_set_opt(TsCpuInt8Ctx *ctx, int opt_enabled) {
 
 int ts_cpu_int8_get_opt(const TsCpuInt8Ctx *ctx) {
     return ctx ? ctx->opt_enabled : 0;
+}
+
+int ts_cpu_int8_set_pin_cores(TsCpuInt8Ctx *ctx, const char *spec) {
+    if (!ctx) return -1;
+    resolve_pin_cores(spec, ctx->n_threads, ctx->pin_cpus, &ctx->pin_enabled);
+    if (ctx->pin_enabled) {
+        const char *pm = getenv("TF_VK_CPU_INT8_PIN_MAIN");
+        if (pm && pm[0] != '\0' && pm[0] != '0' && ctx->pin_cpus[0] >= 0) {
+            pin_current_thread_to_cpu(ctx->pin_cpus[0]);
+        }
+        fprintf(stderr, "VK_CPU_INT8_PIN enabled=1 cpus=[");
+        for (uint32_t t = 0; t < ctx->n_threads; ++t) {
+            fprintf(stderr, "%s%d", t ? "," : "", ctx->pin_cpus[t]);
+        }
+        fprintf(stderr, "]\n");
+    }
+    return ctx->pin_enabled;
 }
 
 TsCpuInt8Ctx *ts_cpu_int8_create(uint32_t n_threads, uint32_t d_model, uint32_t d_ff) {
@@ -1606,6 +1814,13 @@ TsCpuInt8Ctx *ts_cpu_int8_create(uint32_t n_threads, uint32_t d_model, uint32_t 
     const char *eopt = getenv("TF_VK_CPU_INT8_OPT");
     ctx->opt_enabled = (eopt && eopt[0] != '\0' && eopt[0] != '0') ? 1 : 0;
     ctx->use_i8mm = ctx->opt_enabled ? detect_arm64_i8mm() : 0;
+    resolve_pin_cores(getenv("TF_VK_CPU_INT8_PIN_CORES"), n_threads, ctx->pin_cpus, &ctx->pin_enabled);
+    if (ctx->pin_enabled) {
+        const char *pm = getenv("TF_VK_CPU_INT8_PIN_MAIN");
+        if (pm && pm[0] != '\0' && pm[0] != '0' && ctx->pin_cpus[0] >= 0) {
+            pin_current_thread_to_cpu(ctx->pin_cpus[0]);
+        }
+    }
 
     atomic_init(&ctx->seq, 0u);
     atomic_init(&ctx->done_cnt, 0u);
@@ -1629,6 +1844,13 @@ TsCpuInt8Ctx *ts_cpu_int8_create(uint32_t n_threads, uint32_t d_model, uint32_t 
         !ctx->act_lut_in || !ctx->act_lut_mid) {
         ts_cpu_int8_destroy(ctx);
         return NULL;
+    }
+    for (int m = 0; m < 2; ++m) {
+        if (alloc_tbl16_act(&ctx->tbl16_in[m], d_model) != 0 ||
+            alloc_tbl16_act(&ctx->tbl16_mid[m], d_ff) != 0) {
+            ts_cpu_int8_destroy(ctx);
+            return NULL;
+        }
     }
 
     for (uint32_t t = 0; t < n_threads; ++t) {
@@ -1678,6 +1900,10 @@ void ts_cpu_int8_destroy(TsCpuInt8Ctx *ctx) {
     free(ctx->xr); free(ctx->xq); free(ctx->xsc);
     free(ctx->h); free(ctx->hr); free(ctx->hq); free(ctx->hsc);
     free(ctx->act_lut_in); free(ctx->act_lut_mid);
+    for (int m = 0; m < 2; ++m) {
+        free_tbl16_act(&ctx->tbl16_in[m]);
+        free_tbl16_act(&ctx->tbl16_mid[m]);
+    }
     free(ctx->tmp_pack);
     free(ctx);
 }
@@ -1712,11 +1938,17 @@ int ts_cpu_int8_run_expert_f32(
     else     ts_int8_quantize_batch(ctx->xr, M, D, grain, ctx->xq, ctx->xsc);
 
     const int use_act_lut = (layout == TS_CPU_LAYOUT_ZERO_SKIP && grain != TS_INT8_GRAIN_PER_32);
+    const int use_tbl16 = (layout == TS_CPU_LAYOUT_TBL16);
     const size_t lut_in_tok = (size_t)(D / 128u) * TS_ACT_LUT_STRIDE;
     const size_t lut_mid_tok = (size_t)(MI / 128u) * TS_ACT_LUT_STRIDE;
     if (use_act_lut) {
         for (uint32_t m = 0; m < M; ++m) {
             build_act_lut_k(ctx->xq + (size_t)m * D, D, ctx->act_lut_in + (size_t)m * lut_in_tok);
+        }
+    }
+    if (use_tbl16) {
+        for (uint32_t m = 0; m < M; ++m) {
+            build_tbl16_act_k(ctx->xq + (size_t)m * D, D, &ctx->tbl16_in[m]);
         }
     }
     uint64_t t1 = prof ? ts_now_ns() : 0;
@@ -1765,6 +1997,11 @@ int ts_cpu_int8_run_expert_f32(
             dn_ptr = ctx->tmp_pack + 2u * g_sz;
         }
     }
+    uint64_t t2 = prof ? ts_now_ns() : 0;
+    if (prof && (!rec_packed_gu || !rec_packed_dn) &&
+        (layout == TS_CPU_LAYOUT_2BIT || layout == TS_CPU_LAYOUT_TBL16)) {
+        prof->unpack_ns += (t2 - t1);
+    }
 
     RowTask t_gu = {
         .kind = 0,
@@ -1781,6 +2018,8 @@ int ts_cpu_int8_run_expert_f32(
         .q1 = (M == 2u) ? (ctx->xq + D) : NULL,
         .act_lut0 = use_act_lut ? ctx->act_lut_in : NULL,
         .act_lut1 = (use_act_lut && M == 2u) ? (ctx->act_lut_in + lut_in_tok) : NULL,
+        .tbl16_0 = use_tbl16 ? &ctx->tbl16_in[0] : NULL,
+        .tbl16_1 = (use_tbl16 && M == 2u) ? &ctx->tbl16_in[1] : NULL,
         .sc0 = scale_ptr_for(ctx->xsc, 0u, D, grain),
         .sc1 = (M == 2u) ? scale_ptr_for(ctx->xsc, 1u, D, grain) : NULL,
         .grain = grain,
@@ -1790,7 +2029,6 @@ int ts_cpu_int8_run_expert_f32(
         .out0_bf16 = NULL,
         .out1_bf16 = NULL
     };
-    uint64_t t2 = prof ? ts_now_ns() : 0;
     dispatch_rows(ctx, &t_gu);
     uint64_t t3 = prof ? ts_now_ns() : 0;
     if (prof) prof->sum_ns += (t3 - t2);
@@ -1804,6 +2042,11 @@ int ts_cpu_int8_run_expert_f32(
     if (use_act_lut) {
         for (uint32_t m = 0; m < M; ++m) {
             build_act_lut_k(ctx->hq + (size_t)m * MI, MI, ctx->act_lut_mid + (size_t)m * lut_mid_tok);
+        }
+    }
+    if (use_tbl16) {
+        for (uint32_t m = 0; m < M; ++m) {
+            build_tbl16_act_k(ctx->hq + (size_t)m * MI, MI, &ctx->tbl16_mid[m]);
         }
     }
     uint64_t t4 = prof ? ts_now_ns() : 0;
@@ -1824,6 +2067,8 @@ int ts_cpu_int8_run_expert_f32(
         .q1 = (M == 2u) ? (ctx->hq + MI) : NULL,
         .act_lut0 = use_act_lut ? ctx->act_lut_mid : NULL,
         .act_lut1 = (use_act_lut && M == 2u) ? (ctx->act_lut_mid + lut_mid_tok) : NULL,
+        .tbl16_0 = use_tbl16 ? &ctx->tbl16_mid[0] : NULL,
+        .tbl16_1 = (use_tbl16 && M == 2u) ? &ctx->tbl16_mid[1] : NULL,
         .sc0 = scale_ptr_for(ctx->hsc, 0u, MI, grain),
         .sc1 = (M == 2u) ? scale_ptr_for(ctx->hsc, 1u, MI, grain) : NULL,
         .grain = grain,
@@ -1873,6 +2118,7 @@ int ts_cpu_int8_run_step_jobs(
         else     ts_rot_bf16_to_f32(x_bf16 + (size_t)v * d_model, d_model, rot_in_dim, signs_in, ctx->xr + (size_t)v * d_model);
     }
     const int use_act_lut = (layout == TS_CPU_LAYOUT_ZERO_SKIP && grain != TS_INT8_GRAIN_PER_32);
+    const int use_tbl16 = (layout == TS_CPU_LAYOUT_TBL16);
     const size_t lut_in_tok = (size_t)(d_model / 128u) * TS_ACT_LUT_STRIDE;
     const size_t lut_mid_tok = (size_t)(d_ff / 128u) * TS_ACT_LUT_STRIDE;
     if (grain != TS_INT8_GRAIN_PER_EXPERT_CALL) {
@@ -1881,6 +2127,11 @@ int ts_cpu_int8_run_step_jobs(
         if (use_act_lut) {
             for (uint32_t v = 0; v < vectors; ++v) {
                 build_act_lut_k(ctx->xq + (size_t)v * d_model, d_model, ctx->act_lut_in + (size_t)v * lut_in_tok);
+            }
+        }
+        if (use_tbl16) {
+            for (uint32_t v = 0; v < vectors; ++v) {
+                build_tbl16_act_k(ctx->xq + (size_t)v * d_model, d_model, &ctx->tbl16_in[v]);
             }
         }
     }
@@ -1905,21 +2156,37 @@ int ts_cpu_int8_run_step_jobs(
             .grain = grain,
             .layout = layout,
             .use_i8mm = ctx->use_i8mm,
+            .do_prof = (prof != NULL) ? 1 : 0,
             .xr = ctx->xr,
             .xq = ctx->xq,
             .xsc = ctx->xsc,
             .act_lut_in = use_act_lut ? ctx->act_lut_in : NULL,
+            .tbl16_in = use_tbl16 ? ctx->tbl16_in : NULL,
             .ys_bf16 = ys_bf16
         };
         atomic_store_explicit(&ctx->next_job, 0u, memory_order_relaxed);
         pool_kick_and_wait(ctx, 1);
         if (prof) {
-            prof->sum_ns += (ts_now_ns() - ts0);
-            for (uint32_t ji = 0; ji < n_jobs; ++ji) {
-                if (jobs[ji].slot_t0 != 0xffffffffu || (vectors == 2u && jobs[ji].slot_t1 != 0xffffffffu)) {
-                    prof->experts += 1u;
-                }
+            uint64_t wall_ns = ts_now_ns() - ts0;
+            uint64_t tot_q = 0, tot_u = 0, tot_s = 0, tot_sc = 0, tot_e = 0;
+            for (uint32_t t = 0; t < ctx->n_threads; ++t) {
+                tot_q  += ctx->tscratch[t].prof_quant_ns;
+                tot_u  += ctx->tscratch[t].prof_unpack_ns;
+                tot_s  += ctx->tscratch[t].prof_sum_ns;
+                tot_sc += ctx->tscratch[t].prof_scale_ns;
+                tot_e  += ctx->tscratch[t].prof_experts;
             }
+            uint64_t tot_all = tot_q + tot_u + tot_s + tot_sc;
+            if (tot_all > 0) {
+                /* Attribute wall-clock time proportionally to each phase so per-step totals sum cleanly to wall time */
+                prof->quant_ns  += (uint64_t)(((__uint128_t)wall_ns * tot_q)  / tot_all);
+                prof->unpack_ns += (uint64_t)(((__uint128_t)wall_ns * tot_u)  / tot_all);
+                prof->sum_ns    += (uint64_t)(((__uint128_t)wall_ns * tot_s)  / tot_all);
+                prof->scale_ns  += (uint64_t)(((__uint128_t)wall_ns * tot_sc) / tot_all);
+            } else {
+                prof->sum_ns += wall_ns;
+            }
+            prof->experts += tot_e;
         }
         return 0;
     }
@@ -1941,33 +2208,51 @@ int ts_cpu_int8_run_step_jobs(
         size_t gu_stride = raw_gu_row;
         size_t dn_stride = (size_t)(d_ff / 128u) * planes * 28u;
 
+        uint64_t tp0 = prof ? ts_now_ns() : 0;
         if (layout == TS_CPU_LAYOUT_2BIT) {
             gu_stride = (size_t)(d_model / 128u) * planes * 34u;
             dn_stride = (size_t)(d_ff / 128u) * planes * 34u;
-            size_t gu_sz = (size_t)(2u * d_ff) * gu_stride;
-            size_t dn_sz = (size_t)d_model * dn_stride;
-            if (ensure_pack_buf(&ctx->tmp_pack, &ctx->tmp_pack_cap, gu_sz + dn_sz) != 0) return -2;
-            ts_cpu_int8_pack_2bit(gu_ptr, 2u * d_ff, d_model, planes, ctx->tmp_pack);
-            ts_cpu_int8_pack_2bit(dn_ptr, d_model, d_ff, planes, ctx->tmp_pack + gu_sz);
-            gu_ptr = ctx->tmp_pack;
-            up_ptr = ctx->tmp_pack + (size_t)d_ff * gu_stride;
-            dn_ptr = ctx->tmp_pack + gu_sz;
+            if (job->packed_gu && job->packed_dn) {
+                gu_ptr = job->packed_gu;
+                up_ptr = job->packed_gu + (size_t)d_ff * gu_stride;
+                dn_ptr = job->packed_dn;
+            } else {
+                size_t gu_sz = (size_t)(2u * d_ff) * gu_stride;
+                size_t dn_sz = (size_t)d_model * dn_stride;
+                if (ensure_pack_buf(&ctx->tmp_pack, &ctx->tmp_pack_cap, gu_sz + dn_sz) != 0) return -2;
+                ts_cpu_int8_pack_2bit(gu_ptr, 2u * d_ff, d_model, planes, ctx->tmp_pack);
+                ts_cpu_int8_pack_2bit(dn_ptr, d_model, d_ff, planes, ctx->tmp_pack + gu_sz);
+                gu_ptr = ctx->tmp_pack;
+                up_ptr = ctx->tmp_pack + (size_t)d_ff * gu_stride;
+                dn_ptr = ctx->tmp_pack + gu_sz;
+            }
         } else if (layout == TS_CPU_LAYOUT_TBL16) {
             size_t g_sz = ts_cpu_int8_ptq3_sm_bytes(d_ff, d_model, planes);
             size_t d_sz = ts_cpu_int8_ptq3_sm_bytes(d_model, d_ff, planes);
-            if (ensure_pack_buf(&ctx->tmp_pack, &ctx->tmp_pack_cap, 2u * g_sz + d_sz) != 0) return -2;
-            ts_cpu_int8_pack_ptq3_sm(gu_ptr, d_ff, d_model, planes, ctx->tmp_pack);
-            ts_cpu_int8_pack_ptq3_sm(up_ptr, d_ff, d_model, planes, ctx->tmp_pack + g_sz);
-            ts_cpu_int8_pack_ptq3_sm(dn_ptr, d_model, d_ff, planes, ctx->tmp_pack + 2u * g_sz);
-            gu_ptr = ctx->tmp_pack;
-            up_ptr = ctx->tmp_pack + g_sz;
-            dn_ptr = ctx->tmp_pack + 2u * g_sz;
             gu_stride = (size_t)(d_model / 128u) * planes * TS_PTQ3_SM_TILE16_BYTES;
             dn_stride = (size_t)(d_ff / 128u) * planes * TS_PTQ3_SM_TILE16_BYTES;
+            if (job->packed_gu && job->packed_dn) {
+                gu_ptr = job->packed_gu;
+                up_ptr = job->packed_gu + g_sz;
+                dn_ptr = job->packed_dn;
+            } else {
+                if (ensure_pack_buf(&ctx->tmp_pack, &ctx->tmp_pack_cap, 2u * g_sz + d_sz) != 0) return -2;
+                ts_cpu_int8_pack_ptq3_sm(gu_ptr, d_ff, d_model, planes, ctx->tmp_pack);
+                ts_cpu_int8_pack_ptq3_sm(up_ptr, d_ff, d_model, planes, ctx->tmp_pack + g_sz);
+                ts_cpu_int8_pack_ptq3_sm(dn_ptr, d_model, d_ff, planes, ctx->tmp_pack + 2u * g_sz);
+                gu_ptr = ctx->tmp_pack;
+                up_ptr = ctx->tmp_pack + g_sz;
+                dn_ptr = ctx->tmp_pack + 2u * g_sz;
+            }
+        }
+        if (prof && (!job->packed_gu || !job->packed_dn) &&
+            (layout == TS_CPU_LAYOUT_2BIT || layout == TS_CPU_LAYOUT_TBL16)) {
+            prof->unpack_ns += (ts_now_ns() - tp0);
         }
 
         const int8_t *q0 = NULL, *q1 = NULL;
         const int16_t *al0 = NULL, *al1 = NULL;
+        const TsTbl16Act *tb0 = NULL, *tb1 = NULL;
         const float *sc0 = NULL, *sc1 = NULL;
         if (grain == TS_INT8_GRAIN_PER_EXPERT_CALL) {
             uint64_t tq1 = prof ? ts_now_ns() : 0;
@@ -1982,6 +2267,12 @@ int ts_cpu_int8_run_step_jobs(
                     al0 = ctx->act_lut_in;
                     al1 = ctx->act_lut_in + lut_in_tok;
                 }
+                if (use_tbl16) {
+                    build_tbl16_act_k(q0, d_model, &ctx->tbl16_in[0]);
+                    build_tbl16_act_k(q1, d_model, &ctx->tbl16_in[1]);
+                    tb0 = &ctx->tbl16_in[0];
+                    tb1 = &ctx->tbl16_in[1];
+                }
             } else {
                 uint32_t v = has0 ? 0u : 1u;
                 if (opt) ts_int8_quantize_batch_opt(ctx->xr + (size_t)v * d_model, 1u, d_model, grain, ctx->xq, ctx->xsc);
@@ -1990,6 +2281,10 @@ int ts_cpu_int8_run_step_jobs(
                 if (use_act_lut) {
                     build_act_lut_k(q0, d_model, ctx->act_lut_in);
                     al0 = ctx->act_lut_in;
+                }
+                if (use_tbl16) {
+                    build_tbl16_act_k(q0, d_model, &ctx->tbl16_in[0]);
+                    tb0 = &ctx->tbl16_in[0];
                 }
             }
             if (prof) prof->quant_ns += (ts_now_ns() - tq1);
@@ -2000,11 +2295,13 @@ int ts_cpu_int8_run_step_jobs(
                 sc0 = scale_ptr_for(ctx->xsc, 0u, d_model, grain);
                 sc1 = scale_ptr_for(ctx->xsc, 1u, d_model, grain);
                 if (use_act_lut) { al0 = ctx->act_lut_in; al1 = ctx->act_lut_in + lut_in_tok; }
+                if (use_tbl16) { tb0 = &ctx->tbl16_in[0]; tb1 = &ctx->tbl16_in[1]; }
             } else {
                 uint32_t v = has0 ? 0u : 1u;
                 q0 = ctx->xq + (size_t)v * d_model;
                 sc0 = scale_ptr_for(ctx->xsc, v, d_model, grain);
                 if (use_act_lut) al0 = ctx->act_lut_in + (size_t)v * lut_in_tok;
+                if (use_tbl16) tb0 = &ctx->tbl16_in[v];
             }
         }
 
@@ -2023,6 +2320,8 @@ int ts_cpu_int8_run_step_jobs(
             .q1 = q1,
             .act_lut0 = al0,
             .act_lut1 = al1,
+            .tbl16_0 = tb0,
+            .tbl16_1 = tb1,
             .sc0 = sc0,
             .sc1 = sc1,
             .grain = grain,
@@ -2046,6 +2345,11 @@ int ts_cpu_int8_run_step_jobs(
         if (use_act_lut) {
             for (uint32_t m = 0; m < M; ++m) {
                 build_act_lut_k(ctx->hq + (size_t)m * d_ff, d_ff, ctx->act_lut_mid + (size_t)m * lut_mid_tok);
+            }
+        }
+        if (use_tbl16) {
+            for (uint32_t m = 0; m < M; ++m) {
+                build_tbl16_act_k(ctx->hq + (size_t)m * d_ff, d_ff, &ctx->tbl16_mid[m]);
             }
         }
         uint64_t ts2 = prof ? ts_now_ns() : 0;
@@ -2076,6 +2380,8 @@ int ts_cpu_int8_run_step_jobs(
             .q1 = (M == 2u) ? (ctx->hq + d_ff) : NULL,
             .act_lut0 = use_act_lut ? ctx->act_lut_mid : NULL,
             .act_lut1 = (use_act_lut && M == 2u) ? (ctx->act_lut_mid + lut_mid_tok) : NULL,
+            .tbl16_0 = use_tbl16 ? &ctx->tbl16_mid[0] : NULL,
+            .tbl16_1 = (use_tbl16 && M == 2u) ? &ctx->tbl16_mid[1] : NULL,
             .sc0 = scale_ptr_for(ctx->hsc, 0u, d_ff, grain),
             .sc1 = (M == 2u) ? scale_ptr_for(ctx->hsc, 1u, d_ff, grain) : NULL,
             .grain = grain,
