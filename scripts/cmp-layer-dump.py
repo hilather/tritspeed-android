@@ -17,8 +17,9 @@ from typing import Dict, List, Tuple
 
 FILE_HDR_FMT = "<8sII"
 FILE_HDR_SIZE = struct.calcsize(FILE_HDR_FMT)
-REC_HDR_FMT = "<IIIIIIQdFI"
+REC_HDR_FMT = "<IIIIIIQdfI"
 REC_HDR_SIZE = struct.calcsize(REC_HDR_FMT)
+assert FILE_HDR_SIZE == 16 and REC_HDR_SIZE == 48, (FILE_HDR_SIZE, REC_HDR_SIZE)
 
 
 def bf16_to_f32(u16: int) -> float:
