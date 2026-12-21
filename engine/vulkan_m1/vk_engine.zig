@@ -552,6 +552,9 @@ const TsPackInfo = struct {
     source_sig: [32]u8,
     /// No two-plane record: the whole expert cache can go to the one-plane pool.
     all_one_plane: bool = false,
+    /// Present experts with a one-plane / two-plane slot: they decide how the cache is split between the two.
+    n_one: u32 = 0,
+    n_two: u32 = 0,
     /// Per-layer router keep masks (41 layers incl. MTP); null when every expert is present.
     keep: ?[]KeepMask = null,
     kept_entries: usize = 0,
@@ -657,6 +660,8 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         .signs_mid = signs_mid,
         .source_sig = h.source_sig,
         .all_one_plane = n_two == 0,
+        .n_one = @intCast(n - n_absent - n_two),
+        .n_two = @intCast(n_two),
         .keep = keep,
         .kept_entries = n - n_absent,
     };
@@ -859,6 +864,9 @@ const ExpertCache = struct {
     exp_bits: u8 = 4,
     w_stride: u32,
     w_stride_p1: u32 = 0,
+    /// Mostly-one-plane pack: the pools swap roles. Slots 0..slots_p2-1 (b_w0 / b_w1 / b_w3) hold one-plane records
+    /// at w_stride, and b_w2 holds the few two-plane records at w_stride_p1 = 2 * w_stride.
+    aux_two: bool = false,
     s_stride: u32,
     gate_w: u32,
     up_w: u32,
@@ -1074,12 +1082,12 @@ const ExpertCache = struct {
             ec.tryOpenOrBuildQ2Pack(a, dir, total_th, want_odirect);
         }
         if (ec.ts_on) {
-            const pscratch_sz = @max(ec.ts_part_max, ec.w_stride);
+            const pscratch_sz = @max(ec.ts_part_max, ec.maxStride());
             for (0..total_th) |ti| {
                 ec.pack_scratch[ti] = try a.alignedAlloc(u8, .fromByteUnits(4096), pscratch_sz);
             }
         }
-        ec.stage_w = try a.alloc(u8, max_stage_slots * ec.w_stride);
+        ec.stage_w = try a.alloc(u8, max_stage_slots * ec.maxStride());
         ec.stage_s = try a.alloc(u8, max_stage_slots * ec.s_stride);
         ec.n_bg = total_th - 1;
         for (0..ec.n_bg) |i| {
@@ -1408,6 +1416,16 @@ const ExpertCache = struct {
         }
     }
 
+    /// Largest record any slot can hold (the two pools have different strides).
+    inline fn maxStride(ec: *const ExpertCache) usize {
+        return @max(ec.w_stride, ec.w_stride_p1);
+    }
+
+    /// True when experts with `two` planes go to slots 0..slots_p2-1, false when they go to the b_w2 pool.
+    inline fn inMainPool(ec: *const ExpertCache, two: bool) bool {
+        return two != ec.aux_two;
+    }
+
     fn loadOneProj(ec: *ExpertCache, r: *reader_mod.Reader, m: MissProj, tid: usize) void {
         const sl = m.pslot;
         if (m.chunk_idx == 253) {
@@ -1435,7 +1453,7 @@ const ExpertCache = struct {
             const stride_u: usize = if (is_p1_pool) ec.w_stride_p1 else ec.w_stride;
             const wbuf = if (is_p1_pool) ec.b_w2 else if (is_w3) ec.b_w3 else if (is_w1) ec.b_w1 else ec.b_w0;
             const dst: []u8 = if (m.is_stage)
-                ec.stage_w[sl * ec.w_stride + part_off ..][0..part_len]
+                ec.stage_w[sl * ec.maxStride() + part_off ..][0..part_len]
             else
                 wbuf.ptr[local_sl * stride_u + part_off ..][0..part_len];
 
@@ -1657,14 +1675,16 @@ const ExpertCache = struct {
         }
     }
 
-    fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32, exp_bits: u8, ts_stride: u32, all_one_plane: bool) !ExpertCache {
+    fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32, exp_bits: u8, ts_stride: u32, n_one: u32, n_two: u32) !ExpertCache {
+        const all_one_plane = ts_stride > 0 and n_two == 0;
         const gate_w: u32 = (mi * (d / 8)) * @as(u32, exp_bits);
         const up_w: u32 = gate_w;
         const down_w: u32 = (d * (mi / 8)) * @as(u32, exp_bits);
-        const w_stride: u32 = if (ts_stride > 0) ts_stride else gate_w + up_w + down_w;
+        const aux_two = ts_stride > 0 and perf_runtime.mostlyOnePlane(n_one, n_two) and (ts_stride / 2) % 4096 == 0;
+        const w_stride: u32 = if (aux_two) ts_stride / 2 else if (ts_stride > 0) ts_stride else gate_w + up_w + down_w;
         // All-one-plane pack: every slot is a one-plane record at full stride, spread over W0/W1/W3 like the
         // two-plane pool (three ~2 GB buffers instead of the single ~2 GB W2), and no half-stride pool.
-        const w_stride_p1: u32 = if (ts_stride > 0 and !all_one_plane) ts_stride / 2 else 0;
+        const w_stride_p1: u32 = if (aux_two) ts_stride else if (ts_stride > 0 and !all_one_plane) ts_stride / 2 else 0;
         const gate_s: u32 = mi * (d / 16);
         const up_s: u32 = gate_s;
         const down_s: u32 = d * (mi / 16);
@@ -1676,7 +1696,12 @@ const ExpertCache = struct {
 
         var slots_p2: u32 = 0;
         var slots_p1: u32 = 0;
-        if (ts_stride > 0 and w_stride_p1 > 0 and (w_stride_p1 % 4096) == 0) {
+        if (aux_two) {
+            const max_aux: u32 = @intCast((@as(usize, 2040) * 1024 * 1024) / w_stride_p1);
+            const pools = perf_runtime.splitMostlyOnePlane(cache_mb * 1024 * 1024, per_slot, @as(usize, w_stride_p1) + s_stride + 12, n_one, n_two);
+            slots_p2 = @min(pools.main, max_slots_p2);
+            slots_p1 = @min(pools.aux, max_aux);
+        } else if (ts_stride > 0 and w_stride_p1 > 0 and (w_stride_p1 % 4096) == 0) {
             // Split cache_mb into 89% 2-plane full slots (b_w0 + b_w1 + b_w3, hot experts) and
             // 11% 1-plane half slots (b_w2, matching the model's exact 80/20 slot ratio!).
             const total_bytes: usize = cache_mb * 1024 * 1024;
@@ -1745,6 +1770,7 @@ const ExpertCache = struct {
             .exp_bits = exp_bits,
             .w_stride = w_stride,
             .w_stride_p1 = w_stride_p1,
+            .aux_two = aux_two,
             .s_stride = s_stride,
             .gate_w = gate_w,
             .up_w = up_w,
@@ -1870,8 +1896,9 @@ const ExpertCache = struct {
     fn evictVictimForKey(ec: *ExpertCache, key: usize, prot: []const i32) i32 {
         if (ec.ts_on and ec.slots_p2 < ec.slots) {
             const is_two = ec.ts_ents[key].two;
-            const lo: usize = if (is_two) 0 else ec.slots_p2;
-            const hi: usize = if (is_two) ec.slots_p2 else ec.slots;
+            const main_pool = ec.inMainPool(is_two);
+            const lo: usize = if (main_pool) 0 else ec.slots_p2;
+            const hi: usize = if (main_pool) ec.slots_p2 else ec.slots;
             if (ec.evict_lfu) {
                 return perf_runtime.pickEvictVictimLfuRange(lo, hi, ec.slot_key, &ec.heat, ec.pinned, ec.perm_pinned, prot, ec.heat_here);
             }
@@ -1972,7 +1999,7 @@ const ExpertCache = struct {
                     const wbuf = if (is_p1_pool) ec.b_w2 else if (is_w3) ec.b_w3 else if (is_w1) ec.b_w1 else ec.b_w0;
                     const local_sl: usize = if (is_p1_pool) psu - ec.slots_p2 else if (is_w3) psu - ec.p2_w1_end else if (is_w1) psu - ec.p2_w0_end else psu;
                     const stride_u: usize = if (is_p1_pool) ec.w_stride_p1 else ec.w_stride;
-                    @memcpy(wbuf.ptr[local_sl * stride_u ..][0..stride_u], ec.stage_w[si * ec.w_stride ..][0..stride_u]);
+                    @memcpy(wbuf.ptr[local_sl * stride_u ..][0..stride_u], ec.stage_w[si * ec.maxStride() ..][0..stride_u]);
                     @memcpy(ec.b_s.ptr[psu * ec.s_stride ..][0..ec.s_stride], ec.stage_s[si * ec.s_stride ..][0..ec.s_stride]);
                     ec.b_gs_gate.asF32()[psu] = ec.stage_gs[si][0];
                     ec.b_gs_up.asF32()[psu] = ec.stage_gs[si][1];
@@ -3928,7 +3955,7 @@ pub const VkQwen4Engine = struct {
 
         const ts_info = try openTsPack(a, D, MI, NE);
         if (ts_info != null and exp_bits != 4) return error.TsPackNeedsDefaultBits;
-        var ec = try ExpertCache.init(a, vk, cache_mb, MI, D, exp_bits, if (ts_info) |t| t.stride else 0, if (ts_info) |t| t.all_one_plane else false);
+        var ec = try ExpertCache.init(a, vk, cache_mb, MI, D, exp_bits, if (ts_info) |t| t.stride else 0, if (ts_info) |t| t.n_one else 0, if (ts_info) |t| t.n_two else 0);
         var ts_sets: [10]i32 = @splat(-1);
         var ts_bufs: [2]VkBuf = undefined;
         var spec_tile_bufs: [4]VkBuf = undefined;
@@ -5005,7 +5032,7 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
-        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, eng.ec.slots_p2, eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
+        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, if (eng.ec.aux_two) eng.ec.slots - eng.ec.slots_p2 else eng.ec.slots_p2, if (eng.ec.aux_two) eng.ec.slots_p2 else eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
         return eng;
     }
 
@@ -5563,7 +5590,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         defer a.free(gu);
         const dn = a.alloc(f32, D * MI) catch return;
         defer a.free(dn);
-        const rec = a.alloc(u8, eng.ec.w_stride) catch return;
+        const rec = a.alloc(u8, eng.ec.maxStride()) catch return;
         defer a.free(rec);
         var hb: [ts_pack.header_bytes]u8 = undefined;
         const fsz = std.c.lseek(eng.ec.ts_fd, 0, std.c.SEEK.END);
@@ -5767,7 +5794,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             if (eng.ec.ts_on and eng.ec.ts_ents[entry.key].absent) continue; // a dropped expert has no record
             var slot: usize = 0;
             if (split_pools) {
-                if (eng.ec.ts_ents[entry.key].two) {
+                if (eng.ec.inMainPool(eng.ec.ts_ents[entry.key].two)) {
                     if (next_p2 >= lim_p2) continue;
                     slot = next_p2;
                     next_p2 += 1;
