@@ -11,6 +11,8 @@
 //   3 = per_expert_call -> dispatch (1, 1, 1)
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint GRAIN = 1u;
+
 layout(set = 0, binding = 0) readonly buffer InBuf { float IN[]; };
 layout(set = 0, binding = 1) writeonly buffer OutQBuf { int OUT_Q4[]; };
 layout(set = 0, binding = 2) writeonly buffer OutScBuf { float OUT_SC[]; };
@@ -65,7 +67,7 @@ void main() {
     uint t = gl_LocalInvocationID.x;
     uint nb = pc.K >> 7u;
 
-    if (pc.grain == 1u) {
+    if (GRAIN == 1u) {
         // per_128: dispatch (K / 128, M, 1)
         uint row = gl_WorkGroupID.y;
         uint blk = gl_WorkGroupID.x;
@@ -82,7 +84,7 @@ void main() {
         return;
     }
 
-    if (pc.grain == 2u) {
+    if (GRAIN == 2u) {
         // per_32: dispatch (K / 128, M, 1)
         uint row = gl_WorkGroupID.y;
         uint blk = gl_WorkGroupID.x;
@@ -111,7 +113,7 @@ void main() {
         return;
     }
 
-    if (pc.grain == 0u) {
+    if (GRAIN == 0u) {
         // per_token: dispatch (1, M, 1)
         uint row = gl_WorkGroupID.y;
         if (row >= pc.M) return;

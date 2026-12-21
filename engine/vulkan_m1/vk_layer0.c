@@ -59,7 +59,8 @@ static int l0_pipe_requires_idot4x8(uint32_t pipe_id) {
     return pipe_id == VK_PIPE_TS_GATE_UP_IDOT_M2 ||
            pipe_id == VK_PIPE_TS_DOWN_IDOT_M2 ||
            pipe_id == VK_PIPE_TS_GATE_UP_IDOT_MB ||
-           pipe_id == VK_PIPE_TS_DOWN_IDOT_MB;
+           pipe_id == VK_PIPE_TS_DOWN_IDOT_MB ||
+           pipe_id == VK_PIPE_TS_GATE_UP_IDOT_ROT_QUANT_MB;
 }
 
 static void *l0_pipe_worker(void *arg) {
@@ -105,6 +106,9 @@ typedef struct {
     uint32_t pc_bytes;
     const uint32_t *spv_words;
     size_t spv_byte_len;
+    uint8_t has_spec;
+    uint32_t spec_id;
+    uint32_t spec_val;
 } VkPipe;
 
 typedef struct {
@@ -169,10 +173,18 @@ static size_t l0_save_pipe_cache(VkCtx *c) {
     return saved;
 }
 
-int tf_vk_l0_ensure_pipe(void *opaque, uint32_t pipe_id) {
-    VkCtx *c = (VkCtx *)opaque;
+static int l0_compile_pipe(VkCtx *c, uint32_t pipe_id, int use_spec, uint32_t const_id, uint32_t val) {
     if (!c || pipe_id >= c->pipe_count) return -1;
-    if (c->pipes[pipe_id].pipe != VK_NULL_HANDLE) return 0;
+    if (c->pipes[pipe_id].pipe != VK_NULL_HANDLE) {
+        if (!use_spec) return 0;
+        if (c->pipes[pipe_id].has_spec &&
+            c->pipes[pipe_id].spec_id == const_id &&
+            c->pipes[pipe_id].spec_val == val) {
+            return 0;
+        }
+        vkDestroyPipeline(c->device, c->pipes[pipe_id].pipe, NULL);
+        c->pipes[pipe_id].pipe = VK_NULL_HANDLE;
+    }
     if (!c->pipes[pipe_id].spv_words || c->pipes[pipe_id].spv_byte_len == 0) return -1;
     if (!c->has_idot4x8 && l0_pipe_requires_idot4x8(pipe_id)) return -1;
 
@@ -184,6 +196,18 @@ int tf_vk_l0_ensure_pipe(void *opaque, uint32_t pipe_id) {
         .pCode = c->pipes[pipe_id].spv_words,
     };
     if (vkCreateShaderModule(c->device, &smci, NULL, &mod) != VK_SUCCESS) return -1;
+
+    VkSpecializationMapEntry spec_entry = {
+        .constantID = const_id,
+        .offset = 0,
+        .size = sizeof(uint32_t),
+    };
+    VkSpecializationInfo spec_info = {
+        .mapEntryCount = 1,
+        .pMapEntries = &spec_entry,
+        .dataSize = sizeof(uint32_t),
+        .pData = &val,
+    };
     VkComputePipelineCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = {
@@ -191,6 +215,7 @@ int tf_vk_l0_ensure_pipe(void *opaque, uint32_t pipe_id) {
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
             .module = mod,
             .pName = "main",
+            .pSpecializationInfo = use_spec ? &spec_info : NULL,
         },
         .layout = c->pipes[pipe_id].pl,
     };
@@ -202,10 +227,22 @@ int tf_vk_l0_ensure_pipe(void *opaque, uint32_t pipe_id) {
         return -1;
     }
     c->pipes[pipe_id].pipe = out;
+    c->pipes[pipe_id].has_spec = use_spec ? 1u : 0u;
+    c->pipes[pipe_id].spec_id = const_id;
+    c->pipes[pipe_id].spec_val = val;
     size_t saved = l0_save_pipe_cache(c);
-    fprintf(stderr, "VK_PIPE_LAZY pipe=%u compile_ms=%.1f save_kb=%.1f\n",
-            pipe_id, (double)(l0_now_ns() - t0) / 1e6, (double)saved / 1024.0);
+    fprintf(stderr, "VK_PIPE_LAZY pipe=%u spec=%d:%u compile_ms=%.1f save_kb=%.1f\n",
+            pipe_id, use_spec ? (int)const_id : -1, val,
+            (double)(l0_now_ns() - t0) / 1e6, (double)saved / 1024.0);
     return 0;
+}
+
+int tf_vk_l0_ensure_pipe(void *opaque, uint32_t pipe_id) {
+    return l0_compile_pipe((VkCtx *)opaque, pipe_id, 0, 0u, 0u);
+}
+
+int tf_vk_l0_ensure_pipe_spec_u32(void *opaque, uint32_t pipe_id, uint32_t const_id, uint32_t val) {
+    return l0_compile_pipe((VkCtx *)opaque, pipe_id, 1, const_id, val);
 }
 
 int tf_vk_l0_has_idot4x8(void *opaque) {

@@ -87,6 +87,148 @@ static int32_t glsl_dotPacked4x8EXT(int32_t a, int32_t b) {
     return s;
 }
 
+static int32_t glsl_ts_step_trit(uint32_t *e, uint32_t *o) {
+    uint32_t e3 = *e + (*e << 1u);
+    uint32_t o3 = *o + (*o << 1u);
+    uint32_t te = (e3 >> 8u) & 0x00030003u;
+    uint32_t to = (o3 >> 8u) & 0x00030003u;
+    *e = e3 & 0x00FF00FFu;
+    *o = o3 & 0x00FF00FFu;
+    uint32_t p = te | (to << 8u);
+    return (int32_t)((p + 0x7F7F7F7Fu) ^ 0x80808080u);
+}
+
+/* Exact host mirror of redesigned 4-lane-per-128-block M2 shader (moe_ptq_*_idot_m2.comp). */
+static float sim_idot_4lane_row(
+    const uint32_t *row_words,
+    uint32_t K,
+    uint32_t planes,
+    const int32_t *xq4,
+    const float *sc,
+    uint32_t sc_base,
+    TsInt8Grain grain)
+{
+    uint32_t nb = K >> 7u;
+    uint32_t bw = 7u * planes;
+    float acc = 0.0f;
+    for (uint32_t blk = 0; blk < nb; ++blk) {
+        uint32_t bo = blk * bw;
+        for (uint32_t p = 0; p < planes; ++p) {
+            uint32_t b = bo + 7u * p;
+            uint32_t w6 = row_words[b + 6u];
+            float d = ts_fp16_to_f32((uint16_t)(w6 >> 16u));
+            int32_t s_sb[4][4]; /* [lane4][sb] */
+            int32_t s_all[4];
+            for (uint32_t lane4 = 0; lane4 < 4u; ++lane4) {
+                uint32_t w_a = row_words[b + lane4];
+                uint32_t w_b = row_words[b + 4u + (lane4 & 1u)];
+                uint32_t w_c = (lane4 < 2u) ? w_b : w6;
+                uint32_t m0 = 1u + (lane4 & 2u);
+                LaneMap m7 = glsl_lane_map(28u + lane4);
+                uint32_t ea = w_a & 0x00FF00FFu;
+                uint32_t oa = (w_a >> 8u) & 0x00FF00FFu;
+                uint32_t eb = ((w_b & 0x00FF00FFu) * m0) & 0x00FF00FFu;
+                uint32_t ob = (((w_b >> 8u) & 0x00FF00FFu) * m0) & 0x00FF00FFu;
+                int32_t t0 = glsl_ts_step_trit(&ea, &oa);
+                int32_t t1 = glsl_ts_step_trit(&ea, &oa);
+                int32_t t2 = glsl_ts_step_trit(&ea, &oa);
+                int32_t t3 = glsl_ts_step_trit(&ea, &oa);
+                int32_t t4 = glsl_ts_step_trit(&ea, &oa);
+                int32_t t5 = glsl_ts_step_trit(&eb, &ob);
+                eb = (eb + (eb << 1u)) & 0x00FF00FFu;
+                ob = (ob + (ob << 1u)) & 0x00FF00FFu;
+                int32_t t6 = glsl_ts_step_trit(&eb, &ob);
+                int32_t t7 = glsl_lane_trits_s8x4(w_c, m7);
+                uint32_t xb = blk * 32u + lane4;
+                int32_t d0 = glsl_dotPacked4x8EXT(t0, xq4[xb + 0u]) + glsl_dotPacked4x8EXT(t1, xq4[xb + 4u]);
+                int32_t d1 = glsl_dotPacked4x8EXT(t2, xq4[xb + 8u]) + glsl_dotPacked4x8EXT(t3, xq4[xb + 12u]);
+                int32_t d2 = glsl_dotPacked4x8EXT(t4, xq4[xb + 16u]) + glsl_dotPacked4x8EXT(t5, xq4[xb + 20u]);
+                int32_t d3 = glsl_dotPacked4x8EXT(t6, xq4[xb + 24u]) + glsl_dotPacked4x8EXT(t7, xq4[xb + 28u]);
+                s_sb[lane4][0] = d0;
+                s_sb[lane4][1] = d1;
+                s_sb[lane4][2] = d2;
+                s_sb[lane4][3] = d3;
+                s_all[lane4] = d0 + d1 + d2 + d3;
+            }
+            if (grain == TS_INT8_GRAIN_PER_32) {
+                for (uint32_t sb = 0; sb < 4u; ++sb) {
+                    int32_t sum32 = s_sb[0][sb] + s_sb[1][sb] + s_sb[2][sb] + s_sb[3][sb];
+                    float s_comb = d * sc[sc_base + blk * 4u + sb];
+                    acc = acc + ((float)sum32 * s_comb);
+                }
+            } else {
+                int32_t sum128 = s_all[0] + s_all[1] + s_all[2] + s_all[3];
+                float sa = sc[sc_base + ((grain == TS_INT8_GRAIN_PER_128) ? blk : 0u)];
+                float s_comb = d * sa;
+                acc = acc + ((float)sum128 * s_comb);
+            }
+        }
+    }
+    return acc;
+}
+
+/* Exact host mirror of redesigned 1-lane-per-row + SLM MB shader (moe_ptq_*_idot_mb.comp). */
+static float sim_idot_1lane_row(
+    const uint32_t *row_words,
+    uint32_t K,
+    uint32_t planes,
+    const int32_t *xq4,
+    const float *sc,
+    uint32_t sc_base,
+    TsInt8Grain grain)
+{
+    uint32_t nb = K >> 7u;
+    uint32_t bw = 7u * planes;
+    float acc = 0.0f;
+    for (uint32_t blk = 0; blk < nb; ++blk) {
+        const int32_t *sh_x = xq4 + blk * 32u;
+        uint32_t bo = blk * bw;
+        for (uint32_t p = 0; p < planes; ++p) {
+            uint32_t b = bo + 7u * p;
+            uint32_t w6 = row_words[b + 6u];
+            float d = ts_fp16_to_f32((uint16_t)(w6 >> 16u));
+            int32_t sb[4] = { 0, 0, 0, 0 };
+            for (uint32_t wd = 0; wd < 4u; ++wd) {
+                uint32_t wv = row_words[b + wd];
+                uint32_t e = wv & 0x00FF00FFu, o = (wv >> 8u) & 0x00FF00FFu;
+                sb[0] += glsl_dotPacked4x8EXT(glsl_ts_step_trit(&e, &o), sh_x[wd + 0u]);
+                sb[0] += glsl_dotPacked4x8EXT(glsl_ts_step_trit(&e, &o), sh_x[wd + 4u]);
+                sb[1] += glsl_dotPacked4x8EXT(glsl_ts_step_trit(&e, &o), sh_x[wd + 8u]);
+                sb[1] += glsl_dotPacked4x8EXT(glsl_ts_step_trit(&e, &o), sh_x[wd + 12u]);
+                sb[2] += glsl_dotPacked4x8EXT(glsl_ts_step_trit(&e, &o), sh_x[wd + 16u]);
+            }
+            for (uint32_t wd = 0; wd < 2u; ++wd) {
+                uint32_t wv = row_words[b + 4u + wd];
+                uint32_t e = wv & 0x00FF00FFu, o = (wv >> 8u) & 0x00FF00FFu;
+                sb[2] += glsl_dotPacked4x8EXT(glsl_ts_step_trit(&e, &o), sh_x[20u + wd]);
+                sb[2] += glsl_dotPacked4x8EXT(glsl_ts_step_trit(&e, &o), sh_x[22u + wd]);
+                sb[3] += glsl_dotPacked4x8EXT(glsl_ts_step_trit(&e, &o), sh_x[24u + wd]);
+                sb[3] += glsl_dotPacked4x8EXT(glsl_ts_step_trit(&e, &o), sh_x[26u + wd]);
+                sb[3] += glsl_dotPacked4x8EXT(glsl_ts_step_trit(&e, &o), sh_x[28u + wd]);
+            }
+            uint32_t e6 = w6 & 0xFFu, o6 = (w6 >> 8u) & 0xFFu;
+            e6 |= (((e6 + (e6 << 1u)) & 0xFFu) << 16u);
+            o6 |= (((o6 + (o6 << 1u)) & 0xFFu) << 16u);
+            sb[3] += glsl_dotPacked4x8EXT(glsl_ts_step_trit(&e6, &o6), sh_x[30u]);
+            e6 = (e6 + (e6 << 1u)) & 0x00FF00FFu;
+            o6 = (o6 + (o6 << 1u)) & 0x00FF00FFu;
+            sb[3] += glsl_dotPacked4x8EXT(glsl_ts_step_trit(&e6, &o6), sh_x[31u]);
+            if (grain == TS_INT8_GRAIN_PER_32) {
+                for (uint32_t q = 0; q < 4u; ++q) {
+                    float s_comb = d * sc[sc_base + blk * 4u + q];
+                    acc = acc + ((float)sb[q] * s_comb);
+                }
+            } else {
+                int32_t sum128 = sb[0] + sb[1] + sb[2] + sb[3];
+                float sa = sc[sc_base + ((grain == TS_INT8_GRAIN_PER_128) ? blk : 0u)];
+                float s_comb = d * sa;
+                acc = acc + ((float)sum128 * s_comb);
+            }
+        }
+    }
+    return acc;
+}
+
 static float sim_idot_dot_row(
     const uint32_t *row_words,
     uint32_t K,
@@ -240,8 +382,18 @@ int main(void) {
                     uint32_t scb = sc_base_for(m, D >> 7u, grain);
                     for (uint32_t c = 0; c < MI; ++c) {
                         float gv = sim_idot_dot_row(gu_w + c * gu_row_w, D, planes, xq4 + m * (D >> 2u), xsc, scb, grain);
+                        float gv4 = sim_idot_4lane_row(gu_w + c * gu_row_w, D, planes, xq4 + m * (D >> 2u), xsc, scb, grain);
+                        float gv1 = sim_idot_1lane_row(gu_w + c * gu_row_w, D, planes, xq4 + m * (D >> 2u), xsc, scb, grain);
                         float uv = sim_idot_dot_row(gu_w + (MI + c) * gu_row_w, D, planes, xq4 + m * (D >> 2u), xsc, scb, grain);
-                        h[m * MI + c] = ts_silu_f32(gv) * uv;
+                        float uv4 = sim_idot_4lane_row(gu_w + (MI + c) * gu_row_w, D, planes, xq4 + m * (D >> 2u), xsc, scb, grain);
+                        float uv1 = sim_idot_1lane_row(gu_w + (MI + c) * gu_row_w, D, planes, xq4 + m * (D >> 2u), xsc, scb, grain);
+                        if (memcmp(&gv, &gv4, 4) != 0 || memcmp(&gv, &gv1, 4) != 0 ||
+                            memcmp(&uv, &uv4, 4) != 0 || memcmp(&uv, &uv1, 4) != 0) {
+                            fprintf(stderr, "FAIL: 4-lane/1-lane gate_up mismatch (planes=%u M=%u grain=%s c=%u)\n",
+                                    planes, M, ts_int8_grain_name(grain), c);
+                            return 1;
+                        }
+                        h[m * MI + c] = ts_silu_f32(gv4) * uv4;
                     }
                     ts_rot_f32(h + m * MI, MI, 128u, signs_mid, hr + m * MI);
                 }
@@ -252,7 +404,14 @@ int main(void) {
                 for (uint32_t m = 0; m < M; ++m) {
                     uint32_t scb = sc_base_for(m, MI >> 7u, grain);
                     for (uint32_t c = 0; c < D; ++c) {
-                        y_gpu[m * D + c] = sim_idot_dot_row(dn_w + c * dn_row_w, MI, planes, hq4 + m * (MI >> 2u), hsc, scb, grain);
+                        float y4 = sim_idot_4lane_row(dn_w + c * dn_row_w, MI, planes, hq4 + m * (MI >> 2u), hsc, scb, grain);
+                        float y1 = sim_idot_1lane_row(dn_w + c * dn_row_w, MI, planes, hq4 + m * (MI >> 2u), hsc, scb, grain);
+                        if (memcmp(&y4, &y1, 4) != 0) {
+                            fprintf(stderr, "FAIL: 4-lane vs 1-lane down mismatch (planes=%u M=%u grain=%s c=%u)\n",
+                                    planes, M, ts_int8_grain_name(grain), c);
+                            return 1;
+                        }
+                        y_gpu[m * D + c] = y4;
                     }
                 }
 
@@ -273,6 +432,6 @@ int main(void) {
         free(dn);
     }
 
-    printf("ts_gpu_idot_test: PASS (0 ULP vs Piece 0 across all 4 grains x M=1,2,4 x 1p,2p via SWAR lane_trits_s8x4 + dotPacked4x8EXT)\n");
+    printf("ts_gpu_idot_test: PASS (0 ULP vs Piece 0 across all 4 grains x M=1,2,4 x 1p,2p: 4-lane M2 + 1-lane SLM MB + SWAR dotPacked4x8EXT)\n");
     return 0;
 }

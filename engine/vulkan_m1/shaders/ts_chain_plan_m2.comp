@@ -99,14 +99,20 @@ void main() {
             IND[base + 80u + u] = (cnt << 16u) | eids[u];
         }
         bool fuse_rm = (pc.rot_mid & 0x80000000u) != 0u;
-        uint rm = pc.rot_mid & 0x7fffffffu;
+        bool gpu_i8  = (pc.rot_mid & 0x40000000u) != 0u;
+        bool i8_ptok = (pc.rot_mid & 0x20000000u) != 0u;
+        uint rm = pc.rot_mid & 0x1fffffffu;
+        uint rot_in_gx = (gpu_i8 && i8_ptok) ? 1u : (pc.D / pc.rot_in);
+        uint gu_gx = gpu_i8 ? ((pc.MI + 15u) / 16u) : (fuse_rm ? (pc.MI / 128u) : ((pc.MI + 3u) / 4u));
+        uint rot_mid_gx = gpu_i8 ? (i8_ptok ? 1u : (pc.MI / rm)) : (fuse_rm ? 0u : (pc.MI / rm));
+        uint dn_gx = gpu_i8 ? ((pc.D + 31u) / 32u) : ((pc.D + 7u) / 8u);
         if (pc.layer == 40u) {
             // Single-token MTP layer-40 MoE + final HC + adaptive shortlist lm_head + argmax
-            set_ind(base,  0u, pc.D / pc.rot_in,                               1u,              1u); // ts_rot_in (1 tok)
-            set_ind(base,  1u, fuse_rm ? (pc.MI / 128u) : ((pc.MI + 3u) / 4u), n_uniq,          1u); // ts_gu(_rot)_m2
+            set_ind(base,  0u, rot_in_gx,                                      1u,              1u); // ts_rot(_quant)_in (1 tok)
+            set_ind(base,  1u, gu_gx,                                          n_uniq,          1u); // ts_gu(_rot/_idot)_m2
             set_ind(base,  2u, (pc.MI + 7u) / 8u,                              1u,              1u); // sh_gua_q4
-            set_ind(base,  3u, fuse_rm ? 0u : (pc.MI / rm),                    pc.topk,         1u); // ts_rot_mid (1 tok)
-            set_ind(base,  4u, (pc.D + 7u) / 8u,                               n_uniq,          1u); // ts_dn_m2
+            set_ind(base,  3u, rot_mid_gx,                                     pc.topk,         1u); // ts_rot(_quant)_mid (1 tok)
+            set_ind(base,  4u, dn_gx,                                          n_uniq,          1u); // ts_dn(_idot)_m2
             set_ind(base,  5u, pc.gdn_proj_gx,                                 1u,              1u); // sh_down (gemvGrid(D))
             set_ind(base,  6u, pc.D / 128u,                                    1u,              1u); // combine (1 tok)
             set_ind(base,  7u, pc.S,                                           1u,              1u); // final_norm (1 tok)
@@ -117,11 +123,11 @@ void main() {
             set_ind(base, 12u, 1u,                                             1u,              1u); // argmax_p2
             for (uint e = 13u; e < 19u; ++e) set_ind(base, e, 0u, 0u, 0u);
         } else {
-            set_ind(base,  0u, pc.D / pc.rot_in,                               2u,              1u); // ts_rot_in
-            set_ind(base,  1u, fuse_rm ? (pc.MI / 128u) : ((pc.MI + 3u) / 4u), n_uniq,          1u); // ts_gu(_rot)_m2
+            set_ind(base,  0u, rot_in_gx,                                      2u,              1u); // ts_rot(_quant)_in
+            set_ind(base,  1u, gu_gx,                                          n_uniq,          1u); // ts_gu(_rot/_idot)_m2
             set_ind(base,  2u, (pc.MI + 7u) / 8u,                              1u,              1u); // sh_gua_m2
-            set_ind(base,  3u, fuse_rm ? 0u : (pc.MI / rm),                    2u * pc.topk,    1u); // ts_rot_mid
-            set_ind(base,  4u, (pc.D + 7u) / 8u,                               n_uniq,          1u); // ts_dn_m2
+            set_ind(base,  3u, rot_mid_gx,                                     2u * pc.topk,    1u); // ts_rot(_quant)_mid
+            set_ind(base,  4u, dn_gx,                                          n_uniq,          1u); // ts_dn(_idot)_m2
             set_ind(base,  5u, (pc.D + 7u) / 8u,         1u,              1u); // sh_down_m2 / wout_m2
             set_ind(base,  6u, pc.D / 128u,              2u,              1u); // combine_m2
             set_ind(base,  7u, pc.S,                     2u,              1u); // hc_wb_norm_m2

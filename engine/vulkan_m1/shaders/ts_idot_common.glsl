@@ -1,8 +1,15 @@
 // Shared hardware-accelerated packed 4x8-bit signed integer dot product helpers
 // (VK_KHR_shader_integer_dot_product / dotPacked4x8EXT on Adreno 840).
-// Decodes 4 trits {-1, 0, +1} per 32-bit lane directly into a packed int8x4 word in pure SWAR,
-// runs dotPacked4x8EXT against packed int8x4 quantized activations, reduces in exact int32,
-// and performs strict non-contracted (precise / NoContraction) FP32 scale-accumulate matching Piece 0 at 0 ULP.
+//
+// Two specialized high-throughput layouts:
+//  1) 4 lanes per 128-weight block (answering M2): zero branch divergence, 3 weight loads/lane,
+//     2 XOR shuffles (16 output columns/rows per 64-lane wave -> 8x more parallelism than 32-lane).
+//  2) 1 lane per output row + SLM (reading MB): 7 unique weight word loads per 128-trit block,
+//     ZERO subgroup shuffles, 100% lane utilization (64 or 128 output cols per 64-lane wave).
+//
+// Activation grain is a SPIR-V specialization constant (constant_id = 0) so the Adreno compiler
+// dead-code-eliminates all unused grain branches out of the inner K-loop.
+layout(constant_id = 0) const uint GRAIN = 1u; // 0=per_token, 1=per_128, 2=per_32, 3=per_expert_call
 
 struct LaneMap { uint word; uint emask; uint mpk; };
 
@@ -36,8 +43,7 @@ LaneMap lane_map(uint L) {
     return m;
 }
 
-// Decode lane's 4 trits in {-1, 0, +1} directly into packed 4x8-bit signed two's complement int32:
-//   d in {0, 1, 2} -> ((d + 0x7F) ^ 0x80) in {0xFF (-1), 0x00 (0), 0x01 (+1)}, zero cross-byte carry.
+// Decode 4 trits {-1, 0, +1} into packed 4x8-bit signed two's complement int32 (exact SWAR).
 int lane_trits_s8x4(uint wv, LaneMap m) {
     uint pe = ((wv & m.emask) * m.mpk) & 0x00FF00FFu;
     uint po = (((wv >> 8u) & m.emask) * m.mpk) & 0x00FF00FFu;
@@ -47,63 +53,50 @@ int lane_trits_s8x4(uint wv, LaneMap m) {
     return int((p + 0x7F7F7F7Fu) ^ 0x80808080u);
 }
 
-int xor_reduce32_i32(int v) {
-    v += subgroupShuffleXor(v, 16u);
-    v += subgroupShuffleXor(v, 8u);
-    v += subgroupShuffleXor(v, 4u);
+// Iterative base-3 trit step (zero multipliers, pure add+shift+mask):
+// Given e = (b0 | (b2 << 16)) * 3^n mod 256 and o = (b1 | (b3 << 16)) * 3^n mod 256,
+// extracts the 4 signed int8 trits at position n and advances (e, o) to n + 1.
+int ts_step_trit(inout uint e, inout uint o) {
+    uint e3 = e + (e << 1u);
+    uint o3 = o + (o << 1u);
+    uint te = (e3 >> 8u) & 0x00030003u;
+    uint to = (o3 >> 8u) & 0x00030003u;
+    e = e3 & 0x00FF00FFu;
+    o = o3 & 0x00FF00FFu;
+    uint p = te | (to << 8u);
+    return int((p + 0x7F7F7F7Fu) ^ 0x80808080u);
+}
+
+int xor_reduce4_i32(int v) {
     v += subgroupShuffleXor(v, 2u);
     v += subgroupShuffleXor(v, 1u);
     return v;
 }
 
-int xor_reduce8_i32(int v) {
-    v += subgroupShuffleXor(v, 4u);
-    v += subgroupShuffleXor(v, 2u);
-    v += subgroupShuffleXor(v, 1u);
-    return v;
-}
-
-uint ts_idot_sc_base(uint tok, uint nb, uint grain) {
-    if (grain == 0u) return tok;
-    if (grain == 1u) return tok * nb;
-    if (grain == 2u) return tok * (nb * 4u);
+uint ts_idot_sc_base(uint tok, uint nb) {
+    if (GRAIN == 0u) return tok;
+    if (GRAIN == 1u) return tok * nb;
+    if (GRAIN == 2u) return tok * (nb * 4u);
     return 0u;
+}
+
+int ts_quant_rne_clamp127(float x) {
+    uint u = floatBitsToUint(x);
+    uint sign = u >> 31u;
+    uint abs_u = u & 0x7fffffffu;
+    if (abs_u > 0x7f800000u) return 0;
+    if (abs_u >= 0x42fe0000u) return (sign != 0u) ? -127 : 127;
+    if (abs_u <= 0x3f000000u) return 0;
+    int q = int(roundEven(x));
+    return clamp(q, -127, 127);
 }
 
 #define TS_LOAD_W(BUF, IDX) ((BUF == 0u) ? W0[IDX] : (BUF == 1u) ? W1[IDX] : (BUF == 2u) ? W2[IDX] : W3[IDX])
 
-// Accumulate one 128-weight plane into a precise FP32 accumulator on lane == 0 (0 ULP vs Piece 0).
-void ts_idot_accum_plane(
-    int w4,
-    int x4,
-    float d,
-    uint blk,
-    uint sc_base,
-    uint grain,
-    uint lane,
-    uint sb_base,
-    inout float acc
-) {
-    int p4 = dotPacked4x8EXT(w4, x4);
-    if (grain == 2u) {
-        int s32_lane = xor_reduce8_i32(p4);
-        for (uint sb = 0u; sb < 4u; ++sb) {
-            int s32 = subgroupShuffle(s32_lane, sb_base + sb * 8u);
-            if (lane == 0u) {
-                precise float sc = d * SC[sc_base + blk * 4u + sb];
-                precise float term = float(s32) * sc;
-                precise float next_acc = acc + term;
-                acc = next_acc;
-            }
-        }
-    } else {
-        int sum128 = xor_reduce32_i32(p4);
-        if (lane == 0u) {
-            float sa = SC[sc_base + ((grain == 1u) ? blk : 0u)];
-            precise float sc = d * sa;
-            precise float term = float(sum128) * sc;
-            precise float next_acc = acc + term;
-            acc = next_acc;
-        }
-    }
+// Strict non-contracted FP32 scale-accumulate (0 ULP vs Piece 0).
+void ts_scale_acc(inout float acc, int sum_i32, float d, float sa) {
+    precise float sc = d * sa;
+    precise float term = float(sum_i32) * sc;
+    precise float next_acc = acc + term;
+    acc = next_acc;
 }
