@@ -177,9 +177,18 @@ final class ChatStore {
                 for (int i = 0; i < bs.length(); i++) {
                     JSONObject b = bs.optJSONObject(i);
                     JSONObject img = b != null ? b.optJSONObject("image") : null;
-                    String thumb = img != null ? img.optString("thumb", "") : "";
-                    File tf = ImageAttachment.resolveThumbFile(dir, thumb);
-                    if (tf != null && tf.isFile()) tf.delete();
+                    if (img != null) {
+                        String thumb = img.optString("thumb", "");
+                        File tf = ImageAttachment.resolveThumbFile(dir, thumb);
+                        if (tf != null && tf.isFile()) tf.delete();
+                        JSONArray extraThumbs = img.optJSONArray("thumbs");
+                        if (extraThumbs != null) {
+                            for (int t = 0; t < extraThumbs.length(); t++) {
+                                File ef = ImageAttachment.resolveThumbFile(dir, extraThumbs.optString(t, ""));
+                                if (ef != null && ef.isFile()) ef.delete();
+                            }
+                        }
+                    }
                 }
             }
         }
