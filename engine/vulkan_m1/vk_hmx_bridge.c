@@ -1124,13 +1124,15 @@ int tf_hmx_gemm_q4_bf16(
 
     int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 1, 3, 1, 0, 0), pra);
     if (rc != 0) {
-        /* Auto-fallback to M<=128 if an older DSP skel (M<=128 limit) returned AEE_EBADPARM. */
-        if (M > 128u && ((uint32_t)rc == 0x6u || (uint32_t)rc == 0x80000406u || (uint32_t)rc == 0x80000006u)) {
+        /* Auto-fallback to M<=128 if an older DSP skel (M<=128 limit) returned AEE_EBADPARM (0x0E / 0x8000040E) or AEE_ENOMEMORY (0x02 / 0x80000402). */
+        uint32_t low = (uint32_t)rc & 0xFFu;
+        if (M > 128u && (low == 0x0Eu || low == 0x02u || low == 0x06u)) {
             fprintf(stderr, "VK_HMX: DSP rejected M=%u (rc=0x%x); falling back to max_m=128\n", M, rc);
             g_max_m = 128u;
             return tf_hmx_gemm_q4_bf16(A_bf16, a_row_stride_elems, B_q4_rpcmem,
                                        C_bf16, c_row_stride_elems, c_col_offset, M, K, N);
         }
+        fprintf(stderr, "VK_HMX: gemm_q4 invoke failed rc=0x%x M=%u K=%u N=%u\n", rc, M, K, N);
         return rc;
     }
 
