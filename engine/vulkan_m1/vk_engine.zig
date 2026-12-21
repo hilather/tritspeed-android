@@ -4493,6 +4493,7 @@ pub const VkQwen4Engine = struct {
                     .moe_mb_on = want_ck_moe_mb,
                     .ts_on = (ts_info != null),
                     .has_sh_mb = want_ck_sh_mb,
+                    .can_overlap = want_ck_moe_mb and want_ck_hmx and want_ck_hc_mb and want_ck_sh_mb,
                 });
                 arena_id = c.tf_vk_l0_arena_create(vk, arena_layout.total_bytes);
                 if (arena_id < 0) {
@@ -7998,7 +7999,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
                 }
             }
-            const use_overlap = ck.moe_mb_on and fast_a5 and ck.s_combine_mb >= 0 and n_u >= 16;
+            const use_overlap = ck.moe_mb_on and fast_a5 and ck.s_combine_mb >= 0 and n_u >= 16 and !(ck.arena_on and ck.arena_layout.ys_aliases_inputs);
             if (fast_a5 and !use_overlap) {
                 for (0..n_units) |u| {
                     const sb = u * ck.snap_stride;
