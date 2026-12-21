@@ -222,6 +222,98 @@ static int test_bit_exact_all_grains_and_layouts(void) {
     return 0;
 }
 
+static int test_slot_pack_cache_and_pinning(void) {
+    const uint32_t D = 256u, MI = 128u, topk = 8u;
+    TsCpuInt8Ctx *ctx = ts_cpu_int8_create(4u, D, MI);
+    if (!ctx) return 1;
+
+    ts_cpu_int8_set_pin(ctx, 1);
+    if (ts_cpu_int8_get_pin(ctx) != 1) {
+        fprintf(stderr, "FAIL ts_cpu_int8_get_pin expected 1\n");
+        ts_cpu_int8_destroy(ctx);
+        return 1;
+    }
+    ts_cpu_int8_set_pin(ctx, 0);
+    if (ts_cpu_int8_get_pin(ctx) != 0) {
+        fprintf(stderr, "FAIL ts_cpu_int8_get_pin expected 0\n");
+        ts_cpu_int8_destroy(ctx);
+        return 1;
+    }
+
+    int8_t signs_in[128], signs_mid[128];
+    for (uint32_t i = 0; i < 128u; ++i) {
+        signs_in[i] = (next_u32() & 1u) ? 1 : -1;
+        signs_mid[i] = (next_u32() & 1u) ? 1 : -1;
+    }
+    uint16_t x_bf16[2 * 256];
+    for (uint32_t i = 0; i < 2u * D; ++i) {
+        x_bf16[i] = ts_f32_to_bf16_rne(((float)(int32_t)(next_u32() % 4001u) - 2000.0f) * 0.001f);
+    }
+
+    size_t gu_b = (size_t)(2u * MI) * (D / 128u) * 56u;
+    size_t dn_b = (size_t)D * (MI / 128u) * 56u;
+    uint8_t *rec_mem = (uint8_t *)malloc(gu_b + dn_b);
+    fill_ptq(rec_mem, 2u * MI, D, 2u);
+    fill_ptq(rec_mem + gu_b, D, MI, 2u);
+
+    TsExpertRecord rec = {
+        .gate_up = rec_mem, .down = rec_mem + gu_b,
+        .d_model = D, .d_ff = MI,
+        .gate_up_planes = 2u, .down_planes = 2u,
+        .rot_in_dim = 128u, .rot_mid_dim = 128u,
+        .signs_in = signs_in, .signs_mid = signs_mid
+    };
+    float y_ref[2 * 256];
+    if (int8_expert_ref_batch(x_bf16, 2u, D, &rec, TS_INT8_GRAIN_PER_128, y_ref, D, NULL) != 0) return 1;
+
+    uint16_t ys_bf16[2 * 8 * 256];
+    const TsCpuInt8Layout cached_layouts[2] = { TS_CPU_LAYOUT_2BIT, TS_CPU_LAYOUT_TBL16 };
+    for (int li = 0; li < 2; ++li) {
+        const uint64_t skey = 100u + (uint64_t)li;
+        TsCpuExpertJob job = {
+            .record = rec_mem, .planes = 2u, .slot_t0 = 2u, .slot_t1 = 5u, .slot_key = skey
+        };
+        for (int opt_mode = 0; opt_mode <= 1; ++opt_mode) {
+            ts_cpu_int8_set_opt(ctx, opt_mode);
+            TsCpuInt8Prof p1 = {0}, p2 = {0};
+            if (ts_cpu_int8_run_step_jobs(ctx, x_bf16, 2u, D, MI, topk, 128u, 128u, signs_in, signs_mid,
+                                          TS_INT8_GRAIN_PER_128, cached_layouts[li], &job, 1u, ys_bf16, &p1) != 0) return 1;
+            if (ts_cpu_int8_run_step_jobs(ctx, x_bf16, 2u, D, MI, topk, 128u, 128u, signs_in, signs_mid,
+                                          TS_INT8_GRAIN_PER_128, cached_layouts[li], &job, 1u, ys_bf16, &p2) != 0) return 1;
+            for (uint32_t c = 0; c < D; ++c) {
+                if (ys_bf16[2u * D + c] != ts_f32_to_bf16_rne(y_ref[c]) ||
+                    ys_bf16[(topk + 5u) * D + c] != ts_f32_to_bf16_rne(y_ref[D + c])) {
+                    fprintf(stderr, "FAIL cached layout=%s opt=%d mismatch at c=%u\n",
+                            ts_cpu_int8_layout_name(cached_layouts[li]), opt_mode, c);
+                    return 1;
+                }
+            }
+            if (opt_mode == 0 && (p1.pack_misses != 1u || p1.pack_hits != 0u)) {
+                fprintf(stderr, "FAIL layout=%s first call expected miss=1 hit=0, got miss=%llu hit=%llu\n",
+                        ts_cpu_int8_layout_name(cached_layouts[li]),
+                        (unsigned long long)p1.pack_misses, (unsigned long long)p1.pack_hits);
+                return 1;
+            }
+            if (p2.pack_hits != 1u || p2.pack_misses != 0u) {
+                fprintf(stderr, "FAIL layout=%s opt=%d second call expected hit=1 miss=0, got hit=%llu miss=%llu\n",
+                        ts_cpu_int8_layout_name(cached_layouts[li]), opt_mode,
+                        (unsigned long long)p2.pack_hits, (unsigned long long)p2.pack_misses);
+                return 1;
+            }
+            if (p2.dot_ns == 0u) {
+                fprintf(stderr, "FAIL layout=%s opt=%d dot_ns was 0\n",
+                        ts_cpu_int8_layout_name(cached_layouts[li]), opt_mode);
+                return 1;
+            }
+        }
+    }
+
+    free(rec_mem);
+    ts_cpu_int8_destroy(ctx);
+    printf("PASS test_slot_pack_cache_and_pinning (2bit + tbl16 pack-once cache hits, 0 ULP, prof counters, pin API)\n");
+    return 0;
+}
+
 static void print_sizing_and_bench(void) {
     const uint32_t D = 2048u, MI = 512u;
     size_t p1_raw = ts_cpu_int8_layout_bytes(D, MI, 1u, TS_CPU_LAYOUT_DIRECT);
@@ -280,6 +372,7 @@ static void print_sizing_and_bench(void) {
 
 int main(void) {
     if (test_bit_exact_all_grains_and_layouts() != 0) return 1;
+    if (test_slot_pack_cache_and_pinning() != 0) return 1;
     print_sizing_and_bench();
     printf("ALL ts_cpu_int8_test PASSED\n");
     return 0;

@@ -570,7 +570,7 @@ static inline uint8_t encode_trit3_sm(int8_t t0, int8_t t1, int8_t t2) {
     return (uint8_t)(0x80u | (uint8_t)(-v));
 }
 
-static inline void build_tbl16_3(int16_t q0, int16_t q1, int16_t q2, int8_t t_lo[16], int8_t t_hi[16], int16_t t_i16[16]) {
+static inline void build_tbl16_3(int16_t q0, int16_t q1, int16_t q2, int8_t t_lo[16], int8_t t_hi[16]) {
     int16_t v[16];
     v[0]  = 0;
     v[1]  = q2;
@@ -589,15 +589,44 @@ static inline void build_tbl16_3(int16_t q0, int16_t q1, int16_t q2, int8_t t_lo
     v[14] = 0;
     v[15] = 0;
     for (int i = 0; i < 16; ++i) {
-        if (t_i16) t_i16[i] = v[i];
-        if (t_lo)  t_lo[i]  = (int8_t)((uint16_t)v[i] & 0xffu);
-        if (t_hi)  t_hi[i]  = (int8_t)(((uint16_t)v[i] >> 8u) & 0xffu);
+        t_lo[i] = (int8_t)((uint16_t)v[i] & 0xffu);
+        t_hi[i] = (int8_t)(((uint16_t)v[i] >> 8u) & 0xffu);
+    }
+}
+
+/*
+ * Precomputed activation LUTs for an entire token vector [K] (built ONCE per expert/layer instead of
+ * per 16-row tile: 64x fewer builds on gate+up, 128x fewer on down).
+ * Size for K=2048 (16 blocks x 44 groups x 16 bytes x 2) = 22.5 KB (fits inside 64 KB L1D!).
+ */
+typedef struct TsTbl16Act {
+    int8_t *lo; /* [nb * 44 * 16] */
+    int8_t *hi; /* [nb * 44 * 16] */
+    uint32_t max_nb;
+} TsTbl16Act;
+
+static inline void ts_build_tbl16_act(const int8_t *q, uint32_t K, TsTbl16Act *out) {
+    uint32_t nb = K / 128u;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const int8_t *qb = q + (size_t)b * 128u;
+        size_t blk_g = (size_t)b * TS_PTQ3_SM_GROUPS_PER_128;
+        for (uint32_t sb = 0; sb < 4u; ++sb) {
+            uint32_t kbase = sb * 32u;
+            size_t gbase = blk_g + (size_t)sb * TS_PTQ3_SM_GROUPS_PER_32;
+            for (uint32_t g = 0; g < 10u; ++g) {
+                uint32_t k = kbase + g * 3u;
+                build_tbl16_3(qb[k], qb[k + 1u], qb[k + 2u],
+                              out->lo + (gbase + g) * 16u, out->hi + (gbase + g) * 16u);
+            }
+            build_tbl16_3(qb[kbase + 30u], qb[kbase + 31u], 0,
+                          out->lo + (gbase + 10u) * 16u, out->hi + (gbase + 10u) * 16u);
+        }
     }
 }
 
 /*
  * Evaluate 16 rows simultaneously from a ptq3_sm 16-row tile for M=1 or M=2 (0 ULP bit-exact across all 4 grains).
- * Uses in-register 16-entry NEON vqtbl1q_s8 on ARM64 (zero multiplies, zero L1D LUT misses, pure int16 acc!).
+ * Uses hoisted precomputed activation LUTs (tbl0/tbl1) with in-register 16-entry NEON vqtbl1q_s8 on ARM64.
  */
 static void dot_tile16_ptq3_sm(
     const uint8_t *tile_base,   /* points to this 16-row tile [nb][planes][736 B] */
@@ -607,6 +636,8 @@ static void dot_tile16_ptq3_sm(
     uint32_t M,                 /* 1 or 2 */
     const int8_t *q0,
     const int8_t *q1,
+    const TsTbl16Act *tbl0,
+    const TsTbl16Act *tbl1,
     const float *sc0,
     const float *sc1,
     TsInt8Grain grain,
@@ -625,34 +656,48 @@ static void dot_tile16_ptq3_sm(
 #endif
 
     for (uint32_t b = 0; b < nb; ++b) {
-        const int8_t *qb0 = q0 + (size_t)b * 128u;
-        const int8_t *qb1 = (M == 2u) ? (q1 + (size_t)b * 128u) : NULL;
         float sa0 = (grain == TS_INT8_GRAIN_PER_128) ? sc0[b] : sc0[0];
         float sa1 = (M == 2u) ? ((grain == TS_INT8_GRAIN_PER_128) ? sc1[b] : sc1[0]) : 0.0f;
 
-        /* Precompute 44 in-register 16-entry tables for this 128-K group ONCE, shared across planes! */
-        int8_t t0_lo[TS_PTQ3_SM_GROUPS_PER_128][16];
-        int8_t t0_hi[TS_PTQ3_SM_GROUPS_PER_128][16];
-        int16_t t0_i16[TS_PTQ3_SM_GROUPS_PER_128][16];
-        int8_t t1_lo[TS_PTQ3_SM_GROUPS_PER_128][16];
-        int8_t t1_hi[TS_PTQ3_SM_GROUPS_PER_128][16];
-        int16_t t1_i16[TS_PTQ3_SM_GROUPS_PER_128][16];
+        int8_t loc0_lo[TS_PTQ3_SM_GROUPS_PER_128][16];
+        int8_t loc0_hi[TS_PTQ3_SM_GROUPS_PER_128][16];
+        int8_t loc1_lo[TS_PTQ3_SM_GROUPS_PER_128][16];
+        int8_t loc1_hi[TS_PTQ3_SM_GROUPS_PER_128][16];
+        const int8_t *b0_lo;
+        const int8_t *b0_hi;
+        const int8_t *b1_lo = NULL;
+        const int8_t *b1_hi = NULL;
 
-        for (uint32_t sb = 0; sb < 4u; ++sb) {
-            uint32_t kbase = sb * 32u;
-            uint32_t gbase = sb * TS_PTQ3_SM_GROUPS_PER_32;
-            for (uint32_t g = 0; g < 10u; ++g) {
-                uint32_t k = kbase + g * 3u;
-                build_tbl16_3(qb0[k], qb0[k + 1u], qb0[k + 2u], t0_lo[gbase + g], t0_hi[gbase + g], t0_i16[gbase + g]);
+        if (tbl0 && tbl0->lo) {
+            size_t boff = (size_t)b * TS_PTQ3_SM_GROUPS_PER_128 * 16u;
+            b0_lo = tbl0->lo + boff;
+            b0_hi = tbl0->hi + boff;
+            if (M == 2u && tbl1 && tbl1->lo) {
+                b1_lo = tbl1->lo + boff;
+                b1_hi = tbl1->hi + boff;
+            }
+        } else {
+            const int8_t *qb0 = q0 + (size_t)b * 128u;
+            const int8_t *qb1 = (M == 2u) ? (q1 + (size_t)b * 128u) : NULL;
+            for (uint32_t sb = 0; sb < 4u; ++sb) {
+                uint32_t kbase = sb * 32u;
+                uint32_t gbase = sb * TS_PTQ3_SM_GROUPS_PER_32;
+                for (uint32_t g = 0; g < 10u; ++g) {
+                    uint32_t k = kbase + g * 3u;
+                    build_tbl16_3(qb0[k], qb0[k + 1u], qb0[k + 2u], loc0_lo[gbase + g], loc0_hi[gbase + g]);
+                    if (M == 2u) {
+                        build_tbl16_3(qb1[k], qb1[k + 1u], qb1[k + 2u], loc1_lo[gbase + g], loc1_hi[gbase + g]);
+                    }
+                }
+                build_tbl16_3(qb0[kbase + 30u], qb0[kbase + 31u], 0, loc0_lo[gbase + 10u], loc0_hi[gbase + 10u]);
                 if (M == 2u) {
-                    build_tbl16_3(qb1[k], qb1[k + 1u], qb1[k + 2u], t1_lo[gbase + g], t1_hi[gbase + g], t1_i16[gbase + g]);
+                    build_tbl16_3(qb1[kbase + 30u], qb1[kbase + 31u], 0, loc1_lo[gbase + 10u], loc1_hi[gbase + 10u]);
                 }
             }
-            /* Last 2 weights (30, 31, 0) */
-            build_tbl16_3(qb0[kbase + 30u], qb0[kbase + 31u], 0, t0_lo[gbase + 10u], t0_hi[gbase + 10u], t0_i16[gbase + 10u]);
-            if (M == 2u) {
-                build_tbl16_3(qb1[kbase + 30u], qb1[kbase + 31u], 0, t1_lo[gbase + 10u], t1_hi[gbase + 10u], t1_i16[gbase + 10u]);
-            }
+            b0_lo = &loc0_lo[0][0];
+            b0_hi = &loc0_hi[0][0];
+            b1_lo = &loc1_lo[0][0];
+            b1_hi = &loc1_hi[0][0];
         }
 
         for (uint32_t p = 0; p < planes; ++p) {
@@ -676,8 +721,8 @@ static void dot_tile16_ptq3_sm(
                     int16x8_t sg_lo = vmovl_s8(vget_low_s8(sgn8));
                     int16x8_t sg_hi = vmovl_s8(vget_high_s8(sgn8));
                     {
-                        uint8x16_t lo8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(t0_lo[g]), mag));
-                        uint8x16_t hi8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(t0_hi[g]), mag));
+                        uint8x16_t lo8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(b0_lo + g * 16u), mag));
+                        uint8x16_t hi8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(b0_hi + g * 16u), mag));
                         int16x8_t v0 = vreinterpretq_s16_u8(vzip1q_u8(lo8, hi8));
                         int16x8_t v1 = vreinterpretq_s16_u8(vzip2q_u8(lo8, hi8));
                         v0 = vsubq_s16(veorq_s16(v0, sg_lo), sg_lo);
@@ -686,8 +731,8 @@ static void dot_tile16_ptq3_sm(
                         a0_hi = vaddq_s16(a0_hi, v1);
                     }
                     if (M == 2u) {
-                        uint8x16_t lo8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(t1_lo[g]), mag));
-                        uint8x16_t hi8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(t1_hi[g]), mag));
+                        uint8x16_t lo8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(b1_lo + g * 16u), mag));
+                        uint8x16_t hi8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(b1_hi + g * 16u), mag));
                         int16x8_t v0 = vreinterpretq_s16_u8(vzip1q_u8(lo8, hi8));
                         int16x8_t v1 = vreinterpretq_s16_u8(vzip2q_u8(lo8, hi8));
                         v0 = vsubq_s16(veorq_s16(v0, sg_lo), sg_lo);
@@ -707,14 +752,18 @@ static void dot_tile16_ptq3_sm(
                 memset(s1_16, 0, sizeof(s1_16));
                 for (uint32_t g = 0; g < TS_PTQ3_SM_GROUPS_PER_128; ++g) {
                     const uint8_t *gp = pl + g * 16u;
+                    const int8_t *g0l = b0_lo + g * 16u;
+                    const int8_t *g0h = b0_hi + g * 16u;
+                    const int8_t *g1l = (M == 2u) ? (b1_lo + g * 16u) : NULL;
+                    const int8_t *g1h = (M == 2u) ? (b1_hi + g * 16u) : NULL;
                     for (uint32_t r = 0; r < valid_rows; ++r) {
                         uint8_t c = gp[r];
                         uint8_t m = c & 0x0fu;
-                        int16_t v0 = t0_i16[g][m];
+                        int16_t v0 = (int16_t)((uint16_t)(uint8_t)g0l[m] | ((uint16_t)(uint8_t)g0h[m] << 8u));
                         if (c & 0x80u) v0 = (int16_t)(-v0);
                         s0_16[r] = (int16_t)(s0_16[r] + v0);
                         if (M == 2u) {
-                            int16_t v1 = t1_i16[g][m];
+                            int16_t v1 = (int16_t)((uint16_t)(uint8_t)g1l[m] | ((uint16_t)(uint8_t)g1h[m] << 8u));
                             if (c & 0x80u) v1 = (int16_t)(-v1);
                             s1_16[r] = (int16_t)(s1_16[r] + v1);
                         }
@@ -741,8 +790,8 @@ static void dot_tile16_ptq3_sm(
                         int16x8_t sg_lo = vmovl_s8(vget_low_s8(sgn8));
                         int16x8_t sg_hi = vmovl_s8(vget_high_s8(sgn8));
                         {
-                            uint8x16_t lo8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(t0_lo[g]), mag));
-                            uint8x16_t hi8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(t0_hi[g]), mag));
+                            uint8x16_t lo8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(b0_lo + g * 16u), mag));
+                            uint8x16_t hi8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(b0_hi + g * 16u), mag));
                             int16x8_t v0 = vreinterpretq_s16_u8(vzip1q_u8(lo8, hi8));
                             int16x8_t v1 = vreinterpretq_s16_u8(vzip2q_u8(lo8, hi8));
                             v0 = vsubq_s16(veorq_s16(v0, sg_lo), sg_lo);
@@ -751,8 +800,8 @@ static void dot_tile16_ptq3_sm(
                             a0_hi = vaddq_s16(a0_hi, v1);
                         }
                         if (M == 2u) {
-                            uint8x16_t lo8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(t1_lo[g]), mag));
-                            uint8x16_t hi8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(t1_hi[g]), mag));
+                            uint8x16_t lo8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(b1_lo + g * 16u), mag));
+                            uint8x16_t hi8 = vreinterpretq_u8_s8(vqtbl1q_s8(vld1q_s8(b1_hi + g * 16u), mag));
                             int16x8_t v0 = vreinterpretq_s16_u8(vzip1q_u8(lo8, hi8));
                             int16x8_t v1 = vreinterpretq_s16_u8(vzip2q_u8(lo8, hi8));
                             v0 = vsubq_s16(veorq_s16(v0, sg_lo), sg_lo);
@@ -772,14 +821,18 @@ static void dot_tile16_ptq3_sm(
                     memset(s1_16, 0, sizeof(s1_16));
                     for (uint32_t g = gbase; g < gbase + TS_PTQ3_SM_GROUPS_PER_32; ++g) {
                         const uint8_t *gp = pl + g * 16u;
+                        const int8_t *g0l = b0_lo + g * 16u;
+                        const int8_t *g0h = b0_hi + g * 16u;
+                        const int8_t *g1l = (M == 2u) ? (b1_lo + g * 16u) : NULL;
+                        const int8_t *g1h = (M == 2u) ? (b1_hi + g * 16u) : NULL;
                         for (uint32_t r = 0; r < valid_rows; ++r) {
                             uint8_t c = gp[r];
                             uint8_t m = c & 0x0fu;
-                            int16_t v0 = t0_i16[g][m];
+                            int16_t v0 = (int16_t)((uint16_t)(uint8_t)g0l[m] | ((uint16_t)(uint8_t)g0h[m] << 8u));
                             if (c & 0x80u) v0 = (int16_t)(-v0);
                             s0_16[r] = (int16_t)(s0_16[r] + v0);
                             if (M == 2u) {
-                                int16_t v1 = t1_i16[g][m];
+                                int16_t v1 = (int16_t)((uint16_t)(uint8_t)g1l[m] | ((uint16_t)(uint8_t)g1h[m] << 8u));
                                 if (c & 0x80u) v1 = (int16_t)(-v1);
                                 s1_16[r] = (int16_t)(s1_16[r] + v1);
                             }

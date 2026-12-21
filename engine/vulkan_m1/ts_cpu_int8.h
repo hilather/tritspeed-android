@@ -45,10 +45,14 @@ typedef enum TsCpuInt8Layout {
 } TsCpuInt8Layout;
 
 typedef struct TsCpuInt8Prof {
-    uint64_t quant_ns;   /* rot_in + quant_in + rot_mid + quant_mid */
-    uint64_t sum_ns;     /* integer dot products (gate_up + down) */
-    uint64_t scale_ns;   /* per-group fp32 scale/acc + SiLU + bf16 store */
-    uint64_t experts;    /* expert invocations completed on CPU */
+    uint64_t quant_ns;    /* rot_in + quant_in + rot_mid + quant_mid */
+    uint64_t unpack_ns;   /* weight layout pack/cache-fill + per-expert LUT build */
+    uint64_t dot_ns;      /* integer dot products + scale/acc (gate_up + down) */
+    uint64_t sum_ns;      /* legacy alias: integer dot products (gate_up + down) */
+    uint64_t scale_ns;    /* per-group fp32 scale/acc + SiLU + bf16 store */
+    uint64_t experts;     /* expert invocations completed on CPU */
+    uint64_t pack_hits;   /* resident pre-packed slot cache hits (2bit/tbl16) */
+    uint64_t pack_misses; /* pre-packed slot cache fills (2bit/tbl16) */
 } TsCpuInt8Prof;
 
 /* Per-expert job description for batched multi-threaded CPU execution in stepPair (M=1..2). */
@@ -57,6 +61,7 @@ typedef struct TsCpuExpertJob {
     uint32_t planes;           /* 1 or 2 */
     uint32_t slot_t0;          /* output row index for token 0 (0..topk-1), or 0xFFFFFFFF if unused */
     uint32_t slot_t1;          /* output row index for token 1 (0..topk-1), or 0xFFFFFFFF if unused */
+    uint64_t slot_key;         /* unique nonzero resident expert key for pre-packed slot cache (0 = uncached) */
 } TsCpuExpertJob;
 
 /* Parse layout name ("direct", "2bit", "lut243", "zero_skip", "tbl16", "ptq3_sm"). Returns 0 on success. */
@@ -102,6 +107,19 @@ void ts_cpu_int8_destroy(TsCpuInt8Ctx *ctx);
 /* Explicitly toggle Priority 1 optimizations (default: read from TF_VK_CPU_INT8_OPT env, default 0). */
 void ts_cpu_int8_set_opt(TsCpuInt8Ctx *ctx, int opt_enabled);
 int ts_cpu_int8_get_opt(const TsCpuInt8Ctx *ctx);
+
+/* Enable or disable big-core thread pinning via sched_setaffinity (Linux/Android). */
+void ts_cpu_int8_set_pin(TsCpuInt8Ctx *ctx, int pin_enabled);
+int ts_cpu_int8_get_pin(const TsCpuInt8Ctx *ctx);
+
+/* Eagerly pre-pack a resident expert into the context's fixed-budget slot-pack cache (for 2bit / tbl16). */
+int ts_cpu_int8_prepack_slot(
+    TsCpuInt8Ctx *ctx,
+    uint64_t slot_key,
+    const uint8_t *record,
+    uint32_t planes,
+    TsCpuInt8Layout layout
+);
 
 /*
  * Run a single expert for M tokens (1 <= M <= 2) with chosen grain and layout -> y_f32[M x d_model].
