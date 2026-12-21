@@ -41,6 +41,7 @@ final class EngineSetup {
     static final String PREF_PACE_FIXED_TPS = "pace_fixed_tps";  // 4..30, default 8
     static final String PREF_COOL_MODE = "cool_mode";            // Item 8: one-tap Cool mode (10 tok/s + 400 ms read pace)
     static final int COOL_FIXED_TPS = 10;
+    static final int COOL_READ_PACE_MS = 400;
     static final String PREF_MAX_CTX = "max_ctx";                // 4096 (default), 8192, 16384, 32768
     static final String PREF_PROMPT_SPEEDS = "prompt_speed_samples";
 

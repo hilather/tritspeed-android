@@ -15,9 +15,11 @@ public final class PerfSettingsTest {
         if (!cond) throw new AssertionError(msg);
     }
 
-    public static void main(String[] args) {
+    public static void main(String[] args) throws Exception {
         testPerfStatsFormatting();
         testPaceController();
+        testCoolModeAndReadPace();
+        testLiveHeatAndReplyFooterPersistence();
         testCacheAndPinMath();
         System.out.println("PerfSettingsTest ok");
     }
@@ -221,5 +223,168 @@ public final class PerfSettingsTest {
                 "imported path keeps both vendor paths: " + imported);
         check(imported.indexOf(skel) < imported.indexOf(nativeLibraryDir),
                 "filesDir/npu precedes nativeLibraryDir: " + imported);
+    }
+
+    private static void testCoolModeAndReadPace() {
+        // EngineCaps.read_pace parsing
+        check(!EngineCaps.DEFAULT.readPace, "default readPace false");
+        check(EngineCaps.parse("{\"read_pace\":true}").readPace, "read_pace=true parsed");
+        check(!EngineCaps.parse("{\"vision\":true}").readPace, "missing read_pace defaults false");
+
+        // Cool mode with read_pace=true -> Fixed 10 tok/s + 400 ms read pace; still stops at CRITICAL
+        Pace.Controller cool = new Pace.Controller(Pace.MODE_COOL, 20, true, true);
+        Pace.Action aCool = cool.updateThermal(Pace.ThermalLevel.NONE, 0.2f);
+        check(aCool.targetTps == 10f && aCool.readPaceMs == 400 && !aCool.stopTooHot,
+                "cool mode: tps=" + aCool.targetTps + " rp=" + aCool.readPaceMs);
+        Pace.Action aCoolCrit = cool.updateThermal(Pace.ThermalLevel.CRITICAL, 1.0f);
+        check(aCoolCrit.stopTooHot, "cool mode must still pause at CRITICAL");
+
+        // Cool mode with read_pace=false -> Fixed 10 tok/s + 0 ms read pace
+        Pace.Controller coolNoRp = new Pace.Controller(Pace.MODE_COOL, 20, true, false);
+        Pace.Action aNoRp = coolNoRp.updateThermal(Pace.ThermalLevel.NONE, 0.2f);
+        check(aNoRp.targetTps == 10f && aNoRp.readPaceMs == 0, "cool mode without read_pace cap");
+
+        // Auto mode reading pace ramp (calibrated from S26 measurements + API 35 headroom thresholds)
+        Pace.Controller autoRp = new Pace.Controller(Pace.MODE_AUTO, 8, true, true);
+        autoRp.observeStats(new PerfStats.Snapshot(65, 6400, 0, 0, 0, 0, 0, 0, 0f, 0f, 0f, 0, 0));
+        check(autoRp.updateThermal(Pace.ThermalLevel.NONE, 0.40f).readPaceMs == 0, "NONE -> 0 ms");
+        Pace.Action aLight = autoRp.updateThermal(Pace.ThermalLevel.NONE, 0.72f);
+        check(aLight.targetTps == 0f && aLight.readPaceMs == Pace.AUTO_READ_PACE_LIGHT_MS, "headroom 0.72 -> LIGHT 150ms");
+        Pace.Action aMod = autoRp.updateThermal(Pace.ThermalLevel.LIGHT, 0.86f);
+        check(Math.abs(aMod.targetTps - 7.0f) < 0.05f && aMod.readPaceMs == Pace.AUTO_READ_PACE_MODERATE_MS,
+                "headroom 0.86 -> MODERATE 70% + 400ms");
+        Pace.Action aSev = autoRp.updateThermal(Pace.ThermalLevel.MODERATE, 0.93f);
+        check(Math.abs(aSev.targetTps - 5.0f) < 0.05f && aSev.readPaceMs == Pace.AUTO_READ_PACE_SEVERE_MS,
+                "headroom 0.93 -> SEVERE 50% + 800ms");
+
+        // Custom API 35 headroom thresholds override defaults cleanly (including SEVERE == 1.0f per API 35 contract)
+        Pace.Controller custom = new Pace.Controller(Pace.MODE_AUTO, 8, true, true, 0.60f, 0.75f, 1.0f);
+        check(custom.updateThermal(Pace.ThermalLevel.NONE, 0.62f).readPaceMs == Pace.AUTO_READ_PACE_LIGHT_MS,
+                "custom light threshold 0.60");
+        check(custom.updateThermal(Pace.ThermalLevel.NONE, 0.78f).readPaceMs == Pace.AUTO_READ_PACE_MODERATE_MS,
+                "custom moderate threshold 0.75");
+        check(custom.effectiveLevel() == Pace.ThermalLevel.MODERATE
+                && PerfStats.heatDotColor(custom.effectiveLevel()) == PerfStats.DOT_HOT,
+                "dot color reflects custom API 35 threshold");
+        check(custom.updateThermal(Pace.ThermalLevel.NONE, 1.0f).readPaceMs == Pace.AUTO_READ_PACE_SEVERE_MS,
+                "API 35 SEVERE == 1.0f threshold accepted");
+
+        // Mid-reply switch to Cool mode via setMode() updates both decode & read pace and enables CRITICAL stop
+        Pace.Controller mid = new Pace.Controller(Pace.MODE_OFF, 20, true, true);
+        check(mid.evaluate().targetTps == 0f && !mid.isCoolMode(), "starts in Off mode");
+        Pace.Action switched = mid.setMode(Pace.MODE_COOL);
+        check(mid.isCoolMode() && switched.targetTps == 10f && switched.readPaceMs == 400,
+                "mid-reply setMode(COOL): tps=" + switched.targetTps + " rp=" + switched.readPaceMs);
+        check(mid.updateThermal(Pace.ThermalLevel.CRITICAL, 1.0f).stopTooHot,
+                "switched-to-Cool controller pauses on CRITICAL");
+    }
+
+    private static void testLiveHeatAndReplyFooterPersistence() throws Exception {
+        // Colour dot mapping
+        check(PerfStats.heatDotColor(Pace.ThermalLevel.NONE, 0.30f) == PerfStats.DOT_COOL, "green dot");
+        check(PerfStats.heatDotColor(Pace.ThermalLevel.LIGHT, 0.50f) == PerfStats.DOT_WARM, "amber dot");
+        check(PerfStats.heatDotColor(Pace.ThermalLevel.NONE, 0.86f) == PerfStats.DOT_HOT, "orange dot via headroom");
+        check(PerfStats.heatDotColor(Pace.ThermalLevel.SEVERE, 0.95f) == PerfStats.DOT_CRITICAL, "red dot");
+
+        // Live heat line: battery temp, skin temp, reading progress, headroom fallback, and level fallback
+        PerfStats.Snapshot snap = new PerfStats.Snapshot(143, 10000, 0, 0, 0, 0, 0, 0, 0f, 0f, 0f, 0, 0);
+        String liveTemp = PerfStats.formatLiveHeatLine(snap, 38.5f, false, 0.55f, Pace.ThermalLevel.NONE, true);
+        check(liveTemp.contains("14.2 tok/s") && liveTemp.contains("38.5 °C") && liveTemp.contains("Cool"),
+                "live heat line: " + liveTemp);
+        String liveSkin = PerfStats.formatLiveHeatLine(snap, 39.8f, true, 0.60f, Pace.ThermalLevel.LIGHT, false);
+        check(liveSkin.contains("39.8 °C skin"), "skin temp label: " + liveSkin);
+        PerfStats.Snapshot readingSnap = new PerfStats.Snapshot(0, 0, 0, 0, 0, 0, 0, 0, 0f, 0f, 0f, 0, 0, 1024, 4096);
+        String liveReading = PerfStats.formatLiveHeatLine(readingSnap, null, false, Float.NaN, Pace.ThermalLevel.MODERATE, true);
+        check(liveReading.contains("reading 1024/4096") && liveReading.contains("moderate") && liveReading.contains("Cool"),
+                "reading progress + level fallback: " + liveReading);
+        String liveHr = PerfStats.formatLiveHeatLine(snap, null, false, 0.68f, Pace.ThermalLevel.LIGHT, false);
+        check(liveHr.contains("14.2 tok/s") && liveHr.contains("thermal 68%") && !liveHr.contains("°C"),
+                "headroom fallback: " + liveHr);
+
+        // End-of-reply summary footer: both read + write sides (NPU & GPU), reused prefix (< 32 new tokens), and legacy write-only
+        PerfStats.ReplyStats npuFull = new PerfStats.ReplyStats(4781, 64608, true, 812, 14.2, 41.2f);
+        String fNpu = PerfStats.formatReplyFooter(npuFull);
+        check("Read 4,781 tokens at 74 tok/s (NPU) · wrote 812 at 14.2 tok/s · peak 41 °C".equals(fNpu),
+                "NPU read+write footer: " + fNpu);
+        String stNpu = PerfStats.formatReplyStatus(npuFull);
+        check("read 74 tok/s (NPU) · wrote 14.2 tok/s".equals(stNpu), "NPU status line: " + stNpu);
+
+        PerfStats.ReplyStats gpuFull = new PerfStats.ReplyStats(1024, 46545, false, 1234, 14.2, null);
+        String fGpu = PerfStats.formatReplyFooter(gpuFull);
+        check("Read 1,024 tokens at 22 tok/s (GPU) · wrote 1,234 at 14.2 tok/s".equals(fGpu),
+                "GPU read+write footer: " + fGpu);
+        check("read 22 tok/s (GPU) · wrote 14.2 tok/s".equals(PerfStats.formatReplyStatus(gpuFull)),
+                "GPU status line: " + PerfStats.formatReplyStatus(gpuFull));
+
+        // Exact 32-token boundary includes read part; 31 tokens omits read part and says "reused"
+        PerfStats.ReplyStats at32 = new PerfStats.ReplyStats(32, 500, false, 100, 12.0, null);
+        check("Read 32 tokens at 64 tok/s (GPU) · wrote 100 at 12.0 tok/s".equals(PerfStats.formatReplyFooter(at32)),
+                "32-token boundary footer: " + PerfStats.formatReplyFooter(at32));
+        PerfStats.ReplyStats under32 = new PerfStats.ReplyStats(31, 400, true, 100, 12.0, null);
+        check("Wrote 100 tokens at 12.0 tok/s · reused".equals(PerfStats.formatReplyFooter(under32)),
+                "31-token reused footer: " + PerfStats.formatReplyFooter(under32));
+        check("reused · wrote 12.0 tok/s".equals(PerfStats.formatReplyStatus(under32)),
+                "reused status line: " + PerfStats.formatReplyStatus(under32));
+
+        PerfStats.ReplyStats reusedWithPeak = new PerfStats.ReplyStats(0, 0, false, 812, 14.2, 41.2f);
+        String fReusedPeak = PerfStats.formatReplyFooter(reusedWithPeak);
+        check("Wrote 812 tokens at 14.2 tok/s · reused · peak 41 °C".equals(fReusedPeak),
+                "reused footer with peak: " + fReusedPeak);
+        PerfStats.ReplyStats reusedSingle = new PerfStats.ReplyStats(5, 80, true, 1, 0.0, 38.0f);
+        check("Wrote 1 token · reused · peak 38 °C".equals(PerfStats.formatReplyFooter(reusedSingle)),
+                "singular reused footer: " + PerfStats.formatReplyFooter(reusedSingle));
+        check("reused · wrote 1 tok".equals(PerfStats.formatReplyStatus(reusedSingle)),
+                "singular reused status: " + PerfStats.formatReplyStatus(reusedSingle));
+
+        // Legacy write-only overload (no prefill info -> neither read part nor "reused")
+        String f1 = PerfStats.formatReplyFooter(812, 14.2, 41.2f);
+        check("Wrote 812 tokens at 14.2 tok/s · peak 41 °C".equals(f1), "footer with peak: " + f1);
+        String fSingular = PerfStats.formatReplyFooter(1, 0.0, 38.0f);
+        check("Wrote 1 token · peak 38 °C".equals(fSingular), "singular footer: " + fSingular);
+        String f2 = PerfStats.formatReplyFooter(50, 12.0, null);
+        check("Wrote 50 tokens at 12.0 tok/s".equals(f2), "footer without peak: " + f2);
+        check("".equals(PerfStats.formatReplyFooter(0, 0.0, 40f)), "0 tokens -> empty footer");
+        check("wrote 14.2 tok/s".equals(PerfStats.formatReplyStatus(new PerfStats.ReplyStats(-1, 0, false, 812, 14.2, null))),
+                "unknown-prefill status line");
+
+        // ChatStore round-trip persistence of structured read+write metrics ("perf") and legacy "footer"
+        java.io.File dir = java.nio.file.Files.createTempDirectory("tf-heat-footer").toFile();
+        try {
+            String id = ChatStore.newId();
+            org.json.JSONArray bubbles = new org.json.JSONArray()
+                    .put(new org.json.JSONObject().put("role", "user").put("text", "Hi"))
+                    .put(new org.json.JSONObject().put("role", "assistant").put("text", "First")
+                            .put("perf", npuFull.toJson()))
+                    .put(new org.json.JSONObject().put("role", "assistant").put("text", "Second")
+                            .put("perf", reusedWithPeak.toJson()))
+                    .put(new org.json.JSONObject().put("role", "assistant").put("text", "Legacy")
+                            .put("footer", f1));
+            ChatStore.save(dir, id, new org.json.JSONArray(), bubbles, false, null, "off");
+            org.json.JSONObject loaded = ChatStore.load(dir, id);
+            check(loaded != null, "loaded chat non-null");
+            org.json.JSONObject b1 = loaded.getJSONArray("bubbles").getJSONObject(1);
+            org.json.JSONObject b1Perf = b1.optJSONObject("perf");
+            check(b1Perf != null && b1Perf.optInt("prefillTokens") == 4781
+                    && b1Perf.optInt("prefillMs") == 64608 && b1Perf.optBoolean("prefillNpu")
+                    && b1Perf.optInt("generatedTokens") == 812,
+                    "read+write metrics persisted in perf JSON: " + b1Perf);
+            check(fNpu.equals(PerfStats.bubbleFooter(b1)),
+                    "reloaded NPU footer reconstructed from perf JSON: " + PerfStats.bubbleFooter(b1));
+            org.json.JSONObject b2 = loaded.getJSONArray("bubbles").getJSONObject(2);
+            check(fReusedPeak.equals(PerfStats.bubbleFooter(b2)),
+                    "reloaded reused footer reconstructed from perf JSON: " + PerfStats.bubbleFooter(b2));
+            org.json.JSONObject b3 = loaded.getJSONArray("bubbles").getJSONObject(3);
+            check(f1.equals(PerfStats.bubbleFooter(b3)),
+                    "legacy footer fallback preserved: " + PerfStats.bubbleFooter(b3));
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void deleteRecursively(java.io.File f) {
+        if (f == null || !f.exists()) return;
+        java.io.File[] kids = f.listFiles();
+        if (kids != null) for (java.io.File k : kids) deleteRecursively(k);
+        f.delete();
     }
 }

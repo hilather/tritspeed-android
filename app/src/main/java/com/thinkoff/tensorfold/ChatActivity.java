@@ -568,6 +568,8 @@ public final class ChatActivity extends Activity {
     private final java.util.concurrent.atomic.AtomicInteger stateClearGen = new java.util.concurrent.atomic.AtomicInteger(0);
     private volatile PerfStats.Snapshot lastPerfStats = PerfStats.Snapshot.EMPTY;
     private volatile Pace.Monitor activePaceMonitor;
+    private volatile AssistantBubble activeReplyBubble;
+    private TextView coolModeBtn;
     private volatile boolean stoppedTooHot = false;
     private volatile java.util.concurrent.CountDownLatch activeConfirmLatch;
 
@@ -581,6 +583,7 @@ public final class ChatActivity extends Activity {
             if (pm != null) pm.observeStats(snap);
             checkDeferredStateLoadStatusOnUi();
             updateSpeedReadout(snap);
+            updateLiveHeatReadout(activeReplyBubble, snap, pm);
             uiHandler.postDelayed(this, 1000);
         }
     };
@@ -1174,6 +1177,7 @@ public final class ChatActivity extends Activity {
         title.setTypeface(null, Typeface.BOLD);
         title.setTextColor(Color.WHITE);
         title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
         titleCol.addView(title);
 
         LinearLayout subRow = new LinearLayout(this);
@@ -1189,12 +1193,13 @@ public final class ChatActivity extends Activity {
         sub.setTextSize(10.5f);
         sub.setTextColor(TEXT_MUTED);
         sub.setSingleLine(true);
+        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
         subRow.addView(sub);
 
         titleCol.addView(subRow);
         bar.addView(titleCol, centerLp);
 
-        // Right: Hands-free toggle + Canvas split toggle + Settings
+        // Right: Hands-free toggle + Canvas split toggle + Settings (Cool toggle lives in the status strip)
         handsFreeBtn = new TextView(this);
         handsFreeBtn.setText("Hands-free");
         handsFreeBtn.setTextSize(11.5f);
@@ -1214,7 +1219,6 @@ public final class ChatActivity extends Activity {
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         hfLp.setMarginEnd(dp(6));
         bar.addView(handsFreeBtn, hfLp);
-
         canvasToggleBtn = new TextView(this);
         canvasToggleBtn.setText("Canvas");
         canvasToggleBtn.setTextSize(12);
@@ -1279,6 +1283,18 @@ public final class ChatActivity extends Activity {
         statusText.setMaxLines(2);
         row.addView(statusText, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        // Item 8: One-tap Cool mode switch in the chat header strip (shows visible "❄ Cool" chip while on)
+        coolModeBtn = new TextView(this);
+        coolModeBtn.setTextSize(11f);
+        coolModeBtn.setTypeface(null, Typeface.BOLD);
+        coolModeBtn.setPadding(dp(9), dp(4), dp(9), dp(4));
+        coolModeBtn.setOnClickListener(v -> toggleCoolMode());
+        LinearLayout.LayoutParams coolLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        coolLp.setMarginStart(dp(8));
+        row.addView(coolModeBtn, coolLp);
+        updateCoolModeButton();
 
         wrapper.addView(row, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -2427,6 +2443,80 @@ public final class ChatActivity extends Activity {
         }
     }
 
+    private void toggleCoolMode() {
+        boolean next = !EngineSetup.coolMode(this);
+        EngineSetup.setCoolMode(this, next);
+        updateCoolModeButton();
+        // If turning Cool on mid-reply, switch the live Pace.Monitor atomically (no poller race).
+        Pace.Monitor pm = activePaceMonitor;
+        if (next && pm != null) {
+            pm.switchToCoolMode();
+        }
+        updateLiveHeatReadout(activeReplyBubble, lastPerfStats, pm);
+        Toast.makeText(this, next
+                ? "Cool mode on · 10 tok/s & paced reading"
+                : "Cool mode off · full speed restored on next reply", Toast.LENGTH_SHORT).show();
+    }
+
+    private void updateCoolModeButton() {
+        if (coolModeBtn == null) return;
+        boolean on = EngineSetup.coolMode(this);
+        if (on) {
+            coolModeBtn.setText("❄ Cool");
+            coolModeBtn.setTextColor(0xFF0A1A14);
+            coolModeBtn.setBackground(rounded(0xFF4ADE80, 14, 0x88FFFFFF, 1));
+        } else {
+            coolModeBtn.setText("Cool");
+            coolModeBtn.setTextColor(TEXT_MUTED);
+            coolModeBtn.setBackground(rounded(SURFACE, 14, BORDER, 1));
+        }
+    }
+
+    private void updateLiveHeatReadout(AssistantBubble bubble, PerfStats.Snapshot snap, Pace.Monitor pm) {
+        if (bubble == null) return;
+        boolean coolActive = (pm != null && pm.isCoolMode()) || EngineSetup.coolMode(this);
+        boolean show = coolActive || EngineSetup.showSpeedDetails(this);
+        if (!show) {
+            bubble.heatRow.setVisibility(View.GONE);
+            return;
+        }
+        Pace.ThermalReading r = pm != null ? pm.latestReading() : Pace.readThermal(this);
+        Pace.ThermalLevel effLevel = pm != null ? pm.effectiveLevel() : r.level;
+        String line = PerfStats.formatLiveHeatLine(snap, r.tempC, r.isSkinTemp, r.headroom, effLevel, coolActive);
+        if (line.isEmpty()) {
+            bubble.heatRow.setVisibility(View.GONE);
+            return;
+        }
+        int dotColor = pm != null ? PerfStats.heatDotColor(effLevel) : PerfStats.heatDotColor(r.level, r.headroom);
+        bubble.heatDot.setBackground(circle(dotColor, 0, 0));
+        bubble.heatText.setText(line);
+        bubble.heatRow.setVisibility(View.VISIBLE);
+    }
+
+    /** Captures structured read + write reply metrics, guarding against stale TfStats on 0-token aborts. */
+    private PerfStats.ReplyStats buildReplyStats(PerfStats.Snapshot snap, int streamedCount, long firstTokNs,
+                                                 double fallbackTps, Float peakTemp) {
+        if (streamedCount <= 0 && firstTokNs == 0L) return null;
+        int totalGen = (snap != null && snap.generated > 0 && firstTokNs != 0L) ? snap.generated : streamedCount;
+        if (totalGen <= 0) return null;
+        double finalDecodeTps = (snap != null && snap.decodeTps() > 0.0 && firstTokNs != 0L) ? snap.decodeTps() : fallbackTps;
+        boolean hasEngineSnap = snap != null && firstTokNs != 0L
+                && (snap.generated > 0 || snap.promptTokensTotal > 0 || snap.prefillTokens > 0);
+        int prefillTokens = hasEngineSnap ? Math.max(0, snap.prefillTokens) : -1;
+        int prefillMs = hasEngineSnap ? Math.max(0, snap.prefillMs) : 0;
+        boolean prefillNpu = hasEngineSnap && snap.prefillNpu;
+        return new PerfStats.ReplyStats(prefillTokens, prefillMs, prefillNpu, totalGen, finalDecodeTps, peakTemp);
+    }
+
+    /** Updates the header status line at end of reply with both read and write speeds. */
+    private void setReplyFinishedStatus(PerfStats.ReplyStats stats) {
+        if (stoppedTooHot) {
+            setStatus(Pace.PAUSED_TOO_HOT, DOT_ERROR, false);
+            return;
+        }
+        String status = PerfStats.formatReplyStatus(stats);
+        setStatus(status.isEmpty() ? readyStatusText() : status, DOT_READY, false);
+    }
     private static final class AssistantBubble {
         final String speakId;
         final TextView body;
@@ -2438,12 +2528,17 @@ public final class ChatActivity extends Activity {
         final TextView thinkBody;
         final LinearLayout stepsBox;
         final LinearLayout sourcesBox;
+        final LinearLayout heatRow;
+        final View heatDot;
+        final TextView heatText;
+        final TextView footerView;
         boolean thinkExpanded;
         String speakText = "";
 
         AssistantBubble(String speakId, TextView body, LinearLayout richBody, ProgressBar spinner, TextView speakBtn,
                         LinearLayout thinkBox, TextView thinkHeader, TextView thinkBody,
-                        LinearLayout stepsBox, LinearLayout sourcesBox) {
+                        LinearLayout stepsBox, LinearLayout sourcesBox,
+                        LinearLayout heatRow, View heatDot, TextView heatText, TextView footerView) {
             this.speakId = speakId;
             this.body = body;
             this.richBody = richBody;
@@ -2454,6 +2549,19 @@ public final class ChatActivity extends Activity {
             this.thinkBody = thinkBody;
             this.stepsBox = stepsBox;
             this.sourcesBox = sourcesBox;
+            this.heatRow = heatRow;
+            this.heatDot = heatDot;
+            this.heatText = heatText;
+            this.footerView = footerView;
+        }
+
+        void setFooter(String footer) {
+            if (footer == null || footer.trim().isEmpty()) {
+                footerView.setVisibility(View.GONE);
+                return;
+            }
+            footerView.setText(footer.trim());
+            footerView.setVisibility(View.VISIBLE);
         }
 
         void showPlainBody() {
@@ -2610,6 +2718,37 @@ public final class ChatActivity extends Activity {
         sbLp.topMargin = dp(8);
         card.addView(sourcesBox, sbLp);
 
+        // Item 8: Live heat readout row (colour dot + tok/s + skin/battery temp or thermal headroom %)
+        LinearLayout heatRow = new LinearLayout(this);
+        heatRow.setOrientation(LinearLayout.HORIZONTAL);
+        heatRow.setGravity(Gravity.CENTER_VERTICAL);
+        heatRow.setVisibility(View.GONE);
+        View heatDot = new View(this);
+        heatDot.setBackground(circle(PerfStats.DOT_COOL, 0, 0));
+        LinearLayout.LayoutParams hdLp = new LinearLayout.LayoutParams(dp(7), dp(7));
+        hdLp.setMarginEnd(dp(6));
+        heatRow.addView(heatDot, hdLp);
+        TextView heatText = new TextView(this);
+        heatText.setTextSize(10.5f);
+        heatText.setTypeface(Typeface.MONOSPACE);
+        heatText.setTextColor(TEXT_MUTED);
+        heatRow.addView(heatText);
+        LinearLayout.LayoutParams hrLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hrLp.topMargin = dp(6);
+        card.addView(heatRow, hrLp);
+
+        // Item 8: Saved end-of-reply summary footer ("Wrote 812 tokens at 14.2 tok/s · peak 41 °C")
+        TextView footerView = new TextView(this);
+        footerView.setTextSize(10.5f);
+        footerView.setTypeface(Typeface.MONOSPACE);
+        footerView.setTextColor(TEXT_DIM);
+        footerView.setVisibility(View.GONE);
+        LinearLayout.LayoutParams fvLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        fvLp.topMargin = dp(6);
+        card.addView(footerView, fvLp);
+
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         cardLp.rightMargin = dp(24);
@@ -2623,7 +2762,8 @@ public final class ChatActivity extends Activity {
 
         final String speakId = "msg-" + (++nextBubbleSpeakId);
         AssistantBubble bubble = new AssistantBubble(speakId, body, richBody, spinner, speakBtn,
-                thinkBox, thinkHeader, thinkBody, stepsBox, sourcesBox);
+                thinkBox, thinkHeader, thinkBody, stepsBox, sourcesBox,
+                heatRow, heatDot, heatText, footerView);
         speakableBubbles.put(speakId, bubble);
         speakBtn.setOnClickListener(v -> {
             if (busy) return;
@@ -2752,10 +2892,11 @@ public final class ChatActivity extends Activity {
         answerRenderer.render(reply.richBody, text, sources, finished);
     }
 
-    /** A finished reply drawn the way generate() leaves it: no spinner, rendered answer, thinking box, steps & verified sources. */
+    /** A finished reply drawn the way generate() leaves it: no spinner, rendered answer, thinking box, steps, sources & footer. */
     private void addFinishedAssistantBubble(String text, String thinking, int thinkTokens,
                                             java.util.List<AgentTools.Step> steps,
-                                            java.util.List<WebSecurity.Source> sources) {
+                                            java.util.List<WebSecurity.Source> sources,
+                                            String footer) {
         AssistantBubble reply = addAssistantBubble();
         reply.spinner.setVisibility(View.GONE);
         reply.setThinking(thinking, thinkTokens);
@@ -2768,6 +2909,7 @@ public final class ChatActivity extends Activity {
             reply.setSpeakableText(text);
         }
         renderSources(reply, sources);
+        reply.setFooter(footer);
     }
 
     /** Saves the chat when no reply is streaming; a reply cut short by a kill is simply not kept. */
@@ -2813,7 +2955,8 @@ public final class ChatActivity extends Activity {
                 int tTok = b.optInt("thinkTokens", think.isEmpty() ? 0 : ChatContext.tokens(think));
                 java.util.List<AgentTools.Step> steps = ChatStore.bubbleSteps(b);
                 java.util.List<WebSecurity.Source> srcs = ChatStore.bubbleSources(b);
-                addFinishedAssistantBubble(b.optString("text"), think, tTok, steps, srcs);
+                String footer = PerfStats.bubbleFooter(b);
+                addFinishedAssistantBubble(b.optString("text"), think, tTok, steps, srcs, footer);
             }
         }
         if (saved.has("canvasHtml")) loadCanvasHtml(saved.optString("canvasHtml"));
@@ -4606,6 +4749,8 @@ public final class ChatActivity extends Activity {
         uiHandler.postDelayed(elapsedTicker, 300);
 
         worker.execute(() -> {
+            final Float[] replyPeakTemp = {null};
+            final PerfStats.Snapshot[] replyFinalSnap = {PerfStats.Snapshot.EMPTY};
             try {
                 if (depth == 0) {
                     Boolean gpuOk = gpuSelfCheck(modelPath);
@@ -4622,16 +4767,21 @@ public final class ChatActivity extends Activity {
                     }
                 }
                 stoppedTooHot = false;
-                boolean coolOn = EngineSetup.coolMode(ChatActivity.this);
+                final boolean coolOn = EngineSetup.coolMode(ChatActivity.this);
+                final String effectivePaceMode = coolOn ? Pace.MODE_COOL : EngineSetup.paceMode(ChatActivity.this);
+                final boolean canReadPace = currentCaps().readPace;
                 Pace.Monitor paceMon = new Pace.Monitor(ChatActivity.this,
-                        coolOn ? Pace.MODE_FIXED : EngineSetup.paceMode(ChatActivity.this),
-                        coolOn ? EngineSetup.COOL_FIXED_TPS : EngineSetup.paceFixedTps(ChatActivity.this),
+                        effectivePaceMode,
+                        EngineSetup.paceFixedTps(ChatActivity.this),
+                        canReadPace,
                         () -> {
                             stoppedTooHot = true;
                             setStatus(Pace.PAUSED_TOO_HOT, DOT_ERROR, false);
                         });
                 activePaceMonitor = paceMon;
+                activeReplyBubble = reply;
                 paceMon.start();
+                onUi(() -> updateLiveHeatReadout(reply, PerfStats.Snapshot.EMPTY, paceMon));
                 uiHandler.removeCallbacks(speedTicker);
                 uiHandler.postDelayed(speedTicker, 1000);
                 try {
@@ -4723,7 +4873,11 @@ public final class ChatActivity extends Activity {
                     }));
                 } finally {
                     uiHandler.removeCallbacks(speedTicker);
+                    // Sync stoppedTooHot synchronously on worker before stop() so tool-parse below sees it immediately.
+                    if (paceMon.wasStoppedForHeat()) stoppedTooHot = true;
                     paceMon.stop();
+                    // Read peakTempC AFTER stop() so the final end-of-reply sample is included.
+                    replyPeakTemp[0] = paceMon.peakTempC();
                     activePaceMonitor = null;
                     // Check outcome of any deferred state load after this first reply (handles replies shorter than 1 s too).
                     final String deferredId = pendingDeferredStateChatId;
@@ -4743,13 +4897,18 @@ public final class ChatActivity extends Activity {
                         }
                     }
                     PerfStats.Snapshot finalSnap = EngineBridge.readStats();
+                    replyFinalSnap[0] = finalSnap;
                     lastPerfStats = finalSnap;
                     int snapTotal = Math.max(finalSnap.prefillTokens, finalSnap.promptTokensTotal);
                     lastTurnTotalPromptTokens = Math.max(lastTurnTotalPromptTokens, Math.max(turnSentTokens, snapTotal));
                     if (finalSnap.prefillTokens >= 32 && finalSnap.prefillTps() > 0.0) {
                         EngineSetup.recordPromptSpeed(ChatActivity.this, finalSnap.prefillTps());
                     }
-                    onUi(() -> updateSpeedReadout(finalSnap));
+                    onUi(() -> {
+                        updateSpeedReadout(finalSnap);
+                        reply.heatRow.setVisibility(View.GONE);
+                        if (activeReplyBubble == reply) activeReplyBubble = null;
+                    });
                 }
 
                 success[0] = true;
@@ -4793,11 +4952,20 @@ public final class ChatActivity extends Activity {
                     reply.body.setTextColor(TEXT_MUTED);
                     reply.body.setTypeface(null, Typeface.ITALIC);
                     reply.body.setText(fallbackReply);
+                    double thinkSecs = firstTokenNano == 0 ? 0 : (System.nanoTime() - firstTokenNano) / 1e9;
+                    double thinkTps = thinkSecs > 0 ? Math.max(0, count[0] - 1) / thinkSecs : 0;
+                    PerfStats.ReplyStats thinkStats = buildReplyStats(replyFinalSnap[0], count[0], firstTokenNano, thinkTps, replyPeakTemp[0]);
+                    setReplyFinishedStatus(thinkStats);
+                    String thinkFooter = PerfStats.formatReplyFooter(thinkStats);
+                    reply.setFooter(thinkFooter);
                     try {
                         JSONObject b = new JSONObject().put("role", "assistant").put("text", fallbackReply);
                         if (!thinkingText.isEmpty()) b.put("thinking", thinkingText).put("thinkTokens", thinkTokens);
                         if (!thinkSteps.isEmpty()) b.put("steps", AgentTools.Step.listToJson(thinkSteps));
                         if (!thinkSrcs.isEmpty()) b.put("sources", WebSecurity.TurnGuard.sourcesToJson(thinkSrcs));
+                        JSONObject thinkPerf = thinkStats != null ? thinkStats.toJson() : null;
+                        if (thinkPerf != null) b.put("perf", thinkPerf);
+                        if (!thinkFooter.isEmpty()) b.put("footer", thinkFooter);
                         bubbles.put(b);
                     } catch (JSONException ignored) {}
                     failedTurns = 0;
@@ -4897,11 +5065,21 @@ public final class ChatActivity extends Activity {
                         if (!doFollowUp) reply.setSpeakableText(display);
                     }
                     if (!stepSources.isEmpty()) renderSources(reply, stepSources);
+                    double stepSecs = firstTokenNano == 0 ? 0 : (System.nanoTime() - firstTokenNano) / 1e9;
+                    double stepTps = stepSecs > 0 ? Math.max(0, count[0] - 1) / stepSecs : 0;
+                    PerfStats.ReplyStats toolStats = doFollowUp ? null
+                            : buildReplyStats(replyFinalSnap[0], count[0], firstTokenNano, stepTps, replyPeakTemp[0]);
+                    if (!doFollowUp) setReplyFinishedStatus(toolStats);
+                    String toolFooter = doFollowUp ? "" : PerfStats.formatReplyFooter(toolStats);
+                    reply.setFooter(toolFooter);
                     try {
                         JSONObject b = new JSONObject().put("role", "assistant").put("text", display);
                         if (!thinkingText.isEmpty()) b.put("thinking", thinkingText).put("thinkTokens", thinkTokens);
                         if (!bubbleSteps.isEmpty()) b.put("steps", AgentTools.Step.listToJson(bubbleSteps));
                         if (!stepSources.isEmpty()) b.put("sources", WebSecurity.TurnGuard.sourcesToJson(stepSources));
+                        JSONObject toolPerf = toolStats != null ? toolStats.toJson() : null;
+                        if (toolPerf != null) b.put("perf", toolPerf);
+                        if (!toolFooter.isEmpty()) b.put("footer", toolFooter);
                         bubbles.put(b);
                     } catch (JSONException ignored) {}
                     failedTurns = 0;
@@ -4921,12 +5099,8 @@ public final class ChatActivity extends Activity {
                 reply.spinner.setVisibility(View.GONE);
                 double secs = firstTokenNano == 0 ? 0 : (System.nanoTime() - firstTokenNano) / 1e9;
                 double tps = secs > 0 ? Math.max(0, count[0] - 1) / secs : 0;
-                if (stoppedTooHot) {
-                    setStatus(Pace.PAUSED_TOO_HOT, DOT_ERROR, false);
-                } else {
-                    setStatus(String.format("%d tokens · %.2f tok/s decode · PSS %d MB",
-                            count[0], tps, Debug.getPss() / 1024), DOT_READY, false);
-                }
+                PerfStats.ReplyStats replyStats = buildReplyStats(replyFinalSnap[0], count[0], firstTokenNano, tps, replyPeakTemp[0]);
+                setReplyFinishedStatus(replyStats);
 
                 if (ts.hasThink) reply.setThinking(thinkingText, thinkTokens);
                 String display = tools ? AgentTools.visible(answerOnly) : answerOnly;
@@ -4957,6 +5131,8 @@ public final class ChatActivity extends Activity {
                 renderAssistantAnswer(reply, display, finalSrcs, true);
                 if (!nudgeFollowUp) reply.setSpeakableText(display);
                 renderSources(reply, finalSrcs);
+                String replyFooter = nudgeFollowUp ? "" : PerfStats.formatReplyFooter(replyStats);
+                reply.setFooter(replyFooter);
 
                 if (canvasMode && !turnGuard.isTainted()) {
                     String html = extractHtml(answerOnly);
@@ -4972,6 +5148,9 @@ public final class ChatActivity extends Activity {
                     if (!thinkingText.isEmpty()) b.put("thinking", thinkingText).put("thinkTokens", thinkTokens);
                     if (!finalSteps.isEmpty()) b.put("steps", AgentTools.Step.listToJson(finalSteps));
                     if (!finalSrcs.isEmpty()) b.put("sources", WebSecurity.TurnGuard.sourcesToJson(finalSrcs));
+                    JSONObject replyPerf = (!nudgeFollowUp && replyStats != null) ? replyStats.toJson() : null;
+                    if (replyPerf != null) b.put("perf", replyPerf);
+                    if (!replyFooter.isEmpty()) b.put("footer", replyFooter);
                     bubbles.put(b);
                 } catch (JSONException ignored) {}
                 failedTurns = 0;

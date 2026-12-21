@@ -155,6 +155,17 @@ final class EngineBridge {
         if (loaded) setPaceNative(Float.isFinite(tps) && tps > 0f ? tps : 0f);
     }
 
+    /**
+     * Sets the mid-run prompt-reading pause between chunks in milliseconds (0 = uncapped, Item 8).
+     * Resolved via dlsym against {@code tf_vk_chat_set_read_pace}; no-op if absent on older engines.
+     */
+    static void setReadPace(int msBetweenChunks) {
+        if (!loaded) return;
+        try {
+            setReadPaceNative(Math.max(0, msBetweenChunks));
+        } catch (UnsatisfiedLinkError ignored) {}
+    }
+
     /** Reads the live per-reply engine stats snapshot (safe to poll every 1 s during generation). */
     static PerfStats.Snapshot readStats() {
         if (!loaded) return PerfStats.Snapshot.EMPTY;
@@ -250,6 +261,7 @@ final class EngineBridge {
     private static native void stopNative();
     private static native void resetNative();
     private static native void setPaceNative(float tps);
+    private static native void setReadPaceNative(int msBetweenChunks);
     private static native long[] statsNative();
     private static native byte[] capsNative(String model);
     private static native long countTokensNative(String model, byte[] messages);
