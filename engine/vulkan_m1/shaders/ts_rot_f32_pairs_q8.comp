@@ -1,0 +1,4 @@
+#version 450
+#define USE_PAIRS
+#include "common.glsl"
+#include "ts_rot_q8_body.glsl"

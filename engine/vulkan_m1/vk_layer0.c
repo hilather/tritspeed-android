@@ -59,7 +59,15 @@ static int l0_pipe_requires_idot4x8(uint32_t pipe_id) {
     return pipe_id == VK_PIPE_TS_GATE_UP_IDOT_M2 ||
            pipe_id == VK_PIPE_TS_DOWN_IDOT_M2 ||
            pipe_id == VK_PIPE_TS_GATE_UP_IDOT_MB ||
-           pipe_id == VK_PIPE_TS_DOWN_IDOT_MB;
+           pipe_id == VK_PIPE_TS_DOWN_IDOT_MB ||
+           pipe_id == VK_PIPE_TS_GATE_UP_IDOT_V2_M2 ||
+           pipe_id == VK_PIPE_TS_DOWN_IDOT_V2_M2 ||
+           pipe_id == VK_PIPE_TS_GATE_UP_IDOT_V2_MB ||
+           pipe_id == VK_PIPE_TS_DOWN_IDOT_V2_MB;
+}
+
+static int l0_pipe_is_lazy(uint32_t pipe_id) {
+    return pipe_id >= VK_PIPE_TS_ROT_BF16_Q8 && pipe_id <= VK_PIPE_TS_DOWN_IDOT_V2_MB;
 }
 
 static void *l0_pipe_worker(void *arg) {
@@ -101,8 +109,12 @@ typedef struct {
     VkDescriptorSetLayout dsl;
     VkPipelineLayout pl;
     VkPipeline pipe;
+    const uint32_t *spv_words;
+    size_t spv_bytes;
     uint32_t bindings;
     uint32_t pc_bytes;
+    uint32_t spec_u32;
+    uint8_t has_spec_u32;
 } VkPipe;
 
 typedef struct {
@@ -120,6 +132,7 @@ typedef struct {
     VkFence fence;
     VkQueryPool qpool;
     float ts_period;
+    VkPipelineCache pipe_cache;
     VkDescriptorPool desc_pool;
     VkPipe pipes[MAX_PIPES];
     uint32_t pipe_count;
@@ -138,6 +151,62 @@ typedef struct {
 int tf_vk_l0_has_idot4x8(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     return c ? c->has_idot4x8 : 0;
+}
+
+static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
+    if (!c || pipe_id >= c->pipe_count) return -1;
+    VkPipe *p = &c->pipes[pipe_id];
+    if (p->pipe != VK_NULL_HANDLE) return 0;
+    if (!p->spv_words || p->spv_bytes == 0) return -1;
+    if (!c->has_idot4x8 && l0_pipe_requires_idot4x8(pipe_id)) return -1;
+    VkShaderModuleCreateInfo smci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = p->spv_bytes,
+        .pCode = p->spv_words,
+    };
+    VkShaderModule mod = VK_NULL_HANDLE;
+    if (vkCreateShaderModule(c->device, &smci, NULL, &mod) != VK_SUCCESS) return -1;
+    VkSpecializationMapEntry map_entry = {
+        .constantID = 0,
+        .offset = 0,
+        .size = sizeof(uint32_t),
+    };
+    uint32_t spec_val = p->spec_u32;
+    VkSpecializationInfo spec_info = {
+        .mapEntryCount = 1,
+        .pMapEntries = &map_entry,
+        .dataSize = sizeof(uint32_t),
+        .pData = &spec_val,
+    };
+    VkComputePipelineCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = mod,
+            .pName = "main",
+            .pSpecializationInfo = p->has_spec_u32 ? &spec_info : NULL,
+        },
+        .layout = p->pl,
+    };
+    VkResult r = vkCreateComputePipelines(c->device, c->pipe_cache, 1, &cpci, NULL, &p->pipe);
+    vkDestroyShaderModule(c->device, mod, NULL);
+    return (r == VK_SUCCESS) ? 0 : -1;
+}
+
+int tf_vk_l0_compile_pipe_spec_u32(void *opaque, uint32_t pipe_id, uint32_t spec_u32) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || pipe_id >= c->pipe_count) return -1;
+    VkPipe *p = &c->pipes[pipe_id];
+    if (p->pipe != VK_NULL_HANDLE) {
+        if (p->has_spec_u32 && p->spec_u32 == spec_u32) return 0;
+        vkDeviceWaitIdle(c->device);
+        vkDestroyPipeline(c->device, p->pipe, NULL);
+        p->pipe = VK_NULL_HANDLE;
+    }
+    p->spec_u32 = spec_u32;
+    p->has_spec_u32 = 1;
+    return l0_ensure_pipe(c, pipe_id);
 }
 
 /* Very long command buffers lose the device on Adreno (VK_ERROR_DEVICE_LOST). When one buffer reaches
@@ -181,6 +250,7 @@ void tf_vk_l0_close(void *opaque) {
             if (c->pipes[i].pl) vkDestroyPipelineLayout(c->device, c->pipes[i].pl, NULL);
             if (c->pipes[i].dsl) vkDestroyDescriptorSetLayout(c->device, c->pipes[i].dsl, NULL);
         }
+        if (c->pipe_cache) vkDestroyPipelineCache(c->device, c->pipe_cache, NULL);
         vkDestroyDevice(c->device, NULL);
     }
     if (c->instance) vkDestroyInstance(c->instance, NULL);
@@ -419,8 +489,13 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         pipe_prep_err = vkCreatePipelineLayout(c->device, &plci, NULL, &c->pipes[i].pl);
         if (pipe_prep_err != VK_SUCCESS) break;
 
+        c->pipes[i].spv_words = pipes[i].words;
+        c->pipes[i].spv_bytes = pipes[i].byte_len;
         c->pipes[i].bindings = pipes[i].binding_count;
         c->pipes[i].pc_bytes = pipes[i].pc_bytes;
+        if (l0_pipe_is_lazy(i)) {
+            continue;
+        }
         if (!c->has_idot4x8 && l0_pipe_requires_idot4x8(i)) {
             continue;
         }
@@ -571,9 +646,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
             }
         }
     }
-    if (main_cache != VK_NULL_HANDLE) {
-        vkDestroyPipelineCache(c->device, main_cache, NULL);
-    }
+    c->pipe_cache = main_cache;
     const uint64_t t_pipe2 = l0_now_ns();
     fprintf(stderr, "VK_PIPE_TIMING pipes=%u wall_ms=%.1f drv_ms=%.1f save_ms=%.1f cache_loaded=%d load_kb=%.1f save_kb=%.1f fb_valid=%u fb_hits=%u threads=%u\n",
             pipe_count,
@@ -934,6 +1007,9 @@ void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
                              0, 1, &fb, 0, NULL, 0, NULL);
     }
     if (pipe_id != c->last_pipe) {
+        if (c->pipes[pipe_id].pipe == VK_NULL_HANDLE) {
+            if (l0_ensure_pipe(c, pipe_id) != 0) return;
+        }
         vkCmdBindPipeline(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pipe);
         c->last_pipe = pipe_id;
     }
@@ -976,6 +1052,9 @@ void tf_vk_l0_dispatch_ind_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
     VkCtx *c = (VkCtx *)opaque;
     if (!c || c->auto_flush_failed || ind_buf_id < 0 || (uint32_t)ind_buf_id >= c->buf_count) return;
     if (pipe_id != c->last_pipe) {
+        if (c->pipes[pipe_id].pipe == VK_NULL_HANDLE) {
+            if (l0_ensure_pipe(c, pipe_id) != 0) return;
+        }
         vkCmdBindPipeline(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pipe);
         c->last_pipe = pipe_id;
     }
