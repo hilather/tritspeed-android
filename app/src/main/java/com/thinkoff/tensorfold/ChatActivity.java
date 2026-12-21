@@ -137,6 +137,7 @@ public final class ChatActivity extends Activity {
     private static final int NOTIFICATION_REQUEST = 7341;
     private static final int PICK_DOCUMENT_REQUEST = 7342;
     private static final int PICK_IMAGE_REQUEST = 7343;
+    private static final int PICK_LIBRARY_FOLDER_REQUEST = 7344;
     private volatile boolean stoppedByUser;
     private boolean canvasMode = false;
     private boolean modelLoadedOnce = false;
@@ -610,6 +611,8 @@ public final class ChatActivity extends Activity {
 
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private final ExecutorService ioWorker = Executors.newSingleThreadExecutor();
+    private final ExecutorService libraryWorker = Executors.newSingleThreadExecutor();
+    private final java.util.concurrent.atomic.AtomicBoolean libraryCancel = new java.util.concurrent.atomic.AtomicBoolean(false);
     private final Handler uiHandler = new Handler(Looper.getMainLooper());
     private volatile boolean busy = false;
     private boolean submitting = false;
@@ -926,7 +929,7 @@ public final class ChatActivity extends Activity {
                 ChatActivity.this.openVerifiedUrl(url);
             }
             @Override public void openSource(WebSecurity.Source source) {
-                if (source != null) ChatActivity.this.openVerifiedUrl(source.url);
+                ChatActivity.this.openSource(source);
             }
         });
         voice = new SpeechLoop(this, new SpeechLoop.Host() {
@@ -960,6 +963,7 @@ public final class ChatActivity extends Activity {
         updateVoiceButton(false);
         maybeShowWebToolsNotice();
         ioWorker.execute(() -> ImageAttachment.sweepOrphanedRgbCache(this));
+        libraryWorker.execute(() -> LibraryIndex.ensureScheduledIfNeeded(getApplicationContext()));
         if (b == null) handleIncomingShareIntent(getIntent());
     }
 
@@ -985,7 +989,82 @@ public final class ChatActivity extends Activity {
             }
         } else if (requestCode == PICK_IMAGE_REQUEST) {
             attachImageFromUri(uri, true);
+        } else if (requestCode == PICK_LIBRARY_FOLDER_REQUEST) {
+            onLibraryFolderPicked(uri, data.getFlags());
         }
+    }
+
+    private void launchLibraryFolderPicker() {
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION);
+        try {
+            startActivityForResult(i, PICK_LIBRARY_FOLDER_REQUEST);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not open folder picker.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void onLibraryFolderPicked(Uri treeUri, int intentFlags) {
+        try {
+            int takeFlags = intentFlags & Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            if (takeFlags == 0) takeFlags = Intent.FLAG_GRANT_READ_URI_PERMISSION;
+            getContentResolver().takePersistableUriPermission(treeUri, takeFlags);
+        } catch (Exception e) {
+            android.util.Log.w("tritspeed", "Could not persist folder permission: " + e);
+            Toast.makeText(this, "Could not keep access to that folder. Try picking a folder from device storage.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final String label = queryTreeFolderLabel(treeUri);
+        final android.content.Context appCtx = getApplicationContext();
+        Toast.makeText(this, "Added library folder: " + label + ". Indexing…", Toast.LENGTH_SHORT).show();
+        libraryWorker.execute(() -> {
+            LibraryIndex.addFolder(appCtx, treeUri, label);
+            onUi(this::runLibraryReindexNow);
+        });
+    }
+
+    private String queryTreeFolderLabel(Uri treeUri) {
+        try {
+            String docId = android.provider.DocumentsContract.getTreeDocumentId(treeUri);
+            if (docId != null && !docId.isEmpty()) {
+                int colon = docId.indexOf(':');
+                String path = colon >= 0 ? docId.substring(colon + 1) : docId;
+                if (!path.isEmpty()) return path;
+            }
+        } catch (Exception ignored) {}
+        String last = treeUri.getLastPathSegment();
+        return (last != null && !last.isEmpty()) ? last : "Folder";
+    }
+
+    private void runLibraryReindexNow() {
+        if (LibraryIndex.isReindexing()) {
+            Toast.makeText(this, "Library indexing is already running…", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        setStatus("Indexing local library…", HOTPINK, true);
+        final android.content.Context appCtx = getApplicationContext();
+        libraryWorker.execute(() -> {
+            try {
+                LibraryIndex.IndexProgress p = LibraryIndex.reindexIncremental(appCtx,
+                        msg -> onUi(() -> { if (!busy && !destroyed) setStatus(msg, HOTPINK, true); }),
+                        libraryCancel);
+                if (libraryCancel.get() || destroyed) return;
+                onUi(() -> {
+                    if (!busy) setStatus(readyStatusText(), DOT_READY, false);
+                    Toast.makeText(this,
+                            String.format(java.util.Locale.US,
+                                    "Library indexed: %d updated, %d unchanged (%d passages total)",
+                                    p.indexedFiles, p.skippedUnchanged, p.totalPassages),
+                            Toast.LENGTH_LONG).show();
+                });
+            } catch (Exception e) {
+                android.util.Log.w("tritspeed", "Library reindex failed: " + e);
+                onUi(() -> {
+                    if (!busy) setStatus(readyStatusText(), DOT_READY, false);
+                    Toast.makeText(this, "Library indexing stopped: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+                });
+            }
+        });
     }
 
     private View buildTopBar() {
@@ -2199,6 +2278,39 @@ public final class ChatActivity extends Activity {
 
     private static final Pattern INLINE_CITE = Pattern.compile("\\[(\\d{1,2})\\]");
 
+    /** Opens either a verified public https:// URL or a local library content:// document (with PDF page hint). */
+    private void openSource(WebSecurity.Source src) {
+        if (src == null) return;
+        if (src.isLibrary()) {
+            if (!WebSecurity.Source.isSafeLibraryUri(src.url)) return;
+            try {
+                Uri uri = Uri.parse(src.url);
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                String mime = getContentResolver().getType(uri);
+                if (mime == null || mime.isEmpty() || "application/octet-stream".equals(mime)) {
+                    String lowerTitle = src.title == null ? "" : src.title.toLowerCase(java.util.Locale.ROOT);
+                    if (src.page > 0 || lowerTitle.contains(".pdf")) mime = "application/pdf";
+                    else if (lowerTitle.contains(".md") || lowerTitle.contains(".markdown") || lowerTitle.contains(".txt")) mime = "text/plain";
+                }
+                if (mime != null && !mime.isEmpty()) {
+                    i.setDataAndType(uri, mime);
+                } else {
+                    i.setData(uri);
+                }
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                if (src.page > 0) {
+                    i.putExtra("page", src.page);
+                    i.putExtra("android.intent.extra.PAGE", src.page);
+                }
+                startActivity(i);
+            } catch (Exception e) {
+                Toast.makeText(this, "Could not open local file: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            }
+            return;
+        }
+        openVerifiedUrl(src.url);
+    }
+
     /** Opens a tool-verified https:// URL in the phone's browser. */
     private void openVerifiedUrl(String url) {
         if (WebSecurity.validatePublicHttpsUrl(url) != null) return;
@@ -2468,13 +2580,19 @@ public final class ChatActivity extends Activity {
         reply.sourcesBox.addView(head);
 
         for (WebSecurity.Source s : sources) {
-            if (WebSecurity.validatePublicHttpsUrl(s.url) != null) continue;
+            if (s.isLibrary()) {
+                if (!WebSecurity.Source.isSafeLibraryUri(s.url)) continue;
+            } else if (WebSecurity.validatePublicHttpsUrl(s.url) != null) {
+                continue;
+            }
             TextView link = new TextView(this);
-            link.setText("[" + s.number + "] " + s.title + " — " + s.host);
+            link.setText(s.isLibrary()
+                    ? ("[" + s.number + "] " + s.title)
+                    : ("[" + s.number + "] " + s.title + " — " + s.host));
             link.setTextSize(12.5f);
             link.setTextColor(HOTPINK);
             link.setPadding(0, dp(3), 0, dp(3));
-            link.setOnClickListener(v -> openVerifiedUrl(s.url));
+            link.setOnClickListener(v -> openSource(s));
             reply.sourcesBox.addView(link);
         }
     }
@@ -3729,7 +3847,8 @@ public final class ChatActivity extends Activity {
                 : (customSys ? p.getString("system_text", defaultSystemInstruction(webOn, voice != null && voice.active()))
                         : defaultSystemInstruction(webOn, voice != null && voice.active())).trim();
         if (tools) {
-            system = (system.isEmpty() ? "" : system + "\n") + AgentTools.systemBlock(new java.util.Date(), webOn);
+            boolean libraryOn = LibraryIndex.isReadyForModel(this);
+            system = (system.isEmpty() ? "" : system + "\n") + AgentTools.systemBlock(new java.util.Date(), webOn, libraryOn);
         }
         return system;
     }
@@ -3990,6 +4109,7 @@ public final class ChatActivity extends Activity {
     private void generate(final AssistantBubble reply, final int depth, final boolean tools, final int estimatedPromptTokens) {
         final boolean webPrefOn = tools && WebTools.enabled(this);
         final boolean webOn = tools && WebTools.canUseWebNow(this);
+        final boolean libraryOn = tools && LibraryIndex.isReadyForModel(this);
         if (!pendingTurnSteps.isEmpty()) {
             renderSteps(reply, pendingTurnSteps);
         }
@@ -4000,7 +4120,7 @@ public final class ChatActivity extends Activity {
         final int replyTokens = estimatedPromptTokens > 0
                 ? Math.max(1, Math.min(baseReplyTokens, Math.max(minReply, win - estimatedPromptTokens)))
                 : baseReplyTokens;
-        final int webMaxChars = (webOn || turnGuard.isTainted()) ? WebTools.maxFetchChars(this) : 0;
+        final int webMaxChars = (webOn || libraryOn || turnGuard.hasAnyUntrusted()) ? WebTools.maxFetchChars(this) : 0;
 
         // Keep history[0] (system prompt) byte-for-byte immutable so engine KV exact-prefix reuse
         // never misses when the clock minute changes or during tool follow-ups; save any online/offline
@@ -4016,9 +4136,17 @@ public final class ChatActivity extends Activity {
         if (depth > 0) {
             prepared = ChatContext.trimOlderToolResults(prepared, 600);
         }
+        boolean hasAtt = activeTurnHasFile || !activeTurnRgbPaths.isEmpty();
+        int promptBudget = EngineSetup.promptBudget(replyTokens, webMaxChars, win, hasAtt);
+        // Fit first and scan context taint BEFORE deciding whether to inject automatic memory notes.
+        JSONArray baseSent = ChatContext.fit(prepared, promptBudget);
+        turnGuard.setStrictAfterWebLookup(WebTools.strictAfterLookup(this));
+        turnGuard.applyContextTaint(WebSecurity.scanContextUntrusted(baseSent));
+
         JSONArray withNotes = prepared;
+        JSONArray sent = baseSent;
         JSONObject asked = turnNotesAt >= 0 ? prepared.optJSONObject(turnNotesAt) : null;
-        if (asked != null && !turnNotes.isEmpty() && !turnGuard.isTainted()) {
+        if (asked != null && !turnNotes.isEmpty() && !turnGuard.blocksAutoNotes()) {
             try {
                 withNotes = new JSONArray();
                 for (int i = 0; i < prepared.length(); i++) {
@@ -4026,12 +4154,14 @@ public final class ChatActivity extends Activity {
                             ? ImageAttachment.prependNotesToUserMessage(asked, turnNotes)
                             : prepared.get(i));
                 }
+                turnGuard.markNotesInjected();
+                sent = ChatContext.fit(withNotes, promptBudget);
+                turnGuard.applyContextTaint(WebSecurity.scanContextUntrusted(sent));
             } catch (JSONException e) {
                 withNotes = prepared;
+                sent = baseSent;
             }
         }
-        boolean hasAtt = activeTurnHasFile || !activeTurnRgbPaths.isEmpty();
-        JSONArray sent = ChatContext.fit(withNotes, EngineSetup.promptBudget(replyTokens, webMaxChars, win, hasAtt));
         if (sent.length() < withNotes.length() && !contextTrimNoted) {
             contextTrimNoted = true;
             Toast.makeText(this, "This chat is longer than the model's memory: it now remembers only the newest part. "
@@ -4206,21 +4336,11 @@ public final class ChatActivity extends Activity {
                 final java.util.List<AgentTools.Call> callsToRun = parsed.calls.size() > MAX_CALLS_PER_REPLY
                         ? parsed.calls.subList(0, MAX_CALLS_PER_REPLY) : parsed.calls;
 
-                // If any call in the batch is a web tool, taint before any side-effect tool in the same batch runs.
-                boolean batchHasWeb = false;
-                for (AgentTools.Call c : callsToRun) {
-                    if ("web_search".equals(c.name) || "fetch_page".equals(c.name)) {
-                        batchHasWeb = true;
-                        break;
-                    }
-                }
-
                 final java.util.List<AgentTools.Result> results = new java.util.ArrayList<>();
                 boolean anyAnswer = false;
                 for (AgentTools.Call c : callsToRun) {
                     if (stoppedByUser || destroyed || epoch != turn) break;
-                    boolean isWeb = "web_search".equals(c.name) || "fetch_page".equals(c.name);
-                    if (!isWeb && batchHasWeb) turnGuard.markTainted();
+                    turnGuard.applyBatchPreTaint(c, callsToRun);
                     AgentTools.Result r = AgentTools.run(ChatActivity.this, c, webPrefOn, turnGuard,
                             msg -> onUi(() -> {
                                 if (epoch == turn && !stoppedByUser) setStatus(msg, HOTPINK, true);
@@ -4905,13 +5025,23 @@ public final class ChatActivity extends Activity {
         wifiOnlyBox.setTextSize(13f);
         wifiOnlyBox.setChecked(WebTools.wifiOnly(this));
         wifiOnlyBox.setEnabled(toolsBox.isChecked() && webBox.isChecked());
-        wifiOnlyBox.setPadding(dp(24), dp(2), 0, dp(4));
+        wifiOnlyBox.setPadding(dp(24), dp(2), 0, dp(2));
         fields.addView(wifiOnlyBox);
+
+        android.widget.CheckBox webStrictBox = new android.widget.CheckBox(this);
+        webStrictBox.setText("Strict mode after web lookups (asks before every later search; turns off notes, library and Canvas while web text is in memory)");
+        webStrictBox.setTextColor(TEXT_SOFT);
+        webStrictBox.setTextSize(13f);
+        webStrictBox.setChecked(WebTools.strictAfterLookup(this));
+        webStrictBox.setEnabled(toolsBox.isChecked() && webBox.isChecked());
+        webStrictBox.setPadding(dp(24), dp(2), 0, dp(4));
+        fields.addView(webStrictBox);
 
         Runnable syncWebSubChecks = () -> {
             boolean subOn = toolsBox.isChecked() && webBox.isChecked();
             autoFetchBox.setEnabled(subOn);
             wifiOnlyBox.setEnabled(subOn);
+            webStrictBox.setEnabled(subOn);
         };
         toolsBox.setOnCheckedChangeListener((cb, on) -> {
             webBox.setEnabled(on);
@@ -4978,6 +5108,119 @@ public final class ChatActivity extends Activity {
         braveEdit.setHint(SecurePrefs.hasSecret(this, SecurePrefs.KEY_BRAVE_API) ? "•••••••• (saved)" : "Optional Brave API key");
         braveEdit.setHintTextColor(TEXT_DIM);
         fields.addView(braveEdit);
+
+        // --- Your library (Local folder FTS5 search, Item 4) ---
+        TextView libHdr = new TextView(this);
+        libHdr.setText("Your library (local folder search)");
+        libHdr.setTextColor(MAGENTA);
+        libHdr.setTextSize(14);
+        libHdr.setTypeface(null, Typeface.BOLD);
+        libHdr.setPadding(0, dp(14), 0, dp(4));
+        fields.addView(libHdr);
+
+        final TextView libSummary = new TextView(this);
+        libSummary.setText("Loading library…");
+        libSummary.setTextColor(TEXT_SOFT);
+        libSummary.setTextSize(12.5f);
+        fields.addView(libSummary);
+
+        final LinearLayout libFoldersBox = new LinearLayout(this);
+        libFoldersBox.setOrientation(LinearLayout.VERTICAL);
+        fields.addView(libFoldersBox);
+
+        LinearLayout libBtnRow = new LinearLayout(this);
+        libBtnRow.setOrientation(LinearLayout.HORIZONTAL);
+        libBtnRow.setPadding(0, dp(6), 0, dp(4));
+
+        TextView addFolderBtn = new TextView(this);
+        addFolderBtn.setText("+ Add folder");
+        addFolderBtn.setTextColor(LAVENDER);
+        addFolderBtn.setTextSize(12.5f);
+        addFolderBtn.setTypeface(null, Typeface.BOLD);
+        addFolderBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        addFolderBtn.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
+        addFolderBtn.setTag("lib_add_folder");
+        libBtnRow.addView(addFolderBtn);
+
+        final TextView reindexBtn = new TextView(this);
+        reindexBtn.setText("Re-index now");
+        reindexBtn.setTextColor(TEXT_DIM);
+        reindexBtn.setTextSize(12.5f);
+        reindexBtn.setTypeface(null, Typeface.BOLD);
+        reindexBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        reindexBtn.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
+        reindexBtn.setTag("lib_reindex_now");
+        reindexBtn.setEnabled(false);
+        LinearLayout.LayoutParams riLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        riLp.setMarginStart(dp(8));
+        libBtnRow.addView(reindexBtn, riLp);
+        fields.addView(libBtnRow);
+
+        // Load LibraryIndex stats & folder list asynchronously off the UI thread.
+        final Runnable[] refreshLibSectionUi = new Runnable[1];
+        refreshLibSectionUi[0] = () -> {
+            final android.content.Context appCtx = getApplicationContext();
+            libraryWorker.execute(() -> {
+                final LibraryIndex.Stats st = LibraryIndex.stats(appCtx);
+                final java.util.List<LibraryIndex.FolderInfo> folders = LibraryIndex.listFolders(appCtx);
+                final String sz = st.dbBytes < 1024L * 1024L
+                        ? String.format(java.util.Locale.US, "%.0f KB", st.dbBytes / 1024.0)
+                        : String.format(java.util.Locale.US, "%.1f MB", st.dbBytes / (1024.0 * 1024.0));
+                final String text = folders.isEmpty()
+                        ? "No folder added yet. Pick a folder of PDFs, Markdown or text files to index on this phone."
+                        : String.format(java.util.Locale.US, "%d %s · %d files · %d passages · %s",
+                                folders.size(), folders.size() == 1 ? "folder" : "folders",
+                                st.fileCount, st.passageCount, sz);
+                onUi(() -> {
+                    libSummary.setText(text);
+                    reindexBtn.setEnabled(!folders.isEmpty());
+                    reindexBtn.setTextColor(folders.isEmpty() ? TEXT_DIM : HOTPINK);
+                    libFoldersBox.removeAllViews();
+                    for (final LibraryIndex.FolderInfo fi : folders) {
+                        TextView fRow = new TextView(ChatActivity.this);
+                        fRow.setText("📁 " + fi.name + "  (tap to remove)");
+                        fRow.setTextColor(TEXT_MUTED);
+                        fRow.setTextSize(12.5f);
+                        fRow.setPadding(dp(8), dp(4), 0, dp(2));
+                        fRow.setTag("lib_folder_" + fi.treeUri);
+                        fRow.setOnClickListener(v -> {
+                            new AlertDialog.Builder(ChatActivity.this, android.R.style.Theme_Material_Dialog_Alert)
+                                    .setTitle("Remove library folder?")
+                                    .setMessage("Remove \"" + fi.name + "\" from the search index? Your files on disk are not touched.")
+                                    .setPositiveButton("Remove", (d2, w2) -> {
+                                        fRow.setVisibility(View.GONE);
+                                        libraryWorker.execute(() -> {
+                                            LibraryIndex.removeFolder(appCtx, fi.treeUri);
+                                            onUi(() -> {
+                                                refreshLibSectionUi[0].run();
+                                                Toast.makeText(ChatActivity.this, "Removed from library index", Toast.LENGTH_SHORT).show();
+                                            });
+                                        });
+                                    })
+                                    .setNegativeButton("Cancel", null)
+                                    .show();
+                        });
+                        libFoldersBox.addView(fRow);
+                    }
+                });
+            });
+        };
+        refreshLibSectionUi[0].run();
+
+        android.widget.CheckBox libraryBox = new android.widget.CheckBox(this);
+        libraryBox.setText("Allow the model to search your library (off hides search_library from the model)");
+        libraryBox.setTextColor(LAVENDER);
+        libraryBox.setTextSize(13f);
+        libraryBox.setChecked(LibraryIndex.enabledPref(this));
+        libraryBox.setEnabled(toolsBox.isChecked());
+        libraryBox.setPadding(0, dp(4), 0, dp(4));
+        fields.addView(libraryBox);
+        toolsBox.setOnCheckedChangeListener((cb, on) -> {
+            webBox.setEnabled(on);
+            syncWebSubChecks.run();
+            libraryBox.setEnabled(on);
+        });
 
         // --- Advanced: Custom local-network model download URL ---
         TextView customModelLbl = new TextView(this);
@@ -5081,6 +5324,16 @@ public final class ChatActivity extends Activity {
         if (driverTestRow != null) driverTestRow.setOnClickListener(v -> {
             dialog.dismiss();
             runDriverTest();
+        });
+        View libAddBtn = fields.findViewWithTag("lib_add_folder");
+        if (libAddBtn != null) libAddBtn.setOnClickListener(v -> {
+            dialog.dismiss();
+            launchLibraryFolderPicker();
+        });
+        View libReindexBtn = fields.findViewWithTag("lib_reindex_now");
+        if (libReindexBtn != null) libReindexBtn.setOnClickListener(v -> {
+            dialog.dismiss();
+            runLibraryReindexNow();
         });
         dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
             double seconds;
@@ -5194,6 +5447,7 @@ public final class ChatActivity extends Activity {
             android.content.SharedPreferences prev = getPreferences(0);
             boolean prevTools = prev.getBoolean(AgentTools.PREF, true);
             boolean prevWeb = WebTools.enabledPref(this);
+            boolean prevLibrary = LibraryIndex.enabledPref(this);
             int prevExpBits = EngineSetup.expertBits(this);
             String prevPromptDev = EngineSetup.promptDevice(this);
             boolean placementOrPrecisionChanged = chosenExpBits != prevExpBits || !chosenPromptDev.equals(prevPromptDev);
@@ -5201,7 +5455,8 @@ public final class ChatActivity extends Activity {
                     || (!sysEdited && prev.getBoolean("system_text_custom", false))
                     || placementOrPrecisionChanged
                     || toolsBox.isChecked() != prevTools
-                    || webBox.isChecked() != prevWeb;
+                    || webBox.isChecked() != prevWeb
+                    || libraryBox.isChecked() != prevLibrary;
             boolean engineEnvChanged = cacheMb != EngineSetup.cacheMbPref(this)
                     || chosenMaxCtx != EngineSetup.maxCtx(this)
                     || !chosenDrafter.equals(EngineSetup.drafter(this))
@@ -5235,9 +5490,11 @@ public final class ChatActivity extends Activity {
                     .putFloat(EngineSetup.PREF_DRY_MULT, (float) dryMult)
                     .putInt(EngineSetup.PREF_DRY_ALLOWED, dryAllowed)
                     .putBoolean(AgentTools.PREF, toolsBox.isChecked())
+                    .putBoolean(LibraryIndex.PREF_ENABLED, libraryBox.isChecked())
                     .putBoolean(WebTools.PREF_ENABLED, webBox.isChecked())
                     .putBoolean(WebTools.PREF_AUTO_FETCH_TOP, autoFetchBox.isChecked())
                     .putBoolean(WebTools.PREF_WIFI_ONLY, wifiOnlyBox.isChecked())
+                    .putBoolean(WebTools.PREF_STRICT_AFTER_LOOKUP, webStrictBox.isChecked())
                     .putString(WebTools.PREF_PROVIDER, chosenProv)
                     .putInt(WebTools.PREF_MAX_CHARS, webMaxChars)
                     .putString(WebTools.PREF_SEARXNG_URL, searxVal);
@@ -5481,6 +5738,8 @@ public final class ChatActivity extends Activity {
         activeTurnRgbPaths.clear();
         worker.shutdown();
         ioWorker.shutdown();
+        libraryCancel.set(true);
+        libraryWorker.shutdown();
         super.onDestroy();
     }
 }

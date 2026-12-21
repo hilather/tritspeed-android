@@ -48,6 +48,10 @@ final class AgentTools {
     }
 
     static String systemBlock(Date now, boolean webToolsOn) {
+        return systemBlock(now, webToolsOn, false);
+    }
+
+    static String systemBlock(Date now, boolean webToolsOn, boolean libraryOn) {
         SimpleDateFormat day = new SimpleDateFormat("EEEE yyyy-MM-dd", Locale.US);
         SimpleDateFormat time = new SimpleDateFormat("HH:mm", Locale.US);
         String base = "Today is " + day.format(now) + ", the time is " + time.format(now) + ". "
@@ -61,6 +65,9 @@ final class AgentTools {
                 + "send_message: to, text (the user taps Send)\n"
                 + "save_note: text (a fact to remember)\n"
                 + "search_notes: query";
+        if (libraryOn) {
+            base += "\nsearch_library: query (searches your indexed local documents and PDFs)";
+        }
         if (webToolsOn) {
             base += "\nweb_search: query"
                     + "\nfetch_page: url (one of the search results, or a URL the user gave)";
@@ -283,8 +290,15 @@ final class AgentTools {
     }
 
     static String describeCallForConfirm(Call c) {
+        return describeCallForConfirm(c, null);
+    }
+
+    static String describeCallForConfirm(Call c, WebSecurity.TurnGuard guard) {
         StringBuilder sb = new StringBuilder();
-        sb.append("A web page was read in this turn. Confirm before running ").append(c.name).append(":\n");
+        String origin = (guard != null && !guard.isWebTainted() && guard.isLocalTainted())
+                ? "A local library document was read in this turn."
+                : "Untrusted external content was read in this turn.";
+        sb.append(origin).append(" Confirm before running ").append(c.name).append(":\n");
         for (Map.Entry<String, String> e : c.args.entrySet()) {
             sb.append("\n").append(e.getKey()).append(": ").append(e.getValue());
         }
@@ -305,7 +319,8 @@ final class AgentTools {
             if (guard != null) {
                 WebSecurity.PolicyCheck policy = guard.checkToolPolicy(c);
                 if (policy.decision == WebSecurity.Decision.REFUSE) {
-                    boolean shouldAnswer = "search_notes".equals(c.name) || "fetch_page".equals(c.name) || "web_search".equals(c.name);
+                    boolean shouldAnswer = "search_notes".equals(c.name) || "search_library".equals(c.name)
+                            || "fetch_page".equals(c.name) || "web_search".equals(c.name);
                     return new Result(policy.reason + ".", "⚠️ Blocked: " + policy.reason, shouldAnswer);
                 }
                 if (policy.decision == WebSecurity.Decision.NEEDS_SEARCH_CONFIRM) {
@@ -316,7 +331,7 @@ final class AgentTools {
                         return new Result("The user declined the web search.", "🔎 Search declined: " + q, true);
                     }
                 } else if (policy.decision == WebSecurity.Decision.NEEDS_CONFIRM_DIALOG) {
-                    boolean ok = confirm != null && confirm.confirmToolDialog(c, describeCallForConfirm(c));
+                    boolean ok = confirm != null && confirm.confirmToolDialog(c, describeCallForConfirm(c, guard));
                     if (!ok) {
                         return new Result("The user declined " + c.name + ".", "⚠️ Declined: " + c.name, false);
                     }
@@ -335,6 +350,8 @@ final class AgentTools {
                 case "send_message": return message(a, c);
                 case "save_note": return saveNote(a, c);
                 case "search_notes": return searchNotes(a, c);
+                case "search_library":
+                    return LibraryIndex.runSearchTool(a, arg(c, "query"), guard != null ? guard : new WebSecurity.TurnGuard());
                 default: return Result.refused("there is no tool " + c.name);
             }
         } catch (ActivityNotFoundException e) {
