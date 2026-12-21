@@ -116,6 +116,7 @@ const c = struct {
     pub extern "c" fn tf_hmx_ready() c_int;
     pub extern "c" fn tf_hmx_shutdown() void;
     pub extern "c" fn tf_hmx_pack_q4_from_vk(w_q4: [*]const u8, sc_bf16: [*]const u16, bi_bf16: [*]const u16, n_out: u32, k_in: u32) ?*anyopaque;
+    pub extern "c" fn tf_hmx_pack_q4_concat_from_vk(w_q4s: [*]const [*]const u8, sc_bf16s: [*]const [*]const u16, bi_bf16s: [*]const [*]const u16, ns: [*]const u32, count: u32, k_in: u32) ?*anyopaque;
     pub extern "c" fn tf_hmx_free_weight(ptr: ?*anyopaque) void;
     pub extern "c" fn tf_hmx_gemm_q4_bf16(a_bf16: [*]const u16, a_stride: u32, b_q4: ?*const anyopaque, c_bf16: [*]u16, c_stride: u32, c_col_off: u32, m: u32, k: u32, n: u32) c_int;
 };
@@ -2843,10 +2844,12 @@ const LayerSets = struct {
     b_undo: ?VkBuf = null,
     hmx_qkv: ?*anyopaque = null,
     hmx_z: ?*anyopaque = null,
+    hmx_qkvz: ?*anyopaque = null,
     hmx_wout: ?*anyopaque = null,
     hmx_q: ?*anyopaque = null,
     hmx_k: ?*anyopaque = null,
     hmx_v: ?*anyopaque = null,
+    hmx_qsa_qkv: ?*anyopaque = null,
     b_kc_id: i32 = -1,
     b_vc_id: i32 = -1,
     b_qn_id: i32 = -1,
@@ -3110,6 +3113,12 @@ pub fn envHmxPrefill() bool {
     const ep = std.c.getenv("TF_VK_HMX_PREFILL") orelse return false;
     const s = std.mem.span(ep);
     return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+
+fn envHmxFuse() bool {
+    const ep = std.c.getenv("TF_VK_HMX_FUSE") orelse return true;
+    const s = std.mem.span(ep);
+    return !(s.len > 0 and (s[0] == '0' or std.mem.eql(u8, s, "false")));
 }
 
 /// Enable grouped-by-expert batched 2-bit MoE GEMM in chunked prefill.
@@ -3504,6 +3513,7 @@ pub const VkQwen4Engine = struct {
     spec_max: usize = 2,
     spec_margin: f32 = 0.10,
     hmx_prefill: bool = false,
+    hmx_fuse: bool = true,
     want_hmx_prefill: bool = false,
     want_prefill_chunk: u32 = 0,
     want_cache_mb: ?usize = null,
@@ -3706,6 +3716,7 @@ pub const VkQwen4Engine = struct {
         const ck_tok_pre = envPrefillChunk();
         const req_hmx_prefill: bool = envHmxPrefill();
         var want_hmx_prefill: bool = (ck_tok_pre > 0 and q4_mode and req_hmx_prefill and c.tf_hmx_init() == 0);
+        const want_hmx_fuse: bool = envHmxFuse();
 
         const b_h = try VkBuf.alloc(vk, m4_mult * W * 2);
         const b_normed = try VkBuf.alloc(vk, m4_mult * W * 2);
@@ -3900,10 +3911,14 @@ pub const VkQwen4Engine = struct {
                     const wproj = try loadDenseConcat(vk, &r, &names, &ns, D, load_scratch, q4_mode);
                     ls.s_gdn_proj = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wproj.w.id, wproj.s.id, wproj.b.id, b_gdn_in.id }, 5);
                     if (want_hmx_prefill) {
-                        const row_b: usize = @as(usize, D) / 2;
-                        const gpr: usize = @as(usize, D) / 64;
-                        ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr, wproj.s.asU16().ptr, wproj.b.asU16().ptr, CH, D);
-                        ls.hmx_z = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr + @as(usize, CH) * row_b, wproj.s.asU16().ptr + @as(usize, CH) * gpr, wproj.b.asU16().ptr + @as(usize, CH) * gpr, VW, D);
+                        if (want_hmx_fuse) {
+                            ls.hmx_qkvz = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr, wproj.s.asU16().ptr, wproj.b.asU16().ptr, CH + VW, D);
+                        } else {
+                            const row_b: usize = @as(usize, D) / 2;
+                            const gpr: usize = @as(usize, D) / 64;
+                            ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr, wproj.s.asU16().ptr, wproj.b.asU16().ptr, CH, D);
+                            ls.hmx_z = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr + @as(usize, CH) * row_b, wproj.s.asU16().ptr + @as(usize, CH) * gpr, wproj.b.asU16().ptr + @as(usize, CH) * gpr, VW, D);
+                        }
                         // Tiny b/a projections (VH=32/48, ~32-48 KB each) needed separately for HMX prefill's GPU a/b pass.
                         const wb = try loadDenseChunked(vk, &r, names[2], VH, D, load_scratch, q4_mode);
                         const wa = try loadDenseChunked(vk, &r, names[3], VH, D, load_scratch, q4_mode);
@@ -3932,8 +3947,16 @@ pub const VkQwen4Engine = struct {
                     ls.s_b = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wb.w.id, wb.s.id, wb.b.id, b_gdn_in.id }, 5);
                     ls.s_a = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wa.w.id, wa.s.id, wa.b.id, b_gdn_in.id }, 5);
                     if (want_hmx_prefill) {
-                        ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr, wqkv.s.asU16().ptr, wqkv.b.asU16().ptr, wqkv.n, wqkv.k);
-                        ls.hmx_z = c.tf_hmx_pack_q4_from_vk(wz.w.ptr, wz.s.asU16().ptr, wz.b.asU16().ptr, wz.n, wz.k);
+                        if (want_hmx_fuse) {
+                            const ws = [_][*]const u8{ wqkv.w.ptr, wz.w.ptr };
+                            const scs = [_][*]const u16{ wqkv.s.asU16().ptr, wz.s.asU16().ptr };
+                            const bis = [_][*]const u16{ wqkv.b.asU16().ptr, wz.b.asU16().ptr };
+                            const ns_f = [_]u32{ wqkv.n, wz.n };
+                            ls.hmx_qkvz = c.tf_hmx_pack_q4_concat_from_vk(&ws, &scs, &bis, &ns_f, 2, wqkv.k);
+                        } else {
+                            ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr, wqkv.s.asU16().ptr, wqkv.b.asU16().ptr, wqkv.n, wqkv.k);
+                            ls.hmx_z = c.tf_hmx_pack_q4_from_vk(wz.w.ptr, wz.s.asU16().ptr, wz.b.asU16().ptr, wz.n, wz.k);
+                        }
                     }
                 }
                 const wout = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.out_proj.weight", .{L}), D, VW, load_scratch, q4_mode);
@@ -3981,11 +4004,15 @@ pub const VkQwen4Engine = struct {
                     const wqkv = try loadDenseConcat(vk, &r, &names, &ns, D, load_scratch, q4_mode);
                     ls.s_qsa_qkv = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wqkv.w.id, wqkv.s.id, wqkv.b.id, b_qsa_in.id }, 5);
                     if (want_hmx_prefill) {
-                        const row_b: usize = @as(usize, D) / 2;
-                        const gpr: usize = @as(usize, D) / 64;
-                        ls.hmx_q = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr, wqkv.s.asU16().ptr, wqkv.b.asU16().ptr, nq2, D);
-                        ls.hmx_k = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr + @as(usize, nq2) * row_b, wqkv.s.asU16().ptr + @as(usize, nq2) * gpr, wqkv.b.asU16().ptr + @as(usize, nq2) * gpr, nkv, D);
-                        ls.hmx_v = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr + @as(usize, nq2 + nkv) * row_b, wqkv.s.asU16().ptr + @as(usize, nq2 + nkv) * gpr, wqkv.b.asU16().ptr + @as(usize, nq2 + nkv) * gpr, nkv, D);
+                        if (want_hmx_fuse) {
+                            ls.hmx_qsa_qkv = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr, wqkv.s.asU16().ptr, wqkv.b.asU16().ptr, nq2 + 2 * nkv, D);
+                        } else {
+                            const row_b: usize = @as(usize, D) / 2;
+                            const gpr: usize = @as(usize, D) / 64;
+                            ls.hmx_q = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr, wqkv.s.asU16().ptr, wqkv.b.asU16().ptr, nq2, D);
+                            ls.hmx_k = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr + @as(usize, nq2) * row_b, wqkv.s.asU16().ptr + @as(usize, nq2) * gpr, wqkv.b.asU16().ptr + @as(usize, nq2) * gpr, nkv, D);
+                            ls.hmx_v = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr + @as(usize, nq2 + nkv) * row_b, wqkv.s.asU16().ptr + @as(usize, nq2 + nkv) * gpr, wqkv.b.asU16().ptr + @as(usize, nq2 + nkv) * gpr, nkv, D);
+                        }
                     }
                 } else {
                     const wq = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{L}), NQ * 2 * HD, D, load_scratch, q4_mode);
@@ -3995,9 +4022,17 @@ pub const VkQwen4Engine = struct {
                     ls.s_k = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_mixed.id, wk.w.id, wk.s.id, wk.b.id, b_qsa_in.id }, 5);
                     ls.s_v = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_mixed.id, wv.w.id, wv.s.id, wv.b.id, b_qsa_in.id }, 5);
                     if (want_hmx_prefill) {
-                        ls.hmx_q = c.tf_hmx_pack_q4_from_vk(wq.w.ptr, wq.s.asU16().ptr, wq.b.asU16().ptr, wq.n, wq.k);
-                        ls.hmx_k = c.tf_hmx_pack_q4_from_vk(wk.w.ptr, wk.s.asU16().ptr, wk.b.asU16().ptr, wk.n, wk.k);
-                        ls.hmx_v = c.tf_hmx_pack_q4_from_vk(wv.w.ptr, wv.s.asU16().ptr, wv.b.asU16().ptr, wv.n, wv.k);
+                        if (want_hmx_fuse) {
+                            const ws = [_][*]const u8{ wq.w.ptr, wk.w.ptr, wv.w.ptr };
+                            const scs = [_][*]const u16{ wq.s.asU16().ptr, wk.s.asU16().ptr, wv.s.asU16().ptr };
+                            const bis = [_][*]const u16{ wq.b.asU16().ptr, wk.b.asU16().ptr, wv.b.asU16().ptr };
+                            const ns_f = [_]u32{ wq.n, wk.n, wv.n };
+                            ls.hmx_qsa_qkv = c.tf_hmx_pack_q4_concat_from_vk(&ws, &scs, &bis, &ns_f, 3, wq.k);
+                        } else {
+                            ls.hmx_q = c.tf_hmx_pack_q4_from_vk(wq.w.ptr, wq.s.asU16().ptr, wq.b.asU16().ptr, wq.n, wq.k);
+                            ls.hmx_k = c.tf_hmx_pack_q4_from_vk(wk.w.ptr, wk.s.asU16().ptr, wk.b.asU16().ptr, wk.n, wk.k);
+                            ls.hmx_v = c.tf_hmx_pack_q4_from_vk(wv.w.ptr, wv.s.asU16().ptr, wv.b.asU16().ptr, wv.n, wv.k);
+                        }
                     }
                 }
                 const wo = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{L}), D, NQ * HD, load_scratch, q4_mode);
@@ -4083,9 +4118,9 @@ pub const VkQwen4Engine = struct {
             for (0..mc.layers) |L| {
                 const l = layers[L];
                 const ok = if (l.is_linear)
-                    (l.hmx_qkv != null and l.hmx_z != null and l.hmx_wout != null)
+                    ((if (want_hmx_fuse) l.hmx_qkvz != null else (l.hmx_qkv != null and l.hmx_z != null)) and l.hmx_wout != null)
                 else
-                    (l.hmx_q != null and l.hmx_k != null and l.hmx_v != null and l.hmx_wout != null);
+                    ((if (want_hmx_fuse) l.hmx_qsa_qkv != null else (l.hmx_q != null and l.hmx_k != null and l.hmx_v != null)) and l.hmx_wout != null);
                 if (!ok) {
                     hmx_ok = false;
                     break;
@@ -4096,16 +4131,20 @@ pub const VkQwen4Engine = struct {
                 for (0..mc.layers) |L| {
                     c.tf_hmx_free_weight(layers[L].hmx_qkv);
                     c.tf_hmx_free_weight(layers[L].hmx_z);
+                    c.tf_hmx_free_weight(layers[L].hmx_qkvz);
                     c.tf_hmx_free_weight(layers[L].hmx_wout);
                     c.tf_hmx_free_weight(layers[L].hmx_q);
                     c.tf_hmx_free_weight(layers[L].hmx_k);
                     c.tf_hmx_free_weight(layers[L].hmx_v);
+                    c.tf_hmx_free_weight(layers[L].hmx_qsa_qkv);
                     layers[L].hmx_qkv = null;
                     layers[L].hmx_z = null;
+                    layers[L].hmx_qkvz = null;
                     layers[L].hmx_wout = null;
                     layers[L].hmx_q = null;
                     layers[L].hmx_k = null;
                     layers[L].hmx_v = null;
+                    layers[L].hmx_qsa_qkv = null;
                 }
                 c.tf_hmx_shutdown();
                 want_hmx_prefill = false;
@@ -4622,6 +4661,7 @@ pub const VkQwen4Engine = struct {
             .spec_max = spec_max,
             .spec_margin = spec_margin,
             .hmx_prefill = want_hmx_prefill and (ck != null) and ck.?.hmx_on,
+            .hmx_fuse = want_hmx_fuse,
             .want_hmx_prefill = req_hmx_prefill,
             .want_prefill_chunk = ck_tok_pre,
             .want_cache_mb = envCacheMb(),
@@ -4778,10 +4818,12 @@ pub const VkQwen4Engine = struct {
             for (eng.layers) |ls| {
                 c.tf_hmx_free_weight(ls.hmx_qkv);
                 c.tf_hmx_free_weight(ls.hmx_z);
+                c.tf_hmx_free_weight(ls.hmx_qkvz);
                 c.tf_hmx_free_weight(ls.hmx_wout);
                 c.tf_hmx_free_weight(ls.hmx_q);
                 c.tf_hmx_free_weight(ls.hmx_k);
                 c.tf_hmx_free_weight(ls.hmx_v);
+                c.tf_hmx_free_weight(ls.hmx_qsa_qkv);
             }
             c.tf_hmx_shutdown();
         }
@@ -7256,13 +7298,21 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         const a_ptr = ck.b_hmx_mixed.asU16().ptr + @as(usize, r0) * eng.D;
                         if (ls.is_linear) {
                             const c_ptr = ck.b_hmx_gdn_in.asU16().ptr + @as(usize, r0) * eng.PW_STRIDE;
-                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_qkv, c_ptr, eng.PW_STRIDE, 0, m, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
-                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_z, c_ptr, eng.PW_STRIDE, eng.CH, m, eng.D, eng.VW) != 0) return error.HmxGemmFailed;
+                            if (ls.hmx_qkvz != null) {
+                                if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_qkvz, c_ptr, eng.PW_STRIDE, 0, m, eng.D, eng.CH + eng.VW) != 0) return error.HmxGemmFailed;
+                            } else {
+                                if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_qkv, c_ptr, eng.PW_STRIDE, 0, m, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
+                                if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_z, c_ptr, eng.PW_STRIDE, eng.CH, m, eng.D, eng.VW) != 0) return error.HmxGemmFailed;
+                            }
                         } else {
                             const c_ptr = ck.b_hmx_qsa_in.asU16().ptr + @as(usize, r0) * eng.QSA_PW;
-                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_q, c_ptr, eng.QSA_PW, 0, m, eng.D, eng.NQ * 2 * eng.HD) != 0) return error.HmxGemmFailed;
-                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_k, c_ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD, m, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
-                            if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_v, c_ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, m, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                            if (ls.hmx_qsa_qkv != null) {
+                                if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_qsa_qkv, c_ptr, eng.QSA_PW, 0, m, eng.D, eng.QSA_PW) != 0) return error.HmxGemmFailed;
+                            } else {
+                                if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_q, c_ptr, eng.QSA_PW, 0, m, eng.D, eng.NQ * 2 * eng.HD) != 0) return error.HmxGemmFailed;
+                                if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_k, c_ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD, m, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                                if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_v, c_ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, m, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                            }
                         }
                         const ta3_1: u64 = if (do_prof) nowNs() else 0;
                         if (do_prof) t_a2_ns += ta3_1 - ta2_0;
@@ -7306,12 +7356,20 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 } else {
                 // A2 (Hexagon v81 HMX Q4->FP16): batched qkv/z (GDN) or q/k/v (QSA)
                 if (ls.is_linear) {
-                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qkv, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, 0, n_tok, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
-                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_z, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, eng.CH, n_tok, eng.D, eng.VW) != 0) return error.HmxGemmFailed;
+                    if (ls.hmx_qkvz != null) {
+                        if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qkvz, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, 0, n_tok, eng.D, eng.CH + eng.VW) != 0) return error.HmxGemmFailed;
+                    } else {
+                        if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qkv, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, 0, n_tok, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
+                        if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_z, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, eng.CH, n_tok, eng.D, eng.VW) != 0) return error.HmxGemmFailed;
+                    }
                 } else {
-                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_q, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, 0, n_tok, eng.D, eng.NQ * 2 * eng.HD) != 0) return error.HmxGemmFailed;
-                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_k, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD, n_tok, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
-                    if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_v, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, n_tok, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                    if (ls.hmx_qsa_qkv != null) {
+                        if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qsa_qkv, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, 0, n_tok, eng.D, eng.QSA_PW) != 0) return error.HmxGemmFailed;
+                    } else {
+                        if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_q, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, 0, n_tok, eng.D, eng.NQ * 2 * eng.HD) != 0) return error.HmxGemmFailed;
+                        if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_k, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD, n_tok, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                        if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_v, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, n_tok, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                    }
                 }
 
                 // A3 (GPU): sequential Conv1D + GDN recurrence or QSA prep + attn -> b_hmx_attn_out

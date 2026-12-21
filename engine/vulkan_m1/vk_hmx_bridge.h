@@ -38,6 +38,19 @@ void *tf_hmx_pack_q4_from_vk(
     uint32_t k_in
 );
 
+/*
+ * Pack `count` vertically stacked Q4 matrices (each with ns[i] % 64 == 0 and shared k_in % 512 == 0)
+ * into a single contiguous HMX weight buffer of shape [sum(ns) x k_in].
+ */
+void *tf_hmx_pack_q4_concat_from_vk(
+    const uint8_t *const *w_q4s,
+    const uint16_t *const *sc_bf16s,
+    const uint16_t *const *bi_bf16s,
+    const uint32_t *ns,
+    uint32_t count,
+    uint32_t k_in
+);
+
 void tf_hmx_free_weight(void *ptr);
 
 /*

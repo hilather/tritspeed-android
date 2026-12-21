@@ -19,6 +19,10 @@ void *tf_hmx_pack_q4_from_vk(const uint8_t *w, const uint16_t *s, const uint16_t
     (void)w; (void)s; (void)b; (void)n; (void)k;
     return NULL;
 }
+void *tf_hmx_pack_q4_concat_from_vk(const uint8_t *const *w, const uint16_t *const *s, const uint16_t *const *b, const uint32_t *ns, uint32_t count, uint32_t k) {
+    (void)w; (void)s; (void)b; (void)ns; (void)count; (void)k;
+    return NULL;
+}
 void tf_hmx_free_weight(void *p) { (void)p; }
 int tf_hmx_gemm_q4_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t *c, uint32_t cs, uint32_t co, uint32_t m, uint32_t k, uint32_t n) {
     (void)a; (void)as; (void)b; (void)c; (void)cs; (void)co; (void)m; (void)k; (void)n;
@@ -559,15 +563,24 @@ int tf_hmx_init(void) {
     }
     g_max_m = want_max_m;
     g_a_cap = (size_t)g_max_m * 4096u;
-    g_c_cap = (size_t)g_max_m * 8192u;
+    g_c_cap = (size_t)g_max_m * 12288u;
     g_a_buf = (uint16_t *)hmx_rpcmem_alloc(g_a_cap * 2u);
     g_c_buf = (uint16_t *)hmx_rpcmem_alloc(g_c_cap * 2u);
+    if ((!g_a_buf || !g_c_buf) && g_max_m > 256u) {
+        if (g_a_buf) { p_rpcmem_free(g_a_buf); g_a_buf = NULL; }
+        if (g_c_buf) { p_rpcmem_free(g_c_buf); g_c_buf = NULL; }
+        g_max_m = 256u;
+        g_a_cap = 256u * 4096u;
+        g_c_cap = 256u * 12288u;
+        g_a_buf = (uint16_t *)hmx_rpcmem_alloc(g_a_cap * 2u);
+        g_c_buf = (uint16_t *)hmx_rpcmem_alloc(g_c_cap * 2u);
+    }
     if ((!g_a_buf || !g_c_buf) && g_max_m > 128u) {
         if (g_a_buf) { p_rpcmem_free(g_a_buf); g_a_buf = NULL; }
         if (g_c_buf) { p_rpcmem_free(g_c_buf); g_c_buf = NULL; }
         g_max_m = 128u;
         g_a_cap = 128u * 4096u;
-        g_c_cap = 128u * 8192u;
+        g_c_cap = 128u * 12288u;
         g_a_buf = (uint16_t *)hmx_rpcmem_alloc(g_a_cap * 2u);
         g_c_buf = (uint16_t *)hmx_rpcmem_alloc(g_c_cap * 2u);
     }
@@ -604,25 +617,18 @@ void tf_hmx_shutdown(void) {
     g_ready = 0;
 }
 
-void *tf_hmx_pack_q4_from_vk(
+static void pack_q4_tiles_into(
+    uint8_t *out,
     const uint8_t *w_q4,
     const uint16_t *sc_bf16,
     const uint16_t *bi_bf16,
     uint32_t n_out,
     uint32_t k_in
 ) {
-    if (!g_ready || !p_rpcmem_alloc) return NULL;
-    size_t total = tf_hmx_q4_bytes(n_out, k_in);
-    if (total == 0) return NULL;
-
-    uint8_t *dst_base = (uint8_t *)hmx_rpcmem_alloc(total);
-    if (!dst_base) return NULL;
-
     uint32_t n_ntiles = n_out / 64u;
     uint32_t n_ktiles = k_in / 512u;
     uint32_t gpr = k_in / 64u;
     uint32_t k_half = k_in / 2u;
-    uint8_t *out = dst_base;
 
     for (uint32_t ni = 0; ni < n_ntiles; ni++) {
         uint32_t n0 = ni * 64u;
@@ -681,69 +687,139 @@ void *tf_hmx_pack_q4_from_vk(
             }
         }
     }
+}
 
-    if ((g_audit_mode || g_cpu_ref_mode) && g_nwrecs < MAX_HMX_WEIGHTS) {
-        hmx_wrec_t *rec = &g_wrecs[g_nwrecs];
-        memset(rec, 0, sizeof(*rec));
-        rec->ptr = dst_base;
-        rec->n_out = n_out;
-        rec->k_in = k_in;
-        rec->layer_idx = g_pack_layer;
-        if (n_out == 8192u && k_in == 2048u) {
-            strcpy(rec->name, "qkv");
-            g_pack_kv_seen = 0;
-        } else if (n_out == 4096u && k_in == 2048u) {
-            strcpy(rec->name, "z");
-        } else if (n_out == 512u && k_in == 2048u) {
-            if (g_pack_kv_seen == 0) {
-                if (g_nwrecs > 0 && strcmp(g_wrecs[g_nwrecs - 1].name, "qkv") == 0)
-                    strcpy(g_wrecs[g_nwrecs - 1].name, "q");
-                strcpy(rec->name, "k");
-            } else {
-                strcpy(rec->name, "v");
-            }
-            g_pack_kv_seen++;
-        } else if (n_out == 2048u && k_in == 4096u) {
-            strcpy(rec->name, "wout");
-            g_pack_layer++;
-            g_pack_kv_seen = 0;
+static void record_packed_wrec(
+    uint8_t *dst_base,
+    const uint16_t *const *sc_bf16s,
+    const uint16_t *const *bi_bf16s,
+    const uint32_t *ns,
+    uint32_t count,
+    uint32_t n_out,
+    uint32_t k_in
+) {
+    if ((!g_audit_mode && !g_cpu_ref_mode) || g_nwrecs >= MAX_HMX_WEIGHTS) return;
+    hmx_wrec_t *rec = &g_wrecs[g_nwrecs];
+    memset(rec, 0, sizeof(*rec));
+    rec->ptr = dst_base;
+    rec->n_out = n_out;
+    rec->k_in = k_in;
+    rec->layer_idx = g_pack_layer;
+    if (n_out == 12288u && k_in == 2048u) {
+        strcpy(rec->name, "qkvz");
+        g_pack_kv_seen = 0;
+    } else if (n_out == 9216u && k_in == 2048u) {
+        strcpy(rec->name, "qsa_qkv");
+        g_pack_kv_seen = 0;
+    } else if (n_out == 8192u && k_in == 2048u) {
+        strcpy(rec->name, "qkv");
+        g_pack_kv_seen = 0;
+    } else if (n_out == 4096u && k_in == 2048u) {
+        strcpy(rec->name, "z");
+    } else if (n_out == 512u && k_in == 2048u) {
+        if (g_pack_kv_seen == 0) {
+            if (g_nwrecs > 0 && strcmp(g_wrecs[g_nwrecs - 1].name, "qkv") == 0)
+                strcpy(g_wrecs[g_nwrecs - 1].name, "q");
+            strcpy(rec->name, "k");
         } else {
-            snprintf(rec->name, sizeof(rec->name), "w%u", g_nwrecs);
+            strcpy(rec->name, "v");
         }
+        g_pack_kv_seen++;
+    } else if (n_out == 2048u && k_in == 4096u) {
+        strcpy(rec->name, "wout");
+        g_pack_layer++;
+        g_pack_kv_seen = 0;
+    } else {
+        snprintf(rec->name, sizeof(rec->name), "w%u", g_nwrecs);
+    }
 
-        size_t ng = (size_t)n_out * gpr;
-        rec->orig_sc_bf16 = (uint16_t *)malloc(ng * 2u);
-        rec->orig_bi_bf16 = (uint16_t *)malloc(ng * 2u);
-        if (rec->orig_sc_bf16) memcpy(rec->orig_sc_bf16, sc_bf16, ng * 2u);
-        if (rec->orig_bi_bf16) memcpy(rec->orig_bi_bf16, bi_bf16, ng * 2u);
-        rec->min_nz_sc = 1e30f;
+    uint32_t gpr = k_in / 64u;
+    size_t ng = (size_t)n_out * gpr;
+    rec->orig_sc_bf16 = (uint16_t *)malloc(ng * 2u);
+    rec->orig_bi_bf16 = (uint16_t *)malloc(ng * 2u);
+    size_t off = 0;
+    for (uint32_t p = 0; p < count; p++) {
+        size_t part_ng = (size_t)ns[p] * gpr;
+        if (rec->orig_sc_bf16) memcpy(rec->orig_sc_bf16 + off, sc_bf16s[p], part_ng * 2u);
+        if (rec->orig_bi_bf16) memcpy(rec->orig_bi_bf16 + off, bi_bf16s[p], part_ng * 2u);
+        off += part_ng;
+    }
+    rec->min_nz_sc = 1e30f;
+    if (rec->orig_sc_bf16 && rec->orig_bi_bf16) {
         for (size_t i = 0; i < ng; i++) {
-            float s = fabsf(bf16_to_f32(sc_bf16[i]));
-            float b = fabsf(bf16_to_f32(bi_bf16[i]));
+            float s = fabsf(bf16_to_f32(rec->orig_sc_bf16[i]));
+            float b = fabsf(bf16_to_f32(rec->orig_bi_bf16[i]));
             if (s > rec->max_sc) rec->max_sc = s;
             if (s > 0.0f && s < rec->min_nz_sc) rec->min_nz_sc = s;
             if (s > 65504.0f) rec->sc_ovf++;
             if (s > 0.0f && s < 6.1035156e-5f) {
                 rec->sc_sub++;
-                uint16_t h = bf16_to_fp16(sc_bf16[i]);
+                uint16_t h = bf16_to_fp16(rec->orig_sc_bf16[i]);
                 if ((h & 0x7FFFu) == 0) rec->sc_fl0++;
             }
             if (b > rec->max_bi) rec->max_bi = b;
             if (b > 65504.0f) rec->bi_ovf++;
             if (b > 0.0f && b < 6.1035156e-5f) {
                 rec->bi_sub++;
-                uint16_t h = bf16_to_fp16(bi_bf16[i]);
+                uint16_t h = bf16_to_fp16(rec->orig_bi_bf16[i]);
                 if ((h & 0x7FFFu) == 0) rec->bi_fl0++;
             }
         }
-        if (g_audit_mode && (rec->sc_ovf || rec->sc_fl0 || rec->bi_ovf || rec->bi_fl0 || rec->sc_sub > ng / 20u || rec->layer_idx == 0)) {
-            fprintf(stderr, "HMX_PACK L%02d.%-4s (%ux%u) sc[min=%.3g max=%.3g sub=%u fl0=%u ovf=%u] bi[max=%.3g sub=%u fl0=%u ovf=%u]\n",
-                    rec->layer_idx, rec->name, n_out, k_in,
-                    rec->min_nz_sc < 1e20f ? rec->min_nz_sc : 0.0f, rec->max_sc, rec->sc_sub, rec->sc_fl0, rec->sc_ovf,
-                    rec->max_bi, rec->bi_sub, rec->bi_fl0, rec->bi_ovf);
-        }
-        g_nwrecs++;
     }
+    if (g_audit_mode && (rec->sc_ovf || rec->sc_fl0 || rec->bi_ovf || rec->bi_fl0 || rec->sc_sub > ng / 20u || rec->layer_idx == 0)) {
+        fprintf(stderr, "HMX_PACK L%02d.%-7s (%ux%u) sc[min=%.3g max=%.3g sub=%u fl0=%u ovf=%u] bi[max=%.3g sub=%u fl0=%u ovf=%u]\n",
+                rec->layer_idx, rec->name, n_out, k_in,
+                rec->min_nz_sc < 1e20f ? rec->min_nz_sc : 0.0f, rec->max_sc, rec->sc_sub, rec->sc_fl0, rec->sc_ovf,
+                rec->max_bi, rec->bi_sub, rec->bi_fl0, rec->bi_ovf);
+    }
+    g_nwrecs++;
+}
+
+void *tf_hmx_pack_q4_from_vk(
+    const uint8_t *w_q4,
+    const uint16_t *sc_bf16,
+    const uint16_t *bi_bf16,
+    uint32_t n_out,
+    uint32_t k_in
+) {
+    if (!g_ready || !p_rpcmem_alloc) return NULL;
+    size_t total = tf_hmx_q4_bytes(n_out, k_in);
+    if (total == 0) return NULL;
+
+    uint8_t *dst_base = (uint8_t *)hmx_rpcmem_alloc(total);
+    if (!dst_base) return NULL;
+
+    pack_q4_tiles_into(dst_base, w_q4, sc_bf16, bi_bf16, n_out, k_in);
+    record_packed_wrec(dst_base, &sc_bf16, &bi_bf16, &n_out, 1u, n_out, k_in);
+    return dst_base;
+}
+
+void *tf_hmx_pack_q4_concat_from_vk(
+    const uint8_t *const *w_q4s,
+    const uint16_t *const *sc_bf16s,
+    const uint16_t *const *bi_bf16s,
+    const uint32_t *ns,
+    uint32_t count,
+    uint32_t k_in
+) {
+    if (!g_ready || !p_rpcmem_alloc || count == 0 || (k_in % 512u) != 0) return NULL;
+    uint32_t n_total = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        if ((ns[i] & 63u) != 0) return NULL;
+        n_total += ns[i];
+    }
+    size_t total = tf_hmx_q4_bytes(n_total, k_in);
+    if (total == 0) return NULL;
+
+    uint8_t *dst_base = (uint8_t *)hmx_rpcmem_alloc(total);
+    if (!dst_base) return NULL;
+
+    uint8_t *out = dst_base;
+    for (uint32_t i = 0; i < count; i++) {
+        pack_q4_tiles_into(out, w_q4s[i], sc_bf16s[i], bi_bf16s[i], ns[i], k_in);
+        out += tf_hmx_q4_bytes(ns[i], k_in);
+    }
+    record_packed_wrec(dst_base, sc_bf16s, bi_bf16s, ns, count, n_total, k_in);
     return dst_base;
 }
 
