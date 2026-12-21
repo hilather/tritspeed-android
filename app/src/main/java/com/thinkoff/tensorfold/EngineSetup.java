@@ -572,6 +572,8 @@ final class EngineSetup {
                 Os.unsetenv("TF_VK_DRY_LAST_N");
             }
 
+            Os.setenv("TF_VK_PIPELINE_CACHE_DIR",
+                    new File(c.getCacheDir(), "vk_pipeline_cache").getAbsolutePath(), true);
             Os.setenv("ADSP_LIBRARY_PATH", c.getApplicationInfo().nativeLibraryDir
                     + ";/vendor/lib/rfsa/dsp/sdk;/vendor/lib/rfsa/adsp", true);
         } catch (Exception ignored) {
