@@ -332,3 +332,34 @@ test "buildTieredTiles preserves full pair coverage and exact singleton remainde
     // Experts with c % 4 == 1: 1, 5, 9, 17, 65, 89 => 6 singletons preserved identically!
     try std.testing.expectEqual(@as(u32, 6), n_singletons);
 }
+
+test "MoeTileMode.parse handles default off, individual widths, auto, and hybrids" {
+    const off = MoeTileMode.parse(null, null);
+    try std.testing.expectEqual(TierKind.none, off.bm8);
+    try std.testing.expectEqual(TierKind.none, off.bm16);
+    try std.testing.expectEqual(TierKind.none, off.bm64);
+
+    const t1_8 = MoeTileMode.parse("8", null);
+    try std.testing.expectEqual(TierKind.t1, t1_8.bm8);
+    try std.testing.expectEqual(TierKind.none, t1_8.bm16);
+
+    const t1_auto = MoeTileMode.parse("auto", null);
+    try std.testing.expectEqual(TierKind.t1, t1_auto.bm8);
+    try std.testing.expectEqual(TierKind.t1, t1_auto.bm16);
+    try std.testing.expectEqual(TierKind.none, t1_auto.bm64);
+
+    const t2_64 = MoeTileMode.parse(null, "64");
+    try std.testing.expectEqual(TierKind.none, t2_64.bm8);
+    try std.testing.expectEqual(TierKind.none, t2_64.bm16);
+    try std.testing.expectEqual(TierKind.t2, t2_64.bm64);
+
+    const t2_auto = MoeTileMode.parse(null, "auto");
+    try std.testing.expectEqual(TierKind.t2, t2_auto.bm8);
+    try std.testing.expectEqual(TierKind.t2, t2_auto.bm16);
+    try std.testing.expectEqual(TierKind.t2, t2_auto.bm64);
+
+    const hybrid = MoeTileMode.parse("8", "64");
+    try std.testing.expectEqual(TierKind.t1, hybrid.bm8);
+    try std.testing.expectEqual(TierKind.none, hybrid.bm16);
+    try std.testing.expectEqual(TierKind.t2, hybrid.bm64);
+}
