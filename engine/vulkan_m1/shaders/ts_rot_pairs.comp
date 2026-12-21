@@ -1,0 +1,78 @@
+#version 450
+#include "common.glsl"
+
+// Pair-indexed blockwise signed Walsh-Hadamard rotation (FP32 in -> FP32 out).
+// Identical arithmetic and butterfly to ts_rot.comp (ts_rot_body.glsl), but indexes rows via
+// PAIRS[pc.pair_off + gl_WorkGroupID.y].y so overlapped MoE batches rotate only their own rows.
+// Dispatch: (len / n, batch_pair_cnt, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf { float IN[]; };
+layout(set = 0, binding = 1) readonly buffer SignBuf { int8_t SIGNS[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float OUT[]; };
+layout(set = 0, binding = 3) readonly buffer PairBuf { uvec2 PAIRS[]; }; // (x_tok_idx, out_row_idx)
+
+layout(push_constant) uniform PC {
+    uint len;        // values per vector
+    uint n;          // block size
+    float inv_sqrt_n;
+    uint pair_off;   // starting pair index for this batch
+} pc;
+
+shared float buf[2048];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint row = PAIRS[pc.pair_off + gl_WorkGroupID.y].y;
+    uint base = row * pc.len + gl_WorkGroupID.x * pc.n;
+    if (pc.n == 128u) {
+        float v0 = IN[base + t] * float(SIGNS[t]);
+        float v1 = IN[base + t + 64u] * float(SIGNS[t + 64u]);
+
+        // Stages h = 1, 2, 4, 8, 16: purely in-register subgroupShuffleXor (works on 32- and 64-lane GPUs).
+        for (uint h = 1u; h <= 16u; h <<= 1u) {
+            float sgn = ((t & h) == 0u) ? 1.0 : -1.0;
+            float p0 = subgroupShuffleXor(v0, h);
+            float p1 = subgroupShuffleXor(v1, h);
+            v0 = fma(sgn, v0, p0);
+            v1 = fma(sgn, v1, p1);
+        }
+        // Stage h = 32: in-register on 64-lane Adreno, 1 shared exchange on 32-lane GPUs.
+        if (gl_SubgroupSize >= 64u) {
+            float sgn = ((t & 32u) == 0u) ? 1.0 : -1.0;
+            float p0 = subgroupShuffleXor(v0, 32u);
+            float p1 = subgroupShuffleXor(v1, 32u);
+            v0 = fma(sgn, v0, p0);
+            v1 = fma(sgn, v1, p1);
+        } else {
+            buf[t] = v0;
+            buf[t + 64u] = v1;
+            barrier();
+            float sgn = ((t & 32u) == 0u) ? 1.0 : -1.0;
+            float p0 = buf[t ^ 32u];
+            float p1 = buf[(t ^ 32u) + 64u];
+            v0 = fma(sgn, v0, p0);
+            v1 = fma(sgn, v1, p1);
+        }
+        // Stage h = 64: purely local pair butterfly.
+        float a = v0 + v1;
+        float b = v0 - v1;
+        OUT[base + t] = a * pc.inv_sqrt_n;
+        OUT[base + t + 64u] = b * pc.inv_sqrt_n;
+        return;
+    }
+
+    for (uint i = t; i < pc.n; i += 64u) buf[i] = IN[base + i] * float(SIGNS[i]);
+    barrier();
+    for (uint h = 1u; h < pc.n; h <<= 1u) {
+        for (uint p = t; p < (pc.n >> 1u); p += 64u) {
+            uint i = (p / h) * (h << 1u) + (p % h);
+            float a = buf[i];
+            float b = buf[i + h];
+            buf[i] = a + b;
+            buf[i + h] = a - b;
+        }
+        barrier();
+    }
+    for (uint i = t; i < pc.n; i += 64u) OUT[base + i] = buf[i] * pc.inv_sqrt_n;
+}
