@@ -3238,105 +3238,7 @@ const StepTiming = struct {
     }
 };
 
-/// Bounded pack-once sidecar cache for CPU INT8 layouts requiring weight re-packing (2bit and tbl16/ptq3_sm).
-/// Allocated ONLY when cpu_int8_mode != 0 and layout is 2bit or tbl16 (0 bytes on default path or direct layout).
-const CpuPackCache = struct {
-    const Slot = struct {
-        key: i32 = -1,
-        planes: u32 = 0,
-        gu: []u8 = &.{},
-        dn: []u8 = &.{},
-    };
-    layout: u32,
-    d_model: u32,
-    d_ff: u32,
-    slots: []Slot,
-    key_to_slot: []i32,
-    next_evict: usize = 0,
-
-    fn init(a: std.mem.Allocator, layout: u32, d_model: u32, d_ff: u32, budget_mb: usize) !?CpuPackCache {
-        if (budget_mb == 0 or (layout != 1 and layout != 5)) return null;
-        const max_gu: usize = if (layout == 1)
-            @as(usize, 2 * d_ff) * @as(usize, d_model / 128) * 2 * 34
-        else
-            2 * c.ts_cpu_int8_ptq3_sm_bytes(d_ff, d_model, 2);
-        const max_dn: usize = if (layout == 1)
-            @as(usize, d_model) * @as(usize, d_ff / 128) * 2 * 34
-        else
-            c.ts_cpu_int8_ptq3_sm_bytes(d_model, d_ff, 2);
-        const slot_bytes = max_gu + max_dn;
-        if (slot_bytes == 0) return null;
-        const budget_bytes = budget_mb * 1024 * 1024;
-        const cap: usize = @max(@as(usize, 16), @min(@as(usize, 512), budget_bytes / slot_bytes));
-        const slots = try a.alloc(Slot, cap);
-        errdefer a.free(slots);
-        var inited: usize = 0;
-        errdefer for (0..inited) |i| {
-            a.free(slots[i].gu);
-            a.free(slots[i].dn);
-        };
-        for (0..cap) |i| {
-            const gu = try a.alloc(u8, max_gu);
-            errdefer a.free(gu);
-            const dn = try a.alloc(u8, max_dn);
-            slots[i] = .{ .key = -1, .planes = 0, .gu = gu, .dn = dn };
-            inited = i + 1;
-        }
-        const k2s = try a.alloc(i32, 41 * 256);
-        @memset(k2s, -1);
-        return .{
-            .layout = layout,
-            .d_model = d_model,
-            .d_ff = d_ff,
-            .slots = slots,
-            .key_to_slot = k2s,
-        };
-    }
-
-    fn deinit(self: *CpuPackCache, a: std.mem.Allocator) void {
-        for (self.slots) |sl| {
-            a.free(sl.gu);
-            a.free(sl.dn);
-        }
-        a.free(self.slots);
-        a.free(self.key_to_slot);
-    }
-
-    fn getOrPack(self: *CpuPackCache, key: i32, rec_ptr: [*]const u8, planes: u32, pack_ns_out: ?*u64) struct { gu: [*]const u8, dn: [*]const u8, hit: bool } {
-        const uk: usize = @intCast(key);
-        const cur = self.key_to_slot[uk];
-        if (cur >= 0) {
-            const sl = &self.slots[@intCast(cur)];
-            if (sl.key == key and sl.planes == planes) {
-                return .{ .gu = sl.gu.ptr, .dn = sl.dn.ptr, .hit = true };
-            }
-        }
-        const t0: u64 = if (pack_ns_out != null) nowNs() else 0;
-        const vidx = self.next_evict;
-        self.next_evict = (self.next_evict + 1) % self.slots.len;
-        const sl = &self.slots[vidx];
-        if (sl.key >= 0) {
-            self.key_to_slot[@intCast(sl.key)] = -1;
-        }
-        const raw_gu_row: usize = @as(usize, self.d_model / 128) * @as(usize, planes) * 28;
-        const raw_gu_half: usize = @as(usize, self.d_ff) * raw_gu_row;
-        const raw_gu_bytes: usize = 2 * raw_gu_half;
-        if (self.layout == 1) {
-            _ = c.ts_cpu_int8_pack_2bit(rec_ptr, 2 * self.d_ff, self.d_model, planes, sl.gu.ptr);
-            _ = c.ts_cpu_int8_pack_2bit(rec_ptr + raw_gu_bytes, self.d_model, self.d_ff, planes, sl.dn.ptr);
-        } else {
-            const g_sz = c.ts_cpu_int8_ptq3_sm_bytes(self.d_ff, self.d_model, planes);
-            _ = c.ts_cpu_int8_pack_ptq3_sm(rec_ptr, self.d_ff, self.d_model, planes, sl.gu.ptr);
-            _ = c.ts_cpu_int8_pack_ptq3_sm(rec_ptr + raw_gu_half, self.d_ff, self.d_model, planes, sl.gu.ptr + g_sz);
-            _ = c.ts_cpu_int8_pack_ptq3_sm(rec_ptr + raw_gu_bytes, self.d_model, self.d_ff, planes, sl.dn.ptr);
-        }
-        sl.key = key;
-        sl.planes = planes;
-        self.key_to_slot[uk] = @intCast(vidx);
-        if (pack_ns_out) |pns| pns.* += nowNs() - t0;
-        return .{ .gu = sl.gu.ptr, .dn = sl.dn.ptr, .hit = false };
-    }
-};
+const CpuPackCache = @import("cpu_pack_cache.zig").CpuPackCache;
 var step_timing: StepTiming = .{};
 var step_timing_on: i8 = -1;
 var gpu_prof_on: i8 = -1;
@@ -6738,6 +6640,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     const n_cpu: usize = @min(@as(usize, 16), raw_cpu);
                     const n_gpu_m: usize = sp.n_miss - n_cpu;
                     var pack_ns: u64 = 0;
+                    if (eng.cpu_pack_cache) |*cpc| cpc.beginLayer();
                     for (0..n_cpu) |ui| {
                         const sl: usize = um_miss[ui * 4 + 0];
                         const info = eng.ec.tsSlotPtrAndPlanes(sl);
@@ -6818,6 +6721,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     const n_cpu: usize = @min(@as(usize, 16), raw_cpu);
                     const n_gpu: usize = n_uniq - n_cpu;
                     var pack_ns: u64 = 0;
+                    if (eng.cpu_pack_cache) |*cpc| cpc.beginLayer();
                     for (0..n_cpu) |ui| {
                         const sl: usize = all_ent[ui][0];
                         const info = eng.ec.tsSlotPtrAndPlanes(sl);
@@ -6895,6 +6799,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 const n_gpu: usize = n_uniq - n_cpu;
                 var cpu_jobs: [16]c.TsCpuExpertJob = undefined;
                 var pack_ns: u64 = 0;
+                if (eng.cpu_pack_cache) |*cpc| cpc.beginLayer();
                 for (0..n_cpu) |ui| {
                     const sl: usize = um_all[ui * 4 + 0];
                     const info = eng.ec.tsSlotPtrAndPlanes(sl);
