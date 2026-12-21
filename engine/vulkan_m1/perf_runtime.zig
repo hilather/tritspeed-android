@@ -280,6 +280,39 @@ pub fn selectTopHotExperts(
     return list.toOwnedSlice(a);
 }
 
+/// A pack counts as mostly one-plane when its two-plane experts need at most 1/8 of the bytes its one-plane ones
+/// do (a two-plane record is twice as large). A pack with no two-plane expert has its own layout.
+pub fn mostlyOnePlane(n_one: u32, n_two: u32) bool {
+    return n_two > 0 and @as(u64, n_two) * 2 * 8 <= n_one;
+}
+
+pub const PoolSplit = struct { main: u32, aux: u32 };
+
+/// Slots for a mostly-one-plane pack: every two-plane expert gets a slot (up to 1/8 of the cache), the rest goes to
+/// one-plane slots, and neither pool is larger than the experts that can use it.
+pub fn splitMostlyOnePlane(total_bytes: usize, per_one: usize, per_two: usize, n_one: u32, n_two: u32) PoolSplit {
+    const aux: usize = @max(@as(usize, 16), @min(@as(usize, n_two), total_bytes / 8 / per_two));
+    const rest = total_bytes -| aux * per_two;
+    const main: usize = @max(@as(usize, 16), @min(@as(usize, n_one), rest / per_one));
+    return .{ .main = @intCast(main), .aux = @intCast(aux) };
+}
+
+test "mostly-one-plane packs get slots for every expert when they fit" {
+    try std.testing.expect(mostlyOnePlane(7450, 53));
+    try std.testing.expect(!mostlyOnePlane(7503, 0));
+    try std.testing.expect(!mostlyOnePlane(2099, 8397)); // twinplane keeps its split
+    const one: usize = 688128 + 256 + 12;
+    const two: usize = 1376256 + 256 + 12;
+    const mb: usize = 1024 * 1024;
+    const full = splitMostlyOnePlane(5300 * mb, one, two, 7450, 53);
+    try std.testing.expectEqual(@as(u32, 7450), full.main);
+    try std.testing.expectEqual(@as(u32, 53), full.aux);
+    const small = splitMostlyOnePlane(3000 * mb, one, two, 7450, 53);
+    try std.testing.expectEqual(@as(u32, 53), small.aux);
+    try std.testing.expect(small.main < 7450 and small.main > 4000);
+    try std.testing.expect(@as(usize, small.main) * one + @as(usize, small.aux) * two <= 3000 * mb);
+}
+
 /// Shared eviction victim selector used by both ExpertCache and host unit tests.
 /// Never returns a slot marked `pinned[i]` or `perm_pinned[i]` or listed in `prot`.
 pub fn pickEvictVictimLfuRange(
