@@ -41,6 +41,7 @@ public final class WebToolsTest {
         testContextTrimAndDynamicBudget();
         testAutoFetchFoldingAndSteps();
         testOfflineAndWifiOnlyDecisions();
+        testPrefixStabilityAcrossPreparations();
         System.out.println("WebToolsTest ok");
     }
 
@@ -487,8 +488,9 @@ public final class WebToolsTest {
         check(readDetail.length() > 850, "single fetched page should use full budget (~900 chars), got " + readDetail.length());
     }
 
-    // 10. Offline & Wi-Fi-only pre-flight decisions
+    // 10. Offline & Wi-Fi-only pre-flight decisions (including VPN over cellular vs VPN over Wi-Fi)
     private static void testOfflineAndWifiOnlyDecisions() {
+        check(!WebTools.DEFAULT_AUTO_FETCH_TOP, "auto-fetch top 2 must default to false");
         check(WebTools.offlineDecision(false, false, false, false) == null, "disabled web tools needs no offline note");
         check(WebTools.offlineDecision(true, true, false, false) == null, "online cellular ok when wifiOnly=false");
         check(WebTools.offlineDecision(true, true, true, true) == null, "online wifi ok when wifiOnly=true");
@@ -496,6 +498,65 @@ public final class WebToolsTest {
         check(noNet != null && noNet.toLowerCase().contains("no internet"), "offline note: " + noNet);
         String wifiBlocked = WebTools.offlineDecision(true, true, true, false);
         check(wifiBlocked != null && wifiBlocked.toLowerCase().contains("wi-fi"), "wifi-only note: " + wifiBlocked);
+
+        // Transport matrix: VPN over mobile data must NEVER count as Wi-Fi!
+        check(WebTools.isWifiOrEthernetTransports(true, false, false, false, false), "plain Wi-Fi");
+        check(WebTools.isWifiOrEthernetTransports(false, true, false, false, false), "plain Ethernet");
+        check(!WebTools.isWifiOrEthernetTransports(false, false, true, false, false), "plain cellular");
+        check(WebTools.isWifiOrEthernetTransports(true, false, false, true, false), "VPN declaring Wi-Fi underlying");
+        check(WebTools.isWifiOrEthernetTransports(false, false, false, true, true), "VPN without underlying, Wi-Fi active");
+        check(!WebTools.isWifiOrEthernetTransports(false, false, true, true, false), "VPN declaring cellular underlying");
+        check(!WebTools.isWifiOrEthernetTransports(false, false, false, true, false), "VPN over cellular without underlying");
+        check(!WebTools.isWifiOrEthernetTransports(true, false, true, true, true), "cellular present alongside Wi-Fi/VPN");
+    }
+
+    // 11. Exact KV prefix stability: message 0 stays identical across repeated preparations & online/offline notes
+    private static void testPrefixStabilityAcrossPreparations() throws Exception {
+        String sysWithTime = "System prompt. " + AgentTools.systemBlock(new java.util.Date(1700000000000L), true);
+        JSONArray history = new JSONArray()
+                .put(new JSONObject().put("role", "system").put("content", sysWithTime))
+                .put(new JSONObject().put("role", "user").put("content", "First question"))
+                .put(new JSONObject().put("role", "assistant").put("content", "First answer"))
+                .put(new JSONObject().put("role", "user").put("content", "Second question"));
+
+        // Preparation 1 and Preparation 2 of the same chat must produce the exact same prefix!
+        JSONArray prep1 = ThinkParser.stripThinkingFromHistory(history);
+        String n1 = ChatContext.webStatusNoteForHistory(prep1, true, true, true, null);
+        check(n1 == null, "online chat with online sys prompt needs no note");
+        prep1 = ChatContext.appendAppNoteToLastUser(prep1, n1);
+
+        JSONArray prep2 = ThinkParser.stripThinkingFromHistory(history);
+        String n2 = ChatContext.webStatusNoteForHistory(prep2, true, true, true, null);
+        prep2 = ChatContext.appendAppNoteToLastUser(prep2, n2);
+
+        check(prep1.toString().equals(prep2.toString()), "two preparations must be byte-for-byte identical");
+        check(prep1.getJSONObject(0).getString("content").equals(sysWithTime), "message 0 unchanged");
+
+        // Going offline mid-chat must NOT touch message 0 or prior turns; only newest user turn gets [App] note
+        String offNote = ChatContext.webStatusNoteForHistory(history, true, true, false,
+                "No internet connection — answering without web lookups.");
+        JSONArray savedOffHistory = ChatContext.appendAppNoteToLastUser(history, offNote);
+        check(savedOffHistory.getJSONObject(0).toString().equals(prep1.getJSONObject(0).toString()),
+                "offline note must keep message 0 byte-identical for KV prefix reuse");
+        check(savedOffHistory.getJSONObject(1).toString().equals(prep1.getJSONObject(1).toString()),
+                "prior user turn unchanged");
+        check(savedOffHistory.getJSONObject(2).toString().equals(prep1.getJSONObject(2).toString()),
+                "prior assistant turn unchanged");
+        check(savedOffHistory.getJSONObject(3).getString("content").contains("[App] No internet connection"),
+                "newest user turn gets [App] note");
+        // Idempotent when called twice with same note
+        check(ChatContext.appendAppNoteToLastUser(savedOffHistory, offNote).toString().equals(savedOffHistory.toString()),
+                "appendAppNoteToLastUser must be idempotent");
+        // Saving the [App] note in history keeps the exact KV prefix intact on the next turn (even when back online)
+        JSONArray nextTurnHistory = new JSONArray(savedOffHistory.toString())
+                .put(new JSONObject().put("role", "assistant").put("content", "Answered offline."))
+                .put(new JSONObject().put("role", "user").put("content", "Third question"));
+        JSONArray prepTurn1 = ThinkParser.stripThinkingFromHistory(savedOffHistory);
+        JSONArray prepTurn2 = ThinkParser.stripThinkingFromHistory(nextTurnHistory);
+        for (int i = 0; i < prepTurn1.length(); i++) {
+            check(prepTurn2.getJSONObject(i).toString().equals(prepTurn1.getJSONObject(i).toString()),
+                    "saved [App] note preserves exact KV prefix at index " + i);
+        }
     }
 
     private static String repeat(char ch, int n) {

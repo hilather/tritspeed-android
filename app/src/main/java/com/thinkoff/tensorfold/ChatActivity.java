@@ -3621,21 +3621,17 @@ public final class ChatActivity extends Activity {
                 : baseReplyTokens;
         final int webMaxChars = (webOn || turnGuard.isTainted()) ? WebTools.maxFetchChars(this) : 0;
 
-        JSONArray prepared = ThinkParser.stripThinkingFromHistory(history);
-        // Keep the system prompt synchronized with live online/offline state on multi-turn chats
-        // (so going offline mid-chat removes web_search/fetch_page and reconnecting restores them).
-        if (!canvasMode && tools && prepared.length() > 0) {
-            JSONObject sys0 = prepared.optJSONObject(0);
-            if (sys0 != null && "system".equals(sys0.optString("role"))
-                    && !CANVAS_SYSTEM.equals(sys0.optString("content"))) {
-                try {
-                    String synced = buildInitialSystemText(true, webOn);
-                    if (!synced.isEmpty()) {
-                        prepared.put(0, new JSONObject().put("role", "system").put("content", synced));
-                    }
-                } catch (JSONException ignored) {}
+        // Keep history[0] (system prompt) byte-for-byte immutable so engine KV exact-prefix reuse
+        // never misses when the clock minute changes or during tool follow-ups; save any online/offline
+        // [App] note onto the newest user turn in history (depth == 0) so later turns keep the exact prefix.
+        if (depth == 0 && !canvasMode && tools && webPrefOn) {
+            String availNote = webOn ? null : WebTools.availabilityNote(this);
+            String statusNote = ChatContext.webStatusNoteForHistory(history, true, true, webOn, availNote);
+            if (statusNote != null) {
+                history = ChatContext.appendAppNoteToLastUser(history, statusNote);
             }
         }
+        JSONArray prepared = ThinkParser.stripThinkingFromHistory(history);
         if (depth > 0) {
             prepared = ChatContext.trimOlderToolResults(prepared, 600);
         }
@@ -4509,7 +4505,7 @@ public final class ChatActivity extends Activity {
         fields.addView(webBox);
 
         android.widget.CheckBox autoFetchBox = new android.widget.CheckBox(this);
-        autoFetchBox.setText("Auto-read top 2 search results (fewer turns, faster cited answers)");
+        autoFetchBox.setText("Auto-read top 2 search results in one turn (adds ~20–30 s reading per search; off by default)");
         autoFetchBox.setTextColor(TEXT_SOFT);
         autoFetchBox.setTextSize(13f);
         autoFetchBox.setChecked(WebTools.autoFetchTop(this));

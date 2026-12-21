@@ -68,6 +68,7 @@ final class WebTools {
     static final int MAX_SNIPPET_CHARS = 200;
     static final int AUTO_FETCH_TOP_COUNT = 2;
     static final int AUTO_FETCH_MAX_ATTEMPTS = 3;
+    static final boolean DEFAULT_AUTO_FETCH_TOP = false;
 
     private static volatile HttpURLConnection activeConn;
     private static volatile boolean cancelled;
@@ -108,7 +109,7 @@ final class WebTools {
     }
 
     static boolean autoFetchTop(Context c) {
-        return EngineSetup.prefs(c).getBoolean(PREF_AUTO_FETCH_TOP, true);
+        return EngineSetup.prefs(c).getBoolean(PREF_AUTO_FETCH_TOP, DEFAULT_AUTO_FETCH_TOP);
     }
 
     static boolean wifiOnly(Context c) {
@@ -140,19 +141,45 @@ final class WebTools {
         return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
     }
 
+    /**
+     * Pure-Java Wi-Fi / Ethernet check that never mistakes a VPN over mobile data for Wi-Fi
+     * (even when the VPN service marks its TUN interface NOT_METERED without declaring underlying transports).
+     */
+    static boolean isWifiOrEthernetTransports(boolean activeWifi, boolean activeEthernet,
+                                              boolean activeCellular, boolean activeVpn,
+                                              boolean anyNonVpnWifiOrEthernet) {
+        if (activeCellular) return false;
+        if (activeWifi || activeEthernet) return true;
+        return activeVpn && anyNonVpnWifiOrEthernet;
+    }
+
     static boolean isOnWifiOrEthernet(Context c) {
         ConnectivityManager cm = (ConnectivityManager) c.getSystemService(Context.CONNECTIVITY_SERVICE);
         if (cm == null) return false;
         Network n = cm.getActiveNetwork();
         NetworkCapabilities caps = n == null ? null : cm.getNetworkCapabilities(n);
         if (caps == null) return false;
-        if (caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
-                || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
-            return true;
+        boolean activeWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        boolean activeEth = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+        boolean activeCell = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+        boolean activeVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+        boolean anyNonVpnWifiOrEth = false;
+        if (activeVpn && !activeWifi && !activeEth && !activeCell) {
+            Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (Network net : all) {
+                    NetworkCapabilities nc = cm.getNetworkCapabilities(net);
+                    if (nc == null || nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
+                    if (!nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue;
+                    if (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            || nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                        anyNonVpnWifiOrEth = true;
+                        break;
+                    }
+                }
+            }
         }
-        return caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN)
-                && !caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
-                && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED);
+        return isWifiOrEthernetTransports(activeWifi, activeEth, activeCell, activeVpn, anyNonVpnWifiOrEth);
     }
 
     /**
