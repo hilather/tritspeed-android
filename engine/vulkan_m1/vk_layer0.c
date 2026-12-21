@@ -1,4 +1,5 @@
 #include "vk_layer0.h"
+#include "vk_mem_select.h"
 #include <vulkan/vulkan.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -12,7 +13,6 @@
 #define MAX_SETS 8192
 #define MAX_PIPES 128
 #define MAX_SLABS 64
-#define SLAB_BYTES (256ull * 1024ull * 1024ull)
 
 typedef struct {
     VkDeviceMemory memory;
@@ -24,9 +24,10 @@ typedef struct {
 
 typedef struct {
     VkBuffer buffer;
-    VkDeviceMemory memory; // non-null only for dedicated (> SLAB_BYTES) allocations
+    VkDeviceMemory memory; // non-null only for dedicated (> slab) allocations
     void *mapped;
     VkDeviceSize size;
+    uint32_t mem_type;
 } VkBuf;
 
 typedef struct {
@@ -314,7 +315,7 @@ fail:
     return NULL;
 }
 
-int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
+int32_t tf_vk_l0_alloc_ex(void *opaque, size_t bytes, uint32_t alloc_class, void **out_mapped) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c || c->buf_count >= MAX_BUFS || bytes == 0) return -1;
     VkBuf b = {0};
@@ -326,36 +327,29 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
     if (vkCreateBuffer(c->device, &bci, NULL, &b.buffer) != VK_SUCCESS) return -1;
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(c->device, b.buffer, &mr);
-    uint32_t idx = UINT32_MAX;
-    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    /* Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (unified Adreno RAM). */
-    for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
-        if ((mr.memoryTypeBits & (1u << i)) &&
-            ((c->mem_props.memoryTypes[i].propertyFlags & (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) {
-            idx = i; break;
-        }
-    }
-    if (idx == UINT32_MAX) {
-        for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
-            if ((mr.memoryTypeBits & (1u << i)) &&
-                ((c->mem_props.memoryTypes[i].propertyFlags & want) == want)) {
-                idx = i; break;
-            }
-        }
-    }
+
+    uint32_t type_flags[32];
+    uint32_t tc = c->mem_props.memoryTypeCount < 32u ? c->mem_props.memoryTypeCount : 32u;
+    for (uint32_t i = 0; i < tc; ++i) type_flags[i] = c->mem_props.memoryTypes[i].propertyFlags;
+    uint32_t idx = tf_vk_select_mem_type(type_flags, tc, mr.memoryTypeBits, alloc_class);
     if (idx == UINT32_MAX) { drop_buf(c, &b); return -1; }
-    if (mr.size < SLAB_BYTES) {
+
+    const int want_map = (alloc_class != TF_VK_ALLOC_DEVICE_ONLY);
+    const VkDeviceSize slab_bytes = (VkDeviceSize)tf_vk_slab_bytes_for_class(alloc_class);
+    if (mr.size < slab_bytes) {
         VkDeviceSize align = mr.alignment < 256 ? 256 : mr.alignment;
         int32_t sidx = -1;
         for (uint32_t s = 0; s < c->slab_count; ++s) {
             if (c->slabs[s].mem_type != idx) continue;
+            if (want_map && !c->slabs[s].mapped) continue;
+            if (!want_map && c->slabs[s].mapped) continue;
             VkDeviceSize off = (c->slabs[s].used + align - 1) & ~(align - 1);
             if (off + mr.size <= c->slabs[s].size) { sidx = (int32_t)s; break; }
         }
         if (sidx < 0) {
             if (c->slab_count >= MAX_SLABS) { drop_buf(c, &b); return -1; }
             VkSlab sl = {0};
-            sl.size = SLAB_BYTES;
+            sl.size = slab_bytes;
             sl.mem_type = idx;
             VkMemoryAllocateInfo mai = {
                 .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -363,10 +357,12 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
                 .memoryTypeIndex = idx,
             };
             if (vkAllocateMemory(c->device, &mai, NULL, &sl.memory) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
-            if (vkMapMemory(c->device, sl.memory, 0, sl.size, 0, (void **)&sl.mapped) != VK_SUCCESS) {
-                vkFreeMemory(c->device, sl.memory, NULL);
-                drop_buf(c, &b);
-                return -1;
+            if (want_map) {
+                if (vkMapMemory(c->device, sl.memory, 0, sl.size, 0, (void **)&sl.mapped) != VK_SUCCESS) {
+                    vkFreeMemory(c->device, sl.memory, NULL);
+                    drop_buf(c, &b);
+                    return -1;
+                }
             }
             sidx = (int32_t)c->slab_count++;
             c->slabs[sidx] = sl;
@@ -374,7 +370,7 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         VkSlab *sl = &c->slabs[sidx];
         VkDeviceSize off = (sl->used + align - 1) & ~(align - 1);
         if (vkBindBufferMemory(c->device, b.buffer, sl->memory, off) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
-        b.mapped = sl->mapped + off;
+        b.mapped = want_map ? (sl->mapped + off) : NULL;
         b.memory = VK_NULL_HANDLE;
         sl->used = off + mr.size;
     } else {
@@ -385,13 +381,26 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         };
         if (vkAllocateMemory(c->device, &mai, NULL, &b.memory) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
         if (vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
-        if (vkMapMemory(c->device, b.memory, 0, bytes, 0, &b.mapped) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
+        if (want_map) {
+            if (vkMapMemory(c->device, b.memory, 0, bytes, 0, &b.mapped) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
+        }
     }
     b.size = bytes;
+    b.mem_type = idx;
     int32_t id = (int32_t)c->buf_count++;
     c->bufs[id] = b;
     if (out_mapped) *out_mapped = b.mapped;
     return id;
+}
+
+int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
+    return tf_vk_l0_alloc_ex(opaque, bytes, TF_VK_ALLOC_DEFAULT, out_mapped);
+}
+
+int32_t tf_vk_l0_buf_mem_type(void *opaque, int32_t buf_id) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || buf_id < 0 || (uint32_t)buf_id >= c->buf_count) return -1;
+    return (int32_t)c->bufs[buf_id].mem_type;
 }
 
 int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,

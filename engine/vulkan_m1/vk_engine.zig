@@ -91,9 +91,15 @@ const c = struct {
         pc_bytes: u32,
     };
 
+    pub const TF_VK_ALLOC_DEFAULT: u32 = 0;
+    pub const TF_VK_ALLOC_HOST_CACHED: u32 = 1;
+    pub const TF_VK_ALLOC_DEVICE_ONLY: u32 = 2;
+
     pub extern "c" fn tf_vk_l0_open(pipes: [*]const TfVkSpv, pipe_count: u32) ?*anyopaque;
     pub extern "c" fn tf_vk_l0_close(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
+    pub extern "c" fn tf_vk_l0_alloc_ex(ctx: *anyopaque, bytes: usize, alloc_class: u32, out_mapped: *?*anyopaque) i32;
+    pub extern "c" fn tf_vk_l0_buf_mem_type(ctx: *anyopaque, buf_id: i32) i32;
     pub extern "c" fn tf_vk_l0_make_set(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, count: u32) i32;
     pub extern "c" fn tf_vk_l0_make_set_ranged(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, offsets: [*]const u64, ranges: [*]const u64, count: u32) i32;
     pub extern "c" fn tf_vk_l0_begin(ctx: *anyopaque) c_int;
@@ -265,6 +271,13 @@ const VkBuf = struct {
     fn alloc(vk: *anyopaque, bytes: usize) !VkBuf {
         var mapped: ?*anyopaque = null;
         const id = c.tf_vk_l0_alloc(vk, bytes, &mapped);
+        if (id < 0 or mapped == null) return error.VkAllocFailed;
+        return .{ .id = id, .ptr = @ptrCast(mapped.?), .len = bytes };
+    }
+    fn allocReadback(vk: *anyopaque, bytes: usize, cached: bool) !VkBuf {
+        var mapped: ?*anyopaque = null;
+        const cls: u32 = if (cached) c.TF_VK_ALLOC_HOST_CACHED else c.TF_VK_ALLOC_DEFAULT;
+        const id = c.tf_vk_l0_alloc_ex(vk, bytes, cls, &mapped);
         if (id < 0 or mapped == null) return error.VkAllocFailed;
         return .{ .id = id, .ptr = @ptrCast(mapped.?), .len = bytes };
     }
@@ -3022,6 +3035,9 @@ const StepTiming = struct {
     record_ns: u64 = 0,
     gpu_ns: u64 = 0,
     prefetch_ns: u64 = 0,
+    readback_ns: u64 = 0,
+    chain_layers_ran: u64 = 0,
+    chain_batches: u64 = 0,
     mtp_ns: u64 = 0,
     mtp_calls: u64 = 0,
     mtp_chain_hits: u64 = 0,
@@ -3044,9 +3060,10 @@ const StepTiming = struct {
             }
         }.f;
         const mtp_ms: f64 = if (t.mtp_calls > 0) @as(f64, @floatFromInt(t.mtp_ns)) / 1e6 / @as(f64, @floatFromInt(t.mtp_calls)) else 0.0;
-        std.debug.print("VK_STEP_TIMING steps={d} per_step_ms total={d:.1} front={d:.1} demand={d:.1} record={d:.1} gpu_wait={d:.1} (prefetch_issue={d:.1}) mtp={d:.1} (chain={d}/{d}) submits_per_step={d:.1} demand_misses_per_step={d:.1} prefetch_loads_per_step={d:.1}\n", .{
+        const avg_chain: f64 = if (t.chain_batches > 0) @as(f64, @floatFromInt(t.chain_layers_ran)) / @as(f64, @floatFromInt(t.chain_batches)) else 0.0;
+        std.debug.print("VK_STEP_TIMING steps={d} per_step_ms total={d:.1} front={d:.1} demand={d:.1} record={d:.1} gpu_wait={d:.1} readback={d:.3} (prefetch_issue={d:.1}) mtp={d:.1} (chain={d}/{d} avg_layers={d:.2}) submits_per_step={d:.1} demand_misses_per_step={d:.1} prefetch_loads_per_step={d:.1}\n", .{
             t.steps,                       ms(t.total_ns, n),  ms(t.front_ns, n), ms(t.demand_ns, n), ms(t.record_ns, n),
-            ms(t.gpu_ns, n),               ms(t.prefetch_ns, n), mtp_ms, t.mtp_chain_hits, t.mtp_calls,
+            ms(t.gpu_ns, n),               ms(t.readback_ns, n), ms(t.prefetch_ns, n), mtp_ms, t.mtp_chain_hits, t.mtp_calls, avg_chain,
             @as(f64, @floatFromInt(t.submits)) / n,
             @as(f64, @floatFromInt(t.misses)) / n,
             @as(f64, @floatFromInt(t.loads -| t.misses)) / n,
@@ -3350,6 +3367,8 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: 
     return 1280;
 }
 
+const MAX_CHAIN_LAYERS: usize = 12;
+
 pub const VkQwen4Engine = struct {
     a: std.mem.Allocator,
     model_dir: []u8,
@@ -3453,8 +3472,8 @@ pub const VkQwen4Engine = struct {
     b_union_chain: VkBuf = undefined,
     b_ind_chain: VkBuf = undefined,
     s_chain_plan: i32 = -1,
-    s_ts_gu_chain: [6]i32 = @splat(-1),
-    s_ts_dn_chain: [6]i32 = @splat(-1),
+    s_ts_gu_chain: [MAX_CHAIN_LAYERS]i32 = @splat(-1),
+    s_ts_dn_chain: [MAX_CHAIN_LAYERS]i32 = @splat(-1),
     b_spec_tiles_hit: VkBuf = undefined,
     b_spec_pairs_hit: VkBuf = undefined,
     b_spec_tiles_miss: VkBuf = undefined,
@@ -3719,15 +3738,22 @@ pub const VkQwen4Engine = struct {
         const b_qsa_q = try VkBuf.alloc(vk, m4_mult * NQ * HD * 2);
         const b_qsa_out = try VkBuf.alloc(vk, m4_mult * NQ * HD * 2);
         const b_branch = try VkBuf.alloc(vk, m4_mult * D * 2);
+        const cached_readback: bool = blk_cr: {
+            if (std.c.getenv("TF_VK_CACHED_READBACK")) |v| {
+                const s = std.mem.span(v);
+                if (s.len > 0 and s[0] != '0') break :blk_cr true;
+            }
+            break :blk_cr false;
+        };
         const b_rlog = try VkBuf.alloc(vk, if (want_mtp) 4 * RLOG_STRIDE_B else (NE + 1) * 4);
-        const b_picks = try VkBuf.alloc(vk, if (want_mtp) 4 * PICKS_STRIDE_B else (TK + 1) * 4);
+        const b_picks = try VkBuf.allocReadback(vk, if (want_mtp) 4 * PICKS_STRIDE_B else (TK + 1) * 4, cached_readback);
         const b_wts = try VkBuf.alloc(vk, if (want_mtp) 4 * PICKS_STRIDE_B else (TK + 1) * 4);
         const b_am_pv = try VkBuf.alloc(vk, m4_mult * 256 * 4);
         const b_am_pi = try VkBuf.alloc(vk, m4_mult * 256 * 4);
         const b_am_pnf = try VkBuf.alloc(vk, m4_mult * 256 * 4);
-        const b_am_out = try VkBuf.alloc(vk, if (want_mtp) 1024 else 16);
+        const b_am_out = try VkBuf.allocReadback(vk, if (want_mtp) 1024 else 16, cached_readback);
         const b_pf_logs = try VkBuf.alloc(vk, if (want_mtp) 2 * RLOG_STRIDE_B else (NE + 1) * 4);
-        const b_pf_picks = try VkBuf.alloc(vk, if (want_mtp) 2 * PICKS_STRIDE_B else (TK + 1) * 4);
+        const b_pf_picks = try VkBuf.allocReadback(vk, if (want_mtp) 2 * PICKS_STRIDE_B else (TK + 1) * 4, cached_readback);
         const b_pf_wts = try VkBuf.alloc(vk, if (want_mtp) 2 * PICKS_STRIDE_B else (TK + 1) * 4);
         var wr_ids: [40]i32 = @splat(-1);
         var wg_ids: [40]i32 = @splat(-1);
@@ -3757,7 +3783,7 @@ pub const VkQwen4Engine = struct {
         const b_ple_normed = try VkBuf.alloc(vk, m4_mult * W * 2);
         const b_ple_tail = try VkBuf.alloc(vk, (if (want_mtp) @as(usize, 5) else 1) * (mc.ple_conv - 1) * mc.ngram * W * 2);
         @memset(b_ple_tail.asU16(), 0);
-        const b_logits = try VkBuf.alloc(vk, m4_mult * VOCAB * 2);
+        const b_logits = try VkBuf.allocReadback(vk, m4_mult * VOCAB * 2, cached_readback);
         // 4 slots * 64 entries * 8 bytes = 2048 bytes (each slot 512-byte aligned)
         const b_dry = try VkBuf.alloc(vk, 4 * dry.MAX_CANDIDATES * @sizeOf(dry.Candidate));
 
@@ -3769,8 +3795,8 @@ pub const VkQwen4Engine = struct {
         var spec_tile_bufs: [4]VkBuf = undefined;
         var chain_bufs: [2]VkBuf = undefined;
         var s_chain_plan: i32 = -1;
-        var s_ts_gu_chain: [6]i32 = @splat(-1);
-        var s_ts_dn_chain: [6]i32 = @splat(-1);
+        var s_ts_gu_chain: [MAX_CHAIN_LAYERS]i32 = @splat(-1);
+        var s_ts_dn_chain: [MAX_CHAIN_LAYERS]i32 = @splat(-1);
         var ts_sin_id: i32 = -1;
         var ts_smid_id: i32 = -1;
         var b_ts_h_id: i32 = -1;
@@ -3791,8 +3817,8 @@ pub const VkQwen4Engine = struct {
             const b_sp_hit = try VkBuf.alloc(vk, 32 * 8);
             const b_st_miss = try VkBuf.alloc(vk, 32 * 16);
             const b_sp_miss = try VkBuf.alloc(vk, 32 * 8);
-            const b_union_chain = try VkBuf.alloc(vk, 6 * 16 * 16);
-            const b_ind_chain = try VkBuf.alloc(vk, 6 * 128 * 4);
+            const b_union_chain = try VkBuf.alloc(vk, MAX_CHAIN_LAYERS * 16 * 16);
+            const b_ind_chain = try VkBuf.allocReadback(vk, MAX_CHAIN_LAYERS * 128 * 4, cached_readback);
             @memset(b_ind_chain.asU32(), 0);
             chain_bufs = .{ b_union_chain, b_ind_chain };
             spec_tile_bufs = .{ b_st_hit, b_sp_hit, b_st_miss, b_sp_miss };
@@ -3812,7 +3838,7 @@ pub const VkQwen4Engine = struct {
             ts_sets[8] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_GATE_UP_MB, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, 9);
             ts_sets[9] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_DOWN_MB, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, 9);
             s_chain_plan = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_CHAIN_PLAN_M2, &[_]i32{ b_picks.id, ec.b_k2s.id, b_union_chain.id, b_ind_chain.id }, 4);
-            for (0..6) |ci| {
+            for (0..MAX_CHAIN_LAYERS) |ci| {
                 const u_off: u64 = @as(u64, ci) * 256;
                 const o_c = [_]u64{ 0, 0, 0, u_off, 0, 0, 0, 0 };
                 const r_c = [_]u64{ 0, 0, 0, 256, 0, 0, 0, 0 };
@@ -4346,10 +4372,10 @@ pub const VkQwen4Engine = struct {
                 const max_t: usize = @as(usize, units) * ut;
                 const gdn_stride: usize = if (want_mtp) PW_STRIDE else PW;
                 const attn_dim: usize = @max(@as(usize, VW), @as(usize, NQ * HD));
-                const b_hm = try VkBuf.alloc(vk, max_t * D * 2);
+                const b_hm = try VkBuf.allocReadback(vk, max_t * D * 2, cached_readback);
                 const b_hg = try VkBuf.alloc(vk, max_t * gdn_stride * 2);
                 const b_hq = try VkBuf.alloc(vk, max_t * QSA_PW * 2);
-                const b_ha = try VkBuf.alloc(vk, max_t * attn_dim * 2);
+                const b_ha = try VkBuf.allocReadback(vk, max_t * attn_dim * 2, cached_readback);
                 const b_hb = try VkBuf.alloc(vk, max_t * D * 2);
                 const b_hi = try VkBuf.alloc(vk, @as(usize, units) * sz_inj);
                 ck.?.hmx_on = true;
@@ -4626,7 +4652,7 @@ pub const VkQwen4Engine = struct {
             eng.chain_layers_max = blk_cl: {
                 if (std.c.getenv("TF_VK_CHAIN_LAYERS")) |v| {
                     const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 4;
-                    break :blk_cl @min(@as(u32, 6), parsed);
+                    break :blk_cl @min(@as(u32, MAX_CHAIN_LAYERS), parsed);
                 }
                 break :blk_cl 4;
             };
@@ -4641,6 +4667,14 @@ pub const VkQwen4Engine = struct {
             if (std.c.getenv("TF_VK_TS_CHECK")) |v| eng.ts_check_left = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 3;
             eng.spec_max = 0; // staged speculative loads copy NVFP4 records; not used with ternary slots
         }
+        std.debug.print("VK_MEM_CLASSES cached_readback={d} picks_type={d} logits_type={d} ind_type={d} chain_max={d}/{d}\n", .{
+            @intFromBool(cached_readback),
+            c.tf_vk_l0_buf_mem_type(vk, b_picks.id),
+            c.tf_vk_l0_buf_mem_type(vk, b_logits.id),
+            if (eng.ts_on) c.tf_vk_l0_buf_mem_type(vk, eng.b_ind_chain.id) else -1,
+            eng.chain_layers_max,
+            MAX_CHAIN_LAYERS,
+        });
         eng.mtp_vocab_cfg = blk: {
             if (std.c.getenv("TF_VK_MTP_VOCAB")) |v| {
                 break :blk std.fmt.parseInt(u32, std.mem.span(v), 10) catch 49152;
@@ -5972,8 +6006,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             }
             const has_pf_cand = (eng.pf_max > 0 and L + 1 < eng.mc.layers);
             if (has_pf_cand) {
+                const st_rb0: u64 = if (st_on) nowNs() else 0;
                 @memcpy(saved_pf0[0..eng.TK], pf_picks_u32[0..eng.TK]);
                 @memcpy(saved_pf1[0..eng.TK], pf_picks1_u32[0..eng.TK]);
+                if (st_on) step_timing.readback_ns += nowNs() - st_rb0;
             }
             const gp = st_on and gpuProfOn();
             const use_hit_overlap = eng.ts_on and eng.hit_overlap and !eng.hasHereticMoeCol();
@@ -6127,7 +6163,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 // Adaptive Zero-Miss Multi-Layer GPU Chaining (vkCmdDispatchIndirect):
                 // - Only cap chain depth when pf_plan actually enqueues prefetches (after pf_guard filtering!).
                 // - High-confidence shared miss -> chain 1 layer; low-confidence single-token -> chain 2;
-                //   zero prefetches -> full chain_layers_max (6) layers!
+                //   zero prefetches -> full chain_layers_max (up to MAX_CHAIN_LAYERS) layers!
                 const can_chain_pf = (!do_pf_l) or (eng.async_pf and eng.ec.n_bg > 0);
                 const max_chain_here: u32 = if (!do_pf_l)
                     eng.chain_layers_max
@@ -6233,7 +6269,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             }
             var advance: usize = 1;
             if (n_chained > 0) {
+                const st_rb1: u64 = if (st_on) nowNs() else 0;
                 const ind = eng.b_ind_chain.asU32();
+                var ran_here: u64 = 0;
                 for (0..n_chained) |ci| {
                     const ok_u = ind[ci * 128 + 76];
                     if (ok_u == 0) break;
@@ -6251,6 +6289,12 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         eng.ec.hits += 1;
                     }
                     advance += 1;
+                    ran_here += 1;
+                }
+                if (st_on) {
+                    step_timing.readback_ns += nowNs() - st_rb1;
+                    step_timing.chain_batches += 1;
+                    step_timing.chain_layers_ran += ran_here;
                 }
             }
             L += advance;

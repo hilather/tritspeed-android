@@ -233,6 +233,9 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         echo "zig test $tf"
         "$ZIG" test -lc "$tf"
     done
+    echo "c test tests/vk_mem_select_test.c"
+    "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_mem_select_test.c -o "$out/vk_mem_select_test"
+    "$out/vk_mem_select_test"
 else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2
     exit 1
