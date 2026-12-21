@@ -404,7 +404,13 @@ int ts_hmx_int8_init(uint32_t d_model, uint32_t d_ff, int *out_zero_copy_ok) {
     }
     if (d_model == 0u || (d_model % 128u) != 0u || d_ff == 0u || (d_ff % 128u) != 0u) return -1;
 
-    /* Probe backend preference: auto (default: try CDSP method 5 if ready, else host uh model), dsp, or sim. */
+    /*
+     * Backend selection:
+     *   TF_VK_HMX_INT8_BACKEND=hmx  -> method 5 real Hexagon v81 HMX int8 path (default when DSP ready)
+     *   TF_VK_HMX_INT8_BACKEND=hvx  -> method 5 4-thread HVX vrmpy fallback path
+     *   TF_VK_HMX_INT8_BACKEND=sim  -> host bit-exact HMX-uh model
+     *   TF_VK_HMX_INT8_DSP_MODE=hvx -> alias to force HVX fallback on method 5
+     */
     g_hmx_i8_try_dsp = 1;
     g_hmx_i8_dsp_force_hvx = 0;
     const char *ed = getenv("TF_VK_HMX_INT8_DSP_MODE");
@@ -412,9 +418,17 @@ int ts_hmx_int8_init(uint32_t d_model, uint32_t d_ff, int *out_zero_copy_ok) {
         g_hmx_i8_dsp_force_hvx = 1;
     }
     const char *eb = getenv("TF_VK_HMX_INT8_BACKEND");
-    if (eb && strcmp(eb, "sim") == 0) {
-        g_hmx_i8_try_dsp = 0;
-    } else if (!tf_hmx_ready()) {
+    if (eb) {
+        if (strcmp(eb, "sim") == 0) {
+            g_hmx_i8_try_dsp = 0;
+        } else if (strcmp(eb, "hvx") == 0) {
+            g_hmx_i8_try_dsp = 1;
+            g_hmx_i8_dsp_force_hvx = 1;
+        } else if (strcmp(eb, "hmx") == 0 || strcmp(eb, "dsp") == 0 || strcmp(eb, "auto") == 0) {
+            g_hmx_i8_try_dsp = 1;
+        }
+    }
+    if (g_hmx_i8_try_dsp && !tf_hmx_ready()) {
         (void)tf_hmx_init();
     }
     if (!tf_hmx_ready()) g_hmx_i8_try_dsp = 0;
