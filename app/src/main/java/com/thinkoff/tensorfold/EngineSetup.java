@@ -39,6 +39,8 @@ final class EngineSetup {
     static final String PREF_HERETIC = "heretic_edit";           // default true: use the Heretic pack when present
     static final String PREF_PACE_MODE = "pace_mode";            // "auto" | "off" | "fixed"
     static final String PREF_PACE_FIXED_TPS = "pace_fixed_tps";  // 4..30, default 8
+    static final String PREF_COOL_MODE = "cool_mode";            // Item 8: one-tap Cool mode (10 tok/s + 400 ms read pace)
+    static final int COOL_FIXED_TPS = 10;
     static final String PREF_MAX_CTX = "max_ctx";                // 4096 (default), 8192, 16384, 32768
     static final String PREF_PROMPT_SPEEDS = "prompt_speed_samples";
 
@@ -389,6 +391,14 @@ final class EngineSetup {
 
     static int paceFixedTps(Context c) {
         return Pace.clampFixedTps(prefs(c).getInt(PREF_PACE_FIXED_TPS, Pace.DEFAULT_FIXED_TPS));
+    }
+
+    static boolean coolMode(Context c) {
+        return prefs(c).getBoolean(PREF_COOL_MODE, false);
+    }
+
+    static void setCoolMode(Context c, boolean on) {
+        prefs(c).edit().putBoolean(PREF_COOL_MODE, on).apply();
     }
 
     // ---------- Model folder, Thinking & DRY ----------

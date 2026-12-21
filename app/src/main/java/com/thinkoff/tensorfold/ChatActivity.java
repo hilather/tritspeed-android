@@ -89,8 +89,14 @@ public final class ChatActivity extends Activity {
             + "```html code block, using HTML5 canvas and vanilla JavaScript, not Python, with no external libraries. "
             + "Keep the page compact: at most 100 lines, no comments, no explanation after the code block.)";
 
+    private static final String SHORT_SPOKEN_RULE = " Keep replies to one or two short sentences.";
+
+    private boolean shortSpokenAnswers() {
+        return getPreferences(0).getBoolean("voice_short_answers", true);
+    }
+
     private String defaultSystemInstruction() {
-        return defaultSystemInstruction(WebTools.enabled(this), voice != null && voice.active());
+        return defaultSystemInstruction(WebTools.enabled(this), false);
     }
 
     private String defaultSystemInstruction(boolean webOn, boolean voiceOn) {
@@ -104,8 +110,8 @@ public final class ChatActivity extends Activity {
             name = mod.toLowerCase().startsWith(mfg.toLowerCase()) ? mod : (mfg + " " + mod).trim();
         }
         String dev = (name == null || name.trim().isEmpty()) ? "this phone" : ("this phone (" + name.trim() + ")");
-        String lengthRule = voiceOn
-                ? " Keep replies to one or two short sentences."
+        String lengthRule = (voiceOn && shortSpokenAnswers())
+                ? SHORT_SPOKEN_RULE
                 : " Answer fully but without padding: lead with the answer, then the supporting detail.";
         if (webOn) {
             return "You are " + MODEL_DISPLAY + " running on " + dev
@@ -622,11 +628,16 @@ public final class ChatActivity extends Activity {
     private TextView attachmentChipLabel;
     private TextView attachmentChipClear;
     private TextView newChatBtn;
+    private TextView handsFreeBtn;
     private TextView canvasToggleBtn;
     private TextView settingsBtn;
     private TextView thinkChipBtn;
     private TextView voiceBtn;
     private TextView actionBtn;
+    private String dictationPrefix = "";
+    private int nextBubbleSpeakId = 0;
+    private final java.util.Map<String, AssistantBubble> speakableBubbles = new java.util.LinkedHashMap<>();
+    private static final String STATE_HANDS_FREE = "voice_hands_free_desired";
     private String reasoningEffort = EngineSetup.EFFORT_OFF;
     private final WebSecurity.TurnGuard turnGuard = new WebSecurity.TurnGuard();
 
@@ -944,7 +955,7 @@ public final class ChatActivity extends Activity {
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
         layoutSplit();
 
-        // Setup rendered answers & voice loop
+        // Setup rendered answers & voice loop (Item 7: dictation, hands-free loop, per-answer speaker button)
         answerRenderer = new AnswerRenderer(this, new AnswerRenderer.LinkOpener() {
             @Override public void openVerifiedUrl(String url) {
                 ChatActivity.this.openVerifiedUrl(url);
@@ -959,6 +970,21 @@ public final class ChatActivity extends Activity {
                 submit();
             }
 
+            public void dictationText(String text, boolean finalResult) {
+                String base = dictationPrefix == null ? "" : dictationPrefix;
+                String combined = base.isEmpty() ? text : (base + " " + text);
+                input.setText(combined);
+                input.setSelection(combined.length());
+                if (finalResult) dictationPrefix = "";
+            }
+
+            public void dictationActive(boolean active) {
+                if (active) {
+                    dictationPrefix = input.getText().toString().trim();
+                }
+                updateVoiceButton(active);
+            }
+
             public void voiceStatus(String text) {
                 setStatus(text, DOT_READY, false);
             }
@@ -969,11 +995,20 @@ public final class ChatActivity extends Activity {
                 } else {
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
                 }
-                updateVoiceButton(active);
+                updateHandsFreeButton(active);
                 updateActionButton();
             }
+
+            public void speakingMessageChanged(String activeId) {
+                for (java.util.Map.Entry<String, AssistantBubble> e : speakableBubbles.entrySet()) {
+                    e.getValue().setSpeaking(e.getKey().equals(activeId));
+                }
+            }
         });
-        voice.silenceMillis(getPreferences(0).getInt("voice_silence_ms", 1500));
+        android.content.SharedPreferences initPrefs = getPreferences(0);
+        voice.silenceMillis(initPrefs.getInt("voice_silence_ms", 1500));
+        voice.speechRate(initPrefs.getFloat("voice_speech_rate", SpeechText.DEFAULT_SPEECH_RATE));
+        voice.preferredVoiceName(initPrefs.getString("voice_tts_name", ""));
 
         buildWelcomeView();
         refreshModelCheck();
@@ -982,6 +1017,10 @@ public final class ChatActivity extends Activity {
         updateActionButton();
         updateNewChatButton();
         updateVoiceButton(false);
+        updateHandsFreeButton(false);
+        if (b != null && b.getBoolean(STATE_HANDS_FREE, false) && EngineBridge.ready()) {
+            voice.restoreHandsFreeDesired(true);
+        }
         maybeShowWebToolsNotice();
         ioWorker.execute(() -> ImageAttachment.sweepOrphanedRgbCache(this));
         libraryWorker.execute(() -> LibraryIndex.ensureScheduledIfNeeded(getApplicationContext()));
@@ -1155,7 +1194,27 @@ public final class ChatActivity extends Activity {
         titleCol.addView(subRow);
         bar.addView(titleCol, centerLp);
 
-        // Right: Canvas split toggle + Settings
+        // Right: Hands-free toggle + Canvas split toggle + Settings
+        handsFreeBtn = new TextView(this);
+        handsFreeBtn.setText("Hands-free");
+        handsFreeBtn.setTextSize(11.5f);
+        handsFreeBtn.setTypeface(null, Typeface.BOLD);
+        handsFreeBtn.setTextColor(TEXT_MUTED);
+        handsFreeBtn.setPadding(dp(9), dp(6), dp(9), dp(6));
+        handsFreeBtn.setBackground(rounded(SURFACE, 14, BORDER, 1));
+        handsFreeBtn.setOnClickListener(v -> {
+            if (!EngineBridge.ready()) return;
+            if (busy && !voice.active() && !voice.handsFreeDesired()) {
+                Toast.makeText(this, "Wait for the current task to finish before starting Hands-free.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            voice.toggleHandsFree();
+        });
+        LinearLayout.LayoutParams hfLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hfLp.setMarginEnd(dp(6));
+        bar.addView(handsFreeBtn, hfLp);
+
         canvasToggleBtn = new TextView(this);
         canvasToggleBtn.setText("Canvas");
         canvasToggleBtn.setTextSize(12);
@@ -1408,10 +1467,8 @@ public final class ChatActivity extends Activity {
         voiceBtn.setTypeface(null, Typeface.BOLD);
         voiceBtn.setGravity(Gravity.CENTER);
         voiceBtn.setOnClickListener(v -> {
-            if (!EngineBridge.ready()) return;
-            boolean wasActive = voice.active();
-            voice.toggle();
-            if (wasActive) setStatus("Voice paused", DOT_READY, false);
+            if (busy) return;
+            voice.toggleDictate();
         });
         LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(dp(36), dp(36));
         micLp.setMargins(dp(2), dp(3), dp(6), dp(3));
@@ -2009,17 +2066,31 @@ public final class ChatActivity extends Activity {
         actionBtn.setEnabled(canSend);
     }
 
-    private void updateVoiceButton(boolean active) {
-        if (active) {
-            voiceBtn.setText("On");
+    private void updateVoiceButton(boolean dictatingNow) {
+        if (dictatingNow) {
+            voiceBtn.setText("Stop");
             voiceBtn.setTextColor(Color.WHITE);
             voiceBtn.setBackground(circle(HOTPINK, 0x88FFFFFF, 1));
         } else {
             voiceBtn.setText("Mic");
-            voiceBtn.setTextColor(EngineBridge.ready() && !busy ? LAVENDER : TEXT_DIM);
+            voiceBtn.setTextColor(!busy ? LAVENDER : TEXT_DIM);
             voiceBtn.setBackground(circle(SURFACE_RAISED, BORDER, 1));
         }
-        voiceBtn.setEnabled(EngineBridge.ready() && !busy);
+        voiceBtn.setEnabled(!busy || dictatingNow);
+    }
+
+    private void updateHandsFreeButton(boolean active) {
+        if (handsFreeBtn == null) return;
+        if (active) {
+            handsFreeBtn.setText("Hands-free ●");
+            handsFreeBtn.setTextColor(Color.WHITE);
+            handsFreeBtn.setBackground(rounded(HOTPINK, 14, 0x88FFFFFF, 1));
+        } else {
+            handsFreeBtn.setText("Hands-free");
+            handsFreeBtn.setTextColor(EngineBridge.ready() ? LAVENDER : TEXT_DIM);
+            handsFreeBtn.setBackground(rounded(SURFACE, 14, BORDER, 1));
+        }
+        handsFreeBtn.setEnabled(EngineBridge.ready());
     }
 
     private void updateNewChatButton() {
@@ -2357,21 +2428,27 @@ public final class ChatActivity extends Activity {
     }
 
     private static final class AssistantBubble {
+        final String speakId;
         final TextView body;
         final LinearLayout richBody;
         final ProgressBar spinner;
+        final TextView speakBtn;
         final LinearLayout thinkBox;
         final TextView thinkHeader;
         final TextView thinkBody;
         final LinearLayout stepsBox;
         final LinearLayout sourcesBox;
         boolean thinkExpanded;
+        String speakText = "";
 
-        AssistantBubble(TextView body, LinearLayout richBody, ProgressBar spinner, LinearLayout thinkBox,
-                        TextView thinkHeader, TextView thinkBody, LinearLayout stepsBox, LinearLayout sourcesBox) {
+        AssistantBubble(String speakId, TextView body, LinearLayout richBody, ProgressBar spinner, TextView speakBtn,
+                        LinearLayout thinkBox, TextView thinkHeader, TextView thinkBody,
+                        LinearLayout stepsBox, LinearLayout sourcesBox) {
+            this.speakId = speakId;
             this.body = body;
             this.richBody = richBody;
             this.spinner = spinner;
+            this.speakBtn = speakBtn;
             this.thinkBox = thinkBox;
             this.thinkHeader = thinkHeader;
             this.thinkBody = thinkBody;
@@ -2388,6 +2465,17 @@ public final class ChatActivity extends Activity {
         void showRichBody() {
             body.setVisibility(View.GONE);
             richBody.setVisibility(View.VISIBLE);
+        }
+
+        void setSpeakableText(String rawText) {
+            this.speakText = rawText == null ? "" : rawText;
+            boolean has = !SpeechText.forSpeech(this.speakText, true).trim().isEmpty();
+            speakBtn.setVisibility(has ? View.VISIBLE : View.GONE);
+        }
+
+        void setSpeaking(boolean speaking) {
+            speakBtn.setText(speaking ? "⏹" : "🔊");
+            speakBtn.setTextColor(speaking ? HOTPINK : TEXT_MUTED);
         }
 
         void setThinking(String thinking, int tokens) {
@@ -2438,6 +2526,18 @@ public final class ChatActivity extends Activity {
         LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(dp(14), dp(14));
         spLp.setMarginStart(dp(8));
         header.addView(spinner, spLp);
+
+        View spacer = new View(this);
+        header.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView speakBtn = new TextView(this);
+        speakBtn.setText("🔊");
+        speakBtn.setTextSize(13f);
+        speakBtn.setTextColor(TEXT_MUTED);
+        speakBtn.setPadding(dp(8), dp(2), dp(4), dp(2));
+        speakBtn.setContentDescription("Read answer aloud");
+        speakBtn.setVisibility(View.GONE);
+        header.addView(speakBtn);
 
         card.addView(header);
 
@@ -2521,7 +2621,14 @@ public final class ChatActivity extends Activity {
         messages.addView(row, rowLp);
         scrollToBottom(true);
 
-        AssistantBubble bubble = new AssistantBubble(body, richBody, spinner, thinkBox, thinkHeader, thinkBody, stepsBox, sourcesBox);
+        final String speakId = "msg-" + (++nextBubbleSpeakId);
+        AssistantBubble bubble = new AssistantBubble(speakId, body, richBody, spinner, speakBtn,
+                thinkBox, thinkHeader, thinkBody, stepsBox, sourcesBox);
+        speakableBubbles.put(speakId, bubble);
+        speakBtn.setOnClickListener(v -> {
+            if (busy) return;
+            voice.toggleSpeakMessage(bubble.speakId, bubble.speakText);
+        });
         thinkHeader.setOnClickListener(v -> {
             bubble.thinkExpanded = !bubble.thinkExpanded;
             thinkBody.setVisibility(bubble.thinkExpanded ? View.VISIBLE : View.GONE);
@@ -2658,6 +2765,7 @@ public final class ChatActivity extends Activity {
             reply.body.setVisibility(View.GONE);
         } else {
             renderAssistantAnswer(reply, text, sources, true);
+            reply.setSpeakableText(text);
         }
         renderSources(reply, sources);
     }
@@ -3113,6 +3221,7 @@ public final class ChatActivity extends Activity {
         // Flush any unsaved remembered-document growth before leaving this chat (serialized on worker ahead of reset).
         boolean queuedLeaveSave = maybeSaveRememberedStateOnLeave(chatId, lastTurnTotalPromptTokens, true);
         voice.stop();
+        speakableBubbles.clear();
         epoch++;
         history = new JSONArray();
         bubbles = new JSONArray();
@@ -4020,12 +4129,16 @@ public final class ChatActivity extends Activity {
     }
 
     private void submit() {
+        if (voice != null) voice.stopDictation(false);
         final String prompt = input.getText().toString().trim();
         final java.util.List<DocumentAttachment.Extracted> docs = new java.util.ArrayList<>(pendingDocs);
         final int docTokens = pendingDocTokens;
         final java.util.List<ImageAttachment.Prepared> imgs = new java.util.ArrayList<>(pendingImages);
         final ShareHelper.SharedLink sharedSrc = pendingSharedSource;
-        if (busy || submitting || (prompt.isEmpty() && docs.isEmpty() && imgs.isEmpty())) return;
+        if (busy || submitting || (prompt.isEmpty() && docs.isEmpty() && imgs.isEmpty())) {
+            if (voice != null && !busy && !submitting) voice.resumeListeningIfActive();
+            return;
+        }
 
         if (!refreshModelCheck()) {
             voice.stop();
@@ -4049,6 +4162,7 @@ public final class ChatActivity extends Activity {
             candidate = buildCandidateMessages(prompt, docs, imgs, tools, webOn, hasAttachment);
         } catch (JSONException e) {
             setStatus("Message could not be encoded", DOT_ERROR, false);
+            if (voice != null) voice.resumeListeningIfActive();
             return;
         }
         final String candidateJson = candidate.toString();
@@ -4137,7 +4251,12 @@ public final class ChatActivity extends Activity {
         AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
                 .setTitle(title)
                 .setMessage(msg)
-                .setNegativeButton("Cancel", null);
+                .setNegativeButton("Cancel", (d, w) -> {
+                    if (voice != null) voice.resumeListeningIfActive();
+                })
+                .setOnCancelListener(d -> {
+                    if (voice != null) voice.resumeListeningIfActive();
+                });
 
         if (targetWin > 0) {
             b.setPositiveButton("Raise the window and read it", (d, w) -> {
@@ -4364,7 +4483,36 @@ public final class ChatActivity extends Activity {
         generate(reply, depth, tools, 0);
     }
 
+    /** Applies the dynamic short-spoken-answers instruction on a copy of the sent message array when hands-free is active. */
+    private JSONArray applyVoiceLengthRule(JSONArray messages) {
+        if (messages == null || messages.length() == 0 || canvasMode) return messages;
+        boolean wantShort = voice != null && voice.active() && shortSpokenAnswers();
+        if (!wantShort) return messages;
+        try {
+            JSONObject first = messages.optJSONObject(0);
+            if (first != null && "system".equals(first.optString("role"))) {
+                String content = first.optString("content", "");
+                if (content.contains(SHORT_SPOKEN_RULE.trim()) || CANVAS_SYSTEM.equals(content)) return messages;
+                JSONArray copy = new JSONArray();
+                JSONObject sysCopy = new JSONObject(first.toString());
+                sysCopy.put("content", content + SHORT_SPOKEN_RULE);
+                copy.put(sysCopy);
+                for (int i = 1; i < messages.length(); i++) copy.put(messages.get(i));
+                return copy;
+            }
+        } catch (JSONException ignored) {}
+        return messages;
+    }
+
     private void generate(final AssistantBubble reply, final int depth, final boolean tools, final int estimatedPromptTokens) {
+        final String modelPath = EngineSetup.modelPath(this);
+        if (modelPath == null) {
+            busy = false;
+            updateActionButton();
+            Toast.makeText(this, "External storage unavailable.", Toast.LENGTH_SHORT).show();
+            if (voice != null) voice.resumeListeningIfActive();
+            return;
+        }
         final boolean webPrefOn = tools && WebTools.enabled(this);
         final boolean webOn = tools && WebTools.canUseWebNow(this);
         final boolean libraryOn = tools && LibraryIndex.isReadyForModel(this);
@@ -4390,7 +4538,7 @@ public final class ChatActivity extends Activity {
                 history = ChatContext.appendAppNoteToLastUser(history, statusNote);
             }
         }
-        JSONArray prepared = ThinkParser.stripThinkingFromHistory(history);
+        JSONArray prepared = applyVoiceLengthRule(ThinkParser.stripThinkingFromHistory(history));
         if (depth > 0) {
             prepared = ChatContext.trimOlderToolResults(prepared, 600);
         }
@@ -4447,7 +4595,7 @@ public final class ChatActivity extends Activity {
         genStartNano = System.nanoTime();
         firstTokenNano = 0;
 
-        voice.generationStarted();
+        voice.generationStarted(depth > 0);
         updateActionButton();
         updateVoiceButton(false);
         updateNewChatButton();
@@ -4456,14 +4604,6 @@ public final class ChatActivity extends Activity {
         setStatus(modelLoadedOnce ? "Thinking on device…" : "Loading model & prefill…", MAGENTA, true);
         uiHandler.removeCallbacks(elapsedTicker);
         uiHandler.postDelayed(elapsedTicker, 300);
-
-        final String modelPath = EngineSetup.modelPath(this);
-        if (modelPath == null) {
-            busy = false;
-            updateActionButton();
-            Toast.makeText(this, "External storage unavailable.", Toast.LENGTH_SHORT).show();
-            return;
-        }
 
         worker.execute(() -> {
             try {
@@ -4482,9 +4622,10 @@ public final class ChatActivity extends Activity {
                     }
                 }
                 stoppedTooHot = false;
+                boolean coolOn = EngineSetup.coolMode(ChatActivity.this);
                 Pace.Monitor paceMon = new Pace.Monitor(ChatActivity.this,
-                        EngineSetup.paceMode(ChatActivity.this),
-                        EngineSetup.paceFixedTps(ChatActivity.this),
+                        coolOn ? Pace.MODE_FIXED : EngineSetup.paceMode(ChatActivity.this),
+                        coolOn ? EngineSetup.COOL_FIXED_TPS : EngineSetup.paceFixedTps(ChatActivity.this),
                         () -> {
                             stoppedTooHot = true;
                             setStatus(Pace.PAUSED_TOO_HOT, DOT_ERROR, false);
@@ -4672,6 +4813,16 @@ public final class ChatActivity extends Activity {
                 final java.util.List<AgentTools.Call> callsToRun = parsed.calls.size() > MAX_CALLS_PER_REPLY
                         ? parsed.calls.subList(0, MAX_CALLS_PER_REPLY) : parsed.calls;
 
+                boolean batchHasWeb = false;
+                for (AgentTools.Call c : callsToRun) {
+                    if ("web_search".equals(c.name) || "fetch_page".equals(c.name)) {
+                        batchHasWeb = true;
+                        break;
+                    }
+                }
+                if (batchHasWeb) {
+                    onUi(() -> voice.announceWebSearchOnce());
+                }
                 final java.util.List<AgentTools.Result> results = new java.util.ArrayList<>();
                 boolean anyAnswer = false;
                 for (AgentTools.Call c : callsToRun) {
@@ -4743,6 +4894,7 @@ public final class ChatActivity extends Activity {
                         reply.body.setVisibility(View.GONE);
                     } else {
                         renderAssistantAnswer(reply, display, stepSources, true);
+                        if (!doFollowUp) reply.setSpeakableText(display);
                     }
                     if (!stepSources.isEmpty()) renderSources(reply, stepSources);
                     try {
@@ -4803,6 +4955,7 @@ public final class ChatActivity extends Activity {
                 java.util.List<WebSecurity.Source> finalSrcs = nudgeFollowUp ? java.util.Collections.emptyList()
                         : turnGuard.finalSources(display);
                 renderAssistantAnswer(reply, display, finalSrcs, true);
+                if (!nudgeFollowUp) reply.setSpeakableText(display);
                 renderSources(reply, finalSrcs);
 
                 if (canvasMode && !turnGuard.isTainted()) {
@@ -4828,7 +4981,7 @@ public final class ChatActivity extends Activity {
                     generate(addAssistantBubble(), depth + 1, true);
                     return;
                 }
-                finishTurnIdle(reply, turn, spoken, !stoppedByUser);
+                finishTurnIdle(reply, turn, spoken, !stoppedByUser && !stoppedTooHot);
             });
         });
     }
@@ -4889,7 +5042,8 @@ public final class ChatActivity extends Activity {
         }
         getPreferences(0).edit().putBoolean("turn_active", false).apply();
         updateActionButton();
-        updateVoiceButton(voice.active());
+        updateVoiceButton(voice.dictating());
+        updateHandsFreeButton(voice.active());
         updateNewChatButton();
         voice.generationFinished(spoken, speakOk);
     }
@@ -4958,7 +5112,7 @@ public final class ChatActivity extends Activity {
             Toast.makeText(this, "Wait for generation to finish before changing settings", Toast.LENGTH_SHORT).show();
             return;
         }
-        voice.stop();
+        voice.pauseForSettings();
 
         ScrollView scroller = new ScrollView(this);
         LinearLayout fields = new LinearLayout(this);
@@ -4995,6 +5149,88 @@ public final class ChatActivity extends Activity {
         silence.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
         silence.setText(String.valueOf(prefs.getInt("voice_silence_ms", 1500) / 1000.0));
         fields.addView(silence);
+
+        // --- Item 7: Voice settings (short spoken answers, speaking rate, offline voice picker, Test voice) ---
+        final boolean prevShortSpoken = shortSpokenAnswers();
+        android.widget.CheckBox shortSpokenBox = new android.widget.CheckBox(this);
+        shortSpokenBox.setText("Short spoken answers (1–2 sentences while hands-free is on)");
+        shortSpokenBox.setTextColor(LAVENDER);
+        shortSpokenBox.setTextSize(13f);
+        shortSpokenBox.setChecked(prevShortSpoken);
+        shortSpokenBox.setPadding(0, dp(6), 0, dp(4));
+        fields.addView(shortSpokenBox);
+
+        final float curRate = SpeechText.clampSpeechRate(prefs.getFloat("voice_speech_rate", SpeechText.DEFAULT_SPEECH_RATE));
+        final int curRateStep = Math.max(0, Math.min(8, Math.round((curRate - 0.7f) * 10f)));
+        TextView rateLbl = new TextView(this);
+        rateLbl.setText(String.format(java.util.Locale.US, "Speaking rate: %.1f× (0.7×–1.5×)", 0.7f + curRateStep * 0.1f));
+        rateLbl.setTextColor(TEXT_SOFT);
+        rateLbl.setTextSize(12.5f);
+        rateLbl.setPadding(0, dp(4), 0, 0);
+        fields.addView(rateLbl);
+
+        final android.widget.SeekBar rateSeek = new android.widget.SeekBar(this);
+        rateSeek.setMax(8);
+        rateSeek.setProgress(curRateStep);
+        rateSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
+            @Override public void onProgressChanged(android.widget.SeekBar sb, int p, boolean user) {
+                rateLbl.setText(String.format(java.util.Locale.US, "Speaking rate: %.1f× (0.7×–1.5×)", 0.7f + p * 0.1f));
+            }
+            @Override public void onStartTrackingTouch(android.widget.SeekBar sb) {}
+            @Override public void onStopTrackingTouch(android.widget.SeekBar sb) {}
+        });
+        fields.addView(rateSeek);
+
+        TextView voicePickLbl = new TextView(this);
+        voicePickLbl.setText("Offline voice (device language only; never uses network voices)");
+        voicePickLbl.setTextColor(TEXT_SOFT);
+        voicePickLbl.setTextSize(12.5f);
+        voicePickLbl.setPadding(0, dp(6), 0, dp(2));
+        fields.addView(voicePickLbl);
+
+        final String curVoiceName = prefs.getString("voice_tts_name", "");
+        final java.util.List<String> voiceNamesList = new java.util.ArrayList<>();
+        final java.util.List<String> voiceLabelsList = new java.util.ArrayList<>();
+        voiceNamesList.add("");
+        voiceLabelsList.add("System default (offline)");
+        final android.widget.ArrayAdapter<String> voiceAdapter = new android.widget.ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_dropdown_item, voiceLabelsList);
+        final android.widget.Spinner voiceSpinner = new android.widget.Spinner(this);
+        voiceSpinner.setAdapter(voiceAdapter);
+        fields.addView(voiceSpinner);
+
+        TextView testVoiceBtn = new TextView(this);
+        testVoiceBtn.setText("🔊 Test voice");
+        testVoiceBtn.setTextColor(HOTPINK);
+        testVoiceBtn.setTextSize(12.5f);
+        testVoiceBtn.setTypeface(null, Typeface.BOLD);
+        testVoiceBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+        testVoiceBtn.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
+        testVoiceBtn.setOnClickListener(v -> {
+            float previewRate = 0.7f + rateSeek.getProgress() * 0.1f;
+            int pos = voiceSpinner.getSelectedItemPosition();
+            String previewName = (pos >= 0 && pos < voiceNamesList.size()) ? voiceNamesList.get(pos) : "";
+            voice.testVoice(previewRate, previewName);
+        });
+        LinearLayout.LayoutParams tvLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        tvLp.topMargin = dp(4);
+        fields.addView(testVoiceBtn, tvLp);
+
+        voice.queryOfflineVoices(opts -> {
+            voiceNamesList.clear();
+            voiceLabelsList.clear();
+            voiceNamesList.add("");
+            voiceLabelsList.add(opts.isEmpty() ? "No offline voice installed for this language" : "System default (offline)");
+            int selectedIdx = 0;
+            for (SpeechLoop.VoiceOption opt : opts) {
+                voiceNamesList.add(opt.name);
+                voiceLabelsList.add(opt.label);
+                if (opt.name.equals(curVoiceName)) selectedIdx = voiceNamesList.size() - 1;
+            }
+            voiceAdapter.notifyDataSetChanged();
+            voiceSpinner.setSelection(selectedIdx);
+        });
 
         // --- Default thinking effort ---
         TextView effLabel = new TextView(this);
@@ -5889,10 +6125,18 @@ public final class ChatActivity extends Activity {
             int stateCapPos = stateCapSpinner.getSelectedItemPosition();
             int newStateCapMb = (stateCapPos >= 0 && stateCapPos < StateStore.CAP_MB_CHOICES.length)
                     ? StateStore.CAP_MB_CHOICES[stateCapPos] : curStateCapMb;
+
+            float chosenRate = SpeechText.clampSpeechRate(0.7f + rateSeek.getProgress() * 0.1f);
+            int vPos = voiceSpinner.getSelectedItemPosition();
+            String chosenVoiceName = (vPos >= 0 && vPos < voiceNamesList.size()) ? voiceNamesList.get(vPos) : curVoiceName;
+            boolean chosenShortSpoken = shortSpokenBox.isChecked();
             android.content.SharedPreferences.Editor ed = getPreferences(0).edit()
                     .putBoolean("system_text_custom", sysEdited)
                     .putString("system_text", sysEntered)
                     .putInt("voice_silence_ms", ms)
+                    .putBoolean("voice_short_answers", chosenShortSpoken)
+                    .putFloat("voice_speech_rate", chosenRate)
+                    .putString("voice_tts_name", chosenVoiceName)
                     .putBoolean("fast_mode_q2", fastMode)
                     .putInt(EngineSetup.PREF_EXPERT_BITS, chosenExpBits)
                     .putInt(EngineSetup.PREF_MAX_CTX, chosenMaxCtx)
@@ -5934,6 +6178,8 @@ public final class ChatActivity extends Activity {
             if (messages.getChildCount() == 0) refreshModelCheck();
 
             voice.silenceMillis(ms);
+            voice.speechRate(chosenRate);
+            voice.preferredVoiceName(chosenVoiceName);
             if (serverBox.isChecked() != ServerMode.on(this)) {
                 ServerMode.setOn(this, serverBox.isChecked());
                 if (serverBox.isChecked()) showServerInfo();
@@ -5970,6 +6216,7 @@ public final class ChatActivity extends Activity {
             }
             dialog.dismiss();
         }));
+        dialog.setOnDismissListener(d -> voice.resumeAfterSettings());
         dialog.show();
     }
 
@@ -6065,9 +6312,9 @@ public final class ChatActivity extends Activity {
     @Override
     public void onResume() {
         super.onResume();
-        if (voice != null) voice.foreground();
         if (!busy && messages.getChildCount() == 0) refreshModelCheck();
         refreshMemReadout();
+        if (voice != null) voice.foreground();
     }
 
     /** Free memory the engine wants for its full expert cache (largest cache plus the reserve kept for dense weights and Android). */
@@ -6110,6 +6357,14 @@ public final class ChatActivity extends Activity {
         }
         android.util.Log.i("TritSpeed", "memory screen refused:" + refused);
         Toast.makeText(this, "Close other apps from the recent-apps screen to free memory", Toast.LENGTH_LONG).show();
+    }
+
+    @Override
+    protected void onSaveInstanceState(Bundle outState) {
+        super.onSaveInstanceState(outState);
+        if (voice != null) {
+            outState.putBoolean(STATE_HANDS_FREE, voice.handsFreeDesired());
+        }
     }
 
     @Override
