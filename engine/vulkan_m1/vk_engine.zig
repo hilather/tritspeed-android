@@ -7,6 +7,7 @@ const tensor_bytes = @import("tensor_bytes.zig");
 const ngram = @import("hybrid_ngram");
 const ple_decode = @import("ple_decode.zig");
 const ts_pack = @import("ts_pack.zig");
+const moe_batch_plan = @import("moe_batch_plan.zig");
 const heretic = @import("heretic_edit.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
@@ -7586,6 +7587,26 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 // Step b (0..3): Wait previous GPU batch, launch Batch b routed MoE async while loading Batch b+1.
                 // Final batch appends combine_mb + wb_mb and waits.
                 const n_tok_c: u32 = @intCast(n_units * 2);
+                const n_batches: usize = blk: {
+                    if (std.c.getenv("TF_VK_OVERLAP_BATCHES")) |v| {
+                        const nb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4;
+                        break :blk @max(@as(usize, 2), @min(@as(usize, 16), nb));
+                    }
+                    break :blk 4;
+                };
+                const moe_balance: bool = blk: {
+                    if (std.c.getenv("TF_VK_MOE_BALANCE")) |v| {
+                        const s = std.mem.span(v);
+                        if (s.len > 0 and s[0] != '0') break :blk true;
+                    }
+                    break :blk false;
+                };
+                var batch_bounds: [17]usize = undefined;
+                if (moe_balance) {
+                    moe_batch_plan.balanceExpertBatches(order[0..n_u], &counts, n_batches, batch_bounds[0 .. n_batches + 1]);
+                } else {
+                    for (0..n_batches + 1) |bi| batch_bounds[bi] = (bi * n_u) / n_batches;
+                }
                 var exp_off: [256]u32 = @splat(0);
                 var exp_cur: [256]u32 = @splat(0);
                 var running: u32 = 0;
@@ -7630,13 +7651,6 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     _ = c.tf_vk_l0_wait(vk);
                 };
 
-                const n_batches: usize = blk: {
-                    if (std.c.getenv("TF_VK_OVERLAP_BATCHES")) |v| {
-                        const nb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4;
-                        break :blk @max(@as(usize, 2), @min(@as(usize, 16), nb));
-                    }
-                    break :blk 4;
-                };
                 const ts_rot_batch: bool = blk: {
                     if (std.c.getenv("TF_VK_TS_ROT_BATCH")) |v| {
                         const s = std.mem.span(v);
@@ -7645,8 +7659,8 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     break :blk false;
                 };
                 for (0..n_batches) |bi| {
-                    const b0 = (bi * n_u) / n_batches;
-                    const b1 = ((bi + 1) * n_u) / n_batches;
+                    const b0 = batch_bounds[bi];
+                    const b1 = batch_bounds[bi + 1];
                     const tbl0: u64 = if (do_prof) nowNs() else 0;
                     const np = try eng.ec.demandChunk(&eng.r, L, order[b0..b1], &counts, ck.pin_list[total_pin..]);
                     if (do_prof) t_b_load_ns += nowNs() - tbl0;
