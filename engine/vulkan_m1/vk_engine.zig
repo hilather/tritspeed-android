@@ -83,6 +83,10 @@ const c = struct {
     pub const VK_PIPE_HERETIC_ATTN_PROJ: u32 = 68;
     pub const VK_PIPE_HERETIC_MOE_COMBINE: u32 = 69;
     pub const VK_PIPE_HERETIC_COL_SCALE: u32 = 70;
+    pub const VK_PIPE_TS_GATE_UP_MB8: u32 = 71;
+    pub const VK_PIPE_TS_DOWN_MB8: u32 = 72;
+    pub const VK_PIPE_TS_GATE_UP_MB16: u32 = 73;
+    pub const VK_PIPE_TS_DOWN_MB16: u32 = 74;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -199,6 +203,10 @@ const spv_ts_chain_plan_m2 align(4) = @embedFile("shaders/spv/ts_chain_plan_m2.s
 const spv_heretic_attn_proj align(4) = @embedFile("shaders/spv/heretic_attn_proj.spv").*;
 const spv_heretic_moe_combine align(4) = @embedFile("shaders/spv/heretic_moe_combine.spv").*;
 const spv_heretic_col_scale align(4) = @embedFile("shaders/spv/heretic_col_scale.spv").*;
+const spv_ts_gate_up_mb8 align(4) = @embedFile("shaders/spv/moe_ptq_gate_up_mb8.spv").*;
+const spv_ts_down_mb8 align(4) = @embedFile("shaders/spv/moe_ptq_down_mb8.spv").*;
+const spv_ts_gate_up_mb16 align(4) = @embedFile("shaders/spv/moe_ptq_gate_up_mb16.spv").*;
+const spv_ts_down_mb16 align(4) = @embedFile("shaders/spv/moe_ptq_down_mb16.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -3639,6 +3647,10 @@ pub const VkQwen4Engine = struct {
             spv(&spv_heretic_attn_proj, 2, 20),
             spv(&spv_heretic_moe_combine, 6, 32),
             spv(&spv_heretic_col_scale, 3, 20),
+            spv(&spv_ts_gate_up_mb8, 9, 16),
+            spv(&spv_ts_down_mb8, 9, 16),
+            spv(&spv_ts_gate_up_mb16, 9, 16),
+            spv(&spv_ts_down_mb16, 9, 16),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
