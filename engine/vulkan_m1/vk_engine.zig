@@ -3140,9 +3140,9 @@ pub fn envHmxPrefill() bool {
 }
 
 fn envHmxFuse() bool {
-    const ep = std.c.getenv("TF_VK_HMX_FUSE") orelse return true;
+    const ep = std.c.getenv("TF_VK_HMX_FUSE") orelse return false;
     const s = std.mem.span(ep);
-    return !(s.len > 0 and (s[0] == '0' or std.mem.eql(u8, s, "false")));
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
 }
 
 fn envHmxStripe() u32 {
@@ -3156,16 +3156,6 @@ fn envHmxPackWout() bool {
     const ep = std.c.getenv("TF_VK_HMX_PACK_WOUT") orelse return true;
     const s = std.mem.span(ep);
     return !(s.len > 0 and (s[0] == '0' or std.mem.eql(u8, s, "false")));
-}
-
-fn envHmxReserveMb() ?usize {
-    const ep = std.c.getenv("TF_VK_HMX_RESERVE_MB") orelse return null;
-    return std.fmt.parseInt(usize, std.mem.span(ep), 10) catch null;
-}
-
-fn envHmxCapMb() ?usize {
-    const ep = std.c.getenv("TF_VK_HMX_CAP_MB") orelse return null;
-    return std.fmt.parseInt(usize, std.mem.span(ep), 10) catch null;
 }
 
 /// Enable grouped-by-expert batched 2-bit MoE GEMM in chunked prefill.
@@ -3389,20 +3379,15 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: 
         }
     }
     if (avail_mb > 0) {
-        // Exact packed HMX ION weight footprint for Qwen4-35B-A3B:
-        //   30 GDN * (15.0 MiB QKV+Z + 5.0 MiB Wout) + 10 QSA * (11.25 MiB Q+K+V + 5.0 MiB Wout) = 762.5 MiB
-        //   (562.5 MiB when TF_VK_HMX_PACK_WOUT=0 runs out_proj on GPU).
-        // On 12 GB phones (total_mb < 13500), size the HMX cache cap as (5458 - hmx_res) (~4678 MB full HMX,
-        // ~4878 MB without wout) instead of hardcoding 3584 MB, so total engine footprint stays <= the GPU path
-        // while recovering ~1.1 GB of expert cache to eliminate the +55% flash-load penalty.
+        // With Q4_ALL dense (~1.1 GB) + 2048-ctx KV (~180 MB) + tokenizer (~80 MB), 16 GB phones fit 4608 MB cleanly.
+        // On 12 GB phones (total_mb < 13500) with HMX (+860 MB ION weights), cap expert cache at 3584 MB
+        // so Android kswapd/zram never evicts engine RSS into swap and causes thermal spikes.
         // On 8 GB phones (total_mb < 9500, e.g. Galaxy S24), cap expert cache at 1280 MB and leave a larger reserve
         // so Android's LMK does not kill the process under memory pressure.
         const is_8gb = total_mb > 0 and total_mb < 9500;
-        const pack_wout = envHmxPackWout();
-        const default_hmx_res: usize = if (!hmx_prefill) 0 else if (pack_wout) 780 else 580;
-        const hmx_res: usize = if (!hmx_prefill) 0 else (envHmxReserveMb() orelse default_hmx_res);
-        const hmx_cap_12g: usize = envHmxCapMb() orelse (@as(usize, 5458) -| hmx_res);
-        const cap: usize = if (is_8gb) (if (q4_mode) @as(usize, 1280) else 512) else if (total_mb >= 13500) 5458 else if (hmx_prefill) hmx_cap_12g else if (q4_mode) 5458 else 2560;
+        const cap: usize = if (is_8gb) (if (q4_mode) @as(usize, 1280) else 512) else if (total_mb >= 13500) 5458 else if (hmx_prefill) 3584 else if (q4_mode) 5458 else 2560;
+        // The NPU's ~860 MB of ION weights are there whenever HMX prefill is on, whatever the phone's size.
+        const hmx_res: usize = if (hmx_prefill) 900 else 0;
         const base_res: usize = if (is_8gb) (if (q4_mode) @as(usize, 1600) else 2500) else (if (q4_mode) @as(usize, 1500) else 2500);
         const reserve: usize = base_res + hmx_res;
         const floor_mb: usize = if (is_8gb) 384 else 512;

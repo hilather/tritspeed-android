@@ -115,12 +115,12 @@ static uint16_t *g_c_buf = NULL;
 static size_t g_c_cap = 0;
 static uint32_t g_max_m = 512u;
 
-/* Runtime switches for BF16 DSP conversion, zero-copy DMA-BUF, and multi-threaded CPU conversion/copy */
-static int g_dsp_bf16_ok = 1;
-static int g_dsp_list_ok = 1;
-static int g_want_zerocopy = 1;
+/* Runtime switches for BF16 DSP conversion, zero-copy DMA-BUF, and multi-threaded CPU conversion/copy (all opt-in / default off) */
+static int g_dsp_bf16_ok = 0;
+static int g_dsp_list_ok = 0;
+static int g_want_zerocopy = 0;
 static int g_zc_uncached = 0;
-static int g_cvt_threads = 4;
+static int g_cvt_threads = 1;
 
 /* Registered zero-copy DMA-BUF rpcmem ranges shared with Vulkan */
 #define MAX_ZC_BUFS 16
@@ -647,14 +647,14 @@ int tf_hmx_init(void) {
     p_rpcmem_to_fd    = (fn_rpcmem_to_fd)dlsym(g_dl, "rpcmem_to_fd");
 
     const char *ed = getenv("TF_VK_HMX_DSP_BF16");
-    g_dsp_bf16_ok = !(ed && ed[0] == '0');
+    g_dsp_bf16_ok = (ed && ed[0] == '1') ? 1 : 0;
     g_dsp_list_ok = g_dsp_bf16_ok;
     const char *ez = getenv("TF_VK_HMX_ZEROCOPY");
-    g_want_zerocopy = !(ez && ez[0] == '0');
+    g_want_zerocopy = (ez && ez[0] == '1') ? 1 : 0;
     const char *eu = getenv("TF_VK_HMX_ZC_UNCACHED");
     g_zc_uncached = (eu && eu[0] == '1') ? 1 : 0;
     const char *et = getenv("TF_VK_HMX_CVT_THREADS");
-    g_cvt_threads = (et && et[0]) ? atoi(et) : 4;
+    g_cvt_threads = (et && et[0]) ? atoi(et) : 1;
     if (g_cvt_threads < 1) g_cvt_threads = 1;
     if (g_cvt_threads > 8) g_cvt_threads = 8;
 
@@ -1370,6 +1370,14 @@ int tf_hmx_gemm_q4_bf16(
             fprintf(stderr, "VK_HMX: DSP skeleton lacks gemm_q4_bf16 (rc=0x%x); falling back to FP16 RPC + %dT CPU cvt\n", rc, g_cvt_threads);
             g_dsp_bf16_ok = 0;
         } else {
+            uint32_t low = (uint32_t)rc & 0xFFu;
+            if (M > 128u && (low == 0x0Eu || low == 0x02u || low == 0x06u)) {
+                fprintf(stderr, "VK_HMX: DSP rejected M=%u on gemm_q4_bf16 (rc=0x%x); falling back to max_m=128\n", M, rc);
+                g_max_m = 128u;
+                return tf_hmx_gemm_q4_bf16(A_bf16, a_row_stride_elems, B_q4_rpcmem,
+                                           C_bf16, c_row_stride_elems, c_col_offset, M, K, N);
+            }
+            fprintf(stderr, "VK_HMX: gemm_q4_bf16 invoke failed rc=0x%x M=%u K=%u N=%u\n", rc, M, K, N);
             return rc;
         }
     }
@@ -1401,13 +1409,15 @@ int tf_hmx_gemm_q4_bf16(
     int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 1, 3, 1, 0, 0), pra);
     uint64_t t2 = hmx_now_ns();
     if (rc != 0) {
-        /* Auto-fallback to M<=128 if an older DSP skel (M<=128 limit) returned AEE_EBADPARM. */
-        if (M > 128u && ((uint32_t)rc == 0x6u || (uint32_t)rc == 0x80000406u || (uint32_t)rc == 0x80000006u)) {
+        /* Auto-fallback to M<=128 if an older DSP skel (M<=128 limit) returned AEE_EBADPARM (0x0E / 0x8000040E) or AEE_ENOMEMORY (0x02 / 0x80000402). */
+        uint32_t low = (uint32_t)rc & 0xFFu;
+        if (M > 128u && (low == 0x0Eu || low == 0x02u || low == 0x06u)) {
             fprintf(stderr, "VK_HMX: DSP rejected M=%u (rc=0x%x); falling back to max_m=128\n", M, rc);
             g_max_m = 128u;
             return tf_hmx_gemm_q4_bf16(A_bf16, a_row_stride_elems, B_q4_rpcmem,
                                        C_bf16, c_row_stride_elems, c_col_offset, M, K, N);
         }
+        fprintf(stderr, "VK_HMX: gemm_q4 invoke failed rc=0x%x M=%u K=%u N=%u\n", rc, M, K, N);
         return rc;
     }
 
