@@ -3,12 +3,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+#ifdef NPU_CLEANROOM_KIT
+#include "AEEStdDef.h"
+#include "AEEStdErr.h"
+#include "tf_hap.h"
+#include "tf_qurt.h"
+#else
 #include "AEEStdDef.h"
 #include "HAP_power.h"
 #include "HAP_compute_res.h"
 #include "qurt_thread.h"
 #include "qurt_futex.h"
 #include "qurt_hvx.h"
+#endif
 #include <hexagon_types.h>
 #include <hexagon_protos.h>
 #include "hvx_hexagon_protos.h"
