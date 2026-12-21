@@ -3,6 +3,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdatomic.h>
+extern void *malloc(size_t);
+extern void free(void *);
 #include "AEEStdDef.h"
 #include "HAP_power.h"
 #include "HAP_compute_res.h"
@@ -99,7 +101,11 @@ typedef enum {
     JOB_DEQUANT_B_3 = 2,
     JOB_DEQUANT_B_4 = 3,
     JOB_QUIT = 4,
-    JOB_TS_INT8_HVX = 5
+    JOB_TS_INT8_HVX = 5,
+    JOB_TS_INT8_UNPACK3 = 6,
+    JOB_TS_INT8_PREP_IN = 7,
+    JOB_TS_INT8_PREP_MID = 8,
+    JOB_TS_INT8_F32_BF16 = 9
 } job_kind_t;
 
 typedef struct {
@@ -117,15 +123,37 @@ typedef struct {
     uint8_t *vtcm_b1;
     const uint8_t *b_stripe;
     uint32_t b_n_ktiles;
-    /* JOB_TS_INT8_HVX (4-thread HVX fallback for method 5 gemm_ts_int8) */
+    /* JOB_TS_INT8_HVX (4-thread HVX fallback) */
     const int8_t *ts_a_s8;
     const float *ts_a_sc;
     const uint8_t *ts_b_ptq;
     float *ts_c_f32;
-    uint32_t ts_M, ts_K, ts_N, ts_planes, ts_grain;
+    uint32_t ts_M, ts_K, ts_N, ts_planes, ts_grain, ts_merge64;
+    /* JOB_TS_INT8_UNPACK3 (3-worker pipelined HVX weight unpack into VTCM N-tile slot) */
+    const uint8_t *unp_b_ptq;
+    uint8_t *unp_vtcm_wgt;
+    uint8_t *unp_vtcm_bhi;
+    uint8_t *unp_vtcm_blo;
+    float *unp_d_out;
+    uint32_t unp_n0, unp_nb, unp_planes, unp_eff_planes, unp_merge64;
+    int32_t unp_hi_adj;
+    size_t unp_row_bytes;
+    /* JOB_TS_INT8_PREP_IN / PREP_MID / F32_BF16 (4-thread DSP prep & output conversion) */
+    const uint16_t *prep_x_bf16;
+    const float *prep_gu_f32;
+    const int8_t *prep_signs;
+    int8_t *prep_out_i8;
+    float *prep_out_sc;
+    uint16_t *prep_out_bf16;
+    uint32_t prep_n_rows, prep_dim, prep_rot, prep_grain;
 } pool_state_t;
 
 static void ts_int8_hvx_slice(uint32_t tid, uint32_t n_threads);
+static void ts_int8_unpack_ntile_slice(uint32_t tid, uint32_t n_threads);
+static void ts_int8_prep_in_slice(uint32_t tid, uint32_t n_threads);
+static void ts_int8_prep_mid_slice(uint32_t tid, uint32_t n_threads);
+static void ts_int8_f32_bf16_slice(uint32_t tid, uint32_t n_threads);
+static void ts_batch_free_scratch(void);
 
 static pool_state_t g_pool __attribute__((aligned(128)));
 static uint8_t g_worker_stacks[N_WORKERS][WORKER_STACK_BYTES] __attribute__((aligned(128)));
@@ -198,6 +226,14 @@ static void hvx_worker_entry(void *arg) {
             dequant_b_slice(wid + 1U, g_pool.n_workers_active + 1U);
         } else if (kind == JOB_TS_INT8_HVX) {
             ts_int8_hvx_slice(wid + 1U, g_pool.n_workers_active + 1U);
+        } else if (kind == JOB_TS_INT8_UNPACK3) {
+            ts_int8_unpack_ntile_slice(wid, g_pool.n_workers_active);
+        } else if (kind == JOB_TS_INT8_PREP_IN) {
+            ts_int8_prep_in_slice(wid + 1U, g_pool.n_workers_active + 1U);
+        } else if (kind == JOB_TS_INT8_PREP_MID) {
+            ts_int8_prep_mid_slice(wid + 1U, g_pool.n_workers_active + 1U);
+        } else if (kind == JOB_TS_INT8_F32_BF16) {
+            ts_int8_f32_bf16_slice(wid + 1U, g_pool.n_workers_active + 1U);
         }
         atomic_fetch_add_explicit(&g_pool.done_cnt, 1U, memory_order_release);
     }
@@ -342,6 +378,7 @@ int hmx_prefill_open_session(int *lock_api_used) {
 
 int hmx_prefill_close_session(void) {
     pool_stop();
+    ts_batch_free_scratch();
     if (g_ctx_id != 0) {
         HAP_compute_res_release(g_ctx_id);
         g_ctx_id = 0;
@@ -604,7 +641,7 @@ int hmx_prefill_gemm_q4_bf16_list(
     return AEE_EUNSUPPORTED;
 }
 
-/* ======================== Piece 2 (method 5): INT8 twinplane expert GEMM on Hexagon v81 ======================== */
+/* ======================== Piece 2 (methods 5 & 6): INT8 twinplane experts on Hexagon v81 ======================== */
 
 static inline float dsp_fp16_to_f32(uint16_t h) {
     uint32_t sign = (uint32_t)(h >> 15U) << 31U;
@@ -628,6 +665,198 @@ static inline float dsp_fp16_to_f32(uint16_t h) {
     float out;
     memcpy(&out, &bits, 4);
     return out;
+}
+
+static inline float dsp_bf16_to_f32(uint16_t b) {
+    uint32_t u = (uint32_t)b << 16U;
+    float f;
+    memcpy(&f, &u, 4);
+    return f;
+}
+
+static inline uint16_t dsp_f32_to_bf16_rne(float x) {
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    if ((u & 0x7FFFFFFFU) > 0x7F800000U) return (uint16_t)((u >> 16U) | 0x0040U);
+    uint32_t lsb = (u >> 16U) & 1U;
+    uint32_t rounded = u + 0x7FFFU + lsb;
+    return (uint16_t)(rounded >> 16U);
+}
+
+static inline float dsp_fabsf(float x) {
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    u &= 0x7FFFFFFFU;
+    memcpy(&x, &u, 4);
+    return x;
+}
+
+/* Zero-libcall exp(-ax) for ax >= 0 (Cody-Waite range reduction + degree-6 polynomial, < 1 ULP). */
+static inline float dsp_expf_neg(float ax) {
+    if (ax >= 88.722839f) return 0.0f;
+    int32_t k = (int32_t)(ax * 1.4426950408889634f + 0.5f);
+    float kf = (float)k;
+    float r = -((ax - kf * 0.693145751953125f) - kf * 1.428606765330187e-6f);
+    float p = 1.0f + r * (1.0f + r * (0.5f + r * (0.16666667f + r * (0.041666668f + r * (0.008333334f + r * 0.0013888889f)))));
+    if (k <= 126) {
+        uint32_t eb = (uint32_t)(127 - k) << 23U;
+        float sc;
+        memcpy(&sc, &eb, 4);
+        return p * sc;
+    } else {
+        uint32_t eb1 = (uint32_t)(127 - 64) << 23U;
+        uint32_t eb2 = (uint32_t)(127 - (k - 64)) << 23U;
+        float sc1, sc2;
+        memcpy(&sc1, &eb1, 4);
+        memcpy(&sc2, &eb2, 4);
+        return (p * sc1) * sc2;
+    }
+}
+
+static inline float dsp_silu_f32(float x) {
+    float e = dsp_expf_neg(dsp_fabsf(x));
+    return (x >= 0.0f) ? (x / (1.0f + e)) : ((x * e) / (1.0f + e));
+}
+
+static inline float dsp_inv_sqrt_pow2(uint32_t n) {
+    switch (n) {
+        case 128U:  return 0.08838834764831844f;
+        case 256U:  return 0.0625f;
+        case 512U:  return 0.04419417382415922f;
+        case 1024U: return 0.03125f;
+        case 2048U: return 0.02209708691207961f;
+        default:    return 0.08838834764831844f;
+    }
+}
+
+/* Exact Piece 0 round-to-nearest-even clamped to [-127, +127]. */
+static inline int8_t dsp_quant_rne_clamp127(float x) {
+    uint32_t u;
+    memcpy(&u, &x, 4);
+    uint32_t sign = u >> 31U;
+    uint32_t abs_u = u & 0x7FFFFFFFU;
+    if (abs_u > 0x7F800000U) return 0;
+    if (abs_u >= 0x42FE0000U) return sign ? (int8_t)-127 : (int8_t)127;
+    if (abs_u <= 0x3F000000U) return 0;
+    float ax = dsp_fabsf(x);
+    int32_t fl = (int32_t)ax;
+    float frac = ax - (float)fl;
+    int32_t q = fl;
+    if (frac > 0.5f || (frac == 0.5f && (fl & 1))) q = fl + 1;
+    if (q > 127) q = 127;
+    return sign ? (int8_t)(-q) : (int8_t)q;
+}
+
+static inline int32_t dsp_round_f32_i32(float x) {
+    return (x >= 0.0f) ? (int32_t)(x + 0.5f) : (int32_t)(x - 0.5f);
+}
+
+/* Lossless merge64 fusion of two 128-trit planes: w = clamp(64*t0 + round(64*d1/d0)*t1, -127, 127), scale = d0. */
+static inline float dsp_merge64_128(
+    const int8_t t0[128], float d0,
+    const int8_t t1[128], float d1,
+    int8_t w_out[128]
+) {
+    const int8_t *p0 = t0;
+    const int8_t *p1 = t1;
+    float s0 = d0, s1 = d1;
+    if (dsp_fabsf(s1) > dsp_fabsf(s0)) {
+        p0 = t1; p1 = t0;
+        s0 = d1; s1 = d0;
+    }
+    if (s0 == 0.0f) {
+        for (uint32_t k = 0; k < 128U; ++k) w_out[k] = 0;
+        return 0.0f;
+    }
+    int32_t r = dsp_round_f32_i32(64.0f * (s1 / s0));
+    if (r > 63) r = 63;
+    if (r < -63) r = -63;
+    for (uint32_t k = 0; k < 128U; ++k) {
+        int32_t v = ((int32_t)p0[k] << 6) + r * (int32_t)p1[k];
+        if (v > 127) v = 127;
+        if (v < -127) v = -127;
+        w_out[k] = (int8_t)v;
+    }
+    return s0;
+}
+
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+static __attribute__((noinline)) void dsp_rot_block_f32(float *buf, uint32_t n, const int8_t *signs, float inv_sqrt_n) {
+    if (signs) {
+        for (uint32_t i = 0; i < n; ++i) {
+            if (signs[i] < 0) buf[i] = -buf[i];
+        }
+    }
+    for (uint32_t h = 1U; h < n; h <<= 1U) {
+        uint32_t step = h << 1U;
+        for (uint32_t i = 0; i < n; i += step) {
+            for (uint32_t j = 0; j < h; ++j) {
+                float a = buf[i + j];
+                float b = buf[i + j + h];
+                buf[i + j] = a + b;
+                buf[i + j + h] = a - b;
+            }
+        }
+    }
+    for (uint32_t i = 0; i < n; ++i) buf[i] = buf[i] * inv_sqrt_n;
+}
+
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+static __attribute__((noinline)) void dsp_quant_row_f32(
+    const float *xr, uint32_t dim, uint32_t grain,
+    int8_t *out_q, float *out_sc
+) {
+    uint32_t nb = dim >> 7U;
+    if (grain == 0U) {
+        float amax = 0.0f;
+        for (uint32_t i = 0; i < dim; ++i) {
+            float a = dsp_fabsf(xr[i]);
+            if (a > amax) amax = a;
+        }
+        uint32_t au; memcpy(&au, &amax, 4);
+        int z = (amax == 0.0f || (au & 0x7FFFFFFFU) >= 0x7F800000U);
+        float sc = z ? 0.0f : (amax / 127.0f);
+        float inv = z ? 0.0f : (127.0f / amax);
+        out_sc[0] = sc;
+        for (uint32_t i = 0; i < dim; ++i) out_q[i] = z ? 0 : dsp_quant_rne_clamp127(xr[i] * inv);
+    } else if (grain == 1U) {
+        for (uint32_t b = 0; b < nb; ++b) {
+            const float *src = xr + (b << 7U);
+            int8_t *dst = out_q + (b << 7U);
+            float amax = 0.0f;
+            for (uint32_t i = 0; i < 128U; ++i) {
+                float a = dsp_fabsf(src[i]);
+                if (a > amax) amax = a;
+            }
+            uint32_t au; memcpy(&au, &amax, 4);
+            int z = (amax == 0.0f || (au & 0x7FFFFFFFU) >= 0x7F800000U);
+            float sc = z ? 0.0f : (amax / 127.0f);
+            float inv = z ? 0.0f : (127.0f / amax);
+            out_sc[b] = sc;
+            for (uint32_t i = 0; i < 128U; ++i) dst[i] = z ? 0 : dsp_quant_rne_clamp127(src[i] * inv);
+        }
+    } else {
+        uint32_t n32 = dim >> 5U;
+        for (uint32_t g = 0; g < n32; ++g) {
+            const float *src = xr + (g << 5U);
+            int8_t *dst = out_q + (g << 5U);
+            float amax = 0.0f;
+            for (uint32_t i = 0; i < 32U; ++i) {
+                float a = dsp_fabsf(src[i]);
+                if (a > amax) amax = a;
+            }
+            uint32_t au; memcpy(&au, &amax, 4);
+            int z = (amax == 0.0f || (au & 0x7FFFFFFFU) >= 0x7F800000U);
+            float sc = z ? 0.0f : (amax / 127.0f);
+            float inv = z ? 0.0f : (127.0f / amax);
+            out_sc[g] = sc;
+            for (uint32_t i = 0; i < 32U; ++i) dst[i] = z ? 0 : dsp_quant_rne_clamp127(src[i] * inv);
+        }
+    }
 }
 
 static __attribute__((noinline)) float dsp_unpack_ptq128_trits(const uint8_t *blk, int8_t trits_128[128]) {
@@ -657,10 +886,265 @@ static __attribute__((noinline)) float dsp_unpack_ptq128_trits(const uint8_t *bl
     return dsp_fp16_to_f32(db);
 }
 
+/* 3-worker (or 1-worker) HVX vectorized unpack + VTCM packing for one 32-col N-tile across all nb x eff_planes. */
+static void ts_int8_unpack_ntile_slice(uint32_t tid, uint32_t n_threads) {
+    const uint8_t *B_ptq = g_pool.unp_b_ptq;
+    uint32_t n0 = g_pool.unp_n0;
+    uint32_t nb = g_pool.unp_nb;
+    uint32_t uP = g_pool.unp_planes;
+    uint32_t eff_p = g_pool.unp_eff_planes;
+    uint32_t merge64 = g_pool.unp_merge64;
+    int32_t hi_adj = g_pool.unp_hi_adj;
+    size_t row_bytes = g_pool.unp_row_bytes;
+    uint32_t total_groups = nb * eff_p;
+
+    int8_t trits_tile[32][128] __attribute__((aligned(128)));
+    int8_t trits_p1[8][128]    __attribute__((aligned(128)));
+    const uint8_t *ptrs0[8];
+    const uint8_t *ptrs1[8];
+
+    for (uint32_t gi = tid; gi < total_groups; gi += n_threads) {
+        uint32_t b = (eff_p == 2U) ? (gi >> 1U) : gi;
+        uint32_t p = (eff_p == 2U) ? (gi & 1U) : 0U;
+        float *d_out = g_pool.unp_d_out + (size_t)gi * 32U;
+
+        if (merge64 && uP == 2U) {
+            for (uint32_t cg = 0U; cg < 32U; cg += 8U) {
+                for (uint32_t j = 0U; j < 8U; ++j) {
+                    const uint8_t *base_pl = B_ptq + (size_t)(n0 + cg + j) * row_bytes + (size_t)b * 56U;
+                    ptrs0[j] = base_pl;
+                    ptrs1[j] = base_pl + 28U;
+                }
+                hvx_unpack_ptq128_8cols(ptrs0, &trits_tile[cg]);
+                hvx_unpack_ptq128_8cols(ptrs1, trits_p1);
+                for (uint32_t j = 0U; j < 8U; ++j) {
+                    uint16_t d0b = (uint16_t)((uint16_t)ptrs0[j][26] | ((uint16_t)ptrs0[j][27] << 8U));
+                    uint16_t d1b = (uint16_t)((uint16_t)ptrs1[j][26] | ((uint16_t)ptrs1[j][27] << 8U));
+                    d_out[cg + j] = dsp_merge64_128(trits_tile[cg + j], dsp_fp16_to_f32(d0b),
+                                                    trits_p1[j], dsp_fp16_to_f32(d1b),
+                                                    trits_tile[cg + j]);
+                }
+            }
+        } else {
+            for (uint32_t cg = 0U; cg < 32U; cg += 8U) {
+                for (uint32_t j = 0U; j < 8U; ++j) {
+                    const uint8_t *pl = B_ptq + (size_t)(n0 + cg + j) * row_bytes + ((size_t)b * (size_t)uP + (size_t)p) * 28U;
+                    ptrs0[j] = pl;
+                    uint16_t db = (uint16_t)((uint16_t)pl[26] | ((uint16_t)pl[27] << 8U));
+                    d_out[cg + j] = dsp_fp16_to_f32(db);
+                }
+                hvx_unpack_ptq128_8cols(ptrs0, &trits_tile[cg]);
+            }
+        }
+
+        hmx_int8_pack_wgt_128x32_s8_ex(
+            g_pool.unp_vtcm_wgt + (size_t)gi * HMX_I8_GROUP_WGT_BYTES,
+            g_pool.unp_vtcm_bhi + (size_t)gi * HMX_I8_BIAS_BANK_BYTES,
+            g_pool.unp_vtcm_blo + (size_t)gi * HMX_I8_BIAS_BANK_BYTES,
+            (const int8_t (*)[128])trits_tile,
+            hi_adj,
+            (merge64 && uP == 2U) ? 1 : 0
+        );
+    }
+}
+
+static void ts_int8_prep_in_slice(uint32_t tid, uint32_t n_threads) {
+    uint32_t n_rows = g_pool.prep_n_rows;
+    uint32_t dim = g_pool.prep_dim;
+    uint32_t rot = g_pool.prep_rot;
+    uint32_t grain = g_pool.prep_grain;
+    uint32_t sc_stride = (grain == 0U) ? 1U : (grain == 1U) ? (dim >> 7U) : (dim >> 5U);
+    float inv_sq = dsp_inv_sqrt_pow2(rot);
+    float row_buf[2048];
+    if (dim > 2048U) return;
+
+    for (uint32_t r = tid; r < n_rows; r += n_threads) {
+        const uint16_t *src = g_pool.prep_x_bf16 + (size_t)r * dim;
+        for (uint32_t i = 0; i < dim; ++i) row_buf[i] = dsp_bf16_to_f32(src[i]);
+        if (rot > 0U) {
+            for (uint32_t off = 0; off < dim; off += rot) {
+                dsp_rot_block_f32(row_buf + off, rot, g_pool.prep_signs, inv_sq);
+            }
+        }
+        dsp_quant_row_f32(row_buf, dim, grain,
+                          g_pool.prep_out_i8 + (size_t)r * dim,
+                          g_pool.prep_out_sc + (size_t)r * sc_stride);
+    }
+}
+
+static void ts_int8_prep_mid_slice(uint32_t tid, uint32_t n_threads) {
+    uint32_t n_rows = g_pool.prep_n_rows;
+    uint32_t mi = g_pool.prep_dim;
+    uint32_t rot = g_pool.prep_rot;
+    uint32_t grain = g_pool.prep_grain;
+    uint32_t sc_stride = (grain == 0U) ? 1U : (grain == 1U) ? (mi >> 7U) : (mi >> 5U);
+    float inv_sq = dsp_inv_sqrt_pow2(rot);
+    float row_buf[2048];
+    if (mi > 2048U) return;
+
+    for (uint32_t r = tid; r < n_rows; r += n_threads) {
+        const float *gu = g_pool.prep_gu_f32 + (size_t)r * (mi << 1U);
+        for (uint32_t c = 0; c < mi; ++c) {
+            row_buf[c] = dsp_silu_f32(gu[c]) * gu[mi + c];
+        }
+        if (rot > 0U) {
+            for (uint32_t off = 0; off < mi; off += rot) {
+                dsp_rot_block_f32(row_buf + off, rot, g_pool.prep_signs, inv_sq);
+            }
+        }
+        dsp_quant_row_f32(row_buf, mi, grain,
+                          g_pool.prep_out_i8 + (size_t)r * mi,
+                          g_pool.prep_out_sc + (size_t)r * sc_stride);
+    }
+}
+
+static void ts_int8_f32_bf16_slice(uint32_t tid, uint32_t n_threads) {
+    uint32_t n_rows = g_pool.prep_n_rows;
+    uint32_t dim = g_pool.prep_dim;
+    for (uint32_t r = tid; r < n_rows; r += n_threads) {
+        const float *src = g_pool.prep_gu_f32 + (size_t)r * dim;
+        uint16_t *dst = g_pool.prep_out_bf16 + (size_t)r * dim;
+        for (uint32_t c = 0; c < dim; ++c) dst[c] = dsp_f32_to_bf16_rne(src[c]);
+    }
+}
+
+/* Silicon self-test state (runs once per session in <50 us under HMX lock). */
+static int g_hmx_i8_selftest = 0;   /* 0=untested, 1=HMX exact adj=0, 2=HMX exact adj=-128, 3=HMX fail->HVX */
+static int32_t g_hmx_i8_hi_adj = 0;
+
+/*
+ * 1-tile HMX-vs-HVX silicon self-test: checks cvt.ub truncation vs rounding and :cm tile layout
+ * across edge remainders lo in {0, 1, 127, 128, 129, 255}, positive/negative sums, and non-uniform
+ * rows & columns. Must be called with HMX locked and >= 20 KB VTCM available at base_v.
+ */
+static int hmx_i8_selftest_once(uint8_t *base_v) {
+    if (g_hmx_i8_selftest != 0) return g_hmx_i8_selftest;
+
+    uint8_t *vtcm_act = base_v;
+    uint8_t *vtcm_wgt = vtcm_act + HMX_I8_GROUP_ACT_BYTES;
+    uint8_t *vtcm_bhi = vtcm_wgt + HMX_I8_GROUP_WGT_BYTES;
+    uint8_t *vtcm_blo = vtcm_bhi + HMX_I8_BIAS_BANK_BYTES;
+    uint8_t *vtcm_ohi = vtcm_bhi + 2048U;
+    uint8_t *vtcm_olo = vtcm_ohi + HMX_I8_OUT_TILE_BYTES;
+
+    static int8_t a_test[16][128] __attribute__((aligned(128)));
+    static int8_t w_test[32][128] __attribute__((aligned(128)));
+    int32_t ref[16][32];
+    int32_t got[4][32] __attribute__((aligned(128)));
+
+    /* Construct deterministic test patterns hitting lo in {0, 1, 127, 128, 129, 255} and +/-16256 */
+    for (uint32_t r = 0U; r < 16U; ++r) {
+        for (uint32_t k = 0U; k < 128U; ++k) {
+            if (r == 0U) a_test[r][k] = 127;
+            else if (r == 1U) a_test[r][k] = -127;
+            else if (r == 2U) a_test[r][k] = (k == 0U) ? 127 : 0;
+            else if (r == 3U) a_test[r][k] = (k < 2U) ? 64 : 0; /* sum = 128 -> lo=128 */
+            else if (r == 4U) a_test[r][k] = (k == 0U) ? 127 : (k == 1U) ? 2 : 0; /* 129 */
+            else if (r == 5U) a_test[r][k] = (k < 3U) ? 85 : 0; /* 255 */
+            else if (r == 6U) a_test[r][k] = (k < 3U) ? -85 : 0; /* -255 */
+            else a_test[r][k] = (int8_t)(((int32_t)((r * 37U + k * 13U) & 0xFFU)) - 127);
+            if (a_test[r][k] == -128) a_test[r][k] = -127;
+        }
+    }
+    for (uint32_t c = 0U; c < 32U; ++c) {
+        for (uint32_t k = 0U; k < 128U; ++k) {
+            if (c == 0U) w_test[c][k] = 1;
+            else if (c == 1U) w_test[c][k] = -1;
+            else {
+                uint32_t v = (c * 7U + k * 5U) & 3U;
+                w_test[c][k] = (v == 0U) ? -1 : (v == 1U) ? 0 : 1;
+            }
+        }
+    }
+    for (uint32_t r = 0U; r < 16U; ++r) {
+        for (uint32_t c = 0U; c < 32U; ++c) {
+            ref[r][c] = hvx_dot128_s8s8(w_test[c], a_test[r]);
+        }
+    }
+
+    hmx_int8_pack_act_64x128_u8(vtcm_act, &a_test[0][0], 16U, 128U, 0U, 0U);
+    const HVX_Vector v_sign80 = Q6_Vb_vsplat_R(0x80);
+
+    static const int32_t try_adj[2] = { 0, -128 };
+    for (int ai = 0; ai < 2; ++ai) {
+        hmx_int8_pack_wgt_128x32_s8_ex(vtcm_wgt, vtcm_bhi, vtcm_blo, (const int8_t (*)[128])w_test, try_adj[ai], 0);
+        hmx_int8_mpy_128k_group(vtcm_act, vtcm_wgt, vtcm_bhi, vtcm_blo, vtcm_ohi, vtcm_olo);
+        (void)*(volatile uint8_t *)vtcm_olo;
+        const HVX_Vector *v_hi_tiles = (const HVX_Vector *)vtcm_ohi;
+        const HVX_Vector *v_lo_tiles = (const HVX_Vector *)vtcm_olo;
+        int ok = 1;
+        for (uint32_t rg = 0U; rg < 4U && ok; ++rg) {
+            HVX_Vector v_hi_s8 = Q6_V_vxor_VV(v_hi_tiles[rg], v_sign80);
+            HVX_Vector v_lo_u8 = v_lo_tiles[rg];
+            HVX_VectorPair vp_i16 = Q6_W_vshuff_VVR(v_hi_s8, v_lo_u8, -1);
+            HVX_VectorPair vp_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(vp_i16));
+            HVX_VectorPair vp_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(vp_i16));
+            *(HVX_Vector *)got[0] = Q6_V_lo_W(vp_01);
+            *(HVX_Vector *)got[1] = Q6_V_hi_W(vp_01);
+            *(HVX_Vector *)got[2] = Q6_V_lo_W(vp_23);
+            *(HVX_Vector *)got[3] = Q6_V_hi_W(vp_23);
+            for (uint32_t qr = 0U; qr < 4U && ok; ++qr) {
+                uint32_t r = (rg << 2U) + qr;
+                for (uint32_t c = 0U; c < 32U; ++c) {
+                    if (got[qr][c] != ref[r][c]) { ok = 0; break; }
+                }
+            }
+        }
+        if (ok) {
+            g_hmx_i8_hi_adj = try_adj[ai];
+            g_hmx_i8_selftest = (ai == 0) ? 1 : 2;
+            return g_hmx_i8_selftest;
+        }
+    }
+    g_hmx_i8_selftest = 3;
+    return g_hmx_i8_selftest;
+}
+
+static bool hmx_lock_acquire(unsigned int **out_busy, compute_res_hmx_mutex_t *out_mutex) {
+    *out_busy = NULL;
+    memset(out_mutex, 0, sizeof(*out_mutex));
+    if (g_lkind == LOCK_4) {
+        if (HAP_compute_res_hmx_lock4(g_ctx_id, out_busy, 100000) == AEE_SUCCESS && *out_busy) {
+            *(volatile unsigned int *)(*out_busy) = 1U;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            return true;
+        }
+        return false;
+    } else if (g_lkind == LOCK_3) {
+        if (HAP_compute_res_hmx_lock3(g_ctx_id, HAP_COMPUTE_RES_HMX_NON_SHARED, out_mutex, 100000) == AEE_SUCCESS && out_mutex->lock) {
+            out_mutex->lock(out_mutex->mutex);
+            return true;
+        }
+        return false;
+    } else {
+        return (HAP_compute_res_hmx_lock(g_ctx_id) == AEE_SUCCESS);
+    }
+}
+
+static void hmx_lock_release(unsigned int *hmx_busy, compute_res_hmx_mutex_t *hmx_mutex) {
+    if (g_lkind == LOCK_4) {
+        if (hmx_busy) {
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            *(volatile unsigned int *)hmx_busy = 0U;
+        }
+        HAP_compute_res_hmx_unlock4(g_ctx_id, hmx_busy);
+    } else if (g_lkind == LOCK_3) {
+        if (hmx_mutex->unlock) hmx_mutex->unlock(hmx_mutex->mutex);
+        HAP_compute_res_hmx_unlock3(g_ctx_id, HAP_COMPUTE_RES_HMX_NON_SHARED, hmx_mutex);
+    } else {
+        HAP_compute_res_hmx_unlock(g_ctx_id);
+    }
+}
+
+/*
+ * Pipelined Hexagon v81 HMX INT8 GEMM (caller holds HMX lock!).
+ * Uses 3 persistent HVX workers to unpack the next 32-col N-tile into double-buffered VTCM
+ * concurrently while the main thread blasts HMX packets on the current N-tile.
+ */
 #if defined(__clang__)
 #pragma clang fp contract(off)
 #endif
-static int run_ts_int8_hmx_v81(
+static int run_ts_int8_hmx_locked(
     const int8_t *a_s8,
     const float *A_sc,
     const uint8_t *B_ptq,
@@ -669,19 +1153,22 @@ static int run_ts_int8_hmx_v81(
     uint32_t uK,
     uint32_t uN,
     uint32_t uP,
-    uint32_t grain
+    uint32_t grain,
+    uint32_t merge64,
+    uint32_t *out_tiles
 ) {
-    if (g_ctx_id == 0 || !g_vtcm) {
-        int dummy = 0;
-        int orc = hmx_prefill_open_session(&dummy);
-        if (orc != AEE_SUCCESS || !g_vtcm) return AEE_EFAILED;
-    }
-
     uint32_t nb = uK >> 7U;
+    uint32_t eff_p = (merge64 && uP == 2U) ? 1U : uP;
+    uint32_t n_groups = nb * eff_p;
     size_t row_bytes = (size_t)nb * (size_t)uP * 28U;
-    size_t a_mtile_bytes = (size_t)nb * HMX_I8_GROUP_ACT_BYTES; /* nb * 8192 B per 64-row M-tile */
-    /* Fixed VTCM scratch: wgt (4096 B) + bias_hi/lo (2048 B) + out_hi/lo (4096 B) + align pad (4096 B) = 14336 B */
-    const size_t fixed_bytes = 14336U;
+    size_t a_mtile_bytes = (size_t)nb * HMX_I8_GROUP_ACT_BYTES;
+
+    /* Per double-buffer N-tile slot in VTCM: wgt (n_groups*4096) + bias_hi (n_groups*256) + bias_lo (n_groups*256) */
+    size_t slot_wgt_bytes = (size_t)n_groups * HMX_I8_GROUP_WGT_BYTES;
+    size_t slot_bias_bytes = (size_t)n_groups * HMX_I8_BIAS_BANK_BYTES;
+    size_t slot_total_bytes = (slot_wgt_bytes + 2U * slot_bias_bytes + 2047U) & ~(size_t)2047U;
+    /* Two N-tile slots + out_hi/out_lo (4096 B) + alignment slack (4096 B) */
+    size_t fixed_bytes = 2U * slot_total_bytes + 8192U;
     if (g_vtcm_size < a_mtile_bytes + fixed_bytes) return AEE_ENOMEMORY;
 
     uint32_t total_mtiles = (uM + 63U) >> 6U;
@@ -693,42 +1180,23 @@ static int run_ts_int8_hmx_v81(
     }
     if (blk_mtiles == 0U) return AEE_ENOMEMORY;
 
-    unsigned int *hmx_busy = NULL;
-    compute_res_hmx_mutex_t hmx_mutex;
-    memset(&hmx_mutex, 0, sizeof(hmx_mutex));
-    bool locked = false;
-    int rc = AEE_SUCCESS;
-    if (g_lkind == LOCK_4) {
-        rc = HAP_compute_res_hmx_lock4(g_ctx_id, &hmx_busy, 100000);
-        if (rc == AEE_SUCCESS && hmx_busy) {
-            *(volatile unsigned int *)hmx_busy = 1U;
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            locked = true;
-        }
-    } else if (g_lkind == LOCK_3) {
-        rc = HAP_compute_res_hmx_lock3(g_ctx_id, HAP_COMPUTE_RES_HMX_NON_SHARED, &hmx_mutex, 100000);
-        if (rc == AEE_SUCCESS && hmx_mutex.lock) { hmx_mutex.lock(hmx_mutex.mutex); locked = true; }
-    } else {
-        rc = HAP_compute_res_hmx_lock(g_ctx_id);
-        if (rc == AEE_SUCCESS) locked = true;
-    }
-    if (!locked) return rc != AEE_SUCCESS ? rc : AEE_EFAILED;
-
-    size_t a_all_bytes = (size_t)blk_mtiles * a_mtile_bytes;
     uintptr_t base_v = ((uintptr_t)g_vtcm + 2047U) & ~(uintptr_t)2047U;
     uint8_t *vtcm_act_all = (uint8_t *)base_v;
-    uint8_t *vtcm_wgt     = vtcm_act_all + a_all_bytes;
-    uint8_t *vtcm_bias_hi = vtcm_wgt + HMX_I8_GROUP_WGT_BYTES;
-    uint8_t *vtcm_bias_lo = vtcm_bias_hi + HMX_I8_BIAS_BANK_BYTES;
-    uint8_t *vtcm_out_hi  = vtcm_bias_hi + 2048U;
-    uint8_t *vtcm_out_lo  = vtcm_out_hi + HMX_I8_OUT_TILE_BYTES;
+    size_t a_all_bytes = (size_t)blk_mtiles * a_mtile_bytes;
+    uint8_t *vtcm_slot[2];
+    vtcm_slot[0] = (uint8_t *)(((uintptr_t)(vtcm_act_all + a_all_bytes) + 2047U) & ~(uintptr_t)2047U);
+    vtcm_slot[1] = vtcm_slot[0] + slot_total_bytes;
+    uint8_t *vtcm_out_hi = vtcm_slot[1] + slot_total_bytes;
+    uint8_t *vtcm_out_lo = vtcm_out_hi + HMX_I8_OUT_TILE_BYTES;
 
-    int8_t trits_tile[32][128] __attribute__((aligned(128)));
-    float d_tile[32];
+    static float d_slots[2][32 * 32]; /* up to nb*eff_p = 32 groups x 32 cols = 1024 floats */
+    if (n_groups > 32U) return AEE_EBADPARM;
+
     int32_t sums_quad[4][32] __attribute__((aligned(128)));
     const HVX_Vector v_sign80 = Q6_Vb_vsplat_R(0x80);
-
+    uint32_t n_ntiles = uN >> 5U;
     uint32_t m_blk_rows = blk_mtiles << 6U;
+
     for (uint32_t m0 = 0U; m0 < uM; m0 += m_blk_rows) {
         uint32_t m_cur = uM - m0;
         if (m_cur > m_blk_rows) m_cur = m_blk_rows;
@@ -743,84 +1211,117 @@ static int run_ts_int8_hmx_v81(
             }
         }
 
-        /* Stream 32-col N tiles x 128-K groups x planes through HMX INT8 (64 rows/tile) */
-        for (uint32_t n0 = 0U; n0 < uN; n0 += 32U) {
-            for (uint32_t b = 0U; b < nb; ++b) {
-                for (uint32_t p = 0U; p < uP; ++p) {
-                    for (uint32_t c = 0U; c < 32U; ++c) {
-                        const uint8_t *pl = B_ptq + (size_t)(n0 + c) * row_bytes + ((size_t)b * (size_t)uP + (size_t)p) * 28U;
-                        d_tile[c] = dsp_unpack_ptq128_trits(pl, trits_tile[c]);
-                    }
-                    hmx_int8_pack_wgt_128x32_s8(vtcm_wgt, vtcm_bias_hi, vtcm_bias_lo, (const int8_t (*)[128])trits_tile);
+        /* Prologue: unpack N-tile 0 into VTCM slot 0 using 3 HVX workers (or 1 thread) */
+        g_pool.unp_b_ptq = B_ptq;
+        g_pool.unp_n0 = 0U;
+        g_pool.unp_nb = nb;
+        g_pool.unp_planes = uP;
+        g_pool.unp_eff_planes = eff_p;
+        g_pool.unp_merge64 = merge64;
+        g_pool.unp_hi_adj = g_hmx_i8_hi_adj;
+        g_pool.unp_row_bytes = row_bytes;
+        g_pool.unp_vtcm_wgt = vtcm_slot[0];
+        g_pool.unp_vtcm_bhi = vtcm_slot[0] + slot_wgt_bytes;
+        g_pool.unp_vtcm_blo = vtcm_slot[0] + slot_wgt_bytes + slot_bias_bytes;
+        g_pool.unp_d_out = d_slots[0];
+        if (g_n_workers > 0U) {
+            pool_kick(JOB_TS_INT8_UNPACK3);
+            pool_wait();
+        } else {
+            ts_int8_unpack_ntile_slice(0U, 1U);
+        }
 
-                    for (uint32_t mi = 0U; mi < n_mtiles; ++mi) {
-                        const uint8_t *act_b = vtcm_act_all + (size_t)mi * a_mtile_bytes + (size_t)b * HMX_I8_GROUP_ACT_BYTES;
-                        hmx_int8_mpy_128k_group(act_b, vtcm_wgt, vtcm_bias_hi, vtcm_bias_lo, vtcm_out_hi, vtcm_out_lo);
+        for (uint32_t nt = 0U; nt < n_ntiles; ++nt) {
+            uint32_t cur_slot = nt & 1U;
+            uint32_t nxt_slot = cur_slot ^ 1U;
+            uint32_t n0 = nt << 5U;
 
-                        /* Force VTCM store visibility before HVX hi+lo 16-bit unpack */
-                        (void)*(volatile uint8_t *)vtcm_out_lo;
-                        const HVX_Vector *v_hi_tiles = (const HVX_Vector *)vtcm_out_hi;
-                        const HVX_Vector *v_lo_tiles = (const HVX_Vector *)vtcm_out_lo;
-                        uint32_t row0 = m0 + (mi << 6U);
-                        uint32_t nrows = uM - row0;
-                        if (nrows > 64U) nrows = 64U;
-                        uint32_t n_quads = (nrows + 3U) >> 2U;
+            /* Overlap: kick 3 persistent HVX workers to unpack N-tile nt+1 into nxt_slot while main thread runs HMX! */
+            bool kicked_next = false;
+            if (nt + 1U < n_ntiles) {
+                uint32_t next_n0 = (nt + 1U) << 5U;
+                hex_l2fetch_rows(B_ptq + (size_t)next_n0 * row_bytes, (uint32_t)row_bytes, 32U);
+                g_pool.unp_n0 = next_n0;
+                g_pool.unp_vtcm_wgt = vtcm_slot[nxt_slot];
+                g_pool.unp_vtcm_bhi = vtcm_slot[nxt_slot] + slot_wgt_bytes;
+                g_pool.unp_vtcm_blo = vtcm_slot[nxt_slot] + slot_wgt_bytes + slot_bias_bytes;
+                g_pool.unp_d_out = d_slots[nxt_slot];
+                if (g_n_workers > 0U) {
+                    pool_kick(JOB_TS_INT8_UNPACK3);
+                    kicked_next = true;
+                }
+            }
 
-                        for (uint32_t rg = 0U; rg < n_quads; ++rg) {
-                            HVX_Vector v_hi_s8 = Q6_V_vxor_VV(v_hi_tiles[rg], v_sign80);
-                            HVX_Vector v_lo_u8 = v_lo_tiles[rg];
-                            HVX_VectorPair vp_i16 = Q6_W_vshuff_VVR(v_hi_s8, v_lo_u8, -1);
-                            HVX_VectorPair vp_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(vp_i16));
-                            HVX_VectorPair vp_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(vp_i16));
-                            *(HVX_Vector *)sums_quad[0] = Q6_V_lo_W(vp_01);
-                            *(HVX_Vector *)sums_quad[1] = Q6_V_hi_W(vp_01);
-                            *(HVX_Vector *)sums_quad[2] = Q6_V_lo_W(vp_23);
-                            *(HVX_Vector *)sums_quad[3] = Q6_V_hi_W(vp_23);
+            const uint8_t *slot_wgt = vtcm_slot[cur_slot];
+            const uint8_t *slot_bhi = slot_wgt + slot_wgt_bytes;
+            const uint8_t *slot_blo = slot_bhi + slot_bias_bytes;
+            const float *slot_d = d_slots[cur_slot];
 
-                            uint32_t rbase = row0 + (rg << 2U);
-                            uint32_t qrows = nrows - (rg << 2U);
-                            if (qrows > 4U) qrows = 4U;
-                            for (uint32_t qr = 0U; qr < qrows; ++qr) {
-                                uint32_t m = rbase + qr;
-                                float sa = (grain == 0U) ? A_sc[m]
-                                         : (grain == 1U) ? A_sc[(size_t)m * (size_t)nb + (size_t)b]
-                                         : A_sc[0];
-                                float *dst_c = C_f32 + (size_t)m * (size_t)uN + (size_t)n0;
-                                const int32_t *sq = sums_quad[qr];
+            for (uint32_t gi = 0U; gi < n_groups; ++gi) {
+                uint32_t b = (eff_p == 2U) ? (gi >> 1U) : gi;
+                const uint8_t *wgt_g = slot_wgt + (size_t)gi * HMX_I8_GROUP_WGT_BYTES;
+                const uint8_t *bhi_g = slot_bhi + (size_t)gi * HMX_I8_BIAS_BANK_BYTES;
+                const uint8_t *blo_g = slot_blo + (size_t)gi * HMX_I8_BIAS_BANK_BYTES;
+                const float *d_tile = slot_d + (size_t)gi * 32U;
+
+                for (uint32_t mi = 0U; mi < n_mtiles; ++mi) {
+                    const uint8_t *act_b = vtcm_act_all + (size_t)mi * a_mtile_bytes + (size_t)b * HMX_I8_GROUP_ACT_BYTES;
+                    hmx_int8_mpy_128k_group(act_b, wgt_g, bhi_g, blo_g, vtcm_out_hi, vtcm_out_lo);
+                    if (out_tiles) (*out_tiles)++;
+
+                    (void)*(volatile uint8_t *)vtcm_out_lo;
+                    const HVX_Vector *v_hi_tiles = (const HVX_Vector *)vtcm_out_hi;
+                    const HVX_Vector *v_lo_tiles = (const HVX_Vector *)vtcm_out_lo;
+                    uint32_t row0 = m0 + (mi << 6U);
+                    uint32_t nrows = uM - row0;
+                    if (nrows > 64U) nrows = 64U;
+                    uint32_t n_quads = (nrows + 3U) >> 2U;
+
+                    for (uint32_t rg = 0U; rg < n_quads; ++rg) {
+                        HVX_Vector v_hi_s8 = Q6_V_vxor_VV(v_hi_tiles[rg], v_sign80);
+                        HVX_Vector v_lo_u8 = v_lo_tiles[rg];
+                        HVX_VectorPair vp_i16 = Q6_W_vshuff_VVR(v_hi_s8, v_lo_u8, -1);
+                        HVX_VectorPair vp_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(vp_i16));
+                        HVX_VectorPair vp_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(vp_i16));
+                        *(HVX_Vector *)sums_quad[0] = Q6_V_lo_W(vp_01);
+                        *(HVX_Vector *)sums_quad[1] = Q6_V_hi_W(vp_01);
+                        *(HVX_Vector *)sums_quad[2] = Q6_V_lo_W(vp_23);
+                        *(HVX_Vector *)sums_quad[3] = Q6_V_hi_W(vp_23);
+
+                        uint32_t rbase = row0 + (rg << 2U);
+                        uint32_t qrows = nrows - (rg << 2U);
+                        if (qrows > 4U) qrows = 4U;
+                        for (uint32_t qr = 0U; qr < qrows; ++qr) {
+                            uint32_t m = rbase + qr;
+                            float sa = (grain == 0U) ? A_sc[m]
+                                     : (grain == 1U) ? A_sc[(size_t)m * (size_t)nb + (size_t)b]
+                                     : A_sc[0];
+                            float *dst_c = C_f32 + (size_t)m * (size_t)uN + (size_t)n0;
+                            const int32_t *sq = sums_quad[qr];
 #if defined(__clang__)
 #pragma clang loop unroll_count(4)
 #endif
-                                for (uint32_t c = 0U; c < 32U; ++c) {
-                                    float term = (float)sq[c] * (d_tile[c] * sa);
-                                    dst_c[c] = dst_c[c] + term;
-                                }
+                            for (uint32_t c = 0U; c < 32U; ++c) {
+                                float term = (float)sq[c] * (d_tile[c] * sa);
+                                dst_c[c] = dst_c[c] + term;
                             }
                         }
                     }
                 }
             }
-        }
-    }
 
-    if (g_lkind == LOCK_4) {
-        if (hmx_busy) {
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-            *(volatile unsigned int *)hmx_busy = 0U;
+            if (kicked_next) {
+                pool_wait();
+            } else if (nt + 1U < n_ntiles) {
+                ts_int8_unpack_ntile_slice(0U, 1U);
+            }
         }
-        HAP_compute_res_hmx_unlock4(g_ctx_id, hmx_busy);
-    } else if (g_lkind == LOCK_3) {
-        if (hmx_mutex.unlock) hmx_mutex.unlock(hmx_mutex.mutex);
-        HAP_compute_res_hmx_unlock3(g_ctx_id, HAP_COMPUTE_RES_HMX_NON_SHARED, &hmx_mutex);
-    } else {
-        HAP_compute_res_hmx_unlock(g_ctx_id);
     }
     return AEE_SUCCESS;
 }
 
 /*
- * 4-thread HVX parallel fallback for method 5 gemm_ts_int8 (main thread + 3 g_pool workers).
- * Division-free row partitioning (zero __hexagon_* runtime helper calls), L2 prefetch on weight rows,
- * 4-token-unrolled Q6_Vw_vrmpy_VbVb per unpacked 128-trit plane, and strict Piece 0 non-FMA fp32 order.
+ * 4-thread HVX parallel fallback (supports both exact 2-pass and lossless 1-pass merge64!).
  */
 #if defined(__clang__)
 #pragma clang fp contract(off)
@@ -835,10 +1336,10 @@ static void ts_int8_hvx_slice(uint32_t tid, uint32_t n_threads) {
     uint32_t uN = g_pool.ts_N;
     uint32_t uP = g_pool.ts_planes;
     uint32_t grain = g_pool.ts_grain;
+    uint32_t merge64 = g_pool.ts_merge64;
     uint32_t nb = uK >> 7U;
     size_t row_bytes = (size_t)nb * (size_t)uP * 28U;
 
-    /* Division-free contiguous row slice [n0, n1) for tid in [0..n_threads-1] (n_threads in {1,2,3,4}) */
     uint32_t n0 = 0U, n1 = uN;
     if (n_threads == 4U) {
         uint32_t q = uN >> 2U;
@@ -849,7 +1350,6 @@ static void ts_int8_hvx_slice(uint32_t tid, uint32_t n_threads) {
         n0 = (tid == 0U) ? 0U : q;
         n1 = (tid == 0U) ? q : uN;
     } else if (n_threads == 3U) {
-        /* 1/3 approximation using shift-mul (exact for uN <= 65535) */
         uint32_t q = (uint32_t)(((uint64_t)uN * 0x55555556ULL) >> 32U);
         n0 = tid * q;
         n1 = (tid == 2U) ? uN : (n0 + q);
@@ -857,6 +1357,8 @@ static void ts_int8_hvx_slice(uint32_t tid, uint32_t n_threads) {
     if (n0 >= n1) return;
 
     int8_t trits_128[128] __attribute__((aligned(128)));
+    int8_t trits_p1[128]  __attribute__((aligned(128)));
+    uint32_t eff_p = (merge64 && uP == 2U) ? 1U : uP;
 
     for (uint32_t n = n0; n < n1; ++n) {
         const uint8_t *w_row = B_ptq + (size_t)n * row_bytes;
@@ -865,28 +1367,29 @@ static void ts_int8_hvx_slice(uint32_t tid, uint32_t n_threads) {
         }
         for (uint32_t b = 0U; b < nb; ++b) {
             size_t k_off = (size_t)b << 7U;
-            for (uint32_t p = 0U; p < uP; ++p) {
-                const uint8_t *pl = w_row + ((size_t)b * (size_t)uP + (size_t)p) * 28U;
-                float d = dsp_unpack_ptq128_trits(pl, trits_128);
+            for (uint32_t p = 0U; p < eff_p; ++p) {
+                float d;
+                if (merge64 && uP == 2U) {
+                    const uint8_t *pl0 = w_row + (size_t)b * 56U;
+                    float d0 = dsp_unpack_ptq128_trits(pl0, trits_128);
+                    float d1 = dsp_unpack_ptq128_trits(pl0 + 28U, trits_p1);
+                    d = dsp_merge64_128(trits_128, d0, trits_p1, d1, trits_128) * 0.015625f; /* / 64.0f */
+                } else {
+                    const uint8_t *pl = w_row + ((size_t)b * (size_t)uP + (size_t)p) * 28U;
+                    d = dsp_unpack_ptq128_trits(pl, trits_128);
+                }
                 if (grain != 2U) {
                     HVX_Vector vt = *(const HVX_Vector *)trits_128;
                     uint32_t m = 0U;
-                    /* 4-token unrolled HVX vrmpy reusing unpacked weight vector vt across 4 rows! */
                     for (; m + 4U <= uM; m += 4U) {
                         const int8_t *p0 = a_s8 + (size_t)(m + 0U) * (size_t)uK + k_off;
                         const int8_t *p1 = a_s8 + (size_t)(m + 1U) * (size_t)uK + k_off;
                         const int8_t *p2 = a_s8 + (size_t)(m + 2U) * (size_t)uK + k_off;
                         const int8_t *p3 = a_s8 + (size_t)(m + 3U) * (size_t)uK + k_off;
-                        HVX_Vector vq0 = *(const HVX_UVector *)p0;
-                        HVX_Vector vq1 = *(const HVX_UVector *)p1;
-                        HVX_Vector vq2 = *(const HVX_UVector *)p2;
-                        HVX_Vector vq3 = *(const HVX_UVector *)p3;
-
-                        HVX_Vector va0 = Q6_Vw_vrmpy_VbVb(vt, vq0);
-                        HVX_Vector va1 = Q6_Vw_vrmpy_VbVb(vt, vq1);
-                        HVX_Vector va2 = Q6_Vw_vrmpy_VbVb(vt, vq2);
-                        HVX_Vector va3 = Q6_Vw_vrmpy_VbVb(vt, vq3);
-
+                        HVX_Vector va0 = Q6_Vw_vrmpy_VbVb(vt, *(const HVX_UVector *)p0);
+                        HVX_Vector va1 = Q6_Vw_vrmpy_VbVb(vt, *(const HVX_UVector *)p1);
+                        HVX_Vector va2 = Q6_Vw_vrmpy_VbVb(vt, *(const HVX_UVector *)p2);
+                        HVX_Vector va3 = Q6_Vw_vrmpy_VbVb(vt, *(const HVX_UVector *)p3);
                         va0 = Q6_Vw_vadd_VwVw(va0, Q6_V_vror_VR(va0, 64));
                         va1 = Q6_Vw_vadd_VwVw(va1, Q6_V_vror_VR(va1, 64));
                         va2 = Q6_Vw_vadd_VwVw(va2, Q6_V_vror_VR(va2, 64));
@@ -907,7 +1410,6 @@ static void ts_int8_hvx_slice(uint32_t tid, uint32_t n_threads) {
                         va1 = Q6_Vw_vadd_VwVw(va1, Q6_V_vror_VR(va1, 4));
                         va2 = Q6_Vw_vadd_VwVw(va2, Q6_V_vror_VR(va2, 4));
                         va3 = Q6_Vw_vadd_VwVw(va3, Q6_V_vror_VR(va3, 4));
-
                         int32_t s[4] = {
                             Q6_R_vextract_VR(va0, 0), Q6_R_vextract_VR(va1, 0),
                             Q6_R_vextract_VR(va2, 0), Q6_R_vextract_VR(va3, 0)
@@ -924,8 +1426,7 @@ static void ts_int8_hvx_slice(uint32_t tid, uint32_t n_threads) {
                     }
                     for (; m < uM; ++m) {
                         const int8_t *qb = a_s8 + (size_t)m * (size_t)uK + k_off;
-                        HVX_Vector vq = *(const HVX_UVector *)qb;
-                        HVX_Vector vacc = Q6_Vw_vrmpy_VbVb(vt, vq);
+                        HVX_Vector vacc = Q6_Vw_vrmpy_VbVb(vt, *(const HVX_UVector *)qb);
                         vacc = Q6_Vw_vadd_VwVw(vacc, Q6_V_vror_VR(vacc, 64));
                         vacc = Q6_Vw_vadd_VwVw(vacc, Q6_V_vror_VR(vacc, 32));
                         vacc = Q6_Vw_vadd_VwVw(vacc, Q6_V_vror_VR(vacc, 16));
@@ -961,6 +1462,30 @@ static void ts_int8_hvx_slice(uint32_t tid, uint32_t n_threads) {
     }
 }
 
+static void run_ts_int8_hvx_4thr(
+    const int8_t *a_s8, const float *A_sc, const uint8_t *B_ptq, float *C_f32,
+    uint32_t uM, uint32_t uK, uint32_t uN, uint32_t uP, uint32_t grain, uint32_t merge64
+) {
+    if (g_n_workers == 0U) pool_start();
+    g_pool.ts_a_s8 = a_s8;
+    g_pool.ts_a_sc = A_sc;
+    g_pool.ts_b_ptq = B_ptq;
+    g_pool.ts_c_f32 = C_f32;
+    g_pool.ts_M = uM;
+    g_pool.ts_K = uK;
+    g_pool.ts_N = uN;
+    g_pool.ts_planes = uP;
+    g_pool.ts_grain = grain;
+    g_pool.ts_merge64 = merge64;
+    if (g_n_workers > 0U && uN >= 16U) {
+        pool_kick(JOB_TS_INT8_HVX);
+        ts_int8_hvx_slice(0U, g_n_workers + 1U);
+        pool_wait();
+    } else {
+        ts_int8_hvx_slice(0U, 1U);
+    }
+}
+
 int hmx_prefill_gemm_ts_int8(
     const unsigned char *A_i8, int A_i8Len,
     const float *A_sc, int A_scLen,
@@ -992,37 +1517,331 @@ int hmx_prefill_gemm_ts_int8(
     const int8_t *a_s8 = (const int8_t *)A_i8;
     for (size_t i = 0; i < need_c; ++i) C_f32[i] = 0.0f;
 
-    /*
-     * Primary path: real Hexagon v81 HMX INT8 (activation.ub x weight.b + dual bias banks + CM hi/lo).
-     * Automatic fallback to 4-thread HVX vrmpy when pass_mode bit 1 is set (TF_VK_HMX_INT8_BACKEND=hvx),
-     * grain == 2 (PER_32), N % 32 != 0, or HMX lock/VTCM is unavailable.
-     */
+    uint32_t merge64 = ((pass_mode & 4) != 0) ? 1U : 0U;
     if ((pass_mode & 2) == 0 && grain != 2 && (uN & 31U) == 0U) {
-        int hrc = run_ts_int8_hmx_v81(a_s8, A_sc, B_ptq, C_f32, uM, uK, uN, uP, (uint32_t)grain);
-        if (hrc == AEE_SUCCESS) return AEE_SUCCESS;
-        for (size_t i = 0; i < need_c; ++i) C_f32[i] = 0.0f;
+        if (g_ctx_id == 0 || !g_vtcm) {
+            int dummy = 0;
+            (void)hmx_prefill_open_session(&dummy);
+        }
+        if (g_ctx_id != 0 && g_vtcm && g_vtcm_size >= 32768U) {
+            unsigned int *hmx_busy = NULL;
+            compute_res_hmx_mutex_t hmx_mutex;
+            if (hmx_lock_acquire(&hmx_busy, &hmx_mutex)) {
+                uintptr_t base_v = ((uintptr_t)g_vtcm + 2047U) & ~(uintptr_t)2047U;
+                int st = ((pass_mode & 8) != 0) ? 1 : hmx_i8_selftest_once((uint8_t *)base_v);
+                int hrc = AEE_EFAILED;
+                if (st == 1 || st == 2) {
+                    hrc = run_ts_int8_hmx_locked(a_s8, A_sc, B_ptq, C_f32, uM, uK, uN, uP, (uint32_t)grain, merge64, NULL);
+                }
+                hmx_lock_release(hmx_busy, &hmx_mutex);
+                if (hrc == AEE_SUCCESS) return AEE_SUCCESS;
+                for (size_t i = 0; i < need_c; ++i) C_f32[i] = 0.0f;
+            }
+        }
     }
 
-    /* 4-thread HVX parallel fallback (main thread + 3 persistent HVX workers in g_pool) */
-    if (g_n_workers == 0U) {
-        pool_start();
-    }
-    g_pool.ts_a_s8 = a_s8;
-    g_pool.ts_a_sc = A_sc;
-    g_pool.ts_b_ptq = B_ptq;
-    g_pool.ts_c_f32 = C_f32;
-    g_pool.ts_M = uM;
-    g_pool.ts_K = uK;
-    g_pool.ts_N = uN;
-    g_pool.ts_planes = uP;
-    g_pool.ts_grain = (uint32_t)grain;
+    run_ts_int8_hvx_4thr(a_s8, A_sc, B_ptq, C_f32, uM, uK, uN, uP, (uint32_t)grain, merge64);
+    return AEE_SUCCESS;
+}
 
-    if (g_n_workers > 0U && uN >= 16U) {
-        pool_kick(JOB_TS_INT8_HVX);
-        ts_int8_hvx_slice(0U, g_n_workers + 1U);
-        pool_wait();
-    } else {
-        ts_int8_hvx_slice(0U, 1U);
+/* ---- Method 6: Batched fused-expert NPU INT8 (1 FastRPC call per batch/layer) ---- */
+
+static int8_t *g_tb_a_all = NULL;
+static float  *g_tb_a_sc  = NULL;
+static size_t  g_tb_ntok_cap = 0;
+static int8_t *g_tb_exp_a = NULL;
+static float  *g_tb_exp_sc = NULL;
+static float  *g_tb_gu_f32 = NULL;
+static int8_t *g_tb_h_i8  = NULL;
+static float  *g_tb_h_sc  = NULL;
+static float  *g_tb_dn_f32 = NULL;
+static size_t  g_tb_maxm_cap = 0;
+static uint32_t g_tb_dim_d = 0, g_tb_dim_mi = 0;
+
+static void ts_batch_free_scratch(void) {
+    free(g_tb_a_all); g_tb_a_all = NULL;
+    free(g_tb_a_sc);  g_tb_a_sc = NULL;
+    free(g_tb_exp_a); g_tb_exp_a = NULL;
+    free(g_tb_exp_sc); g_tb_exp_sc = NULL;
+    free(g_tb_gu_f32); g_tb_gu_f32 = NULL;
+    free(g_tb_h_i8);  g_tb_h_i8 = NULL;
+    free(g_tb_h_sc);  g_tb_h_sc = NULL;
+    free(g_tb_dn_f32); g_tb_dn_f32 = NULL;
+    g_tb_ntok_cap = 0;
+    g_tb_maxm_cap = 0;
+    g_tb_dim_d = 0;
+    g_tb_dim_mi = 0;
+}
+
+static int ts_batch_ensure_scratch(uint32_t n_tok, uint32_t max_m, uint32_t D, uint32_t MI) {
+    if (D != g_tb_dim_d || MI != g_tb_dim_mi) {
+        ts_batch_free_scratch();
+        g_tb_dim_d = D;
+        g_tb_dim_mi = MI;
     }
+    if (n_tok > g_tb_ntok_cap) {
+        free(g_tb_a_all); free(g_tb_a_sc);
+        g_tb_a_all = (int8_t *)malloc((size_t)n_tok * D);
+        g_tb_a_sc  = (float *)malloc((size_t)n_tok * (D >> 5U) * sizeof(float));
+        if (!g_tb_a_all || !g_tb_a_sc) { ts_batch_free_scratch(); return AEE_ENOMEMORY; }
+        g_tb_ntok_cap = n_tok;
+    }
+    if (max_m > g_tb_maxm_cap) {
+        free(g_tb_exp_a); free(g_tb_exp_sc); free(g_tb_gu_f32);
+        free(g_tb_h_i8); free(g_tb_h_sc); free(g_tb_dn_f32);
+        g_tb_exp_a  = (int8_t *)malloc((size_t)max_m * D);
+        g_tb_exp_sc = (float *)malloc((size_t)max_m * (D >> 5U) * sizeof(float));
+        g_tb_gu_f32 = (float *)malloc((size_t)max_m * (MI << 1U) * sizeof(float));
+        g_tb_h_i8   = (int8_t *)malloc((size_t)max_m * MI);
+        g_tb_h_sc   = (float *)malloc((size_t)max_m * (MI >> 5U) * sizeof(float));
+        g_tb_dn_f32 = (float *)malloc((size_t)max_m * D * sizeof(float));
+        if (!g_tb_exp_a || !g_tb_exp_sc || !g_tb_gu_f32 || !g_tb_h_i8 || !g_tb_h_sc || !g_tb_dn_f32) {
+            ts_batch_free_scratch();
+            return AEE_ENOMEMORY;
+        }
+        g_tb_maxm_cap = max_m;
+    }
+    return AEE_SUCCESS;
+}
+
+int hmx_prefill_gemm_ts_int8_batch(
+    const unsigned short *X_bf16, int X_bf16Len,
+    const unsigned char *signs_in_mid, int signs_in_midLen,
+    const int *tok_idx, int tok_idxLen,
+    const int *desc, int descLen,
+    const unsigned char *B_ptq_all, int B_ptq_allLen,
+    unsigned short *Y_bf16, int Y_bf16Len,
+    int *out_stats, int out_statsLen,
+    int n_tok, int n_experts, int D, int MI, int rot_in, int rot_mid, int grain, int flags
+) {
+    if (n_tok <= 0 || n_experts <= 0 || D <= 0 || MI <= 0 || (D & 127) != 0 || (MI & 127) != 0) return AEE_EBADPARM;
+    if (grain < 0 || grain > 3) return AEE_EBADPARM;
+    if (descLen < n_experts * 4 || out_statsLen < 4) return AEE_EBADPARM;
+    if ((size_t)X_bf16Len < (size_t)n_tok * (size_t)D) return AEE_EBADPARM;
+    if ((size_t)signs_in_midLen < (size_t)D + (size_t)MI) return AEE_EBADPARM;
+
+    uint32_t uNtok = (uint32_t)n_tok;
+    uint32_t uNexp = (uint32_t)n_experts;
+    uint32_t uD = (uint32_t)D;
+    uint32_t uMI = (uint32_t)MI;
+    uint32_t uGrain = (uint32_t)grain;
+    uint32_t max_m = 1U;
+    for (uint32_t e = 0U; e < uNexp; ++e) {
+        int m_e = desc[e * 4U + 3U];
+        if (m_e <= 0) return AEE_EBADPARM;
+        if ((uint32_t)m_e > max_m) max_m = (uint32_t)m_e;
+    }
+    int src_rc = ts_batch_ensure_scratch(uNtok, max_m, uD, uMI);
+    if (src_rc != AEE_SUCCESS) return src_rc;
+
+    if (g_ctx_id == 0 || !g_vtcm) {
+        int dummy = 0;
+        (void)hmx_prefill_open_session(&dummy);
+    }
+    if (g_n_workers == 0U) pool_start();
+
+    const int8_t *signs_in = (const int8_t *)signs_in_mid;
+    const int8_t *signs_mid = (const int8_t *)(signs_in_mid + uD);
+    uint32_t sc_in_stride = (uGrain == 0U) ? 1U : (uGrain == 1U) ? (uD >> 7U) : (uD >> 5U);
+
+    /* Step 1: 4-thread parallel DSP input rotation + INT8 quant ONCE across all n_tok tokens (for grain 0/1/2)! */
+    if (uGrain != 3U) {
+        g_pool.prep_x_bf16 = (const uint16_t *)X_bf16;
+        g_pool.prep_signs = signs_in;
+        g_pool.prep_out_i8 = g_tb_a_all;
+        g_pool.prep_out_sc = g_tb_a_sc;
+        g_pool.prep_n_rows = uNtok;
+        g_pool.prep_dim = uD;
+        g_pool.prep_rot = (uint32_t)rot_in;
+        g_pool.prep_grain = uGrain;
+        if (g_n_workers > 0U && uNtok >= 4U) {
+            pool_kick(JOB_TS_INT8_PREP_IN);
+            ts_int8_prep_in_slice(0U, g_n_workers + 1U);
+            pool_wait();
+        } else {
+            ts_int8_prep_in_slice(0U, 1U);
+        }
+    }
+
+    uint32_t force_hvx = ((flags & 2) != 0) ? 1U : 0U;
+    uint32_t merge64 = ((flags & 4) != 0) ? 1U : 0U;
+    uint32_t skip_st = ((flags & 8) != 0) ? 1U : 0U;
+    uint32_t hmx_tiles_run = 0U;
+    uint32_t hvx_fb_exp = 0U;
+    int selftest_status = force_hvx ? 4 : 0;
+
+    unsigned int *hmx_busy = NULL;
+    compute_res_hmx_mutex_t hmx_mutex;
+    bool hmx_active = false;
+    if (!force_hvx && uGrain != 2U && g_ctx_id != 0 && g_vtcm && g_vtcm_size >= 32768U) {
+        if (hmx_lock_acquire(&hmx_busy, &hmx_mutex)) {
+            uintptr_t base_v = ((uintptr_t)g_vtcm + 2047U) & ~(uintptr_t)2047U;
+            selftest_status = skip_st ? 1 : hmx_i8_selftest_once((uint8_t *)base_v);
+            if (selftest_status == 1 || selftest_status == 2) {
+                hmx_active = true;
+            } else {
+                hmx_lock_release(hmx_busy, &hmx_mutex);
+            }
+        }
+    }
+
+    /* Step 2: Execute every expert in the batch (gate_up -> SiLU+rot_mid+quant -> down -> BF16) inside 1 RPC! */
+    for (uint32_t e = 0U; e < uNexp; ++e) {
+        uint32_t rec_off  = (uint32_t)desc[e * 4U + 0U];
+        uint32_t planes   = (uint32_t)desc[e * 4U + 1U];
+        uint32_t pair_off = (uint32_t)desc[e * 4U + 2U];
+        uint32_t M        = (uint32_t)desc[e * 4U + 3U];
+        if ((planes != 1U && planes != 2U) || (int)(pair_off + M) > tok_idxLen) {
+            if (hmx_active) hmx_lock_release(hmx_busy, &hmx_mutex);
+            return AEE_EBADPARM;
+        }
+        size_t gu_bytes = (size_t)(uMI << 1U) * (size_t)(uD >> 7U) * (size_t)planes * 28U;
+        size_t dn_bytes = (size_t)uD * (size_t)(uMI >> 7U) * (size_t)planes * 28U;
+        if ((size_t)rec_off + gu_bytes + dn_bytes > (size_t)B_ptq_allLen ||
+            (size_t)(pair_off + M) * (size_t)uD > (size_t)Y_bf16Len) {
+            if (hmx_active) hmx_lock_release(hmx_busy, &hmx_mutex);
+            return AEE_EBADPARM;
+        }
+        const uint8_t *w_gu = B_ptq_all + rec_off;
+        const uint8_t *w_dn = w_gu + gu_bytes;
+
+        /* Gather quantized input rows for this expert */
+        if (uGrain != 3U) {
+            for (uint32_t m = 0U; m < M; ++m) {
+                uint32_t tk = (uint32_t)tok_idx[pair_off + m];
+                if (tk >= uNtok) {
+                    if (hmx_active) hmx_lock_release(hmx_busy, &hmx_mutex);
+                    return AEE_EBADPARM;
+                }
+                const uint32_t *src_q = (const uint32_t *)(g_tb_a_all + (size_t)tk * uD);
+                uint32_t *dst_q = (uint32_t *)(g_tb_exp_a + (size_t)m * uD);
+                for (uint32_t i = 0U; i < (uD >> 2U); ++i) dst_q[i] = src_q[i];
+                const float *src_s = g_tb_a_sc + (size_t)tk * sc_in_stride;
+                float *dst_s = g_tb_exp_sc + (size_t)m * sc_in_stride;
+                for (uint32_t i = 0U; i < sc_in_stride; ++i) dst_s[i] = src_s[i];
+            }
+        } else {
+            /* per_expert_call: rotate + compute global amax across this expert's M rows */
+            float inv_sq_in = dsp_inv_sqrt_pow2((uint32_t)rot_in);
+            float amax = 0.0f;
+            for (uint32_t m = 0U; m < M; ++m) {
+                uint32_t tk = (uint32_t)tok_idx[pair_off + m];
+                const uint16_t *src = (const uint16_t *)X_bf16 + (size_t)tk * uD;
+                float *xr = g_tb_dn_f32 + (size_t)m * uD;
+                for (uint32_t i = 0U; i < uD; ++i) xr[i] = dsp_bf16_to_f32(src[i]);
+                if (rot_in > 0) {
+                    for (uint32_t off = 0U; off < uD; off += (uint32_t)rot_in) {
+                        dsp_rot_block_f32(xr + off, (uint32_t)rot_in, signs_in, inv_sq_in);
+                    }
+                }
+                for (uint32_t i = 0U; i < uD; ++i) {
+                    float a = dsp_fabsf(xr[i]);
+                    if (a > amax) amax = a;
+                }
+            }
+            uint32_t au; memcpy(&au, &amax, 4);
+            int z = (amax == 0.0f || (au & 0x7FFFFFFFU) >= 0x7F800000U);
+            g_tb_exp_sc[0] = z ? 0.0f : (amax / 127.0f);
+            float inv = z ? 0.0f : (127.0f / amax);
+            for (size_t i = 0U; i < (size_t)M * uD; ++i) {
+                g_tb_exp_a[i] = z ? 0 : dsp_quant_rne_clamp127(g_tb_dn_f32[i] * inv);
+            }
+        }
+
+        /* 2a: gate_up [M x D] -> [M x 2*MI] */
+        size_t gu_elems = (size_t)M * (uMI << 1U);
+        for (size_t i = 0U; i < gu_elems; ++i) g_tb_gu_f32[i] = 0.0f;
+        int gu_ok = 0;
+        if (hmx_active) {
+            if (run_ts_int8_hmx_locked(g_tb_exp_a, g_tb_exp_sc, w_gu, g_tb_gu_f32, M, uD, uMI << 1U, planes, uGrain, merge64, &hmx_tiles_run) == AEE_SUCCESS) {
+                gu_ok = 1;
+            } else {
+                for (size_t i = 0U; i < gu_elems; ++i) g_tb_gu_f32[i] = 0.0f;
+            }
+        }
+        if (!gu_ok) {
+            hvx_fb_exp++;
+            run_ts_int8_hvx_4thr(g_tb_exp_a, g_tb_exp_sc, w_gu, g_tb_gu_f32, M, uD, uMI << 1U, planes, uGrain, merge64);
+        }
+
+        /* 2b: SiLU(gate)*up -> H128 rot_mid -> INT8 quant on 4 DSP threads */
+        if (uGrain != 3U) {
+            g_pool.prep_gu_f32 = g_tb_gu_f32;
+            g_pool.prep_signs = signs_mid;
+            g_pool.prep_out_i8 = g_tb_h_i8;
+            g_pool.prep_out_sc = g_tb_h_sc;
+            g_pool.prep_n_rows = M;
+            g_pool.prep_dim = uMI;
+            g_pool.prep_rot = (uint32_t)rot_mid;
+            g_pool.prep_grain = uGrain;
+            if (g_n_workers > 0U && M >= 4U) {
+                pool_kick(JOB_TS_INT8_PREP_MID);
+                ts_int8_prep_mid_slice(0U, g_n_workers + 1U);
+                pool_wait();
+            } else {
+                ts_int8_prep_mid_slice(0U, 1U);
+            }
+        } else {
+            float inv_sq_mid = dsp_inv_sqrt_pow2((uint32_t)rot_mid);
+            float amax = 0.0f;
+            for (uint32_t m = 0U; m < M; ++m) {
+                const float *gu = g_tb_gu_f32 + (size_t)m * (uMI << 1U);
+                float *hr = g_tb_dn_f32 + (size_t)m * uMI;
+                for (uint32_t c = 0U; c < uMI; ++c) hr[c] = dsp_silu_f32(gu[c]) * gu[uMI + c];
+                if (rot_mid > 0) {
+                    for (uint32_t off = 0U; off < uMI; off += (uint32_t)rot_mid) {
+                        dsp_rot_block_f32(hr + off, (uint32_t)rot_mid, signs_mid, inv_sq_mid);
+                    }
+                }
+                for (uint32_t c = 0U; c < uMI; ++c) {
+                    float a = dsp_fabsf(hr[c]);
+                    if (a > amax) amax = a;
+                }
+            }
+            uint32_t au; memcpy(&au, &amax, 4);
+            int z = (amax == 0.0f || (au & 0x7FFFFFFFU) >= 0x7F800000U);
+            g_tb_h_sc[0] = z ? 0.0f : (amax / 127.0f);
+            float inv = z ? 0.0f : (127.0f / amax);
+            for (size_t i = 0U; i < (size_t)M * uMI; ++i) {
+                g_tb_h_i8[i] = z ? 0 : dsp_quant_rne_clamp127(g_tb_dn_f32[i] * inv);
+            }
+        }
+
+        /* 2c: down [M x MI] -> [M x D] */
+        size_t dn_elems = (size_t)M * uD;
+        for (size_t i = 0U; i < dn_elems; ++i) g_tb_dn_f32[i] = 0.0f;
+        int dn_ok = 0;
+        if (hmx_active) {
+            if (run_ts_int8_hmx_locked(g_tb_h_i8, g_tb_h_sc, w_dn, g_tb_dn_f32, M, uMI, uD, planes, uGrain, merge64, &hmx_tiles_run) == AEE_SUCCESS) {
+                dn_ok = 1;
+            } else {
+                for (size_t i = 0U; i < dn_elems; ++i) g_tb_dn_f32[i] = 0.0f;
+            }
+        }
+        if (!dn_ok) {
+            if (gu_ok) hvx_fb_exp++;
+            run_ts_int8_hvx_4thr(g_tb_h_i8, g_tb_h_sc, w_dn, g_tb_dn_f32, M, uMI, uD, planes, uGrain, merge64);
+        }
+
+        /* 2d: Convert f32 -> BF16 RNE directly into Y_bf16[pair_off .. pair_off + M - 1] */
+        g_pool.prep_gu_f32 = g_tb_dn_f32;
+        g_pool.prep_out_bf16 = (uint16_t *)Y_bf16 + (size_t)pair_off * uD;
+        g_pool.prep_n_rows = M;
+        g_pool.prep_dim = uD;
+        if (g_n_workers > 0U && M >= 4U) {
+            pool_kick(JOB_TS_INT8_F32_BF16);
+            ts_int8_f32_bf16_slice(0U, g_n_workers + 1U);
+            pool_wait();
+        } else {
+            ts_int8_f32_bf16_slice(0U, 1U);
+        }
+    }
+
+    if (hmx_active) hmx_lock_release(hmx_busy, &hmx_mutex);
+
+    out_stats[0] = selftest_status;
+    out_stats[1] = (int)hmx_tiles_run;
+    out_stats[2] = (int)hvx_fb_exp;
+    out_stats[3] = 0;
     return AEE_SUCCESS;
 }

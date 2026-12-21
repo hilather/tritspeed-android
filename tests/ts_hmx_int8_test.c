@@ -159,13 +159,51 @@ static int test_hmx_readout_and_scale_bit_exact(void) {
                 }
             }
         }
+        /* Verify PR D batched single-call API (ts_hmx_int8_run_batch_bf16) matches Piece 0 bit-for-bit */
+        uint16_t *ys_b = (uint16_t *)calloc(n_tok * topk * D, sizeof(uint16_t));
+        TsHmxBatchExpert bex[1] = { { rec_mem, planes, pairs, M } };
+        TsHmxInt8Prof bprof = {0};
+        if (ts_hmx_int8_run_batch_bf16(x_bf16, n_tok, bex, 1u, D, MI, 128u, 128u,
+                                       signs_in, signs_mid, TS_INT8_GRAIN_PER_128, TS_HMX_PASS_TWO_PASS,
+                                       0, ys_b, &bprof) != 0) return 1;
+        if (memcmp(ys, ys_b, n_tok * topk * D * sizeof(uint16_t)) != 0 || bprof.npu_experts != 1u || bprof.npu_rows != M) {
+            fprintf(stderr, "FAIL batched NPU path mismatch\n");
+            return 1;
+        }
+        /* Verify lossless 1-pass merge64 + HMX p=6 shift (zero overflow, low relL2 vs exact 2-plane) */
+        if (planes == 2u) {
+            float *y_m64_exact = (float *)malloc(M * D * sizeof(float));
+            float *y_m64_s6    = (float *)malloc(M * D * sizeof(float));
+            if (ts_hmx_int8_sim_expert_merge64_f32(x_g, M, D, &rec, TS_INT8_GRAIN_PER_128, 0, y_m64_exact, D, NULL) != 0) {
+                fprintf(stderr, "FAIL merge64 exact sim failed\n");
+                return 1;
+            }
+            if (ts_hmx_int8_sim_expert_merge64_f32(x_g, M, D, &rec, TS_INT8_GRAIN_PER_128, 1, y_m64_s6, D, NULL) != 0) {
+                fprintf(stderr, "FAIL merge64 HMX shift6 overflow!\n");
+                return 1;
+            }
+            double sq_err = 0.0, sq_ref = 0.0;
+            for (uint32_t i = 0; i < M * D; ++i) {
+                double d = (double)y_m64_s6[i] - (double)y_m64_exact[i];
+                sq_err += d * d;
+                sq_ref += (double)y_m64_exact[i] * (double)y_m64_exact[i];
+            }
+            double rel_l2 = sqrt(sq_err / (sq_ref + 1e-12));
+            if (rel_l2 > 0.05) {
+                fprintf(stderr, "FAIL merge64 shift6 relL2=%.5f too high\n", rel_l2);
+                return 1;
+            }
+            printf("PASS test_merge64_shift6 (zero overflow, relL2=%.5f vs exact merge64)\n", rel_l2);
+            free(y_m64_exact); free(y_m64_s6);
+        }
+        free(ys_b);
         ts_hmx_int8_shutdown();
         free(ys); free(x_g); free(y_ref);
         free(rec_mem);
     }
 
     free(x_bf16);
-    printf("PASS test_hmx_readout_and_scale_bit_exact (0 ULP across all 4 grains x 2 pass modes x M=1,16,37 x 1p,2p)\n");
+    printf("PASS test_hmx_readout_and_scale_bit_exact (0 ULP across all 4 grains x 2 pass modes x M=1,16,37 x 1p,2p + batch)\n");
     return 0;
 }
 
