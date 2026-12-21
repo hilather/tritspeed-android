@@ -94,7 +94,7 @@ final class RichText {
         }
     }
 
-    private static void highlight(String code, int base, String lang, List<Run> runs) {
+    static void highlight(String code, int base, String lang, List<Run> runs) {
         boolean markup = lang.equals("html") || lang.equals("htm") || lang.equals("xml") || lang.equals("svg")
                 || (lang.isEmpty() && code.trim().startsWith("<"));
         if (!markup) { script(code, 0, code.length(), base, lang.equals("css"), runs); return; }

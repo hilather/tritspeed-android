@@ -171,6 +171,8 @@ SRC="app/src/main/java/com/thinkoff/tensorfold"
     "$SRC/DraftHeadBuilder.java" \
     "$SRC/SpeechText.java" \
     "$SRC/RichText.java" \
+    "$SRC/SvgSanitizer.java" \
+    "$SRC/MarkdownParser.java" \
     "$SRC/ChatContext.java" \
     "$SRC/ChatStore.java" \
     "$SRC/ConnectHttp.java" \
@@ -189,6 +191,7 @@ SRC="app/src/main/java/com/thinkoff/tensorfold"
     "$SRC/MemoryCleaner.java" \
     tests/SpeechTextTest.java \
     tests/RichTextTest.java \
+    tests/MarkdownRenderTest.java \
     tests/AgentToolsParseTest.java \
     tests/ChatContextTest.java \
     tests/ChatStoreTest.java \
@@ -205,7 +208,7 @@ SRC="app/src/main/java/com/thinkoff/tensorfold"
     tests/PdfExtractionTest.java
 
 echo "=== App unit tests ==="
-for cls in SpeechTextTest RichTextTest AgentToolsParseTest ChatContextTest ChatStoreTest ConnectHttpTest ModelCheckTest ManifestSchemaTest ThinkParserTest WebToolsTest PerfSettingsTest DraftHeadBuilderTest MemoryCleanerTest FilesAndScreenshotsTest; do
+for cls in SpeechTextTest RichTextTest MarkdownRenderTest AgentToolsParseTest ChatContextTest ChatStoreTest ConnectHttpTest ModelCheckTest ManifestSchemaTest ThinkParserTest WebToolsTest PerfSettingsTest DraftHeadBuilderTest MemoryCleanerTest FilesAndScreenshotsTest; do
     "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" "com.thinkoff.tensorfold.$cls"
 done
 "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.PdfExtractionTest tests/sample.pdf
