@@ -60,12 +60,23 @@ static void *l0_pipe_worker(void *arg) {
     for (;;) {
         uint32_t idx = __sync_fetch_and_add(w->next_idx, 1u);
         if (idx >= w->pipe_count) break;
+        if (w->cpcis[idx].stage.module == VK_NULL_HANDLE) continue;
         VkResult r = vkCreateComputePipelines(w->device, w->cache, 1, &w->cpcis[idx], NULL, &w->out_pipes[idx]);
         if (r != VK_SUCCESS && w->fail_res == VK_SUCCESS) {
             w->fail_res = r;
         }
     }
     return NULL;
+}
+
+static int l0_pipe_is_optional(uint32_t idx) {
+    /* Optional pipelines: Heretic (68..70), batch-scoped rot & fused rot_mb (71..72), and stacked optional pipes (>=71). */
+    return idx >= 68u;
+}
+
+static int l0_lazy_pipes_enabled(void) {
+    const char *e = getenv("TF_VK_LAZY_PIPES");
+    return (e && e[0] != '\0' && e[0] != '0');
 }
 
 #define MAX_BUFS 4096
@@ -93,6 +104,8 @@ typedef struct {
     VkDescriptorSetLayout dsl;
     VkPipelineLayout pl;
     VkPipeline pipe;
+    const uint32_t *words;
+    size_t byte_len;
     uint32_t bindings;
     uint32_t pc_bytes;
 } VkPipe;
@@ -113,6 +126,7 @@ typedef struct {
     VkQueryPool qpool;
     float ts_period;
     VkDescriptorPool desc_pool;
+    VkPipelineCache pipe_cache;
     VkPipe pipes[MAX_PIPES];
     uint32_t pipe_count;
     VkSlab slabs[MAX_SLABS];
@@ -162,6 +176,7 @@ void tf_vk_l0_close(void *opaque) {
     if (c->fence) vkDestroyFence(c->device, c->fence, NULL);
         if (c->cmd_pool) vkDestroyCommandPool(c->device, c->cmd_pool, NULL);
         if (c->desc_pool) vkDestroyDescriptorPool(c->device, c->desc_pool, NULL);
+        if (c->pipe_cache) vkDestroyPipelineCache(c->device, c->pipe_cache, NULL);
         for (uint32_t i = 0; i < c->pipe_count; ++i) {
             if (c->pipes[i].pipe) vkDestroyPipeline(c->device, c->pipes[i].pipe, NULL);
             if (c->pipes[i].pl) vkDestroyPipelineLayout(c->device, c->pipes[i].pl, NULL);
@@ -348,6 +363,8 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     memset(fb_cis, 0, sizeof(fb_cis));
 
     c->pipe_count = pipe_count;
+    const int lazy_on = l0_lazy_pipes_enabled();
+    uint32_t lazy_skipped = 0;
     VkResult pipe_prep_err = VK_SUCCESS;
     for (uint32_t i = 0; i < pipe_count; ++i) {
         VkDescriptorSetLayoutBinding b[16];
@@ -382,6 +399,15 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         pipe_prep_err = vkCreatePipelineLayout(c->device, &plci, NULL, &c->pipes[i].pl);
         if (pipe_prep_err != VK_SUCCESS) break;
 
+        c->pipes[i].words = pipes[i].words;
+        c->pipes[i].byte_len = pipes[i].byte_len;
+        c->pipes[i].bindings = pipes[i].binding_count;
+        c->pipes[i].pc_bytes = pipes[i].pc_bytes;
+        if (lazy_on && l0_pipe_is_optional(i)) {
+            lazy_skipped++;
+            continue;
+        }
+
         VkShaderModuleCreateInfo smci = {
             .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             .codeSize = pipes[i].byte_len,
@@ -409,8 +435,6 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
             },
             .layout = c->pipes[i].pl,
         };
-        c->pipes[i].bindings = pipes[i].binding_count;
-        c->pipes[i].pc_bytes = pipes[i].pc_bytes;
     }
 
     uint32_t use_threads = 1;
@@ -429,6 +453,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
 
         if (use_threads <= 1) {
             for (uint32_t i = 0; i < pipe_count; ++i) {
+                if (cpcis[i].stage.module == VK_NULL_HANDLE) continue;
                 VkResult pr = vkCreateComputePipelines(c->device, main_cache, 1, &cpcis[i], NULL, &out_pipes[i]);
                 if (pr != VK_SUCCESS) { pipe_prep_err = pr; break; }
             }
@@ -531,11 +556,16 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         }
     }
     if (main_cache != VK_NULL_HANDLE) {
-        vkDestroyPipelineCache(c->device, main_cache, NULL);
+        if (lazy_skipped > 0) {
+            c->pipe_cache = main_cache;
+        } else {
+            vkDestroyPipelineCache(c->device, main_cache, NULL);
+        }
     }
     const uint64_t t_pipe2 = l0_now_ns();
-    fprintf(stderr, "VK_PIPE_TIMING pipes=%u wall_ms=%.1f drv_ms=%.1f save_ms=%.1f cache_loaded=%d load_kb=%.1f save_kb=%.1f fb_valid=%u fb_hits=%u threads=%u\n",
+    fprintf(stderr, "VK_PIPE_TIMING pipes=%u lazy_skipped=%u wall_ms=%.1f drv_ms=%.1f save_ms=%.1f cache_loaded=%d load_kb=%.1f save_kb=%.1f fb_valid=%u fb_hits=%u threads=%u\n",
             pipe_count,
+            lazy_skipped,
             (double)(t_pipe1 - t_pipe0) / 1e6,
             (double)drv_ns / 1e6,
             (double)(t_pipe2 - t_pipe1) / 1e6,
@@ -820,12 +850,51 @@ int tf_vk_l0_submit_static_wait(void *opaque, uint32_t slot) {
     return 0;
 }
 
+int tf_vk_l0_ensure_pipe(void *opaque, uint32_t pipe_id) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || pipe_id >= c->pipe_count) return -1;
+    if (c->pipes[pipe_id].pipe != VK_NULL_HANDLE) return 0;
+    if (!c->pipes[pipe_id].words || c->pipes[pipe_id].byte_len == 0) return -1;
+    VkShaderModuleCreateInfo smci = {
+        .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
+        .codeSize = c->pipes[pipe_id].byte_len,
+        .pCode = c->pipes[pipe_id].words,
+    };
+    VkShaderModule mod = VK_NULL_HANDLE;
+    VkResult r = vkCreateShaderModule(c->device, &smci, NULL, &mod);
+    if (r != VK_SUCCESS) {
+        fprintf(stderr, "VK_L0 lazy vkCreateShaderModule pipe=%u res=%d\n", pipe_id, (int)r);
+        return -1;
+    }
+    VkComputePipelineCreateInfo cpci = {
+        .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .stage = {
+            .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .stage = VK_SHADER_STAGE_COMPUTE_BIT,
+            .module = mod,
+            .pName = "main",
+        },
+        .layout = c->pipes[pipe_id].pl,
+    };
+    r = vkCreateComputePipelines(c->device, c->pipe_cache, 1, &cpci, NULL, &c->pipes[pipe_id].pipe);
+    vkDestroyShaderModule(c->device, mod, NULL);
+    if (r != VK_SUCCESS) {
+        fprintf(stderr, "VK_L0 lazy vkCreateComputePipelines pipe=%u res=%d\n", pipe_id, (int)r);
+        return -1;
+    }
+    return 0;
+}
+
 void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
                           const void *pc, uint32_t pc_bytes,
                           uint32_t gx, uint32_t gy, uint32_t gz) {
     VkCtx *c = (VkCtx *)opaque;
     // After a failed auto flush the command buffer is not recording: record nothing until the next begin.
     if (!c || c->auto_flush_failed) return;
+    if (c->pipes[pipe_id].pipe == VK_NULL_HANDLE && tf_vk_l0_ensure_pipe(opaque, pipe_id) != 0) {
+        c->auto_flush_failed = 1;
+        return;
+    }
     uint32_t lim = auto_flush_limit();
     if (lim && c->cur_cmd == c->cmd && ++c->n_disp > lim) {
         if (tf_vk_l0_submit_wait(opaque) != 0 || tf_vk_l0_begin(opaque) != 0) {
@@ -884,6 +953,10 @@ void tf_vk_l0_dispatch_ind_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
                               int32_t ind_buf_id, uint64_t ind_off) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c || c->auto_flush_failed || ind_buf_id < 0 || (uint32_t)ind_buf_id >= c->buf_count) return;
+    if (c->pipes[pipe_id].pipe == VK_NULL_HANDLE && tf_vk_l0_ensure_pipe(opaque, pipe_id) != 0) {
+        c->auto_flush_failed = 1;
+        return;
+    }
     if (pipe_id != c->last_pipe) {
         vkCmdBindPipeline(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pipe);
         c->last_pipe = pipe_id;
