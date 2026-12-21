@@ -224,6 +224,7 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     for tf in \
         engine/vulkan_m1/dry.zig \
         engine/vulkan_m1/heretic_edit.zig \
+        engine/vulkan_m1/moe_batch_plan.zig \
         engine/vulkan_m1/perf_runtime.zig \
         engine/vulkan_m1/ple_decode.zig \
         engine/vulkan_m1/think_template.zig \
@@ -235,5 +236,15 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     done
 else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2
+    exit 1
+fi
+
+echo "=== Engine host tests (C TS MoE kernels) ==="
+CC_HOST="${CC:-$(command -v cc || command -v gcc || command -v clang || true)}"
+if [ -n "$CC_HOST" ]; then
+    "$CC_HOST" -O2 -Wall -Wextra tests/ts_moe_kernels_test.c -lm -o "$out/ts_moe_kernels_test"
+    "$out/ts_moe_kernels_test"
+else
+    echo "WARNING: C compiler not found; skipped TS MoE host kernel math tests." >&2
     exit 1
 fi

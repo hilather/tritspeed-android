@@ -1,0 +1,240 @@
+#version 450
+#include "common.glsl"
+
+// Tier-1 bit-exact batched (BM == 16) ternary-plane cached MoE gate_proj + up_proj + SiLU.
+// 100% bit-identical (0 ULP, identical xor_reduce32 order) to moe_ptq_gate_up_mb.comp (BM <= 4, cnt >= 2).
+// Improvements over register-only BM=16 (PR #8):
+//   - Splits gate and up across paired 32-lane sub-warps -> 16 accumulators/thread (half of PR #8's 32, ~32 VGPRs, under Adreno's 48-reg cliff).
+//   - Cooperatively stages sh_X[16][32] vec4 + precomputed sh_S[16][32] (10.6 KB shm) across 8 sub-warps (4x less L2 X traffic, 8x less sv ALU).
+//   - Peels exact full 16-token tiles only (tail < 16 handled by BM=8 / BM <= 4) -> zero cnt branches and bit-exact 2-plane singletons.
+// Dispatch: ((n + 3) / 4, n_tiles, 1) with 256 threads/group (4 waves = 8 x 32-lane sub-warps = 4 gate+up col pairs).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
+layout(set = 0, binding = 3) readonly buffer TileBuf { uvec4 TILES[]; };  // (pslot, pair_off, cnt==16, _)
+layout(set = 0, binding = 4) readonly buffer PairBuf { uvec2 PAIRS[]; };  // (x_tok_idx, out_row_idx)
+layout(set = 0, binding = 5) readonly buffer SInfoBuf { uint SINFO[]; };
+layout(set = 0, binding = 6) writeonly buffer OutBuf { float H[]; };
+layout(set = 0, binding = 7) readonly buffer WBuf2 { uint W2[]; };
+layout(set = 0, binding = 8) readonly buffer WBuf3 { uint W3[]; };
+
+layout(push_constant) uniform PC {
+    uint n_tiles;
+    uint n;        // d_ff (512)
+    uint k;        // d_model (2048)
+    uint tile_off; // starting index in TILES[]
+} pc;
+
+shared uint sh_xb[16];
+shared uint sh_oy[16];
+shared vec4 sh_X[16][32];
+shared float sh_S[16][32];
+shared float sh_up[4][16];
+
+struct LaneMap { uint word; uint emask; uint mpk; };
+
+LaneMap lane_map(uint L) {
+    LaneMap m;
+    const uint pow3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    uint byte0, n0, n2;
+    if (L < 20u) {
+        byte0 = 4u * (L & 3u);
+        n0 = L >> 2u;
+        n2 = n0;
+    } else if (L < 30u) {
+        uint j = L - 20u;
+        byte0 = 16u + 4u * (j & 1u);
+        n0 = j >> 1u;
+        n2 = n0;
+    } else {
+        uint j = L - 30u;
+        byte0 = 24u;
+        n0 = 2u * j;
+        n2 = n0 + 1u;
+    }
+    m.word = byte0 >> 2u;
+    if (L < 30u) {
+        m.emask = 0x00FF00FFu;
+        m.mpk = pow3[n0];
+    } else {
+        m.emask = 0x000000FFu;
+        m.mpk = pow3[n0] | (pow3[n2] << 16u);
+    }
+    return m;
+}
+
+vec4 lane_trits_swar(uint wv, LaneMap m) {
+    uint pe = ((wv & m.emask) * m.mpk) & 0x00FF00FFu;
+    uint po = (((wv >> 8u) & m.emask) * m.mpk) & 0x00FF00FFu;
+    uint e = (pe + (pe << 1u)) >> 8u;
+    uint o = (po + (po << 1u)) >> 8u;
+    return vec4(float(e & 3u), float(o & 3u), float((e >> 16u) & 3u), float((o >> 16u) & 3u));
+}
+
+#define TS_LOAD_W(BUF, IDX) ((BUF == 0u) ? W0[IDX] : (BUF == 1u) ? W1[IDX] : (BUF == 2u) ? W2[IDX] : W3[IDX])
+
+#define TS_STAGE_X16(BLK)                                                                       \
+    {                                                                                           \
+        uint xoff = (BLK) * 32u + l_ld;                                                         \
+        vec4 xv0 = X4[sh_xb[m_ld] + xoff];                                                      \
+        vec4 xv1 = X4[sh_xb[m_ld + 8u] + xoff];                                                 \
+        sh_X[m_ld][l_ld] = xv0;                                                                 \
+        sh_S[m_ld][l_ld] = (xv0.x + xv0.y) + (xv0.z + xv0.w);                                   \
+        sh_X[m_ld + 8u][l_ld] = xv1;                                                            \
+        sh_S[m_ld + 8u][l_ld] = (xv1.x + xv1.y) + (xv1.z + xv1.w);                              \
+    }
+
+#define TS_T1_BM16_P2_BODY(BUF)                                                                 \
+    for (uint blk = 0u; blk < nb; ++blk) {                                                      \
+        TS_STAGE_X16(blk)                                                                       \
+        barrier();                                                                              \
+        if (active_col) {                                                                       \
+            uint b = r + blk * 14u;                                                             \
+            float d0 = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                         \
+            float d1 = unpackHalf2x16(TS_LOAD_W(BUF, b + 13u) >> 16u).x;                        \
+            vec4 w = fma(lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m), vec4(d0),              \
+                         lane_trits_swar(TS_LOAD_W(BUF, b + 7u + m.word), m) * d1);             \
+            float ds = d0 + d1;                                                                 \
+            acc0.x += fma(-sh_S[ 0][lane], ds, dot(w, sh_X[ 0][lane]));                         \
+            acc0.y += fma(-sh_S[ 1][lane], ds, dot(w, sh_X[ 1][lane]));                         \
+            acc0.z += fma(-sh_S[ 2][lane], ds, dot(w, sh_X[ 2][lane]));                         \
+            acc0.w += fma(-sh_S[ 3][lane], ds, dot(w, sh_X[ 3][lane]));                         \
+            acc1.x += fma(-sh_S[ 4][lane], ds, dot(w, sh_X[ 4][lane]));                         \
+            acc1.y += fma(-sh_S[ 5][lane], ds, dot(w, sh_X[ 5][lane]));                         \
+            acc1.z += fma(-sh_S[ 6][lane], ds, dot(w, sh_X[ 6][lane]));                         \
+            acc1.w += fma(-sh_S[ 7][lane], ds, dot(w, sh_X[ 7][lane]));                         \
+            acc2.x += fma(-sh_S[ 8][lane], ds, dot(w, sh_X[ 8][lane]));                         \
+            acc2.y += fma(-sh_S[ 9][lane], ds, dot(w, sh_X[ 9][lane]));                         \
+            acc2.z += fma(-sh_S[10][lane], ds, dot(w, sh_X[10][lane]));                         \
+            acc2.w += fma(-sh_S[11][lane], ds, dot(w, sh_X[11][lane]));                         \
+            acc3.x += fma(-sh_S[12][lane], ds, dot(w, sh_X[12][lane]));                         \
+            acc3.y += fma(-sh_S[13][lane], ds, dot(w, sh_X[13][lane]));                         \
+            acc3.z += fma(-sh_S[14][lane], ds, dot(w, sh_X[14][lane]));                         \
+            acc3.w += fma(-sh_S[15][lane], ds, dot(w, sh_X[15][lane]));                         \
+        }                                                                                       \
+        barrier();                                                                              \
+    }
+
+#define TS_T1_BM16_P1_BODY(BUF)                                                                 \
+    for (uint blk = 0u; blk < nb; ++blk) {                                                      \
+        TS_STAGE_X16(blk)                                                                       \
+        barrier();                                                                              \
+        if (active_col) {                                                                       \
+            uint b = r + blk * 7u;                                                              \
+            float d = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                          \
+            vec4 tv = lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m);                           \
+            acc0.x = fma(dot(tv, sh_X[ 0][lane]) - sh_S[ 0][lane], d, acc0.x);                  \
+            acc0.y = fma(dot(tv, sh_X[ 1][lane]) - sh_S[ 1][lane], d, acc0.y);                  \
+            acc0.z = fma(dot(tv, sh_X[ 2][lane]) - sh_S[ 2][lane], d, acc0.z);                  \
+            acc0.w = fma(dot(tv, sh_X[ 3][lane]) - sh_S[ 3][lane], d, acc0.w);                  \
+            acc1.x = fma(dot(tv, sh_X[ 4][lane]) - sh_S[ 4][lane], d, acc1.x);                  \
+            acc1.y = fma(dot(tv, sh_X[ 5][lane]) - sh_S[ 5][lane], d, acc1.y);                  \
+            acc1.z = fma(dot(tv, sh_X[ 6][lane]) - sh_S[ 6][lane], d, acc1.z);                  \
+            acc1.w = fma(dot(tv, sh_X[ 7][lane]) - sh_S[ 7][lane], d, acc1.w);                  \
+            acc2.x = fma(dot(tv, sh_X[ 8][lane]) - sh_S[ 8][lane], d, acc2.x);                  \
+            acc2.y = fma(dot(tv, sh_X[ 9][lane]) - sh_S[ 9][lane], d, acc2.y);                  \
+            acc2.z = fma(dot(tv, sh_X[10][lane]) - sh_S[10][lane], d, acc2.z);                  \
+            acc2.w = fma(dot(tv, sh_X[11][lane]) - sh_S[11][lane], d, acc2.w);                  \
+            acc3.x = fma(dot(tv, sh_X[12][lane]) - sh_S[12][lane], d, acc3.x);                  \
+            acc3.y = fma(dot(tv, sh_X[13][lane]) - sh_S[13][lane], d, acc3.y);                  \
+            acc3.z = fma(dot(tv, sh_X[14][lane]) - sh_S[14][lane], d, acc3.z);                  \
+            acc3.w = fma(dot(tv, sh_X[15][lane]) - sh_S[15][lane], d, acc3.w);                  \
+        }                                                                                       \
+        barrier();                                                                              \
+    }
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint tid = gl_WorkGroupID.y;
+    if (tid >= pc.n_tiles) return;
+
+    uvec4 tile = TILES[pc.tile_off + tid];
+    uint pslot = tile.x;
+    uint pair_off = tile.y;
+    uint x_stride4 = pc.k >> 2u;
+
+    if (t < 16u) {
+        uvec2 pr = PAIRS[pair_off + t];
+        sh_xb[t] = pr.x * x_stride4;
+        sh_oy[t] = pr.y;
+    }
+    barrier();
+
+    uint sub = t >> 5u;         // 0..7
+    uint lane = t & 31u;        // 0..31
+    uint col_local = sub >> 1u; // 0..3
+    uint is_up = sub & 1u;      // 0=gate, 1=up
+    uint col = gl_WorkGroupID.x * 4u + col_local;
+    bool active_col = (col < pc.n);
+
+    uint m_ld = sub;
+    uint l_ld = lane;
+
+    uint info = SINFO[pslot];
+    uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
+    uint planes = ((info >> 30u) & 1u) + 1u;
+    uint base = info & 0x1fffffffu;
+    uint nb = pc.k >> 7u;
+    uint row_words = nb * 7u * planes;
+    uint r = base + (active_col ? ((is_up == 0u) ? col : (pc.n + col)) : 0u) * row_words;
+
+    LaneMap m = lane_map(lane);
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+    vec4 acc2 = vec4(0.0);
+    vec4 acc3 = vec4(0.0);
+
+    if (planes == 2u) {
+        if (buf_id == 0u) { TS_T1_BM16_P2_BODY(0u) }
+        else if (buf_id == 1u) { TS_T1_BM16_P2_BODY(1u) }
+        else if (buf_id == 2u) { TS_T1_BM16_P2_BODY(2u) }
+        else { TS_T1_BM16_P2_BODY(3u) }
+    } else {
+        if (buf_id == 2u) { TS_T1_BM16_P1_BODY(2u) }
+        else if (buf_id == 0u) { TS_T1_BM16_P1_BODY(0u) }
+        else if (buf_id == 3u) { TS_T1_BM16_P1_BODY(3u) }
+        else { TS_T1_BM16_P1_BODY(1u) }
+    }
+
+    acc0.x = xor_reduce32(acc0.x); acc0.y = xor_reduce32(acc0.y);
+    acc0.z = xor_reduce32(acc0.z); acc0.w = xor_reduce32(acc0.w);
+    acc1.x = xor_reduce32(acc1.x); acc1.y = xor_reduce32(acc1.y);
+    acc1.z = xor_reduce32(acc1.z); acc1.w = xor_reduce32(acc1.w);
+    acc2.x = xor_reduce32(acc2.x); acc2.y = xor_reduce32(acc2.y);
+    acc2.z = xor_reduce32(acc2.z); acc2.w = xor_reduce32(acc2.w);
+    acc3.x = xor_reduce32(acc3.x); acc3.y = xor_reduce32(acc3.y);
+    acc3.z = xor_reduce32(acc3.z); acc3.w = xor_reduce32(acc3.w);
+
+    if (active_col && is_up == 1u && lane == 0u) {
+        sh_up[col_local][ 0] = acc0.x; sh_up[col_local][ 1] = acc0.y;
+        sh_up[col_local][ 2] = acc0.z; sh_up[col_local][ 3] = acc0.w;
+        sh_up[col_local][ 4] = acc1.x; sh_up[col_local][ 5] = acc1.y;
+        sh_up[col_local][ 6] = acc1.z; sh_up[col_local][ 7] = acc1.w;
+        sh_up[col_local][ 8] = acc2.x; sh_up[col_local][ 9] = acc2.y;
+        sh_up[col_local][10] = acc2.z; sh_up[col_local][11] = acc2.w;
+        sh_up[col_local][12] = acc3.x; sh_up[col_local][13] = acc3.y;
+        sh_up[col_local][14] = acc3.z; sh_up[col_local][15] = acc3.w;
+    }
+    barrier();
+
+    if (active_col && is_up == 0u && lane == 0u) {
+        H[sh_oy[ 0] * pc.n + col] = tf_silu(acc0.x) * sh_up[col_local][ 0];
+        H[sh_oy[ 1] * pc.n + col] = tf_silu(acc0.y) * sh_up[col_local][ 1];
+        H[sh_oy[ 2] * pc.n + col] = tf_silu(acc0.z) * sh_up[col_local][ 2];
+        H[sh_oy[ 3] * pc.n + col] = tf_silu(acc0.w) * sh_up[col_local][ 3];
+        H[sh_oy[ 4] * pc.n + col] = tf_silu(acc1.x) * sh_up[col_local][ 4];
+        H[sh_oy[ 5] * pc.n + col] = tf_silu(acc1.y) * sh_up[col_local][ 5];
+        H[sh_oy[ 6] * pc.n + col] = tf_silu(acc1.z) * sh_up[col_local][ 6];
+        H[sh_oy[ 7] * pc.n + col] = tf_silu(acc1.w) * sh_up[col_local][ 7];
+        H[sh_oy[ 8] * pc.n + col] = tf_silu(acc2.x) * sh_up[col_local][ 8];
+        H[sh_oy[ 9] * pc.n + col] = tf_silu(acc2.y) * sh_up[col_local][ 9];
+        H[sh_oy[10] * pc.n + col] = tf_silu(acc2.z) * sh_up[col_local][10];
+        H[sh_oy[11] * pc.n + col] = tf_silu(acc2.w) * sh_up[col_local][11];
+        H[sh_oy[12] * pc.n + col] = tf_silu(acc3.x) * sh_up[col_local][12];
+        H[sh_oy[13] * pc.n + col] = tf_silu(acc3.y) * sh_up[col_local][13];
+        H[sh_oy[14] * pc.n + col] = tf_silu(acc3.z) * sh_up[col_local][14];
+        H[sh_oy[15] * pc.n + col] = tf_silu(acc3.w) * sh_up[col_local][15];
+    }
+}
