@@ -1,0 +1,79 @@
+#version 450
+#include "common.glsl"
+
+// Batch-scoped blockwise signed Walsh-Hadamard rotation (FP32 -> FP32) indexed by PAIRS[pair_off + gy].y.
+// Exact bit-for-bit semantics of ts_rot.comp (ts_rot_body.glsl), but rotates ONLY the active overlap
+// batch's rows instead of all n_tok * topk rows (-75% rot_mid work in 4-batch chunked prefill).
+// Dispatch: (len / n, n_pairs, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf { float IN[]; };
+layout(set = 0, binding = 1) readonly buffer SignBuf { int8_t SIGNS[]; };
+layout(set = 0, binding = 2) writeonly buffer OutBuf { float OUT[]; };
+layout(set = 0, binding = 3) readonly buffer PairBuf { uvec2 PAIRS[]; };
+
+layout(push_constant) uniform PC {
+    uint len;          // values per vector (d_ff)
+    uint n;            // rotation block size (power of 2 in [128, 2048])
+    float inv_sqrt_n;
+    uint pair_off;     // starting index into PAIRS[]
+    uint n_pairs;      // number of rows in this batch
+} pc;
+
+shared float buf[2048];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint pid = gl_WorkGroupID.y;
+    if (pid >= pc.n_pairs) return;
+    uint row = PAIRS[pc.pair_off + pid].y;
+    uint base = row * pc.len + gl_WorkGroupID.x * pc.n;
+
+    if (pc.n == 128u) {
+        float v0 = IN[base + t] * float(SIGNS[t]);
+        float v1 = IN[base + t + 64u] * float(SIGNS[t + 64u]);
+
+        for (uint h = 1u; h <= 16u; h <<= 1u) {
+            float sgn = ((t & h) == 0u) ? 1.0 : -1.0;
+            float p0 = subgroupShuffleXor(v0, h);
+            float p1 = subgroupShuffleXor(v1, h);
+            v0 = fma(sgn, v0, p0);
+            v1 = fma(sgn, v1, p1);
+        }
+        if (gl_SubgroupSize >= 64u) {
+            float sgn = ((t & 32u) == 0u) ? 1.0 : -1.0;
+            float p0 = subgroupShuffleXor(v0, 32u);
+            float p1 = subgroupShuffleXor(v1, 32u);
+            v0 = fma(sgn, v0, p0);
+            v1 = fma(sgn, v1, p1);
+        } else {
+            buf[t] = v0;
+            buf[t + 64u] = v1;
+            barrier();
+            float sgn = ((t & 32u) == 0u) ? 1.0 : -1.0;
+            float p0 = buf[t ^ 32u];
+            float p1 = buf[(t ^ 32u) + 64u];
+            v0 = fma(sgn, v0, p0);
+            v1 = fma(sgn, v1, p1);
+        }
+        float a = v0 + v1;
+        float b = v0 - v1;
+        OUT[base + t] = a * pc.inv_sqrt_n;
+        OUT[base + t + 64u] = b * pc.inv_sqrt_n;
+        return;
+    }
+
+    for (uint i = t; i < pc.n; i += 64u) buf[i] = IN[base + i] * float(SIGNS[i]);
+    barrier();
+    for (uint h = 1u; h < pc.n; h <<= 1u) {
+        for (uint p = t; p < (pc.n >> 1u); p += 64u) {
+            uint i = (p / h) * (h << 1u) + (p % h);
+            float a = buf[i];
+            float b = buf[i + h];
+            buf[i] = a + b;
+            buf[i + h] = a - b;
+        }
+        barrier();
+    }
+    for (uint i = t; i < pc.n; i += 64u) OUT[base + i] = buf[i] * pc.inv_sqrt_n;
+}
