@@ -145,19 +145,20 @@ public class FilesAndScreenshotsTest {
     }
 
     private static void testContextWindowAndWait() {
-        // KV memory table from Section 3.2 (23,040 B/tok = 22.5 KiB/tok, ceiling conservative)
-        checkEq(ContextWindow.kvCacheMb(4096, 23040), 93, "4096 -> 93 MB");
-        checkEq(ContextWindow.kvCacheMb(8192, 23040), 185, "8192 -> 185 MB");
-        checkEq(ContextWindow.kvCacheMb(16384, 23040), 369, "16384 -> 369 MB");
-        checkEq(ContextWindow.kvCacheMb(32768, 23040), 738, "32768 -> 738 MB");
-        checkEq(ContextWindow.extraKvMb(4096, 23040), 0, "4096 extra KV = 0");
-        checkEq(ContextWindow.extraKvMb(32768, 23040), 645, "32768 extra KV = 645 MB");
+        // Exact MiB KV table (22,528 B/tok = 11 layers * 2 KV heads * 256 * 2 * f16 -> 88 / 176 / 352 / 704 MiB)
+        checkEq(EngineCaps.DEFAULT_KV_BYTES_PER_TOKEN, 22_528, "default kvBytesPerToken = 22,528");
+        checkEq(ContextWindow.kvCacheMb(4096, 22528), 88, "4096 -> 88 MiB");
+        checkEq(ContextWindow.kvCacheMb(8192, 22528), 176, "8192 -> 176 MiB");
+        checkEq(ContextWindow.kvCacheMb(16384, 22528), 352, "16384 -> 352 MiB");
+        checkEq(ContextWindow.kvCacheMb(32768, 22528), 704, "32768 -> 704 MiB");
+        checkEq(ContextWindow.extraKvMb(4096, 22528), 0, "4096 extra KV = 0");
+        checkEq(ContextWindow.extraKvMb(32768, 22528), 616, "32768 extra KV = 616 MiB");
 
-        // Cache cap shrinks by extra KV MB
+        // Cache cap shrinks by extra KV MiB
         int baseSafe = EngineSetup.safeMaxCacheMb(6000, 12000, 0, false, 0);
-        int bigWinSafe = EngineSetup.safeMaxCacheMb(6000, 12000, 0, false, 645);
-        checkEq(baseSafe - bigWinSafe, 645, "safeMaxCacheMb reduced by exact extraKvMb");
-        checkEq(EngineSetup.memWantMb(32768, 23040) - EngineSetup.memWantMb(4096, 23040), 645,
+        int bigWinSafe = EngineSetup.safeMaxCacheMb(6000, 12000, 0, false, 616);
+        checkEq(baseSafe - bigWinSafe, 616, "safeMaxCacheMb reduced by exact extraKvMb");
+        checkEq(EngineSetup.memWantMb(32768, 22528) - EngineSetup.memWantMb(4096, 22528), 616,
                 "memWantMb reflects window KV delta");
 
         // Window selection (normal min reply 512, thinking min reply 1500)

@@ -13,7 +13,7 @@ final class EngineCaps {
     static final int DEFAULT_IMAGE_MAX_PIXELS = 1_003_520;
     static final int DEFAULT_IMAGE_MULTIPLE = 32;
     static final int DEFAULT_MAX_CTX_LIMIT = 32_768;
-    static final int DEFAULT_KV_BYTES_PER_TOKEN = 23_040;
+    static final int DEFAULT_KV_BYTES_PER_TOKEN = 22_528;
     static final long DEFAULT_VISION_WEIGHT_BYTES = 893_000_000L;
 
     static final EngineCaps DEFAULT = new EngineCaps(
