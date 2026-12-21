@@ -71,6 +71,104 @@ pub fn balanceExpertBatches(
     }
 }
 
+pub const TileCounts = struct {
+    n4: u32 = 0,
+    n8: u32 = 0,
+    n16: u32 = 0,
+    n64: u32 = 0,
+
+    pub fn total(self: TileCounts) u32 {
+        return self.n4 + self.n8 + self.n16 + self.n64;
+    }
+};
+
+/// Build tiered expert tiles packed contiguously into `tiles_u32` (4 u32s per tile):
+///   [0 .. n4)                       : BM <= 4 tiles (for existing moe_ptq_*_mb, tile_off = 0)
+///   [n4 .. n4 + n8)                 : full BM == 8 tiles
+///   [n4 + n8 .. n4 + n8 + n16)      : full BM == 16 tiles
+///   [n4 + n8 + n16 .. total)        : full BM == 64 tiles
+///
+/// Peeling exact full multiples of 64/16/8 keeps `rem % 4` invariant for every expert, so trailing
+/// singletons (`cnt == 1`) always stay on the BM <= 4 plane-by-plane path (0 ULP vs baseline on 2-plane).
+pub fn buildTieredTiles(
+    experts: []const u32,
+    k2s: []const i32,
+    exp_off: *const [256]u32,
+    counts: *const [256]u16,
+    use_64: bool,
+    use_16: bool,
+    use_8: bool,
+    tiles_u32: []u32,
+) !TileCounts {
+    var tc: TileCounts = .{};
+    for (experts) |e| {
+        if (k2s[e] < 0) return error.ExpertNotResident;
+        var rem: u32 = counts[e];
+        if (use_64) {
+            tc.n64 += rem / 64;
+            rem %= 64;
+        }
+        if (use_16) {
+            tc.n16 += rem / 16;
+            rem %= 16;
+        }
+        if (use_8) {
+            tc.n8 += rem / 8;
+            rem %= 8;
+        }
+        tc.n4 += (rem + 3) / 4;
+    }
+
+    var o4: u32 = 0;
+    var o8: u32 = tc.n4;
+    var o16: u32 = tc.n4 + tc.n8;
+    var o64: u32 = tc.n4 + tc.n8 + tc.n16;
+
+    for (experts) |e| {
+        const sl: u32 = @intCast(k2s[e]);
+        var pos_e: u32 = exp_off[e];
+        var rem: u32 = counts[e];
+        while (use_64 and rem >= 64) {
+            tiles_u32[o64 * 4 + 0] = sl;
+            tiles_u32[o64 * 4 + 1] = pos_e;
+            tiles_u32[o64 * 4 + 2] = 64;
+            tiles_u32[o64 * 4 + 3] = 0;
+            o64 += 1;
+            pos_e += 64;
+            rem -= 64;
+        }
+        while (use_16 and rem >= 16) {
+            tiles_u32[o16 * 4 + 0] = sl;
+            tiles_u32[o16 * 4 + 1] = pos_e;
+            tiles_u32[o16 * 4 + 2] = 16;
+            tiles_u32[o16 * 4 + 3] = 0;
+            o16 += 1;
+            pos_e += 16;
+            rem -= 16;
+        }
+        while (use_8 and rem >= 8) {
+            tiles_u32[o8 * 4 + 0] = sl;
+            tiles_u32[o8 * 4 + 1] = pos_e;
+            tiles_u32[o8 * 4 + 2] = 8;
+            tiles_u32[o8 * 4 + 3] = 0;
+            o8 += 1;
+            pos_e += 8;
+            rem -= 8;
+        }
+        while (rem > 0) {
+            const cnt: u32 = @min(rem, 4);
+            tiles_u32[o4 * 4 + 0] = sl;
+            tiles_u32[o4 * 4 + 1] = pos_e;
+            tiles_u32[o4 * 4 + 2] = cnt;
+            tiles_u32[o4 * 4 + 3] = 0;
+            o4 += 1;
+            pos_e += cnt;
+            rem -= cnt;
+        }
+    }
+    return tc;
+}
+
 test "balanceExpertBatches preserves exact expert set and reduces max batch skew" {
     // Realistic 512-token MoE chunk histogram (~130 experts: ~19 hot 64+, ~38 mid 16-63, ~73 cold 1-15),
     // initially ordered hot-first (worst-case first-occurrence skew where Batch 0 gets all hot experts).
@@ -146,4 +244,52 @@ test "balanceExpertBatches handles edge cases (few experts, n_batches=2..8)" {
     try std.testing.expectEqual(@as(u32, 99), order[bounds[1]]);
     try std.testing.expectEqual(@as(u32, 12), order[bounds[2]]);
     try std.testing.expectEqual(bounds[3], bounds[4]);
+}
+
+test "buildTieredTiles preserves full pair coverage and exact singleton remainder" {
+    var counts: [256]u16 = @splat(0);
+    var exp_off: [256]u32 = @splat(0);
+    var k2s: [256]i32 = @splat(-1);
+    // Test counts covering every bucket + % 4 == 1 singleton remainders (1, 5, 9, 17, 65, 89)
+    const test_counts = [_]u16{ 1, 4, 5, 8, 9, 15, 16, 17, 31, 64, 65, 89 };
+    var experts: [test_counts.len]u32 = undefined;
+    var off: u32 = 0;
+    for (test_counts, 0..) |c, i| {
+        experts[i] = @intCast(i * 3);
+        counts[experts[i]] = c;
+        exp_off[experts[i]] = off;
+        k2s[experts[i]] = @intCast(10 + i);
+        off += c;
+    }
+    var tiles: [512 * 4]u32 = undefined;
+    const tc = try buildTieredTiles(&experts, &k2s, &exp_off, &counts, true, true, true, &tiles);
+    // Expected:
+    // 64s: 64(1), 65(1), 89(1) => 3
+    // 16s: 16(1), 17(1), 31(1), 89->25(1) => 4
+    // 8s:  8(1), 9(1), 15(1), 31->15(1), 89->9(1) => 5
+    try std.testing.expectEqual(@as(u32, 3), tc.n64);
+    try std.testing.expectEqual(@as(u32, 4), tc.n16);
+    try std.testing.expectEqual(@as(u32, 5), tc.n8);
+
+    // Verify every pair [0..off) is covered exactly once, and every cnt==1 tile matches %4==1 experts.
+    var covered: [512]u8 = @splat(0);
+    var n_singletons: u32 = 0;
+    for (0..tc.total()) |ti| {
+        const p0 = tiles[ti * 4 + 1];
+        const cnt = tiles[ti * 4 + 2];
+        if (ti < tc.n4) {
+            try std.testing.expect(cnt >= 1 and cnt <= 4);
+            if (cnt == 1) n_singletons += 1;
+        } else if (ti < tc.n4 + tc.n8) {
+            try std.testing.expectEqual(@as(u32, 8), cnt);
+        } else if (ti < tc.n4 + tc.n8 + tc.n16) {
+            try std.testing.expectEqual(@as(u32, 16), cnt);
+        } else {
+            try std.testing.expectEqual(@as(u32, 64), cnt);
+        }
+        for (0..cnt) |d| covered[p0 + d] += 1;
+    }
+    for (0..off) |p| try std.testing.expectEqual(@as(u8, 1), covered[p]);
+    // Experts with c % 4 == 1: 1, 5, 9, 17, 65, 89 => 6 singletons preserved identically!
+    try std.testing.expectEqual(@as(u32, 6), n_singletons);
 }
