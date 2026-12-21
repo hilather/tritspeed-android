@@ -7265,6 +7265,18 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         var t_b_gpu_wait_ns: u64 = 0;
         var t_c_ns: u64 = 0;
         var t_c_routed_ns: u64 = 0;
+        const do_exp_hist: bool = blk_eh: {
+            if (std.c.getenv("TF_VK_EXPERT_HIST")) |v| {
+                if (std.mem.span(v).len > 0 and std.mem.span(v)[0] != '0') break :blk_eh true;
+            }
+            break :blk_eh false;
+        };
+        var eh_uniq_sum: u64 = 0;
+        var eh_tok_sum: u64 = 0;
+        var eh_b1_sum: u64 = 0;
+        var eh_b2_15_sum: u64 = 0;
+        var eh_b16_63_sum: u64 = 0;
+        var eh_b64p_sum: u64 = 0;
         if (do_prof and eng.hmx_prefill) c.tf_hmx_prof_reset();
 
         for (0..eng.mc.layers) |L| {
@@ -7738,6 +7750,38 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
                 }
             }
+            if (do_prof or do_exp_hist) {
+                var b1: u32 = 0;
+                var b2_15: u32 = 0;
+                var b16_63: u32 = 0;
+                var b64p: u32 = 0;
+                var tok_sum_l: u32 = 0;
+                for (order[0..n_u]) |e| {
+                    const cnt = counts[e];
+                    tok_sum_l += cnt;
+                    if (cnt == 1) {
+                        b1 += 1;
+                    } else if (cnt <= 15) {
+                        b2_15 += 1;
+                    } else if (cnt <= 63) {
+                        b16_63 += 1;
+                    } else {
+                        b64p += 1;
+                    }
+                }
+                eh_uniq_sum += n_u;
+                eh_tok_sum += tok_sum_l;
+                eh_b1_sum += b1;
+                eh_b2_15_sum += b2_15;
+                eh_b16_63_sum += b16_63;
+                eh_b64p_sum += b64p;
+                if (do_exp_hist) {
+                    const mean_l: f64 = if (n_u > 0) @as(f64, @floatFromInt(tok_sum_l)) / @as(f64, @floatFromInt(n_u)) else 0.0;
+                    std.debug.print("VK_EXP_HIST_L pos={d} tok={d} L={d} uniq={d} mean={d:.1} b1={d} b2_15={d} b16_63={d} b64p={d}\n", .{
+                        pos0, toks.len, L, n_u, mean_l, b1, b2_15, b16_63, b64p,
+                    });
+                }
+            }
             const use_overlap = ck.moe_mb_on and fast_a5 and ck.s_combine_mb >= 0 and n_u >= 16;
             if (fast_a5 and !use_overlap) {
                 for (0..n_units) |u| {
@@ -8186,6 +8230,25 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 t_c_routed_ns / 1_000_000,
                 (t_c_ns -| t_c_routed_ns) / 1_000_000,
                 t_mtp_ns / 1_000_000,
+            });
+        }
+        if (do_prof or do_exp_hist) {
+            const nl_f: f64 = @floatFromInt(eng.mc.layers);
+            const mean_tok: f64 = if (eh_uniq_sum > 0) @as(f64, @floatFromInt(eh_tok_sum)) / @as(f64, @floatFromInt(eh_uniq_sum)) else 0.0;
+            std.debug.print("VK_PREFILL_EXP_HIST pos={d} tok={d} layers={d} uniq_avg={d:.1} mean_tok={d:.1} b1_avg={d:.1} b2_15_avg={d:.1} b16_63_avg={d:.1} b64p_avg={d:.1} (tot b1={d} b2_15={d} b16_63={d} b64p={d})\n", .{
+                pos0,
+                toks.len,
+                eng.mc.layers,
+                @as(f64, @floatFromInt(eh_uniq_sum)) / nl_f,
+                mean_tok,
+                @as(f64, @floatFromInt(eh_b1_sum)) / nl_f,
+                @as(f64, @floatFromInt(eh_b2_15_sum)) / nl_f,
+                @as(f64, @floatFromInt(eh_b16_63_sum)) / nl_f,
+                @as(f64, @floatFromInt(eh_b64p_sum)) / nl_f,
+                eh_b1_sum,
+                eh_b2_15_sum,
+                eh_b16_63_sum,
+                eh_b64p_sum,
             });
         }
     }
