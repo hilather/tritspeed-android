@@ -83,6 +83,8 @@ const c = struct {
     pub const VK_PIPE_HERETIC_ATTN_PROJ: u32 = 68;
     pub const VK_PIPE_HERETIC_MOE_COMBINE: u32 = 69;
     pub const VK_PIPE_HERETIC_COL_SCALE: u32 = 70;
+    pub const VK_PIPE_GDN_RECUR_CHUNK16: u32 = 71;
+    pub const VK_PIPE_GDN_RECUR_CHUNK32: u32 = 72;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -199,6 +201,8 @@ const spv_ts_chain_plan_m2 align(4) = @embedFile("shaders/spv/ts_chain_plan_m2.s
 const spv_heretic_attn_proj align(4) = @embedFile("shaders/spv/heretic_attn_proj.spv").*;
 const spv_heretic_moe_combine align(4) = @embedFile("shaders/spv/heretic_moe_combine.spv").*;
 const spv_heretic_col_scale align(4) = @embedFile("shaders/spv/heretic_col_scale.spv").*;
+const spv_gdn_recur_chunk16 align(4) = @embedFile("shaders/spv/gdn_recur_chunk16.spv").*;
+const spv_gdn_recur_chunk32 align(4) = @embedFile("shaders/spv/gdn_recur_chunk32.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -920,6 +924,8 @@ const ExpertCache = struct {
     emb_cache_keys: [EMB_CACHE_SIZE]u32 = @splat(0xffff_ffff),
     emb_cache_vals: []u8 = &.{},
     bg_pf_slots: [8]i32 = @splat(-1),
+    pf_cpu: bool = false,
+    pf_tracker: perf_runtime.PrefetchTracker = .{},
 
     fn startWorkers(ec: *ExpertCache, a: std.mem.Allocator, dir: []const u8, r: *reader_mod.Reader) !void {
         ec.r_ptr = r;
@@ -1827,19 +1833,27 @@ const ExpertCache = struct {
     }
 
     fn evictVictimForKey(ec: *ExpertCache, key: usize, prot: []const i32) i32 {
+        var prot_buf: [64]i32 = undefined;
+        var eff_prot: []const i32 = prot;
+        if (ec.pf_cpu and ec.pf_tracker.pending_cnt > 0) {
+            var cnt: usize = @min(prot.len, prot_buf.len);
+            if (cnt > 0) @memcpy(prot_buf[0..cnt], prot[0..cnt]);
+            ec.pf_tracker.appendProtectedSlots(ec.heat_here, &prot_buf, &cnt);
+            eff_prot = prot_buf[0..cnt];
+        }
         if (ec.ts_on and ec.slots_p2 < ec.slots) {
             const is_two = ec.ts_ents[key].two;
             const lo: usize = if (is_two) 0 else ec.slots_p2;
             const hi: usize = if (is_two) ec.slots_p2 else ec.slots;
             if (ec.evict_lfu) {
-                return perf_runtime.pickEvictVictimLfuRange(lo, hi, ec.slot_key, &ec.heat, ec.pinned, ec.perm_pinned, prot, ec.heat_here);
+                return perf_runtime.pickEvictVictimLfuRange(lo, hi, ec.slot_key, &ec.heat, ec.pinned, ec.perm_pinned, eff_prot, ec.heat_here);
             }
             var cur = ec.lru_tail;
             while (cur >= 0) {
                 const cu: usize = @intCast(cur);
                 if (cu >= lo and cu < hi) {
                     var is_prot = (ec.pinned.len > 0 and ec.pinned[cu]) or (ec.perm_pinned.len > 0 and ec.perm_pinned[cu]);
-                    for (prot) |ps| if (ps == cur) {
+                    for (eff_prot) |ps| if (ps == cur) {
                         is_prot = true;
                         break;
                     };
@@ -1852,7 +1866,7 @@ const ExpertCache = struct {
             }
             return @intCast(lo);
         }
-        return ec.evictVictim(prot);
+        return ec.evictVictim(eff_prot);
     }
 
     inline fn enqueueExpertChunks(ec: *ExpertCache, layer: usize, eid: u32, pslot: usize, is_stage: bool, ts_chunks: u8, n_jobs: *usize) void {
@@ -1919,6 +1933,7 @@ const ExpertCache = struct {
                 pslot = ec.evictVictimForKey(key, protected[0..picks.len]);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
+                    ec.pf_tracker.noteEvicted(ec.slot_key[psu]);
                     ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
                 }
                 ec.slot_key[psu] = @intCast(key);
@@ -1953,8 +1968,6 @@ const ExpertCache = struct {
     }
 
     fn demandUnionM2(ec: *ExpertCache, r: *reader_mod.Reader, layer: usize, picks0: []const u32, picks1: []const u32) !usize {
-        if (ec.bg_active) ec.waitBgPrefetch(r);
-        ec.ageHeat(layer);
         var uniq_eids: [16]u32 = undefined;
         var uniq_s0: [16]u32 = @splat(0xffffffff);
         var uniq_s1: [16]u32 = @splat(0xffffffff);
@@ -1979,6 +1992,15 @@ const ExpertCache = struct {
                 n_uniq += 1;
             }
         }
+        var in_flight_mask: u16 = 0;
+        if (ec.bg_active) {
+            for (uniq_eids[0..n_uniq], 0..) |eid, i| {
+                const key: usize = layer * 256 + eid;
+                if (ec.pf_tracker.isInFlight(key)) in_flight_mask |= (@as(u16, 1) << @intCast(i));
+            }
+            ec.waitBgPrefetch(r);
+        }
+        ec.ageHeat(layer);
         var protected: [16]i32 = @splat(-1);
         for (uniq_eids[0..n_uniq], 0..) |eid, i| {
             const key: usize = layer * 256 + eid;
@@ -1987,6 +2009,11 @@ const ExpertCache = struct {
                 protected[i] = s;
                 ec.touchLru(s);
                 ec.hits += 1;
+                if ((in_flight_mask & (@as(u16, 1) << @intCast(i))) != 0) {
+                    ec.pf_tracker.noteRealLateHit(key);
+                } else {
+                    ec.pf_tracker.noteRealHit(key);
+                }
             }
         }
         const smap = ec.b_slot_map.asU32();
@@ -2004,6 +2031,7 @@ const ExpertCache = struct {
                 pslot = ec.evictVictimForKey(key, protected[0..n_uniq]);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
+                    ec.pf_tracker.noteEvicted(ec.slot_key[psu]);
                     ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
                 }
                 ec.slot_key[psu] = @intCast(key);
@@ -2011,6 +2039,7 @@ const ExpertCache = struct {
                 protected[i] = pslot;
                 ec.misses += 1;
                 ec.loads += 1;
+                ec.pf_tracker.noteRealDemandMiss(key);
                 ec.enqueueExpertChunks(layer, eid, psu, false, ts_chunks, &n_jobs);
             }
             smap[eid] = @intCast(pslot);
@@ -2021,6 +2050,7 @@ const ExpertCache = struct {
             ec.bumpHeat(layer, key);
             ec.heat_total[key] +|= 1;
         }
+        ec.pf_tracker.finishLayer(layer);
         for (0..n_uniq) |i| ec.last_protected_m2[i] = protected[i];
         ec.last_protected_m2_cnt = n_uniq;
         ec.stage_count = 0;
@@ -2032,7 +2062,7 @@ const ExpertCache = struct {
 
     /// Partition layer's unique experts into hits (b_union_hit) and misses (b_union) without issuing I/O yet,
     /// so the GPU can execute all hit experts + shared expert while CPU threads read misses from flash!
-    fn planUnionM2Split(ec: *ExpertCache, layer: usize, picks0: []const u32, picks1: []const u32) SplitPlan {
+    fn planUnionM2Split(ec: *ExpertCache, layer: usize, picks0: []const u32, picks1: []const u32, in_flight_mask: u16) SplitPlan {
         ec.ageHeat(layer);
         var uniq_eids: [16]u32 = undefined;
         var uniq_s0: [16]u32 = @splat(0xffffffff);
@@ -2068,6 +2098,13 @@ const ExpertCache = struct {
                 protected[i] = s;
                 ec.touchLru(s);
                 ec.hits += 1;
+                if (layer < 40) {
+                    if ((in_flight_mask & (@as(u16, 1) << @intCast(i))) != 0) {
+                        ec.pf_tracker.noteRealLateHit(key);
+                    } else {
+                        ec.pf_tracker.noteRealHit(key);
+                    }
+                }
                 n_hit += 1;
             } else {
                 n_miss += 1;
@@ -2094,6 +2131,7 @@ const ExpertCache = struct {
                 pslot = ec.evictVictimForKey(key, protected[0..n_uniq]);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
+                    ec.pf_tracker.noteEvicted(ec.slot_key[psu]);
                     ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
                 }
                 ec.slot_key[psu] = @intCast(key);
@@ -2101,6 +2139,7 @@ const ExpertCache = struct {
                 protected[i] = pslot;
                 ec.misses += 1;
                 ec.loads += 1;
+                if (layer < 40) ec.pf_tracker.noteRealDemandMiss(key);
                 ec.enqueueExpertChunks(layer, eid, psu, false, ts_chunks, &n_jobs);
                 smap[eid] = @intCast(pslot);
                 u_miss[mi_i * 4 + 0] = @intCast(pslot);
@@ -2112,6 +2151,7 @@ const ExpertCache = struct {
             ec.bumpHeat(layer, key);
             ec.heat_total[key] +|= 1;
         }
+        if (layer < 40) ec.pf_tracker.finishLayer(layer);
         for (0..n_uniq) |i| ec.last_protected_m2[i] = protected[i];
         ec.last_protected_m2_cnt = n_uniq;
         ec.stage_count = 0;
@@ -2124,6 +2164,7 @@ const ExpertCache = struct {
         uniq_s1: [16]u32 = @splat(0xffffffff),
         protected: [16]i32 = @splat(-1),
         phase1_mask: u16 = 0,
+        in_flight_mask: u16 = 0,
         n_uniq: usize = 0,
         n_hit: usize = 0,
         n_rem: usize = 0,
@@ -2164,6 +2205,7 @@ const ExpertCache = struct {
                 st.phase1_mask |= (@as(u16, 1) << @intCast(i));
                 ec.touchLru(s);
                 ec.hits += 1;
+                ec.pf_tracker.noteRealHit(key);
                 smap[eid] = @intCast(s);
                 u_hit[st.n_hit * 4 + 0] = @intCast(s);
                 u_hit[st.n_hit * 4 + 1] = st.uniq_s0[i];
@@ -2173,10 +2215,14 @@ const ExpertCache = struct {
                 if (ec.evict_lfu) ec.heat[key] +|= (if (layer == 40) @as(u32, 4 << 16) else @as(u32, 1 << 16));
                 ec.heat_total[key] +|= 1;
             } else {
+                if (ec.pf_tracker.isInFlight(key)) {
+                    st.in_flight_mask |= (@as(u16, 1) << @intCast(i));
+                }
                 st.n_rem += 1;
             }
         }
         if (st.n_rem == 0) {
+            ec.pf_tracker.finishLayer(layer);
             for (0..st.n_uniq) |i| ec.last_protected_m2[i] = st.protected[i];
             ec.last_protected_m2_cnt = st.n_uniq;
             ec.stage_count = 0;
@@ -2196,6 +2242,11 @@ const ExpertCache = struct {
                 st.protected[i] = s;
                 ec.touchLru(s);
                 ec.hits += 1;
+                if ((st.in_flight_mask & (@as(u16, 1) << @intCast(i))) != 0) {
+                    ec.pf_tracker.noteRealLateHit(key);
+                } else {
+                    ec.pf_tracker.noteRealHit(key);
+                }
             } else {
                 n_true_miss += 1;
             }
@@ -2213,6 +2264,7 @@ const ExpertCache = struct {
                 pslot = ec.evictVictimForKey(key, st.protected[0..st.n_uniq]);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
+                    ec.pf_tracker.noteEvicted(ec.slot_key[psu]);
                     ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
                 }
                 ec.slot_key[psu] = @intCast(key);
@@ -2220,6 +2272,7 @@ const ExpertCache = struct {
                 st.protected[i] = pslot;
                 ec.misses += 1;
                 ec.loads += 1;
+                ec.pf_tracker.noteRealDemandMiss(key);
                 ec.enqueueExpertChunks(layer, eid, psu, false, ts_chunks, &n_jobs);
             }
             smap[eid] = @intCast(pslot);
@@ -2231,6 +2284,7 @@ const ExpertCache = struct {
             ec.bumpHeat(layer, key);
             ec.heat_total[key] +|= 1;
         }
+        ec.pf_tracker.finishLayer(layer);
         for (0..st.n_uniq) |i| ec.last_protected_m2[i] = st.protected[i];
         ec.last_protected_m2_cnt = st.n_uniq;
         ec.stage_count = 0;
@@ -2332,6 +2386,7 @@ const ExpertCache = struct {
                 pslot = ec.evictVictimForKey(key, protected[0..n_uniq]);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
+                    ec.pf_tracker.noteEvicted(ec.slot_key[psu]);
                     ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
                 }
                 ec.slot_key[psu] = @intCast(key);
@@ -2394,6 +2449,7 @@ const ExpertCache = struct {
             const psu: usize = @intCast(pslot);
             if (ec.pinned[psu] or (ec.perm_pinned.len > 0 and ec.perm_pinned[psu])) return error.ExpertCacheTooSmall;
             if (ec.slot_key[psu] >= 0) {
+                ec.pf_tracker.noteEvicted(ec.slot_key[psu]);
                 ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
             }
             ec.slot_key[psu] = @intCast(key);
@@ -2431,9 +2487,12 @@ const ExpertCache = struct {
                 ec.slot_key[psu] = @intCast(key);
                 ec.key_to_slot[key] = pslot;
                 ec.touchLru(pslot);
-                if (ec.evict_lfu) ec.heat[key] +|= (1 << 14);
+                // Under TF_VK_PF_CPU=1, insert prefetched experts at low LFU heat (do not raise heat
+                // until actually used by a real top-k) so wrong guesses never push hot experts out.
+                if (ec.evict_lfu and !ec.pf_cpu) ec.heat[key] +|= (1 << 14);
             }
         }
+        ec.pf_tracker.noteBgFinished(ec.bg_pf_keys[0..ec.bg_pf_cnt], ok);
         ec.bg_active = false;
         ec.bg_pf_cnt = 0;
         ec.bg_n_jobs = 0;
@@ -2469,14 +2528,16 @@ const ExpertCache = struct {
     }
 
     const PrefetchPlan = struct {
+        pf_layers: [8]u16 = @splat(0),
         pf_eids: [8]u32 = undefined,
         pf_slots: [8]i32 = undefined,
         n_enq: usize = 0,
         has_shared: bool = false,
+        has_next_layer: bool = false,
     };
 
-    /// Pure read-only prefetch planner: selects up to max_pf missing experts for `next_layer`
-    /// that pass `pf_guard`, returning exact count + whether any shared-token pick missed.
+    /// Pure read-only prefetch planner (base path, TF_VK_PF_CPU=0): selects up to max_pf missing experts
+    /// for `next_layer` that pass `pf_guard`, returning exact count + whether any shared-token pick missed.
     fn planPrefetchNextM2(ec: *ExpertCache, next_layer: usize, pf0: []const u32, pf1: []const u32, max_pf: usize, pf_guard: bool, shared_only: bool) PrefetchPlan {
         var out: PrefetchPlan = .{};
         if (max_pf == 0) return out;
@@ -2553,9 +2614,11 @@ const ExpertCache = struct {
                 const vheat = ec.heat[@intCast(ec.slot_key[psu])];
                 if (vheat >= (@as(u32, 1) << 16)) continue;
             }
+            out.pf_layers[out.n_enq] = @intCast(next_layer);
             out.pf_eids[out.n_enq] = eid;
             out.pf_slots[out.n_enq] = pslot;
             if (sel_shared[si]) out.has_shared = true;
+            out.has_next_layer = true;
             out.n_enq += 1;
             if (pcnt < 32) {
                 pf_prot[pcnt] = pslot;
@@ -2565,20 +2628,106 @@ const ExpertCache = struct {
         return out;
     }
 
+    /// Score-ranked multi-candidate + 2-layer lookahead planner (TF_VK_PF_CPU=1).
+    /// Protects current layer's slots and pending upcoming prefetches, and guards hot victims
+    /// against eviction for speculative guesses.
+    fn planPrefetchCpuM2(
+        ec: *ExpertCache,
+        cur_layer: usize,
+        n_layers: usize,
+        pf0: []const u32,
+        pf1: []const u32,
+        pw0: ?[]const f32,
+        pw1: ?[]const f32,
+        pf_logs0: ?[]const f32,
+        pf_logs1: ?[]const f32,
+        pred: *const perf_runtime.CpuPrefetchPredictor,
+        max_pf: usize,
+        pf_guard: bool,
+        shared_only: bool,
+        enable_lookahead2: bool,
+    ) PrefetchPlan {
+        var out: PrefetchPlan = .{};
+        if (max_pf == 0) return out;
+        if (ec.bg_active) {
+            if (ec.pollBgPrefetch()) return out;
+        }
+        var ranked: [16]perf_runtime.PrefetchCand = undefined;
+        const n_cand = pred.rankCandidates(
+            cur_layer,
+            n_layers,
+            pf0,
+            pf1,
+            pw0,
+            pw1,
+            pf_logs0,
+            pf_logs1,
+            ec.key_to_slot,
+            shared_only,
+            enable_lookahead2,
+            &ranked,
+        );
+        if (n_cand == 0) return out;
+
+        var pf_prot: [64]i32 = @splat(-1);
+        var pcnt: usize = @min(ec.last_protected_m2_cnt, pf_prot.len);
+        for (0..pcnt) |i| pf_prot[i] = ec.last_protected_m2[i];
+        ec.pf_tracker.appendProtectedSlots(cur_layer, &pf_prot, &pcnt);
+
+        const cap_pf = @min(max_pf, 8);
+        for (ranked[0..n_cand]) |cand| {
+            if (out.n_enq >= cap_pf) break;
+            const target_layer: usize = cand.layer;
+            const eid: u32 = cand.eid;
+            const key: usize = target_layer * 256 + eid;
+            if (key >= ec.key_to_slot.len or ec.key_to_slot[key] >= 0) continue;
+
+            const pslot = ec.evictVictimForKey(key, pf_prot[0..pcnt]);
+            const psu: usize = @intCast(pslot);
+            if (pf_guard and ec.evict_lfu and ec.slot_key[psu] >= 0) {
+                const vheat = ec.heat[@intCast(ec.slot_key[psu])];
+                // Never evict a genuinely hot resident expert for a speculative guess; allow higher
+                // threshold only for high-confidence next-layer picks.
+                const max_vheat: u32 = if (cand.high_conf and target_layer == cur_layer + 1)
+                    (@as(u32, 2) << 16)
+                else
+                    (@as(u32, 1) << 16);
+                if (vheat >= max_vheat) continue;
+            }
+            out.pf_layers[out.n_enq] = cand.layer;
+            out.pf_eids[out.n_enq] = eid;
+            out.pf_slots[out.n_enq] = pslot;
+            if (cand.high_conf and target_layer == cur_layer + 1) out.has_shared = true;
+            if (target_layer == cur_layer + 1) out.has_next_layer = true;
+            out.n_enq += 1;
+            if (pcnt < pf_prot.len) {
+                pf_prot[pcnt] = pslot;
+                pcnt += 1;
+            }
+        }
+        return out;
+    }
+
     /// Launch non-blocking background flash reads for a pre-validated PrefetchPlan.
     /// Returns immediately (~2 us) without blocking the main thread or GPU wait!
-    fn launchPrefetchPlan(ec: *ExpertCache, r: *reader_mod.Reader, next_layer: usize, plan: *const PrefetchPlan, async_bg: bool) void {
+    fn launchPrefetchPlan(ec: *ExpertCache, r: *reader_mod.Reader, plan: *const PrefetchPlan, async_bg: bool) void {
         if (plan.n_enq == 0) return;
         const n_enq = plan.n_enq;
-        const ts_chunks: u8 = if (n_enq == 1) 3 else 2;
+        // Under TF_VK_PF_CPU=1, utilize more of the 7-thread I/O pool (higher UFS queue depth) on 1-2 prefetches.
+        const ts_chunks: u8 = if (ec.pf_cpu)
+            (if (n_enq == 1) 4 else if (n_enq == 2) 3 else 2)
+        else
+            (if (n_enq == 1) 3 else 2);
         var n_jobs: usize = 0;
         const use_async = async_bg and ec.n_bg > 0;
         for (0..n_enq) |si| {
+            const target_layer: usize = plan.pf_layers[si];
             const eid = plan.pf_eids[si];
             const pslot = plan.pf_slots[si];
-            const key: usize = next_layer * 256 + eid;
+            const key: usize = target_layer * 256 + eid;
             const psu: usize = @intCast(pslot);
             if (ec.slot_key[psu] >= 0) {
+                ec.pf_tracker.noteEvicted(ec.slot_key[psu]);
                 ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
             }
             if (use_async) {
@@ -2590,9 +2739,10 @@ const ExpertCache = struct {
                 ec.slot_key[psu] = @intCast(key);
                 ec.key_to_slot[key] = pslot;
                 ec.touchLru(pslot);
-                if (ec.evict_lfu) ec.heat[key] +|= (1 << 14);
+                if (ec.evict_lfu and !ec.pf_cpu) ec.heat[key] +|= (1 << 14);
             }
-            ec.enqueueExpertChunks(next_layer, eid, psu, false, ts_chunks, &n_jobs);
+            ec.pf_tracker.notePrefetchLaunched(key, target_layer, pslot, use_async);
+            ec.enqueueExpertChunks(target_layer, eid, psu, false, ts_chunks, &n_jobs);
             ec.loads += 1;
         }
         if (use_async) {
@@ -2941,6 +3091,29 @@ const MtpSets = struct {
     s_final_down: i32,
     s_final_up: i32,
     s_lm_head: i32,
+    // Weight / cache buffer IDs retained for batched MTP absorb (mtpAbsorbChunk).
+    ne_w_id: i32 = -1,
+    nh_w_id: i32 = -1,
+    fc_emb_w_id: i32 = -1,
+    fc_emb_s_id: i32 = -1,
+    fc_emb_b_id: i32 = -1,
+    fc_hid_w_id: i32 = -1,
+    fc_hid_s_id: i32 = -1,
+    fc_hid_b_id: i32 = -1,
+    an_id: i32 = -1,
+    ad_w_id: i32 = -1,
+    ad_s_id: i32 = -1,
+    ad_b_id: i32 = -1,
+    au_w_id: i32 = -1,
+    au_s_id: i32 = -1,
+    au_b_id: i32 = -1,
+    qkv_w_id: i32 = -1,
+    qkv_s_id: i32 = -1,
+    qkv_b_id: i32 = -1,
+    qn_id: i32 = -1,
+    kn_id: i32 = -1,
+    kc_id: i32 = -1,
+    vc_id: i32 = -1,
 };
 
 const PcWbNorm = extern struct { hidden: u32, streams: u32, do_wb: u32, round_hf: u32, eps: f32 };
@@ -2966,7 +3139,7 @@ const PcQ8M2 = extern struct { n: u32, k: u32, out_off: u32, act: u32, streams: 
 const PcGdnFrontM2 = extern struct { keys: u32, values: u32, conv_bf16: u32, cur_bank: u32, x_stride: u32 };
 const PcGdnRecurM2 = extern struct { keys: u32, values: u32, gate_sig: u32, norm_mid: u32, eps: f32, cur_bank: u32, x_stride: u32, has_pending: u32 = 0 };
 const PcPleConvM2 = extern struct { wide: u32, taps: u32, dil: u32, cur_bank: u32 };
-const PcMtpPreNorm = extern struct { hidden: u32, wide: u32, eps: f32 };
+const PcMtpPreNorm = extern struct { hidden: u32, wide: u32, eps: f32, tok_off: u32 = 0 };
 const PcMtpAddFe = extern struct { hidden: u32 };
 const PcMoeGusM2 = extern struct { n_uniq: u32, topk: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, up_w_off: u32, up_s_off: u32, half_slots: u32 };
 const PcMoeM2 = extern struct { n_uniq: u32, topk: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32 };
@@ -3032,6 +3205,7 @@ const StepTiming = struct {
     mtp_chain_hits: u64 = 0,
     loads: u64 = 0,
     misses: u64 = 0,
+    pf_stats: perf_runtime.PrefetchStats = .{},
     // TF_VK_GPU_PROF=1: GPU timestamps per layer command buffer (ms summed over the layers of a step).
     gp_up: f64 = 0,
     gp_moe: f64 = 0,
@@ -3055,6 +3229,19 @@ const StepTiming = struct {
             @as(f64, @floatFromInt(t.submits)) / n,
             @as(f64, @floatFromInt(t.misses)) / n,
             @as(f64, @floatFromInt(t.loads -| t.misses)) / n,
+        });
+        const pf_den = t.pf_stats.pf_used + t.pf_stats.pf_unused + t.pf_stats.pf_evicted;
+        const pf_hit_pct: f64 = if (pf_den > 0) 100.0 * @as(f64, @floatFromInt(t.pf_stats.pf_used)) / @as(f64, @floatFromInt(pf_den)) else 0.0;
+        std.debug.print("VK_PF_STATS steps={d} per_step pf_issued={d:.1} pf_used={d:.1} (late={d:.1}) pf_unused={d:.1} pf_evicted={d:.1} miss_pred={d:.1} miss_unpred={d:.1} (hit_rate={d:.1}%)\n", .{
+            t.steps,
+            @as(f64, @floatFromInt(t.pf_stats.pf_issued)) / n,
+            @as(f64, @floatFromInt(t.pf_stats.pf_used)) / n,
+            @as(f64, @floatFromInt(t.pf_stats.pf_late)) / n,
+            @as(f64, @floatFromInt(t.pf_stats.pf_unused)) / n,
+            @as(f64, @floatFromInt(t.pf_stats.pf_evicted)) / n,
+            @as(f64, @floatFromInt(t.pf_stats.miss_pred)) / n,
+            @as(f64, @floatFromInt(t.pf_stats.miss_unpred)) / n,
+            pf_hit_pct,
         });
         if (t.gp_steps > 0) {
             const g: f64 = @floatFromInt(t.gp_steps);
@@ -3173,6 +3360,25 @@ pub fn envPrefillGdnMb() bool {
     return false;
 }
 
+/// Opt-in chunkwise parallel WY DeltaNet recurrence block size for batched GDN prefill.
+/// Controlled by TF_VK_GDN_CHUNK=16 or 32 (default 0 = off, uses bit-exact sequential gdn_recur_mb).
+pub fn envGdnChunk() u32 {
+    if (std.c.getenv("TF_VK_GDN_CHUNK")) |ep| {
+        const s = std.mem.span(ep);
+        if (std.mem.eql(u8, s, "16")) return 16;
+        if (std.mem.eql(u8, s, "32")) return 32;
+    }
+    return 0;
+}
+
+fn gdnRecurPipe() u32 {
+    return switch (envGdnChunk()) {
+        16 => c.VK_PIPE_GDN_RECUR_CHUNK16,
+        32 => c.VK_PIPE_GDN_RECUR_CHUNK32,
+        else => c.VK_PIPE_GDN_RECUR_MB,
+    };
+}
+
 /// Layer-major prefill state. A "unit" is what one decode pass carries: a token pair when the draft head
 /// is loaded (M2 kernels), one token otherwise. Each unit's activations live here between layers and are
 /// copied in and out of the fixed scratch buffers, so every unit runs the exact decode kernels.
@@ -3267,6 +3473,18 @@ const ChunkPrefill = struct {
     b_sh_out_mb: VkBuf = undefined,
     s_combine_mb: i32 = -1,
     s_wb_mb: i32 = -1,
+    // Batched MTP absorb staging (64-token L2-hot stripes, KV-only; allocated when q4_mode & mtp != null).
+    mtp_abs_on: bool = false,
+    mtp_abs_stripe: u32 = 0,
+    s_mtp_abs_pre: i32 = -1,
+    s_mtp_abs_fce: i32 = -1,
+    s_mtp_abs_fch: i32 = -1,
+    s_mtp_abs_add: i32 = -1,
+    s_mtp_abs_an: i32 = -1,
+    s_mtp_abs_ad: i32 = -1,
+    s_mtp_abs_au: i32 = -1,
+    s_mtp_abs_kv: i32 = -1,
+    s_mtp_abs_prep: i32 = -1,
 };
 
 const HereticState = struct {
@@ -3449,6 +3667,11 @@ pub const VkQwen4Engine = struct {
     async_pf: bool = true,
     pf_guard: bool = true,
     pf_shared_only: bool = false,
+    pf_cpu: bool = false,
+    pf_lookahead2: bool = true,
+    pf_chain_full: bool = true,
+    pf_cpu_pred: ?*perf_runtime.CpuPrefetchPredictor = null,
+    pf_gate: perf_runtime.PrefetchGate = .{},
     mtp: ?MtpSets = null,
     ck: ?ChunkPrefill = null,
     cur_bank: u32 = 0,
@@ -3468,6 +3691,7 @@ pub const VkQwen4Engine = struct {
     b_dry: VkBuf,
     b_pf_logs: VkBuf,
     b_pf_picks: VkBuf,
+    b_pf_wts: VkBuf,
 
     s_route_topk: i32,
     s_route_topk_m2: i32 = -1,
@@ -3595,7 +3819,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_gdn_front_m2, 4, 20),
             spv(&spv_gdn_recur_m2, 8, 32),
             spv(&spv_ple_conv_m2, 5, 16),
-            spv(&spv_mtp_pre_norm, 6, 12),
+            spv(&spv_mtp_pre_norm, 6, 16),
             spv(&spv_mtp_add_fe, 2, 4),
             spv(&spv_q4_gemv, 5, 20),
             spv(&spv_q4_gemv_sn, 5, 20),
@@ -3639,6 +3863,8 @@ pub const VkQwen4Engine = struct {
             spv(&spv_heretic_attn_proj, 2, 20),
             spv(&spv_heretic_moe_combine, 6, 32),
             spv(&spv_heretic_col_scale, 3, 20),
+            spv(&spv_gdn_recur_chunk16, 7, 36),
+            spv(&spv_gdn_recur_chunk32, 7, 36),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -3677,8 +3903,23 @@ pub const VkQwen4Engine = struct {
         const p_sh_gua_m2: u32 = if (q4_mode) c.VK_PIPE_SHARED_GUA_Q4_M2 else c.VK_PIPE_SHARED_GUA;
         const p_hc_up: u32 = if (q4_mode) c.VK_PIPE_HC_UP_MIX_Q4 else c.VK_PIPE_HC_UP_MIX;
         const p_hc_up_m2: u32 = if (q4_mode) c.VK_PIPE_HC_UP_MIX_Q4_M2 else c.VK_PIPE_HC_UP_MIX;
-        var pf_max: usize = 2;
-        if (std.c.getenv("TF_VK_PF_MAX")) |ep| pf_max = @min(@as(usize, 8), std.fmt.parseInt(usize, std.mem.span(ep), 10) catch 2);
+        var pf_cpu: bool = false;
+        if (std.c.getenv("TF_VK_PF_CPU")) |ecpu| {
+            const s = std.mem.span(ecpu);
+            if (s.len > 0 and s[0] != '0') pf_cpu = true;
+        }
+        var pf_lookahead2: bool = true;
+        if (std.c.getenv("TF_VK_PF_LOOKAHEAD2")) |el2| {
+            const s = std.mem.span(el2);
+            if (s.len > 0 and s[0] == '0') pf_lookahead2 = false;
+        }
+        var pf_chain_full: bool = true;
+        if (std.c.getenv("TF_VK_PF_CHAIN_FULL")) |ecf| {
+            const s = std.mem.span(ecf);
+            if (s.len > 0 and s[0] == '0') pf_chain_full = false;
+        }
+        var pf_max: usize = if (pf_cpu) 4 else 2;
+        if (std.c.getenv("TF_VK_PF_MAX")) |ep| pf_max = @min(@as(usize, 8), std.fmt.parseInt(usize, std.mem.span(ep), 10) catch pf_max);
         var async_pf: bool = true;
         if (std.c.getenv("TF_VK_ASYNC_PF")) |ea| {
             if (std.mem.eql(u8, std.mem.span(ea), "0")) async_pf = false;
@@ -3690,6 +3931,16 @@ pub const VkQwen4Engine = struct {
         var pf_shared_only: bool = false;
         if (std.c.getenv("TF_VK_PF_SHARED_ONLY")) |es| {
             if (std.mem.span(es).len > 0 and std.mem.span(es)[0] != '0') pf_shared_only = true;
+        }
+        var pf_auto: bool = false;
+        var pf_auto_steps: u32 = 2;
+        if (std.c.getenv("TF_VK_PF_AUTO")) |ea| {
+            const s = std.mem.span(ea);
+            if (s.len > 0 and s[0] != '0') {
+                pf_auto = true;
+                const parsed = std.fmt.parseInt(u32, s, 10) catch 2;
+                pf_auto_steps = if (parsed <= 1) 2 else @min(parsed, 16);
+            }
         }
 
         const cache_mb = pickSafeCacheMb(io, a, q4_mode, envHmxPrefill() and envPrefillChunk() > 0);
@@ -4362,6 +4613,28 @@ pub const VkQwen4Engine = struct {
                 .s_final_down = c.tf_vk_l0_make_set(vk, p_gemv_sn, &[_]i32{ b_normed.id, m_fd.w.id, m_fd.s.id, m_fd.b.id, b_low.id }, 5),
                 .s_final_up = c.tf_vk_l0_make_set(vk, p_hc_up, &[_]i32{ b_low.id, m_fu.w.id, m_fu.s.id, m_fu.b.id, b_normed.id, b_mixed.id }, 6),
                 .s_lm_head = c.tf_vk_l0_make_set(vk, p_lm, &[_]i32{ b_mixed.id, w_lm.w.id, w_lm.s.id, w_lm.b.id, b_logits.id }, 5),
+                .ne_w_id = ne_w.id,
+                .nh_w_id = nh_w.id,
+                .fc_emb_w_id = fc_emb.w.id,
+                .fc_emb_s_id = fc_emb.s.id,
+                .fc_emb_b_id = fc_emb.b.id,
+                .fc_hid_w_id = fc_hid.w.id,
+                .fc_hid_s_id = fc_hid.s.id,
+                .fc_hid_b_id = fc_hid.b.id,
+                .an_id = m_an.id,
+                .ad_w_id = m_ad.w.id,
+                .ad_s_id = m_ad.s.id,
+                .ad_b_id = m_ad.b.id,
+                .au_w_id = m_au.w.id,
+                .au_s_id = m_au.s.id,
+                .au_b_id = m_au.b.id,
+                .qkv_w_id = m_wqkv.w.id,
+                .qkv_s_id = m_wqkv.s.id,
+                .qkv_b_id = m_wqkv.b.id,
+                .qn_id = m_qn.id,
+                .kn_id = m_kn.id,
+                .kc_id = b_mtp_kc.id,
+                .vc_id = b_mtp_vc.id,
             };
         }
 
@@ -4472,15 +4745,23 @@ pub const VkQwen4Engine = struct {
                     const b_gfm = try VkBuf.alloc(vk, max_t * CH * 4);
                     ck.?.gdn_mb_on = true;
                     ck.?.b_gdn_front_mb = b_gfm;
+                    const recur_pipe = gdnRecurPipe();
                     for (&layers) |*ls_g| {
                         if (ls_g.is_linear) {
                             ls_g.s_b_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_g.wb_w_id, ls_g.wb_s_id, ls_g.wb_b_id, b_hg.id }, 5);
                             ls_g.s_a_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_g.wa_w_id, ls_g.wa_s_id, ls_g.wa_b_id, b_hg.id }, 5);
                             ls_g.s_gdn_front_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_GDN_FRONT_MB, &[_]i32{ b_hg.id, ls_g.b_conv.?.id, ls_g.cw_id, b_gfm.id }, 4);
-                            ls_g.s_gdn_recur_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_GDN_RECUR_MB, &[_]i32{ b_hg.id, b_gfm.id, ls_g.b_state.?.id, ls_g.alog_id, ls_g.dt_id, ls_g.gnorm_id, b_ha.id }, 7);
+                            ls_g.s_gdn_recur_mb = c.tf_vk_l0_make_set(vk, recur_pipe, &[_]i32{ b_hg.id, b_gfm.id, ls_g.b_state.?.id, ls_g.alog_id, ls_g.dt_id, ls_g.gnorm_id, b_ha.id }, 7);
                         }
                     }
-                    std.debug.print("VK_PREFILL_GDN_MB on: max_tok={d} (batched GDN conv + L2-hot recurrence)\n", .{max_t});
+                    std.debug.print("VK_PREFILL_GDN_MB on: max_tok={d} (batched GDN conv + {s})\n", .{
+                        max_t,
+                        switch (envGdnChunk()) {
+                            16 => "chunk16 WY recurrence",
+                            32 => "chunk32 WY recurrence",
+                            else => "L2-hot recurrence",
+                        },
+                    });
                 }
                 if (q4_mode and envPrefillHcMb()) {
                     const b_hcn = try VkBuf.alloc(vk, max_t * W * 2);
@@ -4563,6 +4844,39 @@ pub const VkQwen4Engine = struct {
             }
             ck_pinned = try a.alloc(bool, ec.slots);
             @memset(ck_pinned, false);
+            if (q4_mode and mtp_sets != null) {
+                const ms_abs = mtp_sets.?;
+                const stripe: u32 = @min(@as(u32, 64), units * ut);
+                const kv_rows: u32 = 2 * NKV * HD;
+                const q_rows: u64 = @as(u64, NQ) * 2 * HD;
+                const kv_w_off: u64 = q_rows * (@as(u64, D) / 2);
+                const kv_s_off: u64 = q_rows * (@as(u64, D) / 64) * 2;
+                const kv_w_rng: u64 = @as(u64, kv_rows) * (@as(u64, D) / 2);
+                const kv_s_rng: u64 = @as(u64, kv_rows) * (@as(u64, D) / 64) * 2;
+                if (stripe > 0 and (kv_w_off % 256 == 0) and (kv_s_off % 256 == 0)) {
+                    const b_ae = try VkBuf.alloc(vk, @as(usize, stripe) * D * 2);
+                    const b_ah = try VkBuf.alloc(vk, @as(usize, stripe) * W * 2);
+                    const b_afe = try VkBuf.alloc(vk, @as(usize, stripe) * D * 2);
+                    const b_ax = try VkBuf.alloc(vk, @as(usize, stripe) * W * 2);
+                    const b_anrm = try VkBuf.alloc(vk, @as(usize, stripe) * W * 2);
+                    const b_alow = try VkBuf.alloc(vk, @as(usize, stripe) * LR * 2);
+                    const b_amix = try VkBuf.alloc(vk, @as(usize, stripe) * D * 2);
+                    const b_akv = try VkBuf.alloc(vk, @as(usize, stripe) * kv_rows * 2);
+                    const o_kv = [_]u64{ 0, kv_w_off, kv_s_off, kv_s_off, 0 };
+                    const r_kv = [_]u64{ 0, kv_w_rng, kv_s_rng, kv_s_rng, 0 };
+                    ck.?.mtp_abs_on = true;
+                    ck.?.mtp_abs_stripe = stripe;
+                    ck.?.s_mtp_abs_pre = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MTP_PRE_NORM, &[_]i32{ ck.?.b_mtp_emb_ck.id, ck_h.id, ms_abs.ne_w_id, ms_abs.nh_w_id, b_ae.id, b_ah.id }, 6);
+                    ck.?.s_mtp_abs_fce = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_ae.id, ms_abs.fc_emb_w_id, ms_abs.fc_emb_s_id, ms_abs.fc_emb_b_id, b_afe.id }, 5);
+                    ck.?.s_mtp_abs_fch = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_ah.id, ms_abs.fc_hid_w_id, ms_abs.fc_hid_s_id, ms_abs.fc_hid_b_id, b_ax.id }, 5);
+                    ck.?.s_mtp_abs_add = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MTP_ADD_FE, &[_]i32{ b_afe.id, b_ax.id }, 2);
+                    ck.?.s_mtp_abs_an = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_WB_NORM_M2, &[_]i32{ b_ax.id, b_branch.id, b_inj.id, ms_abs.an_id, b_anrm.id }, 5);
+                    ck.?.s_mtp_abs_ad = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_anrm.id, ms_abs.ad_w_id, ms_abs.ad_s_id, ms_abs.ad_b_id, b_alow.id }, 5);
+                    ck.?.s_mtp_abs_au = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, &[_]i32{ b_alow.id, ms_abs.au_w_id, ms_abs.au_s_id, ms_abs.au_b_id, b_anrm.id, b_amix.id }, 6);
+                    ck.?.s_mtp_abs_kv = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_amix.id, ms_abs.qkv_w_id, ms_abs.qkv_s_id, ms_abs.qkv_b_id, b_akv.id }, &o_kv, &r_kv, 5);
+                    ck.?.s_mtp_abs_prep = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP_MB, &[_]i32{ b_akv.id, ms_abs.qn_id, ms_abs.kn_id, b_qsa_q.id, ms_abs.kc_id, ms_abs.vc_id }, 6);
+                }
+            }
         }
 
         var spec_topk: usize = 8;
@@ -4623,6 +4937,11 @@ pub const VkQwen4Engine = struct {
             .async_pf = async_pf,
             .pf_guard = pf_guard,
             .pf_shared_only = pf_shared_only,
+            .pf_cpu = pf_cpu,
+            .pf_lookahead2 = pf_lookahead2,
+            .pf_chain_full = pf_chain_full,
+            .pf_cpu_pred = null,
+            .pf_gate = perf_runtime.PrefetchGate.init(pf_auto, pf_auto_steps),
             .mtp = mtp_sets,
             .ck = ck,
             .b_h = b_h,
@@ -4635,6 +4954,7 @@ pub const VkQwen4Engine = struct {
             .b_dry = b_dry,
             .b_pf_logs = b_pf_logs,
             .b_pf_picks = b_pf_picks,
+            .b_pf_wts = b_pf_wts,
             .s_route_topk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTE_TOPK, &[_]i32{ b_rlog.id, b_picks.id, b_wts.id }, 3),
             .s_route_topk_m2 = if (want_mtp) c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTE_TOPK_MB, &[_]i32{ b_rlog.id, b_picks.id, b_wts.id }, 3) else -1,
             .s_pf_topk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTE_TOPK, &[_]i32{ b_pf_logs.id, b_pf_picks.id, b_pf_wts.id }, 3),
@@ -4684,6 +5004,12 @@ pub const VkQwen4Engine = struct {
             .want_pin_pct = envPinPct(),
         };
         eng.ec.pinned = ck_pinned;
+        eng.ec.pf_cpu = pf_cpu;
+        if (pf_cpu) {
+            const pred = try a.create(perf_runtime.CpuPrefetchPredictor);
+            pred.* = .{};
+            eng.pf_cpu_pred = pred;
+        }
         if (ts_info) |t| {
             if (!want_mtp) return error.TsPackNeedsDraftHead;
             eng.ts_on = true;
@@ -4714,11 +5040,12 @@ pub const VkQwen4Engine = struct {
             eng.s_ts_gu_chain = s_ts_gu_chain;
             eng.s_ts_dn_chain = s_ts_dn_chain;
             eng.chain_layers_max = blk_cl: {
+                const default_cl: u32 = if (pf_cpu and pf_chain_full) 6 else 4;
                 if (std.c.getenv("TF_VK_CHAIN_LAYERS")) |v| {
-                    const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 4;
+                    const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch default_cl;
                     break :blk_cl @min(@as(u32, 6), parsed);
                 }
-                break :blk_cl 4;
+                break :blk_cl default_cl;
             };
             eng.b_spec_tiles_hit = spec_tile_bufs[0];
             eng.b_spec_pairs_hit = spec_tile_bufs[1];
@@ -4824,7 +5151,7 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
-        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, eng.ec.slots_p2, eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
+        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} pf_cpu={d} chain_max={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, eng.ec.slots_p2, eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.pf_cpu), eng.chain_layers_max, @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
         return eng;
     }
 
@@ -4848,6 +5175,7 @@ pub const VkQwen4Engine = struct {
         if (eng.ts_signs_in.len > 0) eng.a.free(eng.ts_signs_in);
         if (eng.ts_signs_mid.len > 0) eng.a.free(eng.ts_signs_mid);
         if (eng.dry_scratch) |ds| eng.a.destroy(ds);
+        if (eng.pf_cpu_pred) |pred| eng.a.destroy(pred);
         eng.ec.deinit(eng.a);
         eng.ple_policy.deinit();
         eng.r.close();
@@ -5037,6 +5365,12 @@ pub const VkQwen4Engine = struct {
         eng.mtp_pos = 0;
         eng.mtp_hi_misses = 0;
         eng.stepped_len = 0;
+        eng.pf_gate.reset();
+        if (eng.pf_cpu_pred) |pred| pred.* = .{};
+    }
+
+    inline fn pfActive(eng: *const VkQwen4Engine) bool {
+        return eng.pf_gate.shouldPrefetch(eng.pf_max);
     }
 
     inline fn snM2Grid(eng: *const VkQwen4Engine, n: u32) u32 {
@@ -5695,7 +6029,8 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             eng.thermal_st = c.tf_vk_thermal_status();
         }
         eng.step_count += 1;
-        const step_spec = (eng.spec_topk > 0 and eng.thermal_st == 0);
+        const step_miss0 = eng.ec.misses;
+        const step_spec = (eng.spec_topk > 0 and eng.thermal_st == 0 and eng.pf_gate.shouldPrefetch(eng.spec_topk));
         const dry_n0: u32 = if (want_logits) eng.prepareDrySlot(0, &.{tok}) else 0;
         var emb_row: [4096]u8 = undefined;
         const raw_emb = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, tok) * eng.D * 2, eng.D * 2, emb_row[0 .. eng.D * 2]);
@@ -5792,6 +6127,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             eng.stepped_len = eng.pos + 1;
         }
         eng.pos += 1;
+        eng.pf_gate.observeStep(eng.ec.misses -| step_miss0);
 
         if (!want_logits) return 0;
         const am_out = eng.b_am_out.asU32();
@@ -5915,7 +6251,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const pc_rl_m2: PcRouterLogitsM2 = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4 };
         const r_wg: u32 = (eng.NE + 2) / 2;
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls.s_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), r_wg, 1, 1);
-        const pf_this = (eng.pf_max > 0 and ls.s_pf_router_logits >= 0);
+        const pf_this = (eng.pfActive() and ls.s_pf_router_logits >= 0);
         if (pf_this) {
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls.s_pf_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), r_wg, 1, 1);
         }
@@ -6037,7 +6373,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
         const pc_rl_m2: PcRouterLogitsM2 = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4 };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls_next.s_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), ibuf, sb + 17 * 16);
-        const pf_this = (eng.pf_max > 0 and ls_next.s_pf_router_logits >= 0 and eng.s_pf_topk_m2 >= 0);
+        const pf_this = (eng.pfActive() and ls_next.s_pf_router_logits >= 0 and eng.s_pf_topk_m2 >= 0);
         if (pf_this) {
             c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls_next.s_pf_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), ibuf, sb + 17 * 16);
         }
@@ -6168,9 +6504,57 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         }
     }
 
+    /// Under TF_VK_PF_CPU=1, launches async background prefetch for L+1 (and high-confidence L+2)
+    /// as soon as layer L's demand I/O finishes — BEFORE recording layer L's command buffer — so flash
+    /// reads overlap with command recording + L's MoE + L+1's front + chained layers.
+    fn maybeLaunchEarlyPrefetchCpu(
+        eng: *VkQwen4Engine,
+        L: usize,
+        has_pf_cand: bool,
+        saved_pf0: []const u32,
+        saved_pf1: []const u32,
+        saved_pf_w0: []const f32,
+        saved_pf_w1: []const f32,
+        pf_logs0: []const f32,
+        pf_logs1: []const f32,
+        st_on: bool,
+        checked_out: *bool,
+    ) ExpertCache.PrefetchPlan {
+        checked_out.* = false;
+        if (!eng.pf_cpu or !has_pf_cand or !eng.async_pf or eng.ec.n_bg == 0) return .{};
+        if (eng.ec.bg_active) {
+            if (eng.ec.pollBgPrefetch()) return .{};
+        }
+        const pred = eng.pf_cpu_pred orelse return .{};
+        checked_out.* = true;
+        const plan = eng.ec.planPrefetchCpuM2(
+            L,
+            eng.mc.layers,
+            saved_pf0,
+            saved_pf1,
+            saved_pf_w0,
+            saved_pf_w1,
+            pf_logs0,
+            pf_logs1,
+            pred,
+            eng.pf_max,
+            eng.pf_guard,
+            eng.pf_shared_only,
+            eng.pf_lookahead2,
+        );
+        if (plan.n_enq > 0) {
+            const st_p0: u64 = if (st_on) nowNs() else 0;
+            eng.ec.launchPrefetchPlan(&eng.r, &plan, true);
+            if (st_on) step_timing.prefetch_ns += nowNs() - st_p0;
+        }
+        return plan;
+    }
+
     pub fn stepPair(eng: *VkQwen4Engine, tok0: u32, tok1: u32, force_accept: ?bool, want_logits: bool) !struct { id0: u32, id1: u32, accepted: bool } {
         eng.syncSpecToM2();
         if (eng.pos + 1 >= eng.MAX_CTX) return error.ContextOverflow;
+        eng.ec.pf_tracker.beginStep();
+        if (eng.pf_cpu_pred) |pred| pred.beginStep();
         const dry_n0: u32 = if (want_logits) eng.prepareDrySlot(0, &.{tok0}) else 0;
         const need_slot1_dry = want_logits and (force_accept == null or force_accept.?);
         const dry_n1: u32 = if (need_slot1_dry) eng.prepareDrySlot(1, &.{ tok0, tok1 }) else 0;
@@ -6186,6 +6570,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const st_t0: u64 = if (st_on) nowNs() else 0;
         const st_loads0 = eng.ec.loads;
         const st_miss0 = eng.ec.misses;
+        const st_pf0 = eng.ec.pf_tracker.stats;
         if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
         eng.recordFrontM2(eng.layers[0], 0);
         // Submit L=0 front asynchronously and overlap cached/8-thread-parallel Layer-1 PLE lookups with L=0 GPU execution!
@@ -6214,8 +6599,14 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const picks1_u32 = picks_u32[PICKS_STRIDE_B / 4 ..];
         const pf_picks_u32 = eng.b_pf_picks.asU32();
         const pf_picks1_u32 = pf_picks_u32[PICKS_STRIDE_B / 4 ..];
+        const pf_wts_f32 = eng.b_pf_wts.asF32();
+        const pf_wts1_f32 = pf_wts_f32[PICKS_STRIDE_B / 4 ..];
+        const pf_logs_f32 = eng.b_pf_logs.asF32();
+        const pf_logs1_f32 = pf_logs_f32[RLOG_STRIDE_B / 4 ..];
         var saved_pf0: [16]u32 = undefined;
         var saved_pf1: [16]u32 = undefined;
+        var saved_pf_w0: [16]f32 = @splat(0.0);
+        var saved_pf_w1: [16]f32 = @splat(0.0);
         var L: usize = 0;
         while (L < eng.mc.layers) {
             const ls = eng.layers[L];
@@ -6223,17 +6614,27 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             if (eng.ec.bg_active) {
                 bg_still_running = eng.ec.pollBgPrefetch();
             }
-            const has_pf_cand = (eng.pf_max > 0 and L + 1 < eng.mc.layers);
+            const has_pf_cand = (eng.pfActive() and L + 1 < eng.mc.layers);
             if (has_pf_cand) {
                 @memcpy(saved_pf0[0..eng.TK], pf_picks_u32[0..eng.TK]);
                 @memcpy(saved_pf1[0..eng.TK], pf_picks1_u32[0..eng.TK]);
+                @memcpy(saved_pf_w0[0..eng.TK], pf_wts_f32[0..eng.TK]);
+                @memcpy(saved_pf_w1[0..eng.TK], pf_wts1_f32[0..eng.TK]);
+                eng.ec.pf_tracker.notePredicted(L + 1, saved_pf0[0..eng.TK]);
+                eng.ec.pf_tracker.notePredicted(L + 1, saved_pf1[0..eng.TK]);
+            }
+            if (eng.pf_cpu_pred) |pred| {
+                pred.observeLayerM2(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
             }
             const gp = st_on and gpuProfOn();
             const use_hit_overlap = eng.ts_on and eng.hit_overlap and !eng.hasHereticMoeCol();
             const fuse_wb = use_hit_overlap and ((L + 1 < eng.mc.layers and !eng.layers[L + 1].has_ple) or (L + 1 == eng.mc.layers and want_logits));
             var check_hit_n: usize = 0;
             var check_miss_n: usize = 0;
-            var st_d1: u64 = 0;
+            var st_rec0: u64 = 0;
+            var pf_plan: ExpertCache.PrefetchPlan = .{};
+            var early_pf_checked = false;
+            var early_pf_launched = false;
 
             if (use_hit_overlap) {
                 const st_d0: u64 = if (st_on) nowNs() else 0;
@@ -6267,10 +6668,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         sp = eng.ec.planUnionM2FinishMisses(L, &bg_st);
                     } else {
                         eng.ec.waitBgPrefetch(&eng.r);
-                        sp = eng.ec.planUnionM2Split(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
+                        sp = eng.ec.planUnionM2Split(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK], bg_st.in_flight_mask);
                     }
                 } else {
-                    sp = eng.ec.planUnionM2Split(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
+                    sp = eng.ec.planUnionM2Split(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK], 0);
                 }
                 check_hit_n = sp.n_hit;
                 check_miss_n = sp.n_miss;
@@ -6296,8 +6697,12 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
 
                     if (sp.n_jobs > 0) try eng.ec.runJobs(&eng.r, sp.n_jobs);
-                    st_d1 = if (st_on) nowNs() else 0;
+                    const st_d1: u64 = if (st_on) nowNs() else 0;
                     if (st_on) step_timing.demand_ns += st_d1 - st_d0;
+
+                    pf_plan = eng.maybeLaunchEarlyPrefetchCpu(L, has_pf_cand, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], saved_pf_w0[0..eng.TK], saved_pf_w1[0..eng.TK], pf_logs_f32[0..eng.NE], pf_logs1_f32[0..eng.NE], st_on, &early_pf_checked);
+                    early_pf_launched = (pf_plan.n_enq > 0);
+                    st_rec0 = if (st_on) nowNs() else 0;
 
                     if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
                     if (gp) {
@@ -6317,8 +6722,12 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     if (gp) c.tf_vk_l0_ts(eng.vk, 2);
                 } else {
                     if (sp.n_miss > 0) try eng.ec.runJobs(&eng.r, sp.n_jobs);
-                    st_d1 = if (st_on) nowNs() else 0;
+                    const st_d1: u64 = if (st_on) nowNs() else 0;
                     if (st_on) step_timing.demand_ns += st_d1 - st_d0;
+
+                    pf_plan = eng.maybeLaunchEarlyPrefetchCpu(L, has_pf_cand, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], saved_pf_w0[0..eng.TK], saved_pf_w1[0..eng.TK], pf_logs_f32[0..eng.NE], pf_logs1_f32[0..eng.NE], st_on, &early_pf_checked);
+                    early_pf_launched = (pf_plan.n_enq > 0);
+                    st_rec0 = if (st_on) nowNs() else 0;
 
                     if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
                     if (gp) {
@@ -6350,12 +6759,15 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     if (gp) c.tf_vk_l0_ts(eng.vk, 2);
                 }
             } else {
-                if (bg_still_running) eng.ec.waitBgPrefetch(&eng.r);
                 const st_d0: u64 = if (st_on) nowNs() else 0;
                 const n_uniq = try eng.ec.demandUnionM2(&eng.r, L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
                 check_miss_n = n_uniq;
-                st_d1 = if (st_on) nowNs() else 0;
+                const st_d1: u64 = if (st_on) nowNs() else 0;
                 if (st_on) step_timing.demand_ns += st_d1 - st_d0;
+
+                pf_plan = eng.maybeLaunchEarlyPrefetchCpu(L, has_pf_cand, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], saved_pf_w0[0..eng.TK], saved_pf_w1[0..eng.TK], pf_logs_f32[0..eng.NE], pf_logs1_f32[0..eng.NE], st_on, &early_pf_checked);
+                early_pf_launched = (pf_plan.n_enq > 0);
+                st_rec0 = if (st_on) nowNs() else 0;
 
                 if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
                 if (gp) {
@@ -6366,10 +6778,16 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 if (gp) c.tf_vk_l0_ts(eng.vk, 2);
             }
 
-            const pf_plan = if (has_pf_cand and !eng.ec.bg_active)
-                eng.ec.planPrefetchNextM2(L + 1, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], eng.pf_max, eng.pf_guard, eng.pf_shared_only)
-            else
-                ExpertCache.PrefetchPlan{};
+            if (!early_pf_checked) {
+                if (eng.pf_cpu and eng.ec.bg_active) _ = eng.ec.pollBgPrefetch();
+                pf_plan = if (has_pf_cand and !eng.ec.bg_active)
+                    (if (eng.pf_cpu)
+                        eng.ec.planPrefetchCpuM2(L, eng.mc.layers, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], saved_pf_w0[0..eng.TK], saved_pf_w1[0..eng.TK], pf_logs_f32[0..eng.NE], pf_logs1_f32[0..eng.NE], eng.pf_cpu_pred.?, eng.pf_max, eng.pf_guard, eng.pf_shared_only, eng.pf_lookahead2)
+                    else
+                        eng.ec.planPrefetchNextM2(L + 1, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], eng.pf_max, eng.pf_guard, eng.pf_shared_only))
+                else
+                    ExpertCache.PrefetchPlan{};
+            }
             const do_pf_l = (pf_plan.n_enq > 0);
             var n_chained: u32 = 0;
             if (L + 1 < eng.mc.layers) {
@@ -6378,11 +6796,14 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 eng.gp_front_armed = false;
 
                 // Adaptive Zero-Miss Multi-Layer GPU Chaining (vkCmdDispatchIndirect):
-                // - Only cap chain depth when pf_plan actually enqueues prefetches (after pf_guard filtering!).
-                // - High-confidence shared miss -> chain 1 layer; low-confidence single-token -> chain 2;
-                //   zero prefetches -> full chain_layers_max (6) layers!
+                // - Under TF_VK_PF_CPU=1 (with pf_chain_full), async prefetch keeps slots unpublished in K2S
+                //   until completion, so ts_chain_plan_m2 safely aborts in ~2 us on any miss while allowing
+                //   full chain_layers_max chaining whenever resident (eliminating submit gaps!).
+                // - Base path (TF_VK_PF_CPU=0): unchanged cap (1 for shared miss, 2 for single-token, full on 0).
                 const can_chain_pf = (!do_pf_l) or (eng.async_pf and eng.ec.n_bg > 0);
-                const max_chain_here: u32 = if (!do_pf_l)
+                const max_chain_here: u32 = if (eng.pf_cpu and eng.pf_chain_full and can_chain_pf)
+                    eng.chain_layers_max
+                else if (!do_pf_l or (eng.pf_cpu and !pf_plan.has_next_layer))
                     eng.chain_layers_max
                 else if (pf_plan.has_shared)
                     @min(eng.chain_layers_max, @as(u32, 1))
@@ -6444,17 +6865,19 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             }
             if (gp) c.tf_vk_l0_ts(eng.vk, 3);
             const st_s0: u64 = if (st_on) nowNs() else 0;
-            if (st_on) step_timing.record_ns += st_s0 - st_d1;
-            if (do_pf_l and eng.async_pf and eng.ec.n_bg > 0) {
+            if (st_on) step_timing.record_ns += st_s0 - st_rec0;
+            if (early_pf_launched) {
+                if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
+            } else if (do_pf_l and eng.async_pf and eng.ec.n_bg > 0) {
                 // Start background prefetch BEFORE submit_async so K2S[old_key]=-1 is visible to ts_chain_plan_m2!
                 const st_p0: u64 = if (st_on) nowNs() else 0;
-                eng.ec.launchPrefetchPlan(&eng.r, L + 1, &pf_plan, true);
+                eng.ec.launchPrefetchPlan(&eng.r, &pf_plan, true);
                 if (st_on) step_timing.prefetch_ns += nowNs() - st_p0;
                 if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
             } else if (do_pf_l) {
                 if (c.tf_vk_l0_submit_async(eng.vk) != 0) return error.VkSubmitFailed;
                 const st_p0: u64 = if (st_on) nowNs() else 0;
-                eng.ec.launchPrefetchPlan(&eng.r, L + 1, &pf_plan, false);
+                eng.ec.launchPrefetchPlan(&eng.r, &pf_plan, false);
                 if (st_on) step_timing.prefetch_ns += nowNs() - st_p0;
                 if (c.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
             } else {
@@ -6492,6 +6915,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     if (ok_u == 0) break;
                     const Lc = L + 1 + ci;
                     eng.ec.ageHeat(Lc);
+                    var chain_eids: [16]u16 = undefined;
+                    var chain_shared_mask: u16 = 0;
+                    const n_ch = @min(@as(usize, ok_u), 16);
                     for (0..ok_u) |ui| {
                         const packed_e = ind[ci * 128 + 80 + ui];
                         const eid = packed_e & 0xffff;
@@ -6502,6 +6928,15 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         if (eng.ec.evict_lfu) eng.ec.heat[key] +|= cnt << 16;
                         eng.ec.heat_total[key] +|= cnt;
                         eng.ec.hits += 1;
+                        eng.ec.pf_tracker.noteRealHit(key);
+                        if (ui < n_ch) {
+                            chain_eids[ui] = @intCast(eid);
+                            if (cnt >= 2) chain_shared_mask |= (@as(u16, 1) << @intCast(ui));
+                        }
+                    }
+                    eng.ec.pf_tracker.finishLayer(Lc);
+                    if (eng.pf_cpu_pred) |pred| {
+                        pred.observeLayerUniq(Lc, chain_eids[0..n_ch], chain_shared_mask);
                     }
                     advance += 1;
                 }
@@ -6509,6 +6944,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             L += advance;
         }
         if (eng.ec.bg_active) eng.ec.waitBgPrefetch(&eng.r);
+        eng.ec.pf_tracker.finishLayer(eng.mc.layers);
 
         const am_out0 = eng.b_am_out.asU32();
         const am_out1 = am_out0[256 / 4 ..];
@@ -6556,10 +6992,13 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             }
         }
         if (eng.ts_check_left > 0) eng.ts_check_left -= 1;
+        const step_pf_delta = eng.ec.pf_tracker.stats.deltaSince(st_pf0);
+        eng.pf_gate.observeStep(if (eng.pf_cpu) ((eng.ec.misses -| st_miss0) + step_pf_delta.pf_used) else (eng.ec.misses -| st_miss0));
         if (st_on) {
             step_timing.total_ns += nowNs() - st_t0;
             step_timing.loads += eng.ec.loads - st_loads0;
             step_timing.misses += eng.ec.misses - st_miss0;
+            step_timing.pf_stats.add(step_pf_delta);
             step_timing.steps += 1;
             if (step_timing.steps % 32 == 0) step_timing.report();
         }
@@ -7494,9 +7933,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                         if (ls.is_linear) {
                             const pc_gf_mb: PcGdnFrontMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = stripe_bank, .x_stride = eng.PW_STRIDE, .n_tok = m, .tok_off = r0 };
-                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, 1, 1);
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, (m + 7) / 8, 1);
                             const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @as(u32, @intFromBool(eng.mc.gate == .sigmoid)) | (if (gdn_4tok) @as(u32, 2) else 0), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = stripe_bank, .x_stride = eng.PW_STRIDE, .n_tok = m, .tok_off = r0 };
-                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR_MB, ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
+                            c.tf_vk_l0_dispatch(vk, gdnRecurPipe(), ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
                             stripe_bank ^= @as(u32, @intCast((m / 2) & 1));
                         } else {
                             const pc_qp_mb: PcQsaPrepMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .eps = eng.mc.eps, .log2base = eng.log2_theta, .tok_off = r0 };
@@ -7543,10 +7982,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_a_mb, &pc_a_mb, @sizeOf(PcQ4SnMb), (eng.VH + 3) / 4, (n_tok + 3) / 4, 1);
                     c.tf_vk_l0_barrier(vk);
                     const pc_gf_mb: PcGdnFrontMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, 1, 1);
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, (n_tok + 7) / 8, 1);
                     const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
                     const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @as(u32, @intFromBool(eng.mc.gate == .sigmoid)) | (if (gdn_4tok) @as(u32, 2) else 0), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR_MB, ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
+                    c.tf_vk_l0_dispatch(vk, gdnRecurPipe(), ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
                     eng.pos = @intCast(pos0 + (n_units - 1) * 2);
                     eng.cur_bank = bank0 ^ @as(u32, @intCast((n_units - 1) & 1));
                 } else if (!ls.is_linear and ck.qsa_mb_on) {
@@ -7684,7 +8123,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         const pc_mu: PcUpMixMb = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR, .n_tok = m, .tok_off = r0 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, ls.s_mlp_up_mb, &pc_mu, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, (m + 3) / 4, 1);
                         const pc_rl_mb: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = m, .tok_off = r0 };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (m + 3) / 4, 1);
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (m + 15) / 16, 1);
                         const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = m, .tok_off = r0, .norm_k = eng.TOPK_NORM_K };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, ck.s_route_topk_mb, &pc_tk_mb, @sizeOf(PcRouteTopkMb), m, 1, 1);
                         if (c.tf_vk_l0_submit_async(vk) != 0) {
@@ -7722,7 +8161,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, ls.s_mlp_up_mb, &pc_mu, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, (n_tok + 3) / 4, 1);
                     const pc_rl_mb: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = n_tok };
                     const r_wg: u32 = (eng.NE + 2) / 2;
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (n_tok + 3) / 4, 1);
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (n_tok + 15) / 16, 1);
                     const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = n_tok, .norm_k = eng.TOPK_NORM_K };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, ck.s_route_topk_mb, &pc_tk_mb, @sizeOf(PcRouteTopkMb), n_tok, 1, 1);
                 } else {
@@ -8304,6 +8743,74 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP, ms.s_qsa_prep, &pc_qp, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
     }
 
+    /// Batched MTP absorb for `n_tok` chunk tokens already staged in `ck.b_h` ([n_tok, W]) and
+    /// `ck.b_mtp_emb_ck` ([n_tok, D]). Writes MTP K/V cache positions `eng.mtp_pos .. eng.mtp_pos + n_tok - 1`
+    /// in L2-hot 64-token stripes in one GPU submit, bit-identical to running `recordMtpAbsorb` `n_tok` times:
+    ///   - Skips unused `attn_inj` and Q projections (ranged KV-only QKV + `qsa_prep_mb` with `nq = 0`: 9x less work).
+    ///   - Copies the final unit of `ck.b_h` into `eng.b_h` to preserve the exact post-state of the per-unit loop.
+    /// Returns true if batched absorb ran, or false when unavailable (e.g. non-Q4 mode or chunking off).
+    pub fn mtpAbsorbChunk(eng: *VkQwen4Engine, n_tok: u32) !bool {
+        const ck: *ChunkPrefill = if (eng.ck) |*k| k else return false;
+        if (!ck.mtp_abs_on or eng.mtp == null or ck.s_mtp_emb_in < 0 or ck.unit_tok != 2) return false;
+        if (n_tok == 0) return true;
+        if (n_tok > ck.max_tok or (n_tok % ck.unit_tok) != 0) return error.BadPrefillChunk;
+        if (eng.mtp_pos + n_tok > eng.MAX_CTX) return error.ContextOverflow;
+
+        const vk = eng.vk;
+        const stripe = ck.mtp_abs_stripe;
+        const kv_rows: u32 = 2 * eng.NKV * eng.HD;
+        if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+
+        var r0: u32 = 0;
+        while (r0 < n_tok) : (r0 += stripe) {
+            const m: u32 = @min(stripe, n_tok - r0);
+            const pc_pn: PcMtpPreNorm = .{ .hidden = eng.D, .wide = eng.W, .eps = eng.mc.eps, .tok_off = r0 };
+            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MTP_PRE_NORM, ck.s_mtp_abs_pre, &pc_pn, @sizeOf(PcMtpPreNorm), 2, m, 1);
+
+            const pc_fce: PcQ4SnMb = .{ .n = eng.D, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = m };
+            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ck.s_mtp_abs_fce, &pc_fce, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (m + 3) / 4, 1);
+            const ms_tok: u32 = m * eng.S;
+            const pc_fch: PcQ4SnMb = .{ .n = eng.D, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = ms_tok };
+            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ck.s_mtp_abs_fch, &pc_fch, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (ms_tok + 3) / 4, 1);
+            c.tf_vk_l0_barrier(vk);
+
+            const pc_af: PcMtpAddFe = .{ .hidden = eng.D };
+            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MTP_ADD_FE, ck.s_mtp_abs_add, &pc_af, @sizeOf(PcMtpAddFe), eng.D / 128, eng.S, m);
+
+            const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ck.s_mtp_abs_an, &pc_an, @sizeOf(PcWbNormM2), eng.S, m, 1);
+
+            const pc_ad: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = m };
+            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ck.s_mtp_abs_ad, &pc_ad, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, (m + 3) / 4, 1);
+
+            const pc_au: PcUpMixMb = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR, .n_tok = m };
+            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, ck.s_mtp_abs_au, &pc_au, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, (m + 3) / 4, 1);
+
+            const pc_kv: PcQ4SnMb = .{ .n = kv_rows, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = kv_rows, .n_tok = m };
+            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ck.s_mtp_abs_kv, &pc_kv, @sizeOf(PcQ4SnMb), (kv_rows + 3) / 4, (m + 3) / 4, 1);
+
+            const pc_qp: PcQsaPrepMb = .{
+                .nq = 0,
+                .nkv = eng.NKV,
+                .hd = eng.HD,
+                .rd = eng.RD,
+                .pos0 = eng.mtp_pos + r0,
+                .n_tok = m,
+                .qsa_pw = kv_rows,
+                .eps = eng.mc.eps,
+                .log2base = eng.log2_theta,
+            };
+            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP_MB, ck.s_mtp_abs_prep, &pc_qp, @sizeOf(PcQsaPrepMb), eng.NKV, m, 1);
+        }
+
+        // Preserve eng.b_h containing the last unit's streams (matching the per-unit absorb loop).
+        const last_unit: usize = @as(usize, n_tok / ck.unit_tok) - 1;
+        eng.copyBytes(ck.s_h_in, last_unit * ck.h_bytes, 0, ck.h_bytes);
+        if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+        eng.mtp_pos += n_tok;
+        return true;
+    }
+
     /// Execute layer-40 MoE (with optional hit-first async overlap) + final HC + adaptive-shortlist lm_head + argmax.
     fn mtpFinishDraft(eng: *VkQwen4Engine, ms: MtpSets, is_t1: bool) !u32 {
         const vk = eng.vk;
@@ -8313,7 +8820,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const pc_sd: PcQ8 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S };
 
         if (eng.ts_on and eng.hit_overlap) {
-            const sp = eng.ec.planUnionM2Split(40, eng.b_picks.asU32()[0..eng.TK], &.{});
+            const sp = eng.ec.planUnionM2Split(40, eng.b_picks.asU32()[0..eng.TK], &.{}, 0);
             if (sp.n_miss > 0 and sp.n_hit > 0) {
                 if (c.tf_vk_l0_begin_aux(vk) != 0) return error.VkBeginFailed;
                 eng.tsRecordUpSet(eng.s_ts_gu_hit, sp.n_hit, 1, true);
