@@ -74,7 +74,18 @@ enum {
     VK_PIPE_HERETIC_ATTN_PROJ = 68,
     VK_PIPE_HERETIC_MOE_COMBINE = 69,
     VK_PIPE_HERETIC_COL_SCALE = 70,
-    VK_PIPE_COUNT = 71
+    VK_PIPE_TS_GATE_UP_ROT_M2 = 71,
+    VK_PIPE_TS_GATE_UP_ROT_MB = 72,
+    VK_PIPE_TS_QUANT_I8 = 73,
+    VK_PIPE_TS_GATE_UP_IDOT_M2 = 74,
+    VK_PIPE_TS_DOWN_IDOT_M2 = 75,
+    VK_PIPE_TS_GATE_UP_IDOT_MB = 76,
+    VK_PIPE_TS_DOWN_IDOT_MB = 77,
+    VK_PIPE_TS_GATE_UP_ROT_MB64 = 78,
+    VK_PIPE_TS_ROT_QUANT_BF16 = 79,
+    VK_PIPE_TS_ROT_QUANT_F32 = 80,
+    VK_PIPE_TS_GATE_UP_IDOT_ROT_QUANT_MB = 81,
+    VK_PIPE_COUNT = 82
 };
 
 typedef struct TfVkSpv {
@@ -86,9 +97,14 @@ typedef struct TfVkSpv {
 
 void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count);
 void tf_vk_l0_close(void *ctx);
+int tf_vk_l0_has_idot4x8(void *ctx);
+int tf_vk_l0_ensure_pipe(void *ctx, uint32_t pipe_id);
+int tf_vk_l0_ensure_pipe_spec_u32(void *ctx, uint32_t pipe_id, uint32_t const_id, uint32_t val);
 
 /* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT storage buffer. Returns handle >= 0 or -1. */
 int32_t tf_vk_l0_alloc(void *ctx, size_t bytes, void **out_mapped);
+/* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT|HOST_CACHED storage buffer (falls back to tf_vk_l0_alloc). */
+int32_t tf_vk_l0_alloc_cached(void *ctx, size_t bytes, void **out_mapped);
 
 /* Allocate and write a descriptor set once at init. Returns set_id >= 0 or -1. */
 int32_t tf_vk_l0_make_set(void *ctx, uint32_t pipe_id, const int32_t *buf_ids, uint32_t count);

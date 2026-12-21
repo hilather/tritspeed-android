@@ -77,6 +77,21 @@ int main(void) {
     /* 6. Empty payload refused */
     CHECK(tf_pipe_cache_save(dir, path, &key, payload, 0) == 0, "empty payload refused");
 
+    /* 7. Default fallback directory resolution + TF_VK_PIPELINE_CACHE=0 override */
+    char resolved[1024];
+    unsetenv("TF_VK_PIPELINE_CACHE");
+    setenv("TF_VK_PIPELINE_CACHE_DIR", dir, 1);
+    CHECK(tf_pipe_cache_resolve_dir(resolved, sizeof(resolved)) == 1, "explicit env dir resolves");
+    CHECK(strcmp(resolved, dir) == 0, "explicit env dir matches");
+
+    unsetenv("TF_VK_PIPELINE_CACHE_DIR");
+    CHECK(tf_pipe_cache_resolve_dir(resolved, sizeof(resolved)) == 1 && resolved[0] != '\0',
+          "default fallback resolves writable dir when env unset");
+
+    setenv("TF_VK_PIPELINE_CACHE", "0", 1);
+    CHECK(tf_pipe_cache_resolve_dir(resolved, sizeof(resolved)) == 0, "TF_VK_PIPELINE_CACHE=0 disables cache");
+    unsetenv("TF_VK_PIPELINE_CACHE");
+
     unlink(path);
     rmdir(dir);
     printf("vk_pipe_cache_test: OK\n");
