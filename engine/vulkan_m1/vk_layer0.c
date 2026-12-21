@@ -72,6 +72,7 @@ static void *l0_pipe_worker(void *arg) {
 #define MAX_SETS 8192
 #define MAX_PIPES 128
 #define MAX_SLABS 64
+#define MAX_ARENAS 8
 #define SLAB_BYTES (256ull * 1024ull * 1024ull)
 
 typedef struct {
@@ -83,10 +84,31 @@ typedef struct {
 } VkSlab;
 
 typedef struct {
+    int32_t set_id;
+    uint32_t count;
+    int32_t buf_ids[16];
+    uint64_t offsets[16];
+    uint64_t ranges[16];
+} VkArenaSetRef;
+
+typedef struct {
+    VkDeviceSize size;
+    VkDeviceSize alloc_size;
+    VkBuffer buffer;
+    VkDeviceMemory memory;
+    uint8_t *mapped;
+    VkArenaSetRef *sets;
+    uint32_t set_count;
+    uint32_t set_cap;
+} VkArena;
+
+typedef struct {
     VkBuffer buffer;
     VkDeviceMemory memory; // non-null only for dedicated (> SLAB_BYTES) allocations
     void *mapped;
     VkDeviceSize size;
+    VkDeviceSize base_off; // 0 for normal buffers; byte offset into arena->buffer for arena views
+    int32_t arena_id;      // -1 for normal buffers; >= 0 for arena views
 } VkBuf;
 
 typedef struct {
@@ -104,6 +126,8 @@ typedef struct {
     VkQueue queue;
     uint32_t family;
     VkPhysicalDeviceMemoryProperties mem_props;
+    VkDeviceSize min_ssbo_align;
+    VkDeviceSize max_ssbo_range;
     VkCommandPool cmd_pool;
     VkCommandBuffer cmd;
     VkCommandBuffer cmd_aux;
@@ -117,6 +141,8 @@ typedef struct {
     uint32_t pipe_count;
     VkSlab slabs[MAX_SLABS];
     uint32_t slab_count;
+    VkArena arenas[MAX_ARENAS];
+    uint32_t arena_count;
     VkBuf bufs[MAX_BUFS];
     uint32_t buf_count;
     VkDescriptorSet sets[MAX_SETS];
@@ -142,10 +168,33 @@ int tf_vk_l0_begin(void *opaque);
 int tf_vk_l0_submit_wait(void *opaque);
 
 static void drop_buf(VkCtx *c, VkBuf *b) {
+    if (b->arena_id >= 0) {
+        memset(b, 0, sizeof(*b));
+        b->arena_id = -1;
+        return;
+    }
     if (b->memory && b->mapped) vkUnmapMemory(c->device, b->memory);
     if (b->buffer) vkDestroyBuffer(c->device, b->buffer, NULL);
     if (b->memory) vkFreeMemory(c->device, b->memory, NULL);
     memset(b, 0, sizeof(*b));
+    b->arena_id = -1;
+}
+
+static void drop_arena_mem(VkCtx *c, uint32_t arena_id) {
+    VkArena *ar = &c->arenas[arena_id];
+    for (uint32_t i = 0; i < c->buf_count; ++i) {
+        if (c->bufs[i].arena_id == (int32_t)arena_id) {
+            c->bufs[i].buffer = VK_NULL_HANDLE;
+            c->bufs[i].mapped = NULL;
+        }
+    }
+    if (ar->memory && ar->mapped) vkUnmapMemory(c->device, ar->memory);
+    if (ar->buffer) vkDestroyBuffer(c->device, ar->buffer, NULL);
+    if (ar->memory) vkFreeMemory(c->device, ar->memory, NULL);
+    ar->buffer = VK_NULL_HANDLE;
+    ar->memory = VK_NULL_HANDLE;
+    ar->mapped = NULL;
+    ar->alloc_size = 0;
 }
 
 void tf_vk_l0_close(void *opaque) {
@@ -153,6 +202,13 @@ void tf_vk_l0_close(void *opaque) {
     if (!c) return;
     if (c->device) {
         vkDeviceWaitIdle(c->device);
+        for (uint32_t i = 0; i < c->arena_count; ++i) {
+            drop_arena_mem(c, i);
+            free(c->arenas[i].sets);
+            c->arenas[i].sets = NULL;
+            c->arenas[i].set_count = 0;
+            c->arenas[i].set_cap = 0;
+        }
         for (uint32_t i = 0; i < c->buf_count; ++i) drop_buf(c, &c->bufs[i]);
         for (uint32_t i = 0; i < c->slab_count; ++i) {
             if (c->slabs[i].mapped) vkUnmapMemory(c->device, c->slabs[i].memory);
@@ -211,6 +267,9 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     vkGetPhysicalDeviceMemoryProperties(c->phys, &c->mem_props);
 
     c->ts_period = props2.properties.limits.timestampPeriod;
+    c->min_ssbo_align = props2.properties.limits.minStorageBufferOffsetAlignment;
+    if (c->min_ssbo_align == 0) c->min_ssbo_align = 256;
+    c->max_ssbo_range = props2.properties.limits.maxStorageBufferRange;
     fprintf(stderr, "VK_CAPS device=\"%s\" api=%u.%u.%u subgroup=%u sg_ops=0x%x "
             "s8=%u s16=%u f16=%u i8=%u bda=%u timeline=%u max_ssbo=%u max_shm=%u\n",
             props2.properties.deviceName,
@@ -585,10 +644,29 @@ fail:
     return NULL;
 }
 
+static uint32_t l0_pick_mem_type(const VkCtx *c, uint32_t type_bits) {
+    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    /* Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (unified Adreno RAM). */
+    for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+        if ((type_bits & (1u << i)) &&
+            ((c->mem_props.memoryTypes[i].propertyFlags & (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) {
+            return i;
+        }
+    }
+    for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+        if ((type_bits & (1u << i)) &&
+            ((c->mem_props.memoryTypes[i].propertyFlags & want) == want)) {
+            return i;
+        }
+    }
+    return UINT32_MAX;
+}
+
 int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c || c->buf_count >= MAX_BUFS || bytes == 0) return -1;
     VkBuf b = {0};
+    b.arena_id = -1;
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = bytes,
@@ -597,23 +675,7 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
     if (vkCreateBuffer(c->device, &bci, NULL, &b.buffer) != VK_SUCCESS) return -1;
     VkMemoryRequirements mr;
     vkGetBufferMemoryRequirements(c->device, b.buffer, &mr);
-    uint32_t idx = UINT32_MAX;
-    const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    /* Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (unified Adreno RAM). */
-    for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
-        if ((mr.memoryTypeBits & (1u << i)) &&
-            ((c->mem_props.memoryTypes[i].propertyFlags & (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) {
-            idx = i; break;
-        }
-    }
-    if (idx == UINT32_MAX) {
-        for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
-            if ((mr.memoryTypeBits & (1u << i)) &&
-                ((c->mem_props.memoryTypes[i].propertyFlags & want) == want)) {
-                idx = i; break;
-            }
-        }
-    }
+    uint32_t idx = l0_pick_mem_type(c, mr.memoryTypeBits);
     if (idx == UINT32_MAX) { drop_buf(c, &b); return -1; }
     if (mr.size < SLAB_BYTES) {
         VkDeviceSize align = mr.alignment < 256 ? 256 : mr.alignment;
@@ -659,32 +721,71 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         if (vkMapMemory(c->device, b.memory, 0, bytes, 0, &b.mapped) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
     }
     b.size = bytes;
+    b.base_off = 0;
+    b.arena_id = -1;
     int32_t id = (int32_t)c->buf_count++;
     c->bufs[id] = b;
     if (out_mapped) *out_mapped = b.mapped;
     return id;
 }
 
-int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,
-                                 const uint64_t *offsets, const uint64_t *ranges, uint32_t count) {
+uint64_t tf_vk_l0_arena_align(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
-    if (!c || pipe_id >= c->pipe_count || c->set_count >= MAX_SETS || count != c->pipes[pipe_id].bindings) return -1;
-    VkDescriptorSetAllocateInfo dsai = {
-        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-        .descriptorPool = c->desc_pool,
-        .descriptorSetCount = 1,
-        .pSetLayouts = &c->pipes[pipe_id].dsl,
-    };
-    VkDescriptorSet ds = VK_NULL_HANDLE;
-    if (vkAllocateDescriptorSets(c->device, &dsai, &ds) != VK_SUCCESS) return -1;
+    uint64_t a = 4096ull;
+    if (c && c->min_ssbo_align > a) {
+        uint64_t m = (uint64_t)c->min_ssbo_align;
+        while (a < m && a < (1ull << 30)) a <<= 1;
+    }
+    return a;
+}
+
+uint64_t tf_vk_l0_arena_max_bytes(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? (uint64_t)c->max_ssbo_range : 0ull;
+}
+
+int32_t tf_vk_l0_arena_create(void *opaque, size_t bytes) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || bytes == 0 || c->arena_count >= MAX_ARENAS) return -1;
+    if (c->max_ssbo_range > 0 && (VkDeviceSize)bytes > c->max_ssbo_range) return -1;
+    int32_t aid = (int32_t)c->arena_count++;
+    memset(&c->arenas[aid], 0, sizeof(VkArena));
+    c->arenas[aid].size = (VkDeviceSize)bytes;
+    return aid;
+}
+
+int32_t tf_vk_l0_arena_view(void *opaque, int32_t arena_id, uint64_t offset, size_t bytes) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || arena_id < 0 || (uint32_t)arena_id >= c->arena_count || bytes == 0 || c->buf_count >= MAX_BUFS) return -1;
+    VkArena *ar = &c->arenas[arena_id];
+    uint64_t align = tf_vk_l0_arena_align(opaque);
+    if ((offset & (align - 1)) != 0) return -1;
+    if (offset > (uint64_t)ar->size || (uint64_t)bytes > (uint64_t)ar->size - offset) return -1;
+    VkBuf b = {0};
+    b.buffer = ar->buffer;
+    b.memory = VK_NULL_HANDLE;
+    b.mapped = ar->mapped ? (void *)(ar->mapped + offset) : NULL;
+    b.size = (VkDeviceSize)bytes;
+    b.base_off = (VkDeviceSize)offset;
+    b.arena_id = arena_id;
+    int32_t id = (int32_t)c->buf_count++;
+    c->bufs[id] = b;
+    return id;
+}
+
+static int l0_write_set_bindings(VkCtx *c, int32_t set_id, const int32_t *buf_ids,
+                                 const uint64_t *offsets, const uint64_t *ranges, uint32_t count) {
     VkDescriptorBufferInfo infos[16];
     VkWriteDescriptorSet writes[16];
+    VkDescriptorSet ds = c->sets[set_id];
     for (uint32_t i = 0; i < count; ++i) {
         int32_t bid = buf_ids[i];
-        if (bid < 0 || (uint32_t)bid >= c->buf_count) return -1;
-        uint64_t off = offsets ? offsets[i] : 0;
-        uint64_t rng = (ranges && ranges[i] > 0) ? ranges[i] : (c->bufs[bid].size - off);
-        infos[i] = (VkDescriptorBufferInfo){ c->bufs[bid].buffer, off, rng };
+        if (bid < 0 || (uint32_t)bid >= c->buf_count || c->bufs[bid].buffer == VK_NULL_HANDLE) return -1;
+        uint64_t user_off = offsets ? offsets[i] : 0;
+        if (user_off > (uint64_t)c->bufs[bid].size) return -1;
+        uint64_t rng = (ranges && ranges[i] > 0) ? ranges[i] : ((uint64_t)c->bufs[bid].size - user_off);
+        uint64_t total_off = (uint64_t)c->bufs[bid].base_off + user_off;
+        infos[i] = (VkDescriptorBufferInfo){ c->bufs[bid].buffer, total_off, rng };
         writes[i] = (VkWriteDescriptorSet){
             .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
             .dstSet = ds,
@@ -695,8 +796,156 @@ int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *
         };
     }
     vkUpdateDescriptorSets(c->device, count, writes, 0, NULL);
+    return 0;
+}
+
+int tf_vk_l0_arena_acquire(void *opaque, int32_t arena_id, void **out_mapped) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || arena_id < 0 || (uint32_t)arena_id >= c->arena_count) return -1;
+    VkArena *ar = &c->arenas[arena_id];
+    if (ar->memory != VK_NULL_HANDLE && ar->buffer != VK_NULL_HANDLE && ar->mapped != NULL) {
+        if (out_mapped) *out_mapped = ar->mapped;
+        return 0;
+    }
+    VkBuffer buf = VK_NULL_HANDLE;
+    VkDeviceMemory mem = VK_NULL_HANDLE;
+    void *mapped = NULL;
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = ar->size,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    };
+    if (vkCreateBuffer(c->device, &bci, NULL, &buf) != VK_SUCCESS) return -1;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(c->device, buf, &mr);
+    uint32_t idx = l0_pick_mem_type(c, mr.memoryTypeBits);
+    if (idx == UINT32_MAX) { vkDestroyBuffer(c->device, buf, NULL); return -1; }
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = idx,
+    };
+    if (vkAllocateMemory(c->device, &mai, NULL, &mem) != VK_SUCCESS) {
+        vkDestroyBuffer(c->device, buf, NULL);
+        return -1;
+    }
+    if (vkBindBufferMemory(c->device, buf, mem, 0) != VK_SUCCESS ||
+        vkMapMemory(c->device, mem, 0, ar->size, 0, &mapped) != VK_SUCCESS) {
+        vkDestroyBuffer(c->device, buf, NULL);
+        vkFreeMemory(c->device, mem, NULL);
+        return -1;
+    }
+    ar->buffer = buf;
+    ar->memory = mem;
+    ar->mapped = (uint8_t *)mapped;
+    ar->alloc_size = mr.size;
+
+    for (uint32_t i = 0; i < c->buf_count; ++i) {
+        if (c->bufs[i].arena_id == arena_id) {
+            c->bufs[i].buffer = buf;
+            c->bufs[i].mapped = ar->mapped + c->bufs[i].base_off;
+        }
+    }
+
+    /* Batch-update all descriptor sets referencing this arena (no heap allocs). */
+    VkDescriptorBufferInfo batch_infos[64];
+    VkWriteDescriptorSet batch_writes[64];
+    uint32_t n_w = 0;
+    for (uint32_t s = 0; s < ar->set_count; ++s) {
+        const VkArenaSetRef *ref = &ar->sets[s];
+        if (n_w + ref->count > 64u) {
+            vkUpdateDescriptorSets(c->device, n_w, batch_writes, 0, NULL);
+            n_w = 0;
+        }
+        VkDescriptorSet ds = c->sets[ref->set_id];
+        for (uint32_t i = 0; i < ref->count; ++i) {
+            int32_t bid = ref->buf_ids[i];
+            if (bid < 0 || (uint32_t)bid >= c->buf_count || c->bufs[bid].buffer == VK_NULL_HANDLE) {
+                drop_arena_mem(c, (uint32_t)arena_id);
+                return -1;
+            }
+            uint64_t user_off = ref->offsets[i];
+            uint64_t rng = ref->ranges[i] > 0 ? ref->ranges[i] : ((uint64_t)c->bufs[bid].size - user_off);
+            batch_infos[n_w] = (VkDescriptorBufferInfo){
+                c->bufs[bid].buffer,
+                (uint64_t)c->bufs[bid].base_off + user_off,
+                rng,
+            };
+            batch_writes[n_w] = (VkWriteDescriptorSet){
+                .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+                .dstSet = ds,
+                .dstBinding = i,
+                .descriptorCount = 1,
+                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .pBufferInfo = &batch_infos[n_w],
+            };
+            n_w++;
+        }
+    }
+    if (n_w > 0) vkUpdateDescriptorSets(c->device, n_w, batch_writes, 0, NULL);
+    if (out_mapped) *out_mapped = mapped;
+    return 0;
+}
+
+void tf_vk_l0_arena_free(void *opaque, int32_t arena_id) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || arena_id < 0 || (uint32_t)arena_id >= c->arena_count) return;
+    VkArena *ar = &c->arenas[arena_id];
+    if (ar->memory == VK_NULL_HANDLE && ar->buffer == VK_NULL_HANDLE) return;
+    vkDeviceWaitIdle(c->device);
+    drop_arena_mem(c, (uint32_t)arena_id);
+}
+
+int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,
+                                 const uint64_t *offsets, const uint64_t *ranges, uint32_t count) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || pipe_id >= c->pipe_count || c->set_count >= MAX_SETS || count != c->pipes[pipe_id].bindings || count > 16u) return -1;
+    int32_t arena_id = -1;
+    int all_buffers_ready = 1;
+    for (uint32_t i = 0; i < count; ++i) {
+        int32_t bid = buf_ids[i];
+        if (bid < 0 || (uint32_t)bid >= c->buf_count) return -1;
+        uint64_t off = offsets ? offsets[i] : 0;
+        if (off > (uint64_t)c->bufs[bid].size) return -1;
+        if (c->bufs[bid].arena_id >= 0) {
+            if (arena_id < 0) arena_id = c->bufs[bid].arena_id;
+            else if (arena_id != c->bufs[bid].arena_id) return -1; // single arena per set
+        }
+        if (c->bufs[bid].buffer == VK_NULL_HANDLE) all_buffers_ready = 0;
+    }
+    if (arena_id < 0 && !all_buffers_ready) return -1;
+    VkDescriptorSetAllocateInfo dsai = {
+        .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
+        .descriptorPool = c->desc_pool,
+        .descriptorSetCount = 1,
+        .pSetLayouts = &c->pipes[pipe_id].dsl,
+    };
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(c->device, &dsai, &ds) != VK_SUCCESS) return -1;
     int32_t sid = (int32_t)c->set_count++;
     c->sets[sid] = ds;
+    if (arena_id >= 0) {
+        VkArena *ar = &c->arenas[arena_id];
+        if (ar->set_count >= ar->set_cap) {
+            uint32_t ncap = ar->set_cap ? ar->set_cap * 2u : 64u;
+            VkArenaSetRef *ns = (VkArenaSetRef *)realloc(ar->sets, (size_t)ncap * sizeof(VkArenaSetRef));
+            if (!ns) return -1;
+            ar->sets = ns;
+            ar->set_cap = ncap;
+        }
+        VkArenaSetRef *ref = &ar->sets[ar->set_count++];
+        memset(ref, 0, sizeof(*ref));
+        ref->set_id = sid;
+        ref->count = count;
+        for (uint32_t i = 0; i < count; ++i) {
+            ref->buf_ids[i] = buf_ids[i];
+            ref->offsets[i] = offsets ? offsets[i] : 0;
+            ref->ranges[i] = ranges ? ranges[i] : 0;
+        }
+    }
+    if (all_buffers_ready) {
+        if (l0_write_set_bindings(c, sid, buf_ids, offsets, ranges, count) != 0) return -1;
+    }
     return sid;
 }
 
@@ -893,7 +1142,7 @@ void tf_vk_l0_dispatch_ind_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
     if (pc && pc_bytes > 0) {
         vkCmdPushConstants(c->cur_cmd, c->pipes[pipe_id].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_bytes, pc);
     }
-    vkCmdDispatchIndirect(c->cur_cmd, c->bufs[ind_buf_id].buffer, (VkDeviceSize)ind_off);
+    vkCmdDispatchIndirect(c->cur_cmd, c->bufs[ind_buf_id].buffer, c->bufs[ind_buf_id].base_off + (VkDeviceSize)ind_off);
 }
 
 void tf_vk_l0_dispatch_ind(void *opaque, uint32_t pipe_id, int32_t set_id,
