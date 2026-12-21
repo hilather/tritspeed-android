@@ -996,7 +996,8 @@ typedef struct RowTask {
 } RowTask;
 
 typedef struct SlotPackEntry {
-    _Atomic uint32_t state;   /* 0=empty, 1=packing, 2=ready */
+    uint32_t state;           /* 0=empty, 1=packing, 2=ready (protected by ctx->pack_mu) */
+    uint32_t refcnt;          /* active reader/packer pin count; never realloc/evict while > 0 */
     uint64_t slot_key;
     uint32_t planes;
     TsCpuInt8Layout layout;
@@ -1170,10 +1171,20 @@ static void pin_current_thread(int cpu_id) {
 static int ensure_pack_buf(uint8_t **buf, size_t *cap, size_t need);
 
 /*
- * Thread-safe resident slot-pack cache lookup/fill for TS_CPU_LAYOUT_2BIT and TS_CPU_LAYOUT_TBL16.
- * Returns pointer to packed record (gu at +gu_off, up at +up_off, dn at +dn_off) and sets *was_hit.
- * Falls back to tmp_pack/tmp_cap if slot_key == 0 or pack cache is disabled.
+ * Thread-safe resident slot-pack cache acquire/pack for TS_CPU_LAYOUT_2BIT and TS_CPU_LAYOUT_TBL16.
+ * Uses 4-way probing + refcount pinning under ctx->pack_mu so no in-flight SlotPackEntry->data
+ * is ever realloc'd or overwritten while any worker holds a reference to it.
+ * If all probe ways are currently pinned (extreme same-layer collision), falls back to the
+ * thread-private fallback_buf (setting *out_entry = NULL).
+ * Caller MUST call release_packed_expert(ctx, *out_entry) after finishing with the returned pointer.
  */
+static void release_packed_expert(TsCpuInt8Ctx *ctx, SlotPackEntry *e) {
+    if (!ctx || !e) return;
+    pthread_mutex_lock(&ctx->pack_mu);
+    if (e->refcnt > 0u) e->refcnt -= 1u;
+    pthread_mutex_unlock(&ctx->pack_mu);
+}
+
 static const uint8_t *get_or_pack_expert(
     TsCpuInt8Ctx *ctx,
     uint64_t slot_key,
@@ -1184,7 +1195,8 @@ static const uint8_t *get_or_pack_expert(
     size_t *fallback_cap,
     size_t *out_up_off,
     size_t *out_dn_off,
-    int *out_was_hit
+    int *out_was_hit,
+    SlotPackEntry **out_entry
 ) {
     uint32_t D = ctx->d_model;
     uint32_t MI = ctx->d_ff;
@@ -1212,46 +1224,78 @@ static const uint8_t *get_or_pack_expert(
     *out_up_off = up_off;
     *out_dn_off = dn_off;
     if (out_was_hit) *out_was_hit = 0;
+    if (out_entry) *out_entry = NULL;
 
     if (slot_key != 0u && ctx->pack_cache && ctx->pack_cache_slots > 0u) {
-        uint32_t idx = (uint32_t)((slot_key * 2654435761ULL) % ctx->pack_cache_slots);
-        SlotPackEntry *e = &ctx->pack_cache[idx];
-        /* Fast lock-free read check */
-        if (atomic_load_explicit(&e->state, memory_order_acquire) == 2u &&
-            e->slot_key == slot_key && e->layout == layout && e->planes == planes && e->data != NULL) {
-            if (out_was_hit) *out_was_hit = 1;
-            return e->data;
-        }
+        uint32_t base_idx = (uint32_t)((slot_key * 2654435761ULL) % ctx->pack_cache_slots);
+        uint32_t n_probe = (ctx->pack_cache_slots < 4u) ? ctx->pack_cache_slots : 4u;
+        SlotPackEntry *victim = NULL;
+
         pthread_mutex_lock(&ctx->pack_mu);
-        if (atomic_load_explicit(&e->state, memory_order_acquire) == 2u &&
-            e->slot_key == slot_key && e->layout == layout && e->planes == planes && e->data != NULL) {
+        /* Pass 1: check all probe ways for an existing ready hit. */
+        for (uint32_t p = 0; p < n_probe; ++p) {
+            SlotPackEntry *e = &ctx->pack_cache[(base_idx + p) % ctx->pack_cache_slots];
+            if (e->state == 2u && e->slot_key == slot_key && e->layout == layout &&
+                e->planes == planes && e->data != NULL) {
+                if (out_entry) {
+                    e->refcnt += 1u;
+                    *out_entry = e;
+                }
+                pthread_mutex_unlock(&ctx->pack_mu);
+                if (out_was_hit) *out_was_hit = 1;
+                return e->data;
+            }
+        }
+        /* Pass 2: pick an unpinned victim (prefer empty state == 0, else any refcnt == 0). */
+        for (uint32_t p = 0; p < n_probe; ++p) {
+            SlotPackEntry *e = &ctx->pack_cache[(base_idx + p) % ctx->pack_cache_slots];
+            if (e->state == 0u && e->refcnt == 0u) {
+                victim = e;
+                break;
+            }
+            if (!victim && e->state != 1u && e->refcnt == 0u) {
+                victim = e;
+            }
+        }
+        if (victim != NULL) {
+            /* Claim exclusively before releasing pack_mu so packing runs lock-free without racing readers. */
+            victim->state = 1u;
+            victim->refcnt = 1u;
+            victim->slot_key = slot_key;
+            victim->planes = planes;
+            victim->layout = layout;
             pthread_mutex_unlock(&ctx->pack_mu);
-            if (out_was_hit) *out_was_hit = 1;
-            return e->data;
-        }
-        atomic_store_explicit(&e->state, 1u, memory_order_release);
-        if (ensure_pack_buf(&e->data, &e->cap, total_sz) != 0) {
-            atomic_store_explicit(&e->state, 0u, memory_order_release);
+
+            if (ensure_pack_buf(&victim->data, &victim->cap, total_sz) != 0) {
+                pthread_mutex_lock(&ctx->pack_mu);
+                victim->state = 0u;
+                victim->refcnt = 0u;
+                victim->slot_key = 0u;
+                pthread_mutex_unlock(&ctx->pack_mu);
+                return NULL;
+            }
+            if (layout == TS_CPU_LAYOUT_2BIT) {
+                ts_cpu_int8_pack_2bit(raw_record, 2u * MI, D, planes, victim->data);
+                ts_cpu_int8_pack_2bit(raw_dn, D, MI, planes, victim->data + dn_off);
+            } else {
+                ts_cpu_int8_pack_ptq3_sm(raw_record, MI, D, planes, victim->data);
+                ts_cpu_int8_pack_ptq3_sm(raw_up, MI, D, planes, victim->data + up_off);
+                ts_cpu_int8_pack_ptq3_sm(raw_dn, D, MI, planes, victim->data + dn_off);
+            }
+            pthread_mutex_lock(&ctx->pack_mu);
+            victim->gu_off = 0;
+            victim->up_off = up_off;
+            victim->dn_off = dn_off;
+            victim->state = 2u;
+            if (out_entry) {
+                *out_entry = victim;
+            } else {
+                victim->refcnt -= 1u;
+            }
             pthread_mutex_unlock(&ctx->pack_mu);
-            return NULL;
+            return victim->data;
         }
-        if (layout == TS_CPU_LAYOUT_2BIT) {
-            ts_cpu_int8_pack_2bit(raw_record, 2u * MI, D, planes, e->data);
-            ts_cpu_int8_pack_2bit(raw_dn, D, MI, planes, e->data + dn_off);
-        } else {
-            ts_cpu_int8_pack_ptq3_sm(raw_record, MI, D, planes, e->data);
-            ts_cpu_int8_pack_ptq3_sm(raw_up, MI, D, planes, e->data + up_off);
-            ts_cpu_int8_pack_ptq3_sm(raw_dn, D, MI, planes, e->data + dn_off);
-        }
-        e->slot_key = slot_key;
-        e->planes = planes;
-        e->layout = layout;
-        e->gu_off = 0;
-        e->up_off = up_off;
-        e->dn_off = dn_off;
-        atomic_store_explicit(&e->state, 2u, memory_order_release);
         pthread_mutex_unlock(&ctx->pack_mu);
-        return e->data;
     }
 
     if (!fallback_buf || !fallback_cap) return NULL;
@@ -1501,11 +1545,12 @@ static void run_single_expert_on_core(TsCpuInt8Ctx *ctx, const ExpertBatchTask *
     size_t dn_stride = (size_t)(MI / 128u) * planes * 28u;
 
     uint64_t tp0 = bt->do_prof ? ts_now_ns() : 0;
+    SlotPackEntry *pack_entry = NULL;
     if (bt->layout == TS_CPU_LAYOUT_2BIT || bt->layout == TS_CPU_LAYOUT_TBL16) {
         size_t up_off = 0, dn_off = 0;
         int was_hit = 0;
         const uint8_t *pk = get_or_pack_expert(ctx, job->slot_key, job->record, planes, bt->layout,
-                                               &ts->tmp_pack, &ts->tmp_pack_cap, &up_off, &dn_off, &was_hit);
+                                               &ts->tmp_pack, &ts->tmp_pack_cap, &up_off, &dn_off, &was_hit, &pack_entry);
         if (!pk) return;
         gu_ptr = pk;
         up_ptr = pk + up_off;
@@ -1671,6 +1716,7 @@ static void run_single_expert_on_core(TsCpuInt8Ctx *ctx, const ExpertBatchTask *
     uint64_t td2 = bt->do_prof ? ts_now_ns() : 0;
     run_row_slice(&t_dn, 0u, D);
     if (bt->do_prof) ts->prof_dot_ns += (ts_now_ns() - td2);
+    release_packed_expert(ctx, pack_entry);
 }
 
 static void run_expert_batch_worker(TsCpuInt8Ctx *ctx, uint32_t tid) {
@@ -1871,7 +1917,7 @@ int ts_cpu_int8_prepack_slot(
     if (layout != TS_CPU_LAYOUT_2BIT && layout != TS_CPU_LAYOUT_TBL16) return 0;
     size_t up_off = 0, dn_off = 0;
     int hit = 0;
-    const uint8_t *p = get_or_pack_expert(ctx, slot_key, record, planes, layout, NULL, NULL, &up_off, &dn_off, &hit);
+    const uint8_t *p = get_or_pack_expert(ctx, slot_key, record, planes, layout, NULL, NULL, &up_off, &dn_off, &hit, NULL);
     return p ? 0 : -1;
 }
 
@@ -1918,7 +1964,10 @@ TsCpuInt8Ctx *ts_cpu_int8_create(uint32_t n_threads, uint32_t d_model, uint32_t 
         ctx->pack_cache = (SlotPackEntry *)calloc(pack_slots, sizeof(SlotPackEntry));
         if (ctx->pack_cache) {
             ctx->pack_cache_slots = pack_slots;
-            for (uint32_t i = 0; i < pack_slots; ++i) atomic_init(&ctx->pack_cache[i].state, 0u);
+            for (uint32_t i = 0; i < pack_slots; ++i) {
+                ctx->pack_cache[i].state = 0u;
+                ctx->pack_cache[i].refcnt = 0u;
+            }
         }
     }
 
@@ -2323,11 +2372,12 @@ int ts_cpu_int8_run_step_jobs(
         size_t dn_stride = (size_t)(d_ff / 128u) * planes * 28u;
 
         uint64_t tp0 = prof ? ts_now_ns() : 0;
+        SlotPackEntry *pack_entry = NULL;
         if (layout == TS_CPU_LAYOUT_2BIT || layout == TS_CPU_LAYOUT_TBL16) {
             size_t up_off = 0, dn_off = 0;
             int was_hit = 0;
             const uint8_t *pk = get_or_pack_expert(ctx, job->slot_key, job->record, planes, layout,
-                                                   &ctx->tmp_pack, &ctx->tmp_pack_cap, &up_off, &dn_off, &was_hit);
+                                                   &ctx->tmp_pack, &ctx->tmp_pack_cap, &up_off, &dn_off, &was_hit, &pack_entry);
             if (!pk) return -2;
             gu_ptr = pk;
             up_ptr = pk + up_off;
@@ -2497,6 +2547,7 @@ int ts_cpu_int8_run_step_jobs(
             prof->dot_ns += (ts3 - ts3_0);
             prof->experts += 1u;
         }
+        release_packed_expert(ctx, pack_entry);
     }
     return 0;
 }

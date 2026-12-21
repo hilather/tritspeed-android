@@ -370,9 +370,100 @@ static void print_sizing_and_bench(void) {
     ts_cpu_int8_destroy(ctx);
 }
 
+static int test_slot_pack_cache_concurrent_collisions(void) {
+    /*
+     * Stress same-layer hash collisions across 4 concurrent worker threads (opt=1):
+     * 8 distinct experts with DIFFERENT weights AND mixed planes (1 vs 2 -> different buffer sizes
+     * that would trigger realloc on eviction) whose slot_keys all satisfy:
+     *   (slot_key * 2654435761ULL) % 128 == const
+     * Exceeds both 1-way direct-mapped and 4-way probe depth, proving zero UAF/overwrite and
+     * 0 ULP bit-exactness against Piece 0 across both 2bit and tbl16 layouts!
+     */
+    const uint32_t D = 256u, MI = 128u, topk = 8u;
+    TsCpuInt8Ctx *ctx = ts_cpu_int8_create(4u, D, MI);
+    if (!ctx) return 1;
+    ts_cpu_int8_set_opt(ctx, 1);
+
+    int8_t signs_in[128], signs_mid[128];
+    for (uint32_t i = 0; i < 128u; ++i) {
+        signs_in[i] = (next_u32() & 1u) ? 1 : -1;
+        signs_mid[i] = (next_u32() & 1u) ? 1 : -1;
+    }
+    uint16_t x_bf16[2 * 256];
+    for (uint32_t i = 0; i < 2u * D; ++i) {
+        x_bf16[i] = ts_f32_to_bf16_rne(((float)(int32_t)(next_u32() % 4001u) - 2000.0f) * 0.001f);
+    }
+
+    uint8_t *recs[8];
+    uint32_t rec_planes[8];
+    float y_refs[8][2 * 256];
+    for (uint32_t e = 0; e < 8u; ++e) {
+        uint32_t pl = (e & 1u) ? 2u : 1u; /* alternating 1-plane and 2-plane forces size changes */
+        rec_planes[e] = pl;
+        size_t gu_b = (size_t)(2u * MI) * (D / 128u) * 28u * pl;
+        size_t dn_b = (size_t)D * (MI / 128u) * 28u * pl;
+        recs[e] = (uint8_t *)malloc(gu_b + dn_b);
+        fill_ptq(recs[e], 2u * MI, D, pl);
+        fill_ptq(recs[e] + gu_b, D, MI, pl);
+
+        TsExpertRecord rec = {
+            .gate_up = recs[e], .down = recs[e] + gu_b,
+            .d_model = D, .d_ff = MI,
+            .gate_up_planes = pl, .down_planes = pl,
+            .rot_in_dim = 128u, .rot_mid_dim = 128u,
+            .signs_in = signs_in, .signs_mid = signs_mid
+        };
+        if (int8_expert_ref_batch(x_bf16, 2u, D, &rec, TS_INT8_GRAIN_PER_128, y_refs[e], D, NULL) != 0) return 1;
+    }
+
+    TsCpuExpertJob jobs[8];
+    for (uint32_t e = 0; e < 8u; ++e) {
+        /* All 8 keys collide into the exact same bucket mod 128 (and mod any power of two <= 128). */
+        jobs[e] = (TsCpuExpertJob){
+            .record = recs[e],
+            .planes = rec_planes[e],
+            .slot_t0 = e,
+            .slot_t1 = e,
+            .slot_key = 7u + (uint64_t)e * 128u
+        };
+    }
+
+    uint16_t ys_bf16[2 * 8 * 256];
+    const TsCpuInt8Layout cached_layouts[2] = { TS_CPU_LAYOUT_2BIT, TS_CPU_LAYOUT_TBL16 };
+    for (int li = 0; li < 2; ++li) {
+        for (int round = 0; round < 12; ++round) {
+            memset(ys_bf16, 0x5A, sizeof(ys_bf16));
+            TsCpuInt8Prof prof = {0};
+            if (ts_cpu_int8_run_step_jobs(ctx, x_bf16, 2u, D, MI, topk, 128u, 128u, signs_in, signs_mid,
+                                          TS_INT8_GRAIN_PER_128, cached_layouts[li], jobs, 8u, ys_bf16, &prof) != 0) {
+                fprintf(stderr, "FAIL concurrent collision layout=%s round=%d rc!=0\n",
+                        ts_cpu_int8_layout_name(cached_layouts[li]), round);
+                return 1;
+            }
+            for (uint32_t e = 0; e < 8u; ++e) {
+                for (uint32_t c = 0; c < D; ++c) {
+                    uint16_t w0 = ts_f32_to_bf16_rne(y_refs[e][c]);
+                    uint16_t w1 = ts_f32_to_bf16_rne(y_refs[e][D + c]);
+                    if (ys_bf16[e * D + c] != w0 || ys_bf16[(topk + e) * D + c] != w1) {
+                        fprintf(stderr, "FAIL concurrent collision layout=%s round=%d expert=%u c=%u\n",
+                                ts_cpu_int8_layout_name(cached_layouts[li]), round, e, c);
+                        return 1;
+                    }
+                }
+            }
+        }
+    }
+
+    for (uint32_t e = 0; e < 8u; ++e) free(recs[e]);
+    ts_cpu_int8_destroy(ctx);
+    printf("PASS test_slot_pack_cache_concurrent_collisions (8 same-bucket colliding experts x 4 threads x 12 rounds x 2bit/tbl16, 0 ULP)\n");
+    return 0;
+}
+
 int main(void) {
     if (test_bit_exact_all_grains_and_layouts() != 0) return 1;
     if (test_slot_pack_cache_and_pinning() != 0) return 1;
+    if (test_slot_pack_cache_concurrent_collisions() != 0) return 1;
     print_sizing_and_bench();
     printf("ALL ts_cpu_int8_test PASSED\n");
     return 0;
