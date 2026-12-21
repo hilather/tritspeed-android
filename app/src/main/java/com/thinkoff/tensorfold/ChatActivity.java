@@ -4099,7 +4099,7 @@ public final class ChatActivity extends Activity {
                 ? new String[]{EngineSetup.PROMPT_AUTO, EngineSetup.PROMPT_GPU, EngineSetup.PROMPT_NPU}
                 : new String[]{EngineSetup.PROMPT_AUTO, EngineSetup.PROMPT_GPU};
         final String[] promptNames = npuAvail
-                ? new String[]{"Auto (default)", "GPU (Vulkan)", "NPU (Hexagon v81)"}
+                ? new String[]{"Auto (GPU, default)", "GPU (Vulkan)", "NPU (Hexagon v81, experimental)"}
                 : new String[]{"Auto (GPU)", "GPU (Vulkan)"};
 
         TextView promptDevLbl = new TextView(this);
@@ -4543,8 +4543,7 @@ public final class ChatActivity extends Activity {
             String chosenPace = paceValues[paceSpinner.getSelectedItemPosition()];
             int chosenFixedTps = Pace.MIN_FIXED_TPS + paceSeek.getProgress();
             boolean fastMode = (chosenExpBits == 2);
-            boolean chosenNpuEff = npuAvail && (EngineSetup.PROMPT_NPU.equals(chosenPromptDev)
-                    || (EngineSetup.PROMPT_AUTO.equals(chosenPromptDev) && fastMode));
+            boolean chosenNpuEff = npuAvail && EngineSetup.PROMPT_NPU.equals(chosenPromptDev);
             int chosenKvExtra = ContextWindow.extraKvMb(chosenMaxCtx, currentCaps().kvBytesPerToken);
             int effectiveSafeMax = Math.max(EngineSetup.MIN_CACHE_MB,
                     EngineSetup.safeMaxCacheMb(memInfo[1], memInfo[0], 0, chosenNpuEff, chosenKvExtra));

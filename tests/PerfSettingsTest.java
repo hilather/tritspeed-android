@@ -52,6 +52,17 @@ public final class PerfSettingsTest {
         String diag = PerfStats.formatDiagnostics(full, 38.5f, "MODERATE", true);
         check(diag.contains("generated=113") && diag.contains("draft=71/100") && diag.contains("battery_c=38.5"),
                 "diagnostics incomplete: " + diag);
+        check(diag.contains("prefill_dev=gpu"), "expected prefill_dev=gpu: " + diag);
+        check(sFull.contains("prompt 17 tok/s (GPU)"), "expected (GPU) tag: " + sFull);
+
+        // 5. Active NPU readout from 16-element JNI stats array
+        long[] rawNpu = new long[]{10, 1000, 540, 10000, 0, 0, 10, 0, 0, 0, 0, 0, 512, 540, 540, 1};
+        PerfStats.Snapshot npuSnap = PerfStats.Snapshot.fromRaw(rawNpu);
+        check(npuSnap.prefillNpu, "expected prefillNpu=true");
+        String sNpu = PerfStats.formatReadout(npuSnap, 36.0f, "NONE", true, false);
+        check(sNpu.contains("prompt 54 tok/s (NPU)"), "expected (NPU) tag: " + sNpu);
+        String dNpu = PerfStats.formatDiagnostics(npuSnap, 36.0f, "NONE", true);
+        check(dNpu.contains("prefill_dev=npu"), "expected prefill_dev=npu: " + dNpu);
     }
 
     private static void testPaceController() {
@@ -169,5 +180,46 @@ public final class PerfSettingsTest {
                 "RUNNING_CRITICAL -> tokenizer + idle engine");
         check(EngineBridge.trimDepthForLevel(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE) == 2,
                 "COMPLETE -> tokenizer + idle engine");
+
+        // NPU skeleton resolution: nativeLibraryDir wins, else filesDir/npu, else null
+        try {
+            java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("tf_npu_test");
+            java.io.File base = tmp.toFile();
+            java.io.File nat = new java.io.File(base, "native");
+            java.io.File files = new java.io.File(base, "files");
+            java.io.File npuDir = new java.io.File(files, "npu");
+            nat.mkdirs();
+            npuDir.mkdirs();
+            check(EngineSetup.resolveNpuLibDir(nat, files) == null, "empty dirs must return null");
+            java.io.File fImp = new java.io.File(npuDir, EngineSetup.NPU_SKEL_NAME);
+            java.nio.file.Files.write(fImp.toPath(), new byte[]{0x7f, 'E', 'L', 'F'});
+            check(npuDir.equals(EngineSetup.resolveNpuLibDir(nat, files)), "imported npu dir should resolve");
+            java.io.File fNat = new java.io.File(nat, EngineSetup.NPU_SKEL_NAME);
+            java.nio.file.Files.write(fNat.toPath(), new byte[]{0x7f, 'E', 'L', 'F'});
+            check(nat.equals(EngineSetup.resolveNpuLibDir(nat, files)), "nativeLibraryDir should win over files/npu");
+            fNat.delete(); fImp.delete(); npuDir.delete(); files.delete(); nat.delete(); base.delete();
+        } catch (java.io.IOException e) {
+            throw new AssertionError("npu temp dir failed", e);
+        }
+
+        // Final ADSP_LIBRARY_PATH: packaged or off stays nativeLibraryDir + vendor; imported filesDir/npu leads
+        java.io.File natLib = new java.io.File("/data/app/native");
+        java.io.File filesNpu = new java.io.File("/data/user/files/npu");
+        String nativeLibraryDir = natLib.getAbsolutePath();
+        String unchanged = nativeLibraryDir + ";/vendor/lib/rfsa/dsp/sdk;/vendor/lib/rfsa/adsp";
+        check(unchanged.equals(EngineSetup.adspLibraryPath(nativeLibraryDir, false, filesNpu)),
+                "NPU off keeps nativeLibraryDir + vendor");
+        check(unchanged.equals(EngineSetup.adspLibraryPath(nativeLibraryDir, true, natLib)),
+                "packaged skeleton keeps nativeLibraryDir + vendor");
+        check(unchanged.equals(EngineSetup.adspLibraryPath(nativeLibraryDir, true, null)),
+                "null npuDir keeps nativeLibraryDir + vendor");
+        String imported = EngineSetup.adspLibraryPath(nativeLibraryDir, true, filesNpu);
+        String skel = filesNpu.getAbsolutePath();
+        check(imported.startsWith(skel), "imported skeleton leads ADSP_LIBRARY_PATH: " + imported);
+        check(imported.contains(nativeLibraryDir), "imported path keeps nativeLibraryDir: " + imported);
+        check(imported.contains("/vendor/lib/rfsa/dsp/sdk") && imported.contains("/vendor/lib/rfsa/adsp"),
+                "imported path keeps both vendor paths: " + imported);
+        check(imported.indexOf(skel) < imported.indexOf(nativeLibraryDir),
+                "filesDir/npu precedes nativeLibraryDir: " + imported);
     }
 }

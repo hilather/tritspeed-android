@@ -31,6 +31,8 @@ pub const TfStats = extern struct {
     /// Prompt reading progress for the app's long-document wait line (appended; older apps ignore them).
     prompt_tokens_done: u32 = 0,
     prompt_tokens_total: u32 = 0,
+    /// Actual prompt-reading backend active on the loaded engine: 1 = Hexagon NPU, 0 = Vulkan GPU.
+    prefill_npu: u32 = 0,
 };
 
 /// Thread-safe stats snapshot for `tf_vk_chat_stats`, polled about once a second while the engine decodes.

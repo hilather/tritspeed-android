@@ -68,5 +68,12 @@ sh "$ROOT/engine/vulkan_m1/build_android_lib.sh"
 "$TOOL/bin/llvm-strip" --strip-debug -o "$JNI/libtensorfold_chat.so" "$VK_OUT_DIR/libtensorfold_chat.so"
 rm -f "$JNI/libtensorfold_engine.so"
 
+# Optional local NPU skeleton build: runs automatically only when the user has a local Hexagon SDK.
+if [ -n "${HEXAGON_SDK_ROOT:-}" ] && [ -d "$HEXAGON_SDK_ROOT" ]; then
+  sh "$ROOT/scripts/build-hmx-skel.sh"
+else
+  rm -f "$JNI/libhmx_prefill_skel.so"
+fi
+
 echo "Native libraries ready in $JNI:"
-ls -lh "$JNI/libtensorfold_vulkan.so" "$JNI/libtensorfold_chat.so"
+ls -lh "$JNI"/lib*.so

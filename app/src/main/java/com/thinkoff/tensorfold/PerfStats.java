@@ -10,7 +10,7 @@ final class PerfStats {
     private PerfStats() {}
 
     static final class Snapshot {
-        static final Snapshot EMPTY = new Snapshot(0, 0, 0, 0, 0, 0, 0, 0, 0f, 0f, 0f, 0, 0, 0, 0);
+        static final Snapshot EMPTY = new Snapshot(0, 0, 0, 0, 0, 0, 0, 0, 0f, 0f, 0f, 0, 0, 0, 0, false);
 
         final int generated;
         final int decodeMs;
@@ -27,6 +27,7 @@ final class PerfStats {
         final int cacheSlots;
         final int promptTokensDone;
         final int promptTokensTotal;
+        final boolean prefillNpu;
 
         Snapshot(int generated, int decodeMs, int prefillTokens, int prefillMs,
                  int mtpAccepted, int mtpDrafted, long cacheHits, long cacheMisses,
@@ -34,13 +35,23 @@ final class PerfStats {
                  int pinnedSlots, int cacheSlots) {
             this(generated, decodeMs, prefillTokens, prefillMs, mtpAccepted, mtpDrafted,
                     cacheHits, cacheMisses, first256Tps, last256Tps, paceTps,
-                    pinnedSlots, cacheSlots, 0, 0);
+                    pinnedSlots, cacheSlots, 0, 0, false);
         }
 
         Snapshot(int generated, int decodeMs, int prefillTokens, int prefillMs,
                  int mtpAccepted, int mtpDrafted, long cacheHits, long cacheMisses,
                  float first256Tps, float last256Tps, float paceTps,
                  int pinnedSlots, int cacheSlots, int promptTokensDone, int promptTokensTotal) {
+            this(generated, decodeMs, prefillTokens, prefillMs, mtpAccepted, mtpDrafted,
+                    cacheHits, cacheMisses, first256Tps, last256Tps, paceTps,
+                    pinnedSlots, cacheSlots, promptTokensDone, promptTokensTotal, false);
+        }
+
+        Snapshot(int generated, int decodeMs, int prefillTokens, int prefillMs,
+                 int mtpAccepted, int mtpDrafted, long cacheHits, long cacheMisses,
+                 float first256Tps, float last256Tps, float paceTps,
+                 int pinnedSlots, int cacheSlots, int promptTokensDone, int promptTokensTotal,
+                 boolean prefillNpu) {
             this.generated = generated;
             this.decodeMs = decodeMs;
             this.prefillTokens = prefillTokens;
@@ -56,17 +67,19 @@ final class PerfStats {
             this.cacheSlots = cacheSlots;
             this.promptTokensDone = Math.max(0, promptTokensDone);
             this.promptTokensTotal = Math.max(0, promptTokensTotal);
+            this.prefillNpu = prefillNpu;
         }
 
         static Snapshot fromRaw(long[] v) {
             if (v == null || v.length < 13) return EMPTY;
             int pDone = v.length >= 15 ? (int) v[13] : 0;
             int pTotal = v.length >= 15 ? (int) v[14] : 0;
+            boolean pNpu = v.length >= 16 && v[15] != 0;
             return new Snapshot(
                     (int) v[0], (int) v[1], (int) v[2], (int) v[3],
                     (int) v[4], (int) v[5], v[6], v[7],
                     v[8] / 1000.0f, v[9] / 1000.0f, v[10] / 1000.0f,
-                    (int) v[11], (int) v[12], pDone, pTotal);
+                    (int) v[11], (int) v[12], pDone, pTotal, pNpu);
         }
 
         double decodeTps() {
@@ -131,7 +144,7 @@ final class PerfStats {
 
         double pfTps = s.prefillTps();
         if (pfTps > 0.0) {
-            appendPart(sb, String.format(Locale.US, "prompt %.0f tok/s", pfTps));
+            appendPart(sb, String.format(Locale.US, "prompt %.0f tok/s (%s)", pfTps, s.prefillNpu ? "NPU" : "GPU"));
         }
 
         StringBuilder therm = new StringBuilder();
@@ -156,8 +169,9 @@ final class PerfStats {
         if (s == null) s = Snapshot.EMPTY;
         StringBuilder sb = new StringBuilder();
         sb.append(String.format(Locale.US,
-                "last_reply: generated=%d decode_ms=%d decode_tps=%.2f prefill_tokens=%d prefill_ms=%d prefill_tps=%.2f",
-                s.generated, s.decodeMs, s.decodeTps(), s.prefillTokens, s.prefillMs, s.prefillTps()));
+                "last_reply: generated=%d decode_ms=%d decode_tps=%.2f prefill_tokens=%d prefill_ms=%d prefill_tps=%.2f prefill_dev=%s",
+                s.generated, s.decodeMs, s.decodeTps(), s.prefillTokens, s.prefillMs, s.prefillTps(),
+                s.prefillNpu ? "npu" : "gpu"));
         sb.append(String.format(Locale.US,
                 " draft=%d/%d cache_hits=%d cache_misses=%d pinned=%d/%d pace_tps=%.2f",
                 s.mtpAccepted, s.mtpDrafted, s.cacheHits, s.cacheMisses, s.pinnedSlots, s.cacheSlots, s.paceTps));

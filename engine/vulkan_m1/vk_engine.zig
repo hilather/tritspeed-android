@@ -3754,7 +3754,7 @@ pub const VkQwen4Engine = struct {
 
         const ck_tok_pre = envPrefillChunk();
         const req_hmx_prefill: bool = envHmxPrefill();
-        const want_hmx_prefill: bool = (ck_tok_pre > 0 and q4_mode and req_hmx_prefill and c.tf_hmx_init() == 0);
+        var want_hmx_prefill: bool = (ck_tok_pre > 0 and q4_mode and req_hmx_prefill and c.tf_hmx_init() == 0);
 
         const b_h = try VkBuf.alloc(vk, m4_mult * W * 2);
         const b_normed = try VkBuf.alloc(vk, m4_mult * W * 2);
@@ -3950,8 +3950,9 @@ pub const VkQwen4Engine = struct {
                     ls.s_gdn_proj = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wproj.w.id, wproj.s.id, wproj.b.id, b_gdn_in.id }, 5);
                     if (want_hmx_prefill) {
                         const row_b: usize = @as(usize, D) / 2;
+                        const gpr: usize = @as(usize, D) / 64;
                         ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr, wproj.s.asU16().ptr, wproj.b.asU16().ptr, CH, D);
-                        ls.hmx_z = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr + @as(usize, CH) * row_b, wproj.s.asU16().ptr + CH, wproj.b.asU16().ptr + CH, VW, D);
+                        ls.hmx_z = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr + @as(usize, CH) * row_b, wproj.s.asU16().ptr + @as(usize, CH) * gpr, wproj.b.asU16().ptr + @as(usize, CH) * gpr, VW, D);
                         // Tiny b/a projections (VH=32/48, ~32-48 KB each) needed separately for HMX prefill's GPU a/b pass.
                         const wb = try loadDenseChunked(vk, &r, names[2], VH, D, load_scratch, q4_mode);
                         const wa = try loadDenseChunked(vk, &r, names[3], VH, D, load_scratch, q4_mode);
@@ -4030,9 +4031,10 @@ pub const VkQwen4Engine = struct {
                     ls.s_qsa_qkv = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wqkv.w.id, wqkv.s.id, wqkv.b.id, b_qsa_in.id }, 5);
                     if (want_hmx_prefill) {
                         const row_b: usize = @as(usize, D) / 2;
+                        const gpr: usize = @as(usize, D) / 64;
                         ls.hmx_q = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr, wqkv.s.asU16().ptr, wqkv.b.asU16().ptr, nq2, D);
-                        ls.hmx_k = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr + @as(usize, nq2) * row_b, wqkv.s.asU16().ptr + nq2, wqkv.b.asU16().ptr + nq2, nkv, D);
-                        ls.hmx_v = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr + @as(usize, nq2 + nkv) * row_b, wqkv.s.asU16().ptr + nq2 + nkv, wqkv.b.asU16().ptr + nq2 + nkv, nkv, D);
+                        ls.hmx_k = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr + @as(usize, nq2) * row_b, wqkv.s.asU16().ptr + @as(usize, nq2) * gpr, wqkv.b.asU16().ptr + @as(usize, nq2) * gpr, nkv, D);
+                        ls.hmx_v = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr + @as(usize, nq2 + nkv) * row_b, wqkv.s.asU16().ptr + @as(usize, nq2 + nkv) * gpr, wqkv.b.asU16().ptr + @as(usize, nq2 + nkv) * gpr, nkv, D);
                     }
                 } else {
                     const wq = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{L}), NQ * 2 * HD, D, load_scratch, q4_mode);
@@ -4126,6 +4128,39 @@ pub const VkQwen4Engine = struct {
                 ls.s_sh_gua_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_SHARED_GUA, &[_]i32{ b_mixed.id, sg.w.id, sg.s.id, sg.b.id, su.w.id, su.s.id, su.b.id, b_sh_act.id }, &o_sg, &r_sg, 8);
             }
             layers[L] = ls;
+        }
+        if (want_hmx_prefill) {
+            var hmx_ok = true;
+            for (0..mc.layers) |L| {
+                const l = layers[L];
+                const ok = if (l.is_linear)
+                    (l.hmx_qkv != null and l.hmx_z != null and l.hmx_wout != null)
+                else
+                    (l.hmx_q != null and l.hmx_k != null and l.hmx_v != null and l.hmx_wout != null);
+                if (!ok) {
+                    hmx_ok = false;
+                    break;
+                }
+            }
+            if (!hmx_ok) {
+                std.debug.print("VK_HMX: weight pack failed (ION OOM or unsupported shape); falling back to GPU\n", .{});
+                for (0..mc.layers) |L| {
+                    c.tf_hmx_free_weight(layers[L].hmx_qkv);
+                    c.tf_hmx_free_weight(layers[L].hmx_z);
+                    c.tf_hmx_free_weight(layers[L].hmx_wout);
+                    c.tf_hmx_free_weight(layers[L].hmx_q);
+                    c.tf_hmx_free_weight(layers[L].hmx_k);
+                    c.tf_hmx_free_weight(layers[L].hmx_v);
+                    layers[L].hmx_qkv = null;
+                    layers[L].hmx_z = null;
+                    layers[L].hmx_wout = null;
+                    layers[L].hmx_q = null;
+                    layers[L].hmx_k = null;
+                    layers[L].hmx_v = null;
+                }
+                c.tf_hmx_shutdown();
+                want_hmx_prefill = false;
+            }
         }
         for (0..mc.layers - 1) |L| {
             layers[L].s_pf_router_logits = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_ROUTER_LOGITS_M2 else c.VK_PIPE_ROUTER_LOGITS, &[_]i32{ b_mixed.id, wr_ids[L + 1], wg_ids[L + 1], b_pf_logs.id }, 4);
