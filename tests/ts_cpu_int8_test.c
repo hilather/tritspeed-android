@@ -118,6 +118,15 @@ static int test_bit_exact_all_grains_and_layouts(void) {
         ts_cpu_int8_pack_2bit(rec_mem, 2u * MI, D, planes, gu_2b);
         ts_cpu_int8_pack_2bit(rec_mem + gu_b, D, MI, planes, dn_2b);
 
+        size_t g_sm_b = ts_cpu_int8_ptq3_sm_bytes(MI, D, planes);
+        size_t d_sm_b = ts_cpu_int8_ptq3_sm_bytes(D, MI, planes);
+        uint8_t *gu_sm = (uint8_t *)malloc(2u * g_sm_b);
+        uint8_t *dn_sm = (uint8_t *)malloc(d_sm_b);
+        size_t raw_gu_half = (size_t)MI * (D / 128u) * 28u * planes;
+        ts_cpu_int8_pack_ptq3_sm(rec_mem, MI, D, planes, gu_sm);
+        ts_cpu_int8_pack_ptq3_sm(rec_mem + raw_gu_half, MI, D, planes, gu_sm + g_sm_b);
+        ts_cpu_int8_pack_ptq3_sm(rec_mem + gu_b, D, MI, planes, dn_sm);
+
         TsExpertRecord rec = {
             .gate_up = rec_mem, .down = rec_mem + gu_b,
             .d_model = D, .d_ff = MI,
@@ -130,33 +139,39 @@ static int test_bit_exact_all_grains_and_layouts(void) {
             TS_INT8_GRAIN_PER_TOKEN, TS_INT8_GRAIN_PER_128,
             TS_INT8_GRAIN_PER_32, TS_INT8_GRAIN_PER_EXPERT_CALL
         };
-        const TsCpuInt8Layout layouts[4] = {
-            TS_CPU_LAYOUT_DIRECT, TS_CPU_LAYOUT_2BIT, TS_CPU_LAYOUT_LUT243, TS_CPU_LAYOUT_ZERO_SKIP
+        const TsCpuInt8Layout layouts[5] = {
+            TS_CPU_LAYOUT_DIRECT, TS_CPU_LAYOUT_2BIT, TS_CPU_LAYOUT_LUT243,
+            TS_CPU_LAYOUT_ZERO_SKIP, TS_CPU_LAYOUT_TBL16
         };
 
-        for (uint32_t M = 1u; M <= 2u; ++M) {
-            for (int gi = 0; gi < 4; ++gi) {
-                float y_ref[2 * 256];
-                if (int8_expert_ref_batch(x_bf16, M, D, &rec, grains[gi], y_ref, D, NULL) != 0) return 1;
+        for (int opt_mode = 0; opt_mode <= 1; ++opt_mode) {
+            ts_cpu_int8_set_opt(ctx, opt_mode);
+            for (uint32_t M = 1u; M <= 2u; ++M) {
+                for (int gi = 0; gi < 4; ++gi) {
+                    float y_ref[2 * 256];
+                    if (int8_expert_ref_batch(x_bf16, M, D, &rec, grains[gi], y_ref, D, NULL) != 0) return 1;
 
-                for (int li = 0; li < 4; ++li) {
-                    float y_cpu[2 * 256];
-                    TsCpuInt8Prof prof = {0};
-                    if (ts_cpu_int8_run_expert_f32(
-                            ctx, x_bf16, M, D, &rec, grains[gi], layouts[li],
-                            (layouts[li] == TS_CPU_LAYOUT_2BIT) ? gu_2b : NULL,
-                            (layouts[li] == TS_CPU_LAYOUT_2BIT) ? dn_2b : NULL,
-                            y_cpu, D, &prof) != 0) return 1;
+                    for (int li = 0; li < 5; ++li) {
+                        float y_cpu[2 * 256];
+                        TsCpuInt8Prof prof = {0};
+                        const uint8_t *pgu = (layouts[li] == TS_CPU_LAYOUT_2BIT) ? gu_2b
+                                           : (layouts[li] == TS_CPU_LAYOUT_TBL16) ? gu_sm : NULL;
+                        const uint8_t *pdn = (layouts[li] == TS_CPU_LAYOUT_2BIT) ? dn_2b
+                                           : (layouts[li] == TS_CPU_LAYOUT_TBL16) ? dn_sm : NULL;
+                        if (ts_cpu_int8_run_expert_f32(
+                                ctx, x_bf16, M, D, &rec, grains[gi], layouts[li],
+                                pgu, pdn, y_cpu, D, &prof) != 0) return 1;
 
-                    if (memcmp(y_ref, y_cpu, (size_t)M * D * sizeof(float)) != 0) {
-                        for (uint32_t i = 0; i < M * D; ++i) {
-                            uint32_t a, b;
-                            memcpy(&a, &y_ref[i], 4);
-                            memcpy(&b, &y_cpu[i], 4);
-                            if (a != b) {
-                                fprintf(stderr, "FAIL bit-exact mismatch planes=%u M=%u grain=%s layout=%s idx=%u ref=%08x cpu=%08x\n",
-                                        planes, M, ts_int8_grain_name(grains[gi]), ts_cpu_int8_layout_name(layouts[li]), i, a, b);
-                                return 1;
+                        if (memcmp(y_ref, y_cpu, (size_t)M * D * sizeof(float)) != 0) {
+                            for (uint32_t i = 0; i < M * D; ++i) {
+                                uint32_t a, b;
+                                memcpy(&a, &y_ref[i], 4);
+                                memcpy(&b, &y_cpu[i], 4);
+                                if (a != b) {
+                                    fprintf(stderr, "FAIL bit-exact mismatch opt=%d planes=%u M=%u grain=%s layout=%s idx=%u ref=%08x cpu=%08x\n",
+                                            opt_mode, planes, M, ts_int8_grain_name(grains[gi]), ts_cpu_int8_layout_name(layouts[li]), i, a, b);
+                                    return 1;
+                                }
                             }
                         }
                     }
@@ -164,39 +179,46 @@ static int test_bit_exact_all_grains_and_layouts(void) {
             }
         }
 
-        /* Test step_jobs slot placement (job0: tok0 only; job1: tok1 only; job2: shared tok0+tok1) */
+        /* Test step_jobs slot placement (both opt=0 row-parallel and opt=1 expert-per-core!) */
         const uint32_t topk = 8u;
         uint16_t ys_bf16[2 * 8 * 256];
-        TsCpuExpertJob jobs[3] = {
+        TsCpuExpertJob jobs[4] = {
             { .record = rec_mem, .planes = planes, .slot_t0 = 1u, .slot_t1 = 0xffffffffu },
             { .record = rec_mem, .planes = planes, .slot_t0 = 0xffffffffu, .slot_t1 = 3u },
-            { .record = rec_mem, .planes = planes, .slot_t0 = 5u, .slot_t1 = 6u }
+            { .record = rec_mem, .planes = planes, .slot_t0 = 5u, .slot_t1 = 6u },
+            { .record = rec_mem, .planes = planes, .slot_t0 = 7u, .slot_t1 = 0u }
         };
-        const TsCpuInt8Layout step_layouts[2] = { TS_CPU_LAYOUT_DIRECT, TS_CPU_LAYOUT_ZERO_SKIP };
-        for (int sli = 0; sli < 2; ++sli) {
-            for (int gi = 0; gi < 4; ++gi) {
-                memset(ys_bf16, 0xA5, sizeof(ys_bf16));
-                TsCpuInt8Prof prof = {0};
-                if (ts_cpu_int8_run_step_jobs(ctx, x_bf16, 2u, D, MI, topk, 128u, 128u, signs_in, signs_mid,
-                                              grains[gi], step_layouts[sli], jobs, 3u, ys_bf16, &prof) != 0) return 1;
-                float y0[256], y1[256], y01[2 * 256];
-                if (int8_expert_ref_batch(x_bf16, 1u, D, &rec, grains[gi], y0, D, NULL) != 0) return 1;
-                if (int8_expert_ref_batch(x_bf16 + D, 1u, D, &rec, grains[gi], y1, D, NULL) != 0) return 1;
-                if (int8_expert_ref_batch(x_bf16, 2u, D, &rec, grains[gi], y01, D, NULL) != 0) return 1;
-                for (uint32_t c = 0; c < D; ++c) {
-                    if (ys_bf16[1u * D + c] != ts_f32_to_bf16_rne(y0[c])) return 1;
-                    if (ys_bf16[(topk + 3u) * D + c] != ts_f32_to_bf16_rne(y1[c])) return 1;
-                    if (ys_bf16[5u * D + c] != ts_f32_to_bf16_rne(y01[c])) return 1;
-                    if (ys_bf16[(topk + 6u) * D + c] != ts_f32_to_bf16_rne(y01[D + c])) return 1;
+        const TsCpuInt8Layout step_layouts[3] = { TS_CPU_LAYOUT_DIRECT, TS_CPU_LAYOUT_ZERO_SKIP, TS_CPU_LAYOUT_TBL16 };
+        for (int opt_mode = 0; opt_mode <= 1; ++opt_mode) {
+            ts_cpu_int8_set_opt(ctx, opt_mode);
+            for (int sli = 0; sli < 3; ++sli) {
+                for (int gi = 0; gi < 4; ++gi) {
+                    memset(ys_bf16, 0xA5, sizeof(ys_bf16));
+                    TsCpuInt8Prof prof = {0};
+                    if (ts_cpu_int8_run_step_jobs(ctx, x_bf16, 2u, D, MI, topk, 128u, 128u, signs_in, signs_mid,
+                                                  grains[gi], step_layouts[sli], jobs, 4u, ys_bf16, &prof) != 0) return 1;
+                    float y0[256], y1[256], y01[2 * 256];
+                    if (int8_expert_ref_batch(x_bf16, 1u, D, &rec, grains[gi], y0, D, NULL) != 0) return 1;
+                    if (int8_expert_ref_batch(x_bf16 + D, 1u, D, &rec, grains[gi], y1, D, NULL) != 0) return 1;
+                    if (int8_expert_ref_batch(x_bf16, 2u, D, &rec, grains[gi], y01, D, NULL) != 0) return 1;
+                    for (uint32_t c = 0; c < D; ++c) {
+                        if (ys_bf16[1u * D + c] != ts_f32_to_bf16_rne(y0[c])) return 1;
+                        if (ys_bf16[(topk + 3u) * D + c] != ts_f32_to_bf16_rne(y1[c])) return 1;
+                        if (ys_bf16[5u * D + c] != ts_f32_to_bf16_rne(y01[c])) return 1;
+                        if (ys_bf16[(topk + 6u) * D + c] != ts_f32_to_bf16_rne(y01[D + c])) return 1;
+                        if (ys_bf16[7u * D + c] != ts_f32_to_bf16_rne(y01[c])) return 1;
+                        if (ys_bf16[(topk + 0u) * D + c] != ts_f32_to_bf16_rne(y01[D + c])) return 1;
+                    }
                 }
             }
         }
 
-        free(rec_mem); free(gu_2b); free(dn_2b);
+        free(rec_mem); free(gu_2b); free(dn_2b); free(gu_sm); free(dn_sm);
     }
 
     ts_cpu_int8_destroy(ctx);
-    printf("PASS test_bit_exact_all_grains_and_layouts (0 ULP across all 4 grains x 4 layouts x M=1,2 x 1p,2p)\n");
+    printf("PASS test_bit_exact_all_grains_and_layouts (0 ULP across opt=0,1 x 4 grains x 5 layouts [incl tbl16/ptq3_sm] x M=1,2 x 1p,2p, i8mm=%d)\n",
+           ts_cpu_int8_has_i8mm());
     return 0;
 }
 
@@ -206,6 +228,8 @@ static void print_sizing_and_bench(void) {
     size_t p2_raw = ts_cpu_int8_layout_bytes(D, MI, 2u, TS_CPU_LAYOUT_DIRECT);
     size_t p1_2b  = ts_cpu_int8_layout_bytes(D, MI, 1u, TS_CPU_LAYOUT_2BIT);
     size_t p2_2b  = ts_cpu_int8_layout_bytes(D, MI, 2u, TS_CPU_LAYOUT_2BIT);
+    size_t p1_sm  = ts_cpu_int8_layout_bytes(D, MI, 1u, TS_CPU_LAYOUT_TBL16);
+    size_t p2_sm  = ts_cpu_int8_layout_bytes(D, MI, 2u, TS_CPU_LAYOUT_TBL16);
     size_t p1_i8  = ts_cpu_int8_layout_bytes(D, MI, 1u, TS_CPU_LAYOUT_INT8_REF);
     size_t p2_i8  = ts_cpu_int8_layout_bytes(D, MI, 2u, TS_CPU_LAYOUT_INT8_REF);
     printf("Expert layout sizing (D=%u, MI=%u, 3,145,728 weights/expert):\n", D, MI);
@@ -213,6 +237,8 @@ static void print_sizing_and_bench(void) {
            p1_raw, (double)p1_raw / (1024.0 * 1024.0), p2_raw, (double)p2_raw / (1024.0 * 1024.0));
     printf("  2bit packed planes     : ptq1_0=%zu B (%.2f MiB) | ptq2_0=%zu B (%.2f MiB, %.2fx)\n",
            p1_2b, (double)p1_2b / (1024.0 * 1024.0), p2_2b, (double)p2_2b / (1024.0 * 1024.0), (double)p2_2b / (double)p2_raw);
+    printf("  tbl16/ptq3_sm (16-row) : ptq1_0=%zu B (%.2f MiB) | ptq2_0=%zu B (%.2f MiB, %.2fx; 5-bit wire=1.07x)\n",
+           p1_sm, (double)p1_sm / (1024.0 * 1024.0), p2_sm, (double)p2_sm / (1024.0 * 1024.0), (double)p2_sm / (double)p2_raw);
     printf("  int8 unpacked (ref)    : ptq1_0=%zu B (%.2f MiB) | ptq2_0=%zu B (%.2f MiB, %.2fx)\n",
            p1_i8, (double)p1_i8 / (1024.0 * 1024.0), p2_i8, (double)p2_i8 / (1024.0 * 1024.0), (double)p2_i8 / (double)p2_raw);
 

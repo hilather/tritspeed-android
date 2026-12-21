@@ -149,6 +149,8 @@ const c = struct {
     pub extern "c" fn ts_cpu_int8_layout_bytes(d_model: u32, d_ff: u32, planes: u32, layout: u32) usize;
     pub extern "c" fn ts_cpu_int8_create(n_threads: u32, d_model: u32, d_ff: u32) ?*anyopaque;
     pub extern "c" fn ts_cpu_int8_destroy(ctx: ?*anyopaque) void;
+    pub extern "c" fn ts_cpu_int8_get_opt(ctx: ?*const anyopaque) c_int;
+    pub extern "c" fn ts_cpu_int8_has_i8mm() c_int;
     pub extern "c" fn ts_cpu_int8_run_step_jobs(
         ctx: *anyopaque,
         x_bf16: [*]const u16,
@@ -4905,12 +4907,14 @@ pub const VkQwen4Engine = struct {
                     eng.cpu_int8_layout = layout;
                     eng.cpu_int8_k = cpu_k;
                     eng.cpu_int8_ctx = cctx;
-                    std.debug.print("VK_CPU_INT8_EXPERTS mode={d} grain={s} layout={s} k={d} threads={d} p2_bytes={d} p1_bytes={d}\n", .{
+                    std.debug.print("VK_CPU_INT8_EXPERTS mode={d} grain={s} layout={s} k={d} threads={d} opt={d} i8mm={d} p2_bytes={d} p1_bytes={d}\n", .{
                         cpu_int8_mode,
                         std.mem.span(c.ts_int8_grain_name(grain)),
                         std.mem.span(c.ts_cpu_int8_layout_name(layout)),
                         cpu_k,
                         cpu_th,
+                        c.ts_cpu_int8_get_opt(cctx),
+                        c.ts_cpu_int8_has_i8mm(),
                         c.ts_cpu_int8_layout_bytes(D, MI, 2, layout),
                         c.ts_cpu_int8_layout_bytes(D, MI, 1, layout),
                     });
