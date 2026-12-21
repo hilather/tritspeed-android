@@ -90,6 +90,11 @@ void tf_vk_l0_close(void *ctx);
 /* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT storage buffer. Returns handle >= 0 or -1. */
 int32_t tf_vk_l0_alloc(void *ctx, size_t bytes, void **out_mapped);
 
+/* Import an externally allocated DMA-BUF (e.g. Qualcomm rpcmem ION buffer) as a Vulkan storage buffer
+ * for zero-copy sharing with Hexagon CDSP. Duplicates dmabuf_fd internally; caller keeps ownership of
+ * dmabuf_fd and mapped_ptr. Returns handle >= 0 or -1 if DMA-BUF import is unavailable/fails. */
+int32_t tf_vk_l0_alloc_dmabuf(void *ctx, size_t bytes, int dmabuf_fd, void *mapped_ptr);
+
 /* Allocate and write a descriptor set once at init. Returns set_id >= 0 or -1. */
 int32_t tf_vk_l0_make_set(void *ctx, uint32_t pipe_id, const int32_t *buf_ids, uint32_t count);
 int32_t tf_vk_l0_make_set_ranged(void *ctx, uint32_t pipe_id, const int32_t *buf_ids,
