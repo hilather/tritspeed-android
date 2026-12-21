@@ -180,6 +180,66 @@ export fn tf_vk_chat_stop() void {
     stopped.store(true, .release);
 }
 
+/// Pause between reading chunks in ms (0 = none); the app's Cool mode sets it. Takes effect at the next chunk.
+var read_pace_ms = std.atomic.Value(u32).init(0);
+export fn tf_vk_chat_set_read_pace(ms: u32) void {
+    read_pace_ms.store(@min(ms, 10_000), .release);
+}
+
+/// Remembered documents. The fingerprint of the engine settings the current state was made with (model folder,
+/// window, expert bits and pack, top-k): a saved state only loads into an engine with the same fingerprint.
+var state_sig: u64 = 0;
+/// A state file asked for while no engine was loaded; applied at the start of the next reply, before prefix reuse.
+var pending_state: ?[:0]u8 = null;
+
+fn stateSig(model: []const u8, max_ctx: u32, exp_bits: u32, tk: u32, norm_k: u32, load_sig: u64, mtp_allowed: bool) u64 {
+    var h = std.hash.Wyhash.init(0x5747_e5a1);
+    h.update(model);
+    const vals = [_]u64{ max_ctx, exp_bits, tk, norm_k, load_sig, @intFromBool(mtp_allowed), engine_mod.VkQwen4Engine.STATE_VERSION };
+    h.update(std.mem.asBytes(&vals));
+    return h.final();
+}
+
+/// Saves the loaded engine's reading state to `path`. Returns bytes written, or a negative error:
+/// -1 no engine or nothing read yet, -2 bad path, -3 write failed.
+export fn tf_vk_state_save(path_c: ?[*:0]const u8) i64 {
+    const p = path_c orelse return -2;
+    _ = std.c.pthread_mutex_lock(&engine_mu);
+    defer _ = std.c.pthread_mutex_unlock(&engine_mu);
+    const eng = cached_engine orelse return -1;
+    if (state_sig == 0) return -1;
+    const n = eng.saveState(std.heap.c_allocator, std.mem.span(p), state_sig) catch |err| {
+        std.debug.print("VK_STATE_SAVE_ERROR {s}\n", .{@errorName(err)});
+        return if (err == error.NothingToSave) -1 else -3;
+    };
+    std.debug.print("VK_STATE_SAVED tokens={d} bytes={d}\n", .{ eng.stepped_len, n });
+    return @intCast(n);
+}
+
+/// Loads a reading state saved by tf_vk_state_save. Returns its token count, or a negative error: -1 not a state
+/// file or unreadable, -2 bad path, -3 made with other settings or corrupt (the engine then reads normally).
+/// With no engine loaded yet it checks the header and applies the file at the start of the next reply.
+export fn tf_vk_state_load(path_c: ?[*:0]const u8) i64 {
+    const p = path_c orelse return -2;
+    const path = std.mem.span(p);
+    _ = std.c.pthread_mutex_lock(&engine_mu);
+    defer _ = std.c.pthread_mutex_unlock(&engine_mu);
+    if (cached_engine) |eng| {
+        if (state_sig != 0) {
+            const n = eng.loadState(std.heap.c_allocator, path, state_sig) catch |err| {
+                std.debug.print("VK_STATE_LOAD_ERROR {s}\n", .{@errorName(err)});
+                return if (err == error.StateOpenFailed or err == error.StateFormat) -1 else -3;
+            };
+            std.debug.print("VK_STATE_LOADED tokens={d}\n", .{n});
+            return n;
+        }
+    }
+    const n = engine_mod.VkQwen4Engine.peekState(path) catch return -1;
+    if (pending_state) |old| std.heap.c_allocator.free(old);
+    pending_state = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch return -1;
+    return n;
+}
+
 export fn tf_vk_chat_set_pace(tps: f32) void {
     perf.setGlobalPace(tps);
 }
@@ -222,8 +282,8 @@ fn publishPromptProgress(done: usize) void {
 export fn tf_vk_caps(model: ?[*:0]const u8, out: ?[*]u8, cap: usize) c_int {
     _ = model;
     const dst = out orelse return -1;
-    var buf: [256]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, KV_BYTES_PER_TOKEN }) catch return -1;
+    var buf: [384]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"state_save\":true,\"read_pace\":true,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, KV_BYTES_PER_TOKEN }) catch return -1;
     if (s.len + 1 > cap) return -1;
     @memcpy(dst[0..s.len], s);
     dst[s.len] = 0;
@@ -398,6 +458,25 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         cached_load_sig = want_load_sig;
         break :blk created;
     };
+    {
+        const tk_now = perf.resolveTopK(@intCast(eng.mc.top_k), eng.NE, getenvSlice("TF_VK_TOPK"), getenvSlice("TF_VK_TOPK_NORM_K"), getenvSlice("TRITSPEED_TOPK_NORM_K"));
+        const sig_now = stateSig(model, want_max_ctx, want_exp_bits, tk_now.tk, tk_now.norm_k, want_load_sig, want_mtp_allowed);
+        if (sig_now != state_sig) {
+            // Different settings than the state in memory was made with: never let a stale prefix be reused.
+            if (state_sig != 0) {
+                eng.stepped_len = 0;
+                eng.reset();
+            }
+            state_sig = sig_now;
+        }
+        if (pending_state) |ps| {
+            pending_state = null;
+            defer std.heap.c_allocator.free(ps);
+            if (eng.loadState(a, ps, state_sig)) |n| {
+                std.debug.print("VK_STATE_LOADED tokens={d} (deferred)\n", .{n});
+            } else |err| std.debug.print("VK_STATE_LOAD_ERROR {s} (deferred)\n", .{@errorName(err)});
+        }
+    }
     const t_loaded = nowNs();
     const hits0 = eng.ec.hits;
     const misses0 = eng.ec.misses;
@@ -528,6 +607,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             const n = @min(chunk_max, body_end - ck_i);
             try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
             ck_i += n;
+            const pace = read_pace_ms.load(.acquire);
+            if (pace > 0 and ck_i < body_end) {
+                var waited: u32 = 0;
+                while (waited < pace and !stopped.load(.acquire)) : (waited += 50) {
+                    perf.posixSleepNs({}, @as(u64, @min(50, pace - waited)) * 1_000_000);
+                }
+            }
             // Prompt progress for the app's "Reading the file: X of N tokens" line, once per chunk.
             publishPromptProgress(ck_i);
         }
