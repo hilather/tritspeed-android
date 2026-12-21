@@ -273,7 +273,10 @@ static int g_hmx_i8_init = 0;
 static int g_hmx_i8_zc = 0;
 static int g_hmx_i8_try_dsp = 0;
 static int g_hmx_i8_dsp_force_hvx = 0;
+static int g_hmx_i8_fused = 0;
+static int g_hmx_i8_verify = 0;
 static int g_hmx_i8_dsp_fallback_logged = 0;
+static int g_hmx_i8_fused_fallback_logged = 0;
 static uint32_t g_hmx_i8_d = 0;
 static uint32_t g_hmx_i8_mi = 0;
 static uint8_t *g_stage_rec[2] = { NULL, NULL };
@@ -283,13 +286,24 @@ static uint32_t g_stage_toggle = 0;
 static uint16_t *g_gather_x = NULL;
 static float *g_gather_y = NULL;
 static uint32_t g_gather_cap_m = 0;
-/* Reusable ION buffers for DSP RPC method 3 (A_i8, A_sc, C_f32) */
+/* Reusable ION buffers for DSP RPC method 5 & method 6 (zero per-expert malloc/free!) */
 static int8_t *g_dsp_a_i8 = NULL;
 static int g_dsp_a_i8_rpc = 0;
 static float *g_dsp_a_sc = NULL;
 static int g_dsp_a_sc_rpc = 0;
 static float *g_dsp_c_f32 = NULL;
 static int g_dsp_c_f32_rpc = 0;
+static uint16_t *g_dsp_x_bf16 = NULL;
+static int g_dsp_x_bf16_rpc = 0;
+static uint16_t *g_dsp_y_bf16 = NULL;
+static int g_dsp_y_bf16_rpc = 0;
+static int8_t *g_dsp_signs_in = NULL;
+static int g_dsp_signs_in_rpc = 0;
+static int8_t *g_dsp_signs_mid = NULL;
+static int g_dsp_signs_mid_rpc = 0;
+static float *g_host_xr = NULL;
+static float *g_host_h = NULL;
+static float *g_host_hr = NULL;
 static uint32_t g_dsp_cap_m = 0;
 
 static int ensure_dsp_io_bufs(uint32_t M, uint32_t D, uint32_t MI) {
@@ -297,15 +311,27 @@ static int ensure_dsp_io_bufs(uint32_t M, uint32_t D, uint32_t MI) {
     if (g_dsp_a_i8) { tf_hmx_free_staging(g_dsp_a_i8, g_dsp_a_i8_rpc); g_dsp_a_i8 = NULL; }
     if (g_dsp_a_sc) { tf_hmx_free_staging(g_dsp_a_sc, g_dsp_a_sc_rpc); g_dsp_a_sc = NULL; }
     if (g_dsp_c_f32) { tf_hmx_free_staging(g_dsp_c_f32, g_dsp_c_f32_rpc); g_dsp_c_f32 = NULL; }
+    if (g_dsp_x_bf16) { tf_hmx_free_staging(g_dsp_x_bf16, g_dsp_x_bf16_rpc); g_dsp_x_bf16 = NULL; }
+    if (g_dsp_y_bf16) { tf_hmx_free_staging(g_dsp_y_bf16, g_dsp_y_bf16_rpc); g_dsp_y_bf16 = NULL; }
+    free(g_host_xr); g_host_xr = NULL;
+    free(g_host_h);  g_host_h = NULL;
+    free(g_host_hr); g_host_hr = NULL;
     g_dsp_cap_m = 0;
 
+    uint32_t cap = (M < 64u) ? 64u : M;
     uint32_t max_k = (D > MI) ? D : MI;
     uint32_t max_n = (D > (2u * MI)) ? D : (2u * MI);
-    g_dsp_a_i8 = (int8_t *)tf_hmx_alloc_staging((size_t)M * max_k, &g_dsp_a_i8_rpc);
-    g_dsp_a_sc = (float *)tf_hmx_alloc_staging((size_t)M * (max_k / 32u) * sizeof(float), &g_dsp_a_sc_rpc);
-    g_dsp_c_f32 = (float *)tf_hmx_alloc_staging((size_t)M * max_n * sizeof(float), &g_dsp_c_f32_rpc);
-    if (!g_dsp_a_i8 || !g_dsp_a_sc || !g_dsp_c_f32) return -2;
-    g_dsp_cap_m = M;
+    g_dsp_a_i8 = (int8_t *)tf_hmx_alloc_staging((size_t)cap * max_k, &g_dsp_a_i8_rpc);
+    g_dsp_a_sc = (float *)tf_hmx_alloc_staging((size_t)cap * (max_k / 32u) * sizeof(float), &g_dsp_a_sc_rpc);
+    g_dsp_c_f32 = (float *)tf_hmx_alloc_staging((size_t)cap * max_n * sizeof(float), &g_dsp_c_f32_rpc);
+    g_dsp_x_bf16 = (uint16_t *)tf_hmx_alloc_staging((size_t)cap * D * sizeof(uint16_t), &g_dsp_x_bf16_rpc);
+    g_dsp_y_bf16 = (uint16_t *)tf_hmx_alloc_staging((size_t)cap * D * sizeof(uint16_t), &g_dsp_y_bf16_rpc);
+    g_host_xr = (float *)malloc((size_t)cap * D * sizeof(float));
+    g_host_h  = (float *)malloc((size_t)cap * MI * sizeof(float));
+    g_host_hr = (float *)malloc((size_t)cap * MI * sizeof(float));
+    if (!g_dsp_a_i8 || !g_dsp_a_sc || !g_dsp_c_f32 || !g_dsp_x_bf16 || !g_dsp_y_bf16 ||
+        !g_host_xr || !g_host_h || !g_host_hr) return -2;
+    g_dsp_cap_m = cap;
     return 0;
 }
 
@@ -327,10 +353,9 @@ static int run_expert_dsp_or_sim(
         return ts_hmx_int8_sim_expert_f32(x_bf16, M, D, rec, grain, pass_mode, y_f32, D, prof);
     }
 
-    float *xr = (float *)malloc((size_t)M * D * sizeof(float));
-    float *h  = (float *)malloc((size_t)M * MI * sizeof(float));
-    float *hr = (float *)malloc((size_t)M * MI * sizeof(float));
-    if (!xr || !h || !hr) { free(xr); free(h); free(hr); return -2; }
+    float *xr = g_host_xr;
+    float *h  = g_host_h;
+    float *hr = g_host_hr;
 
     uint64_t tq0 = prof ? hmx_now_ns() : 0;
     for (uint32_t m = 0; m < M; ++m) {
@@ -343,7 +368,7 @@ static int run_expert_dsp_or_sim(
     size_t gu_bytes = (size_t)(2u * MI) * (D / 128u) * rec->gate_up_planes * 28u;
     size_t dn_bytes = (size_t)D * (MI / 128u) * rec->down_planes * 28u;
 
-    uint32_t dsp_pm = (uint32_t)pass_mode | (g_hmx_i8_dsp_force_hvx ? 2u : 0u);
+    uint32_t dsp_pm = (uint32_t)pass_mode | (g_hmx_i8_dsp_force_hvx ? 2u : 0u) | (g_hmx_i8_verify ? 4u : 0u);
     uint64_t td0 = prof ? hmx_now_ns() : 0;
     int rc = tf_hmx_gemm_ts_int8(
         g_dsp_a_i8, g_dsp_a_sc, n_sc_in,
@@ -351,7 +376,6 @@ static int run_expert_dsp_or_sim(
         M, D, 2u * MI, rec->gate_up_planes, (uint32_t)grain, dsp_pm
     );
     if (rc != 0) {
-        free(xr); free(h); free(hr);
         g_hmx_i8_try_dsp = 0;
         if (!g_hmx_i8_dsp_fallback_logged) {
             g_hmx_i8_dsp_fallback_logged = 1;
@@ -360,7 +384,10 @@ static int run_expert_dsp_or_sim(
         return ts_hmx_int8_sim_expert_f32(x_bf16, M, D, rec, grain, pass_mode, y_f32, D, prof);
     }
     uint64_t td1 = prof ? hmx_now_ns() : 0;
-    if (prof) prof->dsp_sum_ns += (td1 - td0);
+    if (prof) {
+        prof->dsp_sum_ns += (td1 - td0);
+        prof->rpc_calls += 1u;
+    }
 
     for (uint32_t m = 0; m < M; ++m) {
         const float *row = g_dsp_c_f32 + (size_t)m * (2u * MI);
@@ -384,7 +411,10 @@ static int run_expert_dsp_or_sim(
         M, MI, D, rec->down_planes, (uint32_t)grain, dsp_pm
     );
     uint64_t td2 = prof ? hmx_now_ns() : 0;
-    if (prof) prof->dsp_sum_ns += (td2 - tq2);
+    if (prof) {
+        prof->dsp_sum_ns += (td2 - tq2);
+        prof->rpc_calls += 1u;
+    }
 
     if (rc == 0) {
         memcpy(y_f32, g_dsp_c_f32, (size_t)M * D * sizeof(float));
@@ -393,7 +423,6 @@ static int run_expert_dsp_or_sim(
             prof->npu_rows += M;
         }
     }
-    free(xr); free(h); free(hr);
     return rc;
 }
 
@@ -413,6 +442,16 @@ int ts_hmx_int8_init(uint32_t d_model, uint32_t d_ff, int *out_zero_copy_ok) {
      */
     g_hmx_i8_try_dsp = 1;
     g_hmx_i8_dsp_force_hvx = 0;
+    g_hmx_i8_fused = 0;
+    g_hmx_i8_verify = 0;
+    const char *ef = getenv("TF_VK_HMX_INT8_FUSED");
+    if (ef && ef[0] != '\0' && ef[0] != '0') {
+        g_hmx_i8_fused = 1;
+    }
+    const char *ev = getenv("TF_VK_HMX_INT8_VERIFY");
+    if (ev && ev[0] != '\0' && ev[0] != '0') {
+        g_hmx_i8_verify = 1;
+    }
     const char *ed = getenv("TF_VK_HMX_INT8_DSP_MODE");
     if (ed && (strcmp(ed, "hvx") == 0 || strcmp(ed, "2") == 0)) {
         g_hmx_i8_dsp_force_hvx = 1;
@@ -433,18 +472,13 @@ int ts_hmx_int8_init(uint32_t d_model, uint32_t d_ff, int *out_zero_copy_ok) {
     }
     if (!tf_hmx_ready()) g_hmx_i8_try_dsp = 0;
 
-    /*
-     * Plumbing check: GPU expert cache buffers (3.6-4.7 GB) exceed the ~1.5-2.2 GB Android ION cap,
-     * so we allocate a reusable 2 x 1.38 MiB double-buffered ION staging pool (~2.76 MiB total,
-     * < 0.4% of the 780 MiB reading reserve; zero impact on expert cache slots).
-     * When VK_KHR_external_memory_fd + fastrpc_mmap support is present on device, zero-copy can
-     * bypass this copy; until verified on S26 SELinux/SMMU, default safely to staged mode (zc=0).
-     */
     size_t max_rec = ((size_t)(2u * d_ff) * (d_model / 128u) + (size_t)d_model * (d_ff / 128u)) * 56u;
     max_rec = (max_rec + 4095u) & ~((size_t)4095u);
     g_stage_rec[0] = (uint8_t *)tf_hmx_alloc_staging(max_rec, &g_stage_rec_rpc[0]);
     g_stage_rec[1] = (uint8_t *)tf_hmx_alloc_staging(max_rec, &g_stage_rec_rpc[1]);
-    if (!g_stage_rec[0] || !g_stage_rec[1]) {
+    g_dsp_signs_in = (int8_t *)tf_hmx_alloc_staging(4096u, &g_dsp_signs_in_rpc);
+    g_dsp_signs_mid = (int8_t *)tf_hmx_alloc_staging(4096u, &g_dsp_signs_mid_rpc);
+    if (!g_stage_rec[0] || !g_stage_rec[1] || !g_dsp_signs_in || !g_dsp_signs_mid) {
         ts_hmx_int8_shutdown();
         return -2;
     }
@@ -453,6 +487,7 @@ int ts_hmx_int8_init(uint32_t d_model, uint32_t d_ff, int *out_zero_copy_ok) {
     g_hmx_i8_mi = d_ff;
     g_hmx_i8_zc = 0;
     g_hmx_i8_dsp_fallback_logged = 0;
+    g_hmx_i8_fused_fallback_logged = 0;
     g_hmx_i8_init = 1;
     if (out_zero_copy_ok) *out_zero_copy_ok = g_hmx_i8_zc;
     return 0;
@@ -464,12 +499,21 @@ void ts_hmx_int8_shutdown(void) {
     tf_hmx_free_staging(g_dsp_a_i8, g_dsp_a_i8_rpc); g_dsp_a_i8 = NULL; g_dsp_a_i8_rpc = 0;
     tf_hmx_free_staging(g_dsp_a_sc, g_dsp_a_sc_rpc); g_dsp_a_sc = NULL; g_dsp_a_sc_rpc = 0;
     tf_hmx_free_staging(g_dsp_c_f32, g_dsp_c_f32_rpc); g_dsp_c_f32 = NULL; g_dsp_c_f32_rpc = 0;
+    tf_hmx_free_staging(g_dsp_x_bf16, g_dsp_x_bf16_rpc); g_dsp_x_bf16 = NULL; g_dsp_x_bf16_rpc = 0;
+    tf_hmx_free_staging(g_dsp_y_bf16, g_dsp_y_bf16_rpc); g_dsp_y_bf16 = NULL; g_dsp_y_bf16_rpc = 0;
+    tf_hmx_free_staging(g_dsp_signs_in, g_dsp_signs_in_rpc); g_dsp_signs_in = NULL; g_dsp_signs_in_rpc = 0;
+    tf_hmx_free_staging(g_dsp_signs_mid, g_dsp_signs_mid_rpc); g_dsp_signs_mid = NULL; g_dsp_signs_mid_rpc = 0;
+    free(g_host_xr); g_host_xr = NULL;
+    free(g_host_h);  g_host_h = NULL;
+    free(g_host_hr); g_host_hr = NULL;
     free(g_gather_x); g_gather_x = NULL;
     free(g_gather_y); g_gather_y = NULL;
     g_stage_rec_bytes = 0;
     g_gather_cap_m = 0;
     g_dsp_cap_m = 0;
     g_hmx_i8_try_dsp = 0;
+    g_hmx_i8_fused = 0;
+    g_hmx_i8_verify = 0;
     g_hmx_i8_init = 0;
 }
 
@@ -496,6 +540,59 @@ int ts_hmx_int8_run_expert_grouped_bf16(
     if (!x_all_bf16 || !pairs_xy || !record || !ys_all_bf16 || M == 0u) return -1;
     if (planes != 1u && planes != 2u) return -1;
 
+    size_t gu_bytes = (size_t)(2u * d_ff) * (d_model / 128u) * planes * 28u;
+    size_t dn_bytes = (size_t)d_model * (d_ff / 128u) * planes * 28u;
+    size_t rec_bytes = gu_bytes + dn_bytes;
+    if (rec_bytes > g_stage_rec_bytes) return -1;
+
+    /* PR 4 single-RPC fused expert path (TF_VK_HMX_INT8_FUSED=1): 1 FastRPC call per expert,
+     * 4-thread HVX prep on DSP, 3-worker HVX weight unpack pipelined with HMX, direct BF16 ION I/O! */
+    if (g_hmx_i8_fused && g_hmx_i8_try_dsp && tf_hmx_ready() && ensure_dsp_io_bufs(M, d_model, d_ff) == 0) {
+        uint64_t ts0 = prof ? hmx_now_ns() : 0;
+        uint8_t *dst_rec = g_stage_rec[g_stage_toggle & 1u];
+        g_stage_toggle++;
+        memcpy(dst_rec, record, rec_bytes);
+        for (uint32_t m = 0; m < M; ++m) {
+            uint32_t tok_idx = pairs_xy[m * 2u + 0u];
+            memcpy(g_dsp_x_bf16 + (size_t)m * d_model, x_all_bf16 + (size_t)tok_idx * d_model, (size_t)d_model * sizeof(uint16_t));
+        }
+        uint32_t sin_len = (signs_in && rot_in_dim > 0u && rot_in_dim <= 4096u) ? rot_in_dim : 0u;
+        uint32_t smid_len = (signs_mid && rot_mid_dim > 0u && rot_mid_dim <= 4096u) ? rot_mid_dim : 0u;
+        if (sin_len > 0u) memcpy(g_dsp_signs_in, signs_in, sin_len);
+        if (smid_len > 0u) memcpy(g_dsp_signs_mid, signs_mid, smid_len);
+        uint64_t td0 = prof ? hmx_now_ns() : 0;
+        if (prof) {
+            prof->stage_ns += (td0 - ts0);
+            prof->zero_copy_ok = (uint32_t)g_hmx_i8_zc;
+        }
+        uint32_t dsp_pm = (uint32_t)pass_mode | (g_hmx_i8_dsp_force_hvx ? 2u : 0u) | (g_hmx_i8_verify ? 4u : 0u);
+        int frc = tf_hmx_expert_ts_int8(
+            g_dsp_x_bf16, g_dsp_signs_in, sin_len, g_dsp_signs_mid, smid_len,
+            dst_rec, rec_bytes, g_dsp_y_bf16,
+            M, d_model, d_ff, planes, rot_in_dim, rot_mid_dim, (uint32_t)grain, dsp_pm
+        );
+        uint64_t td1 = prof ? hmx_now_ns() : 0;
+        if (frc == 0) {
+            for (uint32_t m = 0; m < M; ++m) {
+                uint32_t out_row = pairs_xy[m * 2u + 1u];
+                memcpy(ys_all_bf16 + (size_t)out_row * d_model, g_dsp_y_bf16 + (size_t)m * d_model, (size_t)d_model * sizeof(uint16_t));
+            }
+            if (prof) {
+                prof->dsp_sum_ns += (td1 - td0);
+                prof->stage_ns += (hmx_now_ns() - td1);
+                prof->npu_experts += 1u;
+                prof->npu_rows += M;
+                prof->rpc_calls += 1u;
+            }
+            return 0;
+        }
+        g_hmx_i8_fused = 0;
+        if (!g_hmx_i8_fused_fallback_logged) {
+            g_hmx_i8_fused_fallback_logged = 1;
+            fprintf(stderr, "VK_HMX_INT8: DSP method 6 expert_ts_int8 unavailable (rc=0x%x); falling back to method 5\n", frc);
+        }
+    }
+
     if (M > g_gather_cap_m) {
         uint16_t *nx = (uint16_t *)realloc(g_gather_x, (size_t)M * d_model * sizeof(uint16_t));
         float *ny = (float *)realloc(g_gather_y, (size_t)M * d_model * sizeof(float));
@@ -508,11 +605,6 @@ int ts_hmx_int8_run_expert_grouped_bf16(
         g_gather_y = ny;
         g_gather_cap_m = M;
     }
-
-    size_t gu_bytes = (size_t)(2u * d_ff) * (d_model / 128u) * planes * 28u;
-    size_t dn_bytes = (size_t)d_model * (d_ff / 128u) * planes * 28u;
-    size_t rec_bytes = gu_bytes + dn_bytes;
-    if (rec_bytes > g_stage_rec_bytes) return -1;
 
     /* Stage expert record into double-buffered staging slot + gather M token inputs */
     uint64_t ts0 = prof ? hmx_now_ns() : 0;

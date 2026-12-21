@@ -73,6 +73,30 @@ interface hmx_prefill {
         in long grain,
         in long pass_mode
     );
+
+    /*
+     * Method 6 (PR 4): Single-RPC fused twinplane INT8 expert on Hexagon v81 CDSP.
+     * Takes BF16 inputs X_bf16[M x D], sign vectors signs_in & signs_mid, and full expert record
+     * Rec_ptq (gate_up + down) -> writes BF16 outputs Y_bf16[M x D].
+     * Runs 4-thread HVX prep on DSP (rot_in + quant, SiLU + rot_mid + quant, bf16 RNE) and
+     * 3-worker HVX vectorized weight unpack pipelined with HMX INT8 (or 4-thread HVX fallback).
+     * pass_mode bits: bit 0 = interleaved, bit 1 = force HVX, bit 2 = 1-tile HMX-vs-HVX self-check.
+     */
+    AEEResult expert_ts_int8(
+        in sequence<unsigned short> X_bf16,
+        in sequence<octet> signs_in,
+        in sequence<octet> signs_mid,
+        in sequence<octet> Rec_ptq,
+        rout sequence<unsigned short> Y_bf16,
+        in long M,
+        in long D,
+        in long MI,
+        in long planes,
+        in long rot_in_dim,
+        in long rot_mid_dim,
+        in long grain,
+        in long pass_mode
+    );
 };
 
 #endif

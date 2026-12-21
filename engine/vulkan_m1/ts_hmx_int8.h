@@ -39,6 +39,7 @@ typedef struct TsHmxInt8Prof {
     uint32_t gpu_experts;   /* experts kept on GPU (< min_m) */
     uint32_t npu_rows;      /* total token-rows executed on NPU */
     uint32_t zero_copy_ok;  /* 1 if dma-buf zero-copy succeeded, 0 if using 4 MiB ION staging */
+    uint32_t rpc_calls;     /* total FastRPC calls issued (1/expert when fused, 2/expert on method 5) */
 } TsHmxInt8Prof;
 
 /*
