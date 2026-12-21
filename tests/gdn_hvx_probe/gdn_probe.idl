@@ -1,0 +1,38 @@
+#ifndef GDN_PROBE_IDL
+#define GDN_PROBE_IDL
+
+#include "AEEStdDef.idl"
+
+interface gdn_probe {
+    AEEResult open_session(rout long vtcm_bytes);
+
+    /*
+     * Run 1 Gated DeltaNet layer recurrence on Hexagon v81 HVX with 4 threads and
+     * VTCM-resident FP32 state (S_v = 128, H = 32 heads -> 2.0 MB state in VTCM).
+     *   q:     [M * KH * 128] fp32
+     *   k:     [M * KH * 128] fp32
+     *   v:     [M * VH * 128] fp32
+     *   gate:  [M * VH] fp32 (decay factor exp(g) already exponentiated, or log-gate if do_exp=1)
+     *   beta:  [M * VH] fp32
+     *   state: [VH * 128 * 128] fp32 (in/out)
+     *   out:   [M * VH * 128] fp32
+     */
+    AEEResult run_gdn_f32(
+        in sequence<float> q,
+        in sequence<float> k,
+        in sequence<float> v,
+        in sequence<float> gate,
+        in sequence<float> beta,
+        rout sequence<float> state,
+        rout sequence<float> y_out,
+        in long M,
+        in long KH,
+        in long VH,
+        in long do_exp,
+        in float scale
+    );
+
+    AEEResult close_session();
+};
+
+#endif
