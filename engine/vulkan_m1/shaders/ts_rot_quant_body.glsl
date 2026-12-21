@@ -92,8 +92,10 @@ void rq_rot128(uint t, uint base, out float a, out float b) {
         v1 = fma(sgn, v1, p1);
         barrier();
     }
-    a = (v0 + v1) * pc.inv_sqrt_n;
-    b = (v0 - v1) * pc.inv_sqrt_n;
+    precise float a_rot = (v0 + v1) * pc.inv_sqrt_n;
+    precise float b_rot = (v0 - v1) * pc.inv_sqrt_n;
+    a = a_rot;
+    b = b_rot;
 }
 
 void rq_pack_store128(uint t, int qa, int qb, uint out_word_base) {
@@ -200,8 +202,10 @@ void main() {
             v1 = fma(sgn, v1, p1);
             barrier();
         }
-        a = (v0 + v1) * pc.inv_sqrt_n;
-        b = (v0 - v1) * pc.inv_sqrt_n;
+        precise float a_rot = (v0 + v1) * pc.inv_sqrt_n;
+        precise float b_rot = (v0 - v1) * pc.inv_sqrt_n;
+        a = a_rot;
+        b = b_rot;
         sh_f[blk * 128u + t] = a;
         sh_f[blk * 128u + t + 64u] = b;
         float m = max(abs(a), abs(b));
