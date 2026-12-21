@@ -156,29 +156,39 @@ static __attribute__((noinline)) void hmx_int8_pack_act_64x128_u8(
 }
 
 /*
- * Pack 32 columns x 128 K signed trits into 4 consecutive HMX weight.b tiles (4096 B in VTCM)
- * and build the two 256 B HMX bias banks (bias_hi = 0x4000 (/256), bias_lo = 0x6000 (*1 mod 256)),
- * both carrying exact per-column zero-point bias ib[c] = 32768 - 128 * tsum[c].
+ * Pack 32 columns x 128 K signed int8 weights into 4 consecutive HMX weight.b tiles (4096 B in VTCM)
+ * and build the two 256 B HMX bias banks:
+ *   - merge64_shift6 == 0: exact 16-bit ternary readout (hi = 16<<10 (/256), lo = 24<<10 (*1 mod 256),
+ *     ib[c] = 32768 - 128 * wsum[c]).
+ *   - merge64_shift6 != 0: 1-pass lossless merge64 readout shifted right by 6 bits (hi = 10<<10 (/16384),
+ *     lo = 18<<10 (/64 mod 256), ib[c] = (32768 << 6) - 128 * wsum[c], guaranteed zero overflow for |w|<=127).
+ *   - hi_bias_adj: silicon-calibrated offset (0 if cvt.ub truncates, -128 if cvt.ub rounds to nearest).
  */
-static __attribute__((noinline)) void hmx_int8_pack_wgt_128x32_s8(
+static __attribute__((noinline)) void hmx_int8_pack_wgt_128x32_s8_ex(
     uint8_t * restrict vtcm_wgt_4tiles,
     uint8_t * restrict vtcm_bias_hi,
     uint8_t * restrict vtcm_bias_lo,
-    const int8_t trits_32x128[32][128]
+    const int8_t trits_32x128[32][128],
+    int32_t hi_bias_adj,
+    int merge64_shift6
 ) {
     uint32_t *hi_sc  = (uint32_t *)vtcm_bias_hi;
     int32_t  *hi_off = (int32_t *)(vtcm_bias_hi + 128U);
     uint32_t *lo_sc  = (uint32_t *)vtcm_bias_lo;
     int32_t  *lo_off = (int32_t *)(vtcm_bias_lo + 128U);
+    const uint32_t sc_hi_val = merge64_shift6 ? (10U << 10U) : (16U << 10U);
+    const uint32_t sc_lo_val = merge64_shift6 ? (18U << 10U) : (24U << 10U);
+    const int32_t  zp_center = merge64_shift6 ? (32768 << 6) : 32768;
+    const int32_t  hi_adj    = merge64_shift6 ? (hi_bias_adj << 6) : hi_bias_adj;
 #if defined(__clang__)
 #pragma clang loop unroll(disable)
 #endif
     for (uint32_t c = 0; c < 32U; ++c) {
-        int32_t tsum = hvx_sum128_s8(trits_32x128[c]);
-        int32_t ib = 32768 - (tsum << 7);
-        hi_sc[c]  = 16U << 10U; /* 0x4000: FP16 2.0 -> 2/512 = 1/256 (high byte of biased u16) */
-        hi_off[c] = ib;
-        lo_sc[c]  = 24U << 10U; /* 0x6000: FP16 512.0 -> 512/512 = 1 (low byte of biased u16) */
+        int32_t wsum = hvx_sum128_s8(trits_32x128[c]);
+        int32_t ib = zp_center - (wsum << 7);
+        hi_sc[c]  = sc_hi_val;
+        hi_off[c] = ib + hi_adj;
+        lo_sc[c]  = sc_lo_val;
         lo_off[c] = ib;
     }
 #if defined(__clang__)
@@ -199,6 +209,89 @@ static __attribute__((noinline)) void hmx_int8_pack_wgt_128x32_s8(
             for (uint32_t c = 0; c < 32U; ++c) {
                 dst32[c] = *(const uint32_t *)(trits_32x128[c] + k0);
             }
+        }
+    }
+}
+
+static inline void hmx_int8_pack_wgt_128x32_s8(
+    uint8_t * restrict vtcm_wgt_4tiles,
+    uint8_t * restrict vtcm_bias_hi,
+    uint8_t * restrict vtcm_bias_lo,
+    const int8_t trits_32x128[32][128]
+) {
+    hmx_int8_pack_wgt_128x32_s8_ex(vtcm_wgt_4tiles, vtcm_bias_hi, vtcm_bias_lo, trits_32x128, 0, 0);
+}
+
+/*
+ * HVX vectorized base-3 unpack of 8 consecutive PTQ-128 blocks at once (8 x 128 = 1024 trits)!
+ * Uses hvx_extract_trit_digit + hvx_mul3_u8 (5 HVX ops per 128 trits, zero scalar multiply loops).
+ * Writes unpacked signed trits {-1, 0, +1} into out_trits[0..7][128].
+ */
+static __attribute__((noinline)) void hvx_unpack_ptq128_8cols(
+    const uint8_t * const blk_ptrs[8],
+    int8_t out_trits[8][128]
+) {
+    uint8_t tmp16[128] __attribute__((aligned(128)));
+    uint8_t tmp8[128]  __attribute__((aligned(128)));
+    /* Gather bytes 0..15 of all 8 columns (8 * 16 = 128 bytes -> 1 full HVX vector!) */
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+    for (uint32_t c = 0; c < 8U; ++c) {
+        const uint32_t *src = (const uint32_t *)blk_ptrs[c];
+        uint32_t *dst = (uint32_t *)(tmp16 + (c << 4U));
+        dst[0] = src[0]; dst[1] = src[1]; dst[2] = src[2]; dst[3] = src[3];
+    }
+    HVX_Vector v = *(const HVX_Vector *)tmp16;
+    int8_t dec16[5][128] __attribute__((aligned(128)));
+    *(HVX_Vector *)dec16[0] = hvx_extract_trit_digit(v); v = hvx_mul3_u8(v);
+    *(HVX_Vector *)dec16[1] = hvx_extract_trit_digit(v); v = hvx_mul3_u8(v);
+    *(HVX_Vector *)dec16[2] = hvx_extract_trit_digit(v); v = hvx_mul3_u8(v);
+    *(HVX_Vector *)dec16[3] = hvx_extract_trit_digit(v); v = hvx_mul3_u8(v);
+    *(HVX_Vector *)dec16[4] = hvx_extract_trit_digit(v);
+
+    /* Gather bytes 16..23 (64 bytes) + bytes 24..25 (16 bytes) into one 128 B HVX vector! */
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+    for (uint32_t c = 0; c < 8U; ++c) {
+        const uint8_t *p = blk_ptrs[c];
+        const uint32_t *s8 = (const uint32_t *)(p + 16U);
+        uint32_t *d8 = (uint32_t *)(tmp8 + (c << 3U));
+        d8[0] = s8[0]; d8[1] = s8[1];
+        tmp8[64U + (c << 1U) + 0U] = p[24U];
+        tmp8[64U + (c << 1U) + 1U] = p[25U];
+    }
+    HVX_Vector v2 = *(const HVX_Vector *)tmp8;
+    int8_t dec8[5][128] __attribute__((aligned(128)));
+    *(HVX_Vector *)dec8[0] = hvx_extract_trit_digit(v2); v2 = hvx_mul3_u8(v2);
+    *(HVX_Vector *)dec8[1] = hvx_extract_trit_digit(v2); v2 = hvx_mul3_u8(v2);
+    *(HVX_Vector *)dec8[2] = hvx_extract_trit_digit(v2); v2 = hvx_mul3_u8(v2);
+    *(HVX_Vector *)dec8[3] = hvx_extract_trit_digit(v2); v2 = hvx_mul3_u8(v2);
+    *(HVX_Vector *)dec8[4] = hvx_extract_trit_digit(v2);
+
+    /* Scatter 128 trits per column (16+16+16+16+16 + 8+8+8+8+8 + 2+2+2+2 = 128 B) */
+#if defined(__clang__)
+#pragma clang loop unroll(disable)
+#endif
+    for (uint32_t c = 0; c < 8U; ++c) {
+        int8_t *dst = out_trits[c];
+        uint32_t o16 = c << 4U;
+        uint32_t o8  = c << 3U;
+        uint32_t o2  = 64U + (c << 1U);
+        for (uint32_t n = 0; n < 5U; ++n) {
+            const uint32_t *s = (const uint32_t *)(dec16[n] + o16);
+            uint32_t *d = (uint32_t *)(dst + (n << 4U));
+            d[0] = s[0]; d[1] = s[1]; d[2] = s[2]; d[3] = s[3];
+        }
+        for (uint32_t n = 0; n < 5U; ++n) {
+            const uint32_t *s = (const uint32_t *)(dec8[n] + o8);
+            uint32_t *d = (uint32_t *)(dst + 80U + (n << 3U));
+            d[0] = s[0]; d[1] = s[1];
+        }
+        for (uint32_t n = 0; n < 4U; ++n) {
+            dst[120U + (n << 1U) + 0U] = dec8[n][o2 + 0U];
+            dst[120U + (n << 1U) + 1U] = dec8[n][o2 + 1U];
         }
     }
 }

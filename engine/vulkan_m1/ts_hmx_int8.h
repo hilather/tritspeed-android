@@ -38,8 +38,17 @@ typedef struct TsHmxInt8Prof {
     uint32_t npu_experts;   /* experts executed on NPU */
     uint32_t gpu_experts;   /* experts kept on GPU (< min_m) */
     uint32_t npu_rows;      /* total token-rows executed on NPU */
-    uint32_t zero_copy_ok;  /* 1 if dma-buf zero-copy succeeded, 0 if using 4 MiB ION staging */
+    uint32_t zero_copy_ok;  /* 1 if dma-buf zero-copy succeeded, 0 if using ION staging */
+    uint32_t rpc_calls;     /* total FastRPC invocations executed */
+    uint32_t selftest_status; /* 0=n/a, 1=HMX exact adj0, 2=HMX exact adj-128, 3=HMX fail->HVX, 4=HVX */
 } TsHmxInt8Prof;
+
+typedef struct TsHmxBatchExpert {
+    const uint8_t *record;      /* resident ptq1_0 / ptq2_0 expert record */
+    uint32_t planes;            /* 1 or 2 */
+    const uint32_t *pairs_xy;   /* [M x 2]: (tok_idx, out_row_idx) */
+    uint32_t M;                 /* rows routed to this expert */
+} TsHmxBatchExpert;
 
 /*
  * Exact host-side model of the Hexagon HMX INT8 unsigned-activation + signed-trit + uh:2x1 readout
@@ -58,6 +67,43 @@ int ts_hmx_int8_sim_expert_f32(
     TsHmxInt8PassMode pass_mode,
     float *y_f32,
     uint32_t y_stride,
+    TsHmxInt8Prof *prof
+);
+
+/* Host model of lossless 1-pass merge64 (w = clamp(64*t0 + round(64*d1/d0)*t1, -127, 127), p=6 shift). */
+int ts_hmx_int8_sim_expert_merge64_f32(
+    const uint16_t *x_bf16,
+    uint32_t M,
+    uint32_t x_stride,
+    const TsExpertRecord *record,
+    TsInt8Grain grain,
+    int simulate_hmx_shift6,
+    float *y_f32,
+    uint32_t y_stride,
+    TsHmxInt8Prof *prof
+);
+
+/*
+ * PR D: Single-call batched fused-expert NPU INT8 execution (Method 6: gemm_ts_int8_batch).
+ * Packs experts into reusable ION staging (default 32 MiB via TF_VK_HMX_INT8_BATCH_MB),
+ * runs input H128 rot+quant ONCE on DSP HVX, and executes gate_up -> SiLU+rot_mid+quant -> down -> BF16
+ * across all batched experts inside ONE FastRPC call.
+ */
+int ts_hmx_int8_run_batch_bf16(
+    const uint16_t *x_all_bf16,     /* b_moe_x_mb [n_tok x d_model] */
+    uint32_t n_tok,
+    const TsHmxBatchExpert *experts,
+    uint32_t n_experts,
+    uint32_t d_model,
+    uint32_t d_ff,
+    uint32_t rot_in_dim,
+    uint32_t rot_mid_dim,
+    const int8_t *signs_in,
+    const int8_t *signs_mid,
+    TsInt8Grain grain,
+    TsHmxInt8PassMode pass_mode,
+    int merge64,
+    uint16_t *ys_all_bf16,          /* b_moe_ys_mb [n_tok * topk x d_model] */
     TsHmxInt8Prof *prof
 );
 

@@ -141,6 +141,14 @@ const c = struct {
         gpu_experts: u32 = 0,
         npu_rows: u32 = 0,
         zero_copy_ok: u32 = 0,
+        rpc_calls: u32 = 0,
+        selftest_status: u32 = 0,
+    };
+    pub const TsHmxBatchExpert = extern struct {
+        record: [*]const u8,
+        planes: u32,
+        pairs_xy: [*]const u32,
+        m: u32,
     };
     pub extern "c" fn ts_int8_grain_parse(s: [*:0]const u8, out: *u32) c_int;
     pub extern "c" fn ts_int8_grain_name(g: u32) [*:0]const u8;
@@ -185,6 +193,23 @@ const c = struct {
         signs_mid: ?[*]const i8,
         grain: u32,
         pass_mode: u32,
+        ys_all_bf16: [*]u16,
+        prof: ?*TsHmxInt8Prof,
+    ) c_int;
+    pub extern "c" fn ts_hmx_int8_run_batch_bf16(
+        x_all_bf16: [*]const u16,
+        n_tok: u32,
+        experts: [*]const TsHmxBatchExpert,
+        n_experts: u32,
+        d_model: u32,
+        d_ff: u32,
+        rot_in_dim: u32,
+        rot_mid_dim: u32,
+        signs_in: ?[*]const i8,
+        signs_mid: ?[*]const i8,
+        grain: u32,
+        pass_mode: u32,
+        merge64: c_int,
         ys_all_bf16: [*]u16,
         prof: ?*TsHmxInt8Prof,
     ) c_int;
@@ -3651,6 +3676,8 @@ pub const VkQwen4Engine = struct {
     hmx_int8_min_m: u32 = 16,
     hmx_int8_pass_mode: u32 = 0,
     hmx_int8_zc: bool = false,
+    hmx_int8_batch: bool = false,
+    hmx_int8_merge64: bool = false,
     heretic_state: ?HereticState = null,
     s_combine: i32,
     s_wb: i32,
@@ -4938,16 +4965,34 @@ pub const VkQwen4Engine = struct {
                         }
                         break :blk_pm 0;
                     };
+                    const batch_on: bool = blk_bo: {
+                        if (std.c.getenv("TF_VK_HMX_INT8_BATCH")) |bv| {
+                            const bs = std.mem.span(bv);
+                            if (bs.len > 0 and bs[0] != '0') break :blk_bo true;
+                        }
+                        break :blk_bo false;
+                    };
+                    const merge64_on: bool = blk_m64: {
+                        if (std.c.getenv("TF_VK_HMX_INT8_MERGE64")) |mv| {
+                            const ms = std.mem.span(mv);
+                            if (ms.len > 0 and ms[0] != '0') break :blk_m64 true;
+                        }
+                        break :blk_m64 false;
+                    };
                     eng.hmx_int8_on = true;
                     eng.hmx_int8_grain = grain;
                     eng.hmx_int8_min_m = min_m;
                     eng.hmx_int8_pass_mode = pmode;
                     eng.hmx_int8_zc = (zc != 0);
-                    std.debug.print("VK_HMX_INT8_EXPERTS on grain={s} min_m={d} pass_mode={s} zero_copy={d}\n", .{
+                    eng.hmx_int8_batch = batch_on;
+                    eng.hmx_int8_merge64 = merge64_on;
+                    std.debug.print("VK_HMX_INT8_EXPERTS on grain={s} min_m={d} pass_mode={s} zero_copy={d} batch={d} merge64={d}\n", .{
                         std.mem.span(c.ts_int8_grain_name(grain)),
                         min_m,
                         if (pmode == 1) "interleaved" else "two_pass",
                         @intFromBool(eng.hmx_int8_zc),
+                        @intFromBool(eng.hmx_int8_batch),
+                        @intFromBool(eng.hmx_int8_merge64),
                     });
                 }
             }
@@ -8385,7 +8430,37 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         }
                         gpu_in_flight = true;
                         // Run NPU INT8 experts concurrently with GPU's < min_m experts into disjoint rows of b_moe_ys_mb!
-                        for (npu_eids[0..n_npu_e]) |e| {
+                        if (eng.hmx_int8_batch and n_npu_e > 0) {
+                            var bex: [256]c.TsHmxBatchExpert = undefined;
+                            for (npu_eids[0..n_npu_e], 0..) |e, bi_e| {
+                                const sl: usize = @intCast(k2s[e]);
+                                const info = eng.ec.tsSlotPtrAndPlanes(sl);
+                                bex[bi_e] = .{
+                                    .record = info.ptr,
+                                    .planes = info.planes,
+                                    .pairs_xy = pairs_u32.ptr + @as(usize, exp_off[e]) * 2,
+                                    .m = counts[e],
+                                };
+                            }
+                            const rc_npu = c.ts_hmx_int8_run_batch_bf16(
+                                ck.b_moe_x_mb.asU16().ptr,
+                                n_tok_c,
+                                &bex,
+                                @intCast(n_npu_e),
+                                eng.D,
+                                eng.MI,
+                                eng.ts_rot_in,
+                                eng.ts_rot_mid,
+                                if (eng.ts_signs_in.len > 0) eng.ts_signs_in.ptr else null,
+                                if (eng.ts_signs_mid.len > 0) eng.ts_signs_mid.ptr else null,
+                                eng.hmx_int8_grain,
+                                eng.hmx_int8_pass_mode,
+                                @intFromBool(eng.hmx_int8_merge64),
+                                ck.b_moe_ys_mb.asU16().ptr,
+                                if (do_prof) &hmx_i8_prof else null,
+                            );
+                            if (rc_npu != 0) return error.HmxGemmFailed;
+                        } else for (npu_eids[0..n_npu_e]) |e| {
                             const sl: usize = @intCast(k2s[e]);
                             const info = eng.ec.tsSlotPtrAndPlanes(sl);
                             const rc_npu = c.ts_hmx_int8_run_expert_grouped_bf16(
@@ -8585,7 +8660,38 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     if (n_npu_fb > 0) {
                         if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
                         const pairs_u32 = ck.b_moe_pairs.asU32();
-                        for (npu_eids_fb[0..n_npu_fb]) |e| {
+                        if (eng.hmx_int8_batch) {
+                            var bex_fb: [256]c.TsHmxBatchExpert = undefined;
+                            for (npu_eids_fb[0..n_npu_fb], 0..) |e, bi_e| {
+                                const sl: usize = @intCast(k2s[e]);
+                                const info = eng.ec.tsSlotPtrAndPlanes(sl);
+                                bex_fb[bi_e] = .{
+                                    .record = info.ptr,
+                                    .planes = info.planes,
+                                    .pairs_xy = pairs_u32.ptr + @as(usize, exp_off_fb[e]) * 2,
+                                    .m = counts[e],
+                                };
+                            }
+                            const n_tok_fb: u32 = @intCast(n_units * ut);
+                            const rc_npu = c.ts_hmx_int8_run_batch_bf16(
+                                ck.b_moe_x_mb.asU16().ptr,
+                                n_tok_fb,
+                                &bex_fb,
+                                @intCast(n_npu_fb),
+                                eng.D,
+                                eng.MI,
+                                eng.ts_rot_in,
+                                eng.ts_rot_mid,
+                                if (eng.ts_signs_in.len > 0) eng.ts_signs_in.ptr else null,
+                                if (eng.ts_signs_mid.len > 0) eng.ts_signs_mid.ptr else null,
+                                eng.hmx_int8_grain,
+                                eng.hmx_int8_pass_mode,
+                                @intFromBool(eng.hmx_int8_merge64),
+                                ck.b_moe_ys_mb.asU16().ptr,
+                                if (do_prof) &hmx_i8_prof else null,
+                            );
+                            if (rc_npu != 0) return error.HmxGemmFailed;
+                        } else for (npu_eids_fb[0..n_npu_fb]) |e| {
                             const sl: usize = @intCast(k2s[e]);
                             const info = eng.ec.tsSlotPtrAndPlanes(sl);
                             const rc_npu = c.ts_hmx_int8_run_expert_grouped_bf16(
@@ -8754,7 +8860,15 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 t_mtp_ns / 1_000_000,
             });
             if (eng.hmx_int8_on) {
-                std.debug.print("VK_HMX_INT8_PROF tok={d} quant={d}ms stage={d}ms int_sum={d}ms scale={d}ms sync={d}ms npu_exp={d} gpu_exp={d} npu_rows={d} zc={d}\n", .{
+                const avg_m_exp: f64 = if (hmx_i8_prof.npu_experts > 0)
+                    @as(f64, @floatFromInt(hmx_i8_prof.npu_rows)) / @as(f64, @floatFromInt(hmx_i8_prof.npu_experts))
+                else
+                    0.0;
+                const avg_m_call: f64 = if (hmx_i8_prof.rpc_calls > 0)
+                    @as(f64, @floatFromInt(hmx_i8_prof.npu_rows)) / @as(f64, @floatFromInt(hmx_i8_prof.rpc_calls))
+                else
+                    0.0;
+                std.debug.print("VK_HMX_INT8_PROF tok={d} quant={d}ms stage={d}ms int_sum={d}ms scale={d}ms sync={d}ms npu_exp={d} gpu_exp={d} npu_rows={d} rpc_calls={d} avg_m={d:.1} rows_per_call={d:.1} selftest={d} zc={d}\n", .{
                     toks.len,
                     hmx_i8_prof.quant_ns / 1_000_000,
                     hmx_i8_prof.stage_ns / 1_000_000,
@@ -8764,6 +8878,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     hmx_i8_prof.npu_experts,
                     hmx_i8_prof.gpu_experts,
                     hmx_i8_prof.npu_rows,
+                    hmx_i8_prof.rpc_calls,
+                    avg_m_exp,
+                    avg_m_call,
+                    hmx_i8_prof.selftest_status,
                     hmx_i8_prof.zero_copy_ok,
                 });
             }

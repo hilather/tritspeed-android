@@ -77,6 +77,28 @@ int tf_hmx_gemm_ts_int8(
     uint32_t pass_mode
 );
 
+/* PR D: Method 6 single-call batched fused-expert NPU INT8 execution. */
+int tf_hmx_gemm_ts_int8_batch(
+    const uint16_t *X_bf16_rpcmem,
+    uint32_t n_tok,
+    const uint8_t *signs_in_mid_rpcmem,
+    uint32_t signs_bytes,
+    const int32_t *tok_idx_rpcmem,
+    uint32_t total_rows,
+    const int32_t *desc_rpcmem,
+    uint32_t n_experts,
+    const uint8_t *B_ptq_all_rpcmem,
+    size_t b_ptq_all_bytes,
+    uint16_t *Y_bf16_rpcmem,
+    int32_t *out_stats_rpcmem,
+    uint32_t D,
+    uint32_t MI,
+    uint32_t rot_in,
+    uint32_t rot_mid,
+    uint32_t grain,
+    uint32_t flags
+);
+
 #ifdef __cplusplus
 }
 #endif

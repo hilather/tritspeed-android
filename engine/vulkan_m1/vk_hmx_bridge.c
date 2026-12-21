@@ -38,6 +38,16 @@ int tf_hmx_gemm_ts_int8(
     (void)m; (void)k; (void)n; (void)p; (void)g; (void)pm;
     return -1;
 }
+int tf_hmx_gemm_ts_int8_batch(
+    const uint16_t *x, uint32_t nt, const uint8_t *sg, uint32_t sb,
+    const int32_t *ti, uint32_t tr, const int32_t *ds, uint32_t ne,
+    const uint8_t *ba, size_t bb, uint16_t *y, int32_t *st,
+    uint32_t d, uint32_t mi, uint32_t ri, uint32_t rm, uint32_t g, uint32_t fl
+) {
+    (void)x; (void)nt; (void)sg; (void)sb; (void)ti; (void)tr; (void)ds; (void)ne;
+    (void)ba; (void)bb; (void)y; (void)st; (void)d; (void)mi; (void)ri; (void)rm; (void)g; (void)fl;
+    return -1;
+}
 
 #else
 
@@ -974,6 +984,62 @@ int tf_hmx_gemm_ts_int8(
     pra[4].buf.nLen = (size_t)c_len * sizeof(float);
 
     return p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 5, 4, 1, 0, 0), pra);
+}
+
+int tf_hmx_gemm_ts_int8_batch(
+    const uint16_t *X_bf16_rpcmem,
+    uint32_t n_tok,
+    const uint8_t *signs_in_mid_rpcmem,
+    uint32_t signs_bytes,
+    const int32_t *tok_idx_rpcmem,
+    uint32_t total_rows,
+    const int32_t *desc_rpcmem,
+    uint32_t n_experts,
+    const uint8_t *B_ptq_all_rpcmem,
+    size_t b_ptq_all_bytes,
+    uint16_t *Y_bf16_rpcmem,
+    int32_t *out_stats_rpcmem,
+    uint32_t D,
+    uint32_t MI,
+    uint32_t rot_in,
+    uint32_t rot_mid,
+    uint32_t grain,
+    uint32_t flags
+) {
+    if (!g_ready || g_h == (remote_handle)-1 || !p_handle_invoke) return -1;
+    if (!X_bf16_rpcmem || !signs_in_mid_rpcmem || !tok_idx_rpcmem || !desc_rpcmem ||
+        !B_ptq_all_rpcmem || !Y_bf16_rpcmem || !out_stats_rpcmem ||
+        n_tok == 0u || n_experts == 0u || total_rows == 0u) return -2;
+
+    uint32_t x_len = n_tok * D;
+    uint32_t desc_len = n_experts * 4u;
+    uint32_t y_len = total_rows * D;
+    uint32_t primIn[15] = {
+        x_len, signs_bytes, total_rows, desc_len,
+        (uint32_t)b_ptq_all_bytes, y_len, 4u,
+        n_tok, n_experts, D, MI, rot_in, rot_mid, grain, flags
+    };
+
+    remote_arg pra[8];
+    memset(pra, 0, sizeof(pra));
+    pra[0].buf.pv = primIn;
+    pra[0].buf.nLen = sizeof(primIn);
+    pra[1].buf.pv = (void *)X_bf16_rpcmem;
+    pra[1].buf.nLen = (size_t)x_len * sizeof(uint16_t);
+    pra[2].buf.pv = (void *)signs_in_mid_rpcmem;
+    pra[2].buf.nLen = (size_t)signs_bytes;
+    pra[3].buf.pv = (void *)tok_idx_rpcmem;
+    pra[3].buf.nLen = (size_t)total_rows * sizeof(int32_t);
+    pra[4].buf.pv = (void *)desc_rpcmem;
+    pra[4].buf.nLen = (size_t)desc_len * sizeof(int32_t);
+    pra[5].buf.pv = (void *)B_ptq_all_rpcmem;
+    pra[5].buf.nLen = b_ptq_all_bytes;
+    pra[6].buf.pv = (void *)Y_bf16_rpcmem;
+    pra[6].buf.nLen = (size_t)y_len * sizeof(uint16_t);
+    pra[7].buf.pv = (void *)out_stats_rpcmem;
+    pra[7].buf.nLen = 4u * sizeof(int32_t);
+
+    return p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 6, 6, 2, 0, 0), pra);
 }
 
 #endif

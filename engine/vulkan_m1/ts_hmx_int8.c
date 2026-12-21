@@ -391,10 +391,399 @@ static int run_expert_dsp_or_sim(
         if (prof) {
             prof->npu_experts += 1u;
             prof->npu_rows += M;
+            prof->rpc_calls += 2u;
         }
     }
     free(xr); free(h); free(hr);
     return rc;
+}
+
+/* ---- PR D: Lossless 1-pass merge64 host model + Method 6 single-call batched runtime ---- */
+
+static int32_t host_round_f32_i32(float x) {
+    return (x >= 0.0f) ? (int32_t)(x + 0.5f) : (int32_t)(x - 0.5f);
+}
+
+static float host_merge64_128(
+    const int8_t t0[128], float d0,
+    const int8_t t1[128], float d1,
+    int8_t w_out[128]
+) {
+    const int8_t *p0 = t0, *p1 = t1;
+    float s0 = d0, s1 = d1;
+    if (fabsf(s1) > fabsf(s0)) { p0 = t1; p1 = t0; s0 = d1; s1 = d0; }
+    if (s0 == 0.0f) { memset(w_out, 0, 128); return 0.0f; }
+    int32_t r = host_round_f32_i32(64.0f * (s1 / s0));
+    if (r > 63) r = 63;
+    if (r < -63) r = -63;
+    for (uint32_t k = 0; k < 128u; ++k) {
+        int32_t v = ((int32_t)p0[k] << 6) + r * (int32_t)p1[k];
+        if (v > 127) v = 127;
+        if (v < -127) v = -127;
+        w_out[k] = (int8_t)v;
+    }
+    return s0;
+}
+
+static int hmx_int8_gemm_merge64_sim(
+    const int8_t *q_i8,
+    const float *act_scales,
+    uint32_t M, uint32_t K,
+    const uint8_t *w_ptq, uint32_t N, uint32_t planes,
+    TsInt8Grain grain, int simulate_hmx_shift6,
+    float *out_f32
+) {
+    uint32_t nb = K / 128u;
+    size_t row_bytes = (size_t)nb * planes * 28u;
+    memset(out_f32, 0, (size_t)M * N * sizeof(float));
+    int8_t t0[128], t1[128], w[128];
+
+    for (uint32_t n = 0; n < N; ++n) {
+        const uint8_t *w_row = w_ptq + (size_t)n * row_bytes;
+        for (uint32_t b = 0; b < nb; ++b) {
+            float d;
+            int is_m64 = (planes == 2u);
+            if (is_m64) {
+                const uint8_t *pl0 = w_row + (size_t)b * 56u;
+                float d0 = ts_ptq1_extract_trits(pl0, t0);
+                float d1 = ts_ptq1_extract_trits(pl0 + 28u, t1);
+                d = host_merge64_128(t0, d0, t1, d1, w);
+            } else {
+                d = ts_ptq1_extract_trits(w_row + (size_t)b * 28u, w);
+            }
+            int32_t wsum = 0;
+            for (uint32_t k = 0; k < 128u; ++k) wsum += (int32_t)w[k];
+            int32_t zp_center = (is_m64 && simulate_hmx_shift6) ? (32768 << 6) : 32768;
+            int32_t ib = zp_center - (wsum << 7);
+
+            for (uint32_t m = 0; m < M; ++m) {
+                const int8_t *qm = q_i8 + (size_t)m * K + (size_t)b * 128u;
+                if (grain == TS_INT8_GRAIN_PER_32) {
+                    const float *scm = act_scales + ((size_t)m * nb + b) * 4u;
+                    float sc_mul = is_m64 ? (d * 0.015625f) : d;
+                    for (uint32_t sb = 0; sb < 4u; ++sb) {
+                        int32_t s32 = 0;
+                        for (uint32_t j = 0; j < 32u; ++j) s32 += (int32_t)w[sb * 32u + j] * (int32_t)qm[sb * 32u + j];
+                        out_f32[(size_t)m * N + n] += (float)s32 * (sc_mul * scm[sb]);
+                    }
+                } else {
+                    int32_t acc_u = 0;
+                    for (uint32_t k = 0; k < 128u; ++k) {
+                        uint8_t qu = (uint8_t)((uint8_t)qm[k] ^ 0x80u);
+                        acc_u += (int32_t)qu * (int32_t)w[k];
+                    }
+                    int32_t biased = acc_u + ib;
+                    float sa = (grain == TS_INT8_GRAIN_PER_TOKEN) ? act_scales[m]
+                             : (grain == TS_INT8_GRAIN_PER_128) ? act_scales[(size_t)m * nb + b]
+                             : act_scales[0];
+                    if (is_m64 && simulate_hmx_shift6) {
+                        if (biased < 0 || (biased >> 6) > 65535) return -3;
+                        int32_t shifted = (biased >> 6) - 32768;
+                        out_f32[(size_t)m * N + n] += (float)shifted * (d * sa);
+                    } else if (is_m64) {
+                        int32_t sum128 = biased - 32768;
+                        out_f32[(size_t)m * N + n] += (float)sum128 * ((d * 0.015625f) * sa);
+                    } else {
+                        if (biased < 0 || biased > 65535) return -3;
+                        int32_t sum128 = biased - 32768;
+                        out_f32[(size_t)m * N + n] += (float)sum128 * (d * sa);
+                    }
+                }
+            }
+        }
+    }
+    return 0;
+}
+
+int ts_hmx_int8_sim_expert_merge64_f32(
+    const uint16_t *x_bf16,
+    uint32_t M, uint32_t x_stride,
+    const TsExpertRecord *record,
+    TsInt8Grain grain,
+    int simulate_hmx_shift6,
+    float *y_f32, uint32_t y_stride,
+    TsHmxInt8Prof *prof
+) {
+    if (!x_bf16 || !record || !y_f32 || M == 0u) return -1;
+    uint32_t D = record->d_model, MI = record->d_ff;
+    uint32_t n_sc_in = ts_int8_scale_count(M, D, grain);
+    uint32_t n_sc_mid = ts_int8_scale_count(M, MI, grain);
+    float *xr = (float *)malloc((size_t)M * D * sizeof(float));
+    int8_t *xq = (int8_t *)malloc((size_t)M * D);
+    float *xsc = (float *)malloc((size_t)n_sc_in * sizeof(float));
+    float *g_out = (float *)malloc((size_t)M * MI * sizeof(float));
+    float *u_out = (float *)malloc((size_t)M * MI * sizeof(float));
+    float *h = (float *)malloc((size_t)M * MI * sizeof(float));
+    float *hr = (float *)malloc((size_t)M * MI * sizeof(float));
+    int8_t *hq = (int8_t *)malloc((size_t)M * MI);
+    float *hsc = (float *)malloc((size_t)n_sc_mid * sizeof(float));
+    float *y_tmp = (float *)malloc((size_t)M * D * sizeof(float));
+    if (!xr || !xq || !xsc || !g_out || !u_out || !h || !hr || !hq || !hsc || !y_tmp) {
+        free(xr); free(xq); free(xsc); free(g_out); free(u_out);
+        free(h); free(hr); free(hq); free(hsc); free(y_tmp);
+        return -2;
+    }
+    for (uint32_t m = 0; m < M; ++m)
+        ts_rot_bf16_to_f32(x_bf16 + (size_t)m * x_stride, D, record->rot_in_dim, record->signs_in, xr + (size_t)m * D);
+    ts_int8_quantize_batch(xr, M, D, grain, xq, xsc);
+    size_t gu_part = (size_t)MI * (D / 128u) * record->gate_up_planes * 28u;
+    int rc = hmx_int8_gemm_merge64_sim(xq, xsc, M, D, record->gate_up, MI, record->gate_up_planes, grain, simulate_hmx_shift6, g_out);
+    if (rc == 0) rc = hmx_int8_gemm_merge64_sim(xq, xsc, M, D, record->gate_up + gu_part, MI, record->gate_up_planes, grain, simulate_hmx_shift6, u_out);
+    if (rc == 0) {
+        for (size_t i = 0; i < (size_t)M * MI; ++i) h[i] = ts_silu_f32(g_out[i]) * u_out[i];
+        for (uint32_t m = 0; m < M; ++m)
+            ts_rot_f32(h + (size_t)m * MI, MI, record->rot_mid_dim, record->signs_mid, hr + (size_t)m * MI);
+        ts_int8_quantize_batch(hr, M, MI, grain, hq, hsc);
+        rc = hmx_int8_gemm_merge64_sim(hq, hsc, M, MI, record->down, D, record->down_planes, grain, simulate_hmx_shift6, y_tmp);
+        if (rc == 0) {
+            for (uint32_t m = 0; m < M; ++m)
+                memcpy(y_f32 + (size_t)m * y_stride, y_tmp + (size_t)m * D, (size_t)D * sizeof(float));
+            if (prof) { prof->npu_experts += 1u; prof->npu_rows += M; }
+        }
+    }
+    free(xr); free(xq); free(xsc); free(g_out); free(u_out);
+    free(h); free(hr); free(hq); free(hsc); free(y_tmp);
+    return rc;
+}
+
+/* Reusable ION staging pool for Method 6 batched execution (allocated lazily only when batch mode is used). */
+static uint8_t  *g_b_wgt = NULL;     static int g_b_wgt_rpc = 0;   static size_t g_b_wgt_cap = 0;
+static uint16_t *g_b_x   = NULL;     static int g_b_x_rpc   = 0;   static size_t g_b_x_cap   = 0;
+static uint16_t *g_b_y   = NULL;     static int g_b_y_rpc   = 0;   static size_t g_b_y_cap   = 0;
+static uint8_t  *g_b_sgn = NULL;     static int g_b_sgn_rpc = 0;   static size_t g_b_sgn_cap = 0;
+static int32_t  *g_b_tok = NULL;     static int g_b_tok_rpc = 0;   static size_t g_b_tok_cap = 0;
+static int32_t  *g_b_dsc = NULL;     static int g_b_dsc_rpc = 0;   static size_t g_b_dsc_cap = 0;
+static int32_t  *g_b_st  = NULL;     static int g_b_st_rpc  = 0;
+static int g_b_m6_ok = 1;
+static int g_b_st_logged = 0;
+
+static void free_batch_ion_pool(void) {
+    tf_hmx_free_staging(g_b_wgt, g_b_wgt_rpc); g_b_wgt = NULL; g_b_wgt_rpc = 0; g_b_wgt_cap = 0;
+    tf_hmx_free_staging(g_b_x,   g_b_x_rpc);   g_b_x   = NULL; g_b_x_rpc   = 0; g_b_x_cap   = 0;
+    tf_hmx_free_staging(g_b_y,   g_b_y_rpc);   g_b_y   = NULL; g_b_y_rpc   = 0; g_b_y_cap   = 0;
+    tf_hmx_free_staging(g_b_sgn, g_b_sgn_rpc); g_b_sgn = NULL; g_b_sgn_rpc = 0; g_b_sgn_cap = 0;
+    tf_hmx_free_staging(g_b_tok, g_b_tok_rpc); g_b_tok = NULL; g_b_tok_rpc = 0; g_b_tok_cap = 0;
+    tf_hmx_free_staging(g_b_dsc, g_b_dsc_rpc); g_b_dsc = NULL; g_b_dsc_rpc = 0; g_b_dsc_cap = 0;
+    tf_hmx_free_staging(g_b_st,  g_b_st_rpc);  g_b_st  = NULL; g_b_st_rpc  = 0;
+    g_b_m6_ok = 1;
+    g_b_st_logged = 0;
+}
+
+static int ensure_batch_ion_pool(size_t wgt_cap_want, size_t x_bytes, size_t y_bytes, size_t sgn_bytes, size_t tok_bytes, size_t dsc_bytes) {
+    if (wgt_cap_want > g_b_wgt_cap) {
+        tf_hmx_free_staging(g_b_wgt, g_b_wgt_rpc);
+        g_b_wgt = (uint8_t *)tf_hmx_alloc_staging(wgt_cap_want, &g_b_wgt_rpc);
+        if (!g_b_wgt) { g_b_wgt_cap = 0; return -2; }
+        g_b_wgt_cap = wgt_cap_want;
+    }
+    if (x_bytes > g_b_x_cap) {
+        tf_hmx_free_staging(g_b_x, g_b_x_rpc);
+        g_b_x = (uint16_t *)tf_hmx_alloc_staging(x_bytes, &g_b_x_rpc);
+        if (!g_b_x) { g_b_x_cap = 0; return -2; }
+        g_b_x_cap = x_bytes;
+    }
+    if (y_bytes > g_b_y_cap) {
+        tf_hmx_free_staging(g_b_y, g_b_y_rpc);
+        g_b_y = (uint16_t *)tf_hmx_alloc_staging(y_bytes, &g_b_y_rpc);
+        if (!g_b_y) { g_b_y_cap = 0; return -2; }
+        g_b_y_cap = y_bytes;
+    }
+    if (sgn_bytes > g_b_sgn_cap) {
+        tf_hmx_free_staging(g_b_sgn, g_b_sgn_rpc);
+        g_b_sgn = (uint8_t *)tf_hmx_alloc_staging(sgn_bytes, &g_b_sgn_rpc);
+        if (!g_b_sgn) { g_b_sgn_cap = 0; return -2; }
+        g_b_sgn_cap = sgn_bytes;
+    }
+    if (tok_bytes > g_b_tok_cap) {
+        tf_hmx_free_staging(g_b_tok, g_b_tok_rpc);
+        g_b_tok = (int32_t *)tf_hmx_alloc_staging(tok_bytes, &g_b_tok_rpc);
+        if (!g_b_tok) { g_b_tok_cap = 0; return -2; }
+        g_b_tok_cap = tok_bytes;
+    }
+    if (dsc_bytes > g_b_dsc_cap) {
+        tf_hmx_free_staging(g_b_dsc, g_b_dsc_rpc);
+        g_b_dsc = (int32_t *)tf_hmx_alloc_staging(dsc_bytes, &g_b_dsc_rpc);
+        if (!g_b_dsc) { g_b_dsc_cap = 0; return -2; }
+        g_b_dsc_cap = dsc_bytes;
+    }
+    if (!g_b_st) {
+        g_b_st = (int32_t *)tf_hmx_alloc_staging(16u, &g_b_st_rpc);
+        if (!g_b_st) return -2;
+    }
+    return 0;
+}
+
+int ts_hmx_int8_run_batch_bf16(
+    const uint16_t *x_all_bf16,
+    uint32_t n_tok,
+    const TsHmxBatchExpert *experts,
+    uint32_t n_experts,
+    uint32_t d_model,
+    uint32_t d_ff,
+    uint32_t rot_in_dim,
+    uint32_t rot_mid_dim,
+    const int8_t *signs_in,
+    const int8_t *signs_mid,
+    TsInt8Grain grain,
+    TsHmxInt8PassMode pass_mode,
+    int merge64,
+    uint16_t *ys_all_bf16,
+    TsHmxInt8Prof *prof
+) {
+    if (!g_hmx_i8_init) {
+        if (ts_hmx_int8_init(d_model, d_ff, NULL) != 0) return -1;
+    }
+    if (!x_all_bf16 || !experts || !ys_all_bf16 || n_tok == 0u || n_experts == 0u) return -1;
+
+    /* Host simulation fallback when DSP is disabled or Method 6 is unavailable */
+    if (!g_hmx_i8_try_dsp || !tf_hmx_ready() || !g_b_m6_ok) {
+        for (uint32_t e = 0u; e < n_experts; ++e) {
+            const TsHmxBatchExpert *ex = &experts[e];
+            if (!merge64) {
+                int rc = ts_hmx_int8_run_expert_grouped_bf16(
+                    x_all_bf16, ex->pairs_xy, ex->M, ex->record, ex->planes,
+                    d_model, d_ff, rot_in_dim, rot_mid_dim, signs_in, signs_mid,
+                    grain, pass_mode, ys_all_bf16, prof);
+                if (rc != 0) return rc;
+            } else {
+                uint16_t *gx = (uint16_t *)malloc((size_t)ex->M * d_model * sizeof(uint16_t));
+                float *gy = (float *)malloc((size_t)ex->M * d_model * sizeof(float));
+                if (!gx || !gy) { free(gx); free(gy); return -2; }
+                for (uint32_t m = 0u; m < ex->M; ++m)
+                    memcpy(gx + (size_t)m * d_model, x_all_bf16 + (size_t)ex->pairs_xy[m * 2u] * d_model, (size_t)d_model * 2u);
+                size_t gu_b = (size_t)(2u * d_ff) * (d_model / 128u) * ex->planes * 28u;
+                TsExpertRecord rec = {
+                    .gate_up = ex->record, .down = ex->record + gu_b,
+                    .d_model = d_model, .d_ff = d_ff,
+                    .gate_up_planes = ex->planes, .down_planes = ex->planes,
+                    .rot_in_dim = rot_in_dim, .rot_mid_dim = rot_mid_dim,
+                    .signs_in = signs_in, .signs_mid = signs_mid
+                };
+                int rc = ts_hmx_int8_sim_expert_merge64_f32(gx, ex->M, d_model, &rec, grain, 1, gy, d_model, prof);
+                if (rc == 0) {
+                    for (uint32_t m = 0u; m < ex->M; ++m) {
+                        uint16_t *dst = ys_all_bf16 + (size_t)ex->pairs_xy[m * 2u + 1u] * d_model;
+                        for (uint32_t c = 0u; c < d_model; ++c) dst[c] = ts_f32_to_bf16_rne(gy[(size_t)m * d_model + c]);
+                    }
+                }
+                free(gx); free(gy);
+                if (rc != 0) return rc;
+            }
+        }
+        return 0;
+    }
+
+    /* Configurable batched ION staging pool (default 32 MiB -> ~23 2-plane experts / 46 1-plane experts per RPC!) */
+    size_t batch_mb = 32u;
+    const char *emb = getenv("TF_VK_HMX_INT8_BATCH_MB");
+    if (emb) {
+        int v = atoi(emb);
+        if (v >= 4 && v <= 256) batch_mb = (size_t)v;
+    }
+    size_t wgt_cap_want = batch_mb * 1024u * 1024u;
+    uint32_t total_rows_all = 0u;
+    for (uint32_t e = 0u; e < n_experts; ++e) total_rows_all += experts[e].M;
+
+    if (ensure_batch_ion_pool(
+            wgt_cap_want,
+            (size_t)n_tok * d_model * sizeof(uint16_t),
+            (size_t)total_rows_all * d_model * sizeof(uint16_t),
+            (size_t)d_model + (size_t)d_ff,
+            (size_t)total_rows_all * sizeof(int32_t),
+            (size_t)n_experts * 4u * sizeof(int32_t)) != 0) {
+        g_b_m6_ok = 0;
+        return ts_hmx_int8_run_batch_bf16(x_all_bf16, n_tok, experts, n_experts, d_model, d_ff,
+                                          rot_in_dim, rot_mid_dim, signs_in, signs_mid, grain, pass_mode, merge64, ys_all_bf16, prof);
+    }
+
+    uint64_t ts0 = prof ? hmx_now_ns() : 0;
+    memcpy(g_b_x, x_all_bf16, (size_t)n_tok * d_model * sizeof(uint16_t));
+    if (signs_in) memcpy(g_b_sgn, signs_in, d_model);
+    else memset(g_b_sgn, 1, d_model);
+    if (signs_mid) memcpy(g_b_sgn + d_model, signs_mid, d_ff);
+    else memset(g_b_sgn + d_model, 1, d_ff);
+    if (prof) prof->stage_ns += (hmx_now_ns() - ts0);
+
+    uint32_t flags = (uint32_t)pass_mode | (g_hmx_i8_dsp_force_hvx ? 2u : 0u) | (merge64 ? 4u : 0u);
+    uint32_t e_start = 0u;
+    while (e_start < n_experts) {
+        uint64_t ts1 = prof ? hmx_now_ns() : 0;
+        size_t w_off = 0u;
+        uint32_t r_off = 0u;
+        uint32_t e_end = e_start;
+        while (e_end < n_experts) {
+            const TsHmxBatchExpert *ex = &experts[e_end];
+            size_t gu_b = (size_t)(2u * d_ff) * (d_model / 128u) * ex->planes * 28u;
+            size_t dn_b = (size_t)d_model * (d_ff / 128u) * ex->planes * 28u;
+            size_t rec_b = gu_b + dn_b;
+            size_t aligned_off = (w_off + 127u) & ~((size_t)127u);
+            if (e_end > e_start && aligned_off + rec_b > g_b_wgt_cap) break;
+            if (aligned_off + rec_b > g_b_wgt_cap) return -2;
+            memcpy(g_b_wgt + aligned_off, ex->record, rec_b);
+            uint32_t bi = e_end - e_start;
+            g_b_dsc[bi * 4u + 0u] = (int32_t)aligned_off;
+            g_b_dsc[bi * 4u + 1u] = (int32_t)ex->planes;
+            g_b_dsc[bi * 4u + 2u] = (int32_t)r_off;
+            g_b_dsc[bi * 4u + 3u] = (int32_t)ex->M;
+            for (uint32_t m = 0u; m < ex->M; ++m) {
+                g_b_tok[r_off + m] = (int32_t)ex->pairs_xy[m * 2u + 0u];
+            }
+            w_off = aligned_off + rec_b;
+            r_off += ex->M;
+            e_end++;
+        }
+        uint32_t n_sub = e_end - e_start;
+        uint64_t td0 = prof ? hmx_now_ns() : 0;
+        if (prof) prof->stage_ns += (td0 - ts1);
+
+        memset(g_b_st, 0, 16u);
+        int rc = tf_hmx_gemm_ts_int8_batch(
+            g_b_x, n_tok,
+            g_b_sgn, d_model + d_ff,
+            g_b_tok, r_off,
+            g_b_dsc, n_sub,
+            g_b_wgt, w_off,
+            g_b_y, g_b_st,
+            d_model, d_ff, rot_in_dim, rot_mid_dim, (uint32_t)grain, flags
+        );
+        uint64_t td1 = prof ? hmx_now_ns() : 0;
+        if (rc != 0) {
+            g_b_m6_ok = 0;
+            fprintf(stderr, "VK_HMX_INT8_BATCH: DSP method 6 unavailable (rc=0x%x; rebuild libhmx_prefill_skel.so); falling back\n", rc);
+            return ts_hmx_int8_run_batch_bf16(x_all_bf16, n_tok, experts + e_start, n_experts - e_start, d_model, d_ff,
+                                              rot_in_dim, rot_mid_dim, signs_in, signs_mid, grain, pass_mode, merge64, ys_all_bf16, prof);
+        }
+        if (!g_b_st_logged) {
+            g_b_st_logged = 1;
+            fprintf(stderr, "HMX_I8_SELFTEST status=%d hmx_tiles=%d hvx_fb_exp=%d merge64=%d\n",
+                    g_b_st[0], g_b_st[1], g_b_st[2], merge64);
+        }
+
+        /* Scatter BF16 outputs from contiguous batch Y into b_moe_ys_mb */
+        uint32_t cur_r = 0u;
+        for (uint32_t ei = e_start; ei < e_end; ++ei) {
+            const TsHmxBatchExpert *ex = &experts[ei];
+            for (uint32_t m = 0u; m < ex->M; ++m) {
+                uint32_t out_row = ex->pairs_xy[m * 2u + 1u];
+                memcpy(ys_all_bf16 + (size_t)out_row * d_model,
+                       g_b_y + (size_t)(cur_r + m) * d_model,
+                       (size_t)d_model * sizeof(uint16_t));
+            }
+            cur_r += ex->M;
+        }
+        uint64_t ts2 = prof ? hmx_now_ns() : 0;
+        if (prof) {
+            prof->dsp_sum_ns += (td1 - td0);
+            prof->scale_ns += (ts2 - td1);
+            prof->npu_experts += n_sub;
+            prof->npu_rows += r_off;
+            prof->rpc_calls += 1u;
+            prof->selftest_status = (uint32_t)g_b_st[0];
+            prof->zero_copy_ok = (uint32_t)g_hmx_i8_zc;
+        }
+        e_start = e_end;
+    }
+    return 0;
 }
 
 int ts_hmx_int8_init(uint32_t d_model, uint32_t d_ff, int *out_zero_copy_ok) {
@@ -459,6 +848,7 @@ int ts_hmx_int8_init(uint32_t d_model, uint32_t d_ff, int *out_zero_copy_ok) {
 }
 
 void ts_hmx_int8_shutdown(void) {
+    free_batch_ion_pool();
     tf_hmx_free_staging(g_stage_rec[0], g_stage_rec_rpc[0]); g_stage_rec[0] = NULL; g_stage_rec_rpc[0] = 0;
     tf_hmx_free_staging(g_stage_rec[1], g_stage_rec_rpc[1]); g_stage_rec[1] = NULL; g_stage_rec_rpc[1] = 0;
     tf_hmx_free_staging(g_dsp_a_i8, g_dsp_a_i8_rpc); g_dsp_a_i8 = NULL; g_dsp_a_i8_rpc = 0;

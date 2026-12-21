@@ -73,6 +73,32 @@ interface hmx_prefill {
         in long grain,
         in long pass_mode
     );
+
+    /*
+     * Method 6 (PR D): Batched fused-expert NPU INT8 execution (1 FastRPC call per batch/layer).
+     * Runs input H128 rotation + INT8 quant ONCE on DSP HVX across n_tok tokens, then for every expert
+     * in desc[e*4 + {0:rec_byte_off, 1:planes, 2:pair_off, 3:M}]:
+     *   gate_up (HMX INT8 with 3-worker pipelined HVX unpack) -> SiLU -> rot_mid -> quant -> down -> BF16 out.
+     * flags: bit 0 = pass_mode, bit 1 = force_hvx, bit 2 = merge64 (1-pass lossless), bit 3 = skip_selftest.
+     * out_stats[4]: [0]=selftest_status, [1]=hmx_tiles_run, [2]=hvx_fallback_experts, [3]=reserved.
+     */
+    AEEResult gemm_ts_int8_batch(
+        in sequence<unsigned short> X_bf16,
+        in sequence<octet> signs_in_mid,
+        in sequence<long> tok_idx,
+        in sequence<long> desc,
+        in sequence<octet> B_ptq_all,
+        rout sequence<unsigned short> Y_bf16,
+        rout sequence<long> out_stats,
+        in long n_tok,
+        in long n_experts,
+        in long D,
+        in long MI,
+        in long rot_in,
+        in long rot_mid,
+        in long grain,
+        in long flags
+    );
 };
 
 #endif
