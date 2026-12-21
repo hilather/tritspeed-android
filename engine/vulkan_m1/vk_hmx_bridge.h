@@ -20,6 +20,10 @@ int tf_hmx_ready(void);
 /* Close HMX session and free internal scratch ION buffers. */
 void tf_hmx_shutdown(void);
 
+/* Free internal A/C scratch ION buffers while keeping the CDSP session handle open.
+ * Scratch buffers are lazily re-allocated on the next tf_hmx_gemm_q4_bf16 call. */
+void tf_hmx_free_scratch(void);
+
 /* Byte size required for a Q4 HMX weight matrix of shape [N_out x K_in] (K%512==0, N%64==0). */
 size_t tf_hmx_q4_bytes(uint32_t n_out, uint32_t k_in);
 
@@ -36,6 +40,16 @@ void *tf_hmx_pack_q4_from_vk(
     const uint16_t *bi_bf16,
     uint32_t n_out,
     uint32_t k_in
+);
+
+/* Multi-threaded variant (n_threads >= 1, bit-identical output to tf_hmx_pack_q4_from_vk). */
+void *tf_hmx_pack_q4_from_vk_mt(
+    const uint8_t *w_q4,
+    const uint16_t *sc_bf16,
+    const uint16_t *bi_bf16,
+    uint32_t n_out,
+    uint32_t k_in,
+    uint32_t n_threads
 );
 
 void tf_hmx_free_weight(void *ptr);

@@ -233,6 +233,11 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         echo "zig test $tf"
         "$ZIG" test -lc "$tf"
     done
+    echo "hmx_reserve_release_test (C host test)"
+    "$ZIG" cc -O2 -Wall -Wextra -DTF_HMX_HOST_TEST -Iengine/vulkan_m1 \
+        tests/hmx_reserve_release_test.c engine/vulkan_m1/vk_hmx_bridge.c \
+        -lm -lpthread -o "$out/hmx_reserve_release_test"
+    "$out/hmx_reserve_release_test"
 else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2
     exit 1

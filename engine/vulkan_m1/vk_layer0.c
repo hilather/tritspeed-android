@@ -314,9 +314,16 @@ fail:
     return NULL;
 }
 
-int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
-    VkCtx *c = (VkCtx *)opaque;
-    if (!c || c->buf_count >= MAX_BUFS || bytes == 0) return -1;
+static int32_t alloc_buf_impl(VkCtx *c, size_t bytes, void **out_mapped, int force_dedicated) {
+    if (!c || bytes == 0) return -1;
+    int32_t slot = -1;
+    for (uint32_t i = 0; i < c->buf_count; ++i) {
+        if (c->bufs[i].buffer == VK_NULL_HANDLE) { slot = (int32_t)i; break; }
+    }
+    if (slot < 0) {
+        if (c->buf_count >= MAX_BUFS) return -1;
+        slot = (int32_t)c->buf_count;
+    }
     VkBuf b = {0};
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
@@ -344,7 +351,7 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         }
     }
     if (idx == UINT32_MAX) { drop_buf(c, &b); return -1; }
-    if (mr.size < SLAB_BYTES) {
+    if (!force_dedicated && mr.size < SLAB_BYTES) {
         VkDeviceSize align = mr.alignment < 256 ? 256 : mr.alignment;
         int32_t sidx = -1;
         for (uint32_t s = 0; s < c->slab_count; ++s) {
@@ -388,10 +395,43 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         if (vkMapMemory(c->device, b.memory, 0, bytes, 0, &b.mapped) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
     }
     b.size = bytes;
-    int32_t id = (int32_t)c->buf_count++;
-    c->bufs[id] = b;
+    if ((uint32_t)slot == c->buf_count) c->buf_count++;
+    c->bufs[slot] = b;
     if (out_mapped) *out_mapped = b.mapped;
-    return id;
+    return slot;
+}
+
+int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
+    return alloc_buf_impl((VkCtx *)opaque, bytes, out_mapped, 0);
+}
+
+int32_t tf_vk_l0_alloc_dedicated(void *opaque, size_t bytes, void **out_mapped) {
+    return alloc_buf_impl((VkCtx *)opaque, bytes, out_mapped, 1);
+}
+
+void tf_vk_l0_free_buf(void *opaque, int32_t buf_id) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || buf_id < 0 || (uint32_t)buf_id >= c->buf_count) return;
+    if (c->bufs[buf_id].buffer == VK_NULL_HANDLE) return;
+    vkDeviceWaitIdle(c->device);
+    drop_buf(c, &c->bufs[buf_id]);
+}
+
+int tf_vk_l0_update_set_buf(void *opaque, int32_t set_id, uint32_t binding, int32_t buf_id) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || set_id < 0 || (uint32_t)set_id >= c->set_count) return -1;
+    if (buf_id < 0 || (uint32_t)buf_id >= c->buf_count || c->bufs[buf_id].buffer == VK_NULL_HANDLE) return -1;
+    VkDescriptorBufferInfo info = { c->bufs[buf_id].buffer, 0, c->bufs[buf_id].size };
+    VkWriteDescriptorSet write = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = c->sets[set_id],
+        .dstBinding = binding,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = &info,
+    };
+    vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    return 0;
 }
 
 int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,

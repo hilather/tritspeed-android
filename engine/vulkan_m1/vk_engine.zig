@@ -94,6 +94,9 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_open(pipes: [*]const TfVkSpv, pipe_count: u32) ?*anyopaque;
     pub extern "c" fn tf_vk_l0_close(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
+    pub extern "c" fn tf_vk_l0_alloc_dedicated(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
+    pub extern "c" fn tf_vk_l0_free_buf(ctx: *anyopaque, buf_id: i32) void;
+    pub extern "c" fn tf_vk_l0_update_set_buf(ctx: *anyopaque, set_id: i32, binding: u32, buf_id: i32) c_int;
     pub extern "c" fn tf_vk_l0_make_set(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, count: u32) i32;
     pub extern "c" fn tf_vk_l0_make_set_ranged(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, offsets: [*]const u64, ranges: [*]const u64, count: u32) i32;
     pub extern "c" fn tf_vk_l0_begin(ctx: *anyopaque) c_int;
@@ -115,7 +118,9 @@ const c = struct {
     pub extern "c" fn tf_hmx_init() c_int;
     pub extern "c" fn tf_hmx_ready() c_int;
     pub extern "c" fn tf_hmx_shutdown() void;
+    pub extern "c" fn tf_hmx_free_scratch() void;
     pub extern "c" fn tf_hmx_pack_q4_from_vk(w_q4: [*]const u8, sc_bf16: [*]const u16, bi_bf16: [*]const u16, n_out: u32, k_in: u32) ?*anyopaque;
+    pub extern "c" fn tf_hmx_pack_q4_from_vk_mt(w_q4: [*]const u8, sc_bf16: [*]const u16, bi_bf16: [*]const u16, n_out: u32, k_in: u32, n_threads: u32) ?*anyopaque;
     pub extern "c" fn tf_hmx_free_weight(ptr: ?*anyopaque) void;
     pub extern "c" fn tf_hmx_gemm_q4_bf16(a_bf16: [*]const u16, a_stride: u32, b_q4: ?*const anyopaque, c_bf16: [*]u16, c_stride: u32, c_col_off: u32, m: u32, k: u32, n: u32) c_int;
 };
@@ -265,6 +270,12 @@ const VkBuf = struct {
     fn alloc(vk: *anyopaque, bytes: usize) !VkBuf {
         var mapped: ?*anyopaque = null;
         const id = c.tf_vk_l0_alloc(vk, bytes, &mapped);
+        if (id < 0 or mapped == null) return error.VkAllocFailed;
+        return .{ .id = id, .ptr = @ptrCast(mapped.?), .len = bytes };
+    }
+    fn allocDedicated(vk: *anyopaque, bytes: usize) !VkBuf {
+        var mapped: ?*anyopaque = null;
+        const id = c.tf_vk_l0_alloc_dedicated(vk, bytes, &mapped);
         if (id < 0 or mapped == null) return error.VkAllocFailed;
         return .{ .id = id, .ptr = @ptrCast(mapped.?), .len = bytes };
     }
@@ -809,12 +820,15 @@ const ExpertCache = struct {
     };
     const PLE_CACHE_SIZE: usize = 16384;
     const EMB_CACHE_SIZE: usize = 1024;
+    const W3SetBinding = struct { set_id: i32, binding: u32 };
 
     slots: u32,
     half_slots: u32,
     p2_w0_end: u32 = 0,
     p2_w1_end: u32 = 0,
     slots_p2: u32 = 0,
+    w3_reserved_slots: u32 = 0,
+    w3_active: bool = false,
     exp_bits: u8 = 4,
     w_stride: u32,
     w_stride_p1: u32 = 0,
@@ -829,6 +843,7 @@ const ExpertCache = struct {
     b_w1: VkBuf,
     b_w2: VkBuf = undefined,
     b_w3: VkBuf = undefined,
+    b_w3_dummy: VkBuf = undefined,
     b_s: VkBuf,
     b_gs_gate: VkBuf,
     b_gs_up: VkBuf,
@@ -1616,7 +1631,7 @@ const ExpertCache = struct {
         }
     }
 
-    fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32, exp_bits: u8, ts_stride: u32, all_one_plane: bool) !ExpertCache {
+    fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, extra_decode_mb: usize, mi: u32, d: u32, exp_bits: u8, ts_stride: u32, all_one_plane: bool) !ExpertCache {
         const gate_w: u32 = (mi * (d / 8)) * @as(u32, exp_bits);
         const up_w: u32 = gate_w;
         const down_w: u32 = (d * (mi / 8)) * @as(u32, exp_bits);
@@ -1631,7 +1646,8 @@ const ExpertCache = struct {
         const s_stride: u32 = if (ts_stride > 0) 256 else gate_s + up_s + down_s;
         const per_slot: usize = @as(usize, w_stride) + @as(usize, s_stride) + 12;
         const max_per_ssbo: u32 = @intCast((@as(usize, 2040) * 1024 * 1024) / w_stride);
-        const max_slots_p2: u32 = if (ts_stride > 0) max_per_ssbo * 3 else max_per_ssbo * 2;
+        const want_reserved_w3: bool = (ts_stride > 0 and extra_decode_mb > 0);
+        const max_slots_p2: u32 = if (ts_stride > 0 and !want_reserved_w3) max_per_ssbo * 3 else max_per_ssbo * 2;
 
         var slots_p2: u32 = 0;
         var slots_p1: u32 = 0;
@@ -1653,17 +1669,27 @@ const ExpertCache = struct {
             slots_p2 = @min(want_slots, max_slots_p2);
             slots_p1 = 0;
         }
-        const slots: u32 = slots_p2 + slots_p1;
         var p2_w0_end: u32 = (slots_p2 + 1) / 2;
         var p2_w1_end: u32 = slots_p2;
         var w3_slots: u32 = 0;
-        if (ts_stride > 0 and slots_p2 > max_per_ssbo * 2) {
+        var w3_reserved_slots: u32 = 0;
+        if (want_reserved_w3) {
+            const extra_bytes: usize = extra_decode_mb * 1024 * 1024;
+            const want_w3: u32 = @intCast(extra_bytes / per_slot);
+            w3_reserved_slots = @min(want_w3, max_per_ssbo);
+            if (w3_reserved_slots > 0) {
+                p2_w0_end = (slots_p2 + 1) / 2;
+                p2_w1_end = slots_p2;
+                slots_p2 += w3_reserved_slots;
+            }
+        } else if (ts_stride > 0 and slots_p2 > max_per_ssbo * 2) {
             const s0: u32 = (slots_p2 + 2) / 3;
             const s1: u32 = (slots_p2 - s0 + 1) / 2;
             p2_w0_end = s0;
             p2_w1_end = s0 + s1;
             w3_slots = slots_p2 - p2_w1_end;
         }
+        const slots: u32 = slots_p2 + slots_p1;
         const half_slots: u32 = p2_w0_end;
         const w1_slots: u32 = @max(@as(u32, 1), p2_w1_end - p2_w0_end);
 
@@ -1671,6 +1697,7 @@ const ExpertCache = struct {
         const b_w1 = try VkBuf.alloc(vk, @as(usize, w1_slots) * w_stride);
         const b_w2 = if (slots_p1 > 0) try VkBuf.alloc(vk, @as(usize, slots_p1) * w_stride_p1) else try VkBuf.alloc(vk, 4096);
         const b_w3 = if (w3_slots > 0) try VkBuf.alloc(vk, @as(usize, w3_slots) * w_stride) else try VkBuf.alloc(vk, 4096);
+        const b_w3_dummy = b_w3;
         const b_s = try VkBuf.alloc(vk, @as(usize, slots) * s_stride);
         const b_gs_gate = try VkBuf.alloc(vk, @as(usize, slots) * 4);
         const b_gs_up = try VkBuf.alloc(vk, @as(usize, slots) * 4);
@@ -1701,6 +1728,8 @@ const ExpertCache = struct {
             .p2_w0_end = p2_w0_end,
             .p2_w1_end = p2_w1_end,
             .slots_p2 = slots_p2,
+            .w3_reserved_slots = w3_reserved_slots,
+            .w3_active = (w3_slots > 0),
             .exp_bits = exp_bits,
             .w_stride = w_stride,
             .w_stride_p1 = w_stride_p1,
@@ -1715,6 +1744,7 @@ const ExpertCache = struct {
             .b_w1 = b_w1,
             .b_w2 = b_w2,
             .b_w3 = b_w3,
+            .b_w3_dummy = b_w3_dummy,
             .b_s = b_s,
             .b_gs_gate = b_gs_gate,
             .b_gs_up = b_gs_up,
@@ -1766,10 +1796,84 @@ const ExpertCache = struct {
         ec.lru_head = s;
     }
 
+    inline fn activeP2End(ec: *const ExpertCache) u32 {
+        return if (ec.w3_reserved_slots > 0 and !ec.w3_active) ec.p2_w1_end else ec.slots_p2;
+    }
+
+    pub inline fn activeSlots(ec: *const ExpertCache) u32 {
+        return ec.activeP2End() + (ec.slots - ec.slots_p2);
+    }
+
+    inline fn isSlotActive(ec: *const ExpertCache, s: usize) bool {
+        return s < ec.activeP2End() or s >= ec.slots_p2;
+    }
+
+    fn activateReservedW3(ec: *ExpertCache, vk: *anyopaque, w3_sets: []const W3SetBinding) bool {
+        if (ec.w3_reserved_slots == 0 or ec.w3_active) return true;
+        _ = c.tf_vk_l0_wait(vk);
+        const bytes: usize = @as(usize, ec.w3_reserved_slots) * ec.w_stride;
+        const new_w3 = VkBuf.allocDedicated(vk, bytes) catch |err| {
+            std.debug.print("VK_HMX_RELEASE: reserved b_w3 alloc ({d} MiB, {d} slots) failed ({s}); continuing decode with {d} active slots\n", .{
+                bytes / (1024 * 1024), ec.w3_reserved_slots, @errorName(err), ec.activeSlots(),
+            });
+            return false;
+        };
+        for (w3_sets) |ws| {
+            if (ws.set_id >= 0) {
+                if (c.tf_vk_l0_update_set_buf(vk, ws.set_id, ws.binding, new_w3.id) != 0) {
+                    for (w3_sets) |rb| {
+                        if (rb.set_id >= 0) _ = c.tf_vk_l0_update_set_buf(vk, rb.set_id, rb.binding, ec.b_w3_dummy.id);
+                    }
+                    c.tf_vk_l0_free_buf(vk, new_w3.id);
+                    std.debug.print("VK_HMX_RELEASE: b_w3 descriptor update failed; continuing decode with {d} active slots\n", .{ec.activeSlots()});
+                    return false;
+                }
+            }
+        }
+        const sinfo = ec.b_ts_sinfo.asU32();
+        for (ec.p2_w1_end..ec.slots_p2) |s| {
+            ec.slot_key[s] = -1;
+            sinfo[s] = 0;
+        }
+        ec.b_w3 = new_w3;
+        ec.w3_active = true;
+        return true;
+    }
+
+    fn deactivateReservedW3(ec: *ExpertCache, vk: *anyopaque, r: *reader_mod.Reader, w3_sets: []const W3SetBinding) void {
+        if (ec.w3_reserved_slots == 0 or !ec.w3_active) return;
+        ec.waitBgPrefetch(r);
+        _ = c.tf_vk_l0_wait(vk);
+        const sinfo = ec.b_ts_sinfo.asU32();
+        for (ec.p2_w1_end..ec.slots_p2) |s| {
+            const k = ec.slot_key[s];
+            if (k >= 0) {
+                ec.key_to_slot[@intCast(k)] = -1;
+                ec.slot_key[s] = -1;
+            }
+            if (ec.pinned.len > s) ec.pinned[s] = false;
+            if (ec.perm_pinned.len > s) ec.perm_pinned[s] = false;
+            sinfo[s] = 0;
+        }
+        ec.last_protected_m2 = @splat(-1);
+        ec.last_protected_m2_cnt = 0;
+        for (w3_sets) |ws| {
+            if (ws.set_id >= 0) _ = c.tf_vk_l0_update_set_buf(vk, ws.set_id, ws.binding, ec.b_w3_dummy.id);
+        }
+        const old_id = ec.b_w3.id;
+        ec.b_w3 = ec.b_w3_dummy;
+        ec.w3_active = false;
+        c.tf_vk_l0_free_buf(vk, old_id);
+    }
+
     fn evictLru(ec: *ExpertCache, prot: []const i32) i32 {
         var cur = ec.lru_tail;
         while (cur >= 0) {
             const cu: usize = @intCast(cur);
+            if (!ec.isSlotActive(cu)) {
+                cur = ec.lru_prev[cu];
+                continue;
+            }
             var is_prot = (ec.pinned.len > 0 and ec.pinned[cu]) or (ec.perm_pinned.len > 0 and ec.perm_pinned[cu]);
             for (prot) |ps| if (ps == cur) {
                 is_prot = true;
@@ -1782,7 +1886,7 @@ const ExpertCache = struct {
             cur = ec.lru_prev[cu];
         }
         for (0..ec.slots) |i| {
-            if (!(ec.perm_pinned.len > 0 and ec.perm_pinned[i])) return @intCast(i);
+            if (ec.isSlotActive(i) and !(ec.perm_pinned.len > 0 and ec.perm_pinned[i])) return @intCast(i);
         }
         return 0;
     }
@@ -1792,8 +1896,9 @@ const ExpertCache = struct {
         if (layer < ec.heat_here) {
             // Keep MTP layer 40 (~150-256 experts, <5.5% of cache) resident on large caches so
             // single-submit GPU-chained MTP hits ~99%+ without flash stalls or second submits.
-            const decay_end: usize = if (ec.slots >= 1024) 40 * 256 else ec.heat.len;
-            if (ec.slots >= 2048) {
+            const aslots = ec.activeSlots();
+            const decay_end: usize = if (aslots >= 1024) 40 * 256 else ec.heat.len;
+            if (aslots >= 2048) {
                 // Large cache (45%+ of all experts): 63/64 decay (half-life ~44 steps) preserves
                 // true Zipf-hot decode experts across long replies and turns without thrashing.
                 for (ec.heat[0..decay_end]) |*x| {
@@ -1811,7 +1916,7 @@ const ExpertCache = struct {
     inline fn bumpHeat(ec: *ExpertCache, layer: usize, key: usize) void {
         if (!ec.evict_lfu) return;
         if (layer == 40) {
-            if (ec.slots >= 1024) {
+            if (ec.activeSlots() >= 1024) {
                 ec.heat[key] = @as(u32, 1) << 30;
             } else {
                 ec.heat[key] +|= (4 << 16);
@@ -1823,14 +1928,15 @@ const ExpertCache = struct {
 
     fn evictVictim(ec: *ExpertCache, prot: []const i32) i32 {
         if (!ec.evict_lfu) return ec.evictLru(prot);
-        return perf_runtime.pickEvictVictimLfu(ec.slots, ec.slot_key, &ec.heat, ec.pinned, ec.perm_pinned, prot, ec.heat_here);
+        const hi: usize = if (ec.w3_reserved_slots > 0 and !ec.w3_active) ec.activeP2End() else ec.slots;
+        return perf_runtime.pickEvictVictimLfuRange(0, hi, ec.slot_key, &ec.heat, ec.pinned, ec.perm_pinned, prot, ec.heat_here);
     }
 
     fn evictVictimForKey(ec: *ExpertCache, key: usize, prot: []const i32) i32 {
         if (ec.ts_on and ec.slots_p2 < ec.slots) {
             const is_two = ec.ts_ents[key].two;
             const lo: usize = if (is_two) 0 else ec.slots_p2;
-            const hi: usize = if (is_two) ec.slots_p2 else ec.slots;
+            const hi: usize = if (is_two) ec.activeP2End() else ec.slots;
             if (ec.evict_lfu) {
                 return perf_runtime.pickEvictVictimLfuRange(lo, hi, ec.slot_key, &ec.heat, ec.pinned, ec.perm_pinned, prot, ec.heat_here);
             }
@@ -2847,6 +2953,12 @@ const LayerSets = struct {
     hmx_q: ?*anyopaque = null,
     hmx_k: ?*anyopaque = null,
     hmx_v: ?*anyopaque = null,
+    hmx_src_qkv: HmxSrcMat = .{},
+    hmx_src_z: HmxSrcMat = .{},
+    hmx_src_wout: HmxSrcMat = .{},
+    hmx_src_q: HmxSrcMat = .{},
+    hmx_src_k: HmxSrcMat = .{},
+    hmx_src_v: HmxSrcMat = .{},
     b_kc_id: i32 = -1,
     b_vc_id: i32 = -1,
     b_qn_id: i32 = -1,
@@ -3106,10 +3218,34 @@ pub fn envPrefillChunk() u32 {
     return @max(@as(u32, 2), @min(v, 1024));
 }
 
+const HmxSrcMat = struct {
+    w: ?[*]const u8 = null,
+    s: ?[*]const u16 = null,
+    b: ?[*]const u16 = null,
+    n: u32 = 0,
+    k: u32 = 0,
+};
+
 pub fn envHmxPrefill() bool {
     const ep = std.c.getenv("TF_VK_HMX_PREFILL") orelse return false;
     const s = std.mem.span(ep);
     return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+
+/// Default-off switch (TF_VK_HMX_RELEASE_AFTER_PREFILL=1): free packed HMX ION weights and bridge
+/// scratch after prefill finishes, activate a reserved b_w3 ExpertCache slab for decode, and re-pack
+/// from resident Vulkan Q4 buffers only if a subsequent chunked prefill needs HMX.
+pub fn envHmxReleaseAfterPrefill() bool {
+    const ep = std.c.getenv("TF_VK_HMX_RELEASE_AFTER_PREFILL") orelse return false;
+    const s = std.mem.span(ep);
+    return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+}
+
+/// Thread count for multi-turn HMX re-pack from resident Vulkan Q4 weights (default 4, clamped 1..8).
+pub fn envHmxRepackThreads() u32 {
+    const ep = std.c.getenv("TF_VK_HMX_REPACK_THREADS") orelse return 4;
+    const v = std.fmt.parseInt(u32, std.mem.span(ep), 10) catch return 4;
+    return @max(@as(u32, 1), @min(v, 8));
 }
 
 /// Enable grouped-by-expert batched 2-bit MoE GEMM in chunked prefill.
@@ -3516,6 +3652,10 @@ pub const VkQwen4Engine = struct {
     spec_margin: f32 = 0.10,
     hmx_prefill: bool = false,
     want_hmx_prefill: bool = false,
+    want_hmx_release: bool = false,
+    hmx_release_after_prefill: bool = false,
+    hmx_released: bool = false,
+    hmx_repack_threads: u32 = 4,
     want_prefill_chunk: u32 = 0,
     want_cache_mb: ?usize = null,
     want_mtp_allowed: bool = true,
@@ -3716,7 +3856,16 @@ pub const VkQwen4Engine = struct {
 
         const ck_tok_pre = envPrefillChunk();
         const req_hmx_prefill: bool = envHmxPrefill();
+        const want_hmx_release: bool = envHmxReleaseAfterPrefill();
         var want_hmx_prefill: bool = (ck_tok_pre > 0 and q4_mode and req_hmx_prefill and c.tf_hmx_init() == 0);
+        const extra_decode_mb: usize = blk_ed: {
+            if (!want_hmx_release or !want_hmx_prefill) break :blk_ed 0;
+            const decode_mb = pickSafeCacheMb(io, a, q4_mode, false);
+            if (decode_mb <= cache_mb) break :blk_ed 0;
+            // Cap reserved b_w3 slab to <= 774 MiB (the 762.5 MiB HMX ION weights + 12 MiB scratch actually freed),
+            // so activating b_w3 after releasing HMX never pushes peak RAM above prefill peak.
+            break :blk_ed @min(decode_mb - cache_mb, @as(usize, 774));
+        };
 
         const b_h = try VkBuf.alloc(vk, m4_mult * W * 2);
         const b_normed = try VkBuf.alloc(vk, m4_mult * W * 2);
@@ -3774,7 +3923,7 @@ pub const VkQwen4Engine = struct {
 
         const ts_info = try openTsPack(a, D, MI, NE);
         if (ts_info != null and exp_bits != 4) return error.TsPackNeedsDefaultBits;
-        var ec = try ExpertCache.init(a, vk, cache_mb, MI, D, exp_bits, if (ts_info) |t| t.stride else 0, if (ts_info) |t| t.all_one_plane else false);
+        var ec = try ExpertCache.init(a, vk, cache_mb, extra_decode_mb, MI, D, exp_bits, if (ts_info) |t| t.stride else 0, if (ts_info) |t| t.all_one_plane else false);
         var ts_sets: [10]i32 = @splat(-1);
         var ts_bufs: [2]VkBuf = undefined;
         var spec_tile_bufs: [4]VkBuf = undefined;
@@ -3913,8 +4062,10 @@ pub const VkQwen4Engine = struct {
                     if (want_hmx_prefill) {
                         const row_b: usize = @as(usize, D) / 2;
                         const gpr: usize = @as(usize, D) / 64;
-                        ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr, wproj.s.asU16().ptr, wproj.b.asU16().ptr, CH, D);
-                        ls.hmx_z = c.tf_hmx_pack_q4_from_vk(wproj.w.ptr + @as(usize, CH) * row_b, wproj.s.asU16().ptr + @as(usize, CH) * gpr, wproj.b.asU16().ptr + @as(usize, CH) * gpr, VW, D);
+                        ls.hmx_src_qkv = .{ .w = wproj.w.ptr, .s = wproj.s.asU16().ptr, .b = wproj.b.asU16().ptr, .n = CH, .k = D };
+                        ls.hmx_src_z = .{ .w = wproj.w.ptr + @as(usize, CH) * row_b, .s = wproj.s.asU16().ptr + @as(usize, CH) * gpr, .b = wproj.b.asU16().ptr + @as(usize, CH) * gpr, .n = VW, .k = D };
+                        ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk(ls.hmx_src_qkv.w.?, ls.hmx_src_qkv.s.?, ls.hmx_src_qkv.b.?, CH, D);
+                        ls.hmx_z = c.tf_hmx_pack_q4_from_vk(ls.hmx_src_z.w.?, ls.hmx_src_z.s.?, ls.hmx_src_z.b.?, VW, D);
                         // Tiny b/a projections (VH=32/48, ~32-48 KB each) needed separately for HMX prefill's GPU a/b pass.
                         const wb = try loadDenseChunked(vk, &r, names[2], VH, D, load_scratch, q4_mode);
                         const wa = try loadDenseChunked(vk, &r, names[3], VH, D, load_scratch, q4_mode);
@@ -3943,6 +4094,8 @@ pub const VkQwen4Engine = struct {
                     ls.s_b = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wb.w.id, wb.s.id, wb.b.id, b_gdn_in.id }, 5);
                     ls.s_a = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wa.w.id, wa.s.id, wa.b.id, b_gdn_in.id }, 5);
                     if (want_hmx_prefill) {
+                        ls.hmx_src_qkv = .{ .w = wqkv.w.ptr, .s = wqkv.s.asU16().ptr, .b = wqkv.b.asU16().ptr, .n = wqkv.n, .k = wqkv.k };
+                        ls.hmx_src_z = .{ .w = wz.w.ptr, .s = wz.s.asU16().ptr, .b = wz.b.asU16().ptr, .n = wz.n, .k = wz.k };
                         ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr, wqkv.s.asU16().ptr, wqkv.b.asU16().ptr, wqkv.n, wqkv.k);
                         ls.hmx_z = c.tf_hmx_pack_q4_from_vk(wz.w.ptr, wz.s.asU16().ptr, wz.b.asU16().ptr, wz.n, wz.k);
                     }
@@ -3972,6 +4125,7 @@ pub const VkQwen4Engine = struct {
                     c.tf_vk_l0_make_set(vk, c.VK_PIPE_GDN_RECUR, &[_]i32{ b_gdn_in.id, b_gdn_front.id, b_state.id, alog.id, dt.id, gnorm.id, b_gdn_out.id }, 7);
                 ls.s_wout = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, &[_]i32{ b_gdn_out.id, wout.w.id, wout.s.id, wout.b.id, b_branch.id }, 5);
                 if (want_hmx_prefill) {
+                    ls.hmx_src_wout = .{ .w = wout.w.ptr, .s = wout.s.asU16().ptr, .b = wout.b.asU16().ptr, .n = wout.n, .k = wout.k };
                     ls.hmx_wout = c.tf_hmx_pack_q4_from_vk(wout.w.ptr, wout.s.asU16().ptr, wout.b.asU16().ptr, wout.n, wout.k);
                 }
             } else {
@@ -3994,9 +4148,12 @@ pub const VkQwen4Engine = struct {
                     if (want_hmx_prefill) {
                         const row_b: usize = @as(usize, D) / 2;
                         const gpr: usize = @as(usize, D) / 64;
-                        ls.hmx_q = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr, wqkv.s.asU16().ptr, wqkv.b.asU16().ptr, nq2, D);
-                        ls.hmx_k = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr + @as(usize, nq2) * row_b, wqkv.s.asU16().ptr + @as(usize, nq2) * gpr, wqkv.b.asU16().ptr + @as(usize, nq2) * gpr, nkv, D);
-                        ls.hmx_v = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr + @as(usize, nq2 + nkv) * row_b, wqkv.s.asU16().ptr + @as(usize, nq2 + nkv) * gpr, wqkv.b.asU16().ptr + @as(usize, nq2 + nkv) * gpr, nkv, D);
+                        ls.hmx_src_q = .{ .w = wqkv.w.ptr, .s = wqkv.s.asU16().ptr, .b = wqkv.b.asU16().ptr, .n = nq2, .k = D };
+                        ls.hmx_src_k = .{ .w = wqkv.w.ptr + @as(usize, nq2) * row_b, .s = wqkv.s.asU16().ptr + @as(usize, nq2) * gpr, .b = wqkv.b.asU16().ptr + @as(usize, nq2) * gpr, .n = nkv, .k = D };
+                        ls.hmx_src_v = .{ .w = wqkv.w.ptr + @as(usize, nq2 + nkv) * row_b, .s = wqkv.s.asU16().ptr + @as(usize, nq2 + nkv) * gpr, .b = wqkv.b.asU16().ptr + @as(usize, nq2 + nkv) * gpr, .n = nkv, .k = D };
+                        ls.hmx_q = c.tf_hmx_pack_q4_from_vk(ls.hmx_src_q.w.?, ls.hmx_src_q.s.?, ls.hmx_src_q.b.?, nq2, D);
+                        ls.hmx_k = c.tf_hmx_pack_q4_from_vk(ls.hmx_src_k.w.?, ls.hmx_src_k.s.?, ls.hmx_src_k.b.?, nkv, D);
+                        ls.hmx_v = c.tf_hmx_pack_q4_from_vk(ls.hmx_src_v.w.?, ls.hmx_src_v.s.?, ls.hmx_src_v.b.?, nkv, D);
                     }
                 } else {
                     const wq = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{L}), NQ * 2 * HD, D, load_scratch, q4_mode);
@@ -4006,6 +4163,9 @@ pub const VkQwen4Engine = struct {
                     ls.s_k = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_mixed.id, wk.w.id, wk.s.id, wk.b.id, b_qsa_in.id }, 5);
                     ls.s_v = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_mixed.id, wv.w.id, wv.s.id, wv.b.id, b_qsa_in.id }, 5);
                     if (want_hmx_prefill) {
+                        ls.hmx_src_q = .{ .w = wq.w.ptr, .s = wq.s.asU16().ptr, .b = wq.b.asU16().ptr, .n = wq.n, .k = wq.k };
+                        ls.hmx_src_k = .{ .w = wk.w.ptr, .s = wk.s.asU16().ptr, .b = wk.b.asU16().ptr, .n = wk.n, .k = wk.k };
+                        ls.hmx_src_v = .{ .w = wv.w.ptr, .s = wv.s.asU16().ptr, .b = wv.b.asU16().ptr, .n = wv.n, .k = wv.k };
                         ls.hmx_q = c.tf_hmx_pack_q4_from_vk(wq.w.ptr, wq.s.asU16().ptr, wq.b.asU16().ptr, wq.n, wq.k);
                         ls.hmx_k = c.tf_hmx_pack_q4_from_vk(wk.w.ptr, wk.s.asU16().ptr, wk.b.asU16().ptr, wk.n, wk.k);
                         ls.hmx_v = c.tf_hmx_pack_q4_from_vk(wv.w.ptr, wv.s.asU16().ptr, wv.b.asU16().ptr, wv.n, wv.k);
@@ -4024,6 +4184,7 @@ pub const VkQwen4Engine = struct {
                 ls.s_qsa_attn = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_kc.id, b_vc.id, b_qsa_out.id }, 5);
                 ls.s_wout = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_qsa_out.id, wo.w.id, wo.s.id, wo.b.id, b_branch.id }, 5);
                 if (want_hmx_prefill) {
+                    ls.hmx_src_wout = .{ .w = wo.w.ptr, .s = wo.s.asU16().ptr, .b = wo.b.asU16().ptr, .n = wo.n, .k = wo.k };
                     ls.hmx_wout = c.tf_hmx_pack_q4_from_vk(wo.w.ptr, wo.s.asU16().ptr, wo.b.asU16().ptr, wo.n, wo.k);
                 }
                 if (want_mtp) {
@@ -4327,8 +4488,8 @@ pub const VkQwen4Engine = struct {
         var ck_pinned: []bool = &.{};
         const ck_env = envPrefillChunk();
         const ck_tok: u32 = if (ck_env > 0) ck_env else if (ts_info != null and std.c.getenv("TF_VK_PREFILL_CHUNK") == null) 512 else 0;
-        if (ck_tok > 0 and ec.slots < 256 + 64) {
-            std.debug.print("VK_PREFILL_CHUNK off: expert cache has {d} slots, needs >= 320\n", .{ec.slots});
+        if (ck_tok > 0 and ec.activeSlots() < 256 + 64) {
+            std.debug.print("VK_PREFILL_CHUNK off: expert cache has {d} active slots, needs >= 320\n", .{ec.activeSlots()});
         } else if (ck_tok > 0) {
             const ut: u32 = if (want_mtp) 2 else 1;
             const units: u32 = @max(@as(u32, 1), ck_tok / ut);
@@ -4634,6 +4795,9 @@ pub const VkQwen4Engine = struct {
             .spec_margin = spec_margin,
             .hmx_prefill = want_hmx_prefill and (ck != null) and ck.?.hmx_on,
             .want_hmx_prefill = req_hmx_prefill,
+            .want_hmx_release = want_hmx_release,
+            .hmx_release_after_prefill = want_hmx_release and want_hmx_prefill and (ck != null) and ck.?.hmx_on,
+            .hmx_repack_threads = envHmxRepackThreads(),
             .want_prefill_chunk = ck_tok_pre,
             .want_cache_mb = envCacheMb(),
             .want_mtp_allowed = envMtpAllowed(),
@@ -4754,6 +4918,11 @@ pub const VkQwen4Engine = struct {
             }
         }
         try eng.ec.startWorkers(a, dir, &eng.r);
+        if (!eng.hmx_prefill and eng.ec.w3_reserved_slots > 0) {
+            var w3_buf: [24]ExpertCache.W3SetBinding = undefined;
+            const w3_sets = eng.collectW3Sets(&w3_buf);
+            _ = eng.ec.activateReservedW3(eng.vk, w3_sets);
+        }
         eng.initHeatAndPin(a, dir);
         var rss_mb: usize = 0;
         var swap_mb: usize = 0;
@@ -4780,7 +4949,7 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
-        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, eng.ec.slots_p2, eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
+        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d} hmx_release={d} w3_res={d}\n", .{ eng.mc.layers, eng.ec.activeSlots(), eng.ec.activeP2End(), eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill), @intFromBool(eng.hmx_release_after_prefill), eng.ec.w3_reserved_slots });
         return eng;
     }
 
@@ -5315,14 +5484,16 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         if (!loaded or pin_pct == 0) return;
 
         // Reserve enough unpinned slots so chunked prefill or top-k demand never starves.
+        const avail_slots: usize = eng.ec.activeSlots();
+        const active_p2: usize = eng.ec.activeP2End();
         const min_free: usize = if (eng.ck != null) 256 else 32;
-        if (eng.ec.slots <= min_free) return;
-        const max_pin = @min((@as(usize, eng.ec.slots) * pin_pct) / 100, @as(usize, eng.ec.slots) - min_free);
+        if (avail_slots <= min_free) return;
+        const max_pin = @min((avail_slots * pin_pct) / 100, avail_slots - min_free);
         if (max_pin == 0) return;
 
         const n_layers: usize = if (eng.ec.has_mtp_sidecar or (eng.ec.ts_on and eng.ec.ts_ents.len >= 41 * 256)) 41 else 40;
         var pin_scores = eng.ec.heat_total;
-        if (n_layers >= 41 and eng.ec.slots >= 1024) {
+        if (n_layers >= 41 and avail_slots >= 1024) {
             // Prioritize active MTP layer-40 experts (~150-256 slots, <5.5% of cache) so single-submit
             // GPU-chained MTP hits ~100% from token 1 on warm-pinned runs.
             for (pin_scores[40 * 256 .. 41 * 256]) |*v| {
@@ -5361,9 +5532,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         var batch_p1: usize = next_p1;
         var batch_start: usize = 0;
         const lim_p2: usize = if (split_pools)
-            (eng.ec.slots_p2 -| @min(min_free, eng.ec.slots_p2))
+            (active_p2 -| @min(min_free, active_p2))
         else
-            eng.ec.slots - min_free;
+            (active_p2 -| @min(min_free, active_p2));
         const lim_p1: usize = eng.ec.slots -| @min(32, eng.ec.slots - eng.ec.slots_p2);
 
         for (hot) |entry| {
@@ -5383,7 +5554,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 }
             } else {
                 slot = pinned_n;
-                if (slot >= eng.ec.slots - min_free) break;
+                if (slot >= lim_p2) break;
             }
             if (n_jobs + max_jobs_per_exp > eng.ec.miss_jobs.len) {
                 eng.ec.runJobs(&eng.r, n_jobs) catch {
@@ -6735,6 +6906,142 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_COPY_U32, set, &pc, @sizeOf(PcCopy), (pc.n + 255) / 256, 1, 1);
     }
 
+    fn collectW3Sets(eng: *const VkQwen4Engine, out: *[24]ExpertCache.W3SetBinding) []const ExpertCache.W3SetBinding {
+        var n: usize = 0;
+        if (!eng.ts_on) return out[0..0];
+        const m2_sets = [_]i32{ eng.s_ts_gu, eng.s_ts_dn, eng.s_ts_gu_hit, eng.s_ts_dn_hit };
+        for (m2_sets) |sid| {
+            if (sid >= 0) {
+                out[n] = .{ .set_id = sid, .binding = 7 };
+                n += 1;
+            }
+        }
+        for (eng.s_ts_gu_chain) |sid| {
+            if (sid >= 0) {
+                out[n] = .{ .set_id = sid, .binding = 7 };
+                n += 1;
+            }
+        }
+        for (eng.s_ts_dn_chain) |sid| {
+            if (sid >= 0) {
+                out[n] = .{ .set_id = sid, .binding = 7 };
+                n += 1;
+            }
+        }
+        const mb_sets = [_]i32{ eng.s_ts_gu_spec_hit, eng.s_ts_dn_spec_hit, eng.s_ts_gu_spec_miss, eng.s_ts_dn_spec_miss };
+        for (mb_sets) |sid| {
+            if (sid >= 0) {
+                out[n] = .{ .set_id = sid, .binding = 8 };
+                n += 1;
+            }
+        }
+        if (eng.ck) |k| {
+            if (k.moe_mb_on) {
+                const ck_sets = [_]i32{ k.s_moe_gus_mb, k.s_moe_gus_mb_alt, k.s_moe_down_mb, k.s_moe_down_mb_alt };
+                for (ck_sets) |sid| {
+                    if (sid >= 0) {
+                        out[n] = .{ .set_id = sid, .binding = 8 };
+                        n += 1;
+                    }
+                }
+            }
+        }
+        return out[0..n];
+    }
+
+    fn freeHmxWeights(eng: *VkQwen4Engine) void {
+        for (0..eng.mc.layers) |L| {
+            c.tf_hmx_free_weight(eng.layers[L].hmx_qkv);
+            c.tf_hmx_free_weight(eng.layers[L].hmx_z);
+            c.tf_hmx_free_weight(eng.layers[L].hmx_wout);
+            c.tf_hmx_free_weight(eng.layers[L].hmx_q);
+            c.tf_hmx_free_weight(eng.layers[L].hmx_k);
+            c.tf_hmx_free_weight(eng.layers[L].hmx_v);
+            eng.layers[L].hmx_qkv = null;
+            eng.layers[L].hmx_z = null;
+            eng.layers[L].hmx_wout = null;
+            eng.layers[L].hmx_q = null;
+            eng.layers[L].hmx_k = null;
+            eng.layers[L].hmx_v = null;
+        }
+        c.tf_hmx_free_scratch();
+    }
+
+    /// Release packed HMX ION weights + bridge scratch after prefill finishes and activate the
+    /// reserved b_w3 ExpertCache slab for decode (opt-in via TF_VK_HMX_RELEASE_AFTER_PREFILL=1).
+    /// Bit-identical in both modes; safe no-op when disabled or already released.
+    pub fn releaseHmxForDecode(eng: *VkQwen4Engine) void {
+        if (!eng.hmx_release_after_prefill or !eng.hmx_prefill or eng.hmx_released) return;
+        const t0 = nowNs();
+        eng.freeHmxWeights();
+        eng.hmx_released = true;
+        var w3_ok = false;
+        if (eng.ec.w3_reserved_slots > 0) {
+            var w3_buf: [24]ExpertCache.W3SetBinding = undefined;
+            const w3_sets = eng.collectW3Sets(&w3_buf);
+            w3_ok = eng.ec.activateReservedW3(eng.vk, w3_sets);
+        }
+        const dt_ms = (nowNs() - t0) / 1_000_000;
+        std.debug.print("VK_HMX_RELEASE released_ms={d} w3_activated={d} active_slots={d} (p2={d} p1={d})\n", .{
+            dt_ms, @intFromBool(w3_ok), eng.ec.activeSlots(), eng.ec.activeP2End(), eng.ec.slots - eng.ec.slots_p2,
+        });
+    }
+
+    /// Re-pack HMX ION weights from already-resident Vulkan Q4 buffers (zero flash I/O) when a later
+    /// chunked prefill needs HMX. Deactivates the reserved b_w3 slab first so peak RAM stays bounded.
+    /// On ION OOM, cleans up partial packs, restores b_w3 if possible, and returns false (GPU fallback).
+    fn ensureHmxPackedForPrefill(eng: *VkQwen4Engine) bool {
+        if (!eng.hmx_released) return true;
+        const t0 = nowNs();
+        var w3_buf: [24]ExpertCache.W3SetBinding = undefined;
+        const w3_sets = eng.collectW3Sets(&w3_buf);
+        const had_w3 = eng.ec.w3_active;
+        if (had_w3) eng.ec.deactivateReservedW3(eng.vk, &eng.r, w3_sets);
+
+        const nth = eng.hmx_repack_threads;
+        var ok = true;
+        for (0..eng.mc.layers) |L| {
+            const ls = &eng.layers[L];
+            if (ls.is_linear) {
+                if (ls.hmx_src_qkv.w == null or ls.hmx_src_z.w == null or ls.hmx_src_wout.w == null) {
+                    ok = false;
+                    break;
+                }
+                ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_qkv.w.?, ls.hmx_src_qkv.s.?, ls.hmx_src_qkv.b.?, ls.hmx_src_qkv.n, ls.hmx_src_qkv.k, nth);
+                ls.hmx_z = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_z.w.?, ls.hmx_src_z.s.?, ls.hmx_src_z.b.?, ls.hmx_src_z.n, ls.hmx_src_z.k, nth);
+                ls.hmx_wout = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_wout.w.?, ls.hmx_src_wout.s.?, ls.hmx_src_wout.b.?, ls.hmx_src_wout.n, ls.hmx_src_wout.k, nth);
+                if (ls.hmx_qkv == null or ls.hmx_z == null or ls.hmx_wout == null) {
+                    ok = false;
+                    break;
+                }
+            } else {
+                if (ls.hmx_src_q.w == null or ls.hmx_src_k.w == null or ls.hmx_src_v.w == null or ls.hmx_src_wout.w == null) {
+                    ok = false;
+                    break;
+                }
+                ls.hmx_q = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_q.w.?, ls.hmx_src_q.s.?, ls.hmx_src_q.b.?, ls.hmx_src_q.n, ls.hmx_src_q.k, nth);
+                ls.hmx_k = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_k.w.?, ls.hmx_src_k.s.?, ls.hmx_src_k.b.?, ls.hmx_src_k.n, ls.hmx_src_k.k, nth);
+                ls.hmx_v = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_v.w.?, ls.hmx_src_v.s.?, ls.hmx_src_v.b.?, ls.hmx_src_v.n, ls.hmx_src_v.k, nth);
+                ls.hmx_wout = c.tf_hmx_pack_q4_from_vk_mt(ls.hmx_src_wout.w.?, ls.hmx_src_wout.s.?, ls.hmx_src_wout.b.?, ls.hmx_src_wout.n, ls.hmx_src_wout.k, nth);
+                if (ls.hmx_q == null or ls.hmx_k == null or ls.hmx_v == null or ls.hmx_wout == null) {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            eng.freeHmxWeights();
+            eng.hmx_released = true;
+            if (had_w3) _ = eng.ec.activateReservedW3(eng.vk, w3_sets);
+            std.debug.print("VK_HMX_REPACK failed (ION OOM); falling back to GPU chunked prefill\n", .{});
+            return false;
+        }
+        eng.hmx_released = false;
+        const dt_ms = (nowNs() - t0) / 1_000_000;
+        std.debug.print("VK_HMX_REPACK ok repack_ms={d} threads={d} active_slots={d}\n", .{ dt_ms, nth, eng.ec.activeSlots() });
+        return true;
+    }
+
     pub fn prefillChunkTokens(eng: *VkQwen4Engine) u32 {
         return if (eng.ck) |k| k.max_tok else 0;
     }
@@ -7152,13 +7459,18 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         var t_c_ns: u64 = 0;
         var t_c_routed_ns: u64 = 0;
 
+        var use_hmx_chunk: bool = eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8;
+        if (use_hmx_chunk and eng.hmx_released) {
+            use_hmx_chunk = eng.ensureHmxPackedForPrefill();
+        }
+
         for (0..eng.mc.layers) |L| {
             const ls = eng.layers[L];
             const tp0: u64 = if (do_prof) nowNs() else 0;
 
             // Phase A: attention / GDN half of layer L for every unit, in order (the recurrent state, the
             // KV cache and the conv banks advance unit by unit), then snapshot what the MLP half reads.
-            if (eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8) {
+            if (use_hmx_chunk) {
                 const n_tok: u32 = @intCast(n_units * 2);
                 // A1 (GPU): PLE + Attn HC mix -> b_hmx_mixed[n_tok, D]
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
@@ -7587,7 +7899,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
             // Phase B: union of the chunk's routed experts for layer L, loaded once and pinned.
             const tpb0: u64 = if (do_prof) nowNs() else 0;
-            const fast_a5 = eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8 and !ls.has_ple and ck.hc_mb_on;
+            const fast_a5 = use_hmx_chunk and !ls.has_ple and ck.hc_mb_on;
             var counts: [256]u16 = @splat(0);
             var order: [256]u32 = undefined;
             var n_u: usize = 0;
@@ -7912,7 +8224,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         t_c_routed_ns += nowNs() - tpc0;
                         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     }
-                    if (ck.hc_mb_on and !ls.has_ple and ck.s_combine_mb >= 0 and ut == 2 and eng.hmx_prefill and ck.hmx_on and n_units >= 8) {
+                    if (ck.hc_mb_on and !ls.has_ple and ck.s_combine_mb >= 0 and use_hmx_chunk) {
                         const n_tok_c: u32 = @intCast(n_units * 2);
                         const pc_sg_mb: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok_c };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua_mb, &pc_sg_mb, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok_c + 3) / 4, 1);
