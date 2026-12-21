@@ -131,6 +131,17 @@ const c = struct {
         slot_t0: u32,
         slot_t1: u32,
     };
+    pub const TsHmxInt8Prof = extern struct {
+        quant_ns: u64 = 0,
+        stage_ns: u64 = 0,
+        dsp_sum_ns: u64 = 0,
+        scale_ns: u64 = 0,
+        sync_ns: u64 = 0,
+        npu_experts: u32 = 0,
+        gpu_experts: u32 = 0,
+        npu_rows: u32 = 0,
+        zero_copy_ok: u32 = 0,
+    };
     pub extern "c" fn ts_int8_grain_parse(s: [*:0]const u8, out: *u32) c_int;
     pub extern "c" fn ts_int8_grain_name(g: u32) [*:0]const u8;
     pub extern "c" fn ts_cpu_int8_layout_parse(s: [*:0]const u8, out: *u32) c_int;
@@ -155,6 +166,25 @@ const c = struct {
         n_jobs: u32,
         ys_bf16: [*]u16,
         prof: ?*TsCpuInt8Prof,
+    ) c_int;
+    pub extern "c" fn ts_hmx_int8_init(d_model: u32, d_ff: u32, out_zc: *c_int) c_int;
+    pub extern "c" fn ts_hmx_int8_shutdown() void;
+    pub extern "c" fn ts_hmx_int8_run_expert_grouped_bf16(
+        x_all_bf16: [*]const u16,
+        pairs_xy: [*]const u32,
+        m: u32,
+        record: [*]const u8,
+        planes: u32,
+        d_model: u32,
+        d_ff: u32,
+        rot_in_dim: u32,
+        rot_mid_dim: u32,
+        signs_in: ?[*]const i8,
+        signs_mid: ?[*]const i8,
+        grain: u32,
+        pass_mode: u32,
+        ys_all_bf16: [*]u16,
+        prof: ?*TsHmxInt8Prof,
     ) c_int;
 };
 
@@ -3614,6 +3644,11 @@ pub const VkQwen4Engine = struct {
     cpu_int8_layout: u32 = 0,
     cpu_int8_k: u32 = 4,
     cpu_int8_ctx: ?*anyopaque = null,
+    hmx_int8_on: bool = false,
+    hmx_int8_grain: u32 = 1,
+    hmx_int8_min_m: u32 = 16,
+    hmx_int8_pass_mode: u32 = 0,
+    hmx_int8_zc: bool = false,
     heretic_state: ?HereticState = null,
     s_combine: i32,
     s_wb: i32,
@@ -3864,6 +3899,11 @@ pub const VkQwen4Engine = struct {
             if (s.len == 0 or s[0] == '0') break :blk_ci 0;
             break :blk_ci std.fmt.parseInt(u8, s, 10) catch 1;
         };
+        const hmx_int8_req: bool = blk_hi: {
+            const ep = std.c.getenv("TF_VK_HMX_INT8_EXPERTS") orelse break :blk_hi false;
+            const s = std.mem.span(ep);
+            break :blk_hi s.len > 0 and s[0] != '0';
+        };
         const b_h = try VkBuf.alloc(vk, m4_mult * W * 2);
         const b_normed = try VkBuf.alloc(vk, m4_mult * W * 2);
         const b_low = try VkBuf.alloc(vk, m4_mult * LR * 2);
@@ -3920,7 +3960,7 @@ pub const VkQwen4Engine = struct {
 
         const ts_info = try openTsPack(a, D, MI, NE);
         if (ts_info != null and exp_bits != 4) return error.TsPackNeedsDefaultBits;
-        const want_cached_w = (ts_info != null and cpu_int8_mode != 0);
+        const want_cached_w = (ts_info != null and (cpu_int8_mode != 0 or hmx_int8_req));
         var ec = try ExpertCache.init(a, vk, cache_mb, MI, D, exp_bits, if (ts_info) |t| t.stride else 0, if (ts_info) |t| t.all_one_plane else false, want_cached_w);
         var ts_sets: [10]i32 = @splat(-1);
         var ts_bufs: [2]VkBuf = undefined;
@@ -4625,7 +4665,7 @@ pub const VkQwen4Engine = struct {
             const ts_moe_mb_default = (ts_info != null and std.c.getenv("TF_VK_PREFILL_MOE_MB") == null);
             if ((exp_bits == 2 or ts_info != null) and (envPrefillMoeMb() or ts_moe_mb_default)) {
                 const max_t: usize = @as(usize, units) * ut;
-                const b_mx = try VkBuf.alloc(vk, max_t * D * 2);
+                const b_mx = if (hmx_int8_req) try VkBuf.allocCached(vk, max_t * D * 2) else try VkBuf.alloc(vk, max_t * D * 2);
                 const b_my = try VkBuf.alloc(vk, max_t * TK * D * 2);
                 const b_mt = try VkBuf.alloc(vk, max_t * TK * 16);
                 const b_mt_alt = try VkBuf.alloc(vk, max_t * TK * 16);
@@ -4876,6 +4916,37 @@ pub const VkQwen4Engine = struct {
                     });
                 }
             }
+            if (hmx_int8_req) {
+                var zc: c_int = 0;
+                if (c.ts_hmx_int8_init(D, MI, &zc) == 0) {
+                    var grain: u32 = 1; // default per_128 until desk sweep picks winner
+                    if (std.c.getenv("TF_VK_INT8_GRAIN")) |gv| _ = c.ts_int8_grain_parse(gv, &grain);
+                    const min_m: u32 = blk_mm: {
+                        if (std.c.getenv("TF_VK_HMX_INT8_MIN_M")) |mv| {
+                            break :blk_mm @max(@as(u32, 1), std.fmt.parseInt(u32, std.mem.span(mv), 10) catch 16);
+                        }
+                        break :blk_mm 16;
+                    };
+                    const pmode: u32 = blk_pm: {
+                        if (std.c.getenv("TF_VK_HMX_INT8_PASS_MODE")) |pv| {
+                            const ps = std.mem.span(pv);
+                            if (std.mem.eql(u8, ps, "1") or std.mem.eql(u8, ps, "interleaved")) break :blk_pm 1;
+                        }
+                        break :blk_pm 0;
+                    };
+                    eng.hmx_int8_on = true;
+                    eng.hmx_int8_grain = grain;
+                    eng.hmx_int8_min_m = min_m;
+                    eng.hmx_int8_pass_mode = pmode;
+                    eng.hmx_int8_zc = (zc != 0);
+                    std.debug.print("VK_HMX_INT8_EXPERTS on grain={s} min_m={d} pass_mode={s} zero_copy={d}\n", .{
+                        std.mem.span(c.ts_int8_grain_name(grain)),
+                        min_m,
+                        if (pmode == 1) "interleaved" else "two_pass",
+                        @intFromBool(eng.hmx_int8_zc),
+                    });
+                }
+            }
             if (std.c.getenv("TF_VK_TS_CHECK")) |v| eng.ts_check_left = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 3;
             eng.spec_max = 0; // staged speculative loads copy NVFP4 records; not used with ternary slots
         }
@@ -4980,6 +5051,10 @@ pub const VkQwen4Engine = struct {
         if (stepTimingOn() and step_timing.steps > 0 and (step_timing.steps % 32) != 0) {
             step_timing.report();
         }
+        if (eng.hmx_int8_on) {
+            c.ts_hmx_int8_shutdown();
+            eng.hmx_int8_on = false;
+        }
         if (eng.hmx_prefill) {
             for (eng.layers) |ls| {
                 c.tf_hmx_free_weight(ls.hmx_qkv);
@@ -4989,6 +5064,8 @@ pub const VkQwen4Engine = struct {
                 c.tf_hmx_free_weight(ls.hmx_k);
                 c.tf_hmx_free_weight(ls.hmx_v);
             }
+            c.tf_hmx_shutdown();
+        } else if (c.tf_hmx_ready() != 0) {
             c.tf_hmx_shutdown();
         }
         if (eng.ck) |k| {
@@ -7642,6 +7719,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         var eh_p2_rows: u64 = 0;
         var eh_p1_exp: u64 = 0;
         var eh_p1_rows: u64 = 0;
+        var hmx_i8_prof: c.TsHmxInt8Prof = .{};
 
         for (0..eng.mc.layers) |L| {
             const ls = eng.layers[L];
@@ -8229,9 +8307,18 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     const s_gus = if (use_alt) ck.s_moe_gus_mb_alt else ck.s_moe_gus_mb;
                     const s_down = if (use_alt) ck.s_moe_down_mb_alt else ck.s_moe_down_mb;
                     var nb_tiles: u32 = 0;
+                    var npu_eids: [256]u32 = undefined;
+                    var n_npu_e: usize = 0;
+                    const use_hmx_i8_here = eng.ts_on and eng.hmx_int8_on;
                     for (order[b0..b1]) |e| {
                         const sl = k2s[e];
                         if (sl < 0) return error.ExpertNotResident;
+                        if (use_hmx_i8_here and counts[e] >= eng.hmx_int8_min_m) {
+                            npu_eids[n_npu_e] = e;
+                            n_npu_e += 1;
+                            continue;
+                        }
+                        if (use_hmx_i8_here and do_prof) hmx_i8_prof.gpu_experts += 1;
                         var pos_e: u32 = exp_off[e];
                         var rem_e: u32 = counts[e];
                         while (rem_e > 0) {
@@ -8288,11 +8375,47 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, s_down, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 3) / 4, nb_tiles, 1);
                         }
                     }
-                    if (bi + 1 < n_batches) {
+                    if (bi + 1 < n_batches or n_npu_e > 0) {
                         if (c.tf_vk_l0_submit_async(vk) != 0) {
-                return error.VkSubmitFailed;
-            }
+                            return error.VkSubmitFailed;
+                        }
                         gpu_in_flight = true;
+                        // Run NPU INT8 experts concurrently with GPU's < min_m experts into disjoint rows of b_moe_ys_mb!
+                        for (npu_eids[0..n_npu_e]) |e| {
+                            const sl: usize = @intCast(k2s[e]);
+                            const info = eng.ec.tsSlotPtrAndPlanes(sl);
+                            const rc_npu = c.ts_hmx_int8_run_expert_grouped_bf16(
+                                ck.b_moe_x_mb.asU16().ptr,
+                                pairs_u32.ptr + @as(usize, exp_off[e]) * 2,
+                                counts[e],
+                                info.ptr,
+                                info.planes,
+                                eng.D,
+                                eng.MI,
+                                eng.ts_rot_in,
+                                eng.ts_rot_mid,
+                                if (eng.ts_signs_in.len > 0) eng.ts_signs_in.ptr else null,
+                                if (eng.ts_signs_mid.len > 0) eng.ts_signs_mid.ptr else null,
+                                eng.hmx_int8_grain,
+                                eng.hmx_int8_pass_mode,
+                                ck.b_moe_ys_mb.asU16().ptr,
+                                if (do_prof) &hmx_i8_prof else null,
+                            );
+                            if (rc_npu != 0) return error.HmxGemmFailed;
+                        }
+                        if (bi + 1 == n_batches) {
+                            const tsync0: u64 = if (do_prof) nowNs() else 0;
+                            if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                            if (do_prof) hmx_i8_prof.sync_ns += nowNs() - tsync0;
+                            gpu_in_flight = false;
+                            if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                            eng.dispatchMoeCombine(ls.layer_idx, n_tok_c, true);
+                            const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
+                            const tgw1: u64 = if (do_prof) nowNs() else 0;
+                            if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                            if (do_prof) t_b_gpu_wait_ns += nowNs() - tgw1;
+                        }
                     } else {
                         eng.dispatchMoeCombine(ls.layer_idx, n_tok_c, true);
                         const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
@@ -8311,14 +8434,17 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 defer eng.ec.unpin(ck.pin_list[0..n_pin]);
                 ck.flash_loads += eng.ec.misses - misses0;
                 var n_moe_tiles: u32 = 0;
+                var npu_eids_fb: [256]u32 = undefined;
+                var n_npu_fb: usize = 0;
+                var exp_off_fb: [256]u32 = @splat(0);
+                const use_hmx_i8_fb = eng.ts_on and eng.hmx_int8_on;
                 if (ck.moe_mb_on) {
                     // Group all (tok_idx, out_row = tok_idx * tk + slot) pairs across the chunk by expert id,
                     // then split each expert's list into tiles of <= 8 tokens so weights are read once per tile.
-                    var exp_off: [256]u32 = @splat(0);
                     var exp_cur: [256]u32 = @splat(0);
                     var running: u32 = 0;
                     for (order[0..n_u]) |e| {
-                        exp_off[e] = running;
+                        exp_off_fb[e] = running;
                         exp_cur[e] = running;
                         running += counts[e];
                     }
@@ -8340,7 +8466,13 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     for (order[0..n_u]) |e| {
                         const sl = k2s[e];
                         if (sl < 0) return error.ExpertNotResident;
-                        var pos_e: u32 = exp_off[e];
+                        if (use_hmx_i8_fb and counts[e] >= eng.hmx_int8_min_m) {
+                            npu_eids_fb[n_npu_fb] = e;
+                            n_npu_fb += 1;
+                            continue;
+                        }
+                        if (use_hmx_i8_fb and do_prof) hmx_i8_prof.gpu_experts += 1;
+                        var pos_e: u32 = exp_off_fb[e];
                         var rem_e: u32 = counts[e];
                         while (rem_e > 0) {
                             const cnt: u32 = @min(rem_e, 4);
@@ -8410,44 +8542,78 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 t_b_ns += tpc0 - tpb0;
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 if (ck.moe_mb_on) {
-                    if (eng.ts_on) {
-                        const n_tok_ts: u32 = @intCast(n_units * ut);
-                        const pr_in: PcTsRot = .{ .len = eng.D, .n = eng.ts_rot_in, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_in))) };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, ck.s_ts_rot_in_mb, &pr_in, @sizeOf(PcTsRot), eng.D / eng.ts_rot_in, n_tok_ts, 1);
-                        const pc_gu: PcTsMb = .{ .n_tiles = n_moe_tiles, .n = eng.MI, .k = eng.D };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_GATE_UP_MB, ck.s_moe_gus_mb, &pc_gu, @sizeOf(PcTsMb), (eng.MI + 1) / 2, n_moe_tiles, 1);
-                        const pr_mid: PcTsRot = .{ .len = eng.MI, .n = eng.ts_rot_mid, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_mid))) };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_F32, ck.s_ts_rot_mid_mb, &pr_mid, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, n_tok_ts * eng.TK, 1);
-                        const pc_dn: PcTsMb = .{ .n_tiles = n_moe_tiles, .n = eng.D, .k = eng.MI };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_DOWN_MB, ck.s_moe_down_mb, &pc_dn, @sizeOf(PcTsMb), (eng.D + 3) / 4, n_moe_tiles, 1);
-                    } else {
-                        const pc_gus_mb: PcMoeGusMb = .{
-                            .n_tiles = n_moe_tiles,
-                            .n = eng.MI,
-                            .k = eng.D,
-                            .w_stride = eng.ec.w_stride,
-                            .s_stride = eng.ec.s_stride,
-                            .up_w_off = eng.ec.gate_w,
-                            .up_s_off = eng.ec.gate_s,
-                            .half_slots = eng.ec.half_slots,
-                        };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, ck.s_moe_gus_mb, &pc_gus_mb, @sizeOf(PcMoeGusMb), (eng.MI + 3) / 4, n_moe_tiles, 1);
-                        const pc_md_mb: PcMoeDownMb = .{
-                            .n_tiles = n_moe_tiles,
-                            .n = eng.D,
-                            .k = eng.MI,
-                            .w_stride = eng.ec.w_stride,
-                            .s_stride = eng.ec.s_stride,
-                            .w_off = eng.ec.gate_w + eng.ec.up_w,
-                            .s_off = eng.ec.gate_s + eng.ec.up_s,
-                            .half_slots = eng.ec.half_slots,
-                        };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, ck.s_moe_down_mb, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 3) / 4, n_moe_tiles, 1);
+                    if (n_moe_tiles > 0) {
+                        if (eng.ts_on) {
+                            const n_tok_ts: u32 = @intCast(n_units * ut);
+                            const pr_in: PcTsRot = .{ .len = eng.D, .n = eng.ts_rot_in, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_in))) };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, ck.s_ts_rot_in_mb, &pr_in, @sizeOf(PcTsRot), eng.D / eng.ts_rot_in, n_tok_ts, 1);
+                            const pc_gu: PcTsMb = .{ .n_tiles = n_moe_tiles, .n = eng.MI, .k = eng.D };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_GATE_UP_MB, ck.s_moe_gus_mb, &pc_gu, @sizeOf(PcTsMb), (eng.MI + 1) / 2, n_moe_tiles, 1);
+                            const pr_mid: PcTsRot = .{ .len = eng.MI, .n = eng.ts_rot_mid, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_mid))) };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_F32, ck.s_ts_rot_mid_mb, &pr_mid, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, n_tok_ts * eng.TK, 1);
+                            const pc_dn: PcTsMb = .{ .n_tiles = n_moe_tiles, .n = eng.D, .k = eng.MI };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_DOWN_MB, ck.s_moe_down_mb, &pc_dn, @sizeOf(PcTsMb), (eng.D + 3) / 4, n_moe_tiles, 1);
+                        } else {
+                            const pc_gus_mb: PcMoeGusMb = .{
+                                .n_tiles = n_moe_tiles,
+                                .n = eng.MI,
+                                .k = eng.D,
+                                .w_stride = eng.ec.w_stride,
+                                .s_stride = eng.ec.s_stride,
+                                .up_w_off = eng.ec.gate_w,
+                                .up_s_off = eng.ec.gate_s,
+                                .half_slots = eng.ec.half_slots,
+                            };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_GATE_UP_SILU_MB, ck.s_moe_gus_mb, &pc_gus_mb, @sizeOf(PcMoeGusMb), (eng.MI + 3) / 4, n_moe_tiles, 1);
+                            const pc_md_mb: PcMoeDownMb = .{
+                                .n_tiles = n_moe_tiles,
+                                .n = eng.D,
+                                .k = eng.MI,
+                                .w_stride = eng.ec.w_stride,
+                                .s_stride = eng.ec.s_stride,
+                                .w_off = eng.ec.gate_w + eng.ec.up_w,
+                                .s_off = eng.ec.gate_s + eng.ec.up_s,
+                                .half_slots = eng.ec.half_slots,
+                            };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_DOWN_MB, ck.s_moe_down_mb, &pc_md_mb, @sizeOf(PcMoeDownMb), (eng.D + 3) / 4, n_moe_tiles, 1);
+                        }
                     }
-                    if (do_prof) {
+                    if (n_npu_fb > 0) {
+                        if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
+                        const pairs_u32 = ck.b_moe_pairs.asU32();
+                        for (npu_eids_fb[0..n_npu_fb]) |e| {
+                            const sl: usize = @intCast(k2s[e]);
+                            const info = eng.ec.tsSlotPtrAndPlanes(sl);
+                            const rc_npu = c.ts_hmx_int8_run_expert_grouped_bf16(
+                                ck.b_moe_x_mb.asU16().ptr,
+                                pairs_u32.ptr + @as(usize, exp_off_fb[e]) * 2,
+                                counts[e],
+                                info.ptr,
+                                info.planes,
+                                eng.D,
+                                eng.MI,
+                                eng.ts_rot_in,
+                                eng.ts_rot_mid,
+                                if (eng.ts_signs_in.len > 0) eng.ts_signs_in.ptr else null,
+                                if (eng.ts_signs_mid.len > 0) eng.ts_signs_mid.ptr else null,
+                                eng.hmx_int8_grain,
+                                eng.hmx_int8_pass_mode,
+                                ck.b_moe_ys_mb.asU16().ptr,
+                                if (do_prof) &hmx_i8_prof else null,
+                            );
+                            if (rc_npu != 0) return error.HmxGemmFailed;
+                        }
+                        const tsync0: u64 = if (do_prof) nowNs() else 0;
+                        if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                        if (do_prof) {
+                            hmx_i8_prof.sync_ns += nowNs() - tsync0;
+                            t_c_routed_ns += nowNs() - tpc0;
+                        }
+                        if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                    } else if (do_prof) {
                         if (c.tf_vk_l0_submit_wait(vk) != 0) {
-                return error.VkSubmitFailed;
-            }
+                            return error.VkSubmitFailed;
+                        }
                         t_c_routed_ns += nowNs() - tpc0;
                         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     }
@@ -8583,6 +8749,20 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 (t_c_ns -| t_c_routed_ns) / 1_000_000,
                 t_mtp_ns / 1_000_000,
             });
+            if (eng.hmx_int8_on) {
+                std.debug.print("VK_HMX_INT8_PROF tok={d} quant={d}ms stage={d}ms int_sum={d}ms scale={d}ms sync={d}ms npu_exp={d} gpu_exp={d} npu_rows={d} zc={d}\n", .{
+                    toks.len,
+                    hmx_i8_prof.quant_ns / 1_000_000,
+                    hmx_i8_prof.stage_ns / 1_000_000,
+                    hmx_i8_prof.dsp_sum_ns / 1_000_000,
+                    hmx_i8_prof.scale_ns / 1_000_000,
+                    hmx_i8_prof.sync_ns / 1_000_000,
+                    hmx_i8_prof.npu_experts,
+                    hmx_i8_prof.gpu_experts,
+                    hmx_i8_prof.npu_rows,
+                    hmx_i8_prof.zero_copy_ok,
+                });
+            }
         }
         if (exp_hist_mode > 0) {
             const ge16 = eh_row_b[4] + eh_row_b[5] + eh_row_b[6];

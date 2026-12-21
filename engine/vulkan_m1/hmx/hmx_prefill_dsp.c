@@ -13,6 +13,7 @@
 #include <hexagon_protos.h>
 #include "hvx_hexagon_protos.h"
 #include "hmx_mit_kernels.h"
+#include "hmx_int8_kernels.h"
 #include "hmx_prefill.h"
 
 #define HMX_TILE_M 32U
@@ -562,4 +563,337 @@ int hmx_prefill_gemm_q4(
         }
     }
     return rc;
+}
+
+/* Methods 3-4 reserved for NPU exact-opts PR #25 so gemm_ts_int8 stays at FastRPC method 5. */
+int hmx_prefill_gemm_q4_bf16(
+    const unsigned short *A_bf16, int A_bf16Len,
+    const unsigned char *B_q4, int B_q4Len,
+    unsigned short *C_bf16, int C_bf16Len,
+    int M, int K, int N,
+    int a_stride, int c_stride, int c_col_off
+) {
+    (void)A_bf16; (void)A_bf16Len; (void)B_q4; (void)B_q4Len;
+    (void)C_bf16; (void)C_bf16Len; (void)M; (void)K; (void)N;
+    (void)a_stride; (void)c_stride; (void)c_col_off;
+    return AEE_EUNSUPPORTED;
+}
+
+int hmx_prefill_gemm_q4_bf16_list(
+    const unsigned short *A_bf16, int A_bf16Len,
+    const unsigned char *B0_q4, int B0_q4Len,
+    const unsigned char *B1_q4, int B1_q4Len,
+    const unsigned char *B2_q4, int B2_q4Len,
+    unsigned short *C_bf16, int C_bf16Len,
+    const int *ops, int opsLen
+) {
+    (void)A_bf16; (void)A_bf16Len; (void)B0_q4; (void)B0_q4Len;
+    (void)B1_q4; (void)B1_q4Len; (void)B2_q4; (void)B2_q4Len;
+    (void)C_bf16; (void)C_bf16Len; (void)ops; (void)opsLen;
+    return AEE_EUNSUPPORTED;
+}
+
+/* ======================== Piece 2 (method 5): INT8 twinplane expert GEMM on Hexagon v81 ======================== */
+
+static inline float dsp_fp16_to_f32(uint16_t h) {
+    uint32_t sign = (uint32_t)(h >> 15U) << 31U;
+    uint32_t exp  = (uint32_t)(h >> 10U) & 0x1FU;
+    uint32_t frac = (uint32_t)h & 0x03FFU;
+    uint32_t bits;
+    if (exp == 0U) {
+        if (frac == 0U) {
+            bits = sign;
+        } else {
+            int32_t e = -14;
+            while ((frac & 0x0400U) == 0U) { frac <<= 1U; e--; }
+            frac &= 0x03FFU;
+            bits = sign | ((uint32_t)(e + 127) << 23U) | (frac << 13U);
+        }
+    } else if (exp == 31U) {
+        bits = sign | 0x7F800000U | (frac << 13U);
+    } else {
+        bits = sign | ((exp + 112U) << 23U) | (frac << 13U);
+    }
+    float out;
+    memcpy(&out, &bits, 4);
+    return out;
+}
+
+static inline float dsp_unpack_ptq128_trits(const uint8_t *blk, int8_t trits_128[128]) {
+    static const uint8_t pow3[5] = { 1U, 3U, 9U, 27U, 81U };
+    for (uint32_t m = 0; m < 16U; ++m) {
+        uint8_t b = blk[m];
+        for (uint32_t n = 0; n < 5U; ++n) {
+            uint8_t s = (uint8_t)(b * pow3[n]);
+            trits_128[n * 16U + m] = (int8_t)((int32_t)(((uint32_t)s * 3U) >> 8U) - 1);
+        }
+    }
+    for (uint32_t m = 0; m < 8U; ++m) {
+        uint8_t b = blk[16U + m];
+        for (uint32_t n = 0; n < 5U; ++n) {
+            uint8_t s = (uint8_t)(b * pow3[n]);
+            trits_128[80U + n * 8U + m] = (int8_t)((int32_t)(((uint32_t)s * 3U) >> 8U) - 1);
+        }
+    }
+    for (uint32_t m = 0; m < 2U; ++m) {
+        uint8_t b = blk[24U + m];
+        for (uint32_t n = 0; n < 4U; ++n) {
+            uint8_t s = (uint8_t)(b * pow3[n]);
+            trits_128[120U + n * 2U + m] = (int8_t)((int32_t)(((uint32_t)s * 3U) >> 8U) - 1);
+        }
+    }
+    uint16_t db = (uint16_t)((uint16_t)blk[26] | ((uint16_t)blk[27] << 8U));
+    return dsp_fp16_to_f32(db);
+}
+
+#if defined(__clang__)
+#pragma clang fp contract(off)
+#endif
+static int run_ts_int8_hmx_v81(
+    const int8_t *a_s8,
+    const float *A_sc,
+    const uint8_t *B_ptq,
+    float *C_f32,
+    uint32_t uM,
+    uint32_t uK,
+    uint32_t uN,
+    uint32_t uP,
+    uint32_t grain
+) {
+    if (g_ctx_id == 0 || !g_vtcm) {
+        int dummy = 0;
+        int orc = hmx_prefill_open_session(&dummy);
+        if (orc != AEE_SUCCESS || !g_vtcm) return AEE_EFAILED;
+    }
+
+    uint32_t nb = uK >> 7U;
+    size_t row_bytes = (size_t)nb * (size_t)uP * 28U;
+    size_t a_mtile_bytes = (size_t)nb * HMX_I8_GROUP_ACT_BYTES; /* nb * 8192 B per 64-row M-tile */
+    /* Fixed VTCM scratch: wgt (4096 B) + bias_hi/lo (2048 B) + out_hi/lo (4096 B) + align pad (4096 B) = 14336 B */
+    const size_t fixed_bytes = 14336U;
+    if (g_vtcm_size < a_mtile_bytes + fixed_bytes) return AEE_ENOMEMORY;
+
+    uint32_t total_mtiles = (uM + 63U) >> 6U;
+    uint32_t blk_mtiles = 0U;
+    size_t rem_vtcm = g_vtcm_size - fixed_bytes;
+    while (rem_vtcm >= a_mtile_bytes && blk_mtiles < total_mtiles) {
+        rem_vtcm -= a_mtile_bytes;
+        blk_mtiles++;
+    }
+    if (blk_mtiles == 0U) return AEE_ENOMEMORY;
+
+    unsigned int *hmx_busy = NULL;
+    compute_res_hmx_mutex_t hmx_mutex;
+    memset(&hmx_mutex, 0, sizeof(hmx_mutex));
+    bool locked = false;
+    int rc = AEE_SUCCESS;
+    if (g_lkind == LOCK_4) {
+        rc = HAP_compute_res_hmx_lock4(g_ctx_id, &hmx_busy, 100000);
+        if (rc == AEE_SUCCESS && hmx_busy) {
+            *(volatile unsigned int *)hmx_busy = 1U;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            locked = true;
+        }
+    } else if (g_lkind == LOCK_3) {
+        rc = HAP_compute_res_hmx_lock3(g_ctx_id, HAP_COMPUTE_RES_HMX_NON_SHARED, &hmx_mutex, 100000);
+        if (rc == AEE_SUCCESS && hmx_mutex.lock) { hmx_mutex.lock(hmx_mutex.mutex); locked = true; }
+    } else {
+        rc = HAP_compute_res_hmx_lock(g_ctx_id);
+        if (rc == AEE_SUCCESS) locked = true;
+    }
+    if (!locked) return rc != AEE_SUCCESS ? rc : AEE_EFAILED;
+
+    size_t a_all_bytes = (size_t)blk_mtiles * a_mtile_bytes;
+    uintptr_t base_v = ((uintptr_t)g_vtcm + 2047U) & ~(uintptr_t)2047U;
+    uint8_t *vtcm_act_all = (uint8_t *)base_v;
+    uint8_t *vtcm_wgt     = vtcm_act_all + a_all_bytes;
+    uint8_t *vtcm_bias_hi = vtcm_wgt + HMX_I8_GROUP_WGT_BYTES;
+    uint8_t *vtcm_bias_lo = vtcm_bias_hi + HMX_I8_BIAS_BANK_BYTES;
+    uint8_t *vtcm_out_hi  = vtcm_bias_hi + 2048U;
+    uint8_t *vtcm_out_lo  = vtcm_out_hi + HMX_I8_OUT_TILE_BYTES;
+
+    int8_t trits_tile[32][128] __attribute__((aligned(128)));
+    float d_tile[32];
+    int32_t sums_quad[4][32] __attribute__((aligned(128)));
+    const HVX_Vector v_sign80 = Q6_Vb_vsplat_R(0x80);
+
+    uint32_t m_blk_rows = blk_mtiles << 6U;
+    for (uint32_t m0 = 0U; m0 < uM; m0 += m_blk_rows) {
+        uint32_t m_cur = uM - m0;
+        if (m_cur > m_blk_rows) m_cur = m_blk_rows;
+        uint32_t n_mtiles = (m_cur + 63U) >> 6U;
+
+        /* Pack 64-row activation.ub SM tiles (q_u8 = q_i8 ^ 0x80) once for all N tiles */
+        for (uint32_t mi = 0U; mi < n_mtiles; ++mi) {
+            uint32_t row0 = m0 + (mi << 6U);
+            for (uint32_t b = 0U; b < nb; ++b) {
+                uint8_t *dst_a = vtcm_act_all + (size_t)mi * a_mtile_bytes + (size_t)b * HMX_I8_GROUP_ACT_BYTES;
+                hmx_int8_pack_act_64x128_u8(dst_a, a_s8, uM, uK, row0, b);
+            }
+        }
+
+        /* Stream 32-col N tiles x 128-K groups x planes through HMX INT8 (64 rows/tile) */
+        for (uint32_t n0 = 0U; n0 < uN; n0 += 32U) {
+            for (uint32_t b = 0U; b < nb; ++b) {
+                for (uint32_t p = 0U; p < uP; ++p) {
+                    for (uint32_t c = 0U; c < 32U; ++c) {
+                        const uint8_t *pl = B_ptq + (size_t)(n0 + c) * row_bytes + ((size_t)b * (size_t)uP + (size_t)p) * 28U;
+                        d_tile[c] = dsp_unpack_ptq128_trits(pl, trits_tile[c]);
+                    }
+                    hmx_int8_pack_wgt_128x32_s8(vtcm_wgt, vtcm_bias_hi, vtcm_bias_lo, (const int8_t (*)[128])trits_tile);
+
+                    for (uint32_t mi = 0U; mi < n_mtiles; ++mi) {
+                        const uint8_t *act_b = vtcm_act_all + (size_t)mi * a_mtile_bytes + (size_t)b * HMX_I8_GROUP_ACT_BYTES;
+                        hmx_int8_mpy_128k_group(act_b, vtcm_wgt, vtcm_bias_hi, vtcm_bias_lo, vtcm_out_hi, vtcm_out_lo);
+
+                        /* Force VTCM store visibility before HVX hi+lo 16-bit unpack */
+                        (void)*(volatile uint8_t *)vtcm_out_lo;
+                        const HVX_Vector *v_hi_tiles = (const HVX_Vector *)vtcm_out_hi;
+                        const HVX_Vector *v_lo_tiles = (const HVX_Vector *)vtcm_out_lo;
+                        uint32_t row0 = m0 + (mi << 6U);
+                        uint32_t nrows = uM - row0;
+                        if (nrows > 64U) nrows = 64U;
+                        uint32_t n_quads = (nrows + 3U) >> 2U;
+
+                        for (uint32_t rg = 0U; rg < n_quads; ++rg) {
+                            HVX_Vector v_hi_s8 = Q6_V_vxor_VV(v_hi_tiles[rg], v_sign80);
+                            HVX_Vector v_lo_u8 = v_lo_tiles[rg];
+                            HVX_VectorPair vp_i16 = Q6_W_vshuff_VVR(v_hi_s8, v_lo_u8, -1);
+                            HVX_VectorPair vp_01 = Q6_Ww_vunpack_Vh(Q6_V_lo_W(vp_i16));
+                            HVX_VectorPair vp_23 = Q6_Ww_vunpack_Vh(Q6_V_hi_W(vp_i16));
+                            *(HVX_Vector *)sums_quad[0] = Q6_V_lo_W(vp_01);
+                            *(HVX_Vector *)sums_quad[1] = Q6_V_hi_W(vp_01);
+                            *(HVX_Vector *)sums_quad[2] = Q6_V_lo_W(vp_23);
+                            *(HVX_Vector *)sums_quad[3] = Q6_V_hi_W(vp_23);
+
+                            uint32_t rbase = row0 + (rg << 2U);
+                            uint32_t qrows = nrows - (rg << 2U);
+                            if (qrows > 4U) qrows = 4U;
+                            for (uint32_t qr = 0U; qr < qrows; ++qr) {
+                                uint32_t m = rbase + qr;
+                                float sa = (grain == 0U) ? A_sc[m]
+                                         : (grain == 1U) ? A_sc[(size_t)m * (size_t)nb + (size_t)b]
+                                         : A_sc[0];
+                                float *dst_c = C_f32 + (size_t)m * (size_t)uN + (size_t)n0;
+                                const int32_t *sq = sums_quad[qr];
+                                for (uint32_t c = 0U; c < 32U; ++c) {
+                                    float term = (float)sq[c] * (d_tile[c] * sa);
+                                    dst_c[c] = dst_c[c] + term;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (g_lkind == LOCK_4) {
+        if (hmx_busy) {
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            *(volatile unsigned int *)hmx_busy = 0U;
+        }
+        HAP_compute_res_hmx_unlock4(g_ctx_id, hmx_busy);
+    } else if (g_lkind == LOCK_3) {
+        if (hmx_mutex.unlock) hmx_mutex.unlock(hmx_mutex.mutex);
+        HAP_compute_res_hmx_unlock3(g_ctx_id, HAP_COMPUTE_RES_HMX_NON_SHARED, &hmx_mutex);
+    } else {
+        HAP_compute_res_hmx_unlock(g_ctx_id);
+    }
+    return AEE_SUCCESS;
+}
+
+int hmx_prefill_gemm_ts_int8(
+    const unsigned char *A_i8, int A_i8Len,
+    const float *A_sc, int A_scLen,
+    const unsigned char *B_ptq, int B_ptqLen,
+    float *C_f32, int C_f32Len,
+    int M, int K, int N, int planes, int grain, int pass_mode
+) {
+    if (M <= 0 || K <= 0 || N <= 0 || (K & 127) != 0 || (planes != 1 && planes != 2)) return AEE_EBADPARM;
+    if (grain < 0 || grain > 3) return AEE_EBADPARM;
+
+    uint32_t uM = (uint32_t)M;
+    uint32_t uK = (uint32_t)K;
+    uint32_t uN = (uint32_t)N;
+    uint32_t uP = (uint32_t)planes;
+    uint32_t nb = uK >> 7U;
+    size_t row_bytes = (size_t)nb * (size_t)uP * 28U;
+    size_t need_a = (size_t)uM * (size_t)uK;
+    size_t need_b = (size_t)uN * row_bytes;
+    size_t need_c = (size_t)uM * (size_t)uN;
+    size_t need_sc = (grain == 0) ? (size_t)uM
+                   : (grain == 1) ? ((size_t)uM * (size_t)nb)
+                   : (grain == 2) ? ((size_t)uM * (size_t)(nb << 2U))
+                   : 1U;
+    if ((size_t)A_i8Len < need_a || (size_t)A_scLen < need_sc ||
+        (size_t)B_ptqLen < need_b || (size_t)C_f32Len < need_c) {
+        return AEE_EBADPARM;
+    }
+
+    const int8_t *a_s8 = (const int8_t *)A_i8;
+    for (size_t i = 0; i < need_c; ++i) C_f32[i] = 0.0f;
+
+    /*
+     * Primary path: real Hexagon v81 HMX INT8 (activation.ub x weight.b + bias=mxmem2 + uh:2x1).
+     * Automatic fallback to HVX vrmpy when pass_mode bit 1 is set (TF_VK_HMX_INT8_DSP_MODE=hvx),
+     * grain == 2 (PER_32), N % 32 != 0, or HMX lock/VTCM is unavailable.
+     */
+    if ((pass_mode & 2) == 0 && grain != 2 && (uN & 31U) == 0U) {
+        int hrc = run_ts_int8_hmx_v81(a_s8, A_sc, B_ptq, C_f32, uM, uK, uN, uP, (uint32_t)grain);
+        if (hrc == AEE_SUCCESS) return AEE_SUCCESS;
+        for (size_t i = 0; i < need_c; ++i) C_f32[i] = 0.0f;
+    }
+
+    /*
+     * HVX bring-up / fallback path (bit-exact 0 ULP against Piece 0 across all 4 grains, zero
+     * __hexagon_* runtime helper calls): unpacks 128-weight ptq plane once and reuses across all
+     * M rows via HVX Q6_Vw_vrmpy_VbVb (or exact 32-element sub-block dots for PER_32).
+     */
+    int8_t trits_128[128] __attribute__((aligned(128)));
+    int8_t q_aligned[128] __attribute__((aligned(128)));
+
+    for (uint32_t n = 0; n < uN; ++n) {
+        const uint8_t *w_row = B_ptq + (size_t)n * row_bytes;
+        for (uint32_t b = 0; b < nb; ++b) {
+            for (uint32_t p = 0; p < uP; ++p) {
+                const uint8_t *pl = w_row + ((size_t)b * (size_t)uP + (size_t)p) * 28U;
+                float d = dsp_unpack_ptq128_trits(pl, trits_128);
+                if (grain != 2) {
+                    for (uint32_t m = 0; m < uM; ++m) {
+                        const int8_t *qb = a_s8 + (size_t)m * (size_t)uK + ((size_t)b << 7U);
+                        int32_t sum128;
+                        if (((uintptr_t)qb & 127U) == 0U) {
+                            sum128 = hvx_dot128_s8s8(trits_128, qb);
+                        } else {
+                            memcpy(q_aligned, qb, 128U);
+                            sum128 = hvx_dot128_s8s8(trits_128, q_aligned);
+                        }
+                        float sa = (grain == 0) ? A_sc[m]
+                                 : (grain == 1) ? A_sc[(size_t)m * (size_t)nb + (size_t)b]
+                                 : A_sc[0];
+                        float term = (float)sum128 * (d * sa);
+                        C_f32[(size_t)m * (size_t)uN + (size_t)n] = C_f32[(size_t)m * (size_t)uN + (size_t)n] + term;
+                    }
+                } else {
+                    for (uint32_t m = 0; m < uM; ++m) {
+                        const int8_t *qb = a_s8 + (size_t)m * (size_t)uK + ((size_t)b << 7U);
+                        float acc = C_f32[(size_t)m * (size_t)uN + (size_t)n];
+                        const float *scm = A_sc + ((size_t)m * (size_t)nb + (size_t)b) * 4U;
+                        for (uint32_t sb = 0; sb < 4U; ++sb) {
+                            uint32_t k0 = sb << 5U;
+                            int32_t s32 = 0;
+                            for (uint32_t j = 0; j < 32U; ++j) {
+                                s32 += (int32_t)trits_128[k0 + j] * (int32_t)qb[k0 + j];
+                            }
+                            float term = (float)s32 * (d * scm[sb]);
+                            acc = acc + term;
+                        }
+                        C_f32[(size_t)m * (size_t)uN + (size_t)n] = acc;
+                    }
+                }
+            }
+        }
+    }
+    return AEE_SUCCESS;
 }

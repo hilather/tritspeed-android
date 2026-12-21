@@ -59,6 +59,24 @@ int tf_hmx_gemm_q4_bf16(
     uint32_t N
 );
 
+/* Piece 2: reusable ION staging buffers + Hexagon v81 CDSP method 3 (gemm_ts_int8). */
+void *tf_hmx_alloc_staging(size_t bytes, int *out_is_rpcmem);
+void tf_hmx_free_staging(void *ptr, int is_rpcmem);
+int tf_hmx_gemm_ts_int8(
+    const int8_t *A_i8_rpcmem,
+    const float *A_sc_rpcmem,
+    uint32_t n_scales,
+    const uint8_t *B_ptq_rpcmem,
+    size_t b_ptq_bytes,
+    float *C_f32_rpcmem,
+    uint32_t M,
+    uint32_t K,
+    uint32_t N,
+    uint32_t planes,
+    uint32_t grain,
+    uint32_t pass_mode
+);
+
 #ifdef __cplusplus
 }
 #endif

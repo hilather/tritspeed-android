@@ -24,6 +24,20 @@ int tf_hmx_gemm_q4_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t 
     (void)a; (void)as; (void)b; (void)c; (void)cs; (void)co; (void)m; (void)k; (void)n;
     return -1;
 }
+void *tf_hmx_alloc_staging(size_t bytes, int *out_is_rpcmem) {
+    if (out_is_rpcmem) *out_is_rpcmem = 0;
+    return malloc(bytes);
+}
+void tf_hmx_free_staging(void *ptr, int is_rpcmem) { (void)is_rpcmem; free(ptr); }
+int tf_hmx_gemm_ts_int8(
+    const int8_t *a, const float *sc, uint32_t nsc,
+    const uint8_t *b, size_t bb, float *c,
+    uint32_t m, uint32_t k, uint32_t n, uint32_t p, uint32_t g, uint32_t pm
+) {
+    (void)a; (void)sc; (void)nsc; (void)b; (void)bb; (void)c;
+    (void)m; (void)k; (void)n; (void)p; (void)g; (void)pm;
+    return -1;
+}
 
 #else
 
@@ -899,6 +913,67 @@ int tf_hmx_gemm_q4_bf16(
         convert_fp16_to_bf16_row(C_bf16 + (size_t)r * c_row_stride_elems + c_col_offset, g_c_buf + (size_t)r * N, N);
     }
     return 0;
+}
+
+void *tf_hmx_alloc_staging(size_t bytes, int *out_is_rpcmem) {
+    if (out_is_rpcmem) *out_is_rpcmem = 0;
+    if (g_ready && p_rpcmem_alloc) {
+        void *p = hmx_rpcmem_alloc(bytes);
+        if (p) {
+            if (out_is_rpcmem) *out_is_rpcmem = 1;
+            return p;
+        }
+    }
+    return malloc(bytes);
+}
+
+void tf_hmx_free_staging(void *ptr, int is_rpcmem) {
+    if (!ptr) return;
+    if (is_rpcmem && p_rpcmem_free) {
+        p_rpcmem_free(ptr);
+        return;
+    }
+    free(ptr);
+}
+
+int tf_hmx_gemm_ts_int8(
+    const int8_t *A_i8_rpcmem,
+    const float *A_sc_rpcmem,
+    uint32_t n_scales,
+    const uint8_t *B_ptq_rpcmem,
+    size_t b_ptq_bytes,
+    float *C_f32_rpcmem,
+    uint32_t M,
+    uint32_t K,
+    uint32_t N,
+    uint32_t planes,
+    uint32_t grain,
+    uint32_t pass_mode
+) {
+    if (!g_ready || g_h == (remote_handle)-1 || !p_handle_invoke) return -1;
+    if (!A_i8_rpcmem || !A_sc_rpcmem || !B_ptq_rpcmem || !C_f32_rpcmem || M == 0u) return -2;
+
+    uint32_t a_len = M * K;
+    uint32_t c_len = M * N;
+    uint32_t primIn[10] = {
+        a_len, n_scales, (uint32_t)b_ptq_bytes, c_len,
+        M, K, N, planes, grain, pass_mode
+    };
+
+    remote_arg pra[5];
+    memset(pra, 0, sizeof(pra));
+    pra[0].buf.pv = primIn;
+    pra[0].buf.nLen = sizeof(primIn);
+    pra[1].buf.pv = (void *)A_i8_rpcmem;
+    pra[1].buf.nLen = (size_t)a_len;
+    pra[2].buf.pv = (void *)A_sc_rpcmem;
+    pra[2].buf.nLen = (size_t)n_scales * sizeof(float);
+    pra[3].buf.pv = (void *)B_ptq_rpcmem;
+    pra[3].buf.nLen = b_ptq_bytes;
+    pra[4].buf.pv = (void *)C_f32_rpcmem;
+    pra[4].buf.nLen = (size_t)c_len * sizeof(float);
+
+    return p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 5, 4, 1, 0, 0), pra);
 }
 
 #endif
