@@ -148,6 +148,26 @@ final class StateStore {
         }
     }
 
+    /** Returns the set of chat IDs that currently have a non-empty saved reading state (one directory read). */
+    static java.util.Set<String> savedChatIds(File filesDir) {
+        java.util.Set<String> out = new java.util.HashSet<>();
+        if (filesDir == null) return out;
+        synchronized (IO_LOCK) {
+            File dir = statesDirPath(filesDir);
+            if (!dir.isDirectory()) return out;
+            File[] files = dir.listFiles();
+            if (files == null) return out;
+            for (File f : files) {
+                if (!f.isFile() || f.length() <= 0L) continue;
+                String name = f.getName();
+                if (!name.endsWith(EXT)) continue;
+                String id = name.substring(0, name.length() - EXT.length());
+                if (validId(id)) out.add(id);
+            }
+        }
+        return out;
+    }
+
     static Meta readMeta(File filesDir, String chatId) {
         synchronized (IO_LOCK) {
             File mf = metaFile(filesDir, chatId);

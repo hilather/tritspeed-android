@@ -32,12 +32,25 @@ final class ChatStore {
     static final class Summary {
         final String id;
         final String title;
+        final String preview;
         final long updated;
+        final boolean hasAttachment;
+        final boolean hasRememberedDoc;
+        final boolean hasWebLookups;
 
         Summary(String id, String title, long updated) {
+            this(id, title, "", updated, false, false, false);
+        }
+
+        Summary(String id, String title, String preview, long updated,
+                boolean hasAttachment, boolean hasRememberedDoc, boolean hasWebLookups) {
             this.id = id;
-            this.title = title;
+            this.title = title == null ? "Chat" : title;
+            this.preview = preview == null ? "" : preview;
             this.updated = updated;
+            this.hasAttachment = hasAttachment;
+            this.hasRememberedDoc = hasRememberedDoc;
+            this.hasWebLookups = hasWebLookups;
         }
     }
 
@@ -98,15 +111,28 @@ final class ChatStore {
         try {
             File f = new File(chatsDir(dir), id + ".json");
             long created = Long.parseLong(id);
+            String title = titleOf(bubbles);
+            boolean customTitle = false;
+            if (f.isFile()) {
+                JSONObject prev = read(f);
+                if (prev != null && prev.optBoolean("customTitle", false)) {
+                    String prevTitle = ChatListFormat.normalizeOneLine(prev.optString("title", ""));
+                    if (!prevTitle.isEmpty()) {
+                        title = prevTitle;
+                        customTitle = true;
+                    }
+                }
+            }
             JSONObject o = new JSONObject()
                     .put("version", 2)
                     .put("id", id)
-                    .put("title", titleOf(bubbles))
+                    .put("title", title)
                     .put("created", created)
                     .put("updated", System.currentTimeMillis())
                     .put("history", history)
                     .put("bubbles", bubbles)
                     .put("canvas", canvas);
+            if (customTitle) o.put("customTitle", true);
             if (canvasHtml != null) o.put("canvasHtml", canvasHtml);
             if (reasoningEffort != null) o.put("reasoningEffort", reasoningEffort);
             if (windowOverride > 0) o.put("windowOverride", windowOverride);
@@ -114,6 +140,34 @@ final class ChatStore {
             setCurrent(dir, id);
         } catch (IOException | JSONException | NumberFormatException e) {
             android.util.Log.w("TensorFold", "Chat could not be saved: " + e);
+        }
+    }
+
+    /**
+     * Renames a saved chat atomically; blank input clears any custom title and restores the default title.
+     * Returns the resulting saved title, or {@code null} if the chat could not be renamed.
+     */
+    static String rename(File dir, String id, String newTitle) {
+        if (!validId(id)) return null;
+        File f = new File(chatsDir(dir), id + ".json");
+        JSONObject o = read(f);
+        if (o == null) return null;
+        try {
+            String clean = ChatListFormat.normalizeOneLine(newTitle);
+            String finalTitle;
+            if (clean.isEmpty()) {
+                o.remove("customTitle");
+                finalTitle = titleOf(o.optJSONArray("bubbles"));
+            } else {
+                finalTitle = ChatListFormat.ellipsize(clean, ChatListFormat.MAX_TITLE_CHARS);
+                o.put("customTitle", true);
+            }
+            o.put("title", finalTitle);
+            writeWhole(f, o.toString());
+            return finalTitle;
+        } catch (IOException | JSONException e) {
+            android.util.Log.w("TensorFold", "Chat could not be renamed: " + e);
+            return null;
         }
     }
 
@@ -160,13 +214,21 @@ final class ChatStore {
         List<Summary> out = new ArrayList<>();
         File[] files = chatsDir(dir).listFiles((d, name) -> name.endsWith(".json"));
         if (files == null) return out;
+        java.util.Set<String> rememberedIds = StateStore.savedChatIds(dir);
         for (File f : files) {
             String id = f.getName().substring(0, f.getName().length() - 5);
             if (!validId(id)) continue;
             JSONObject o = read(f);
-            if (o == null || o.optJSONArray("bubbles").length() == 0) continue;
-            out.add(new Summary(id, o.optString("title", titleOf(o.optJSONArray("bubbles"))),
-                    o.optLong("updated", f.lastModified())));
+            if (o == null) continue;
+            JSONArray bs = o.optJSONArray("bubbles");
+            if (bs == null || bs.length() == 0) continue;
+            String title = ChatListFormat.resolveTitle(o.optString("title", ""), bs);
+            String preview = ChatListFormat.previewOf(bs);
+            long updated = o.optLong("updated", f.lastModified());
+            boolean hasAttachment = ChatListFormat.hasAttachedDocument(bs);
+            boolean hasRememberedDoc = rememberedIds.contains(id);
+            boolean hasWebLookups = ChatListFormat.hasWebLookups(bs);
+            out.add(new Summary(id, title, preview, updated, hasAttachment, hasRememberedDoc, hasWebLookups));
         }
         Collections.sort(out, (a, b) -> Long.compare(b.updated, a.updated));
         return out;
