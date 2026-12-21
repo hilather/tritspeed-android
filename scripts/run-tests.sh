@@ -252,6 +252,10 @@ if [ -n "$HOST_CC" ]; then
         engine/vulkan_m1/vk_hmx_bridge.c tests/hmx_exact_opts_test.c \
         -lm -lpthread -o "$out/hmx_exact_opts_test"
     "$out/hmx_exact_opts_test"
+    echo "=== Engine host tests (C TS MoE kernels) ==="
+    "$HOST_CC" -O2 -Wall -Wextra tests/ts_moe_kernels_test.c -lm -o "$out/ts_moe_kernels_test"
+    "$out/ts_moe_kernels_test"
 else
-    echo "WARNING: no host C compiler found; skipped hmx_exact_opts_test" >&2
+    echo "WARNING: no host C compiler found; skipped C host tests" >&2
+    exit 1
 fi
