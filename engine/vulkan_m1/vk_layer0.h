@@ -81,7 +81,14 @@ enum {
     VK_PIPE_TS_DOWN_IDOT_M2 = 75,
     VK_PIPE_TS_GATE_UP_IDOT_MB = 76,
     VK_PIPE_TS_DOWN_IDOT_MB = 77,
-    VK_PIPE_COUNT = 78
+    VK_PIPE_TS_ROT_BF16_Q8 = 78,
+    VK_PIPE_TS_ROT_F32_Q8 = 79,
+    VK_PIPE_TS_ROT_F32_PAIRS_Q8 = 80,
+    VK_PIPE_TS_GATE_UP_IDOT_V2_M2 = 81,
+    VK_PIPE_TS_DOWN_IDOT_V2_M2 = 82,
+    VK_PIPE_TS_GATE_UP_IDOT_V2_MB = 83,
+    VK_PIPE_TS_DOWN_IDOT_V2_MB = 84,
+    VK_PIPE_COUNT = 85
 };
 
 typedef struct TfVkSpv {
@@ -94,6 +101,8 @@ typedef struct TfVkSpv {
 void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count);
 void tf_vk_l0_close(void *ctx);
 int tf_vk_l0_has_idot4x8(void *ctx);
+/* Compile (or recompile) a lazy compute pipeline with specialization constant_id=0 set to spec_u32. */
+int tf_vk_l0_compile_pipe_spec_u32(void *ctx, uint32_t pipe_id, uint32_t spec_u32);
 
 /* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT storage buffer. Returns handle >= 0 or -1. */
 int32_t tf_vk_l0_alloc(void *ctx, size_t bytes, void **out_mapped);

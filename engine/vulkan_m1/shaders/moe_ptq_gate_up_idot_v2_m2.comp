@@ -1,0 +1,177 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#include "common.glsl"
+
+// GPU INT8 v2 (M=1/2 decode): 4 lanes per 128-weight block (8 DP4As per 2 shuffles, 20x better DP4A:shuffle ratio).
+// 64 threads = 1 full Adreno wave = 16 groups of 4 lanes = 16 output columns (each group computes gate + up).
+// Specialization constant GRAIN (constant_id = 0): 0=per_token, 1=per_128, 2=per_32, 3=per_expert_call.
+// Dispatch: ((n + 15) / 16, n_uniq, 1) with local_size_x = 64.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint GRAIN = 1u;
+
+layout(set = 0, binding = 0) readonly buffer XQBuf { int XQ4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
+layout(set = 0, binding = 3) readonly buffer UnionBuf { uvec4 UNION[]; };
+layout(set = 0, binding = 4) readonly buffer SInfoBuf { uint SINFO[]; };
+layout(set = 0, binding = 5) writeonly buffer OutBuf { float H[]; };
+layout(set = 0, binding = 6) readonly buffer WBuf2 { uint W2[]; };
+layout(set = 0, binding = 7) readonly buffer WBuf3 { uint W3[]; };
+layout(set = 0, binding = 8) readonly buffer ScBuf { float SC[]; };
+
+layout(push_constant) uniform PC {
+    uint n_uniq;
+    uint topk;
+    uint n;      // d_ff
+    uint k;      // d_model
+} pc;
+
+uint load_w(uint buf_id, uint idx) {
+    if (buf_id == 0u) return W0[idx];
+    if (buf_id == 1u) return W1[idx];
+    if (buf_id == 2u) return W2[idx];
+    return W3[idx];
+}
+
+#include "ts_idot_v2_common.glsl"
+
+void eval_plane_4lane(
+    uint buf_id,
+    uint b,
+    uint q,
+    uint grp_base,
+    int xa[8],
+    int xb[8],
+    bool two,
+    uint blk,
+    uint sca,
+    uint scb,
+    inout float acc_a,
+    inout float acc_b
+) {
+    int sa = 0;
+    int sb = 0;
+    float d_local = 0.0;
+
+    if (q == 0u) {
+        for (uint k = 0u; k < 4u; ++k) {
+            uint wv = load_w(buf_id, b + k);
+            uint pe = wv & 0x00FF00FFu;
+            uint po = (wv >> 8u) & 0x00FF00FFu;
+            int w4_0 = trit_step_s8x4(pe, po);
+            int w4_1 = trit_step_s8x4(pe, po);
+            sa += dotPacked4x8EXT(w4_0, xa[k]) + dotPacked4x8EXT(w4_1, xa[4u + k]);
+            if (two) sb += dotPacked4x8EXT(w4_0, xb[k]) + dotPacked4x8EXT(w4_1, xb[4u + k]);
+        }
+    } else if (q == 1u) {
+        for (uint k = 0u; k < 4u; ++k) {
+            uint wv = load_w(buf_id, b + k);
+            uint pe = trit_init_even(wv, 9u);
+            uint po = trit_init_odd(wv, 9u);
+            int w4_2 = trit_step_s8x4(pe, po);
+            int w4_3 = trit_step_s8x4(pe, po);
+            sa += dotPacked4x8EXT(w4_2, xa[k]) + dotPacked4x8EXT(w4_3, xa[4u + k]);
+            if (two) sb += dotPacked4x8EXT(w4_2, xb[k]) + dotPacked4x8EXT(w4_3, xb[4u + k]);
+        }
+    } else if (q == 2u) {
+        for (uint k = 0u; k < 4u; ++k) {
+            uint wv = load_w(buf_id, b + k);
+            uint pe = trit_init_even(wv, 81u);
+            uint po = trit_init_odd(wv, 81u);
+            int w4_4 = trit_step_s8x4(pe, po);
+            sa += dotPacked4x8EXT(w4_4, xa[k]);
+            if (two) sb += dotPacked4x8EXT(w4_4, xb[k]);
+        }
+        for (uint j = 0u; j < 2u; ++j) {
+            uint wv = load_w(buf_id, b + 4u + j);
+            uint pe = wv & 0x00FF00FFu;
+            uint po = (wv >> 8u) & 0x00FF00FFu;
+            int w4_0 = trit_step_s8x4(pe, po);
+            int w4_1 = trit_step_s8x4(pe, po);
+            sa += dotPacked4x8EXT(w4_0, xa[4u + j]) + dotPacked4x8EXT(w4_1, xa[6u + j]);
+            if (two) sb += dotPacked4x8EXT(w4_0, xb[4u + j]) + dotPacked4x8EXT(w4_1, xb[6u + j]);
+        }
+    } else {
+        for (uint j = 0u; j < 2u; ++j) {
+            uint wv = load_w(buf_id, b + 4u + j);
+            uint pe = trit_init_even(wv, 9u);
+            uint po = trit_init_odd(wv, 9u);
+            int w4_2 = trit_step_s8x4(pe, po);
+            int w4_3 = trit_step_s8x4(pe, po);
+            int w4_4 = trit_step_s8x4(pe, po);
+            sa += dotPacked4x8EXT(w4_2, xa[j]) + dotPacked4x8EXT(w4_3, xa[2u + j]) + dotPacked4x8EXT(w4_4, xa[4u + j]);
+            if (two) sb += dotPacked4x8EXT(w4_2, xb[j]) + dotPacked4x8EXT(w4_3, xb[2u + j]) + dotPacked4x8EXT(w4_4, xb[4u + j]);
+        }
+        uint w6 = load_w(buf_id, b + 6u);
+        d_local = unpackHalf2x16(w6 >> 16u).x;
+        uint pe6 = ((w6 & 0xFFu) * 0x00030001u) & 0x00FF00FFu;
+        uint po6 = (((w6 >> 8u) & 0xFFu) * 0x00030001u) & 0x00FF00FFu;
+        int w4_30 = trit_step_s8x4(pe6, po6);
+        pe6 = (pe6 + (pe6 << 1u)) & 0x00FF00FFu;
+        po6 = (po6 + (po6 << 1u)) & 0x00FF00FFu;
+        int w4_31 = trit_step_s8x4(pe6, po6);
+        sa += dotPacked4x8EXT(w4_30, xa[6]) + dotPacked4x8EXT(w4_31, xa[7]);
+        if (two) sb += dotPacked4x8EXT(w4_30, xb[6]) + dotPacked4x8EXT(w4_31, xb[7]);
+    }
+
+    float d = subgroupShuffle(d_local, grp_base + 3u);
+    idot_v2_accum_4lane(sa, d, blk, sca, GRAIN, q, grp_base, acc_a);
+    if (two) idot_v2_accum_4lane(sb, d, blk, scb, GRAIN, q, grp_base, acc_b);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint u = gl_WorkGroupID.y;
+    if (u >= pc.n_uniq) return;
+    uvec4 ent = UNION[u];
+    bool has0 = ent.y != 0xffffffffu;
+    bool has1 = ent.z != 0xffffffffu;
+    if (!has0 && !has1) return;
+
+    uint q = t & 3u;
+    uint grp = t >> 2u;
+    uint grp_base = gl_SubgroupInvocationID & ~3u;
+    uint col = gl_WorkGroupID.x * 16u + grp;
+    if (col >= pc.n) return;
+
+    uint info = SINFO[ent.x];
+    uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
+    uint planes = ((info >> 30u) & 1u) + 1u;
+    uint base = info & 0x1fffffffu;
+    uint nb = pc.k >> 7u;
+    uint bw = 7u * planes;
+    uint row_words = nb * bw;
+    uint rg = base + col * row_words;
+    uint ru = base + (pc.n + col) * row_words;
+
+    uint xb4 = has1 ? (pc.k >> 2u) : 0u;
+    uint xa4 = has0 ? 0u : xb4;
+    uint sca = ts_idot_v2_sc_base(has0 ? 0u : 1u, nb, GRAIN);
+    uint scb = ts_idot_v2_sc_base(1u, nb, GRAIN);
+    bool two = has0 && has1;
+
+    float ga = 0.0, gb = 0.0;
+    float ua = 0.0, ub = 0.0;
+
+    for (uint blk = 0u; blk < nb; ++blk) {
+        uint xoff = blk * 32u + q * 8u;
+        int xa[8], xb[8];
+        for (uint i = 0u; i < 8u; ++i) {
+            xa[i] = XQ4[xa4 + xoff + i];
+            xb[i] = two ? XQ4[xb4 + xoff + i] : 0;
+        }
+        uint bo = blk * bw;
+        for (uint p = 0u; p < planes; ++p) {
+            uint po = bo + 7u * p;
+            eval_plane_4lane(buf_id, rg + po, q, grp_base, xa, xb, two, blk, sca, scb, ga, gb);
+            eval_plane_4lane(buf_id, ru + po, q, grp_base, xa, xb, two, blk, sca, scb, ua, ub);
+        }
+    }
+    if (!two) { gb = ga; ub = ua; }
+
+    if (q == 0u) {
+        if (has0) H[ent.y * pc.n + col] = tf_silu(ga) * ua;
+        if (has1) H[(pc.topk + ent.z) * pc.n + col] = tf_silu(gb) * ub;
+    }
+}
