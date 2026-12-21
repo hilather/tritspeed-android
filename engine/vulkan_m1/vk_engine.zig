@@ -4883,7 +4883,7 @@ pub const VkQwen4Engine = struct {
                 if (std.c.getenv("TF_VK_INT8_GRAIN")) |gv| {
                     _ = c.ts_int8_grain_parse(gv, &grain);
                 }
-                var layout: u32 = 0; // direct NEON compare-mask + SDOT (0 extra RAM)
+                var layout: u32 = if (cpu_int8_mode >= 2) 4 else 0; // mode 1: direct SDOT; mode 2: Piece 4 zero_skip add/sub LUT
                 if (std.c.getenv("TF_VK_CPU_INT8_LAYOUT")) |lv| {
                     _ = c.ts_cpu_int8_layout_parse(lv, &layout);
                 }

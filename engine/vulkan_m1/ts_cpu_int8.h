@@ -28,7 +28,8 @@ typedef enum TsCpuInt8Layout {
     TS_CPU_LAYOUT_DIRECT = 0,
     TS_CPU_LAYOUT_2BIT = 1,
     TS_CPU_LAYOUT_LUT243 = 2,
-    TS_CPU_LAYOUT_INT8_REF = 3 /* sizing reference only (4.64x ptq2_0) */
+    TS_CPU_LAYOUT_INT8_REF = 3, /* sizing reference only (4.64x ptq2_0) */
+    TS_CPU_LAYOUT_ZERO_SKIP = 4 /* Piece 4 (TF_VK_CPU_INT8_EXPERTS=2): add/sub activation-sum LUT + sign-mask zero-skip */
 } TsCpuInt8Layout;
 
 typedef struct TsCpuInt8Prof {

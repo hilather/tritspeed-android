@@ -245,6 +245,8 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     echo "c test tests/ts_hmx_int8_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror -ffp-contract=off engine/vulkan_m1/ts_int8_ref.c engine/vulkan_m1/vk_hmx_bridge.c engine/vulkan_m1/ts_hmx_int8.c tests/ts_hmx_int8_test.c -lm -o "$out/ts_hmx_int8_test"
     "$out/ts_hmx_int8_test"
+    echo "c compile check tests/ts_pack_zero_share.c"
+    "$ZIG" cc -O2 -Wall -Wextra -Werror tests/ts_pack_zero_share.c -o "$out/ts_pack_zero_share"
 else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2
     exit 1

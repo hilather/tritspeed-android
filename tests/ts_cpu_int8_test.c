@@ -130,8 +130,8 @@ static int test_bit_exact_all_grains_and_layouts(void) {
             TS_INT8_GRAIN_PER_TOKEN, TS_INT8_GRAIN_PER_128,
             TS_INT8_GRAIN_PER_32, TS_INT8_GRAIN_PER_EXPERT_CALL
         };
-        const TsCpuInt8Layout layouts[3] = {
-            TS_CPU_LAYOUT_DIRECT, TS_CPU_LAYOUT_2BIT, TS_CPU_LAYOUT_LUT243
+        const TsCpuInt8Layout layouts[4] = {
+            TS_CPU_LAYOUT_DIRECT, TS_CPU_LAYOUT_2BIT, TS_CPU_LAYOUT_LUT243, TS_CPU_LAYOUT_ZERO_SKIP
         };
 
         for (uint32_t M = 1u; M <= 2u; ++M) {
@@ -139,7 +139,7 @@ static int test_bit_exact_all_grains_and_layouts(void) {
                 float y_ref[2 * 256];
                 if (int8_expert_ref_batch(x_bf16, M, D, &rec, grains[gi], y_ref, D, NULL) != 0) return 1;
 
-                for (int li = 0; li < 3; ++li) {
+                for (int li = 0; li < 4; ++li) {
                     float y_cpu[2 * 256];
                     TsCpuInt8Prof prof = {0};
                     if (ts_cpu_int8_run_expert_f32(
@@ -167,25 +167,28 @@ static int test_bit_exact_all_grains_and_layouts(void) {
         /* Test step_jobs slot placement (job0: tok0 only; job1: tok1 only; job2: shared tok0+tok1) */
         const uint32_t topk = 8u;
         uint16_t ys_bf16[2 * 8 * 256];
-        memset(ys_bf16, 0xA5, sizeof(ys_bf16));
         TsCpuExpertJob jobs[3] = {
             { .record = rec_mem, .planes = planes, .slot_t0 = 1u, .slot_t1 = 0xffffffffu },
             { .record = rec_mem, .planes = planes, .slot_t0 = 0xffffffffu, .slot_t1 = 3u },
             { .record = rec_mem, .planes = planes, .slot_t0 = 5u, .slot_t1 = 6u }
         };
-        for (int gi = 0; gi < 4; ++gi) {
-            TsCpuInt8Prof prof = {0};
-            if (ts_cpu_int8_run_step_jobs(ctx, x_bf16, 2u, D, MI, topk, 128u, 128u, signs_in, signs_mid,
-                                          grains[gi], TS_CPU_LAYOUT_DIRECT, jobs, 3u, ys_bf16, &prof) != 0) return 1;
-            float y0[256], y1[256], y01[2 * 256];
-            if (int8_expert_ref_batch(x_bf16, 1u, D, &rec, grains[gi], y0, D, NULL) != 0) return 1;
-            if (int8_expert_ref_batch(x_bf16 + D, 1u, D, &rec, grains[gi], y1, D, NULL) != 0) return 1;
-            if (int8_expert_ref_batch(x_bf16, 2u, D, &rec, grains[gi], y01, D, NULL) != 0) return 1;
-            for (uint32_t c = 0; c < D; ++c) {
-                if (ys_bf16[1u * D + c] != ts_f32_to_bf16_rne(y0[c])) return 1;
-                if (ys_bf16[(topk + 3u) * D + c] != ts_f32_to_bf16_rne(y1[c])) return 1;
-                if (ys_bf16[5u * D + c] != ts_f32_to_bf16_rne(y01[c])) return 1;
-                if (ys_bf16[(topk + 6u) * D + c] != ts_f32_to_bf16_rne(y01[D + c])) return 1;
+        const TsCpuInt8Layout step_layouts[2] = { TS_CPU_LAYOUT_DIRECT, TS_CPU_LAYOUT_ZERO_SKIP };
+        for (int sli = 0; sli < 2; ++sli) {
+            for (int gi = 0; gi < 4; ++gi) {
+                memset(ys_bf16, 0xA5, sizeof(ys_bf16));
+                TsCpuInt8Prof prof = {0};
+                if (ts_cpu_int8_run_step_jobs(ctx, x_bf16, 2u, D, MI, topk, 128u, 128u, signs_in, signs_mid,
+                                              grains[gi], step_layouts[sli], jobs, 3u, ys_bf16, &prof) != 0) return 1;
+                float y0[256], y1[256], y01[2 * 256];
+                if (int8_expert_ref_batch(x_bf16, 1u, D, &rec, grains[gi], y0, D, NULL) != 0) return 1;
+                if (int8_expert_ref_batch(x_bf16 + D, 1u, D, &rec, grains[gi], y1, D, NULL) != 0) return 1;
+                if (int8_expert_ref_batch(x_bf16, 2u, D, &rec, grains[gi], y01, D, NULL) != 0) return 1;
+                for (uint32_t c = 0; c < D; ++c) {
+                    if (ys_bf16[1u * D + c] != ts_f32_to_bf16_rne(y0[c])) return 1;
+                    if (ys_bf16[(topk + 3u) * D + c] != ts_f32_to_bf16_rne(y1[c])) return 1;
+                    if (ys_bf16[5u * D + c] != ts_f32_to_bf16_rne(y01[c])) return 1;
+                    if (ys_bf16[(topk + 6u) * D + c] != ts_f32_to_bf16_rne(y01[D + c])) return 1;
+                }
             }
         }
 
@@ -193,7 +196,7 @@ static int test_bit_exact_all_grains_and_layouts(void) {
     }
 
     ts_cpu_int8_destroy(ctx);
-    printf("PASS test_bit_exact_all_grains_and_layouts (0 ULP across all 4 grains x 3 layouts x M=1,2 x 1p,2p)\n");
+    printf("PASS test_bit_exact_all_grains_and_layouts (0 ULP across all 4 grains x 4 layouts x M=1,2 x 1p,2p)\n");
     return 0;
 }
 
@@ -232,8 +235,10 @@ static void print_sizing_and_bench(void) {
                            .gate_up_planes = 2u, .down_planes = 2u, .rot_in_dim = 128u, .rot_mid_dim = 128u,
                            .signs_in = NULL, .signs_mid = NULL };
 
-    const TsCpuInt8Layout layouts[3] = { TS_CPU_LAYOUT_DIRECT, TS_CPU_LAYOUT_2BIT, TS_CPU_LAYOUT_LUT243 };
-    for (int li = 0; li < 3; ++li) {
+    const TsCpuInt8Layout layouts[4] = {
+        TS_CPU_LAYOUT_DIRECT, TS_CPU_LAYOUT_2BIT, TS_CPU_LAYOUT_LUT243, TS_CPU_LAYOUT_ZERO_SKIP
+    };
+    for (int li = 0; li < 4; ++li) {
         for (int w = 0; w < 2; ++w)
             ts_cpu_int8_run_expert_f32(ctx, x, 2u, D, &rec, TS_INT8_GRAIN_PER_128, layouts[li], gu_2b, dn_2b, y, D, NULL);
         uint64_t t0 = now_ns();
@@ -241,7 +246,7 @@ static void print_sizing_and_bench(void) {
         for (int it = 0; it < iters; ++it)
             ts_cpu_int8_run_expert_f32(ctx, x, 2u, D, &rec, TS_INT8_GRAIN_PER_128, layouts[li], gu_2b, dn_2b, y, D, NULL);
         double ms = (double)(now_ns() - t0) / 1e6 / iters;
-        printf("  bench 4-thread M=2 ptq2_0 layout=%-6s: %.3f ms/expert\n", ts_cpu_int8_layout_name(layouts[li]), ms);
+        printf("  bench 4-thread M=2 ptq2_0 layout=%-9s: %.3f ms/expert\n", ts_cpu_int8_layout_name(layouts[li]), ms);
     }
     free(y); free(x); free(gu_2b); free(dn_2b); free(rec_mem);
     ts_cpu_int8_destroy(ctx);

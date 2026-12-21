@@ -42,6 +42,8 @@ static inline uint64_t ts_now_ns(void) {
 
 /* 256-entry 5-trit LUT (2 KB, L1D resident) for TS_CPU_LAYOUT_LUT243 & tail extraction. */
 static int8_t g_lut5[256][8];
+static uint8_t g_bv_to_243[256];
+static uint8_t g_bv_to_81[256];
 static pthread_once_t g_lut_once = PTHREAD_ONCE_INIT;
 
 static void init_lut5(void) {
@@ -55,6 +57,9 @@ static void init_lut5(void) {
         g_lut5[b][5] = 0;
         g_lut5[b][6] = 0;
         g_lut5[b][7] = 0;
+        int i0 = g_lut5[b][0] + 1, i1 = g_lut5[b][1] + 1, i2 = g_lut5[b][2] + 1, i3 = g_lut5[b][3] + 1, i4 = g_lut5[b][4] + 1;
+        g_bv_to_243[b] = (uint8_t)(i0 * 81 + i1 * 27 + i2 * 9 + i3 * 3 + i4);
+        g_bv_to_81[b]  = (uint8_t)(i0 * 27 + i1 * 9 + i2 * 3 + i3);
     }
 }
 
@@ -63,6 +68,7 @@ int ts_cpu_int8_layout_parse(const char *s, TsCpuInt8Layout *out) {
     if (strcmp(s, "0") == 0 || strcmp(s, "direct") == 0) { *out = TS_CPU_LAYOUT_DIRECT; return 0; }
     if (strcmp(s, "1") == 0 || strcmp(s, "2bit") == 0)   { *out = TS_CPU_LAYOUT_2BIT; return 0; }
     if (strcmp(s, "2") == 0 || strcmp(s, "lut243") == 0 || strcmp(s, "lut") == 0) { *out = TS_CPU_LAYOUT_LUT243; return 0; }
+    if (strcmp(s, "4") == 0 || strcmp(s, "zero_skip") == 0 || strcmp(s, "zskip") == 0) { *out = TS_CPU_LAYOUT_ZERO_SKIP; return 0; }
     return -1;
 }
 
@@ -72,6 +78,7 @@ const char *ts_cpu_int8_layout_name(TsCpuInt8Layout l) {
         case TS_CPU_LAYOUT_2BIT: return "2bit";
         case TS_CPU_LAYOUT_LUT243: return "lut243";
         case TS_CPU_LAYOUT_INT8_REF: return "int8_ref";
+        case TS_CPU_LAYOUT_ZERO_SKIP: return "zero_skip";
         default: return "unknown";
     }
 }
@@ -82,6 +89,7 @@ size_t ts_cpu_int8_layout_bytes(uint32_t d_model, uint32_t d_ff, uint32_t planes
     switch (layout) {
         case TS_CPU_LAYOUT_DIRECT:
         case TS_CPU_LAYOUT_LUT243:
+        case TS_CPU_LAYOUT_ZERO_SKIP:
             per_plane = 28u;  /* 26 B base-3 trits + 2 B fp16 scale */
             break;
         case TS_CPU_LAYOUT_2BIT:
@@ -533,11 +541,203 @@ static inline void dot_plane128_2bit_scalar_m1(
 }
 #endif
 
+/*
+ * Piece 4 (TF_VK_CPU_INT8_EXPERTS=2): Zero-skipping add/sub kernels (zero multiplies!).
+ *
+ * Strategy A (PER_TOKEN, PER_128, PER_EXPERT_CALL):
+ *   Precompute L1/L2-resident activation-sum LUT per 128-K group:
+ *     act_lut[b][m][byte] = sum_{d} trit(byte, d) * q[b*128 + pos(m, d)]  (pure add/sub, int16_t)
+ *   Built once per layer/expert input (~52-208 KB, amortized across 1024-2048 rows).
+ *   Every 128-weight plane dot product is then 26 table lookups + 26 int32 additions (zero multiplies,
+ *   zero trit unpacking, zero zero-trit work, zero extra weight RAM!).
+ *
+ * Strategy B (PER_32):
+ *   Sign-mask add/sub kernel skipping zero trits directly (add where t==+1, subtract where t==-1,
+ *   zero multiplies; branchless NEON mask add/sub on arm64).
+ */
+#define TS_ACT_LUT_STRIDE (26u * 256u)
+
+static inline void build_act_lut_5(int16_t q0, int16_t q1, int16_t q2, int16_t q3, int16_t q4, int16_t *dst) {
+    int16_t s2a[9] = {
+        (int16_t)(-q0 - q1), (int16_t)(-q0), (int16_t)(-q0 + q1),
+        (int16_t)(-q1),      0,              (int16_t)(q1),
+        (int16_t)(q0 - q1),  (int16_t)(q0),  (int16_t)(q0 + q1)
+    };
+    int16_t s2b[9] = {
+        (int16_t)(-q2 - q3), (int16_t)(-q2), (int16_t)(-q2 + q3),
+        (int16_t)(-q3),      0,              (int16_t)(q3),
+        (int16_t)(q2 - q3),  (int16_t)(q2),  (int16_t)(q2 + q3)
+    };
+    int16_t s5[243];
+    for (uint32_t a = 0; a < 9u; ++a) {
+        int16_t va = s2a[a];
+        for (uint32_t b = 0; b < 9u; ++b) {
+            int16_t v4 = (int16_t)(va + s2b[b]);
+            uint32_t base = (a * 9u + b) * 3u;
+            s5[base + 0u] = (int16_t)(v4 - q4);
+            s5[base + 1u] = v4;
+            s5[base + 2u] = (int16_t)(v4 + q4);
+        }
+    }
+    for (uint32_t bv = 0; bv < 256u; ++bv) {
+        dst[bv] = s5[g_bv_to_243[bv]];
+    }
+}
+
+static inline void build_act_lut_4(int16_t q0, int16_t q1, int16_t q2, int16_t q3, int16_t *dst) {
+    int16_t s2a[9] = {
+        (int16_t)(-q0 - q1), (int16_t)(-q0), (int16_t)(-q0 + q1),
+        (int16_t)(-q1),      0,              (int16_t)(q1),
+        (int16_t)(q0 - q1),  (int16_t)(q0),  (int16_t)(q0 + q1)
+    };
+    int16_t s2b[9] = {
+        (int16_t)(-q2 - q3), (int16_t)(-q2), (int16_t)(-q2 + q3),
+        (int16_t)(-q3),      0,              (int16_t)(q3),
+        (int16_t)(q2 - q3),  (int16_t)(q2),  (int16_t)(q2 + q3)
+    };
+    int16_t s4[81];
+    for (uint32_t a = 0; a < 9u; ++a) {
+        int16_t va = s2a[a];
+        for (uint32_t b = 0; b < 9u; ++b) {
+            s4[a * 9u + b] = (int16_t)(va + s2b[b]);
+        }
+    }
+    for (uint32_t bv = 0; bv < 256u; ++bv) {
+        dst[bv] = s4[g_bv_to_81[bv]];
+    }
+}
+
+static void build_act_lut_k(const int8_t *q, uint32_t K, int16_t *lut_out) {
+    uint32_t nb = K / 128u;
+    for (uint32_t b = 0; b < nb; ++b) {
+        const int8_t *qb = q + (size_t)b * 128u;
+        int16_t *lb = lut_out + (size_t)b * TS_ACT_LUT_STRIDE;
+        for (uint32_t m = 0; m < 16u; ++m) {
+            build_act_lut_5(qb[m], qb[16u + m], qb[32u + m], qb[48u + m], qb[64u + m],
+                            lb + (size_t)m * 256u);
+        }
+        for (uint32_t m = 0; m < 8u; ++m) {
+            build_act_lut_5(qb[80u + m], qb[88u + m], qb[96u + m], qb[104u + m], qb[112u + m],
+                            lb + (size_t)(16u + m) * 256u);
+        }
+        for (uint32_t m = 0; m < 2u; ++m) {
+            build_act_lut_4(qb[120u + m], qb[122u + m], qb[124u + m], qb[126u + m],
+                            lb + (size_t)(24u + m) * 256u);
+        }
+    }
+}
+
+static inline int32_t dot_plane128_zskip_lut_m1(const uint8_t *blk, const int16_t *lb) {
+    int32_t s = 0;
+    s += lb[0u * 256u + blk[0]]   + lb[1u * 256u + blk[1]]   + lb[2u * 256u + blk[2]]   + lb[3u * 256u + blk[3]];
+    s += lb[4u * 256u + blk[4]]   + lb[5u * 256u + blk[5]]   + lb[6u * 256u + blk[6]]   + lb[7u * 256u + blk[7]];
+    s += lb[8u * 256u + blk[8]]   + lb[9u * 256u + blk[9]]   + lb[10u * 256u + blk[10]] + lb[11u * 256u + blk[11]];
+    s += lb[12u * 256u + blk[12]] + lb[13u * 256u + blk[13]] + lb[14u * 256u + blk[14]] + lb[15u * 256u + blk[15]];
+    s += lb[16u * 256u + blk[16]] + lb[17u * 256u + blk[17]] + lb[18u * 256u + blk[18]] + lb[19u * 256u + blk[19]];
+    s += lb[20u * 256u + blk[20]] + lb[21u * 256u + blk[21]] + lb[22u * 256u + blk[22]] + lb[23u * 256u + blk[23]];
+    s += lb[24u * 256u + blk[24]] + lb[25u * 256u + blk[25]];
+    return s;
+}
+
+#if TS_HAVE_NEON
+static inline int8x16_t neon_trit_from_u8(uint8x16_t x) {
+    const uint8x16_t v86 = vdupq_n_u8(86u);
+    const uint8x16_t v171 = vdupq_n_u8(171u);
+    const int8x16_t v_neg1 = vdupq_n_s8(-1);
+    int8x16_t c1 = vreinterpretq_s8_u8(vcgeq_u8(x, v86));
+    int8x16_t c2 = vreinterpretq_s8_u8(vcgeq_u8(x, v171));
+    return vsubq_s8(v_neg1, vaddq_s8(c1, c2));
+}
+
+static inline int16x8_t neon_zskip_addsub_16(int16x8_t acc, int8x16_t t, int8x16_t q) {
+    int8x16_t z = vdupq_n_s8(0);
+    int8x16_t pos = vandq_s8(q, vreinterpretq_s8_u8(vcgtq_s8(t, z)));
+    int8x16_t neg = vandq_s8(q, vreinterpretq_s8_u8(vcltq_s8(t, z)));
+    acc = vpadalq_s8(acc, pos);
+    acc = vsubq_s16(acc, vpaddlq_s8(neg));
+    return acc;
+}
+#endif
+
+static inline void dot_plane128_zskip_signmask_per32(const uint8_t *blk, const int8_t *q, int32_t out_sum32[4]) {
+#if TS_HAVE_NEON
+    uint8x16_t x = vld1q_u8(blk);
+    int8x16_t t0 = neon_trit_from_u8(x);
+    int16x8_t a0 = neon_zskip_addsub_16(vdupq_n_s16(0), t0, vld1q_s8(q + 0));
+    x = vaddq_u8(x, vaddq_u8(x, x));
+    int8x16_t t1 = neon_trit_from_u8(x);
+    a0 = neon_zskip_addsub_16(a0, t1, vld1q_s8(q + 16));
+
+    x = vaddq_u8(x, vaddq_u8(x, x));
+    int8x16_t t2 = neon_trit_from_u8(x);
+    int16x8_t a1 = neon_zskip_addsub_16(vdupq_n_s16(0), t2, vld1q_s8(q + 32));
+    x = vaddq_u8(x, vaddq_u8(x, x));
+    int8x16_t t3 = neon_trit_from_u8(x);
+    a1 = neon_zskip_addsub_16(a1, t3, vld1q_s8(q + 48));
+
+    x = vaddq_u8(x, vaddq_u8(x, x));
+    int8x16_t t4 = neon_trit_from_u8(x);
+    int16x8_t a2 = neon_zskip_addsub_16(vdupq_n_s16(0), t4, vld1q_s8(q + 64));
+
+    int8_t tail_t[48];
+    for (uint32_t m = 0; m < 8u; ++m) {
+        const int8_t *tt = g_lut5[blk[16u + m]];
+        tail_t[0u + m] = tt[0];
+        tail_t[8u + m] = tt[1];
+        tail_t[16u + m] = tt[2];
+        tail_t[24u + m] = tt[3];
+        tail_t[32u + m] = tt[4];
+    }
+    for (uint32_t m = 0; m < 2u; ++m) {
+        const int8_t *tt = g_lut5[blk[24u + m]];
+        tail_t[40u + m] = tt[0];
+        tail_t[42u + m] = tt[1];
+        tail_t[44u + m] = tt[2];
+        tail_t[46u + m] = tt[3];
+    }
+    a2 = neon_zskip_addsub_16(a2, vld1q_s8(tail_t + 0), vld1q_s8(q + 80));
+    int16x8_t a3 = neon_zskip_addsub_16(vdupq_n_s16(0), vld1q_s8(tail_t + 16), vld1q_s8(q + 96));
+    a3 = neon_zskip_addsub_16(a3, vld1q_s8(tail_t + 32), vld1q_s8(q + 112));
+
+    out_sum32[0] = vaddlvq_s16(a0);
+    out_sum32[1] = vaddlvq_s16(a1);
+    out_sum32[2] = vaddlvq_s16(a2);
+    out_sum32[3] = vaddlvq_s16(a3);
+#else
+    int32_t s0 = 0, s1 = 0, s2 = 0, s3 = 0;
+    for (uint32_t m = 0; m < 16u; ++m) {
+        const int8_t *t = g_lut5[blk[m]];
+        if (t[0] != 0) s0 += (t[0] > 0) ? (int32_t)q[m] : -(int32_t)q[m];
+        if (t[1] != 0) s0 += (t[1] > 0) ? (int32_t)q[16u + m] : -(int32_t)q[16u + m];
+        if (t[2] != 0) s1 += (t[2] > 0) ? (int32_t)q[32u + m] : -(int32_t)q[32u + m];
+        if (t[3] != 0) s1 += (t[3] > 0) ? (int32_t)q[48u + m] : -(int32_t)q[48u + m];
+        if (t[4] != 0) s2 += (t[4] > 0) ? (int32_t)q[64u + m] : -(int32_t)q[64u + m];
+    }
+    for (uint32_t m = 0; m < 8u; ++m) {
+        const int8_t *t = g_lut5[blk[16u + m]];
+        if (t[0] != 0) s2 += (t[0] > 0) ? (int32_t)q[80u + m] : -(int32_t)q[80u + m];
+        if (t[1] != 0) s2 += (t[1] > 0) ? (int32_t)q[88u + m] : -(int32_t)q[88u + m];
+        if (t[2] != 0) s3 += (t[2] > 0) ? (int32_t)q[96u + m] : -(int32_t)q[96u + m];
+        if (t[3] != 0) s3 += (t[3] > 0) ? (int32_t)q[104u + m] : -(int32_t)q[104u + m];
+        if (t[4] != 0) s3 += (t[4] > 0) ? (int32_t)q[112u + m] : -(int32_t)q[112u + m];
+    }
+    for (uint32_t m = 0; m < 2u; ++m) {
+        const int8_t *t = g_lut5[blk[24u + m]];
+        if (t[0] != 0) s3 += (t[0] > 0) ? (int32_t)q[120u + m] : -(int32_t)q[120u + m];
+        if (t[1] != 0) s3 += (t[1] > 0) ? (int32_t)q[122u + m] : -(int32_t)q[122u + m];
+        if (t[2] != 0) s3 += (t[2] > 0) ? (int32_t)q[124u + m] : -(int32_t)q[124u + m];
+        if (t[3] != 0) s3 += (t[3] > 0) ? (int32_t)q[126u + m] : -(int32_t)q[126u + m];
+    }
+    out_sum32[0] = s0; out_sum32[1] = s1; out_sum32[2] = s2; out_sum32[3] = s3;
+#endif
+}
+
 static inline float dot_row_m1(
     const uint8_t *row,
     uint32_t K,
     uint32_t planes,
     const int8_t *q,
+    const int16_t *act_lut,
     const float *sc,
     TsInt8Grain grain,
     TsCpuInt8Layout layout
@@ -551,6 +751,7 @@ static inline float dot_row_m1(
     for (uint32_t b = 0; b < nb; ++b) {
         const uint8_t *blk = row + (size_t)b * planes * pbytes;
         const int8_t *qb = q + (size_t)b * 128u;
+        const int16_t *lb = act_lut ? (act_lut + (size_t)b * TS_ACT_LUT_STRIDE) : NULL;
         float sa = (grain == TS_INT8_GRAIN_PER_128) ? sc[b] : sc[0];
         for (uint32_t p = 0; p < planes; ++p) {
             const uint8_t *pl = blk + (size_t)p * pbytes;
@@ -558,7 +759,14 @@ static inline float dot_row_m1(
             float d = ts_fp16_to_f32(db);
             int32_t sum128 = 0;
             int32_t sum32[4] = { 0, 0, 0, 0 };
-            if (layout == TS_CPU_LAYOUT_2BIT) {
+            if (layout == TS_CPU_LAYOUT_ZERO_SKIP) {
+                if (!per32 && lb) {
+                    sum128 = dot_plane128_zskip_lut_m1(pl, lb);
+                } else {
+                    dot_plane128_zskip_signmask_per32(pl, qb, sum32);
+                    if (!per32) sum128 = sum32[0] + sum32[1] + sum32[2] + sum32[3];
+                }
+            } else if (layout == TS_CPU_LAYOUT_2BIT) {
 #if TS_HAVE_NEON && TS_HAVE_SDOT
                 dot_plane128_2bit_sdot_m1(pl, qb, &sum128, sum32, per32);
 #else
@@ -593,6 +801,8 @@ static inline void dot_row_m2(
     uint32_t planes,
     const int8_t *q0,
     const int8_t *q1,
+    const int16_t *act_lut0,
+    const int16_t *act_lut1,
     const float *sc0,
     const float *sc1,
     TsInt8Grain grain,
@@ -610,6 +820,8 @@ static inline void dot_row_m2(
         const uint8_t *blk = row + (size_t)b * planes * pbytes;
         const int8_t *qb0 = q0 + (size_t)b * 128u;
         const int8_t *qb1 = q1 + (size_t)b * 128u;
+        const int16_t *lb0 = act_lut0 ? (act_lut0 + (size_t)b * TS_ACT_LUT_STRIDE) : NULL;
+        const int16_t *lb1 = act_lut1 ? (act_lut1 + (size_t)b * TS_ACT_LUT_STRIDE) : NULL;
         float sa0 = (grain == TS_INT8_GRAIN_PER_128) ? sc0[b] : sc0[0];
         float sa1 = (grain == TS_INT8_GRAIN_PER_128) ? sc1[b] : sc1[0];
         for (uint32_t p = 0; p < planes; ++p) {
@@ -619,7 +831,19 @@ static inline void dot_row_m2(
             int32_t s0 = 0, s1 = 0;
             int32_t s32_0[4] = { 0, 0, 0, 0 };
             int32_t s32_1[4] = { 0, 0, 0, 0 };
-            if (layout == TS_CPU_LAYOUT_2BIT) {
+            if (layout == TS_CPU_LAYOUT_ZERO_SKIP) {
+                if (!per32 && lb0 && lb1) {
+                    s0 = dot_plane128_zskip_lut_m1(pl, lb0);
+                    s1 = dot_plane128_zskip_lut_m1(pl, lb1);
+                } else {
+                    dot_plane128_zskip_signmask_per32(pl, qb0, s32_0);
+                    dot_plane128_zskip_signmask_per32(pl, qb1, s32_1);
+                    if (!per32) {
+                        s0 = s32_0[0] + s32_0[1] + s32_0[2] + s32_0[3];
+                        s1 = s32_1[0] + s32_1[1] + s32_1[2] + s32_1[3];
+                    }
+                }
+            } else if (layout == TS_CPU_LAYOUT_2BIT) {
 #if TS_HAVE_NEON && TS_HAVE_SDOT
                 dot_plane128_2bit_sdot_m2(pl, qb0, qb1, &s0, &s1, s32_0, s32_1, per32);
 #else
@@ -665,6 +889,8 @@ typedef struct RowTask {
     uint32_t M;
     const int8_t *q0;
     const int8_t *q1;
+    const int16_t *act_lut0;
+    const int16_t *act_lut1;
     const float *sc0;
     const float *sc1;
     TsInt8Grain grain;
@@ -696,6 +922,8 @@ struct TsCpuInt8Ctx {
     float *hr;
     int8_t *hq;
     float *hsc;
+    int16_t *act_lut_in;
+    int16_t *act_lut_mid;
     uint8_t *tmp_2bit;
     size_t tmp_2bit_cap;
 };
@@ -706,18 +934,18 @@ static void run_row_slice(const RowTask *t, uint32_t r0, uint32_t r1) {
             for (uint32_t r = r0; r < r1; ++r) {
                 float g0, g1, u0, u1;
                 dot_row_m2(t->w_base + (size_t)r * t->row_bytes, t->K, t->planes,
-                           t->q0, t->q1, t->sc0, t->sc1, t->grain, t->layout, &g0, &g1);
+                           t->q0, t->q1, t->act_lut0, t->act_lut1, t->sc0, t->sc1, t->grain, t->layout, &g0, &g1);
                 dot_row_m2(t->up_base + (size_t)r * t->row_bytes, t->K, t->planes,
-                           t->q0, t->q1, t->sc0, t->sc1, t->grain, t->layout, &u0, &u1);
+                           t->q0, t->q1, t->act_lut0, t->act_lut1, t->sc0, t->sc1, t->grain, t->layout, &u0, &u1);
                 t->out0[r] = ts_silu_f32(g0) * u0;
                 t->out1[r] = ts_silu_f32(g1) * u1;
             }
         } else {
             for (uint32_t r = r0; r < r1; ++r) {
                 float g = dot_row_m1(t->w_base + (size_t)r * t->row_bytes, t->K, t->planes,
-                                     t->q0, t->sc0, t->grain, t->layout);
+                                     t->q0, t->act_lut0, t->sc0, t->grain, t->layout);
                 float u = dot_row_m1(t->up_base + (size_t)r * t->row_bytes, t->K, t->planes,
-                                     t->q0, t->sc0, t->grain, t->layout);
+                                     t->q0, t->act_lut0, t->sc0, t->grain, t->layout);
                 t->out0[r] = ts_silu_f32(g) * u;
             }
         }
@@ -726,7 +954,7 @@ static void run_row_slice(const RowTask *t, uint32_t r0, uint32_t r1) {
             for (uint32_t c = r0; c < r1; ++c) {
                 float y0, y1;
                 dot_row_m2(t->w_base + (size_t)c * t->row_bytes, t->K, t->planes,
-                           t->q0, t->q1, t->sc0, t->sc1, t->grain, t->layout, &y0, &y1);
+                           t->q0, t->q1, t->act_lut0, t->act_lut1, t->sc0, t->sc1, t->grain, t->layout, &y0, &y1);
                 if (t->out0) t->out0[c] = y0;
                 if (t->out1) t->out1[c] = y1;
                 if (t->out0_bf16) t->out0_bf16[c] = ts_f32_to_bf16_rne(y0);
@@ -735,7 +963,7 @@ static void run_row_slice(const RowTask *t, uint32_t r0, uint32_t r1) {
         } else {
             for (uint32_t c = r0; c < r1; ++c) {
                 float y = dot_row_m1(t->w_base + (size_t)c * t->row_bytes, t->K, t->planes,
-                                     t->q0, t->sc0, t->grain, t->layout);
+                                     t->q0, t->act_lut0, t->sc0, t->grain, t->layout);
                 if (t->out0) t->out0[c] = y;
                 if (t->out0_bf16) t->out0_bf16[c] = ts_f32_to_bf16_rne(y);
             }
@@ -827,7 +1055,10 @@ TsCpuInt8Ctx *ts_cpu_int8_create(uint32_t n_threads, uint32_t d_model, uint32_t 
     ctx->hr = (float *)malloc(2u * d_ff * sizeof(float));
     ctx->hq = (int8_t *)malloc(2u * d_ff);
     ctx->hsc = (float *)malloc(2u * (d_ff / 32u) * sizeof(float));
-    if (!ctx->xr || !ctx->xq || !ctx->xsc || !ctx->h || !ctx->hr || !ctx->hq || !ctx->hsc) {
+    ctx->act_lut_in = (int16_t *)malloc(2u * (size_t)(d_model / 128u) * TS_ACT_LUT_STRIDE * sizeof(int16_t));
+    ctx->act_lut_mid = (int16_t *)malloc(2u * (size_t)(d_ff / 128u) * TS_ACT_LUT_STRIDE * sizeof(int16_t));
+    if (!ctx->xr || !ctx->xq || !ctx->xsc || !ctx->h || !ctx->hr || !ctx->hq || !ctx->hsc ||
+        !ctx->act_lut_in || !ctx->act_lut_mid) {
         ts_cpu_int8_destroy(ctx);
         return NULL;
     }
@@ -862,6 +1093,7 @@ void ts_cpu_int8_destroy(TsCpuInt8Ctx *ctx) {
     pthread_mutex_destroy(&ctx->mu);
     free(ctx->xr); free(ctx->xq); free(ctx->xsc);
     free(ctx->h); free(ctx->hr); free(ctx->hq); free(ctx->hsc);
+    free(ctx->act_lut_in); free(ctx->act_lut_mid);
     free(ctx->tmp_2bit);
     free(ctx);
 }
@@ -910,6 +1142,14 @@ int ts_cpu_int8_run_expert_f32(
         ts_rot_bf16_to_f32(x_bf16 + (size_t)m * x_stride, D, record->rot_in_dim, record->signs_in, ctx->xr + (size_t)m * D);
     }
     ts_int8_quantize_batch(ctx->xr, M, D, grain, ctx->xq, ctx->xsc);
+    const int use_act_lut = (layout == TS_CPU_LAYOUT_ZERO_SKIP && grain != TS_INT8_GRAIN_PER_32);
+    const size_t lut_in_tok = (size_t)(D / 128u) * TS_ACT_LUT_STRIDE;
+    const size_t lut_mid_tok = (size_t)(MI / 128u) * TS_ACT_LUT_STRIDE;
+    if (use_act_lut) {
+        for (uint32_t m = 0; m < M; ++m) {
+            build_act_lut_k(ctx->xq + (size_t)m * D, D, ctx->act_lut_in + (size_t)m * lut_in_tok);
+        }
+    }
     uint64_t t1 = prof ? ts_now_ns() : 0;
     if (prof) prof->quant_ns += (t1 - t0);
 
@@ -944,6 +1184,8 @@ int ts_cpu_int8_run_expert_f32(
         .M = M,
         .q0 = ctx->xq,
         .q1 = (M == 2u) ? (ctx->xq + D) : NULL,
+        .act_lut0 = use_act_lut ? ctx->act_lut_in : NULL,
+        .act_lut1 = (use_act_lut && M == 2u) ? (ctx->act_lut_in + lut_in_tok) : NULL,
         .sc0 = scale_ptr_for(ctx->xsc, 0u, D, grain),
         .sc1 = (M == 2u) ? scale_ptr_for(ctx->xsc, 1u, D, grain) : NULL,
         .grain = grain,
@@ -962,6 +1204,11 @@ int ts_cpu_int8_run_expert_f32(
         ts_rot_f32(ctx->h + (size_t)m * MI, MI, record->rot_mid_dim, record->signs_mid, ctx->hr + (size_t)m * MI);
     }
     ts_int8_quantize_batch(ctx->hr, M, MI, grain, ctx->hq, ctx->hsc);
+    if (use_act_lut) {
+        for (uint32_t m = 0; m < M; ++m) {
+            build_act_lut_k(ctx->hq + (size_t)m * MI, MI, ctx->act_lut_mid + (size_t)m * lut_mid_tok);
+        }
+    }
     uint64_t t4 = prof ? ts_now_ns() : 0;
     if (prof) prof->quant_ns += (t4 - t3);
 
@@ -977,6 +1224,8 @@ int ts_cpu_int8_run_expert_f32(
         .M = M,
         .q0 = ctx->hq,
         .q1 = (M == 2u) ? (ctx->hq + MI) : NULL,
+        .act_lut0 = use_act_lut ? ctx->act_lut_mid : NULL,
+        .act_lut1 = (use_act_lut && M == 2u) ? (ctx->act_lut_mid + lut_mid_tok) : NULL,
         .sc0 = scale_ptr_for(ctx->hsc, 0u, MI, grain),
         .sc1 = (M == 2u) ? scale_ptr_for(ctx->hsc, 1u, MI, grain) : NULL,
         .grain = grain,
@@ -1024,8 +1273,16 @@ int ts_cpu_int8_run_step_jobs(
         ts_rot_bf16_to_f32(x_bf16 + (size_t)v * d_model, d_model, rot_in_dim, signs_in, ctx->xr + (size_t)v * d_model);
     }
     /* For non-PER_EXPERT_CALL grains, quantize input vectors ONCE per layer (shared across all jobs)! */
+    const int use_act_lut = (layout == TS_CPU_LAYOUT_ZERO_SKIP && grain != TS_INT8_GRAIN_PER_32);
+    const size_t lut_in_tok = (size_t)(d_model / 128u) * TS_ACT_LUT_STRIDE;
+    const size_t lut_mid_tok = (size_t)(d_ff / 128u) * TS_ACT_LUT_STRIDE;
     if (grain != TS_INT8_GRAIN_PER_EXPERT_CALL) {
         ts_int8_quantize_batch(ctx->xr, vectors, d_model, grain, ctx->xq, ctx->xsc);
+        if (use_act_lut) {
+            for (uint32_t v = 0; v < vectors; ++v) {
+                build_act_lut_k(ctx->xq + (size_t)v * d_model, d_model, ctx->act_lut_in + (size_t)v * lut_in_tok);
+            }
+        }
     }
     if (prof) prof->quant_ns += (ts_now_ns() - tq0);
 
@@ -1056,6 +1313,7 @@ int ts_cpu_int8_run_step_jobs(
         }
 
         const int8_t *q0 = NULL, *q1 = NULL;
+        const int16_t *al0 = NULL, *al1 = NULL;
         const float *sc0 = NULL, *sc1 = NULL;
         if (grain == TS_INT8_GRAIN_PER_EXPERT_CALL) {
             uint64_t tq1 = prof ? ts_now_ns() : 0;
@@ -1063,10 +1321,20 @@ int ts_cpu_int8_run_step_jobs(
                 ts_int8_quantize_batch(ctx->xr, 2u, d_model, grain, ctx->xq, ctx->xsc);
                 q0 = ctx->xq; q1 = ctx->xq + d_model;
                 sc0 = ctx->xsc; sc1 = ctx->xsc;
+                if (use_act_lut) {
+                    build_act_lut_k(q0, d_model, ctx->act_lut_in);
+                    build_act_lut_k(q1, d_model, ctx->act_lut_in + lut_in_tok);
+                    al0 = ctx->act_lut_in;
+                    al1 = ctx->act_lut_in + lut_in_tok;
+                }
             } else {
                 uint32_t v = has0 ? 0u : 1u;
                 ts_int8_quantize_batch(ctx->xr + (size_t)v * d_model, 1u, d_model, grain, ctx->xq, ctx->xsc);
                 q0 = ctx->xq; sc0 = ctx->xsc;
+                if (use_act_lut) {
+                    build_act_lut_k(q0, d_model, ctx->act_lut_in);
+                    al0 = ctx->act_lut_in;
+                }
             }
             if (prof) prof->quant_ns += (ts_now_ns() - tq1);
         } else {
@@ -1075,10 +1343,17 @@ int ts_cpu_int8_run_step_jobs(
                 q1 = ctx->xq + d_model;
                 sc0 = scale_ptr_for(ctx->xsc, 0u, d_model, grain);
                 sc1 = scale_ptr_for(ctx->xsc, 1u, d_model, grain);
+                if (use_act_lut) {
+                    al0 = ctx->act_lut_in;
+                    al1 = ctx->act_lut_in + lut_in_tok;
+                }
             } else {
                 uint32_t v = has0 ? 0u : 1u;
                 q0 = ctx->xq + (size_t)v * d_model;
                 sc0 = scale_ptr_for(ctx->xsc, v, d_model, grain);
+                if (use_act_lut) {
+                    al0 = ctx->act_lut_in + (size_t)v * lut_in_tok;
+                }
             }
         }
 
@@ -1094,6 +1369,8 @@ int ts_cpu_int8_run_step_jobs(
             .M = M,
             .q0 = q0,
             .q1 = q1,
+            .act_lut0 = al0,
+            .act_lut1 = al1,
             .sc0 = sc0,
             .sc1 = sc1,
             .grain = grain,
@@ -1112,6 +1389,11 @@ int ts_cpu_int8_run_step_jobs(
             ts_rot_f32(ctx->h + (size_t)m * d_ff, d_ff, rot_mid_dim, signs_mid, ctx->hr + (size_t)m * d_ff);
         }
         ts_int8_quantize_batch(ctx->hr, M, d_ff, grain, ctx->hq, ctx->hsc);
+        if (use_act_lut) {
+            for (uint32_t m = 0; m < M; ++m) {
+                build_act_lut_k(ctx->hq + (size_t)m * d_ff, d_ff, ctx->act_lut_mid + (size_t)m * lut_mid_tok);
+            }
+        }
         uint64_t ts2 = prof ? ts_now_ns() : 0;
         if (prof) prof->quant_ns += (ts2 - ts1);
 
@@ -1137,6 +1419,8 @@ int ts_cpu_int8_run_step_jobs(
             .M = M,
             .q0 = ctx->hq,
             .q1 = (M == 2u) ? (ctx->hq + d_ff) : NULL,
+            .act_lut0 = use_act_lut ? ctx->act_lut_mid : NULL,
+            .act_lut1 = (use_act_lut && M == 2u) ? (ctx->act_lut_mid + lut_mid_tok) : NULL,
             .sc0 = scale_ptr_for(ctx->hsc, 0u, d_ff, grain),
             .sc1 = (M == 2u) ? scale_ptr_for(ctx->hsc, 1u, d_ff, grain) : NULL,
             .grain = grain,
