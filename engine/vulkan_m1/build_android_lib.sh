@@ -50,6 +50,9 @@ cat > "$VK_OUT_DIR/chat_cli.c" <<'CLI'
 #include <stdlib.h>
 #include <unistd.h>
 extern int tf_chat_generate_messages(const char*, const uint8_t*, size_t, void(*)(void*, const uint8_t*, size_t), void*);
+extern int64_t tf_vk_state_save(const char*);
+extern int64_t tf_vk_state_load(const char*);
+extern int64_t tf_vk_state_load_status(void);
 static size_t prev_len = 0;
 static void on_tok(void *opaque, const uint8_t *bytes, size_t n) {
     (void)opaque;
@@ -63,6 +66,9 @@ int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: fold8-vk-chat <model_dir> <messages_json> [messages_json_turn2]\n"); return 2; }
     const char *td = getenv("TF_VK_TURN_DELAY_S");
     unsigned turn_delay = (td && atoi(td) > 0) ? (unsigned)atoi(td) : 0u;
+    /* TF_VK_STATE_LOAD / TF_VK_STATE_SAVE: restore a saved reading state before the first turn, save after the last. */
+    const char *sl = getenv("TF_VK_STATE_LOAD");
+    if (sl && *sl) fprintf(stderr, "VK_CLI_STATE_LOAD rc=%lld\n", (long long)tf_vk_state_load(sl));
     for (int i = 2; i < argc; ++i) {
         if (i > 2 && turn_delay > 0) sleep(turn_delay);
         prev_len = 0;
@@ -71,6 +77,9 @@ int main(int argc, char **argv) {
         fprintf(stdout, "\n");
         if (rc != 0) return rc;
     }
+    const char *ss = getenv("TF_VK_STATE_SAVE");
+    if (sl && *sl) fprintf(stderr, "VK_CLI_STATE_LOAD_STATUS %lld\n", (long long)tf_vk_state_load_status());
+    if (ss && *ss) fprintf(stderr, "VK_CLI_STATE_SAVE rc=%lld\n", (long long)tf_vk_state_save(ss));
     return 0;
 }
 CLI
