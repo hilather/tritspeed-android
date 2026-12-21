@@ -167,6 +167,18 @@ public class ConnectService extends Service {
     }
 
     @Override
+    public void onTrimMemory(int level) {
+        super.onTrimMemory(level);
+        EngineBridge.trimMemory(level);
+    }
+
+    @Override
+    public void onLowMemory() {
+        super.onLowMemory();
+        EngineBridge.trimMemory(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE);
+    }
+
+    @Override
     public void onDestroy() {
         stopServing();
         if (server != null) server.stop();

@@ -7,22 +7,138 @@ const perf = @import("perf_runtime.zig");
 
 threadlocal var tls_anchor: u8 align(64) = 0;
 var stopped = std.atomic.Value(bool).init(false);
+var engine_mu: std.c.pthread_mutex_t = .{};
 var cached_engine: ?*engine_mod.VkQwen4Engine = null;
 var cached_load_sig: u64 = 0;
 
-/// Load-time settings the cached-engine check below does not otherwise compare: the expert pack, the Heretic
-/// edit and the expert count. A change in any of them needs a fresh engine (e.g. a settings toggle in the app).
-fn loadSig() u64 {
-    const names = [_][*:0]const u8{ "TF_VK_TS_PACK", "TF_VK_HERETIC_EDIT", "TF_VK_HERETIC_EXPERTS_ONLY", "TF_VK_HERETIC_SCALE", "TF_VK_TOPK", "TF_VK_TOPK_NORM_K", "TRITSPEED_TOPK_NORM_K" };
-    var h = std.hash.Wyhash.init(0x7f5c);
-    for (names) |n| {
-        if (std.c.getenv(n)) |v| {
-            h.update(&[_]u8{1});
-            h.update(std.mem.span(v));
-        } else h.update(&[_]u8{0});
-        h.update(&[_]u8{0xff});
+/// Ref-counted tokenizer + chat template cache shared between `tf_vk_count_tokens` and `generateMessagesEntry`/`run`.
+/// Avoids reparsing the ~13 MB tokenizer.json (~80 MB RAM spike) on every token count and every chat turn, while
+/// staying safe under concurrent `tf_vk_count_tokens` and `tf_vk_trim_memory` calls.
+const TokAsset = struct {
+    model_dir: []u8,
+    template_text: ?[]u8,
+    tokenizer_config: ?[]u8,
+    tokenizer: tok.Tokenizer,
+    refs: usize = 1,
+
+    fn destroy(self: *TokAsset, a: std.mem.Allocator) void {
+        self.tokenizer.deinit();
+        if (self.template_text) |t| a.free(t);
+        if (self.tokenizer_config) |c| a.free(c);
+        a.free(self.model_dir);
+        a.destroy(self);
     }
-    return h.final();
+};
+
+var tok_cache_mu: std.c.pthread_mutex_t = .{};
+var cached_tok: ?*TokAsset = null;
+
+fn acquireTokAsset(a: std.mem.Allocator, io: std.Io, dir: []const u8) !*TokAsset {
+    _ = std.c.pthread_mutex_lock(&tok_cache_mu);
+    if (cached_tok) |cur| {
+        if (std.mem.eql(u8, cur.model_dir, dir)) {
+            cur.refs += 1;
+            _ = std.c.pthread_mutex_unlock(&tok_cache_mu);
+            return cur;
+        }
+    }
+    _ = std.c.pthread_mutex_unlock(&tok_cache_mu);
+
+    // Load outside the lock so concurrent callers and onTrimMemory never stall on disk I/O.
+    const dir_copy = try a.dupe(u8, dir);
+    errdefer a.free(dir_copy);
+
+    var tmpl_text: ?[]u8 = null;
+    errdefer if (tmpl_text) |t| a.free(t);
+    for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |name| {
+        const path = try std.fs.path.join(a, &.{ dir, name });
+        defer a.free(path);
+        if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20))) |v| {
+            tmpl_text = v;
+            break;
+        } else |_| {}
+    }
+
+    var cfg_text: ?[]u8 = null;
+    errdefer if (cfg_text) |c| a.free(c);
+    {
+        const cfg_path = try std.fs.path.join(a, &.{ dir, "tokenizer_config.json" });
+        defer a.free(cfg_path);
+        cfg_text = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(16 << 20)) catch null;
+    }
+
+    var tokenizer = try tok.loadTokenizer(io, a, dir);
+    errdefer tokenizer.deinit();
+
+    const fresh = try a.create(TokAsset);
+    fresh.* = .{
+        .model_dir = dir_copy,
+        .template_text = tmpl_text,
+        .tokenizer_config = cfg_text,
+        .tokenizer = tokenizer,
+        .refs = 2, // 1 for global cache slot + 1 for caller
+    };
+
+    var to_free: ?*TokAsset = null;
+    var result: *TokAsset = fresh;
+    _ = std.c.pthread_mutex_lock(&tok_cache_mu);
+    if (cached_tok) |existing| {
+        if (std.mem.eql(u8, existing.model_dir, dir)) {
+            existing.refs += 1;
+            result = existing;
+            to_free = fresh;
+        } else {
+            existing.refs -= 1;
+            if (existing.refs == 0) to_free = existing;
+            cached_tok = fresh;
+        }
+    } else {
+        cached_tok = fresh;
+    }
+    _ = std.c.pthread_mutex_unlock(&tok_cache_mu);
+
+    if (to_free) |dead| dead.destroy(a);
+    return result;
+}
+
+fn releaseTokAsset(a: std.mem.Allocator, asset: *TokAsset) void {
+    var should_free = false;
+    _ = std.c.pthread_mutex_lock(&tok_cache_mu);
+    asset.refs -= 1;
+    if (asset.refs == 0) should_free = true;
+    _ = std.c.pthread_mutex_unlock(&tok_cache_mu);
+    if (should_free) asset.destroy(a);
+}
+
+fn evictTokAsset(a: std.mem.Allocator) void {
+    var to_free: ?*TokAsset = null;
+    _ = std.c.pthread_mutex_lock(&tok_cache_mu);
+    if (cached_tok) |cur| {
+        cached_tok = null;
+        cur.refs -= 1;
+        if (cur.refs == 0) to_free = cur;
+    }
+    _ = std.c.pthread_mutex_unlock(&tok_cache_mu);
+    if (to_free) |dead| dead.destroy(a);
+}
+
+fn getenvSlice(name: [*:0]const u8) ?[]const u8 {
+    if (std.c.getenv(name)) |v| return std.mem.span(v);
+    return null;
+}
+
+/// Normalized load-time settings the cached-engine check does not otherwise compare directly.
+fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
+    return perf.computeLoadSig(.{
+        .ts_pack = getenvSlice("TF_VK_TS_PACK"),
+        .heretic_edit = getenvSlice("TF_VK_HERETIC_EDIT"),
+        .heretic_experts_only = getenvSlice("TF_VK_HERETIC_EXPERTS_ONLY"),
+        .heretic_scale = getenvSlice("TF_VK_HERETIC_SCALE"),
+        .exp_bits = exp_bits,
+        .q2_pack = getenvSlice("TF_VK_Q2_PACK"),
+        .pin_pct = pin_pct,
+        .heat_file = getenvSlice("TF_VK_HEAT_FILE"),
+    });
 }
 var live_stats: perf.LiveStats = .{};
 /// Largest window the app may ask for (TF_VK_MAX_CTX). KV cache: 11 attention layers x 2 KV heads x 256 x 2 (K, V) x f16.
@@ -49,19 +165,9 @@ const RenderedPrompt = struct {
     }
 };
 
-fn renderMessages(a: std.mem.Allocator, io: std.Io, dir: []const u8, json: []const u8) !RenderedPrompt {
-    var arena = std.heap.ArenaAllocator.init(a);
-    defer arena.deinit();
-    const temp = arena.allocator();
-    const text = blk: {
-        for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |name| {
-            const path = try std.fs.path.join(temp, &.{ dir, name });
-            if (std.Io.Dir.cwd().readFileAlloc(io, path, temp, .limited(16 << 20))) |v| break :blk v else |_| {}
-        }
-        return error.NoChatTemplate;
-    };
-    const config_path = try std.fs.path.join(temp, &.{ dir, "tokenizer_config.json" });
-    const config = try std.Io.Dir.cwd().readFileAlloc(io, config_path, temp, .limited(16 << 20));
+fn renderMessagesWithAsset(a: std.mem.Allocator, asset: *const TokAsset, json: []const u8) !RenderedPrompt {
+    const text = asset.template_text orelse return error.NoChatTemplate;
+    const config = asset.tokenizer_config orelse return error.FileNotFound;
     const effort = think_template.ReasoningEffort.fromEnv();
     const rendered = try think_template.renderWithEffort(a, text, config, json, effort);
     return .{ .s = rendered.s, .spans = rendered.spans, .effort = rendered.effort };
@@ -75,6 +181,85 @@ export fn tf_vk_chat_stop() void {
     stopped.store(true, .release);
 }
 
+/// Pause between reading chunks in ms (0 = none); the app's Cool mode sets it. Takes effect at the next chunk.
+var read_pace_ms = std.atomic.Value(u32).init(0);
+export fn tf_vk_chat_set_read_pace(ms: u32) void {
+    read_pace_ms.store(@min(ms, 10_000), .release);
+}
+
+/// Remembered documents. The fingerprint of the engine settings the current state was made with (model folder,
+/// window, expert bits and pack, top-k): a saved state only loads into an engine with the same fingerprint.
+var state_sig: u64 = 0;
+/// A state file asked for while no engine was loaded; applied at the start of the next reply, before prefix reuse.
+var pending_state: ?[:0]u8 = null;
+/// Outcome of the latest tf_vk_state_load, readable without the engine lock: tokens restored (> 0), 0 none asked,
+/// -4 waiting (deferred to the next reply), or the load's own error code (-1 not a state file, -3 refused).
+var state_load_outcome = std.atomic.Value(i64).init(0);
+
+/// Lets the app learn what became of a deferred load: call it after the reply that followed tf_vk_state_load.
+/// A negative value other than -4 means the engine read the document normally and the saved file is stale.
+export fn tf_vk_state_load_status() i64 {
+    return state_load_outcome.load(.acquire);
+}
+
+fn stateSig(model: []const u8, max_ctx: u32, exp_bits: u32, tk: u32, norm_k: u32, load_sig: u64, mtp_allowed: bool) u64 {
+    var h = std.hash.Wyhash.init(0x5747_e5a1);
+    h.update(model);
+    const vals = [_]u64{ max_ctx, exp_bits, tk, norm_k, load_sig, @intFromBool(mtp_allowed), engine_mod.VkQwen4Engine.STATE_VERSION };
+    h.update(std.mem.asBytes(&vals));
+    return h.final();
+}
+
+/// Saves the loaded engine's reading state to `path`. Returns bytes written, or a negative error:
+/// -1 no engine or nothing read yet, -2 bad path, -3 write failed.
+export fn tf_vk_state_save(path_c: ?[*:0]const u8) i64 {
+    const p = path_c orelse return -2;
+    _ = std.c.pthread_mutex_lock(&engine_mu);
+    defer _ = std.c.pthread_mutex_unlock(&engine_mu);
+    const eng = cached_engine orelse return -1;
+    if (state_sig == 0) return -1;
+    const n = eng.saveState(std.heap.c_allocator, std.mem.span(p), state_sig) catch |err| {
+        std.debug.print("VK_STATE_SAVE_ERROR {s}\n", .{@errorName(err)});
+        return if (err == error.NothingToSave) -1 else -3;
+    };
+    std.debug.print("VK_STATE_SAVED tokens={d} bytes={d}\n", .{ eng.stepped_len, n });
+    return @intCast(n);
+}
+
+/// Loads a reading state saved by tf_vk_state_save. Returns its token count, or a negative error: -1 not a state
+/// file or unreadable, -2 bad path, -3 made with other settings or corrupt (the engine then reads normally).
+/// With no engine loaded yet it checks the header and applies the file at the start of the next reply.
+export fn tf_vk_state_load(path_c: ?[*:0]const u8) i64 {
+    const p = path_c orelse return -2;
+    const path = std.mem.span(p);
+    _ = std.c.pthread_mutex_lock(&engine_mu);
+    defer _ = std.c.pthread_mutex_unlock(&engine_mu);
+    if (cached_engine) |eng| {
+        if (state_sig != 0) {
+            const n = eng.loadState(std.heap.c_allocator, path, state_sig) catch |err| {
+                std.debug.print("VK_STATE_LOAD_ERROR {s}\n", .{@errorName(err)});
+                const rc: i64 = if (err == error.StateOpenFailed or err == error.StateFormat) -1 else -3;
+                state_load_outcome.store(rc, .release);
+                return rc;
+            };
+            std.debug.print("VK_STATE_LOADED tokens={d}\n", .{n});
+            state_load_outcome.store(n, .release);
+            return n;
+        }
+    }
+    const n = engine_mod.VkQwen4Engine.peekState(path) catch {
+        state_load_outcome.store(-1, .release);
+        return -1;
+    };
+    if (pending_state) |old| std.heap.c_allocator.free(old);
+    pending_state = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch {
+        state_load_outcome.store(-1, .release);
+        return -1;
+    };
+    state_load_outcome.store(-4, .release);
+    return n;
+}
+
 export fn tf_vk_chat_set_pace(tps: f32) void {
     perf.setGlobalPace(tps);
 }
@@ -82,6 +267,26 @@ export fn tf_vk_chat_set_pace(tps: f32) void {
 export fn tf_vk_chat_stats(out: ?*perf.TfStats) void {
     if (out) |dst| {
         dst.* = live_stats.load();
+    }
+}
+
+/// Memory pressure callback (hooked from Android onTrimMemory):
+/// - level >= 1: evict the cached tokenizer/template (~80 MB; safe even while a generation or token count runs).
+/// - level >= 2: also unload an idle cached engine without blocking if no generation holds `engine_mu`.
+export fn tf_vk_trim_memory(level: c_int) void {
+    const a = std.heap.c_allocator;
+    if (level >= 1) {
+        evictTokAsset(a);
+    }
+    if (level >= 2) {
+        if (std.c.pthread_mutex_trylock(&engine_mu) == .SUCCESS) {
+            defer _ = std.c.pthread_mutex_unlock(&engine_mu);
+            if (cached_engine) |existing| {
+                existing.deinit();
+                cached_engine = null;
+                cached_load_sig = 0;
+            }
+        }
     }
 }
 
@@ -98,8 +303,8 @@ fn publishPromptProgress(done: usize) void {
 export fn tf_vk_caps(model: ?[*:0]const u8, out: ?[*]u8, cap: usize) c_int {
     _ = model;
     const dst = out orelse return -1;
-    var buf: [256]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, KV_BYTES_PER_TOKEN }) catch return -1;
+    var buf: [384]u8 = undefined;
+    const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"state_save\":true,\"read_pace\":true,\"state_status\":true,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, KV_BYTES_PER_TOKEN }) catch return -1;
     if (s.len + 1 > cap) return -1;
     @memcpy(dst[0..s.len], s);
     dst[s.len] = 0;
@@ -115,11 +320,11 @@ export fn tf_vk_count_tokens(model_c: ?[*:0]const u8, messages_c: ?[*]const u8, 
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
     const io = threaded.io();
-    var prompt = renderMessages(a, io, std.mem.span(model), messages[0..len]) catch return -2;
+    const asset = acquireTokAsset(a, io, std.mem.span(model)) catch return -3;
+    defer releaseTokAsset(a, asset);
+    var prompt = renderMessagesWithAsset(a, asset, messages[0..len]) catch return -2;
     defer prompt.deinit(a);
-    var tokenizer = tok.loadTokenizer(io, a, std.mem.span(model)) catch return -3;
-    defer tokenizer.deinit();
-    const ids = (if (prompt.spans.len == 0) tokenizer.encode(a, prompt.s) else tokenizer.encodeMasked(a, prompt.s, prompt.spans)) catch return -4;
+    const ids = (if (prompt.spans.len == 0) asset.tokenizer.encode(a, prompt.s) else asset.tokenizer.encodeMasked(a, prompt.s, prompt.spans)) catch return -4;
     defer a.free(ids);
     return @intCast(ids.len);
 }
@@ -143,24 +348,37 @@ fn generateMessagesEntry(model: [*:0]const u8, messages: [*]const u8, len: usize
     // Clear the previous reply's stats before rendering, which can take a moment on long documents.
     prompt_total = 0;
     live_stats.store(.{ .pace_tps = perf.getGlobalPace() });
-    var prompt = renderMessages(a, threaded.io(), std.mem.span(model), messages[0..len]) catch |err| {
+    const asset = acquireTokAsset(a, threaded.io(), std.mem.span(model)) catch |err| {
+        const name = @errorName(err);
+        std.debug.print("VK_CHAT_TOKENIZER_ERROR {s}\n", .{name});
+        if (!silent_on_vk_fail) callback(ctx, name.ptr, name.len);
+        return 1;
+    };
+    defer releaseTokAsset(a, asset);
+    var prompt = renderMessagesWithAsset(a, asset, messages[0..len]) catch |err| {
         const name = @errorName(err);
         std.debug.print("VK_CHAT_TEMPLATE_ERROR {s}\n", .{name});
         if (!silent_on_vk_fail) callback(ctx, name.ptr, name.len);
         return 1;
     };
     defer prompt.deinit(a);
-    return generateEntry(model, prompt.s, prompt.spans, prompt.effort.enabled(), callback, ctx, silent_on_vk_fail);
+    return generateEntryWithAsset(model, prompt.s, prompt.spans, prompt.effort.enabled(), asset, callback, ctx, silent_on_vk_fail);
 }
 
 fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const template.Span, thinking_enabled: bool, callback: Callback, ctx: ?*anyopaque, silent_on_vk_fail: bool) c_int {
+    return generateEntryWithAsset(model, prompt, spans, thinking_enabled, null, callback, ctx, silent_on_vk_fail);
+}
+
+fn generateEntryWithAsset(model: [*:0]const u8, prompt: []const u8, spans: []const template.Span, thinking_enabled: bool, preloaded_asset: ?*TokAsset, callback: Callback, ctx: ?*anyopaque, silent_on_vk_fail: bool) c_int {
     // Clear the previous reply's stats so pollers never show its numbers while this one loads.
     prompt_total = 0;
     live_stats.store(.{ .pace_tps = perf.getGlobalPace() });
     const tls: *volatile u8 = &tls_anchor;
     tls.* = 1;
     stopped.store(false, .release);
-    run(std.mem.span(model), prompt, spans, thinking_enabled, callback, ctx) catch |err| {
+    _ = std.c.pthread_mutex_lock(&engine_mu);
+    defer _ = std.c.pthread_mutex_unlock(&engine_mu);
+    run(std.mem.span(model), prompt, spans, thinking_enabled, preloaded_asset, callback, ctx) catch |err| {
         const name = @errorName(err);
         std.debug.print("VK_CHAT_ERROR {s}\n", .{name});
         if (cached_engine) |existing| {
@@ -179,14 +397,15 @@ fn generateEntry(model: [*:0]const u8, prompt: []const u8, spans: []const templa
     return 0;
 }
 
-fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thinking_enabled: bool, callback: Callback, ctx: ?*anyopaque) !void {
+fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thinking_enabled: bool, preloaded_asset: ?*TokAsset, callback: Callback, ctx: ?*anyopaque) !void {
     const a = std.heap.c_allocator;
     var threaded = std.Io.Threaded.init(a, .{});
     defer threaded.deinit();
     const io = threaded.io();
 
-    var tokenizer = try tok.loadTokenizer(io, a, model);
-    defer tokenizer.deinit();
+    const asset = if (preloaded_asset) |pa| pa else try acquireTokAsset(a, io, model);
+    defer if (preloaded_asset == null) releaseTokAsset(a, asset);
+    const tokenizer = &asset.tokenizer;
     const ids = if (spans.len == 0) try tokenizer.encode(a, prompt) else try tokenizer.encodeMasked(a, prompt, spans);
     defer a.free(ids);
     const want_max_ctx: u32 = blk: {
@@ -218,20 +437,36 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const want_hmx: bool = engine_mod.envHmxPrefill();
     const want_chunk: u32 = engine_mod.envPrefillChunk();
     const want_cache_mb: ?usize = engine_mod.envCacheMb();
+    const want_cache_reserve_mb: usize = engine_mod.envCacheReserveMb();
+    const want_cache_safe_clamp: bool = engine_mod.envCacheSafeClamp();
     const want_mtp_allowed: bool = engine_mod.envMtpAllowed();
     const want_pin_pct: u32 = engine_mod.envPinPct();
-    const want_load_sig: u64 = loadSig();
+    const want_load_sig: u64 = loadSig(want_exp_bits, want_pin_pct);
     const t_load0 = nowNs();
     const eng = blk: {
         if (cached_engine) |existing| {
+            const want_tk = perf.resolveTopK(
+                @intCast(existing.mc.top_k),
+                existing.NE,
+                getenvSlice("TF_VK_TOPK"),
+                getenvSlice("TF_VK_TOPK_NORM_K"),
+                getenvSlice("TRITSPEED_TOPK_NORM_K"),
+            );
+            // Reuse when existing.want_cache_reserve_mb >= want_cache_reserve_mb so a text follow-up
+            // (reserve=0) after a vision turn (reserve=852) keeps the loaded engine and KV cache intact,
+            // while moving from smaller reserve -> larger reserve still reloads to free RAM safely.
             if (std.mem.eql(u8, existing.model_dir, model) and
                 existing.MAX_CTX == want_max_ctx and
                 existing.ec.exp_bits == want_exp_bits and
                 existing.want_hmx_prefill == want_hmx and
                 existing.want_prefill_chunk == want_chunk and
                 existing.want_cache_mb == want_cache_mb and
+                existing.want_cache_reserve_mb >= want_cache_reserve_mb and
+                existing.want_cache_safe_clamp == want_cache_safe_clamp and
                 existing.want_mtp_allowed == want_mtp_allowed and
                 existing.want_pin_pct == want_pin_pct and
+                existing.TK == want_tk.tk and
+                existing.TOPK_NORM_K == want_tk.norm_k and
                 cached_load_sig == want_load_sig)
             {
                 break :blk existing;
@@ -244,6 +479,29 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         cached_load_sig = want_load_sig;
         break :blk created;
     };
+    {
+        const tk_now = perf.resolveTopK(@intCast(eng.mc.top_k), eng.NE, getenvSlice("TF_VK_TOPK"), getenvSlice("TF_VK_TOPK_NORM_K"), getenvSlice("TRITSPEED_TOPK_NORM_K"));
+        const sig_now = stateSig(model, want_max_ctx, want_exp_bits, tk_now.tk, tk_now.norm_k, want_load_sig, want_mtp_allowed);
+        if (sig_now != state_sig) {
+            // Different settings than the state in memory was made with: never let a stale prefix be reused.
+            if (state_sig != 0) {
+                eng.stepped_len = 0;
+                eng.reset();
+            }
+            state_sig = sig_now;
+        }
+        if (pending_state) |ps| {
+            pending_state = null;
+            defer std.heap.c_allocator.free(ps);
+            if (eng.loadState(a, ps, state_sig)) |n| {
+                std.debug.print("VK_STATE_LOADED tokens={d} (deferred)\n", .{n});
+                state_load_outcome.store(n, .release);
+            } else |err| {
+                std.debug.print("VK_STATE_LOAD_ERROR {s} (deferred)\n", .{@errorName(err)});
+                state_load_outcome.store(if (err == error.StateOpenFailed or err == error.StateFormat) -1 else -3, .release);
+            }
+        }
+    }
     const t_loaded = nowNs();
     const hits0 = eng.ec.hits;
     const misses0 = eng.ec.misses;
@@ -376,6 +634,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             const n = @min(chunk_max, body_end - ck_i);
             try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
             ck_i += n;
+            const pace = read_pace_ms.load(.acquire);
+            if (pace > 0 and ck_i < body_end) {
+                var waited: u32 = 0;
+                while (waited < pace and !stopped.load(.acquire)) : (waited += 50) {
+                    perf.posixSleepNs({}, @as(u64, @min(50, pace - waited)) * 1_000_000);
+                }
+            }
             // Prompt progress for the app's "Reading the file: X of N tokens" line, once per chunk.
             publishPromptProgress(ck_i);
         }
@@ -439,7 +704,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
-    var stream_dec = think_template.StreamDecoder.init(&tokenizer, thinking_enabled);
+    var stream_dec = think_template.StreamDecoder.init(tokenizer, thinking_enabled);
     defer stream_dec.deinit(a);
     var pacer: perf.Pacer = .{};
 

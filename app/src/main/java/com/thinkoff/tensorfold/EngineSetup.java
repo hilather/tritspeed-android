@@ -158,6 +158,16 @@ final class EngineSetup {
         return null;
     }
 
+    /** Final ADSP_LIBRARY_PATH written by apply(): the resolved NPU skeleton dir (nativeLibraryDir or
+     *  filesDir/npu for an imported module) first when NPU is on, then nativeLibraryDir if different, then vendor paths. */
+    static String adspLibraryPath(String nativeLibraryDir, boolean npu, File npuDir) {
+        String vendor = ";/vendor/lib/rfsa/dsp/sdk;/vendor/lib/rfsa/adsp";
+        if (!npu || npuDir == null) return nativeLibraryDir + vendor;
+        String skel = npuDir.getAbsolutePath();
+        if (skel.equals(nativeLibraryDir)) return nativeLibraryDir + vendor;
+        return skel + ";" + nativeLibraryDir + vendor;
+    }
+
     /** Directory containing libhmx_prefill_skel.so on this install, or null if absent. */
     static File npuLibDir(Context c) {
         try {
@@ -221,6 +231,19 @@ final class EngineSetup {
     /** Engine variables for the expert count: {TF_VK_TOPK, TF_VK_TOPK_NORM_K}, or null to leave both unset. */
     static String[] topkEnv(boolean top6) {
         return top6 ? new String[] {"6", "8"} : null;
+    }
+
+    /**
+     * Deterministic cache env values for a turn: {TF_VK_CACHE_MB (null = Auto), TF_VK_CACHE_RESERVE_MB (null = 0),
+     * TF_VK_CACHE_SAFE_CLAMP ("1")}. Does not depend on live /proc/meminfo so follow-up turns never see
+     * MemAvailable drop from our own loaded engine and trigger a full reload ping-pong.
+     */
+    static String[] cacheEnv(int cacheMbPref, int extraReserveMb) {
+        String cacheVal = cacheMbPref >= MIN_CACHE_MB
+                ? String.valueOf(Math.min(MAX_CACHE_MB, cacheMbPref))
+                : null;
+        String reserveVal = extraReserveMb > 0 ? String.valueOf(Math.min(4096, extraReserveMb)) : null;
+        return new String[] { cacheVal, reserveVal, "1" };
     }
 
     static boolean pinEnabled(Context c) {
@@ -530,21 +553,12 @@ final class EngineSetup {
             if (twoBitExperts && packOn(c)) Os.setenv("TF_VK_Q2_PACK", "1", true);
             else Os.unsetenv("TF_VK_Q2_PACK");
 
-            int cacheMb = cacheMbPref(c);
-            if (cacheMb >= MIN_CACHE_MB) {
-                long[] mem = readMemInfoMb();
-                int safeCap = safeMaxCacheMb(mem[1], mem[0], 0, npu, extraReserveMb);
-                int clamped = Math.max(MIN_CACHE_MB, Math.min(cacheMb, safeCap));
-                Os.setenv("TF_VK_CACHE_MB", String.valueOf(clamped), true);
-            } else if (extraReserveMb > 0) {
-                // Larger window (> 4,096) or vision turn: explicitly shrink the auto expert cache
-                // by the KV / vision memory delta so the phone does not run out of memory (Section 3.2).
-                long[] mem = readMemInfoMb();
-                int shrunk = autoCacheMb(mem[1], mem[0], !twoBitExperts, npu, extraReserveMb);
-                Os.setenv("TF_VK_CACHE_MB", String.valueOf(Math.max(MIN_CACHE_MB, shrunk)), true);
-            } else {
-                Os.unsetenv("TF_VK_CACHE_MB");
-            }
+            String[] cEnv = cacheEnv(cacheMbPref(c), extraReserveMb);
+            if (cEnv[0] != null) Os.setenv("TF_VK_CACHE_MB", cEnv[0], true);
+            else Os.unsetenv("TF_VK_CACHE_MB");
+            if (cEnv[1] != null) Os.setenv("TF_VK_CACHE_RESERVE_MB", cEnv[1], true);
+            else Os.unsetenv("TF_VK_CACHE_RESERVE_MB");
+            Os.setenv("TF_VK_CACHE_SAFE_CLAMP", cEnv[2], true);
 
             // 5e: Persistent expert heat file & pinning
             String mDir = modelPath(c);
@@ -596,8 +610,9 @@ final class EngineSetup {
                 Os.unsetenv("TF_VK_DRY_LAST_N");
             }
 
-            Os.setenv("ADSP_LIBRARY_PATH", c.getApplicationInfo().nativeLibraryDir
-                    + ";/vendor/lib/rfsa/dsp/sdk;/vendor/lib/rfsa/adsp", true);
+            Os.setenv("TF_VK_PIPELINE_CACHE_DIR",
+                    new File(c.getCacheDir(), "vk_pipeline_cache").getAbsolutePath(), true);
+            Os.setenv("ADSP_LIBRARY_PATH", adspLibraryPath(c.getApplicationInfo().nativeLibraryDir, npu, npuDir), true);
         } catch (Exception ignored) {
             // A switch that cannot be set leaves the engine's default.
         }

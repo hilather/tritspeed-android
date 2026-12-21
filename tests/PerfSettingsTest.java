@@ -164,6 +164,23 @@ public final class PerfSettingsTest {
         String[] tk = EngineSetup.topkEnv(true);
         check(tk != null && "6".equals(tk[0]) && "8".equals(tk[1]), "top-6 sets TF_VK_TOPK=6 and TF_VK_TOPK_NORM_K=8");
 
+        // Deterministic cache env (never reads live MemAvailable per turn -> prevents reload ping-pong)
+        String[] cAuto4k = EngineSetup.cacheEnv(0, 0);
+        check(cAuto4k[0] == null && cAuto4k[1] == null && "1".equals(cAuto4k[2]), "auto 4K cacheEnv");
+        String[] cAuto32k = EngineSetup.cacheEnv(0, 616);
+        check(cAuto32k[0] == null && "616".equals(cAuto32k[1]) && "1".equals(cAuto32k[2]), "auto 32K cacheEnv");
+        String[] cManual = EngineSetup.cacheEnv(4096, 264);
+        check("4096".equals(cManual[0]) && "264".equals(cManual[1]) && "1".equals(cManual[2]), "manual 16K cacheEnv");
+
+        // Android onTrimMemory -> native trim depth mapping
+        check(EngineBridge.trimDepthForLevel(0) == 0, "trim 0 -> 0");
+        check(EngineBridge.trimDepthForLevel(android.content.ComponentCallbacks2.TRIM_MEMORY_UI_HIDDEN) == 1,
+                "UI_HIDDEN -> tokenizer only");
+        check(EngineBridge.trimDepthForLevel(android.content.ComponentCallbacks2.TRIM_MEMORY_RUNNING_CRITICAL) == 2,
+                "RUNNING_CRITICAL -> tokenizer + idle engine");
+        check(EngineBridge.trimDepthForLevel(android.content.ComponentCallbacks2.TRIM_MEMORY_COMPLETE) == 2,
+                "COMPLETE -> tokenizer + idle engine");
+
         // NPU skeleton resolution: nativeLibraryDir wins, else filesDir/npu, else null
         try {
             java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("tf_npu_test");
@@ -184,5 +201,25 @@ public final class PerfSettingsTest {
         } catch (java.io.IOException e) {
             throw new AssertionError("npu temp dir failed", e);
         }
+
+        // Final ADSP_LIBRARY_PATH: packaged or off stays nativeLibraryDir + vendor; imported filesDir/npu leads
+        java.io.File natLib = new java.io.File("/data/app/native");
+        java.io.File filesNpu = new java.io.File("/data/user/files/npu");
+        String nativeLibraryDir = natLib.getAbsolutePath();
+        String unchanged = nativeLibraryDir + ";/vendor/lib/rfsa/dsp/sdk;/vendor/lib/rfsa/adsp";
+        check(unchanged.equals(EngineSetup.adspLibraryPath(nativeLibraryDir, false, filesNpu)),
+                "NPU off keeps nativeLibraryDir + vendor");
+        check(unchanged.equals(EngineSetup.adspLibraryPath(nativeLibraryDir, true, natLib)),
+                "packaged skeleton keeps nativeLibraryDir + vendor");
+        check(unchanged.equals(EngineSetup.adspLibraryPath(nativeLibraryDir, true, null)),
+                "null npuDir keeps nativeLibraryDir + vendor");
+        String imported = EngineSetup.adspLibraryPath(nativeLibraryDir, true, filesNpu);
+        String skel = filesNpu.getAbsolutePath();
+        check(imported.startsWith(skel), "imported skeleton leads ADSP_LIBRARY_PATH: " + imported);
+        check(imported.contains(nativeLibraryDir), "imported path keeps nativeLibraryDir: " + imported);
+        check(imported.contains("/vendor/lib/rfsa/dsp/sdk") && imported.contains("/vendor/lib/rfsa/adsp"),
+                "imported path keeps both vendor paths: " + imported);
+        check(imported.indexOf(skel) < imported.indexOf(nativeLibraryDir),
+                "filesDir/npu precedes nativeLibraryDir: " + imported);
     }
 }

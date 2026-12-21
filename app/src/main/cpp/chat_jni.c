@@ -38,6 +38,7 @@ extern void tf_chat_stop(void);
 
 typedef int (*tf_vk_caps_fn)(const char*, uint8_t*, size_t);
 typedef int64_t (*tf_vk_count_tokens_fn)(const char*, const uint8_t*, size_t);
+typedef void (*tf_vk_trim_memory_fn)(int);
 
 static tf_vk_caps_fn resolve_caps_fn(void) {
     return (tf_vk_caps_fn)dlsym(RTLD_DEFAULT, "tf_vk_caps");
@@ -45,6 +46,10 @@ static tf_vk_caps_fn resolve_caps_fn(void) {
 
 static tf_vk_count_tokens_fn resolve_count_tokens_fn(void) {
     return (tf_vk_count_tokens_fn)dlsym(RTLD_DEFAULT, "tf_vk_count_tokens");
+}
+
+static tf_vk_trim_memory_fn resolve_trim_memory_fn(void) {
+    return (tf_vk_trim_memory_fn)dlsym(RTLD_DEFAULT, "tf_vk_trim_memory");
 }
 
 typedef struct {JNIEnv *env; jobject stream; jmethodID method;} Callback;
@@ -119,4 +124,10 @@ JNIEXPORT jlong JNICALL Java_com_thinkoff_tensorfold_EngineBridge_countTokensNat
     (*e)->ReleaseByteArrayElements(e, messages, p, JNI_ABORT);
     (*e)->ReleaseStringUTFChars(e, model, m);
     return (jlong)count;
+}
+
+JNIEXPORT void JNICALL Java_com_thinkoff_tensorfold_EngineBridge_trimMemoryNative(JNIEnv*e,jclass c,jint level){
+    (void)e;(void)c;
+    tf_vk_trim_memory_fn fn = resolve_trim_memory_fn();
+    if (fn) fn((int)level);
 }

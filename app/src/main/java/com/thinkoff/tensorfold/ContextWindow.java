@@ -36,15 +36,14 @@ final class ContextWindow {
     }
 
     /**
-     * Engine KV cache size in MB for a given context window (11 attention layers including draft head;
-     * default 23,040 bytes/token = 22.5 KB/token -> 4,096: 92 MB, 8,192: 184 MB, 16,384: 369 MB, 32,768: 738 MB).
+     * Engine KV cache size in MiB for a given context window (11 attention layers x 2 KV heads x 256 x K/V x f16;
+     * default 22,528 bytes/token = 22 KiB/token -> 4,096: 88 MiB, 8,192: 176 MiB, 16,384: 352 MiB, 32,768: 704 MiB).
      */
     static int kvCacheMb(int window, int kvBytesPerToken) {
         if (window <= 0) return 0;
         int bpt = kvBytesPerToken > 0 ? kvBytesPerToken : EngineCaps.DEFAULT_KV_BYTES_PER_TOKEN;
-        // 23,040 B/tok = 22.5 KiB/tok -> ceil(window * 22.5 / 1000): 93 / 185 / 369 / 738 MB (conservative).
-        double kb = (window * (bpt / 1024.0));
-        return (int) Math.ceil(kb / 1000.0);
+        long bytes = (long) window * (long) bpt;
+        return (int) ((bytes + (1024L * 1024L) - 1L) / (1024L * 1024L));
     }
 
     /** Extra KV cache MB above the 4,096 baseline (subtracted from available RAM before sizing expert cache). */

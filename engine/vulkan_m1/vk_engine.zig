@@ -2849,6 +2849,9 @@ const LayerSets = struct {
     hmx_v: ?*anyopaque = null,
     b_kc_id: i32 = -1,
     b_vc_id: i32 = -1,
+    /// Host views of this layer's attention K/V cache (saved and restored by saveState/loadState).
+    b_kc_buf: ?VkBuf = null,
+    b_vc_buf: ?VkBuf = null,
     b_qn_id: i32 = -1,
     b_kn_id: i32 = -1,
     s_qsa_prep_mb: i32 = -1,
@@ -2892,6 +2895,8 @@ const LayerSets = struct {
 const MtpSets = struct {
     b_emb: VkBuf,
     b_saved_h: VkBuf,
+    b_kc: ?VkBuf = null,
+    b_vc: ?VkBuf = null,
     s_pre_norm0: i32,
     s_pre_norm1: i32,
     s_pre_norm1_t1: i32,
@@ -3284,6 +3289,26 @@ pub fn envCacheMb() ?usize {
     return null;
 }
 
+/// Extra memory (MiB) to hold back when sizing the expert cache at engine open time (e.g. KV delta above
+/// 4,096 context or vision encoder weights). Reading this once at open time avoids recomputing TF_VK_CACHE_MB
+/// from live MemAvailable on every turn while the engine is already loaded.
+pub fn envCacheReserveMb() usize {
+    if (std.c.getenv("TF_VK_CACHE_RESERVE_MB")) |env| {
+        if (std.fmt.parseInt(usize, std.mem.span(env), 10)) |v| return @min(v, 4096) else |_| {}
+    }
+    return 0;
+}
+
+/// When set (e.g. by the Android app), clamp an explicit TF_VK_CACHE_MB against live /proc/meminfo at open time
+/// (after any prior engine has been freed). Unset/0 leaves explicit TF_VK_CACHE_MB untouched for CLI runs.
+pub fn envCacheSafeClamp() bool {
+    if (std.c.getenv("TF_VK_CACHE_SAFE_CLAMP")) |env| {
+        const s = std.mem.span(env);
+        return s.len > 0 and s[0] != '0';
+    }
+    return false;
+}
+
 pub fn envMtpAllowed() bool {
     if (std.c.getenv("TF_VK_MTP")) |ep| {
         const s = std.mem.span(ep);
@@ -3308,9 +3333,14 @@ pub fn envHeatFile() ?[]const u8 {
 }
 
 fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: bool) usize {
-    if (envCacheMb()) |v| return v;
+    const req_mb = envCacheMb();
+    const safe_clamp = envCacheSafeClamp();
+    if (req_mb) |v| {
+        if (!safe_clamp) return v;
+    }
+    const extra_res: usize = envCacheReserveMb();
     const fd = std.c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY });
-    if (fd < 0) return 1280;
+    if (fd < 0) return if (req_mb) |v| @min(v, 2048) else 1280;
     defer _ = std.c.close(fd);
     var buf: [4096]u8 = undefined;
     var used: usize = 0;
@@ -3332,22 +3362,39 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: 
         }
     }
     if (avail_mb > 0) {
-        // With Q4_ALL dense (~1.1 GB) + 2048-ctx KV (~180 MB) + tokenizer (~80 MB), 16 GB phones fit 4608 MB cleanly.
+        // With Q4_ALL dense (~1.1 GB) + 4096-ctx KV (~88 MiB) + tokenizer (~80 MB), 16 GB phones fit 5458 MB cleanly.
         // On 12 GB phones (total_mb < 13500) with HMX (+860 MB ION weights), cap expert cache at 3584 MB
         // so Android kswapd/zram never evicts engine RSS into swap and causes thermal spikes.
         // On 8 GB phones (total_mb < 9500, e.g. Galaxy S24), cap expert cache at 1280 MB and leave a larger reserve
         // so Android's LMK does not kill the process under memory pressure.
         const is_8gb = total_mb > 0 and total_mb < 9500;
-        const cap: usize = if (is_8gb) (if (q4_mode) @as(usize, 1280) else 512) else if (total_mb >= 13500) 5458 else if (hmx_prefill) 3584 else if (q4_mode) 5458 else 2560;
+        const cap: usize = if (req_mb != null)
+            (if (hmx_prefill and total_mb > 0 and total_mb < 13500) @as(usize, 3584) else 5458)
+        else if (is_8gb)
+            (if (q4_mode) @as(usize, 1280) else 512)
+        else if (total_mb >= 13500)
+            5458
+        else if (hmx_prefill)
+            3584
+        else if (q4_mode)
+            5458
+        else
+            2560;
         // The NPU's ~860 MB of ION weights are there whenever HMX prefill is on, whatever the phone's size.
         const hmx_res: usize = if (hmx_prefill) 900 else 0;
-        const base_res: usize = if (is_8gb) (if (q4_mode) @as(usize, 1600) else 2500) else (if (q4_mode) @as(usize, 1500) else 2500);
-        const reserve: usize = base_res + hmx_res;
-        const floor_mb: usize = if (is_8gb) 384 else 512;
-        if (avail_mb <= reserve + floor_mb) return floor_mb;
-        return @min(cap, avail_mb - reserve);
+        const base_res: usize = if (req_mb != null)
+            1536
+        else if (is_8gb)
+            (if (q4_mode) @as(usize, 1600) else 2500)
+        else
+            (if (q4_mode) @as(usize, 1500) else 2500);
+        const reserve: usize = base_res + hmx_res + extra_res;
+        const floor_mb: usize = if (req_mb != null) 256 else if (is_8gb) 384 else 512;
+        const safe_max: usize = if (avail_mb <= reserve + floor_mb) floor_mb else @min(cap, avail_mb - reserve);
+        if (req_mb) |v| return @max(floor_mb, @min(v, safe_max));
+        return safe_max;
     }
-    return 1280;
+    return if (req_mb) |v| @min(v, 2048) else 1280;
 }
 
 pub const VkQwen4Engine = struct {
@@ -3507,6 +3554,8 @@ pub const VkQwen4Engine = struct {
     want_hmx_prefill: bool = false,
     want_prefill_chunk: u32 = 0,
     want_cache_mb: ?usize = null,
+    want_cache_reserve_mb: usize = 0,
+    want_cache_safe_clamp: bool = false,
     want_mtp_allowed: bool = true,
     want_pin_pct: u32 = 0,
     thermal_st: c_int = 0,
@@ -4007,6 +4056,8 @@ pub const VkQwen4Engine = struct {
                 const b_vc = try VkBuf.alloc(vk, MAX_CTX * NKV * HD * 2);
                 ls.b_kc_id = b_kc.id;
                 ls.b_vc_id = b_vc.id;
+                ls.b_kc_buf = b_kc;
+                ls.b_vc_buf = b_vc;
                 ls.b_qn_id = qn.id;
                 ls.b_kn_id = kn.id;
                 ls.s_qsa_prep = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP, &[_]i32{ b_qsa_in.id, qn.id, kn.id, b_qsa_q.id, b_kc.id, b_vc.id }, 6);
@@ -4265,6 +4316,8 @@ pub const VkQwen4Engine = struct {
             mtp_sets = .{
                 .b_emb = b_mtp_emb,
                 .b_saved_h = b_mtp_saved_h,
+                .b_kc = b_mtp_kc,
+                .b_vc = b_mtp_vc,
                 .s_pre_norm0 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MTP_PRE_NORM, &[_]i32{ b_mtp_emb.id, b_h.id, ne_w.id, nh_w.id, b_mtp_enorm.id, b_mtp_hnorm.id }, 6),
                 .s_pre_norm1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_MTP_PRE_NORM, &[_]i32{ b_mtp_emb.id, b_h.id, ne_w.id, nh_w.id, b_mtp_enorm.id, b_mtp_hnorm.id }, &o_pn1, &r_pn1, 6),
                 .s_pre_norm1_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_MTP_PRE_NORM, &[_]i32{ b_mtp_emb.id, b_h.id, ne_w.id, nh_w.id, b_mtp_enorm.id, b_mtp_hnorm.id }, &o_pn1_t1, &r_pn1_t1, 6),
@@ -4625,6 +4678,8 @@ pub const VkQwen4Engine = struct {
             .want_hmx_prefill = req_hmx_prefill,
             .want_prefill_chunk = ck_tok_pre,
             .want_cache_mb = envCacheMb(),
+            .want_cache_reserve_mb = envCacheReserveMb(),
+            .want_cache_safe_clamp = envCacheSafeClamp(),
             .want_mtp_allowed = envMtpAllowed(),
             .want_pin_pct = envPinPct(),
         };
@@ -4800,6 +4855,169 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_close(eng.vk);
         eng.a.free(eng.model_dir);
         eng.a.destroy(eng);
+    }
+
+    /// Saved reading state ("remembered documents"). Format TFSTATE1: a fixed header, the token history, then every
+    /// buffer the next turn reads: each DeltaNet layer's conv and recurrent state (and its undo copy when a guess is
+    /// pending), each attention layer's K/V rows 0..pos, the MTP layer's K/V rows 0..pos and saved hidden, the
+    /// hidden streams and the PLE tail. Restoring it and then sending a prompt that extends the saved history takes
+    /// the same prefix-reuse path as a second turn in one session, so the output is bit-identical to never stopping.
+    const stdio = struct {
+        extern "c" fn fflush(f: *std.c.FILE) c_int;
+        extern "c" fn fileno(f: *std.c.FILE) c_int;
+        extern "c" fn fsync(fd: c_int) c_int;
+    };
+    pub const STATE_MAGIC = "TFSTATE1".*;
+    pub const STATE_VERSION: u32 = 1;
+
+    const StateHeader = extern struct {
+        magic: [8]u8,
+        version: u32,
+        hdr_bytes: u32,
+        sig: u64, // caller's fingerprint of model + load settings
+        shape: u64, // this engine's layer/width/cache shape
+        payload_bytes: u64,
+        pos: u32,
+        stepped_len: u32,
+        mtp_pos: u32,
+        cur_bank: u32,
+        conv_bank: u32,
+        gdn_pending: u32,
+        gdn_pending_undo: u32,
+        ple_tail0: u32,
+        ple_tail1: u32,
+        has_mtp: u32,
+        crc: u32, // CRC32 of the payload
+        _pad: u32 = 0,
+    };
+
+    pub fn stateShape(eng: *const VkQwen4Engine) u64 {
+        var h = std.hash.Wyhash.init(0x7f5c_57a7);
+        const vals = [_]u64{ eng.mc.layers, eng.D, eng.W, eng.S, eng.NKV, eng.HD, eng.MAX_CTX, @intFromBool(eng.has_mtp), @intFromBool(eng.q4_mode) };
+        h.update(std.mem.asBytes(&vals));
+        for (0..eng.mc.layers) |L| {
+            const l = eng.layers[L];
+            const lens = [_]u64{ if (l.b_conv) |b| b.len else 0, if (l.b_state) |b| b.len else 0, if (l.b_kc_buf) |b| b.len else 0 };
+            h.update(std.mem.asBytes(&lens));
+        }
+        return h.final();
+    }
+
+    fn stateParts(eng: *const VkQwen4Engine, out: *std.ArrayListUnmanaged([]u8), a: std.mem.Allocator, pos: u32, pending: bool) !void {
+        const row: usize = @as(usize, eng.NKV) * eng.HD * 2;
+        for (0..eng.mc.layers) |L| {
+            const l = eng.layers[L];
+            if (l.b_conv) |b| try out.append(a, b.ptr[0..b.len]);
+            if (l.b_state) |b| try out.append(a, b.ptr[0..b.len]);
+            if (pending) if (l.b_undo) |b| try out.append(a, b.ptr[0..b.len]);
+            if (l.b_kc_buf) |b| try out.append(a, b.ptr[0 .. row * pos]);
+            if (l.b_vc_buf) |b| try out.append(a, b.ptr[0 .. row * pos]);
+        }
+        if (eng.mtp) |ms| {
+            if (ms.b_kc) |b| try out.append(a, b.ptr[0 .. row * pos]);
+            if (ms.b_vc) |b| try out.append(a, b.ptr[0 .. row * pos]);
+            try out.append(a, ms.b_saved_h.ptr[0..ms.b_saved_h.len]);
+        }
+        try out.append(a, eng.b_h.ptr[0..eng.b_h.len]);
+        try out.append(a, eng.b_ple_tail.ptr[0..eng.b_ple_tail.len]);
+    }
+
+    /// Writes the state to `path` (via path.tmp and a rename). Returns the bytes written. Call only while no generation runs.
+    pub fn saveState(eng: *VkQwen4Engine, a: std.mem.Allocator, path: [:0]const u8, sig: u64) !u64 {
+        if (eng.stepped_len == 0 or eng.pos != eng.stepped_len) return error.NothingToSave;
+        var parts: std.ArrayListUnmanaged([]u8) = .empty;
+        defer parts.deinit(a);
+        try eng.stateParts(&parts, a, eng.pos, eng.gdn_pending);
+        var crc = std.hash.Crc32.init();
+        const ids_bytes = std.mem.sliceAsBytes(eng.stepped_ids[0..eng.stepped_len]);
+        crc.update(ids_bytes);
+        var payload: u64 = ids_bytes.len;
+        for (parts.items) |p| {
+            crc.update(p);
+            payload += p.len;
+        }
+        const hdr: StateHeader = .{
+            .magic = STATE_MAGIC, .version = STATE_VERSION, .hdr_bytes = @sizeOf(StateHeader), .sig = sig,
+            .shape = eng.stateShape(), .payload_bytes = payload, .pos = eng.pos, .stepped_len = eng.stepped_len,
+            .mtp_pos = eng.mtp_pos, .cur_bank = eng.cur_bank, .conv_bank = eng.conv_bank,
+            .gdn_pending = @intFromBool(eng.gdn_pending), .gdn_pending_undo = eng.gdn_pending_undo,
+            .ple_tail0 = eng.ple_tail_toks[0], .ple_tail1 = eng.ple_tail_toks[1], .has_mtp = @intFromBool(eng.mtp != null),
+            .crc = crc.final(),
+        };
+        var tmp_buf: [4096]u8 = undefined;
+        const tmp_s = try std.fmt.bufPrint(tmp_buf[0 .. tmp_buf.len - 1], "{s}.tmp", .{path});
+        tmp_buf[tmp_s.len] = 0;
+        const tmp: [:0]const u8 = tmp_buf[0..tmp_s.len :0];
+        const f = std.c.fopen(tmp.ptr, "wb") orelse return error.StateOpenFailed;
+        var ok = true;
+        if (std.c.fwrite(std.mem.asBytes(&hdr).ptr, 1, @sizeOf(StateHeader), f) != @sizeOf(StateHeader)) ok = false;
+        if (ok and std.c.fwrite(ids_bytes.ptr, 1, ids_bytes.len, f) != ids_bytes.len) ok = false;
+        for (parts.items) |p| {
+            if (!ok) break;
+            if (std.c.fwrite(p.ptr, 1, p.len, f) != p.len) ok = false;
+        }
+        if (stdio.fflush(f) != 0) ok = false;
+        if (stdio.fsync(stdio.fileno(f)) != 0) ok = false;
+        if (std.c.fclose(f) != 0) ok = false;
+        if (!ok or std.c.rename(tmp.ptr, path.ptr) != 0) {
+            _ = std.c.unlink(tmp.ptr);
+            return error.StateWriteFailed;
+        }
+        return @sizeOf(StateHeader) + payload;
+    }
+
+    /// Reads only the header of a state file. Returns its token count, or an error if it is not a state file.
+    pub fn peekState(path: [:0]const u8) !u32 {
+        const f = std.c.fopen(path.ptr, "rb") orelse return error.StateOpenFailed;
+        defer _ = std.c.fclose(f);
+        var hdr: StateHeader = undefined;
+        if (std.c.fread(std.mem.asBytes(&hdr).ptr, 1, @sizeOf(StateHeader), f) != @sizeOf(StateHeader)) return error.StateTruncated;
+        if (!std.mem.eql(u8, &hdr.magic, &STATE_MAGIC) or hdr.version != STATE_VERSION or hdr.hdr_bytes != @sizeOf(StateHeader)) return error.StateFormat;
+        return hdr.stepped_len;
+    }
+
+    /// Restores a state saved by saveState with the same `sig` and engine shape. On any mismatch or read error the
+    /// engine is reset (a normal full read follows) and the error is returned. Returns the restored token count.
+    pub fn loadState(eng: *VkQwen4Engine, a: std.mem.Allocator, path: [:0]const u8, sig: u64) !u32 {
+        const f = std.c.fopen(path.ptr, "rb") orelse return error.StateOpenFailed;
+        defer _ = std.c.fclose(f);
+        var hdr: StateHeader = undefined;
+        if (std.c.fread(std.mem.asBytes(&hdr).ptr, 1, @sizeOf(StateHeader), f) != @sizeOf(StateHeader)) return error.StateTruncated;
+        if (!std.mem.eql(u8, &hdr.magic, &STATE_MAGIC) or hdr.version != STATE_VERSION or hdr.hdr_bytes != @sizeOf(StateHeader)) return error.StateFormat;
+        if (hdr.sig != sig or hdr.shape != eng.stateShape()) return error.StateMismatch;
+        if (hdr.stepped_len == 0 or hdr.pos != hdr.stepped_len or hdr.pos > eng.MAX_CTX or hdr.stepped_len > eng.stepped_ids.len or hdr.mtp_pos > eng.MAX_CTX) return error.StateFormat;
+        if ((hdr.has_mtp != 0) != (eng.mtp != null) or hdr.mtp_pos > hdr.pos) return error.StateMismatch;
+        // From here on the engine's own state is overwritten: any failure leaves it reset (a normal full read follows).
+        eng.stepped_len = 0;
+        eng.reset();
+        errdefer {
+            eng.stepped_len = 0;
+            eng.reset();
+        }
+        var parts: std.ArrayListUnmanaged([]u8) = .empty;
+        defer parts.deinit(a);
+        try eng.stateParts(&parts, a, hdr.pos, hdr.gdn_pending != 0);
+        const ids_bytes = std.mem.sliceAsBytes(eng.stepped_ids[0..hdr.stepped_len]);
+        var payload: u64 = ids_bytes.len;
+        for (parts.items) |p| payload += p.len;
+        if (payload != hdr.payload_bytes) return error.StateMismatch;
+        var crc = std.hash.Crc32.init();
+        if (std.c.fread(ids_bytes.ptr, 1, ids_bytes.len, f) != ids_bytes.len) return error.StateTruncated;
+        crc.update(ids_bytes);
+        for (parts.items) |p| {
+            if (std.c.fread(p.ptr, 1, p.len, f) != p.len) return error.StateTruncated;
+            crc.update(p);
+        }
+        if (crc.final() != hdr.crc) return error.StateCorrupt;
+        eng.pos = hdr.pos;
+        eng.stepped_len = hdr.stepped_len;
+        eng.mtp_pos = hdr.mtp_pos;
+        eng.cur_bank = hdr.cur_bank;
+        eng.conv_bank = hdr.conv_bank;
+        eng.gdn_pending = hdr.gdn_pending != 0;
+        eng.gdn_pending_undo = hdr.gdn_pending_undo;
+        eng.ple_tail_toks = .{ hdr.ple_tail0, hdr.ple_tail1 };
+        return hdr.stepped_len;
     }
 
     pub fn reset(eng: *VkQwen4Engine) void {
