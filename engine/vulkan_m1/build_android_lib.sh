@@ -49,6 +49,7 @@ cat > "$VK_OUT_DIR/chat_cli.c" <<'CLI'
 #include <stddef.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <sys/types.h>
 extern int tf_chat_generate_messages(const char*, const uint8_t*, size_t, void(*)(void*, const uint8_t*, size_t), void*);
 static size_t prev_len = 0;
 static void on_tok(void *opaque, const uint8_t *bytes, size_t n) {
@@ -60,9 +61,34 @@ static void on_tok(void *opaque, const uint8_t *bytes, size_t n) {
     prev_len = n;
 }
 int main(int argc, char **argv) {
-    if (argc < 3) { fprintf(stderr, "usage: fold8-vk-chat <model_dir> <messages_json> [messages_json_turn2]\n"); return 2; }
+    if (argc < 3) { fprintf(stderr, "usage: fold8-vk-chat <model_dir> <messages_json> [messages_json_turn2] (or TF_VK_BATCH=file with <model_dir> -)\n"); return 2; }
     const char *td = getenv("TF_VK_TURN_DELAY_S");
     unsigned turn_delay = (td && atoi(td) > 0) ? (unsigned)atoi(td) : 0u;
+    /* TF_VK_BATCH=file: one messages JSON per line, each run as its own turn in this process
+     * (the engine reuses only the shared token prefix). stdout gets "<<<ITEM n>>>" before each answer;
+     * TF_VK_BATCH_START=n skips the first n lines (resume). */
+    const char *bf = getenv("TF_VK_BATCH");
+    if (bf && bf[0]) {
+        FILE *f = fopen(bf, "r");
+        if (!f) { fprintf(stderr, "batch: cannot open %s\n", bf); return 2; }
+        const char *bs = getenv("TF_VK_BATCH_START");
+        long start = (bs && atol(bs) > 0) ? atol(bs) : 0;
+        char *line = NULL; size_t cap = 0; ssize_t len; long n = 0;
+        while ((len = getline(&line, &cap, f)) > 0) {
+            while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = 0;
+            if (len == 0) continue;
+            if (n++ < start) continue;
+            prev_len = 0;
+            fprintf(stderr, "\n=== ITEM %ld ===\n", n - 1);
+            fprintf(stdout, "<<<ITEM %ld>>>\n", n - 1);
+            int rc = tf_chat_generate_messages(argv[1], (const uint8_t*)line, (size_t)len, on_tok, NULL);
+            fprintf(stdout, "\n<<<END %ld rc=%d>>>\n", n - 1, rc);
+            fflush(stdout);
+            if (rc != 0) fprintf(stderr, "batch: item %ld rc=%d\n", n - 1, rc);
+        }
+        free(line); fclose(f);
+        return 0;
+    }
     for (int i = 2; i < argc; ++i) {
         if (i > 2 && turn_delay > 0) sleep(turn_delay);
         prev_len = 0;

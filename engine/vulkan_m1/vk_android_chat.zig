@@ -33,6 +33,27 @@ var prompt_prefill_npu: u32 = 0;
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
+/// TF_VK_LOGITS_DUMP=path: write the prompt-end logits (bf16, VOCAB values) for cross-path comparisons.
+/// TF_VK_LOGITS_DUMP_APPEND=1 appends one record per turn instead of overwriting (batch runs).
+fn dumpPromptLogits(l: []const u16) void {
+    const ep = std.c.getenv("TF_VK_LOGITS_DUMP") orelse return;
+    if (std.mem.span(ep).len == 0) return;
+    const append = if (std.c.getenv("TF_VK_LOGITS_DUMP_APPEND")) |a| std.mem.span(a).len > 0 and std.mem.span(a)[0] == '1' else false;
+    const fd = if (append)
+        std.c.open(ep, .{ .ACCMODE = .WRONLY, .CREAT = true, .APPEND = true }, @as(std.c.mode_t, 0o644))
+    else
+        std.c.open(ep, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+    if (fd < 0) return;
+    defer _ = std.c.close(fd);
+    const b = std.mem.sliceAsBytes(l);
+    var off: usize = 0;
+    while (off < b.len) {
+        const nw = std.c.write(fd, b[off..].ptr, b.len - off);
+        if (nw <= 0) break;
+        off += @intCast(nw);
+    }
+}
+
 fn nowNs() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
@@ -394,6 +415,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     next_tok = pr.id1;
                     last_stream_idx = 1;
                     if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[eng.VOCAB .. 2 * eng.VOCAB]));
+                    dumpPromptLogits(eng.b_logits.asU16()[eng.VOCAB .. 2 * eng.VOCAB]);
                 } else {
                     try eng.mtpAbsorb(1, ids[i + 2]);
                 }
@@ -404,6 +426,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 next_tok = pr.id0;
                 last_stream_idx = 0;
                 if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+                dumpPromptLogits(eng.b_logits.asU16()[0..eng.VOCAB]);
                 i += 1;
             }
         }
@@ -420,6 +443,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             next_tok = try eng.step(pid, is_last);
         }
         if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+        dumpPromptLogits(eng.b_logits.asU16()[0..eng.VOCAB]);
     }
     const t_prefilled = nowNs();
     const prefill_toks: u32 = @intCast(ids.len - prefill_start);
