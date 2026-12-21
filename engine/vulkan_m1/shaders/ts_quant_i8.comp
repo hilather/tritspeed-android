@@ -1,0 +1,158 @@
+#version 450
+#include "common.glsl"
+
+// Symmetric INT8 activation quantizer matching Piece 0 ts_int8_quantize_batch() at 0 ULP.
+// Converts FP32 rotated activations IN[M][K] into packed 4x8-bit signed int8 words OUT_Q4[M][K/4]
+// (for hardware-accelerated dotPacked4x8EXT) plus FP32 scales OUT_SC[].
+// Grains:
+//   0 = per_token       -> dispatch (1, M, 1)
+//   1 = per_128         -> dispatch (K / 128, M, 1)
+//   2 = per_32          -> dispatch (K / 128, M, 1)
+//   3 = per_expert_call -> dispatch (1, 1, 1)
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf { float IN[]; };
+layout(set = 0, binding = 1) writeonly buffer OutQBuf { int OUT_Q4[]; };
+layout(set = 0, binding = 2) writeonly buffer OutScBuf { float OUT_SC[]; };
+
+layout(push_constant) uniform PC {
+    uint M;
+    uint K;      // multiple of 128
+    uint grain;  // 0=per_token, 1=per_128, 2=per_32, 3=per_expert_call
+    uint _pad;
+} pc;
+
+shared float sh_max[128];
+shared int sh_q[128];
+
+int quant_rne_clamp127(float x) {
+    uint u = floatBitsToUint(x);
+    uint sign = u >> 31u;
+    uint abs_u = u & 0x7fffffffu;
+    if (abs_u > 0x7f800000u) return 0;
+    if (abs_u >= 0x42fe0000u) return (sign != 0u) ? -127 : 127;
+    if (abs_u <= 0x3f000000u) return 0;
+    int q = int(roundEven(x));
+    return clamp(q, -127, 127);
+}
+
+float reduce_max128(uint t, float v) {
+    sh_max[t] = v;
+    barrier();
+    for (uint s = 64u; s > 0u; s >>= 1u) {
+        if (t < s) {
+            float o = sh_max[t + s];
+            if (o > sh_max[t]) sh_max[t] = o;
+        }
+        barrier();
+    }
+    return sh_max[0];
+}
+
+void pack_and_store128(uint t, uint out_word_base) {
+    barrier();
+    if (t < 32u) {
+        uint b0 = uint(sh_q[t * 4u + 0u]) & 0xFFu;
+        uint b1 = uint(sh_q[t * 4u + 1u]) & 0xFFu;
+        uint b2 = uint(sh_q[t * 4u + 2u]) & 0xFFu;
+        uint b3 = uint(sh_q[t * 4u + 3u]) & 0xFFu;
+        OUT_Q4[out_word_base + t] = int(b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u));
+    }
+    barrier();
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint nb = pc.K >> 7u;
+
+    if (pc.grain == 1u) {
+        // per_128: dispatch (K / 128, M, 1)
+        uint row = gl_WorkGroupID.y;
+        uint blk = gl_WorkGroupID.x;
+        if (row >= pc.M || blk >= nb) return;
+        float v = IN[row * pc.K + blk * 128u + t];
+        float amax = reduce_max128(t, abs(v));
+        bool z = (amax == 0.0 || isinf(amax) || isnan(amax));
+        precise float sc = z ? 0.0 : (amax / 127.0);
+        precise float inv = z ? 0.0 : (127.0 / amax);
+        if (t == 0u) OUT_SC[row * nb + blk] = sc;
+        precise float prod = v * inv;
+        sh_q[t] = z ? 0 : quant_rne_clamp127(prod);
+        pack_and_store128(t, row * (pc.K >> 2u) + blk * 32u);
+        return;
+    }
+
+    if (pc.grain == 2u) {
+        // per_32: dispatch (K / 128, M, 1)
+        uint row = gl_WorkGroupID.y;
+        uint blk = gl_WorkGroupID.x;
+        if (row >= pc.M || blk >= nb) return;
+        float v = IN[row * pc.K + blk * 128u + t];
+        sh_max[t] = abs(v);
+        barrier();
+        uint q = t >> 5u;
+        uint ql = t & 31u;
+        uint qbase = q << 5u;
+        for (uint s = 16u; s > 0u; s >>= 1u) {
+            if (ql < s) {
+                float o = sh_max[qbase + ql + s];
+                if (o > sh_max[qbase + ql]) sh_max[qbase + ql] = o;
+            }
+            barrier();
+        }
+        float amax = sh_max[qbase];
+        bool z = (amax == 0.0 || isinf(amax) || isnan(amax));
+        precise float sc = z ? 0.0 : (amax / 127.0);
+        precise float inv = z ? 0.0 : (127.0 / amax);
+        if (ql == 0u) OUT_SC[row * (nb * 4u) + blk * 4u + q] = sc;
+        precise float prod = v * inv;
+        sh_q[t] = z ? 0 : quant_rne_clamp127(prod);
+        pack_and_store128(t, row * (pc.K >> 2u) + blk * 32u);
+        return;
+    }
+
+    if (pc.grain == 0u) {
+        // per_token: dispatch (1, M, 1)
+        uint row = gl_WorkGroupID.y;
+        if (row >= pc.M) return;
+        float lmax = 0.0;
+        uint row_base = row * pc.K;
+        for (uint i = t; i < pc.K; i += 128u) {
+            float a = abs(IN[row_base + i]);
+            if (a > lmax) lmax = a;
+        }
+        float amax = reduce_max128(t, lmax);
+        bool z = (amax == 0.0 || isinf(amax) || isnan(amax));
+        precise float sc = z ? 0.0 : (amax / 127.0);
+        precise float inv = z ? 0.0 : (127.0 / amax);
+        if (t == 0u) OUT_SC[row] = sc;
+        uint word_row = row * (pc.K >> 2u);
+        for (uint blk = 0u; blk < nb; ++blk) {
+            float v = IN[row_base + blk * 128u + t];
+            precise float prod = v * inv;
+            sh_q[t] = z ? 0 : quant_rne_clamp127(prod);
+            pack_and_store128(t, word_row + blk * 32u);
+        }
+        return;
+    }
+
+    // grain == 3 (per_expert_call): dispatch (1, 1, 1)
+    uint total = pc.M * pc.K;
+    float lmax = 0.0;
+    for (uint i = t; i < total; i += 128u) {
+        float a = abs(IN[i]);
+        if (a > lmax) lmax = a;
+    }
+    float amax = reduce_max128(t, lmax);
+    bool z = (amax == 0.0 || isinf(amax) || isnan(amax));
+    precise float sc = z ? 0.0 : (amax / 127.0);
+    precise float inv = z ? 0.0 : (127.0 / amax);
+    if (t == 0u) OUT_SC[0] = sc;
+    uint total_blks = total >> 7u;
+    for (uint blk = 0u; blk < total_blks; ++blk) {
+        float v = IN[blk * 128u + t];
+        precise float prod = v * inv;
+        sh_q[t] = z ? 0 : quant_rne_clamp127(prod);
+        pack_and_store128(t, blk * 32u);
+    }
+}

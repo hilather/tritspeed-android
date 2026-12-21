@@ -55,11 +55,19 @@ typedef struct {
     VkResult fail_res;
 } PipeCompileWorker;
 
+static int l0_pipe_requires_idot4x8(uint32_t pipe_id) {
+    return pipe_id == VK_PIPE_TS_GATE_UP_IDOT_M2 ||
+           pipe_id == VK_PIPE_TS_DOWN_IDOT_M2 ||
+           pipe_id == VK_PIPE_TS_GATE_UP_IDOT_MB ||
+           pipe_id == VK_PIPE_TS_DOWN_IDOT_MB;
+}
+
 static void *l0_pipe_worker(void *arg) {
     PipeCompileWorker *w = (PipeCompileWorker *)arg;
     for (;;) {
         uint32_t idx = __sync_fetch_and_add(w->next_idx, 1u);
         if (idx >= w->pipe_count) break;
+        if (w->cpcis[idx].stage.module == VK_NULL_HANDLE) continue;
         VkResult r = vkCreateComputePipelines(w->device, w->cache, 1, &w->cpcis[idx], NULL, &w->out_pipes[idx]);
         if (r != VK_SUCCESS && w->fail_res == VK_SUCCESS) {
             w->fail_res = r;
@@ -124,7 +132,13 @@ typedef struct {
     uint32_t n_disp;        /* dispatches recorded into cmd since the last begin */
     uint32_t last_pipe;     /* cached bound compute pipeline id (UINT32_MAX = none) */
     int auto_flush_failed;  /* an automatic mid-buffer flush failed: the next submit reports it */
+    int has_idot4x8;        /* VK_KHR_shader_integer_dot_product + 4x8-bit packed signed HW accel */
 } VkCtx;
+
+int tf_vk_l0_has_idot4x8(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->has_idot4x8 : 0;
+}
 
 /* Very long command buffers lose the device on Adreno (VK_ERROR_DEVICE_LOST). When one buffer reaches
  * TF_VK_AUTO_FLUSH dispatches (default 1024, 0 = off), it is submitted and waited for and recording goes on
@@ -200,19 +214,35 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     CHECK(vkEnumeratePhysicalDevices(c->instance, &ndev, devs));
     c->phys = devs[0];
 
-    VkPhysicalDeviceSubgroupProperties sg = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+    const int has_idot_ext = l0_has_device_ext(c->phys, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
+    VkPhysicalDeviceShaderIntegerDotProductProperties p_idot = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES,
+    };
+    VkPhysicalDeviceSubgroupProperties sg = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+        .pNext = has_idot_ext ? (void *)&p_idot : NULL,
+    };
     VkPhysicalDeviceProperties2 props2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg };
     vkGetPhysicalDeviceProperties2(c->phys, &props2);
 
-    VkPhysicalDeviceVulkan12Features f12 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    VkPhysicalDeviceShaderIntegerDotProductFeatures f_idot = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+    };
+    VkPhysicalDeviceVulkan12Features f12 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = has_idot_ext ? (void *)&f_idot : NULL,
+    };
     VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12 };
     VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11 };
     vkGetPhysicalDeviceFeatures2(c->phys, &f2);
     vkGetPhysicalDeviceMemoryProperties(c->phys, &c->mem_props);
 
+    const int enable_idot = (has_idot_ext && f_idot.shaderIntegerDotProduct) ? 1 : 0;
+    c->has_idot4x8 = (enable_idot && p_idot.integerDotProduct4x8BitPackedSignedAccelerated) ? 1 : 0;
+
     c->ts_period = props2.properties.limits.timestampPeriod;
     fprintf(stderr, "VK_CAPS device=\"%s\" api=%u.%u.%u subgroup=%u sg_ops=0x%x "
-            "s8=%u s16=%u f16=%u i8=%u bda=%u timeline=%u max_ssbo=%u max_shm=%u\n",
+            "s8=%u s16=%u f16=%u i8=%u bda=%u timeline=%u idot=%u idot4x8=%u max_ssbo=%u max_shm=%u\n",
             props2.properties.deviceName,
             VK_VERSION_MAJOR(props2.properties.apiVersion),
             VK_VERSION_MINOR(props2.properties.apiVersion),
@@ -221,6 +251,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
             f12.storageBuffer8BitAccess, f11.storageBuffer16BitAccess,
             f12.shaderFloat16, f12.shaderInt8,
             f12.bufferDeviceAddress, f12.timelineSemaphore,
+            (uint32_t)enable_idot, (uint32_t)c->has_idot4x8,
             props2.properties.limits.maxStorageBufferRange,
             props2.properties.limits.maxComputeSharedMemorySize);
     for (uint32_t i = 0; i < c->mem_props.memoryHeapCount; ++i) {
@@ -240,8 +271,13 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     }
     if (c->family == nq) goto fail;
 
+    VkPhysicalDeviceShaderIntegerDotProductFeatures en_idot = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+        .shaderIntegerDotProduct = VK_TRUE,
+    };
     VkPhysicalDeviceVulkan12Features en12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
+        .pNext = enable_idot ? (void *)&en_idot : NULL,
         .storageBuffer8BitAccess = f12.storageBuffer8BitAccess,
         .uniformAndStorageBuffer8BitAccess = f12.uniformAndStorageBuffer8BitAccess,
         .shaderInt8 = f12.shaderInt8,
@@ -263,9 +299,10 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         .pQueuePriorities = &prio,
     };
     const int has_fb_ext = l0_has_device_ext(c->phys, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
-    const char *dev_exts[1];
+    const char *dev_exts[2];
     uint32_t dev_ext_count = 0;
     if (has_fb_ext) dev_exts[dev_ext_count++] = VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME;
+    if (enable_idot) dev_exts[dev_ext_count++] = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
 
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -382,6 +419,11 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         pipe_prep_err = vkCreatePipelineLayout(c->device, &plci, NULL, &c->pipes[i].pl);
         if (pipe_prep_err != VK_SUCCESS) break;
 
+        c->pipes[i].bindings = pipes[i].binding_count;
+        c->pipes[i].pc_bytes = pipes[i].pc_bytes;
+        if (!c->has_idot4x8 && l0_pipe_requires_idot4x8(i)) {
+            continue;
+        }
         VkShaderModuleCreateInfo smci = {
             .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
             .codeSize = pipes[i].byte_len,
@@ -409,8 +451,6 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
             },
             .layout = c->pipes[i].pl,
         };
-        c->pipes[i].bindings = pipes[i].binding_count;
-        c->pipes[i].pc_bytes = pipes[i].pc_bytes;
     }
 
     uint32_t use_threads = 1;
@@ -429,6 +469,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
 
         if (use_threads <= 1) {
             for (uint32_t i = 0; i < pipe_count; ++i) {
+                if (cpcis[i].stage.module == VK_NULL_HANDLE) continue;
                 VkResult pr = vkCreateComputePipelines(c->device, main_cache, 1, &cpcis[i], NULL, &out_pipes[i]);
                 if (pr != VK_SUCCESS) { pipe_prep_err = pr; break; }
             }

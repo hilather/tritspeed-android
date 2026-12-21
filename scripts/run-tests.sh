@@ -251,6 +251,9 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     echo "c test tests/ts_fuse_rot_mid_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror -ffp-contract=off engine/vulkan_m1/ts_int8_ref.c tests/ts_fuse_rot_mid_test.c -lm -o "$out/ts_fuse_rot_mid_test"
     "$out/ts_fuse_rot_mid_test"
+    echo "c test tests/ts_gpu_idot_test.c"
+    "$ZIG" cc -O2 -Wall -Wextra -Werror -ffp-contract=off engine/vulkan_m1/ts_int8_ref.c tests/ts_gpu_idot_test.c -lm -o "$out/ts_gpu_idot_test"
+    "$out/ts_gpu_idot_test"
     echo "c compile check tests/ts_pack_zero_share.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/ts_pack_zero_share.c -o "$out/ts_pack_zero_share"
 else
