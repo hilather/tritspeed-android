@@ -52,6 +52,7 @@ cat > "$VK_OUT_DIR/chat_cli.c" <<'CLI'
 extern int tf_chat_generate_messages(const char*, const uint8_t*, size_t, void(*)(void*, const uint8_t*, size_t), void*);
 extern int64_t tf_vk_state_save(const char*);
 extern int64_t tf_vk_state_load(const char*);
+extern int64_t tf_vk_state_load_status(void);
 static size_t prev_len = 0;
 static void on_tok(void *opaque, const uint8_t *bytes, size_t n) {
     (void)opaque;
@@ -77,6 +78,7 @@ int main(int argc, char **argv) {
         if (rc != 0) return rc;
     }
     const char *ss = getenv("TF_VK_STATE_SAVE");
+    if (sl && *sl) fprintf(stderr, "VK_CLI_STATE_LOAD_STATUS %lld\n", (long long)tf_vk_state_load_status());
     if (ss && *ss) fprintf(stderr, "VK_CLI_STATE_SAVE rc=%lld\n", (long long)tf_vk_state_save(ss));
     return 0;
 }

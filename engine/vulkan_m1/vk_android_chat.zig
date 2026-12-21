@@ -191,6 +191,15 @@ export fn tf_vk_chat_set_read_pace(ms: u32) void {
 var state_sig: u64 = 0;
 /// A state file asked for while no engine was loaded; applied at the start of the next reply, before prefix reuse.
 var pending_state: ?[:0]u8 = null;
+/// Outcome of the latest tf_vk_state_load, readable without the engine lock: tokens restored (> 0), 0 none asked,
+/// -4 waiting (deferred to the next reply), or the load's own error code (-1 not a state file, -3 refused).
+var state_load_outcome = std.atomic.Value(i64).init(0);
+
+/// Lets the app learn what became of a deferred load: call it after the reply that followed tf_vk_state_load.
+/// A negative value other than -4 means the engine read the document normally and the saved file is stale.
+export fn tf_vk_state_load_status() i64 {
+    return state_load_outcome.load(.acquire);
+}
 
 fn stateSig(model: []const u8, max_ctx: u32, exp_bits: u32, tk: u32, norm_k: u32, load_sig: u64, mtp_allowed: bool) u64 {
     var h = std.hash.Wyhash.init(0x5747_e5a1);
@@ -228,15 +237,25 @@ export fn tf_vk_state_load(path_c: ?[*:0]const u8) i64 {
         if (state_sig != 0) {
             const n = eng.loadState(std.heap.c_allocator, path, state_sig) catch |err| {
                 std.debug.print("VK_STATE_LOAD_ERROR {s}\n", .{@errorName(err)});
-                return if (err == error.StateOpenFailed or err == error.StateFormat) -1 else -3;
+                const rc: i64 = if (err == error.StateOpenFailed or err == error.StateFormat) -1 else -3;
+                state_load_outcome.store(rc, .release);
+                return rc;
             };
             std.debug.print("VK_STATE_LOADED tokens={d}\n", .{n});
+            state_load_outcome.store(n, .release);
             return n;
         }
     }
-    const n = engine_mod.VkQwen4Engine.peekState(path) catch return -1;
+    const n = engine_mod.VkQwen4Engine.peekState(path) catch {
+        state_load_outcome.store(-1, .release);
+        return -1;
+    };
     if (pending_state) |old| std.heap.c_allocator.free(old);
-    pending_state = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch return -1;
+    pending_state = std.heap.c_allocator.dupeSentinel(u8, path, 0) catch {
+        state_load_outcome.store(-1, .release);
+        return -1;
+    };
+    state_load_outcome.store(-4, .release);
     return n;
 }
 
@@ -283,7 +302,7 @@ export fn tf_vk_caps(model: ?[*:0]const u8, out: ?[*]u8, cap: usize) c_int {
     _ = model;
     const dst = out orelse return -1;
     var buf: [384]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"state_save\":true,\"read_pace\":true,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, KV_BYTES_PER_TOKEN }) catch return -1;
+    const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"state_save\":true,\"read_pace\":true,\"state_status\":true,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, KV_BYTES_PER_TOKEN }) catch return -1;
     if (s.len + 1 > cap) return -1;
     @memcpy(dst[0..s.len], s);
     dst[s.len] = 0;
@@ -474,7 +493,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             defer std.heap.c_allocator.free(ps);
             if (eng.loadState(a, ps, state_sig)) |n| {
                 std.debug.print("VK_STATE_LOADED tokens={d} (deferred)\n", .{n});
-            } else |err| std.debug.print("VK_STATE_LOAD_ERROR {s} (deferred)\n", .{@errorName(err)});
+                state_load_outcome.store(n, .release);
+            } else |err| {
+                std.debug.print("VK_STATE_LOAD_ERROR {s} (deferred)\n", .{@errorName(err)});
+                state_load_outcome.store(if (err == error.StateOpenFailed or err == error.StateFormat) -1 else -3, .release);
+            }
         }
     }
     const t_loaded = nowNs();
