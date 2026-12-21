@@ -698,10 +698,15 @@ int ts_hmx_int8_run_batch_bf16(
 
     uint64_t ts0 = prof ? hmx_now_ns() : 0;
     memcpy(g_b_x, x_all_bf16, (size_t)n_tok * d_model * sizeof(uint16_t));
-    if (signs_in) memcpy(g_b_sgn, signs_in, d_model);
-    else memset(g_b_sgn, 1, d_model);
-    if (signs_mid) memcpy(g_b_sgn + d_model, signs_mid, d_ff);
-    else memset(g_b_sgn + d_model, 1, d_ff);
+    memset(g_b_sgn, 1, (size_t)d_model + (size_t)d_ff);
+    if (signs_in && rot_in_dim > 0u) {
+        size_t n_in = (rot_in_dim <= d_model) ? (size_t)rot_in_dim : (size_t)d_model;
+        memcpy(g_b_sgn, signs_in, n_in);
+    }
+    if (signs_mid && rot_mid_dim > 0u) {
+        size_t n_mid = (rot_mid_dim <= d_ff) ? (size_t)rot_mid_dim : (size_t)d_ff;
+        memcpy(g_b_sgn + d_model, signs_mid, n_mid);
+    }
     if (prof) prof->stage_ns += (hmx_now_ns() - ts0);
 
     uint32_t flags = (uint32_t)pass_mode | (g_hmx_i8_dsp_force_hvx ? 2u : 0u) | (merge64 ? 4u : 0u);
