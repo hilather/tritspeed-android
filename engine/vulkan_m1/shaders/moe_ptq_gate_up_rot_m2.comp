@@ -1,0 +1,137 @@
+#version 450
+#include "common.glsl"
+
+// Fused ternary-plane MoE gate_proj + up_proj + SiLU + blockwise H128 rot_mid for a token pair (or one position).
+// Eliminates the intermediate b_ts_h DRAM write/read, the VK_PIPE_TS_ROT_F32 dispatch, and its pipeline barrier.
+// Bit-exact against moe_ptq_gate_up_m2.comp followed by ts_rot_f32.comp (n == 128).
+// Dispatch: (n / 128, n_uniq, 1) with 256 threads/group (8 x 32-lane halves = 4 x 64-lane waves).
+// Each 32-lane half computes 8 iterations x 2 columns = 16 columns (total 128 columns per WG),
+// stages SiLU(gate)*up into 1 KB shared memory, and rotates token 0 (wave 0) and token 1 (wave 1)
+// in parallel with exact subgroup-shuffle H128 FWHT straight to HR.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
+layout(set = 0, binding = 3) readonly buffer UnionBuf { uvec4 UNION[]; };
+layout(set = 0, binding = 4) readonly buffer SInfoBuf { uint SINFO[]; };
+layout(set = 0, binding = 5) writeonly buffer OutBuf { float HR[]; };
+layout(set = 0, binding = 6) readonly buffer WBuf2 { uint W2[]; };
+layout(set = 0, binding = 7) readonly buffer WBuf3 { uint W3[]; };
+layout(set = 0, binding = 8) readonly buffer SignBuf { int8_t SIGNS[]; };
+
+layout(push_constant) uniform PC {
+    uint n_uniq;
+    uint topk;
+    uint n;            // d_ff (multiple of 128)
+    uint k;            // d_model
+    float inv_sqrt_128;
+} pc;
+
+vec4 XV(uint i) { return X4[i]; }
+
+#include "ts_m2_common.glsl"
+
+shared float sh[2][128];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint u = gl_WorkGroupID.y;
+    if (u >= pc.n_uniq) return;
+    uint col_base = gl_WorkGroupID.x * 128u;
+    if (col_base + 128u > pc.n) return;
+
+    uvec4 ent = UNION[u];
+    bool has0 = ent.y != 0xffffffffu;
+    bool has1 = ent.z != 0xffffffffu;
+    if (!has0 && !has1) return;
+
+    uint info = SINFO[ent.x];
+    uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
+    uint planes = ((info >> 30u) & 1u) + 1u;
+    uint base = info & 0x1fffffffu;
+    uint nb = pc.k >> 7u;
+    uint lane = t & 31u;
+    uint h32 = t >> 5u; // 0..7
+    uint xb4 = has1 ? (pc.k >> 2u) : 0u;
+    uint xa4 = has0 ? 0u : xb4;
+    LaneMap m = lane_map(lane);
+    uint row_words = nb * 7u * planes;
+    bool two = has0 && has1;
+
+    for (uint iter = 0u; iter < 8u; ++iter) {
+        uint c_off = (iter * 8u + h32) * 2u;
+        uint c0 = col_base + c_off;
+        uint c1 = c0 + 1u;
+        vec4 ra, rb;
+        rows4_dot(uvec4(base) + uvec4(c0, c1, pc.n + c0, pc.n + c1) * row_words, nb, planes, buf_id, two, m, lane, xa4, xb4, ra, rb);
+        ra.x = xor_reduce32(ra.x); ra.y = xor_reduce32(ra.y);
+        ra.z = xor_reduce32(ra.z); ra.w = xor_reduce32(ra.w);
+        if (two) {
+            rb.x = xor_reduce32(rb.x); rb.y = xor_reduce32(rb.y);
+            rb.z = xor_reduce32(rb.z); rb.w = xor_reduce32(rb.w);
+        } else {
+            rb = ra;
+        }
+        if (lane == 0u) {
+            if (has0) {
+                sh[0][c_off]      = tf_silu(ra.x) * ra.z;
+                sh[0][c_off + 1u] = tf_silu(ra.y) * ra.w;
+            }
+            if (has1) {
+                sh[1][c_off]      = tf_silu(rb.x) * rb.z;
+                sh[1][c_off + 1u] = tf_silu(rb.y) * rb.w;
+            }
+        }
+    }
+
+    barrier();
+
+    // Exact ts_rot_body.glsl (n == 128) butterfly: wave 0 rotates token 0, wave 1 rotates token 1.
+    uint w = t >> 6u;
+    uint lt = t & 63u;
+    bool active_w = (w == 0u && has0) || (w == 1u && has1);
+    float v0 = 0.0;
+    float v1 = 0.0;
+    if (active_w) {
+        v0 = sh[w][lt] * float(SIGNS[lt]);
+        v1 = sh[w][lt + 64u] * float(SIGNS[lt + 64u]);
+        for (uint h = 1u; h <= 16u; h <<= 1u) {
+            float sgn = ((lt & h) == 0u) ? 1.0 : -1.0;
+            float p0 = subgroupShuffleXor(v0, h);
+            float p1 = subgroupShuffleXor(v1, h);
+            v0 = fma(sgn, v0, p0);
+            v1 = fma(sgn, v1, p1);
+        }
+    }
+    if (gl_SubgroupSize >= 64u) {
+        if (active_w) {
+            float sgn = ((lt & 32u) == 0u) ? 1.0 : -1.0;
+            float p0 = subgroupShuffleXor(v0, 32u);
+            float p1 = subgroupShuffleXor(v1, 32u);
+            v0 = fma(sgn, v0, p0);
+            v1 = fma(sgn, v1, p1);
+        }
+    } else {
+        if (active_w) {
+            sh[w][lt] = v0;
+            sh[w][lt + 64u] = v1;
+        }
+        barrier();
+        if (active_w) {
+            float sgn = ((lt & 32u) == 0u) ? 1.0 : -1.0;
+            float p0 = sh[w][lt ^ 32u];
+            float p1 = sh[w][(lt ^ 32u) + 64u];
+            v0 = fma(sgn, v0, p0);
+            v1 = fma(sgn, v1, p1);
+        }
+    }
+    if (active_w) {
+        float a = v0 + v1;
+        float b = v0 - v1;
+        uint row_out = (w == 0u) ? ent.y : (pc.topk + ent.z);
+        uint out_base = row_out * pc.n + col_base;
+        HR[out_base + lt] = a * pc.inv_sqrt_128;
+        HR[out_base + lt + 64u] = b * pc.inv_sqrt_128;
+    }
+}
