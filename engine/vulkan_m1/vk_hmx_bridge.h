@@ -90,6 +90,24 @@ int tf_hmx_gemm_q4_bf16(
     uint32_t N
 );
 
+/*
+ * Execute 1..3 BF16 Q4 GEMMs sharing the same A_bf16 and C_bf16 in one FastRPC call
+ * (single hmx_lock4 + single VTCM A interleave across all ops). Falls back cleanly to
+ * sequential tf_hmx_gemm_q4_bf16 calls if op-list RPC or zero-copy is unavailable.
+ */
+int tf_hmx_gemm_q4_bf16_list(
+    const uint16_t *A_bf16,
+    uint32_t a_row_stride_elems,
+    const void *const *B_q4_rpcmems,
+    const uint32_t *Ns,
+    const uint32_t *c_col_offsets,
+    uint32_t n_ops,
+    uint16_t *C_bf16,
+    uint32_t c_row_stride_elems,
+    uint32_t M,
+    uint32_t K
+);
+
 #ifdef __cplusplus
 }
 #endif

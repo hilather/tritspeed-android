@@ -38,6 +38,10 @@ int tf_hmx_gemm_q4_bf16(const uint16_t *a, uint32_t as, const void *b, uint16_t 
     (void)a; (void)as; (void)b; (void)c; (void)cs; (void)co; (void)m; (void)k; (void)n;
     return -1;
 }
+int tf_hmx_gemm_q4_bf16_list(const uint16_t *a, uint32_t as, const void *const *bs, const uint32_t *ns, const uint32_t *cos, uint32_t n_ops, uint16_t *c, uint32_t cs, uint32_t m, uint32_t k) {
+    (void)a; (void)as; (void)bs; (void)ns; (void)cos; (void)n_ops; (void)c; (void)cs; (void)m; (void)k;
+    return -1;
+}
 
 #else
 
@@ -111,6 +115,7 @@ static uint32_t g_max_m = 512u;
 
 /* Runtime switches for BF16 DSP conversion, zero-copy DMA-BUF, and multi-threaded CPU conversion/copy */
 static int g_dsp_bf16_ok = 1;
+static int g_dsp_list_ok = 1;
 static int g_want_zerocopy = 1;
 static int g_zc_uncached = 0;
 static int g_cvt_threads = 4;
@@ -583,6 +588,7 @@ int tf_hmx_init(void) {
 
     const char *ed = getenv("TF_VK_HMX_DSP_BF16");
     g_dsp_bf16_ok = !(ed && ed[0] == '0');
+    g_dsp_list_ok = g_dsp_bf16_ok;
     const char *ez = getenv("TF_VK_HMX_ZEROCOPY");
     g_want_zerocopy = !(ez && ez[0] == '0');
     const char *eu = getenv("TF_VK_HMX_ZC_UNCACHED");
@@ -1353,6 +1359,118 @@ int tf_hmx_gemm_q4_bf16(
     g_prof_rpc_ns += (t2 - t1);
     g_prof_cvt_out_ns += (t3 - t2);
     g_prof_calls++;
+    return 0;
+}
+
+int tf_hmx_gemm_q4_bf16_list(
+    const uint16_t *A_bf16,
+    uint32_t a_row_stride_elems,
+    const void *const *B_q4_rpcmems,
+    const uint32_t *Ns,
+    const uint32_t *c_col_offsets,
+    uint32_t n_ops,
+    uint16_t *C_bf16,
+    uint32_t c_row_stride_elems,
+    uint32_t M,
+    uint32_t K
+) {
+    if (!g_ready || !B_q4_rpcmems || !Ns || !c_col_offsets || n_ops == 0 || n_ops > 3u) return -1;
+    if (n_ops == 1u) {
+        return tf_hmx_gemm_q4_bf16(A_bf16, a_row_stride_elems, B_q4_rpcmems[0],
+                                   C_bf16, c_row_stride_elems, c_col_offsets[0], M, K, Ns[0]);
+    }
+    if (M > g_max_m) {
+        uint32_t step = g_max_m;
+        for (uint32_t r0 = 0; r0 < M; r0 += step) {
+            uint32_t m = (M - r0 < step) ? (M - r0) : step;
+            int rc = tf_hmx_gemm_q4_bf16_list(
+                A_bf16 + (size_t)r0 * a_row_stride_elems, a_row_stride_elems,
+                B_q4_rpcmems, Ns, c_col_offsets, n_ops,
+                C_bf16 + (size_t)r0 * c_row_stride_elems, c_row_stride_elems, m, K
+            );
+            if (rc != 0) return rc;
+        }
+        return 0;
+    }
+
+    /* Fast path: single RPC op-list on zero-copy DMA-BUF A and C (single hmx_lock4 + single VTCM A pack). */
+    if (g_dsp_list_ok && g_dsp_bf16_ok && g_want_zerocopy && !g_audit_mode && !g_cpu_ref_mode &&
+        M > 0 && (K % 512u) == 0 && (a_row_stride_elems & 63u) == 0 && (c_row_stride_elems & 63u) == 0) {
+        uint32_t max_col_end = 0;
+        size_t b_bytes[3] = { 0, 0, 0 };
+        int ok = 1;
+        for (uint32_t i = 0; i < n_ops; i++) {
+            if (!B_q4_rpcmems[i] || (Ns[i] & 63u) != 0 || (c_col_offsets[i] & 63u) != 0 ||
+                c_col_offsets[i] + Ns[i] > c_row_stride_elems) {
+                ok = 0; break;
+            }
+            b_bytes[i] = tf_hmx_q4_bytes(Ns[i], K);
+            if (b_bytes[i] == 0) { ok = 0; break; }
+            if (c_col_offsets[i] + Ns[i] > max_col_end) max_col_end = c_col_offsets[i] + Ns[i];
+        }
+        if (ok) {
+            size_t a_span = (size_t)(M - 1u) * (size_t)a_row_stride_elems + (size_t)K;
+            size_t c_span = (size_t)(M - 1u) * (size_t)c_row_stride_elems + (size_t)max_col_end;
+            if (is_zc_range(A_bf16, a_span * 2u) && is_zc_range(C_bf16, c_span * 2u)) {
+                int32_t ops[11];
+                memset(ops, 0, sizeof(ops));
+                ops[0] = (int32_t)n_ops;
+                ops[1] = (int32_t)M;
+                ops[2] = (int32_t)K;
+                ops[3] = (int32_t)a_row_stride_elems;
+                ops[4] = (int32_t)c_row_stride_elems;
+                for (uint32_t i = 0; i < n_ops; i++) {
+                    ops[5 + 2 * i] = (int32_t)Ns[i];
+                    ops[6 + 2 * i] = (int32_t)c_col_offsets[i];
+                }
+
+                uint32_t primIn[6];
+                primIn[0] = (uint32_t)a_span;
+                primIn[1] = (uint32_t)b_bytes[0];
+                primIn[2] = (n_ops > 1u) ? (uint32_t)b_bytes[1] : 0u;
+                primIn[3] = (n_ops > 2u) ? (uint32_t)b_bytes[2] : 0u;
+                primIn[4] = (uint32_t)c_span;
+                primIn[5] = 11u;
+
+                remote_arg pra[7];
+                memset(pra, 0, sizeof(pra));
+                pra[0].buf.pv = primIn;
+                pra[0].buf.nLen = sizeof(primIn);
+                pra[1].buf.pv = (void *)A_bf16;
+                pra[1].buf.nLen = a_span * 2u;
+                pra[2].buf.pv = (void *)B_q4_rpcmems[0];
+                pra[2].buf.nLen = b_bytes[0];
+                pra[3].buf.pv = (n_ops > 1u) ? (void *)B_q4_rpcmems[1] : (void *)B_q4_rpcmems[0];
+                pra[3].buf.nLen = (n_ops > 1u) ? b_bytes[1] : 0u;
+                pra[4].buf.pv = (n_ops > 2u) ? (void *)B_q4_rpcmems[2] : (void *)B_q4_rpcmems[0];
+                pra[4].buf.nLen = (n_ops > 2u) ? b_bytes[2] : 0u;
+                pra[5].buf.pv = ops;
+                pra[5].buf.nLen = sizeof(ops);
+                pra[6].buf.pv = (void *)C_bf16;
+                pra[6].buf.nLen = c_span * 2u;
+
+                uint64_t t0 = hmx_now_ns();
+                int rc = p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 4, 6, 1, 0, 0), pra);
+                uint64_t t1 = hmx_now_ns();
+                if (rc == 0) {
+                    g_prof_rpc_ns += (t1 - t0);
+                    g_prof_calls++;
+                    g_prof_zc_calls++;
+                    return 0;
+                }
+                if (is_method_unsupported_rc(rc)) {
+                    g_dsp_list_ok = 0;
+                }
+            }
+        }
+    }
+
+    /* Fallback: sequential calls (handles staged buffers, audit, cpu_ref, or older DSP skeleton). */
+    for (uint32_t i = 0; i < n_ops; i++) {
+        int rc = tf_hmx_gemm_q4_bf16(A_bf16, a_row_stride_elems, B_q4_rpcmems[i],
+                                     C_bf16, c_row_stride_elems, c_col_offsets[i], M, K, Ns[i]);
+        if (rc != 0) return rc;
+    }
     return 0;
 }
 

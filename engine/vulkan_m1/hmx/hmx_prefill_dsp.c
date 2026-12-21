@@ -366,28 +366,94 @@ int hmx_prefill_close_session(void) {
     return AEE_SUCCESS;
 }
 
-static int run_gemm_q4_core(
+typedef struct {
+    const uint8_t *b_q4;
+    uint32_t N;
+    uint32_t c_col_off;
+} gemm_op_t;
+
+static inline void store_c_tile(
+    uint16_t *c_out,
+    uint32_t c_stride,
+    uint32_t ni,
+    uint32_t mi,
+    uint32_t m_cur,
+    const uint8_t *vtcm_c,
+    bool io_bf16
+) {
+    uint32_t row0 = mi * HMX_TILE_M;
+    uint32_t nrows = m_cur - row0;
+    if (nrows > HMX_TILE_M) nrows = HMX_TILE_M;
+    if (io_bf16) {
+        hmx_mit_deinterleave_store_bf16_32x64_strided(
+            c_out + (size_t)row0 * (size_t)c_stride + (size_t)ni * HMX_TILE_N,
+            vtcm_c, vtcm_c + 2048U, c_stride, nrows
+        );
+    } else {
+        hmx_mit_deinterleave_store_32x64_strided(
+            (__fp16 *)c_out + (size_t)row0 * (size_t)c_stride + (size_t)ni * HMX_TILE_N,
+            vtcm_c, vtcm_c + 2048U, c_stride, nrows
+        );
+    }
+}
+
+/*
+ * Double-buffered C-tile execution over all M-tiles for one 64-column N-stripe:
+ * overlaps HMX compute of tile `mi` into vtcm_c_hmx[mi&1] with HVX deinterleave/BF16/store
+ * of tile `mi-1` from vtcm_c_hmx[(mi-1)&1].
+ */
+static inline void run_stripe_mtiles_dblc(
+    const uint8_t *vtcm_a_all,
+    size_t a_mtile_bytes,
+    const uint8_t *b0,
+    const uint8_t *b1,
+    uint8_t *vtcm_c_hmx[2],
+    uint16_t *c_out,
+    uint32_t c_stride,
+    uint32_t ni,
+    uint32_t n_mtiles,
+    uint32_t m_cur,
+    uint32_t full_k_sub,
+    bool io_bf16
+) {
+    /* Prime mi = 0 into vtcm_c_hmx[0] */
+    hmx_mit_mpy_deep_32x32(vtcm_a_all, b0, vtcm_c_hmx[0],         full_k_sub);
+    hmx_mit_mpy_deep_32x32(vtcm_a_all, b1, vtcm_c_hmx[0] + 2048U, full_k_sub);
+
+    for (uint32_t mi = 1U; mi < n_mtiles; mi++) {
+        uint32_t cur  = mi & 1U;
+        uint32_t prev = cur ^ 1U;
+        const uint8_t *a_row = vtcm_a_all + (size_t)mi * a_mtile_bytes;
+        /* Queue HMX compute for mi into vtcm_c_hmx[cur] while HVX drains mi - 1 from vtcm_c_hmx[prev] */
+        hmx_mit_mpy_deep_32x32(a_row, b0, vtcm_c_hmx[cur],         full_k_sub);
+        hmx_mit_mpy_deep_32x32(a_row, b1, vtcm_c_hmx[cur] + 2048U, full_k_sub);
+        store_c_tile(c_out, c_stride, ni, mi - 1U, m_cur, vtcm_c_hmx[prev], io_bf16);
+    }
+
+    /* Drain final tile */
+    store_c_tile(c_out, c_stride, ni, n_mtiles - 1U, m_cur, vtcm_c_hmx[(n_mtiles - 1U) & 1U], io_bf16);
+}
+
+static int run_gemm_q4_ops_core(
     const uint16_t *A_ptr,
-    const uint8_t *B_q4,
+    const gemm_op_t *ops,
+    uint32_t n_ops,
     uint16_t *C_ptr,
     uint32_t M,
     uint32_t K,
-    uint32_t N,
     uint32_t a_stride,
     uint32_t c_stride,
-    uint32_t c_col_off,
     bool io_bf16
 ) {
     uint32_t n_ktiles = K / K_TILE;
-    uint32_t n_ntiles = N / HMX_TILE_N;
     const size_t q4_tile_bytes = 20480U;
 
     const size_t a_tile_bytes  = (size_t)HMX_TILE_M * K_TILE * sizeof(__fp16); /* 32 KB */
     const size_t a_mtile_bytes = (size_t)n_ktiles * a_tile_bytes;             /* 128 KB (K=2048) or 256 KB (K=4096) */
     const size_t b_tile_bytes  = (size_t)K_TILE * HMX_TILE_N * sizeof(__fp16); /* 64 KB */
-    const size_t c_tile_bytes  = (size_t)HMX_TILE_M * HMX_TILE_N * sizeof(__fp16); /* 4 KB */
+    const size_t c_tile_bytes  = 2U * (size_t)HMX_TILE_M * HMX_TILE_N * sizeof(__fp16); /* 8 KB (double-buffered C) */
     const size_t b_fullk_bytes = (size_t)n_ktiles * b_tile_bytes;             /* 256 KB or 512 KB */
-    const size_t meta_bytes    = 4096U + 4096U + c_tile_bytes;                /* alignment pad + scales + c_hmx */
+    const size_t meta_bytes    = 4096U + 4096U + c_tile_bytes;                /* alignment pad + scales + 2x c_hmx */
 
     uint32_t total_mtiles = (M + HMX_TILE_M - 1U) / HMX_TILE_M;
     bool use_dbl_buf = false;
@@ -449,7 +515,6 @@ static int run_gemm_q4_core(
     }
     if (!locked) return rc != AEE_SUCCESS ? rc : AEE_EFAILED;
 
-    const uint8_t *b_base = B_q4;
     const uint32_t full_k_sub = n_ktiles * (K_TILE / HMX_FP16_TILE_N_COLS);
     const size_t half_k_bytes = (size_t)n_ktiles * 32768U;
     const size_t stripe_q4_bytes = (size_t)n_ktiles * q4_tile_bytes;
@@ -464,7 +529,7 @@ static int run_gemm_q4_core(
     uint8_t *vtcm_a_all     = g_vtcm;
     uint8_t *vtcm_b_buf[2]  = { g_vtcm + off_b0, g_vtcm + off_b0 + (use_dbl_buf ? b_fullk_bytes : 0U) };
     uint8_t *vtcm_scales    = g_vtcm + off_scales;
-    uint8_t *vtcm_c_hmx     = g_vtcm + off_c_hmx;
+    uint8_t *vtcm_c_hmx[2]  = { g_vtcm + off_c_hmx, g_vtcm + off_c_hmx + 4096U };
 
     hmx_mit_init_unit_scales(vtcm_scales);
     hmx_mit_set_bias(vtcm_scales);
@@ -473,12 +538,11 @@ static int run_gemm_q4_core(
         uint32_t m_cur = M - m0;
         if (m_cur > m_blk_rows) m_cur = m_blk_rows;
         uint32_t n_mtiles = (m_cur + HMX_TILE_M - 1U) / HMX_TILE_M;
-        const uint16_t *a_in  = A_ptr + (size_t)m0 * (size_t)a_stride;
-        uint16_t       *c_out = C_ptr + (size_t)m0 * (size_t)c_stride + (size_t)c_col_off;
+        const uint16_t *a_in = A_ptr + (size_t)m0 * (size_t)a_stride;
 
         hex_l2fetch_rows_strided(a_in, K * 2U, a_stride * 2U, m_cur);
 
-        /* 1. 4-way parallel zero-copy A interleave (with optional HVX BF16->FP16) */
+        /* 1. 4-way parallel zero-copy A interleave (reused across all ops in the list!) */
         g_pool.vtcm_a_all = vtcm_a_all;
         g_pool.a_in = a_in;
         g_pool.M_cur = m_cur;
@@ -504,89 +568,64 @@ static int run_gemm_q4_core(
             }
         }
 
-        /* 2. Pipelined double-buffered B dequant (3 HVX workers) || HMX compute (main thread) */
-        if (use_dbl_buf) {
-            g_pool.vtcm_b0 = vtcm_b_buf[0];
-            g_pool.vtcm_b1 = vtcm_b_buf[0] + half_k_bytes;
-            g_pool.b_stripe = b_base;
-            g_pool.b_n_ktiles = n_ktiles;
-            pool_kick(JOB_DEQUANT_B_4);
-            dequant_b_slice(0U, g_n_workers + 1U);
-            pool_wait();
+        /* 2. Execute each op in the list against VTCM-resident A with double-buffered B and C */
+        for (uint32_t oi = 0; oi < n_ops; oi++) {
+            const uint8_t *b_base = ops[oi].b_q4;
+            uint32_t n_ntiles = ops[oi].N / HMX_TILE_N;
+            uint16_t *c_out = C_ptr + (size_t)m0 * (size_t)c_stride + (size_t)ops[oi].c_col_off;
 
-            for (uint32_t ni = 0; ni < n_ntiles; ni++) {
-                uint32_t cur = ni & 1U;
-                uint32_t nxt = cur ^ 1U;
-                bool has_next = (ni + 1U < n_ntiles);
-
-                if (has_next) {
-                    g_pool.vtcm_b0 = vtcm_b_buf[nxt];
-                    g_pool.vtcm_b1 = vtcm_b_buf[nxt] + half_k_bytes;
-                    g_pool.b_stripe = b_base + (size_t)(ni + 1U) * stripe_q4_bytes;
-                    g_pool.b_n_ktiles = n_ktiles;
-                    pool_kick(JOB_DEQUANT_B_3);
-                }
-
-                uint8_t *b0 = vtcm_b_buf[cur];
-                uint8_t *b1 = b0 + half_k_bytes;
-                for (uint32_t mi = 0; mi < n_mtiles; mi++) {
-                    uint8_t *a_row = vtcm_a_all + (size_t)mi * a_mtile_bytes;
-                    hmx_mit_mpy_deep_32x32(a_row, b0, vtcm_c_hmx,         full_k_sub);
-                    hmx_mit_mpy_deep_32x32(a_row, b1, vtcm_c_hmx + 2048U, full_k_sub);
-
-                    uint32_t row0 = mi * HMX_TILE_M;
-                    uint32_t nrows = m_cur - row0;
-                    if (nrows > HMX_TILE_M) nrows = HMX_TILE_M;
-                    if (io_bf16) {
-                        hmx_mit_deinterleave_store_bf16_32x64_strided(
-                            c_out + (size_t)row0 * (size_t)c_stride + (size_t)ni * HMX_TILE_N,
-                            vtcm_c_hmx, vtcm_c_hmx + 2048U, c_stride, nrows
-                        );
-                    } else {
-                        hmx_mit_deinterleave_store_32x64_strided(
-                            (__fp16 *)c_out + (size_t)row0 * (size_t)c_stride + (size_t)ni * HMX_TILE_N,
-                            vtcm_c_hmx, vtcm_c_hmx + 2048U, c_stride, nrows
-                        );
-                    }
-                }
-
-                if (has_next) {
-                    pool_wait();
-                }
-            }
-        } else {
-            uint8_t *b0 = vtcm_b_buf[0];
-            uint8_t *b1 = b0 + half_k_bytes;
-            for (uint32_t ni = 0; ni < n_ntiles; ni++) {
-                g_pool.vtcm_b0 = b0;
-                g_pool.vtcm_b1 = b1;
-                g_pool.b_stripe = b_base + (size_t)ni * stripe_q4_bytes;
+            if (use_dbl_buf) {
+                g_pool.vtcm_b0 = vtcm_b_buf[0];
+                g_pool.vtcm_b1 = vtcm_b_buf[0] + half_k_bytes;
+                g_pool.b_stripe = b_base;
                 g_pool.b_n_ktiles = n_ktiles;
-                if (g_n_workers > 0) {
-                    pool_kick(JOB_DEQUANT_B_4);
-                    dequant_b_slice(0U, g_n_workers + 1U);
-                    pool_wait();
-                } else {
-                    dequant_b_slice(0U, 1U);
-                }
-                for (uint32_t mi = 0; mi < n_mtiles; mi++) {
-                    uint8_t *a_row = vtcm_a_all + (size_t)mi * a_mtile_bytes;
-                    hmx_mit_mpy_deep_32x32(a_row, b0, vtcm_c_hmx,         full_k_sub);
-                    hmx_mit_mpy_deep_32x32(a_row, b1, vtcm_c_hmx + 2048U, full_k_sub);
-                    uint32_t row0 = mi * HMX_TILE_M;
-                    uint32_t nrows = m_cur - row0;
-                    if (nrows > HMX_TILE_M) nrows = HMX_TILE_M;
-                    if (io_bf16) {
-                        hmx_mit_deinterleave_store_bf16_32x64_strided(
-                            c_out + (size_t)row0 * (size_t)c_stride + (size_t)ni * HMX_TILE_N,
-                            vtcm_c_hmx, vtcm_c_hmx + 2048U, c_stride, nrows
-                        );
-                    } else {
-                        hmx_mit_deinterleave_store_32x64_strided(
-                            (__fp16 *)c_out + (size_t)row0 * (size_t)c_stride + (size_t)ni * HMX_TILE_N,
-                            vtcm_c_hmx, vtcm_c_hmx + 2048U, c_stride, nrows
-                        );
+                pool_kick(JOB_DEQUANT_B_4);
+                dequant_b_slice(0U, g_n_workers + 1U);
+                pool_wait();
+
+                for (uint32_t ni = 0; ni < n_ntiles; ni++) {
+                    uint32_t cur = ni & 1U;
+                    uint32_t nxt = cur ^ 1U;
+                    bool has_next = (ni + 1U < n_ntiles);
+
+                    if (has_next) {
+                        g_pool.vtcm_b0 = vtcm_b_buf[nxt];
+                        g_pool.vtcm_b1 = vtcm_b_buf[nxt] + half_k_bytes;
+                        g_pool.b_stripe = b_base + (size_t)(ni + 1U) * stripe_q4_bytes;
+                        g_pool.b_n_ktiles = n_ktiles;
+                        pool_kick(JOB_DEQUANT_B_3);
                     }
+
+                    uint8_t *b0 = vtcm_b_buf[cur];
+                    uint8_t *b1 = b0 + half_k_bytes;
+                    run_stripe_mtiles_dblc(
+                        vtcm_a_all, a_mtile_bytes, b0, b1, vtcm_c_hmx,
+                        c_out, c_stride, ni, n_mtiles, m_cur, full_k_sub, io_bf16
+                    );
+
+                    if (has_next) {
+                        pool_wait();
+                    }
+                }
+            } else {
+                uint8_t *b0 = vtcm_b_buf[0];
+                uint8_t *b1 = b0 + half_k_bytes;
+                for (uint32_t ni = 0; ni < n_ntiles; ni++) {
+                    g_pool.vtcm_b0 = b0;
+                    g_pool.vtcm_b1 = b1;
+                    g_pool.b_stripe = b_base + (size_t)ni * stripe_q4_bytes;
+                    g_pool.b_n_ktiles = n_ktiles;
+                    if (g_n_workers > 0) {
+                        pool_kick(JOB_DEQUANT_B_4);
+                        dequant_b_slice(0U, g_n_workers + 1U);
+                        pool_wait();
+                    } else {
+                        dequant_b_slice(0U, 1U);
+                    }
+                    run_stripe_mtiles_dblc(
+                        vtcm_a_all, a_mtile_bytes, b0, b1, vtcm_c_hmx,
+                        c_out, c_stride, ni, n_mtiles, m_cur, full_k_sub, io_bf16
+                    );
                 }
             }
         }
@@ -629,10 +668,11 @@ int hmx_prefill_gemm_q4(
         (size_t)B_q4Len < need_q4 ||
         (size_t)C_fp16Len < (size_t)M * (size_t)N) return AEE_EBADPARM;
 
-    return run_gemm_q4_core(
-        (const uint16_t *)A_fp16, (const uint8_t *)B_q4, (uint16_t *)C_fp16,
-        (uint32_t)M, (uint32_t)K, (uint32_t)N,
-        (uint32_t)K, (uint32_t)N, 0U, false
+    gemm_op_t op = { (const uint8_t *)B_q4, (uint32_t)N, 0U };
+    return run_gemm_q4_ops_core(
+        (const uint16_t *)A_fp16, &op, 1U, (uint16_t *)C_fp16,
+        (uint32_t)M, (uint32_t)K,
+        (uint32_t)K, (uint32_t)N, false
     );
 }
 
@@ -661,9 +701,61 @@ int hmx_prefill_gemm_q4_bf16(
         (size_t)B_q4Len < need_q4 ||
         (size_t)C_bf16Len < need_c) return AEE_EBADPARM;
 
-    return run_gemm_q4_core(
-        (const uint16_t *)A_bf16, (const uint8_t *)B_q4, (uint16_t *)C_bf16,
-        (uint32_t)M, (uint32_t)K, (uint32_t)N,
-        (uint32_t)a_stride, (uint32_t)c_stride, (uint32_t)c_col_off, true
+    gemm_op_t op = { (const uint8_t *)B_q4, (uint32_t)N, (uint32_t)c_col_off };
+    return run_gemm_q4_ops_core(
+        (const uint16_t *)A_bf16, &op, 1U, (uint16_t *)C_bf16,
+        (uint32_t)M, (uint32_t)K,
+        (uint32_t)a_stride, (uint32_t)c_stride, true
+    );
+}
+
+int hmx_prefill_gemm_q4_bf16_list(
+    const unsigned short *A_bf16, int A_bf16Len,
+    const unsigned char *B0_q4, int B0_q4Len,
+    const unsigned char *B1_q4, int B1_q4Len,
+    const unsigned char *B2_q4, int B2_q4Len,
+    unsigned short *C_bf16, int C_bf16Len,
+    const int *ops, int opsLen
+) {
+    if (g_ctx_id == 0 || !g_vtcm) {
+        int dummy = 0;
+        int orc = hmx_prefill_open_session(&dummy);
+        if (orc != AEE_SUCCESS) return orc;
+    }
+    if (!ops || opsLen < 11) return AEE_EBADPARM;
+    int n_ops = ops[0];
+    int M = ops[1];
+    int K = ops[2];
+    int a_stride = ops[3];
+    int c_stride = ops[4];
+    if (n_ops <= 0 || n_ops > 3) return AEE_EBADPARM;
+    if (M <= 0 || M > 1024 || K <= 0 || (K % (int)K_TILE) != 0) return AEE_EBADPARM;
+    if (a_stride < K || (a_stride & 63) != 0 || c_stride <= 0 || (c_stride & 63) != 0) return AEE_EBADPARM;
+
+    size_t need_a = (size_t)(M - 1) * (size_t)a_stride + (size_t)K;
+    if ((size_t)A_bf16Len < need_a) return AEE_EBADPARM;
+
+    const unsigned char *b_ptrs[3] = { B0_q4, B1_q4, B2_q4 };
+    int b_lens[3] = { B0_q4Len, B1_q4Len, B2_q4Len };
+    uint32_t n_ktiles = (uint32_t)K / K_TILE;
+    gemm_op_t list[3];
+
+    for (int i = 0; i < n_ops; i++) {
+        int ni = ops[5 + 2 * i];
+        int coi = ops[6 + 2 * i];
+        if (ni <= 0 || (ni & 63) != 0 || coi < 0 || (coi & 63) != 0 || coi + ni > c_stride) return AEE_EBADPARM;
+        uint32_t n_ntiles = (uint32_t)ni / HMX_TILE_N;
+        size_t need_q4 = (size_t)n_ntiles * (size_t)n_ktiles * 20480U;
+        size_t need_c  = (size_t)(M - 1) * (size_t)c_stride + (size_t)coi + (size_t)ni;
+        if ((size_t)b_lens[i] < need_q4 || (size_t)C_bf16Len < need_c) return AEE_EBADPARM;
+        list[i].b_q4 = (const uint8_t *)b_ptrs[i];
+        list[i].N = (uint32_t)ni;
+        list[i].c_col_off = (uint32_t)coi;
+    }
+
+    return run_gemm_q4_ops_core(
+        (const uint16_t *)A_bf16, list, (uint32_t)n_ops, (uint16_t *)C_bf16,
+        (uint32_t)M, (uint32_t)K,
+        (uint32_t)a_stride, (uint32_t)c_stride, true
     );
 }

@@ -41,6 +41,20 @@ interface hmx_prefill {
         in long c_stride,
         in long c_col_off
     );
+
+    /*
+     * Execute 1..3 BF16-I/O Q4 GEMMs sharing the same A_bf16 and C_bf16 in a single FastRPC call,
+     * holding hmx_lock4 once and interleaving A into VTCM once across all ops in the list.
+     * ops[11] = { n_ops, M, K, a_stride, c_stride, N0, col_off0, N1, col_off1, N2, col_off2 }.
+     */
+    AEEResult gemm_q4_bf16_list(
+        in sequence<unsigned short> A_bf16,
+        in sequence<octet> B0_q4,
+        in sequence<octet> B1_q4,
+        in sequence<octet> B2_q4,
+        rout sequence<unsigned short> C_bf16,
+        in sequence<long> ops
+    );
 };
 
 #endif

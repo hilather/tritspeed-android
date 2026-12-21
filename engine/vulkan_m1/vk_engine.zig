@@ -124,6 +124,7 @@ const c = struct {
     pub extern "c" fn tf_hmx_prof_reset() void;
     pub extern "c" fn tf_hmx_prof_read(cvt_in_ns: *u64, rpc_ns: *u64, cvt_out_ns: *u64, calls: *u32, zc_calls: *u32) void;
     pub extern "c" fn tf_hmx_gemm_q4_bf16(a_bf16: [*]const u16, a_stride: u32, b_q4: ?*const anyopaque, c_bf16: [*]u16, c_stride: u32, c_col_off: u32, m: u32, k: u32, n: u32) c_int;
+    pub extern "c" fn tf_hmx_gemm_q4_bf16_list(a_bf16: [*]const u16, a_stride: u32, b_q4s: [*]const ?*const anyopaque, ns: [*]const u32, c_col_offs: [*]const u32, n_ops: u32, c_bf16: [*]u16, c_stride: u32, m: u32, k: u32) c_int;
 };
 
 const spv_hc_wb_norm align(4) = @embedFile("shaders/spv/hc_wb_norm.spv").*;
@@ -7335,17 +7336,20 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                             if (ls.hmx_qkvz != null) {
                                 if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_qkvz, c_ptr, eng.PW_STRIDE, 0, m, eng.D, eng.CH + eng.VW) != 0) return error.HmxGemmFailed;
                             } else {
-                                if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_qkv, c_ptr, eng.PW_STRIDE, 0, m, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
-                                if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_z, c_ptr, eng.PW_STRIDE, eng.CH, m, eng.D, eng.VW) != 0) return error.HmxGemmFailed;
+                                const bs = [_]?*const anyopaque{ ls.hmx_qkv, ls.hmx_z };
+                                const ns = [_]u32{ eng.CH, eng.VW };
+                                const offs = [_]u32{ 0, eng.CH };
+                                if (c.tf_hmx_gemm_q4_bf16_list(a_ptr, eng.D, &bs, &ns, &offs, 2, c_ptr, eng.PW_STRIDE, m, eng.D) != 0) return error.HmxGemmFailed;
                             }
                         } else {
                             const c_ptr = ck.b_hmx_qsa_in.asU16().ptr + @as(usize, r0) * eng.QSA_PW;
                             if (ls.hmx_qsa_qkv != null) {
                                 if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_qsa_qkv, c_ptr, eng.QSA_PW, 0, m, eng.D, eng.QSA_PW) != 0) return error.HmxGemmFailed;
                             } else {
-                                if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_q, c_ptr, eng.QSA_PW, 0, m, eng.D, eng.NQ * 2 * eng.HD) != 0) return error.HmxGemmFailed;
-                                if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_k, c_ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD, m, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
-                                if (c.tf_hmx_gemm_q4_bf16(a_ptr, eng.D, ls.hmx_v, c_ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, m, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                                const bs = [_]?*const anyopaque{ ls.hmx_q, ls.hmx_k, ls.hmx_v };
+                                const ns = [_]u32{ eng.NQ * 2 * eng.HD, eng.NKV * eng.HD, eng.NKV * eng.HD };
+                                const offs = [_]u32{ 0, eng.NQ * 2 * eng.HD, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD };
+                                if (c.tf_hmx_gemm_q4_bf16_list(a_ptr, eng.D, &bs, &ns, &offs, 3, c_ptr, eng.QSA_PW, m, eng.D) != 0) return error.HmxGemmFailed;
                             }
                         }
                         const ta3_1: u64 = if (do_prof) nowNs() else 0;
@@ -7393,16 +7397,19 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     if (ls.hmx_qkvz != null) {
                         if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qkvz, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, 0, n_tok, eng.D, eng.CH + eng.VW) != 0) return error.HmxGemmFailed;
                     } else {
-                        if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qkv, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, 0, n_tok, eng.D, eng.CH) != 0) return error.HmxGemmFailed;
-                        if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_z, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, eng.CH, n_tok, eng.D, eng.VW) != 0) return error.HmxGemmFailed;
+                        const bs = [_]?*const anyopaque{ ls.hmx_qkv, ls.hmx_z };
+                        const ns = [_]u32{ eng.CH, eng.VW };
+                        const offs = [_]u32{ 0, eng.CH };
+                        if (c.tf_hmx_gemm_q4_bf16_list(ck.b_hmx_mixed.asU16().ptr, eng.D, &bs, &ns, &offs, 2, ck.b_hmx_gdn_in.asU16().ptr, eng.PW_STRIDE, n_tok, eng.D) != 0) return error.HmxGemmFailed;
                     }
                 } else {
                     if (ls.hmx_qsa_qkv != null) {
                         if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_qsa_qkv, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, 0, n_tok, eng.D, eng.QSA_PW) != 0) return error.HmxGemmFailed;
                     } else {
-                        if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_q, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, 0, n_tok, eng.D, eng.NQ * 2 * eng.HD) != 0) return error.HmxGemmFailed;
-                        if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_k, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD, n_tok, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
-                        if (c.tf_hmx_gemm_q4_bf16(ck.b_hmx_mixed.asU16().ptr, eng.D, ls.hmx_v, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, n_tok, eng.D, eng.NKV * eng.HD) != 0) return error.HmxGemmFailed;
+                        const bs = [_]?*const anyopaque{ ls.hmx_q, ls.hmx_k, ls.hmx_v };
+                        const ns = [_]u32{ eng.NQ * 2 * eng.HD, eng.NKV * eng.HD, eng.NKV * eng.HD };
+                        const offs = [_]u32{ 0, eng.NQ * 2 * eng.HD, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD };
+                        if (c.tf_hmx_gemm_q4_bf16_list(ck.b_hmx_mixed.asU16().ptr, eng.D, &bs, &ns, &offs, 3, ck.b_hmx_qsa_in.asU16().ptr, eng.QSA_PW, n_tok, eng.D) != 0) return error.HmxGemmFailed;
                     }
                 }
 
