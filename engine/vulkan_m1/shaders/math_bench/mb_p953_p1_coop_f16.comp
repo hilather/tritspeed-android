@@ -1,0 +1,134 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "../common.glsl"
+
+// P1 (near-exact, M = 16 / 64 / 256): VK_KHR_cooperative_matrix f16x16->f16 (M64 x N32 x K16)
+// for 5-bit P953 body!
+// - Unpacks 64 P953 weights per row ONCE into float16_t SLM via 0x64006400 magic-number decode.
+// - Runs 4 x K=16 coopMatMulAdds per K=64 sub-block (safe against fp16 overflow even for +-17 weights),
+//   then widens to FP32 and accumulates into shAcc with the g=256 fp16 scale!
+// - 18 KB SLM total (<= 32 KB). Dispatch: ((N + 31) / 32, (M + 63) / 64, 1) with 64 threads/WG.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf  { uvec4 XH8[]; }; // [M, K/8]
+layout(set = 0, binding = 1) readonly buffer WABuf { uvec4 W_A[]; };
+layout(set = 0, binding = 2) readonly buffer WBBuf { uint  W_B[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint m_tok;
+    uint _pad;
+} pc;
+
+shared uvec4     shA[64 * 2];      // 2 KB (stride = 2 uvec4s = 16 fp16s)
+shared uint      shB[32 * 32];     // 4 KB (32 rows x 32 uints = 64 fp16s/row, ColumnMajor stride=32)
+shared float     shWsc[32];
+shared float16_t shC[64 * 32];     // 4 KB
+shared float     shAcc[64 * 32];   // 8 KB
+
+uint p953_row_bytes(uint k) {
+    return ((k >> 1u) + (k >> 3u) + (k >> 7u) + 15u) & ~15u;
+}
+
+uint dec2_5b_pack(uint pair_lo5) {
+    f16vec2 h = unpackFloat2x16((pair_lo5 ^ 0x00100010u) | 0x64006400u) - f16vec2(float16_t(1040.0));
+    bvec2 is15 = equal(abs(h), f16vec2(float16_t(15.0)));
+    f16vec2 delta = mix(f16vec2(float16_t(-2.0)), f16vec2(float16_t(2.0)), greaterThan(h, f16vec2(float16_t(0.0))));
+    return packFloat2x16(h + mix(f16vec2(float16_t(0.0)), delta, is15));
+}
+
+void unpack6_to_shB(uint w, uint dst) {
+    uint p0 = (w & 0x0000001Fu) | ((w & 0x000003E0u) << 11u);
+    uint p1 = ((w >> 10u) & 0x0000001Fu) | ((w & 0x000F8000u) << 1u);
+    uint p2 = ((w >> 20u) & 0x0000001Fu) | ((w >> 9u) & 0x001F0000u);
+    shB[dst + 0u] = dec2_5b_pack(p0);
+    shB[dst + 1u] = dec2_5b_pack(p1);
+    shB[dst + 2u] = dec2_5b_pack(p2);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * 32u;
+    uint tok0 = gl_WorkGroupID.y * 64u;
+    if (row0 >= pc.n || tok0 >= pc.m_tok) return;
+    uint tok_idx = min(tok0 + t, pc.m_tok - 1u);
+
+    uint rb = p953_row_bytes(pc.k);
+    uint ng = pc.k >> 8u;
+    uint k8 = pc.k >> 3u;
+    uint wb_off_b = pc.k >> 1u;
+    uint sc_off_b = (pc.k >> 1u) + (pc.k >> 3u);
+
+    for (uint i = t; i < 64u * 32u; i += 64u) shAcc[i] = 0.0;
+    barrier();
+
+    uint rloc = t >> 1u;
+    uint csub = t & 1u;
+    uint rglob = min(row0 + rloc, pc.n - 1u);
+    uint wa_row = (rglob * rb) >> 4u;
+    uint wb_row = (rglob * rb + wb_off_b) >> 2u;
+
+    for (uint g = 0u; g < ng; ++g) {
+        if (t < 32u) {
+            uint rg = min(row0 + t, pc.n - 1u);
+            uint scr = (rg * rb + sc_off_b) >> 2u;
+            vec2 sc2 = unpackHalf2x16(W_B[scr + (g >> 1u)]);
+            shWsc[t] = ((g & 1u) == 0u) ? sc2.x : sc2.y;
+        }
+
+        for (uint s64 = 0u; s64 < 4u; ++s64) {
+            uint ci = g * 8u + s64 * 2u + csub;
+            uvec4 wa = W_A[wa_row + ci];
+            uint wb = W_B[wb_row + ci];
+            uint hi10 = ((wa.x >> 30u) & 3u)
+                      | (((wa.y >> 30u) & 3u) << 2u)
+                      | (((wa.z >> 30u) & 3u) << 4u)
+                      | (((wa.w >> 30u) & 3u) << 6u)
+                      | (((wb   >> 30u) & 3u) << 8u);
+            uint dst = rloc * 32u + csub * 16u;
+            unpack6_to_shB(wa.x, dst +  0u);
+            unpack6_to_shB(wa.y, dst +  3u);
+            unpack6_to_shB(wa.z, dst +  6u);
+            unpack6_to_shB(wa.w, dst +  9u);
+            unpack6_to_shB(wb,   dst + 12u);
+            shB[dst + 15u] = dec2_5b_pack((hi10 & 0x0000001Fu) | ((hi10 & 0x000003E0u) << 11u));
+            barrier();
+
+            coopmat<float16_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> mC =
+                coopmat<float16_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(float16_t(0.0));
+            for (uint sub = 0u; sub < 4u; ++sub) {
+                uint x_u4 = tok_idx * k8 + g * 32u + s64 * 8u + sub * 2u;
+                shA[t * 2u + 0u] = XH8[x_u4 + 0u];
+                shA[t * 2u + 1u] = XH8[x_u4 + 1u];
+                barrier();
+                coopmat<float16_t, gl_ScopeSubgroup, 64, 16, gl_MatrixUseA> mA;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseB> mB;
+                coopMatLoad(mA, shA, 0, 2, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mB, shB, sub * 8u, 32, gl_CooperativeMatrixLayoutColumnMajor);
+                mC = coopMatMulAdd(mA, mB, mC);
+                barrier();
+            }
+
+            coopMatStore(mC, shC, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
+            barrier();
+            for (uint i = t; i < 64u * 32u; i += 64u) {
+                uint rl = i & 31u;
+                shAcc[i] = fma(float(shC[i]), shWsc[rl], shAcc[i]);
+            }
+            barrier();
+        }
+    }
+
+    for (uint i = t; i < 64u * 32u; i += 64u) {
+        uint m = i >> 5u;
+        uint rl = i & 31u;
+        if (tok0 + m < pc.m_tok && row0 + rl < pc.n) {
+            Y[(tok0 + m) * pc.n + row0 + rl] = to_bf16(shAcc[i]);
+        }
+    }
+}

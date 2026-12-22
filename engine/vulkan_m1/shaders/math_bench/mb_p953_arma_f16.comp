@@ -1,0 +1,114 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "../common.glsl"
+
+// Arm A (exact 5-bit P953 format, no repack): FP16 packed arithmetic with 0x6400 mantissa OR trick.
+// - Same 4r/WG (16 lanes/row, 32w/lane via uvec4 W_A + uint W_B, g=256 fp16 scale) as 5b_u4_4r_alu.
+// - Extracts 2 adjacent 5-bit codes into the low 5 bits of each 16-bit lane, XORs 0x00100010 to bias
+//   by +16, ORs 0x64006400, subtracts f16vec2(1040.0hf), fixes +-15 -> +-17 with branchless half2 select,
+//   runs f16vec2 FMA against fp16 activations, and promotes to FP32 every 32 weights!
+// - Compile with -DM_TILE=1, 2, 4. Dispatch: ((N + 3) / 4, M / M_TILE, 1).
+#ifndef M_TILE
+#define M_TILE 1
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf  { f16vec2 XH2[]; };
+layout(set = 0, binding = 1) readonly buffer WABuf { uvec4 W_A[]; };
+layout(set = 0, binding = 2) readonly buffer WBBuf { uint  W_B[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint m_tok;
+    uint _pad;
+} pc;
+
+uint p953_row_bytes(uint k) {
+    return ((k >> 1u) + (k >> 3u) + (k >> 7u) + 15u) & ~15u;
+}
+
+// Decode two 5-bit signed codes placed in low 5 bits of each 16-bit lane -> exact f16vec2 P953 weights.
+f16vec2 dec2_5b_f16(uint pair_lo5) {
+    f16vec2 h = unpackFloat2x16((pair_lo5 ^ 0x00100010u) | 0x64006400u) - f16vec2(float16_t(1040.0));
+    bvec2 is15 = equal(abs(h), f16vec2(float16_t(15.0)));
+    f16vec2 delta = mix(f16vec2(float16_t(-2.0)), f16vec2(float16_t(2.0)), greaterThan(h, f16vec2(float16_t(0.0))));
+    return h + mix(f16vec2(float16_t(0.0)), delta, is15);
+}
+
+// Extract 3 pairs (6 weights) from a 30-bit packed word and FMA into f16vec2 acc.
+void fma6_word(uint w, f16vec2 x0, f16vec2 x1, f16vec2 x2, inout f16vec2 acc) {
+    uint p0 = (w & 0x0000001Fu) | ((w & 0x000003E0u) << 11u);
+    uint p1 = ((w >> 10u) & 0x0000001Fu) | ((w & 0x000F8000u) << 1u);
+    uint p2 = ((w >> 20u) & 0x0000001Fu) | ((w >> 9u) & 0x001F0000u);
+    acc = fma(dec2_5b_f16(p0), x0, acc);
+    acc = fma(dec2_5b_f16(p1), x1, acc);
+    acc = fma(dec2_5b_f16(p2), x2, acc);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint hw = t >> 5u;
+    uint lane = t & 31u;
+    uint half_r = lane >> 4u;    // 0 or 1 (2 rows per 32-lane half-wave -> 4 rows/WG)
+    uint lane16 = lane & 15u;    // 0..15 (16 lanes/row, 32w/lane = 512w/step)
+    uint row = gl_WorkGroupID.x * 4u + hw * 2u + half_r;
+    uint tok0 = gl_WorkGroupID.y * uint(M_TILE);
+    if (row >= pc.n || tok0 >= pc.m_tok) return;
+
+    uint rb = p953_row_bytes(pc.k);
+    uint wa_row = (row * rb) >> 4u;
+    uint wb_row = (row * rb + (pc.k >> 1u)) >> 2u;
+    uint sc_row = (row * rb + (pc.k >> 1u) + (pc.k >> 3u)) >> 2u;
+    uint k2 = pc.k >> 1u;
+
+    float acc[M_TILE];
+    for (uint mt = 0u; mt < M_TILE; ++mt) acc[mt] = 0.0;
+
+    uint n_steps = pc.k >> 9u; // 512 weights per step (2 scale groups of 256!)
+    for (uint st = 0u; st < n_steps; ++st) {
+        uint ci = (st << 4u) + lane16;
+        uint g = (st << 1u) + (lane16 >> 3u);
+        uint sc_pair = W_B[sc_row + (g >> 1u)];
+        vec2 sc2 = unpackHalf2x16(sc_pair);
+        float sc = ((g & 1u) == 0u) ? sc2.x : sc2.y;
+
+        uvec4 wa = W_A[wa_row + ci];
+        uint wb = W_B[wb_row + ci];
+        uint hi10 = ((wa.x >> 30u) & 3u)
+                  | (((wa.y >> 30u) & 3u) << 2u)
+                  | (((wa.z >> 30u) & 3u) << 4u)
+                  | (((wa.w >> 30u) & 3u) << 6u)
+                  | (((wb   >> 30u) & 3u) << 8u);
+        uint p_tail = (hi10 & 0x0000001Fu) | ((hi10 & 0x000003E0u) << 11u);
+        f16vec2 w_tail = dec2_5b_f16(p_tail);
+
+        uint x0_base = ci << 4u; // 16 f16vec2s = 32 weights
+        for (uint mt = 0u; mt < M_TILE; ++mt) {
+            uint xb = (tok0 + mt) * k2 + x0_base;
+            f16vec2 h = f16vec2(float16_t(0.0));
+            fma6_word(wa.x, XH2[xb +  0u], XH2[xb +  1u], XH2[xb +  2u], h);
+            fma6_word(wa.y, XH2[xb +  3u], XH2[xb +  4u], XH2[xb +  5u], h);
+            fma6_word(wa.z, XH2[xb +  6u], XH2[xb +  7u], XH2[xb +  8u], h);
+            fma6_word(wa.w, XH2[xb +  9u], XH2[xb + 10u], XH2[xb + 11u], h);
+            fma6_word(wb,   XH2[xb + 12u], XH2[xb + 13u], XH2[xb + 14u], h);
+            h = fma(w_tail, XH2[xb + 15u], h);
+            // Promote every 32 weights into FP32 with scale
+            acc[mt] = fma(float(h.x) + float(h.y), sc, acc[mt]);
+        }
+    }
+
+    for (uint mt = 0u; mt < M_TILE; ++mt) {
+        float v = acc[mt];
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+        if (lane16 == 0u) {
+            Y[(tok0 + mt) * pc.n + row] = to_bf16(v);
+        }
+    }
+}

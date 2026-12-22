@@ -1,0 +1,211 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#include "../common.glsl"
+
+// PR 45 Reference INT8 dot kernel (signed dotPacked4x8EXT, {-1,0,+1} SWAR per 4 trits):
+//   Default (4-lane per 128-block): 16 cols/WG, matches PR 45's M2 decode kernel.
+//   -DUSE_SLM_1LANE: 1 lane/col + SLM X, 64 cols/WG, matches PR 45's MB kernel (BM=4).
+// Compile with -DM_TILE=1,2,4 (and optionally -DUSE_SLM_1LANE).
+#ifndef M_TILE
+#define M_TILE 1
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XQBuf { int XQ4[]; };
+layout(set = 0, binding = 1) readonly buffer ScBuf { float XSC[]; }; // [M, K/128]
+layout(set = 0, binding = 2) readonly buffer WBuf  { uint W[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { float Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint planes;
+    uint mode;   // 0=plain, 1=gate_up_silu
+    uint m_tok;
+} pc;
+
+int pr45_step_s8x4(inout uint e, inout uint o) {
+    uint e3 = e + (e << 1u);
+    uint o3 = o + (o << 1u);
+    uint te = (e3 >> 8u) & 0x00030003u;
+    uint to = (o3 >> 8u) & 0x00030003u;
+    e = e3 & 0x00FF00FFu;
+    o = o3 & 0x00FF00FFu;
+    uint p = te | (to << 8u);
+    return int((p + 0x7F7F7F7Fu) ^ 0x80808080u);
+}
+
+#ifndef USE_SLM_1LANE
+
+int pr45_tail_s8x4(uint w_c, uint lane4) {
+    uint emask = (lane4 < 2u) ? 0x00FF00FFu : 0x000000FFu;
+    uint mpk = (lane4 < 2u) ? 81u : ((lane4 == 2u) ? 0x00030001u : 0x001B0009u);
+    uint pe = ((w_c & emask) * mpk) & 0x00FF00FFu;
+    uint po = (((w_c >> 8u) & emask) * mpk) & 0x00FF00FFu;
+    uint te = ((pe + (pe << 1u)) >> 8u) & 0x00030003u;
+    uint to = ((po + (po << 1u)) >> 8u) & 0x00030003u;
+    uint p = te | (to << 8u);
+    return int((p + 0x7F7F7F7Fu) ^ 0x80808080u);
+}
+
+int xor_reduce4_i32(int v) {
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void pr45_row_plane(uint b, uint lane4, uint m0, int x[M_TILE][8], float xsc[M_TILE], inout float acc[M_TILE]) {
+    uint w_a = W[b + lane4];
+    uint w_b = W[b + 4u + (lane4 & 1u)];
+    uint w_6 = W[b + 6u];
+    float d = unpackHalf2x16(w_6 >> 16u).x;
+    uint w_c = (lane4 < 2u) ? w_b : w_6;
+    uint ea = w_a & 0x00FF00FFu, oa = (w_a >> 8u) & 0x00FF00FFu;
+    uint eb = ((w_b & 0x00FF00FFu) * m0) & 0x00FF00FFu;
+    uint ob = (((w_b >> 8u) & 0x00FF00FFu) * m0) & 0x00FF00FFu;
+
+    int t0 = pr45_step_s8x4(ea, oa);
+    int t1 = pr45_step_s8x4(ea, oa);
+    int t2 = pr45_step_s8x4(ea, oa);
+    int t3 = pr45_step_s8x4(ea, oa);
+    int t4 = pr45_step_s8x4(ea, oa);
+    int t5 = pr45_step_s8x4(eb, ob);
+    eb = (eb + (eb << 1u)) & 0x00FF00FFu; ob = (ob + (ob << 1u)) & 0x00FF00FFu;
+    int t6 = pr45_step_s8x4(eb, ob);
+    int t7 = pr45_tail_s8x4(w_c, lane4);
+
+    for (uint mt = 0u; mt < M_TILE; ++mt) {
+        int s = dotPacked4x8EXT(t0, x[mt][0]) + dotPacked4x8EXT(t1, x[mt][1])
+              + dotPacked4x8EXT(t2, x[mt][2]) + dotPacked4x8EXT(t3, x[mt][3])
+              + dotPacked4x8EXT(t4, x[mt][4]) + dotPacked4x8EXT(t5, x[mt][5])
+              + dotPacked4x8EXT(t6, x[mt][6]) + dotPacked4x8EXT(t7, x[mt][7]);
+        s = xor_reduce4_i32(s);
+        if (lane4 == 0u) acc[mt] = fma(float(s), d * xsc[mt], acc[mt]);
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane4 = t & 3u;
+    uint col = gl_WorkGroupID.x * 16u + (t >> 2u);
+    uint tok0 = gl_WorkGroupID.y * uint(M_TILE);
+    if (col >= pc.n || tok0 >= pc.m_tok) return;
+
+    uint nb = pc.k >> 7u;
+    uint bw = 7u * pc.planes;
+    uint rw = nb * bw;
+    uint k4 = pc.k >> 2u;
+    uint m0 = (lane4 < 2u) ? 1u : 3u;
+
+    float g_acc[M_TILE], u_acc[M_TILE];
+    for (uint mt = 0u; mt < M_TILE; ++mt) { g_acc[mt] = 0.0; u_acc[mt] = 0.0; }
+    uint rg = col * rw, ru = (pc.n + col) * rw;
+
+    for (uint blk = 0u; blk < nb; ++blk) {
+        uint xbase = blk * 32u + lane4;
+        int x[M_TILE][8];
+        float xsc[M_TILE];
+        for (uint mt = 0u; mt < M_TILE; ++mt) {
+            uint tb = (tok0 + mt) * k4 + xbase;
+            x[mt][0] = XQ4[tb +  0u]; x[mt][1] = XQ4[tb +  4u];
+            x[mt][2] = XQ4[tb +  8u]; x[mt][3] = XQ4[tb + 12u];
+            x[mt][4] = XQ4[tb + 16u]; x[mt][5] = XQ4[tb + 20u];
+            x[mt][6] = XQ4[tb + 24u]; x[mt][7] = XQ4[tb + 28u];
+            xsc[mt] = XSC[(tok0 + mt) * nb + blk];
+        }
+        uint bo = blk * bw;
+        for (uint p = 0u; p < pc.planes; ++p) {
+            pr45_row_plane(rg + bo + 7u * p, lane4, m0, x, xsc, g_acc);
+            if (pc.mode != 0u) pr45_row_plane(ru + bo + 7u * p, lane4, m0, x, xsc, u_acc);
+        }
+    }
+    if (lane4 == 0u) {
+        for (uint mt = 0u; mt < M_TILE; ++mt) {
+            Y[(tok0 + mt) * pc.n + col] = (pc.mode == 0u) ? g_acc[mt] : (tf_silu(g_acc[mt]) * u_acc[mt]);
+        }
+    }
+}
+
+#else
+
+shared int sh_x[M_TILE][32];
+shared float sh_sc[M_TILE];
+
+void pr45_slm_row_plane(uint b, inout float acc[M_TILE]) {
+    uint w0 = W[b+0u], w1 = W[b+1u], w2 = W[b+2u], w3 = W[b+3u];
+    uint w4 = W[b+4u], w5 = W[b+5u], w6 = W[b+6u];
+    float d = unpackHalf2x16(w6 >> 16u).x;
+    int s[M_TILE];
+    for (uint mt = 0u; mt < M_TILE; ++mt) s[mt] = 0;
+
+    uint wv[4] = uint[4](w0, w1, w2, w3);
+    for (uint wd = 0u; wd < 4u; ++wd) {
+        uint e = wv[wd] & 0x00FF00FFu, o = (wv[wd] >> 8u) & 0x00FF00FFu;
+        for (uint step = 0u; step < 5u; ++step) {
+            int tw = pr45_step_s8x4(e, o);
+            uint li = wd + step * 4u;
+            for (uint mt = 0u; mt < M_TILE; ++mt) s[mt] += dotPacked4x8EXT(tw, sh_x[mt][li]);
+        }
+    }
+    uint wb[2] = uint[2](w4, w5);
+    for (uint wd = 0u; wd < 2u; ++wd) {
+        uint e = wb[wd] & 0x00FF00FFu, o = (wb[wd] >> 8u) & 0x00FF00FFu;
+        for (uint step = 0u; step < 5u; ++step) {
+            int tw = pr45_step_s8x4(e, o);
+            uint li = 20u + wd + step * 2u;
+            for (uint mt = 0u; mt < M_TILE; ++mt) s[mt] += dotPacked4x8EXT(tw, sh_x[mt][li]);
+        }
+    }
+    uint e6 = w6 & 0xFFu, o6 = (w6 >> 8u) & 0xFFu;
+    e6 |= (((e6 + (e6 << 1u)) & 0xFFu) << 16u);
+    o6 |= (((o6 + (o6 << 1u)) & 0xFFu) << 16u);
+    int t30 = pr45_step_s8x4(e6, o6);
+    e6 = (e6 + (e6 << 1u)) & 0x00FF00FFu; o6 = (o6 + (o6 << 1u)) & 0x00FF00FFu;
+    int t31 = pr45_step_s8x4(e6, o6);
+    for (uint mt = 0u; mt < M_TILE; ++mt) {
+        s[mt] += dotPacked4x8EXT(t30, sh_x[mt][30]) + dotPacked4x8EXT(t31, sh_x[mt][31]);
+        acc[mt] = fma(float(s[mt]), d * sh_sc[mt], acc[mt]);
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x * 64u + t;
+    uint tok0 = gl_WorkGroupID.y * uint(M_TILE);
+    if (tok0 >= pc.m_tok) return;
+
+    uint nb = pc.k >> 7u;
+    uint bw = 7u * pc.planes;
+    uint rw = nb * bw;
+    uint k4 = pc.k >> 2u;
+    bool is_active = (col < pc.n);
+
+    float g_acc[M_TILE], u_acc[M_TILE];
+    for (uint mt = 0u; mt < M_TILE; ++mt) { g_acc[mt] = 0.0; u_acc[mt] = 0.0; }
+    uint rg = col * rw, ru = (pc.n + col) * rw;
+
+    for (uint blk = 0u; blk < nb; ++blk) {
+        for (uint i = t; i < uint(M_TILE) * 32u; i += 64u) {
+            uint mt = i >> 5u;
+            uint l = i & 31u;
+            sh_x[mt][l] = XQ4[(tok0 + mt) * k4 + blk * 32u + l];
+        }
+        if (t < uint(M_TILE)) sh_sc[t] = XSC[(tok0 + t) * nb + blk];
+        barrier();
+        if (is_active) {
+            uint bo = blk * bw;
+            for (uint p = 0u; p < pc.planes; ++p) {
+                pr45_slm_row_plane(rg + bo + 7u * p, g_acc);
+                if (pc.mode != 0u) pr45_slm_row_plane(ru + bo + 7u * p, u_acc);
+            }
+        }
+        barrier();
+    }
+    if (is_active) {
+        for (uint mt = 0u; mt < M_TILE; ++mt) {
+            Y[(tok0 + mt) * pc.n + col] = (pc.mode == 0u) ? g_acc[mt] : (tf_silu(g_acc[mt]) * u_acc[mt]);
+        }
+    }
+}
+#endif

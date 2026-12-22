@@ -1,0 +1,33 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+
+// Step 0 Arithmetic Ceiling: pure dotPacked4x8AccSatEXT INT8 throughput (no memory traffic).
+// 8 independent int32 accumulators x iters -> 8 DP4A = 64 int8 MAC-ops per iter per thread.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) writeonly buffer OutBuf { int SINK[]; };
+
+layout(push_constant) uniform PC {
+    uint iters;
+} pc;
+
+void main() {
+    uint g = gl_GlobalInvocationID.x;
+    int a0 = int(g & 15u), a1 = a0 + 1, a2 = a0 + 2, a3 = a0 + 3;
+    int a4 = a0 + 4, a5 = a0 + 5, a6 = a0 + 6, a7 = a0 + 7;
+    uint u = 0x02010002u ^ (g & 0x01010101u);
+    int x0 = 0x01FE03FC, x1 = 0x02FD01FF;
+    for (uint i = 0u; i < pc.iters; ++i) {
+        a0 = dotPacked4x8AccSatEXT(u, x0, a0);
+        a1 = dotPacked4x8AccSatEXT(u, x1, a1);
+        a2 = dotPacked4x8AccSatEXT(u, x0, a2);
+        a3 = dotPacked4x8AccSatEXT(u, x1, a3);
+        a4 = dotPacked4x8AccSatEXT(u, x0, a4);
+        a5 = dotPacked4x8AccSatEXT(u, x1, a5);
+        a6 = dotPacked4x8AccSatEXT(u, x0, a6);
+        a7 = dotPacked4x8AccSatEXT(u, x1, a7);
+    }
+    if (gl_LocalInvocationID.x == 0u) {
+        SINK[gl_WorkGroupID.x] = (a0 + a1) + (a2 + a3) + (a4 + a5) + (a6 + a7);
+    }
+}

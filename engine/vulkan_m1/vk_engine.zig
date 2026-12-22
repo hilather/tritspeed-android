@@ -131,6 +131,8 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_ts_reset(ctx: *anyopaque, count: u32) void;
     pub extern "c" fn tf_vk_l0_ts(ctx: *anyopaque, idx: u32) void;
     pub extern "c" fn tf_vk_l0_ts_read(ctx: *anyopaque, count: u32, out_ms: [*]f64) c_int;
+    pub extern "c" fn tf_vk_l0_kprof_set_names(ctx: *anyopaque, names: [*]const [*:0]const u8, count: u32) void;
+    pub extern "c" fn tf_vk_l0_kprof_dump(ctx: *anyopaque, tag: [*:0]const u8) void;
     pub extern "c" fn tf_vk_thermal_status() c_int;
     pub extern "c" fn tf_hmx_init() c_int;
     pub extern "c" fn tf_hmx_ready() c_int;
@@ -4252,6 +4254,33 @@ pub const VkQwen4Engine = struct {
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
+        const kprof_names = [_][*:0]const u8{
+            "HC_WB_NORM",         "Q8_GEMV",            "BF16_GEMV",           "HC_UP_MIX",
+            "GDN_FRONT",          "GDN_RECUR",          "WRITEBACK",           "ROUTER_ROUTE",
+            "MOE_NVFP4",          "SWIGLU",             "SHARED_GUA",          "MOE_COMBINE",
+            "QSA_PREP",           "QSA_ATTN",           "PLE_GATE",            "PLE_CONV",
+            "ROUTER_LOGITS",      "ROUTE_TOPK",         "MOE_GATE_UP_SILU",    "ARGMAX_P1",
+            "ARGMAX_P2",          "Q8_GEMV_SN",         "Q8_GEMV_M2",          "Q8_GEMV_SN_M2",
+            "GDN_FRONT_M2",       "GDN_RECUR_M2",       "PLE_CONV_M2",         "MTP_PRE_NORM",
+            "MTP_ADD_FE",         "Q4_GEMV",            "Q4_GEMV_SN",          "Q4_GEMV_M2",
+            "Q4_GEMV_SN_M2",      "MOE_GATE_UP_M2",     "MOE_NVFP4_M2",        "SHARED_GUA_Q4",
+            "SHARED_GUA_Q4_M2",   "HC_UP_MIX_Q4",       "HC_UP_MIX_Q4_M2",     "ROUTER_LOGITS_M2",
+            "HC_WB_NORM_M2",      "BF16_GEMV_M2",       "MOE_COMBINE_M2",      "WRITEBACK_M2",
+            "COPY_U32",           "MOE_GATE_UP_MB",     "MOE_DOWN_MB",         "QSA_PREP_MB",
+            "QSA_ATTN_MB",        "Q4_GEMV_SN_MB",      "BF16_GEMV_MB",        "HC_UP_MIX_Q4_MB",
+            "ROUTER_LOGITS_MB",   "ROUTE_TOPK_MB",      "GDN_FRONT_MB",        "GDN_RECUR_MB",
+            "SHARED_GUA_Q4_MB",   "DRY_PENALTY",        "TS_ROT_BF16",         "TS_ROT_F32",
+            "TS_GATE_UP_M2",      "TS_DOWN_M2",         "TS_GATE_UP_MB",       "TS_DOWN_MB",
+            "GDN_FRONT_SPEC",     "GDN_RECUR_SPEC",     "PLE_CONV_SPEC",       "TS_CHAIN_PLAN_M2",
+            "HERETIC_ATTN_PROJ",  "HERETIC_MOE_COMB",   "HERETIC_COL_SCALE",   "GDN_RECUR_CHUNK16",
+            "GDN_RECUR_CHUNK32",  "RESERVED_73",        "RESERVED_74",         "RESERVED_75",
+            "RESERVED_76",        "RESERVED_77",        "RESERVED_78",         "P953_GEMV",
+            "P953_GEMV_SN",       "P953_GEMV_M2",       "P953_GEMV_SN_M2",     "P953_GEMV_MB",
+            "HC_UP_MIX_P953",     "HC_UP_MIX_P953_M2",  "HC_UP_MIX_P953_MB",   "SHARED_GUA_P953",
+            "SHARED_GUA_P953_M2", "SHARED_GUA_P953_MB", "P2731_ROWS",          "HC_WB_NORM_ROT",
+            "P953_GEMV_ROT512",   "P953_GEMV_ROT512_M2","P953_GEMV_ROT512_MB",
+        };
+        c.tf_vk_l0_kprof_set_names(vk, &kprof_names, kprof_names.len);
 
         var p: cfg.Problem = .{};
         const cfg_path = try std.fs.path.join(a, &.{ dir, "config.json" });
@@ -6925,6 +6954,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
     pub fn printCacheAuditSummary(eng: *const VkQwen4Engine) void {
         eng.ec.printAuditSummary();
+    }
+
+    pub fn kprofDump(eng: *const VkQwen4Engine, tag: [*:0]const u8) void {
+        c.tf_vk_l0_kprof_dump(eng.vk, tag);
     }
 
     pub fn saveHeatFile(eng: *VkQwen4Engine, a: std.mem.Allocator) void {

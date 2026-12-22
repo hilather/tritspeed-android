@@ -1,0 +1,47 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+
+// Step 0 Arithmetic Ceiling: pure VK_KHR_cooperative_matrix s8x8->s32 (M64 x N32 x K32) throughput.
+// 4 independent accumulators x iters per subgroup -> 4 * 2 * 64 * 32 * 32 = 524,288 int8 ops/iter/subgroup.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) writeonly buffer OutBuf { int SINK[]; };
+
+layout(push_constant) uniform PC {
+    uint iters;
+} pc;
+
+shared int8_t shA[64 * 32];
+shared int8_t shB[32 * 32];
+shared int shC[64 * 32];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    for (uint i = t; i < 64u * 32u; i += 64u) shA[i] = int8_t(int((i + gl_WorkGroupID.x) & 7u) - 3);
+    for (uint i = t; i < 32u * 32u; i += 64u) shB[i] = int8_t(int(i % 3u) - 1);
+    barrier();
+
+    coopmat<int8_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseA> mA;
+    coopmat<int8_t, gl_ScopeSubgroup, 32, 32, gl_MatrixUseB> mB;
+    coopMatLoad(mA, shA, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mB, shB, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
+
+    coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c0 = coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c1 = coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(1);
+    coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c2 = coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(2);
+    coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c3 = coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(3);
+
+    for (uint i = 0u; i < pc.iters; ++i) {
+        c0 = coopMatMulAdd(mA, mB, c0);
+        c1 = coopMatMulAdd(mA, mB, c1);
+        c2 = coopMatMulAdd(mA, mB, c2);
+        c3 = coopMatMulAdd(mA, mB, c3);
+    }
+    coopMatStore(c0 + c1 + c2 + c3, shC, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    if (t == 0u) {
+        SINK[gl_WorkGroupID.x] = shC[0] + shC[1023];
+    }
+}

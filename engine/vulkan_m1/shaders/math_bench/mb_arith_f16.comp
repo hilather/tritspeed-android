@@ -1,0 +1,37 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+
+// Step 0 Arithmetic Ceiling: pure FP16 f16vec2 FMA throughput (no memory traffic).
+// 16 independent f16vec2 FMA chains x iters -> 64 FP16 FLOPs per iter per thread.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) writeonly buffer OutBuf { float SINK[]; };
+
+layout(push_constant) uniform PC {
+    uint iters;
+} pc;
+
+void main() {
+    float16_t s = float16_t(float(gl_GlobalInvocationID.x & 63u) * 0.001 + 0.5);
+    f16vec2 a0 = f16vec2(s, s + float16_t(0.1)), a1 = a0 + float16_t(0.01);
+    f16vec2 a2 = a0 + float16_t(0.02), a3 = a0 + float16_t(0.03);
+    f16vec2 a4 = a0 + float16_t(0.04), a5 = a0 + float16_t(0.05);
+    f16vec2 a6 = a0 + float16_t(0.06), a7 = a0 + float16_t(0.07);
+    f16vec2 b0 = a0 + float16_t(0.08), b1 = a0 + float16_t(0.09);
+    f16vec2 b2 = a0 + float16_t(0.10), b3 = a0 + float16_t(0.11);
+    f16vec2 b4 = a0 + float16_t(0.12), b5 = a0 + float16_t(0.13);
+    f16vec2 b6 = a0 + float16_t(0.14), b7 = a0 + float16_t(0.15);
+    f16vec2 m = f16vec2(float16_t(0.999), float16_t(0.998));
+    f16vec2 k = f16vec2(float16_t(0.001), float16_t(0.002));
+    for (uint i = 0u; i < pc.iters; ++i) {
+        a0 = fma(a0, m, k); a1 = fma(a1, m, k); a2 = fma(a2, m, k); a3 = fma(a3, m, k);
+        a4 = fma(a4, m, k); a5 = fma(a5, m, k); a6 = fma(a6, m, k); a7 = fma(a7, m, k);
+        b0 = fma(b0, m, k); b1 = fma(b1, m, k); b2 = fma(b2, m, k); b3 = fma(b3, m, k);
+        b4 = fma(b4, m, k); b5 = fma(b5, m, k); b6 = fma(b6, m, k); b7 = fma(b7, m, k);
+    }
+    f16vec2 r = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7))
+              + ((b0 + b1) + (b2 + b3)) + ((b4 + b5) + (b6 + b7));
+    if (gl_LocalInvocationID.x == 0u) {
+        SINK[gl_WorkGroupID.x] = float(r.x) + float(r.y);
+    }
+}

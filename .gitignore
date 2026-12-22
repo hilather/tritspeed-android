@@ -5,6 +5,7 @@
 .zig-cache/
 zig-out/
 engine/vulkan_m1/shaders/spv/
+engine/vulkan_m1/shaders/spv_mb/
 engine/vulkan_m1/hmx/gen/
 **/libhmx_prefill_skel*.so
 app/src/main/jniLibs/

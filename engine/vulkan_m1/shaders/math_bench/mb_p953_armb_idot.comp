@@ -1,0 +1,136 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#include "../common.glsl"
+
+// Arm B (INT8 mixed-signedness dotPacked4x8AccSatEXT + 1-DP4A SWAR +-17 fix) for 5-bit P953 body!
+// - Same 4r/WG (16 lanes/row, uvec4 W_A + uint W_B, g=256 fp16 scale) as 5b_u4_4r_alu.
+// - Packs 4 biased unsigned 5-bit codes u = v + 16 in [1, 31] into 4 bytes of a uint32.
+// - Runs mixed dotPacked4x8AccSatEXT(u_bytes, x_i8, acc) + branchless 1-DP4A SWAR +-17 fix:
+//     m31 = ((u + 0x01010101u) >> 5u) & 0x01010101u   (1 where u == 31 -> +15 becomes +17)
+//     m01 = ((0x21212121u - u) >> 5u) & 0x01010101u   (1 where u ==  1 -> -15 becomes -17)
+//     corr = int(((m31 << 1u) + 0x80808080u - (m01 << 1u)) ^ 0x80808080u)  (exact s8 {-2,0,+2}x4)
+//     acc = dotPacked4x8AccSatEXT(corr, x_i8, acc)
+// - Subtracts 16 * XSUM[tok, g] ONCE per 256-weight group, multiplies by w_scale * x_scale into FP32!
+// - Compile with -DM_TILE=1, 2, 4. Dispatch: ((N + 3) / 4, M / M_TILE, 1).
+#ifndef M_TILE
+#define M_TILE 1
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XQBuf  { int XQ4[]; };
+layout(set = 0, binding = 1) readonly buffer ScBuf  { float XSC[]; }; // [M, K/256]
+layout(set = 0, binding = 2) readonly buffer SumBuf { int XSUM[]; };  // [M, K/256] sum of 256 x_i8
+layout(set = 0, binding = 3) readonly buffer WABuf  { uvec4 W_A[]; };
+layout(set = 0, binding = 4) readonly buffer WBBuf  { uint  W_B[]; };
+layout(set = 0, binding = 5) writeonly buffer YBuf  { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint m_tok;
+    uint _pad;
+} pc;
+
+uint p953_row_bytes(uint k) {
+    return ((k >> 1u) + (k >> 3u) + (k >> 7u) + 15u) & ~15u;
+}
+
+// Given 4 unsigned biased codes u in [1, 31] packed in 4 bytes, dot with x_i8 and apply exact +-17 fix!
+int dot4_p953_i8(uint u_bytes, int x_i8, int acc) {
+    acc = dotPacked4x8AccSatEXT(u_bytes, x_i8, acc);
+    uint m31 = ((u_bytes + 0x01010101u) >> 5u) & 0x01010101u;
+    uint m01 = ((0x21212121u - u_bytes) >> 5u) & 0x01010101u;
+    int corr = int((((m31 << 1u) + 0x80808080u) - (m01 << 1u)) ^ 0x80808080u);
+    return dotPacked4x8AccSatEXT(corr, x_i8, acc);
+}
+
+// Extract 4 biased 5-bit codes (c0, c1, c2, c3) into 4 bytes of a uint32.
+uint pack4_u5(uint c0, uint c1, uint c2, uint c3) {
+    return ((c0 & 31u) | ((c1 & 31u) << 8u) | ((c2 & 31u) << 16u) | ((c3 & 31u) << 24u)) ^ 0x10101010u;
+}
+
+int xor_reduce8_i32(int v) {
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint hw = t >> 5u;
+    uint lane = t & 31u;
+    uint half_r = lane >> 4u;
+    uint lane16 = lane & 15u;   // lanes 0..7 = group g0, lanes 8..15 = group g1 (each 8 lanes = 256 weights!)
+    uint sub8 = lane16 & 7u;
+    uint row = gl_WorkGroupID.x * 4u + hw * 2u + half_r;
+    uint tok0 = gl_WorkGroupID.y * uint(M_TILE);
+    if (row >= pc.n || tok0 >= pc.m_tok) return;
+
+    uint rb = p953_row_bytes(pc.k);
+    uint wa_row = (row * rb) >> 4u;
+    uint wb_row = (row * rb + (pc.k >> 1u)) >> 2u;
+    uint sc_row = (row * rb + (pc.k >> 1u) + (pc.k >> 3u)) >> 2u;
+    uint k4 = pc.k >> 2u;
+    uint ng = pc.k >> 8u;
+
+    float acc[M_TILE];
+    for (uint mt = 0u; mt < M_TILE; ++mt) acc[mt] = 0.0;
+
+    uint n_steps = pc.k >> 9u; // 512 weights per step = 2 scale groups of 256
+    for (uint st = 0u; st < n_steps; ++st) {
+        uint ci = (st << 4u) + lane16;
+        uint g = (st << 1u) + (lane16 >> 3u);
+        uint sc_pair = W_B[sc_row + (g >> 1u)];
+        vec2 sc2 = unpackHalf2x16(sc_pair);
+        float wsc = ((g & 1u) == 0u) ? sc2.x : sc2.y;
+
+        uvec4 wa = W_A[wa_row + ci];
+        uint wb = W_B[wb_row + ci];
+        uint hi10 = ((wa.x >> 30u) & 3u)
+                  | (((wa.y >> 30u) & 3u) << 2u)
+                  | (((wa.z >> 30u) & 3u) << 4u)
+                  | (((wa.w >> 30u) & 3u) << 6u)
+                  | (((wb   >> 30u) & 3u) << 8u);
+
+        // Unpack 32 weights into 8 uint32 words of 4 biased bytes u in [1, 31]
+        // wa.x: w0..w5, wa.y: w6..w11, wa.z: w12..w17, wa.w: w18..w23, wb: w24..w29, hi10: w30..w31
+        uint u0 = pack4_u5(wa.x,       wa.x >> 5u,  wa.x >> 10u, wa.x >> 15u);
+        uint u1 = pack4_u5(wa.x >> 20u, wa.x >> 25u, wa.y,        wa.y >> 5u);
+        uint u2 = pack4_u5(wa.y >> 10u, wa.y >> 15u, wa.y >> 20u, wa.y >> 25u);
+        uint u3 = pack4_u5(wa.z,       wa.z >> 5u,  wa.z >> 10u, wa.z >> 15u);
+        uint u4 = pack4_u5(wa.z >> 20u, wa.z >> 25u, wa.w,        wa.w >> 5u);
+        uint u5 = pack4_u5(wa.w >> 10u, wa.w >> 15u, wa.w >> 20u, wa.w >> 25u);
+        uint u6 = pack4_u5(wb,         wb >> 5u,    wb >> 10u,   wb >> 15u);
+        uint u7 = pack4_u5(wb >> 20u,  wb >> 25u,   hi10,        hi10 >> 5u);
+
+        uint xbase = ci << 3u; // 8 int32 = 32 int8 weights
+        for (uint mt = 0u; mt < M_TILE; ++mt) {
+            uint tb = (tok0 + mt) * k4 + xbase;
+            int s = 0;
+            s = dot4_p953_i8(u0, XQ4[tb + 0u], s);
+            s = dot4_p953_i8(u1, XQ4[tb + 1u], s);
+            s = dot4_p953_i8(u2, XQ4[tb + 2u], s);
+            s = dot4_p953_i8(u3, XQ4[tb + 3u], s);
+            s = dot4_p953_i8(u4, XQ4[tb + 4u], s);
+            s = dot4_p953_i8(u5, XQ4[tb + 5u], s);
+            s = dot4_p953_i8(u6, XQ4[tb + 6u], s);
+            s = dot4_p953_i8(u7, XQ4[tb + 7u], s);
+            // Reduce across the 8 lanes covering this 256-weight scale group!
+            s = xor_reduce8_i32(s);
+            if (sub8 == 0u) {
+                uint gi = (tok0 + mt) * ng + g;
+                acc[mt] = fma(float(s - 16 * XSUM[gi]), wsc * XSC[gi], acc[mt]);
+            }
+        }
+    }
+
+    // Combine the two 8-lane groups (lane16 == 0 and lane16 == 8)
+    for (uint mt = 0u; mt < M_TILE; ++mt) {
+        float v = acc[mt] + subgroupShuffleXor(acc[mt], 8u);
+        if (lane16 == 0u) {
+            Y[(tok0 + mt) * pc.n + row] = to_bf16(v);
+        }
+    }
+}

@@ -1,0 +1,40 @@
+#version 450
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Step 0 Read Roofline: pure streaming uvec4 loads, sum into one word, write one word per WG.
+// Dispatch: (n_wg, 1, 1) with 256 threads/WG.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer InBuf { uvec4 SRC[]; };
+layout(set = 0, binding = 1) writeonly buffer OutBuf { uint SINK[]; };
+
+layout(push_constant) uniform PC {
+    uint n_vec4;  // total uvec4 elements to stream
+    uint stride;  // grid stride = gl_NumWorkGroups.x * 256
+} pc;
+
+void main() {
+    uint gid = gl_GlobalInvocationID.x;
+    uint st = pc.stride;
+    uvec4 acc0 = uvec4(0u);
+    uvec4 acc1 = uvec4(0u);
+    uvec4 acc2 = uvec4(0u);
+    uvec4 acc3 = uvec4(0u);
+    uint i = gid;
+    uint st4 = st * 4u;
+    for (; i + st * 3u < pc.n_vec4; i += st4) {
+        acc0 ^= SRC[i];
+        acc1 ^= SRC[i + st];
+        acc2 ^= SRC[i + st * 2u];
+        acc3 ^= SRC[i + st * 3u];
+    }
+    for (; i < pc.n_vec4; i += st) {
+        acc0 ^= SRC[i];
+    }
+    uvec4 acc = (acc0 ^ acc1) ^ (acc2 ^ acc3);
+    uint v = (acc.x ^ acc.y) ^ (acc.z ^ acc.w);
+    v = subgroupAdd(v);
+    if (gl_LocalInvocationID.x == 0u) {
+        SINK[gl_WorkGroupID.x] = v;
+    }
+}

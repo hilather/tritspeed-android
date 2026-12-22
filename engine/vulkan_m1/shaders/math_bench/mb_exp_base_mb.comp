@@ -1,0 +1,158 @@
+#version 450
+#include "../common.glsl"
+
+// Production baseline for 1-plane / 2-plane PTQ experts at M=4 and M=64 (exact moe_ptq_*_mb BM=4 math).
+// mode=0: plain GEMV (2 rows per 32-lane half-wave = 4 rows/WG, dispatch ((N+3)/4, M/4, 1))
+// mode=1: fused gate_up + SiLU (1 gate + 1 up per 32-lane half-wave = 2 cols/WG, dispatch ((N+1)/2, M/4, 1))
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { float Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint planes;
+    uint mode;
+    uint m_tok;
+} pc;
+
+struct LaneMap { uint word; uint emask; uint mpk; };
+
+LaneMap lane_map(uint L) {
+    LaneMap m;
+    const uint pow3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    uint byte0, n0, n2;
+    if (L < 20u) { byte0 = 4u * (L & 3u); n0 = L >> 2u; n2 = n0; }
+    else if (L < 30u) { uint j = L - 20u; byte0 = 16u + 4u * (j & 1u); n0 = j >> 1u; n2 = n0; }
+    else { uint j = L - 30u; byte0 = 24u; n0 = 2u * j; n2 = n0 + 1u; }
+    m.word = byte0 >> 2u;
+    if (L < 30u) { m.emask = 0x00FF00FFu; m.mpk = pow3[n0]; }
+    else         { m.emask = 0x000000FFu; m.mpk = pow3[n0] | (pow3[n2] << 16u); }
+    return m;
+}
+
+vec4 lane_trits_swar(uint wv, LaneMap m) {
+    uint pe = ((wv & m.emask) * m.mpk) & 0x00FF00FFu;
+    uint po = (((wv >> 8u) & m.emask) * m.mpk) & 0x00FF00FFu;
+    uint e = (pe + (pe << 1u)) >> 8u;
+    uint o = (po + (po << 1u)) >> 8u;
+    return vec4(float(e & 3u), float(o & 3u), float(e >> 16u), float(o >> 16u));
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t & 31u;
+    uint hw = t >> 5u;
+    uint tok0 = gl_WorkGroupID.y * 4u;
+    if (tok0 >= pc.m_tok) return;
+
+    uint nb = pc.k >> 7u;
+    uint bw = 7u * pc.planes;
+    uint rw = nb * bw;
+    uint k4 = pc.k >> 2u;
+    uint xb0 = tok0 * k4, xb1 = (tok0 + 1u) * k4, xb2 = (tok0 + 2u) * k4, xb3 = (tok0 + 3u) * k4;
+    LaneMap m = lane_map(lane);
+
+    if (pc.mode == 0u) {
+        uint c0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+        if (c0 >= pc.n) return;
+        uint c1 = min(c0 + 1u, pc.n - 1u);
+        uint r0 = c0 * rw, r1 = c1 * rw;
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0);
+        for (uint blk = 0u; blk < nb; ++blk) {
+            uint xo = blk * 32u + lane;
+            vec4 x0 = X4[xb0 + xo]; float s0 = (x0.x + x0.y) + (x0.z + x0.w);
+            vec4 x1 = X4[xb1 + xo]; float s1 = (x1.x + x1.y) + (x1.z + x1.w);
+            vec4 x2 = X4[xb2 + xo]; float s2 = (x2.x + x2.y) + (x2.z + x2.w);
+            vec4 x3 = X4[xb3 + xo]; float s3 = (x3.x + x3.y) + (x3.z + x3.w);
+            uint bo = blk * bw;
+            if (pc.planes == 2u) {
+                {
+                    float d0 = unpackHalf2x16(W[r0 + bo + 6u] >> 16u).x;
+                    float d1 = unpackHalf2x16(W[r0 + bo + 13u] >> 16u).x;
+                    vec4 w = fma(lane_trits_swar(W[r0 + bo + m.word], m), vec4(d0), lane_trits_swar(W[r0 + bo + 7u + m.word], m) * d1);
+                    float ds = d0 + d1;
+                    a0 += vec4(fma(-s0, ds, dot(w, x0)), fma(-s1, ds, dot(w, x1)), fma(-s2, ds, dot(w, x2)), fma(-s3, ds, dot(w, x3)));
+                }
+                {
+                    float d0 = unpackHalf2x16(W[r1 + bo + 6u] >> 16u).x;
+                    float d1 = unpackHalf2x16(W[r1 + bo + 13u] >> 16u).x;
+                    vec4 w = fma(lane_trits_swar(W[r1 + bo + m.word], m), vec4(d0), lane_trits_swar(W[r1 + bo + 7u + m.word], m) * d1);
+                    float ds = d0 + d1;
+                    a1 += vec4(fma(-s0, ds, dot(w, x0)), fma(-s1, ds, dot(w, x1)), fma(-s2, ds, dot(w, x2)), fma(-s3, ds, dot(w, x3)));
+                }
+            } else {
+                {
+                    float d = unpackHalf2x16(W[r0 + bo + 6u] >> 16u).x;
+                    vec4 tv = lane_trits_swar(W[r0 + bo + m.word], m);
+                    a0 = fma(vec4(dot(tv, x0) - s0, dot(tv, x1) - s1, dot(tv, x2) - s2, dot(tv, x3) - s3), vec4(d), a0);
+                }
+                {
+                    float d = unpackHalf2x16(W[r1 + bo + 6u] >> 16u).x;
+                    vec4 tv = lane_trits_swar(W[r1 + bo + m.word], m);
+                    a1 = fma(vec4(dot(tv, x0) - s0, dot(tv, x1) - s1, dot(tv, x2) - s2, dot(tv, x3) - s3), vec4(d), a1);
+                }
+            }
+        }
+        a0.x = xor_reduce32(a0.x); a0.y = xor_reduce32(a0.y); a0.z = xor_reduce32(a0.z); a0.w = xor_reduce32(a0.w);
+        a1.x = xor_reduce32(a1.x); a1.y = xor_reduce32(a1.y); a1.z = xor_reduce32(a1.z); a1.w = xor_reduce32(a1.w);
+        if (lane == 0u) {
+            Y[(tok0 + 0u) * pc.n + c0] = a0.x; Y[(tok0 + 1u) * pc.n + c0] = a0.y;
+            Y[(tok0 + 2u) * pc.n + c0] = a0.z; Y[(tok0 + 3u) * pc.n + c0] = a0.w;
+            if (c0 + 1u < pc.n) {
+                Y[(tok0 + 0u) * pc.n + c1] = a1.x; Y[(tok0 + 1u) * pc.n + c1] = a1.y;
+                Y[(tok0 + 2u) * pc.n + c1] = a1.z; Y[(tok0 + 3u) * pc.n + c1] = a1.w;
+            }
+        }
+    } else {
+        uint col = gl_WorkGroupID.x * 2u + hw;
+        if (col >= pc.n) return;
+        uint rg = col * rw, ru = (pc.n + col) * rw;
+        vec4 g = vec4(0.0), u = vec4(0.0);
+        for (uint blk = 0u; blk < nb; ++blk) {
+            uint xo = blk * 32u + lane;
+            vec4 x0 = X4[xb0 + xo]; float s0 = (x0.x + x0.y) + (x0.z + x0.w);
+            vec4 x1 = X4[xb1 + xo]; float s1 = (x1.x + x1.y) + (x1.z + x1.w);
+            vec4 x2 = X4[xb2 + xo]; float s2 = (x2.x + x2.y) + (x2.z + x2.w);
+            vec4 x3 = X4[xb3 + xo]; float s3 = (x3.x + x3.y) + (x3.z + x3.w);
+            uint bo = blk * bw;
+            if (pc.planes == 2u) {
+                {
+                    float d0 = unpackHalf2x16(W[rg + bo + 6u] >> 16u).x;
+                    float d1 = unpackHalf2x16(W[rg + bo + 13u] >> 16u).x;
+                    vec4 w = fma(lane_trits_swar(W[rg + bo + m.word], m), vec4(d0), lane_trits_swar(W[rg + bo + 7u + m.word], m) * d1);
+                    float ds = d0 + d1;
+                    g += vec4(fma(-s0, ds, dot(w, x0)), fma(-s1, ds, dot(w, x1)), fma(-s2, ds, dot(w, x2)), fma(-s3, ds, dot(w, x3)));
+                }
+                {
+                    float d0 = unpackHalf2x16(W[ru + bo + 6u] >> 16u).x;
+                    float d1 = unpackHalf2x16(W[ru + bo + 13u] >> 16u).x;
+                    vec4 w = fma(lane_trits_swar(W[ru + bo + m.word], m), vec4(d0), lane_trits_swar(W[ru + bo + 7u + m.word], m) * d1);
+                    float ds = d0 + d1;
+                    u += vec4(fma(-s0, ds, dot(w, x0)), fma(-s1, ds, dot(w, x1)), fma(-s2, ds, dot(w, x2)), fma(-s3, ds, dot(w, x3)));
+                }
+            } else {
+                {
+                    float d = unpackHalf2x16(W[rg + bo + 6u] >> 16u).x;
+                    vec4 tv = lane_trits_swar(W[rg + bo + m.word], m);
+                    g = fma(vec4(dot(tv, x0) - s0, dot(tv, x1) - s1, dot(tv, x2) - s2, dot(tv, x3) - s3), vec4(d), g);
+                }
+                {
+                    float d = unpackHalf2x16(W[ru + bo + 6u] >> 16u).x;
+                    vec4 tv = lane_trits_swar(W[ru + bo + m.word], m);
+                    u = fma(vec4(dot(tv, x0) - s0, dot(tv, x1) - s1, dot(tv, x2) - s2, dot(tv, x3) - s3), vec4(d), u);
+                }
+            }
+        }
+        g.x = xor_reduce32(g.x); g.y = xor_reduce32(g.y); g.z = xor_reduce32(g.z); g.w = xor_reduce32(g.w);
+        u.x = xor_reduce32(u.x); u.y = xor_reduce32(u.y); u.z = xor_reduce32(u.z); u.w = xor_reduce32(u.w);
+        if (lane == 0u) {
+            Y[(tok0 + 0u) * pc.n + col] = tf_silu(g.x) * u.x;
+            Y[(tok0 + 1u) * pc.n + col] = tf_silu(g.y) * u.y;
+            Y[(tok0 + 2u) * pc.n + col] = tf_silu(g.z) * u.z;
+            Y[(tok0 + 3u) * pc.n + col] = tf_silu(g.w) * u.w;
+        }
+    }
+}

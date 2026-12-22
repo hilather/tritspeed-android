@@ -768,6 +768,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     }.call;
 
     publishStats(0, 0, 0, prefill_toks, prefill_ms, 0, 0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..0], eng.ec.perm_pinned_count, eng.ec.slots);
+    eng.kprofDump("prefill");
 
     if (eng.has_mtp) {
         const spec_m_cfg: u32 = blk_sm: {
@@ -1180,4 +1181,5 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
     eng.printCacheAuditSummary();
+    eng.kprofDump("decode");
 }

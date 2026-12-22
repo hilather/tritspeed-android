@@ -1,0 +1,166 @@
+#version 450
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "../common.glsl"
+
+// Arm A (exact format, no repack): FP16 packed arithmetic for 1P/2P PTQ expert trits (5 trits/byte).
+// - Uses the 0x64006400 mantissa OR trick (no int->float convert):
+//     we = unpackFloat2x16(te | 0x64006400u) - f16vec2(1025.0hf) -> exact {-1, 0, +1}
+// - 4 lanes per 128-weight block -> 32 weights per lane -> accumulate 32 weights in f16vec2,
+//   then promote to fp32 with scale d every 32 weights! Only 2 XOR shuffles (xor_reduce4).
+// - 64 threads/WG = 16 output rows/WG (plain) or 16 gate+up cols/WG (fused).
+// - Compile with -DM_TILE=1, 2, 4 (or 8 for M=64).
+// Dispatch: ((N + 15) / 16, M / M_TILE, 1).
+#ifndef M_TILE
+#define M_TILE 1
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { f16vec4 XH4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { float Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint planes;
+    uint mode;   // 0=plain, 1=gate_up_silu
+    uint m_tok;
+} pc;
+
+// Iterative base-3 trit decode directly to two f16vec2 {-1, 0, +1} (even=(w0,w2), odd=(w1,w3)).
+void step_trit_f16(inout uint e, inout uint o, out f16vec2 we, out f16vec2 wo) {
+    uint e3 = e + (e << 1u);
+    uint o3 = o + (o << 1u);
+    uint te = (e3 >> 8u) & 0x00030003u;
+    uint to = (o3 >> 8u) & 0x00030003u;
+    e = e3 & 0x00FF00FFu;
+    o = o3 & 0x00FF00FFu;
+    we = unpackFloat2x16(te | 0x64006400u) - f16vec2(float16_t(1025.0));
+    wo = unpackFloat2x16(to | 0x64006400u) - f16vec2(float16_t(1025.0));
+}
+
+// One-shot tail trit decode for lane4 in {0..3} (same layout as PR 45's 4-lane mapping):
+//   lane4=0..3 own 8 vec4 groups each:
+//     groups 0..4: word (0..3)[n=0..4] -> indices 0..19 (word lane4, 5 steps -> x[lane4 + 4*n])
+//     group  5:    word 4+(lane4&1)[n=0 or 2] -> indices 20..23 / 24..25
+//     group  6:    word 4+(lane4&1)[n=1 or 3] -> indices 22..23 / 26..27
+//     group  7:    (lane4<2) word 4+(lane4&1)[n=4] -> indices 28..29;
+//                  (lane4>=2) word 6 tail bytes -> indices 30..31!
+void decode_tail_f16(uint w_c, uint lane4, out f16vec2 we, out f16vec2 wo) {
+    uint emask = (lane4 < 2u) ? 0x00FF00FFu : 0x000000FFu;
+    uint mpk = (lane4 < 2u) ? 81u : ((lane4 == 2u) ? 0x00030001u : 0x001B0009u);
+    uint pe = ((w_c & emask) * mpk) & 0x00FF00FFu;
+    uint po = (((w_c >> 8u) & emask) * mpk) & 0x00FF00FFu;
+    uint te = ((pe + (pe << 1u)) >> 8u) & 0x00030003u;
+    uint to = ((po + (po << 1u)) >> 8u) & 0x00030003u;
+    we = unpackFloat2x16(te | 0x64006400u) - f16vec2(float16_t(1025.0));
+    wo = unpackFloat2x16(to | 0x64006400u) - f16vec2(float16_t(1025.0));
+}
+
+float xor_reduce4(float v) {
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+#define FMA_PAIR(WE, WO, X4V, ACC) \
+    ACC = fma(WE, X4V.xz, ACC);    \
+    ACC = fma(WO, X4V.yw, ACC);
+
+void dot_row_plane(
+    uint b, uint lane4, uint m0,
+    f16vec4 x[M_TILE][8],
+    inout float acc[M_TILE]
+) {
+    uint w_a = W[b + lane4];
+    uint w_b = W[b + 4u + (lane4 & 1u)];
+    uint w_6 = W[b + 6u];
+    float d = unpackHalf2x16(w_6 >> 16u).x;
+    uint w_c = (lane4 < 2u) ? w_b : w_6;
+
+    uint ea = w_a & 0x00FF00FFu;
+    uint oa = (w_a >> 8u) & 0x00FF00FFu;
+    uint eb = ((w_b & 0x00FF00FFu) * m0) & 0x00FF00FFu;
+    uint ob = (((w_b >> 8u) & 0x00FF00FFu) * m0) & 0x00FF00FFu;
+
+    f16vec2 h[M_TILE];
+    for (uint mt = 0u; mt < M_TILE; ++mt) h[mt] = f16vec2(float16_t(0.0));
+
+    f16vec2 we, wo;
+    step_trit_f16(ea, oa, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][0], h[mt]) }
+    step_trit_f16(ea, oa, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][1], h[mt]) }
+    step_trit_f16(ea, oa, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][2], h[mt]) }
+    step_trit_f16(ea, oa, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][3], h[mt]) }
+    step_trit_f16(ea, oa, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][4], h[mt]) }
+    step_trit_f16(eb, ob, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][5], h[mt]) }
+    eb = (eb + (eb << 1u)) & 0x00FF00FFu;
+    ob = (ob + (ob << 1u)) & 0x00FF00FFu;
+    step_trit_f16(eb, ob, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][6], h[mt]) }
+    decode_tail_f16(w_c, lane4, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][7], h[mt]) }
+
+    // Promote accumulated 32-weight f16vec2 sum to FP32 with block scale d
+    for (uint mt = 0u; mt < M_TILE; ++mt) {
+        acc[mt] = fma(float(h[mt].x) + float(h[mt].y), d, acc[mt]);
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane4 = t & 3u;
+    uint col = gl_WorkGroupID.x * 16u + (t >> 2u);
+    uint tok0 = gl_WorkGroupID.y * uint(M_TILE);
+    if (col >= pc.n || tok0 >= pc.m_tok) return;
+
+    uint nb = pc.k >> 7u;
+    uint bw = 7u * pc.planes;
+    uint rw = nb * bw;
+    uint k4 = pc.k >> 2u;
+    // lane4 -> x-index map for the 8 vec4 groups in a 128-weight block (matches PR 45's exact 4-lane mapping):
+    //   0..4: lane4 + 0, 4, 8, 12, 16
+    //   5:    20 + lane4 (l=0:20[w4,n=0], l=1:21[w5,n=0], l=2:22[w4,n=1], l=3:23[w5,n=1])
+    //   6:    24 + lane4 (l=0:24[w4,n=2], l=1:25[w5,n=2], l=2:26[w4,n=3], l=3:27[w5,n=3])
+    //   7:    28 + lane4 (l=0:28[w4,n=4], l=1:29[w5,n=4], l=2:30[w6,n=0..1], l=3:31[w6,n=2..3])
+    uint m0 = (lane4 < 2u) ? 1u : 3u;
+
+    float g_acc[M_TILE];
+    float u_acc[M_TILE];
+    for (uint mt = 0u; mt < M_TILE; ++mt) { g_acc[mt] = 0.0; u_acc[mt] = 0.0; }
+
+    uint rg = col * rw;
+    uint ru = (pc.n + col) * rw;
+
+    for (uint blk = 0u; blk < nb; ++blk) {
+        uint xbase = blk * 32u + lane4;
+        f16vec4 x[M_TILE][8];
+        for (uint mt = 0u; mt < M_TILE; ++mt) {
+            uint tb = (tok0 + mt) * k4 + xbase;
+            x[mt][0] = XH4[tb +  0u];
+            x[mt][1] = XH4[tb +  4u];
+            x[mt][2] = XH4[tb +  8u];
+            x[mt][3] = XH4[tb + 12u];
+            x[mt][4] = XH4[tb + 16u];
+            x[mt][5] = XH4[tb + 20u];
+            x[mt][6] = XH4[tb + 24u];
+            x[mt][7] = XH4[tb + 28u];
+        }
+        uint bo = blk * bw;
+        for (uint p = 0u; p < pc.planes; ++p) {
+            dot_row_plane(rg + bo + 7u * p, lane4, m0, x, g_acc);
+            if (pc.mode != 0u) {
+                dot_row_plane(ru + bo + 7u * p, lane4, m0, x, u_acc);
+            }
+        }
+    }
+
+    for (uint mt = 0u; mt < M_TILE; ++mt) {
+        g_acc[mt] = xor_reduce4(g_acc[mt]);
+        if (pc.mode != 0u) u_acc[mt] = xor_reduce4(u_acc[mt]);
+    }
+    if (lane4 == 0u) {
+        for (uint mt = 0u; mt < M_TILE; ++mt) {
+            Y[(tok0 + mt) * pc.n + col] = (pc.mode == 0u) ? g_acc[mt] : (tf_silu(g_acc[mt]) * u_acc[mt]);
+        }
+    }
+}

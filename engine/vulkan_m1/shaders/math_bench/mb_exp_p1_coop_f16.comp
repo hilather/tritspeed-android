@@ -1,0 +1,190 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_16bit_storage : require
+#include "../common.glsl"
+
+// P1 (Phone top priority, near-exact, M = 16 / 64 / 256):
+//   VK_KHR_cooperative_matrix f16x16->f16 (M64 x N{16,32} x K16) for 1P/2P PTQ experts!
+//   - Unpacks each 128-trit weight tile ONCE into float16_t SLM via the 0x64006400 magic-number decode
+//     (zero int->float conversion).
+//   - Runs 8 x K=16 coopMatMulAdds inside each K=128 scale block (f16 acc safely fits |sum| <= 128*|x|),
+//     then widens to FP32 and accumulates into shAcc with the block's fp16 scale d.
+//   - Handles M < 64 (e.g. M=16) safely by clamping token reads and guarding output stores.
+// Compile with:
+//   plain (down 2048x512):      -DN_TILE=32 -DFUSED_GU=0  (22 KB SLM, dispatch ((N+31)/32, (M+63)/64, 1))
+//   gate_up (2x512 x 2048):     -DN_TILE=16 -DFUSED_GU=1  (16 KB SLM, dispatch ((N+15)/16, (M+63)/64, 1))
+#ifndef N_TILE
+#define N_TILE 32
+#endif
+#ifndef FUSED_GU
+#define FUSED_GU 0
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 XH8[]; }; // [M, K/8] packed fp16
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { float Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint planes;
+    uint mode;
+    uint m_tok;
+} pc;
+
+shared uvec4     shA[64 * 2];         // 2 KB (stride = 2 uvec4s = 16 fp16s)
+shared uint      shB[N_TILE * 64];    // 8 KB (N=32) or 4 KB (N=16), 64 uints = 128 fp16s/row
+shared float     shD[N_TILE];
+shared float16_t shC[64 * N_TILE];    // 4 KB (N=32) or 2 KB (N=16)
+shared float     shAcc[64 * N_TILE];  // 8 KB (N=32) or 4 KB (N=16)
+#if FUSED_GU
+shared float     shAccU[64 * N_TILE]; // +4 KB -> 16 KB total
+#endif
+
+// Iterative base-3 step -> 2 packed uints of 2 exact fp16 weights each ((w0,w1) and (w2,w3)) via 0x64006400.
+void step_f16x4(inout uint e, inout uint o, out uint u01, out uint u23) {
+    uint e3 = e + (e << 1u);
+    uint o3 = o + (o << 1u);
+    uint te = (e3 >> 8u) & 0x00030003u;
+    uint to = (o3 >> 8u) & 0x00030003u;
+    e = e3 & 0x00FF00FFu;
+    o = o3 & 0x00FF00FFu;
+    uint p01 = (te & 0xFFFFu) | (to << 16u);
+    uint p23 = (te >> 16u) | (to & 0xFFFF0000u);
+    f16vec2 w01 = unpackFloat2x16(p01 | 0x64006400u) - f16vec2(float16_t(1025.0));
+    f16vec2 w23 = unpackFloat2x16(p23 | 0x64006400u) - f16vec2(float16_t(1025.0));
+    u01 = packFloat2x16(w01);
+    u23 = packFloat2x16(w23);
+}
+
+void store_f16x4(uint dst0, uint idx4, uint u01, uint u23) {
+    shB[dst0 + idx4 * 2u + 0u] = u01;
+    shB[dst0 + idx4 * 2u + 1u] = u23;
+}
+
+void decode_plane_to_shB_f16(uint b, uint rloc, uint half_id) {
+    uint dst0 = rloc * 64u;
+    uint u01, u23;
+    if (half_id == 0u) {
+        for (uint wd = 0u; wd < 4u; ++wd) {
+            uint wv = W[b + wd];
+            uint e = wv & 0x00FF00FFu;
+            uint o = (wv >> 8u) & 0x00FF00FFu;
+            step_f16x4(e, o, u01, u23); store_f16x4(dst0,  0u + wd, u01, u23);
+            step_f16x4(e, o, u01, u23); store_f16x4(dst0,  4u + wd, u01, u23);
+            step_f16x4(e, o, u01, u23); store_f16x4(dst0,  8u + wd, u01, u23);
+            step_f16x4(e, o, u01, u23); store_f16x4(dst0, 12u + wd, u01, u23);
+            step_f16x4(e, o, u01, u23); store_f16x4(dst0, 16u + wd, u01, u23);
+        }
+    } else {
+        for (uint wd = 0u; wd < 2u; ++wd) {
+            uint wv = W[b + 4u + wd];
+            uint e = wv & 0x00FF00FFu;
+            uint o = (wv >> 8u) & 0x00FF00FFu;
+            step_f16x4(e, o, u01, u23); store_f16x4(dst0, 20u + wd, u01, u23);
+            step_f16x4(e, o, u01, u23); store_f16x4(dst0, 22u + wd, u01, u23);
+            step_f16x4(e, o, u01, u23); store_f16x4(dst0, 24u + wd, u01, u23);
+            step_f16x4(e, o, u01, u23); store_f16x4(dst0, 26u + wd, u01, u23);
+            step_f16x4(e, o, u01, u23); store_f16x4(dst0, 28u + wd, u01, u23);
+        }
+        uint w6 = W[b + 6u];
+        shD[rloc] = unpackHalf2x16(w6 >> 16u).x;
+        uint e6 = w6 & 0xFFu;
+        uint o6 = (w6 >> 8u) & 0xFFu;
+        e6 |= (((e6 + (e6 << 1u)) & 0xFFu) << 16u);
+        o6 |= (((o6 + (o6 << 1u)) & 0xFFu) << 16u);
+        step_f16x4(e6, o6, u01, u23); store_f16x4(dst0, 30u, u01, u23);
+        e6 = (e6 + (e6 << 1u)) & 0x00FF00FFu;
+        o6 = (o6 + (o6 << 1u)) & 0x00FF00FFu;
+        step_f16x4(e6, o6, u01, u23); store_f16x4(dst0, 31u, u01, u23);
+    }
+}
+
+void run_plane_128(uint t, uint row0, uint tok_idx, uint blk, uint rw, uint bo_p, bool to_up) {
+    if (t < uint(N_TILE) * 2u) {
+        uint rloc = t >> 1u;
+        uint rglob = row0 + rloc;
+        if (rglob < pc.n * (FUSED_GU != 0 ? 2u : 1u)) {
+            decode_plane_to_shB_f16(rglob * rw + bo_p, rloc, t & 1u);
+        } else if ((t & 1u) != 0u) {
+            shD[rloc] = 0.0;
+        }
+    }
+    barrier();
+
+    coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator> mC =
+        coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator>(float16_t(0.0));
+    uint k8 = pc.k >> 3u;
+    for (uint sub = 0u; sub < 8u; ++sub) {
+        uint x_u4 = tok_idx * k8 + blk * 16u + sub * 2u;
+        shA[t * 2u + 0u] = XH8[x_u4 + 0u];
+        shA[t * 2u + 1u] = XH8[x_u4 + 1u];
+        barrier();
+        coopmat<float16_t, gl_ScopeSubgroup, 64, 16, gl_MatrixUseA> mA;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, N_TILE, gl_MatrixUseB> mB;
+        coopMatLoad(mA, shA, 0, 2, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB, shB, sub * 8u, 64, gl_CooperativeMatrixLayoutColumnMajor);
+        mC = coopMatMulAdd(mA, mB, mC);
+        barrier();
+    }
+
+    coopMatStore(mC, shC, 0, N_TILE, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    for (uint i = t; i < 64u * uint(N_TILE); i += 64u) {
+        uint rloc = i % uint(N_TILE);
+        float term = float(shC[i]) * shD[rloc];
+#if FUSED_GU
+        if (to_up) shAccU[i] += term;
+        else       shAcc[i]  += term;
+#else
+        shAcc[i] += term;
+#endif
+    }
+    barrier();
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint col0 = gl_WorkGroupID.x * uint(N_TILE);
+    uint tok0 = gl_WorkGroupID.y * 64u;
+    if (col0 >= pc.n || tok0 >= pc.m_tok) return;
+    uint tok_idx = min(tok0 + t, pc.m_tok - 1u);
+
+    uint nb = pc.k >> 7u;
+    uint bw = 7u * pc.planes;
+    uint rw = nb * bw;
+
+    for (uint i = t; i < 64u * uint(N_TILE); i += 64u) {
+        shAcc[i] = 0.0;
+#if FUSED_GU
+        shAccU[i] = 0.0;
+#endif
+    }
+    barrier();
+
+    for (uint blk = 0u; blk < nb; ++blk) {
+        uint bo = blk * bw;
+        for (uint p = 0u; p < pc.planes; ++p) {
+            run_plane_128(t, col0, tok_idx, blk, rw, bo + 7u * p, false);
+#if FUSED_GU
+            run_plane_128(t, pc.n + col0, tok_idx, blk, rw, bo + 7u * p, true);
+#endif
+        }
+    }
+
+    for (uint i = t; i < 64u * uint(N_TILE); i += 64u) {
+        uint m = i / uint(N_TILE);
+        uint rloc = i - m * uint(N_TILE);
+        if (tok0 + m < pc.m_tok && col0 + rloc < pc.n) {
+#if FUSED_GU
+            Y[(tok0 + m) * pc.n + col0 + rloc] = tf_silu(shAcc[i]) * shAccU[i];
+#else
+            Y[(tok0 + m) * pc.n + col0 + rloc] = shAcc[i];
+#endif
+        }
+    }
+}
