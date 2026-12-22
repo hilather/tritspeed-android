@@ -1049,3 +1049,44 @@ test "PrefetchGate pauses after idle_steps_req zero-miss steps and wakes on firs
     g.reset();
     try std.testing.expect(g.shouldPrefetch(2));
 }
+
+test "sinkguard champion (6998 1p+sidecar + 53 2p) fits completely inside 5000 MB cache" {
+    const mb: usize = 1024 * 1024;
+    const w_one: u32 = 737_280; // 688,128 planes + 45,248 sidecar, rounded up to 4096
+    const w_two: u32 = 1_376_256; // two-plane sink, no sidecar
+    const s_stride: usize = 256;
+    const sc_extra: usize = 8; // uvec2 SCINFO per slot
+    const per_one: usize = @as(usize, w_one) + s_stride + 12 + sc_extra;
+    const per_two: usize = @as(usize, w_two) + s_stride + 12 + sc_extra;
+    const n_one: u32 = 6998; // 6870 L0..39 1p+sc + 128 L40 1p
+    const n_two: u32 = 53;
+
+    try std.testing.expect(mostlyOnePlane(n_one, n_two));
+    const max_per_ssbo: u32 = @intCast((@as(usize, 2040) * mb) / w_one);
+    const max_aux: u32 = @intCast((@as(usize, 2040) * mb) / w_two);
+    const split = splitMostlyOnePlane(5000 * mb, per_one, per_two, n_one, n_two);
+    const slots_p2: u32 = @min(split.main, max_per_ssbo * 3);
+    const slots_p1: u32 = @min(split.aux, max_aux);
+
+    // Every single kept expert (6998 one-plane + 53 two-plane) must get its own resident slot!
+    try std.testing.expect(slots_p2 >= n_one);
+    try std.testing.expect(slots_p1 >= n_two);
+
+    const slots: u32 = slots_p2 + slots_p1;
+    const s0: u32 = (slots_p2 + 2) / 3;
+    const s1: u32 = (slots_p2 - s0 + 1) / 2;
+    const p2_w0_end: u32 = s0;
+    const p2_w1_end: u32 = s0 + s1;
+
+    // Verify worst-case slot in every SSBO fits in 29-bit word offset and encodes/decodes cleanly.
+    for ([_]usize{ 0, p2_w0_end - 1, p2_w0_end, p2_w1_end - 1, p2_w1_end, slots_p2 - 1, slots_p2, slots - 1 }) |sl| {
+        const loc = tsSlotLocation(sl, slots, slots_p2, p2_w0_end, p2_w1_end, w_one, w_two);
+        try std.testing.expect(loc.words <= 0x1fff_ffff);
+        const is_two = sl >= slots_p2;
+        const enc = encodeTsSinfo(loc, is_two);
+        const dec = decodeTsSinfo(enc);
+        try std.testing.expectEqual(loc.words, dec.words);
+        try std.testing.expectEqual(loc.buf_id, dec.buf_id);
+        try std.testing.expectEqual(@as(u8, if (is_two) 2 else 1), dec.planes);
+    }
+}
