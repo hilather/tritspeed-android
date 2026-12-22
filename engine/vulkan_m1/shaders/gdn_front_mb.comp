@@ -2,10 +2,10 @@
 #include "common.glsl"
 
 // Batched multi-token (n_tok = 2 * n_units, n_units >= 1) GDN Part 1 (Conv1D + SiLU + L2 norm).
-// Keeps the 3-tap conv history in registers across the entire chunk (loads CONV and CW ONCE,
-// writes final S_{n_tok-1} -> last_bank and S_{n_tok} -> alt_bank ONCE).
-// Bit-exact with running gdn_front_m2.comp n_units times sequentially.
-// Dispatch: (ch / 128, 1, 1) with 128 threads/group.
+// Parallel across token tiles of 8 tokens/WG (grid.y = (n_tok + 7) / 8; also supports grid.y == 1).
+// Only wg.y == 0 touches CONV (loads initial 3 taps before updating last_bank/alt_bank), so CONV access
+// is 100% race-free with zero extra barriers. Uses subgroup xor_reduce32 matching gdn_front_m2.comp bit-for-bit.
+// Dispatch: (ch / 128, (n_tok + 7) / 8, 1) with 128 threads/group.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };        // [n_tok * x_stride]
@@ -23,69 +23,129 @@ layout(push_constant) uniform PC {
     uint tok_off;   // starting token offset in X and FRONT
 } pc;
 
-shared float sh_sq[128];
+shared float sh_sq0[4];
+shared float sh_sq1[4];
 
 void main() {
+    if (pc.n_tok < 2u) return;
     uint tid = gl_LocalInvocationID.x; // 0..127
     uint blk = gl_WorkGroupID.x;       // 0..(ch/128 - 1)
+    uint wg_y = gl_WorkGroupID.y;
+    uint n_wg_y = gl_NumWorkGroups.y;
+
+    uint t_start;
+    uint t_end;
+    if (n_wg_y == 1u) {
+        t_start = 0u;
+        t_end = pc.n_tok;
+    } else {
+        t_start = wg_y * 8u;
+        if (t_start >= pc.n_tok) return;
+        t_end = min(t_start + 8u, pc.n_tok);
+    }
+
     uint ch = pc.keys * 256u + pc.values * 128u;
     uint i = blk * 128u + tid;
-    uint cur_off = pc.cur_bank * (3u * ch);
 
-    uint16_t c0 = CONV[cur_off + i];
-    uint16_t c1 = CONV[cur_off + ch + i];
-    uint16_t c2 = CONV[cur_off + 2u * ch + i];
+    uint16_t c0, c1, c2;
+    uint16_t init_c1 = uint16_t(0u);
+    uint16_t init_c2 = uint16_t(0u);
+    if (wg_y == 0u) {
+        uint cur_off = pc.cur_bank * (3u * ch);
+        c0 = CONV[cur_off + i];
+        c1 = CONV[cur_off + ch + i];
+        c2 = CONV[cur_off + 2u * ch + i];
+        init_c1 = c1;
+        init_c2 = c2;
+    } else {
+        // wg_y >= 1 implies t_start >= 8 >= 3, so all 3 history taps live strictly inside X[].
+        c0 = X[(pc.tok_off + t_start - 3u) * pc.x_stride + i];
+        c1 = X[(pc.tok_off + t_start - 2u) * pc.x_stride + i];
+        c2 = X[(pc.tok_off + t_start - 1u) * pc.x_stride + i];
+    }
 
     float w0 = CW[i * 4u + 0u];
     float w1 = CW[i * 4u + 1u];
     float w2 = CW[i * 4u + 2u];
     float w3 = CW[i * 4u + 3u];
 
-    uint16_t prev0 = c0;
-    uint16_t prev1 = c1;
-    uint16_t prev2 = c2;
-
     bool do_norm = (blk < 2u * pc.keys);
-    float q_sc = (blk < pc.keys) ? (1.0 / sqrt(128.0)) : 1.0;
+    bool is_q = (blk < pc.keys);
+    uint lane = tid & 31u;
+    uint warp = tid >> 5u;
 
-    for (uint t = 0u; t < pc.n_tok; ++t) {
-        uint16_t xt = X[(pc.tok_off + t) * pc.x_stride + i];
-        float sum = w0 * bf(c0) + w1 * bf(c1) + w2 * bf(c2) + w3 * bf(xt);
-        float val = cut(tf_silu(pc.conv_bf16 != 0u ? cut(sum) : sum));
+    for (uint t = t_start; t < t_end; t += 2u) {
+        uint g0 = pc.tok_off + t;
+        uint g1 = g0 + 1u;
+        uint16_t x0 = X[g0 * pc.x_stride + i];
+        uint16_t x1 = X[g1 * pc.x_stride + i];
+
+        float sum0 = w0 * bf(c0) + w1 * bf(c1) + w2 * bf(c2) + w3 * bf(x0);
+        float val0 = cut(tf_silu(pc.conv_bf16 != 0u ? cut(sum0) : sum0));
+
+        float sum1 = w0 * bf(c1) + w1 * bf(c2) + w2 * bf(x0) + w3 * bf(x1);
+        float val1 = cut(tf_silu(pc.conv_bf16 != 0u ? cut(sum1) : sum1));
 
         if (do_norm) {
-            sh_sq[tid] = val * val;
-            barrier();
-            float ss = 0.0;
-            for (uint d = 0u; d < 128u; ++d) {
-                ss += sh_sq[d];
+            float s0 = xor_reduce32(val0 * val0);
+            float s1 = xor_reduce32(val1 * val1);
+            if (lane == 0u) {
+                sh_sq0[warp] = s0;
+                sh_sq1[warp] = s1;
             }
-            float inv = (1.0 / sqrt(ss + 1e-6)) * q_sc;
-            val *= inv;
             barrier();
+            float ss0 = (sh_sq0[0] + sh_sq0[1]) + (sh_sq0[2] + sh_sq0[3]);
+            float ss1 = (sh_sq1[0] + sh_sq1[1]) + (sh_sq1[2] + sh_sq1[3]);
+            float inv0 = 1.0 / sqrt(ss0 + 1e-6);
+            float inv1 = 1.0 / sqrt(ss1 + 1e-6);
+            if (is_q) {
+                float sc = 1.0 / sqrt(128.0);
+                inv0 *= sc;
+                inv1 *= sc;
+            }
+            val0 *= inv0;
+            val1 *= inv1;
+            if (t + 2u < t_end) barrier();
         }
-        FRONT[(pc.tok_off + t) * ch + i] = val;
 
-        prev0 = c0;
-        prev1 = c1;
-        prev2 = c2;
-        c0 = c1;
-        c1 = c2;
-        c2 = xt;
+        FRONT[g0 * ch + i] = val0;
+        FRONT[g1 * ch + i] = val1;
+
+        c0 = c2;
+        c1 = x0;
+        c2 = x1;
     }
 
-    // After n_units = n_tok / 2 steps, last_bank holds S_{n_tok-1} and alt_bank holds S_{n_tok}.
-    uint n_units = pc.n_tok >> 1u;
-    uint last_bank = pc.cur_bank ^ ((n_units - 1u) & 1u);
-    uint alt_bank = 1u - last_bank;
-    uint last_off = last_bank * (3u * ch);
-    uint alt_off = alt_bank * (3u * ch);
+    // Only wg_y == 0 writes the final 2-bank CONV state, after it has already read initial taps.
+    if (wg_y == 0u) {
+        uint n_units = pc.n_tok >> 1u;
+        uint last_bank = pc.cur_bank ^ ((n_units - 1u) & 1u);
+        uint alt_bank = 1u - last_bank;
+        uint last_off = last_bank * (3u * ch);
+        uint alt_off = alt_bank * (3u * ch);
 
-    CONV[last_off + i] = prev0;
-    CONV[last_off + ch + i] = prev1;
-    CONV[last_off + 2u * ch + i] = prev2;
+        uint16_t p0, p1, p2, a0, a1, a2;
+        if (pc.n_tok == 2u) {
+            uint16_t x0 = X[pc.tok_off * pc.x_stride + i];
+            uint16_t x1 = X[(pc.tok_off + 1u) * pc.x_stride + i];
+            p0 = init_c1; p1 = init_c2; p2 = x0;
+            a0 = init_c2; a1 = x0;      a2 = x1;
+        } else {
+            uint end_g = pc.tok_off + pc.n_tok;
+            p0 = X[(end_g - 4u) * pc.x_stride + i];
+            p1 = X[(end_g - 3u) * pc.x_stride + i];
+            p2 = X[(end_g - 2u) * pc.x_stride + i];
+            a0 = p1;
+            a1 = p2;
+            a2 = X[(end_g - 1u) * pc.x_stride + i];
+        }
 
-    CONV[alt_off + i] = c0;
-    CONV[alt_off + ch + i] = c1;
-    CONV[alt_off + 2u * ch + i] = c2;
+        CONV[last_off + i] = p0;
+        CONV[last_off + ch + i] = p1;
+        CONV[last_off + 2u * ch + i] = p2;
+
+        CONV[alt_off + i] = a0;
+        CONV[alt_off + ch + i] = a1;
+        CONV[alt_off + 2u * ch + i] = a2;
+    }
 }

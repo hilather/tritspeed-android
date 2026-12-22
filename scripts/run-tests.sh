@@ -223,6 +223,7 @@ fi
 if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     for tf in \
         engine/vulkan_m1/dry.zig \
+        engine/vulkan_m1/expert_corr.zig \
         engine/vulkan_m1/heretic_edit.zig \
         engine/vulkan_m1/perf_runtime.zig \
         engine/vulkan_m1/ple_decode.zig \

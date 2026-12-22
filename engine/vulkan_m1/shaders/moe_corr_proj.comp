@@ -1,0 +1,93 @@
+#version 450
+#include "common.glsl"
+
+// Per-expert FP16 low-rank sink correction projection: computes tiny `z = x * A_f16^T` in FP32.
+// Only dispatched when TF_VK_EXPERT_CORR=1 AND at least one active expert in the layer union is flagged.
+// Non-flagged experts (UNION[u].w == ~0u) exit immediately on line 1 (0 factor reads).
+//
+// UNION[u] = (cache_slot, tok0_slot_or_~0, tok1_slot_or_~0, corr_slot_or_~0)
+//
+// mode == 0 (Gate/Up pre-SiLU):
+//   X: rotated expert inputs, FP32 [2][k]  (k = d_model)
+//   Dispatch: (rank, n_uniq, 2)  (gl_WorkGroupID.z: 0 = gate, 1 = up)
+//   Output Z[(u * 4 + tok * 2 + proj) * rank + r]
+//
+// mode == 1 (Down post-SiLU):
+//   X: rotated SiLU products, FP32 [2*topk][k]  (k = d_ff)
+//   Dispatch: (rank, n_uniq, 1)
+//   Output Z[(u * 2 + tok) * rank + r]
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { float X[]; };
+layout(set = 0, binding = 1) readonly buffer UnionBuf { uvec4 UNION[]; };
+layout(set = 0, binding = 2) readonly buffer AGateBuf { uint16_t AG[]; };
+layout(set = 0, binding = 3) readonly buffer AUpBuf { uint16_t AU[]; };
+layout(set = 0, binding = 4) readonly buffer ADownBuf { uint16_t AD[]; };
+layout(set = 0, binding = 5) writeonly buffer ZBuf { float Z[]; };
+
+layout(push_constant) uniform PC {
+    uint n_uniq;
+    uint topk;
+    uint k;      // d_model (mode=0) or d_ff (mode=1)
+    uint rank;   // <= 16
+    uint mode;   // 0 = gate/up, 1 = down
+} pc;
+
+shared float s_acc0[64];
+shared float s_acc1[64];
+
+float load_a(uint proj, uint idx) {
+    if (proj == 0u) return unpackHalf2x16(uint(AG[idx])).x;
+    if (proj == 1u) return unpackHalf2x16(uint(AU[idx])).x;
+    return unpackHalf2x16(uint(AD[idx])).x;
+}
+
+void main() {
+    uint r = gl_WorkGroupID.x;
+    uint u = gl_WorkGroupID.y;
+    uint proj = (pc.mode == 0u) ? gl_WorkGroupID.z : 2u;
+    if (r >= pc.rank || u >= pc.n_uniq) return;
+
+    uvec4 ent = UNION[u];
+    uint cslot = ent.w;
+    if (cslot == 0xffffffffu) return;
+
+    bool has0 = ent.y != 0xffffffffu;
+    bool has1 = ent.z != 0xffffffffu;
+    if (!has0 && !has1) return;
+    uint tid = gl_LocalInvocationID.x;
+
+    uint x0_base = has0 ? ((pc.mode == 0u) ? 0u : (ent.y * pc.k)) : 0u;
+    uint x1_base = has1 ? ((pc.mode == 0u) ? pc.k : ((pc.topk + ent.z) * pc.k)) : 0u;
+    uint a_base = (cslot * pc.rank + r) * pc.k;
+
+    float a0 = 0.0;
+    float a1 = 0.0;
+    for (uint i = tid; i < pc.k; i += 64u) {
+        float w = load_a(proj, a_base + i);
+        if (has0) a0 = fma(X[x0_base + i], w, a0);
+        if (has1) a1 = fma(X[x1_base + i], w, a1);
+    }
+
+    s_acc0[tid] = a0;
+    s_acc1[tid] = a1;
+    barrier();
+
+    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+        if (tid < stride) {
+            s_acc0[tid] += s_acc0[tid + stride];
+            s_acc1[tid] += s_acc1[tid + stride];
+        }
+        barrier();
+    }
+
+    if (tid == 0u) {
+        if (pc.mode == 0u) {
+            if (has0) Z[(u * 4u + proj) * pc.rank + r] = s_acc0[0];
+            if (has1) Z[(u * 4u + 2u + proj) * pc.rank + r] = s_acc1[0];
+        } else {
+            if (has0) Z[(u * 2u + 0u) * pc.rank + r] = s_acc0[0];
+            if (has1) Z[(u * 2u + 1u) * pc.rank + r] = s_acc1[0];
+        }
+    }
+}
