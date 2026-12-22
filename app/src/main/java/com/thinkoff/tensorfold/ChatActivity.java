@@ -57,6 +57,7 @@ import java.util.regex.Pattern;
 public final class ChatActivity extends Activity {
 
     // LocalFrontier / TensorFold dark theme (matching iPhone TFTheme)
+    private static final boolean APP_DARK_THEME = ChatListFormat.Palette.APP_DARK_THEME;
     private static final int BG = 0xFF08080C;
     private static final int SURFACE = 0xFF15151E;
     private static final int SURFACE_RAISED = 0xFF1E1E2B;
@@ -5398,44 +5399,38 @@ public final class ChatActivity extends Activity {
         voice.generationFinished(spoken, speakOk);
     }
 
-    /** The saved chats, newest first: tap one to open it, hold one to delete it. */
+    private boolean chatsLoading;
+
+    /** The saved chats as date-grouped cards: tap to open, tap ⋮ or long-press to rename or delete. */
     private void showChats() {
-        if (busy) return;
-        final java.util.List<ChatStore.Summary> chats = ChatStore.list(getFilesDir());
-        if (chats.isEmpty()) {
-            Toast.makeText(this, "No saved chats yet. Each chat is kept here when you start a new one.",
-                    Toast.LENGTH_LONG).show();
-            return;
-        }
-        java.text.DateFormat when = java.text.DateFormat.getDateTimeInstance(
-                java.text.DateFormat.MEDIUM, java.text.DateFormat.SHORT);
-        String[] rows = new String[chats.size()];
-        for (int i = 0; i < rows.length; i++) {
-            ChatStore.Summary c = chats.get(i);
-            rows[i] = (c.id.equals(chatId) ? "● " : "") + c.title + "\n" + when.format(new java.util.Date(c.updated));
-        }
-        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Chats")
-                .setItems(rows, (d, which) -> openChat(chats.get(which).id))
-                .setNegativeButton("Close", null)
-                .create();
-        dialog.setOnShowListener(d -> dialog.getListView().setOnItemLongClickListener((parent, view, pos, id) -> {
-            ChatStore.Summary c = chats.get(pos);
-            new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                    .setTitle("Delete this chat?")
-                    .setMessage(c.title + "\n\nIt is removed from this phone and cannot be brought back.")
-                    .setPositiveButton("Delete", (d2, w) -> {
+        if (busy || chatsLoading) return;
+        chatsLoading = true;
+        final java.io.File filesDir = getFilesDir();
+        ioWorker.execute(() -> {
+            final java.util.List<ChatStore.Summary> chats = ChatStore.list(filesDir);
+            onUi(() -> {
+                chatsLoading = false;
+                if (destroyed || busy) return;
+                ChatListDialog.show(ChatActivity.this, chats, chatId, APP_DARK_THEME, new ChatListDialog.Callbacks() {
+                    @Override
+                    public void onOpen(String id) {
+                        openChat(id);
+                    }
+
+                    @Override
+                    public String onRename(String id, String newTitle) {
+                        return ChatStore.rename(filesDir, id, newTitle);
+                    }
+
+                    @Override
+                    public void onDelete(String id) {
                         stateClearGen.incrementAndGet();
-                        ChatStore.delete(getFilesDir(), c.id);
-                        if (c.id.equals(chatId)) clearChat();
-                        dialog.dismiss();
-                        Toast.makeText(this, "Chat deleted", Toast.LENGTH_SHORT).show();
-                    })
-                    .setNegativeButton("Cancel", null)
-                    .show();
-            return true;
-        }));
-        dialog.show();
+                        ChatStore.delete(filesDir, id);
+                        if (id.equals(chatId)) clearChat();
+                    }
+                });
+            });
+        });
     }
 
     private void openChat(String id) {
