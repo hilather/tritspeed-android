@@ -83,6 +83,25 @@ final class EngineSetup {
      */
     static final String[] RETIRED_PREFS = {"expert_bits", "fast_mode_q2", "perf_split_migrated_v1", "q2_pack"};
 
+    /** Files the retired 2-bit mode built next to the old model (the 10.4 GB packed experts and its partial file). */
+    static final String[] RETIRED_FILES = {"experts_q2.bin", "experts_q2.bin.tmp"};
+
+    /**
+     * Deletes the retired 2-bit pack from the twinplane folder (the old model's folder, where it was built).
+     * Nothing reads it any more. Returns the bytes freed. Pure file work: call it off the main thread.
+     */
+    static long deleteRetiredFiles(File extFilesDir) {
+        if (extFilesDir == null) return 0L;
+        File dir = new File(extFilesDir, ModelCatalog.FOLDER_TWINPLANE);
+        long freed = 0L;
+        for (String name : RETIRED_FILES) {
+            File f = new File(dir, name);
+            long len = f.isFile() ? f.length() : 0L;
+            if (f.isFile() && f.delete()) freed += len;
+        }
+        return freed;
+    }
+
     /** Drops the retired preferences once; harmless when they are already gone. */
     static void dropRetiredPrefs(Context c) {
         SharedPreferences p = prefs(c);

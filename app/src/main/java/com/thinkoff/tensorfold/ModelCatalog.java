@@ -186,8 +186,8 @@ final class ModelCatalog {
 
         ModelEntry oneplane = new ModelEntry(
                 ID_ONEPLANE,
-                "Qwen4 Sinkguard (Phone)",
-                "Sinkguard",
+                "Qwen4 Sinkguard (Phone, fast)",
+                "Sinkguard (fast)",
                 "Faster phone build (~5.2 GB, one-plane experts, all kept experts resident in memory). Lower storage and higher decode speed.",
                 FOLDER_ONEPLANE,
                 PackKind.ONEPLANE,

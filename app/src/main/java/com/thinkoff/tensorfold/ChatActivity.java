@@ -1027,6 +1027,11 @@ public final class ChatActivity extends Activity {
         }
         EngineSetup.dropRetiredPrefs(this);
         ModelCatalog.migrateLegacyCustomUrl(this);
+        final File extForCleanup = getExternalFilesDir(null);
+        new Thread(() -> {
+            long freed = EngineSetup.deleteRetiredFiles(extForCleanup);
+            if (freed > 0L) android.util.Log.i("TensorFold", "Deleted the retired 2-bit experts pack: " + freed + " bytes");
+        }, "retired-files").start();
         reasoningEffort = EngineSetup.defaultReasoningEffort(this);
         applyEngineEnv();
 
