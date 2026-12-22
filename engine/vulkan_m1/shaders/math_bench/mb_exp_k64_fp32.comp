@@ -1,0 +1,201 @@
+#version 450
+#include "../common.glsl"
+
+// Fixed-K=64 one-plane expert FP32 kernel (M_TILE = 1, 2, or 4):
+//   Layout: 24 B/block ([16 B nz bitmap, 8 B signs], exact 64 nonzeros/128), paired 2 blocks = 48 B = 3 x uvec4!
+//   Scales: separate packed u16 fp16 pairs (1 uint per 2 blocks = 0.5 loads/block).
+//   Total:  26.00 B/block (2.0 coalesced broadcast vector loads/block, 0 offsets, 0 dependent loads, 0 branches).
+//   Wave mapping matches mb_exp_base_m2:
+//     - mode=0 (down): 4 rows per 32-lane half-wave (8 rows/WG, dispatch ((N + 7) / 8, 1, 1))
+//     - mode=1 (gate_up + SiLU): 2 gate + 2 up = 4 rows per 32-lane half-wave (4 cols/WG, dispatch ((N + 3) / 4, 1, 1))
+#ifndef M_TILE
+#define M_TILE 2
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf   { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf   { uvec4 W4[]; };   // 3 uvec4 per 2-block pair (48 B)
+layout(set = 0, binding = 2) readonly buffer WScBuf { uint WSC[]; };   // 1 uint (2 x fp16) per 2-block pair
+layout(set = 0, binding = 3) writeonly buffer YBuf  { float Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint planes; // must be 1
+    uint mode;   // 0=plain down, 1=fused gate_up_silu
+    uint m_tok;  // 1, 2, or 4
+} pc;
+
+// Branchless in-register K=64 decode for 1 lane (4 weights) from 4 bitmap words + 2 sign words.
+// Only 4 x bitCount (nz3 never needs bitCount because K=64 is fixed!).
+vec4 k64_decode4(uint nz0, uint nz1, uint nz2, uint nz3, uint s0, uint s1, uint w_idx, uint b_off, uint pmask) {
+    uint c0 = bitCount(nz0);
+    uint c1 = bitCount(nz1);
+    uint c2 = bitCount(nz2);
+    uint my_nz = (w_idx == 0u) ? nz0 : (w_idx == 1u) ? nz1 : (w_idx == 2u) ? nz2 : nz3;
+    uint pre = (w_idx == 0u) ? 0u : (w_idx == 1u) ? c0 : (w_idx == 2u) ? (c0 + c1) : (c0 + c1 + c2);
+    uint sbit = pre + bitCount(my_nz & pmask);
+    uint sh = sbit & 31u;
+    uint lo = (sbit < 32u) ? (s0 >> sh) : (s1 >> sh);
+    uint hi = (sbit < 32u && sh > 28u) ? (s1 << (32u - sh)) : 0u;
+    uint sb = lo | hi;
+    uint nz4 = (my_nz >> b_off) & 15u;
+    uint b0 = nz4 & 1u;
+    uint b1 = (nz4 >> 1u) & 1u;
+    uint b2 = (nz4 >> 2u) & 1u;
+    uint b3 = (nz4 >> 3u) & 1u;
+    uint p1 = b0;
+    uint p2 = p1 + b1;
+    uint p3 = p2 + b2;
+    uint t0 = 1u - b0 + (((sb)       & b0) << 1u);
+    uint t1 = 1u - b1 + (((sb >> p1) & b1) << 1u);
+    uint t2 = 1u - b2 + (((sb >> p2) & b2) << 1u);
+    uint t3 = 1u - b3 + (((sb >> p3) & b3) << 1u);
+    return vec4(float(t0), float(t1), float(t2), float(t3));
+}
+
+#if M_TILE == 1
+#define K64_ROW_PAIR(W4_BASE, SC_BASE, R0, R1, R2, R3) { \
+    uvec4 v0 = W4[(W4_BASE) + 0u]; \
+    uvec4 v1 = W4[(W4_BASE) + 1u]; \
+    uvec4 v2 = W4[(W4_BASE) + 2u]; \
+    vec2 dd = unpackHalf2x16(WSC[(SC_BASE)]); \
+    vec4 tv0 = k64_decode4(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, w_idx, b_off, pmask); \
+    vec4 tv1 = k64_decode4(v1.z, v1.w, v2.x, v2.y, v2.z, v2.w, w_idx, b_off, pmask); \
+    R0 = fma(dot(tv0, x0a) - s0a, dd.x, R0); \
+    R0 = fma(dot(tv1, x0b) - s0b, dd.y, R0); \
+}
+#elif M_TILE == 2
+#define K64_ROW_PAIR(W4_BASE, SC_BASE, R0, R1, R2, R3) { \
+    uvec4 v0 = W4[(W4_BASE) + 0u]; \
+    uvec4 v1 = W4[(W4_BASE) + 1u]; \
+    uvec4 v2 = W4[(W4_BASE) + 2u]; \
+    vec2 dd = unpackHalf2x16(WSC[(SC_BASE)]); \
+    vec4 tv0 = k64_decode4(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, w_idx, b_off, pmask); \
+    vec4 tv1 = k64_decode4(v1.z, v1.w, v2.x, v2.y, v2.z, v2.w, w_idx, b_off, pmask); \
+    R0 = fma(dot(tv0, x0a) - s0a, dd.x, R0); \
+    R1 = fma(dot(tv0, x1a) - s1a, dd.x, R1); \
+    R0 = fma(dot(tv1, x0b) - s0b, dd.y, R0); \
+    R1 = fma(dot(tv1, x1b) - s1b, dd.y, R1); \
+}
+#else
+#define K64_ROW_PAIR(W4_BASE, SC_BASE, R0, R1, R2, R3) { \
+    uvec4 v0 = W4[(W4_BASE) + 0u]; \
+    uvec4 v1 = W4[(W4_BASE) + 1u]; \
+    uvec4 v2 = W4[(W4_BASE) + 2u]; \
+    vec2 dd = unpackHalf2x16(WSC[(SC_BASE)]); \
+    vec4 tv0 = k64_decode4(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y, w_idx, b_off, pmask); \
+    vec4 tv1 = k64_decode4(v1.z, v1.w, v2.x, v2.y, v2.z, v2.w, w_idx, b_off, pmask); \
+    R0 = fma(dot(tv0, x0a) - s0a, dd.x, R0); \
+    R1 = fma(dot(tv0, x1a) - s1a, dd.x, R1); \
+    R2 = fma(dot(tv0, x2a) - s2a, dd.x, R2); \
+    R3 = fma(dot(tv0, x3a) - s3a, dd.x, R3); \
+    R0 = fma(dot(tv1, x0b) - s0b, dd.y, R0); \
+    R1 = fma(dot(tv1, x1b) - s1b, dd.y, R1); \
+    R2 = fma(dot(tv1, x2b) - s2b, dd.y, R2); \
+    R3 = fma(dot(tv1, x3b) - s3b, dd.y, R3); \
+}
+#endif
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane = t & 31u;
+    uint hw = t >> 5u;
+    uint nb = pc.k >> 7u;
+    uint np = nb >> 1u;      // number of 2-block pairs (always exact: nb=16->8, nb=4->2)
+    uint rw4 = np * 3u;      // uvec4 stride per row
+    uint k4 = pc.k >> 2u;
+    uint w_idx = lane >> 3u;
+    uint b_off = (lane & 7u) << 2u;
+    uint pmask = (1u << b_off) - 1u;
+    uint tok0 = gl_WorkGroupID.y * uint(M_TILE);
+    if (tok0 >= pc.m_tok) return;
+
+    uvec4 rows;
+    uint c0;
+    if (pc.mode == 0u) {
+        c0 = (gl_WorkGroupID.x * 2u + hw) * 4u;
+        if (c0 >= pc.n) return;
+        rows = min(uvec4(c0, c0 + 1u, c0 + 2u, c0 + 3u), uvec4(pc.n - 1u));
+    } else {
+        c0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+        if (c0 >= pc.n) return;
+        uint c1 = min(c0 + 1u, pc.n - 1u);
+        rows = uvec4(c0, c1, pc.n + c0, pc.n + c1);
+    }
+
+    uvec4 r_w4 = rows * rw4;
+    uvec4 r_sc = rows * np;
+
+    vec4 r0 = vec4(0.0), r1 = vec4(0.0), r2 = vec4(0.0), r3 = vec4(0.0);
+
+    for (uint bp = 0u; bp < np; ++bp) {
+        uint xa = (bp * 2u) * 32u + lane;
+        uint xb = xa + 32u;
+        vec4 x0a = X4[(tok0 + 0u) * k4 + xa]; float s0a = (x0a.x + x0a.y) + (x0a.z + x0a.w);
+        vec4 x0b = X4[(tok0 + 0u) * k4 + xb]; float s0b = (x0b.x + x0b.y) + (x0b.z + x0b.w);
+#if M_TILE >= 2
+        vec4 x1a = X4[(tok0 + 1u) * k4 + xa]; float s1a = (x1a.x + x1a.y) + (x1a.z + x1a.w);
+        vec4 x1b = X4[(tok0 + 1u) * k4 + xb]; float s1b = (x1b.x + x1b.y) + (x1b.z + x1b.w);
+#endif
+#if M_TILE >= 4
+        vec4 x2a = X4[(tok0 + 2u) * k4 + xa]; float s2a = (x2a.x + x2a.y) + (x2a.z + x2a.w);
+        vec4 x2b = X4[(tok0 + 2u) * k4 + xb]; float s2b = (x2b.x + x2b.y) + (x2b.z + x2b.w);
+        vec4 x3a = X4[(tok0 + 3u) * k4 + xa]; float s3a = (x3a.x + x3a.y) + (x3a.z + x3a.w);
+        vec4 x3b = X4[(tok0 + 3u) * k4 + xb]; float s3b = (x3b.x + x3b.y) + (x3b.z + x3b.w);
+#endif
+        uint po = bp * 3u;
+        K64_ROW_PAIR(r_w4.x + po, r_sc.x + bp, r0.x, r1.x, r2.x, r3.x)
+        K64_ROW_PAIR(r_w4.y + po, r_sc.y + bp, r0.y, r1.y, r2.y, r3.y)
+        K64_ROW_PAIR(r_w4.z + po, r_sc.z + bp, r0.z, r1.z, r2.z, r3.z)
+        K64_ROW_PAIR(r_w4.w + po, r_sc.w + bp, r0.w, r1.w, r2.w, r3.w)
+    }
+
+    r0.x = xor_reduce32(r0.x); r0.y = xor_reduce32(r0.y); r0.z = xor_reduce32(r0.z); r0.w = xor_reduce32(r0.w);
+#if M_TILE >= 2
+    r1.x = xor_reduce32(r1.x); r1.y = xor_reduce32(r1.y); r1.z = xor_reduce32(r1.z); r1.w = xor_reduce32(r1.w);
+#endif
+#if M_TILE >= 4
+    r2.x = xor_reduce32(r2.x); r2.y = xor_reduce32(r2.y); r2.z = xor_reduce32(r2.z); r2.w = xor_reduce32(r2.w);
+    r3.x = xor_reduce32(r3.x); r3.y = xor_reduce32(r3.y); r3.z = xor_reduce32(r3.z); r3.w = xor_reduce32(r3.w);
+#endif
+
+    if (lane == 0u) {
+        if (pc.mode == 0u) {
+            Y[(tok0 + 0u) * pc.n + c0] = r0.x;
+            if (c0 + 1u < pc.n) Y[(tok0 + 0u) * pc.n + c0 + 1u] = r0.y;
+            if (c0 + 2u < pc.n) Y[(tok0 + 0u) * pc.n + c0 + 2u] = r0.z;
+            if (c0 + 3u < pc.n) Y[(tok0 + 0u) * pc.n + c0 + 3u] = r0.w;
+#if M_TILE >= 2
+            Y[(tok0 + 1u) * pc.n + c0] = r1.x;
+            if (c0 + 1u < pc.n) Y[(tok0 + 1u) * pc.n + c0 + 1u] = r1.y;
+            if (c0 + 2u < pc.n) Y[(tok0 + 1u) * pc.n + c0 + 2u] = r1.z;
+            if (c0 + 3u < pc.n) Y[(tok0 + 1u) * pc.n + c0 + 3u] = r1.w;
+#endif
+#if M_TILE >= 4
+            Y[(tok0 + 2u) * pc.n + c0] = r2.x;
+            if (c0 + 1u < pc.n) Y[(tok0 + 2u) * pc.n + c0 + 1u] = r2.y;
+            if (c0 + 2u < pc.n) Y[(tok0 + 2u) * pc.n + c0 + 2u] = r2.z;
+            if (c0 + 3u < pc.n) Y[(tok0 + 2u) * pc.n + c0 + 3u] = r2.w;
+            Y[(tok0 + 3u) * pc.n + c0] = r3.x;
+            if (c0 + 1u < pc.n) Y[(tok0 + 3u) * pc.n + c0 + 1u] = r3.y;
+            if (c0 + 2u < pc.n) Y[(tok0 + 3u) * pc.n + c0 + 2u] = r3.z;
+            if (c0 + 3u < pc.n) Y[(tok0 + 3u) * pc.n + c0 + 3u] = r3.w;
+#endif
+        } else {
+            Y[(tok0 + 0u) * pc.n + c0] = tf_silu(r0.x) * r0.z;
+            if (c0 + 1u < pc.n) Y[(tok0 + 0u) * pc.n + c0 + 1u] = tf_silu(r0.y) * r0.w;
+#if M_TILE >= 2
+            Y[(tok0 + 1u) * pc.n + c0] = tf_silu(r1.x) * r1.z;
+            if (c0 + 1u < pc.n) Y[(tok0 + 1u) * pc.n + c0 + 1u] = tf_silu(r1.y) * r1.w;
+#endif
+#if M_TILE >= 4
+            Y[(tok0 + 2u) * pc.n + c0] = tf_silu(r2.x) * r2.z;
+            if (c0 + 1u < pc.n) Y[(tok0 + 2u) * pc.n + c0 + 1u] = tf_silu(r2.y) * r2.w;
+            Y[(tok0 + 3u) * pc.n + c0] = tf_silu(r3.x) * r3.z;
+            if (c0 + 1u < pc.n) Y[(tok0 + 3u) * pc.n + c0 + 1u] = tf_silu(r3.y) * r3.w;
+#endif
+        }
+    }
+}

@@ -1,0 +1,175 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#include "../common.glsl"
+
+// Fixed-K=64 one-plane expert 4-lane INT8 dot kernel (M_TILE = 1, 2, or 4):
+//   Matches PR 45's exact 4-lane/block work distribution (16 cols/WG, dispatch ((N+15)/16, ceil(M/M_TILE), 1))!
+//   Key fixed-K=64 optimization across the 4-lane quad:
+//     - Each lane owns EXACTLY ONE 32-bit bitmap word (nz0, nz1, nz2, or nz3) = 32 weights = 8 nibbles!
+//     - Only 1 bitCount per lane total (shared across the 4-lane quad via subgroupShuffle):
+//         lane4 == 0: s_cur = s0                       (0 shifts!)
+//         lane4 == 1: s_cur = shift64(s0, s1, c0)      (1 shift/32 weights)
+//         lane4 == 2: s_cur = shift64(s0, s1, c0 + c1) (1 shift/32 weights)
+//         lane4 == 3: s_cur = s1 >> (32 - c3)          (all lane-3 signs guaranteed in s1!)
+//     - Zero Function-storage arrays (scalar SSA accumulators, func_vars=0).
+#ifndef M_TILE
+#define M_TILE 2
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XQBuf  { int XQ4[]; };
+layout(set = 0, binding = 1) readonly buffer XScBuf { float XSC[]; }; // [M, K/128]
+layout(set = 0, binding = 2) readonly buffer WBuf   { uvec4 W4[]; };  // 3 uvec4 per 2-block pair
+layout(set = 0, binding = 3) readonly buffer WScBuf { uint WSC[]; };  // 1 uint (2 x fp16) per 2-block pair
+layout(set = 0, binding = 4) writeonly buffer YBuf  { float Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint planes; // must be 1
+    uint mode;   // 0=plain down, 1=fused gate_up_silu
+    uint m_tok;  // 1, 2, or 4
+} pc;
+
+int xor_reduce4_i32(int v) {
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+int k64_nibble_s8x4(uint nz4, inout uint sc) {
+    uint b0 = nz4 & 1u;
+    uint b1 = (nz4 >> 1u) & 1u;
+    uint b2 = (nz4 >> 2u) & 1u;
+    uint b3 = (nz4 >> 3u) & 1u;
+    uint p1 = b0;
+    uint p2 = p1 + b1;
+    uint p3 = p2 + b2;
+    uint t0 = 1u - b0 + (((sc)       & b0) << 1u);
+    uint t1 = 1u - b1 + (((sc >> p1) & b1) << 1u);
+    uint t2 = 1u - b2 + (((sc >> p2) & b2) << 1u);
+    uint t3 = 1u - b3 + (((sc >> p3) & b3) << 1u);
+    sc >>= (p3 + b3);
+    uint p = t0 | (t1 << 8u) | (t2 << 16u) | (t3 << 24u);
+    return int((p + 0x7F7F7F7Fu) ^ 0x80808080u);
+}
+
+uint k64_quad_sign_word(uint my_nz, uint s0, uint s1, uint lane4, uint quad_base) {
+    uint c_me = bitCount(my_nz);
+    uint c0 = subgroupShuffle(c_me, quad_base + 0u);
+    uint c1 = subgroupShuffle(c_me, quad_base + 1u);
+    if (lane4 == 0u) return s0;
+    if (lane4 == 3u) return (c_me == 0u) ? 0u : (s1 >> (32u - c_me));
+    uint pre = (lane4 == 1u) ? c0 : (c0 + c1);
+    uint sh = pre & 31u;
+    if (pre >= 32u) return s1 >> sh;
+    return (sh == 0u) ? s0 : ((s0 >> sh) | (s1 << (32u - sh)));
+}
+
+void k64_eval_blk_4lane(uint my_nz, uint s0, uint s1, uint lane4, uint quad_base,
+                        uint xbase_blk, uint sb_idx, uint k4, uint nb, uint tok0, float dval,
+                        inout float a0, inout float a1, inout float a2, inout float a3) {
+    uint sc = k64_quad_sign_word(my_nz, s0, s1, lane4, quad_base);
+    uint w = my_nz;
+    uint xoff = xbase_blk + lane4 * 8u;
+    int s_0 = 0, s_1 = 0, s_2 = 0, s_3 = 0;
+    for (uint j = 0u; j < 8u; ++j) {
+        int tw = k64_nibble_s8x4(w & 15u, sc);
+        w >>= 4u;
+        uint xi = xoff + j;
+        s_0 += dotPacked4x8EXT(tw, XQ4[(tok0 + 0u) * k4 + xi]);
+#if M_TILE >= 2
+        s_1 += dotPacked4x8EXT(tw, XQ4[(tok0 + 1u) * k4 + xi]);
+#endif
+#if M_TILE >= 4
+        s_2 += dotPacked4x8EXT(tw, XQ4[(tok0 + 2u) * k4 + xi]);
+        s_3 += dotPacked4x8EXT(tw, XQ4[(tok0 + 3u) * k4 + xi]);
+#endif
+    }
+    s_0 = xor_reduce4_i32(s_0);
+#if M_TILE >= 2
+    s_1 = xor_reduce4_i32(s_1);
+#endif
+#if M_TILE >= 4
+    s_2 = xor_reduce4_i32(s_2);
+    s_3 = xor_reduce4_i32(s_3);
+#endif
+    if (lane4 == 0u) {
+        a0 = fma(float(s_0), dval * XSC[(tok0 + 0u) * nb + sb_idx], a0);
+#if M_TILE >= 2
+        a1 = fma(float(s_1), dval * XSC[(tok0 + 1u) * nb + sb_idx], a1);
+#endif
+#if M_TILE >= 4
+        a2 = fma(float(s_2), dval * XSC[(tok0 + 2u) * nb + sb_idx], a2);
+        a3 = fma(float(s_3), dval * XSC[(tok0 + 3u) * nb + sb_idx], a3);
+#endif
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane4 = t & 3u;
+    uint quad_base = gl_SubgroupInvocationID & ~3u;
+    uint col = gl_WorkGroupID.x * 16u + (t >> 2u);
+    uint tok0 = gl_WorkGroupID.y * uint(M_TILE);
+    if (col >= pc.n || tok0 >= pc.m_tok) return;
+
+    uint nb = pc.k >> 7u;
+    uint np = nb >> 1u;
+    uint rw4 = np * 3u;
+    uint k4 = pc.k >> 2u;
+    uint rg4 = col * rw4;
+    uint ru4 = (pc.n + col) * rw4;
+    uint rgs = col * np;
+    uint rus = (pc.n + col) * np;
+
+    float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+    float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
+
+    for (uint bp = 0u; bp < np; ++bp) {
+        uint po = bp * 3u;
+        uint b0 = bp * 2u;
+        uvec4 v0 = W4[rg4 + po + 0u];
+        uvec4 v1 = W4[rg4 + po + 1u];
+        uvec4 v2 = W4[rg4 + po + 2u];
+        vec2 dd = unpackHalf2x16(WSC[rgs + bp]);
+        uint nz_a = (lane4 == 0u) ? v0.x : (lane4 == 1u) ? v0.y : (lane4 == 2u) ? v0.z : v0.w;
+        uint nz_b = (lane4 == 0u) ? v1.z : (lane4 == 1u) ? v1.w : (lane4 == 2u) ? v2.x : v2.y;
+        k64_eval_blk_4lane(nz_a, v1.x, v1.y, lane4, quad_base, b0 * 32u,       b0,      k4, nb, tok0, dd.x, g0, g1, g2, g3);
+        k64_eval_blk_4lane(nz_b, v2.z, v2.w, lane4, quad_base, (b0 + 1u)*32u,  b0 + 1u, k4, nb, tok0, dd.y, g0, g1, g2, g3);
+
+        if (pc.mode != 0u) {
+            uvec4 w0 = W4[ru4 + po + 0u];
+            uvec4 w1 = W4[ru4 + po + 1u];
+            uvec4 w2 = W4[ru4 + po + 2u];
+            vec2 du = unpackHalf2x16(WSC[rus + bp]);
+            uint unz_a = (lane4 == 0u) ? w0.x : (lane4 == 1u) ? w0.y : (lane4 == 2u) ? w0.z : w0.w;
+            uint unz_b = (lane4 == 0u) ? w1.z : (lane4 == 1u) ? w1.w : (lane4 == 2u) ? w2.x : w2.y;
+            k64_eval_blk_4lane(unz_a, w1.x, w1.y, lane4, quad_base, b0 * 32u,       b0,      k4, nb, tok0, du.x, u0, u1, u2, u3);
+            k64_eval_blk_4lane(unz_b, w2.z, w2.w, lane4, quad_base, (b0 + 1u)*32u,  b0 + 1u, k4, nb, tok0, du.y, u0, u1, u2, u3);
+        }
+    }
+
+    if (lane4 == 0u) {
+        if (pc.mode == 0u) {
+            Y[(tok0 + 0u) * pc.n + col] = g0;
+#if M_TILE >= 2
+            Y[(tok0 + 1u) * pc.n + col] = g1;
+#endif
+#if M_TILE >= 4
+            Y[(tok0 + 2u) * pc.n + col] = g2;
+            Y[(tok0 + 3u) * pc.n + col] = g3;
+#endif
+        } else {
+            Y[(tok0 + 0u) * pc.n + col] = tf_silu(g0) * u0;
+#if M_TILE >= 2
+            Y[(tok0 + 1u) * pc.n + col] = tf_silu(g1) * u1;
+#endif
+#if M_TILE >= 4
+            Y[(tok0 + 2u) * pc.n + col] = tf_silu(g2) * u2;
+            Y[(tok0 + 3u) * pc.n + col] = tf_silu(g3) * u3;
+#endif
+        }
+    }
+}

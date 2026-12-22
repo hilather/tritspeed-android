@@ -1,0 +1,225 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#include "../common.glsl"
+
+// Fixed-K=64 one-plane expert shared-decode INT8 SLM kernel (M = 16, 64, 256; M_TILE = 4 or 8):
+//   - 1 lane per output col (64 cols/WG), ZERO Function-storage arrays (scalar SSA accumulators).
+//   - 2-block paired SLM (256 weights/barrier = 2 KB for M_TILE=8).
+//   - Layout: 24 B/block ([16 B nz bitmap, 8 B signs], exact 64 nonzeros/128), paired 2 blocks = 3 x uvec4,
+//             scales in separate packed u16 array (1 uint per 2 blocks).
+//   - Fast word-level 64-bit sign shift: all <=32 signs for each 32-bit nz word sit in s0;
+//     loop over 8 nibbles (compact I-cache, low register pressure), unpack each 128-trit block ONCE
+//     into int8x4 ({-1,0,+1}) and reuse across all M_TILE tokens via signed dotPacked4x8EXT.
+#ifndef M_TILE
+#define M_TILE 4
+#endif
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XQBuf  { int XQ4[]; };
+layout(set = 0, binding = 1) readonly buffer XScBuf { float XSC[]; }; // [M, K/128]
+layout(set = 0, binding = 2) readonly buffer WBuf   { uvec4 W4[]; };  // 3 uvec4 per 2-block pair
+layout(set = 0, binding = 3) readonly buffer WScBuf { uint WSC[]; };  // 1 uint (2 x fp16) per 2-block pair
+layout(set = 0, binding = 4) writeonly buffer YBuf  { float Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint planes; // must be 1
+    uint mode;   // 0=plain down, 1=fused gate_up_silu
+    uint m_tok;
+} pc;
+
+shared int   sx[M_TILE][64];
+shared float ssc[M_TILE][2];
+
+// Decode 4 trits from low 4 bits of nz4 using signs at bottom of sc (advances sc by popcount(nz4)).
+int k64_nibble_s8x4(uint nz4, inout uint sc) {
+    uint b0 = nz4 & 1u;
+    uint b1 = (nz4 >> 1u) & 1u;
+    uint b2 = (nz4 >> 2u) & 1u;
+    uint b3 = (nz4 >> 3u) & 1u;
+    uint p1 = b0;
+    uint p2 = p1 + b1;
+    uint p3 = p2 + b2;
+    uint t0 = 1u - b0 + (((sc)       & b0) << 1u);
+    uint t1 = 1u - b1 + (((sc >> p1) & b1) << 1u);
+    uint t2 = 1u - b2 + (((sc >> p2) & b2) << 1u);
+    uint t3 = 1u - b3 + (((sc >> p3) & b3) << 1u);
+    sc >>= (p3 + b3);
+    uint p = t0 | (t1 << 8u) | (t2 << 16u) | (t3 << 24u);
+    return int((p + 0x7F7F7F7Fu) ^ 0x80808080u);
+}
+
+#if M_TILE == 4
+void k64_eval_word(uint nzw, inout uint s0, inout uint s1, uint xbase,
+                   inout int a0, inout int a1, inout int a2, inout int a3) {
+    uint sc = s0;
+    uint w = nzw;
+    for (uint j = 0u; j < 8u; ++j) {
+        int tw = k64_nibble_s8x4(w & 15u, sc);
+        w >>= 4u;
+        uint xi = xbase + j;
+        a0 += dotPacked4x8EXT(tw, sx[0][xi]);
+        a1 += dotPacked4x8EXT(tw, sx[1][xi]);
+        a2 += dotPacked4x8EXT(tw, sx[2][xi]);
+        a3 += dotPacked4x8EXT(tw, sx[3][xi]);
+    }
+    uint c = bitCount(nzw);
+    if (c > 0u) {
+        s0 = sc | (s1 << (32u - c));
+        s1 = (c < 32u) ? (s1 >> c) : 0u;
+    }
+}
+
+void k64_eval_blk(uint nz0, uint nz1, uint nz2, uint nz3, uint s0, uint s1,
+                  uint xoff, uint sc_idx, float dval,
+                  inout float A0, inout float A1, inout float A2, inout float A3) {
+    int a0 = 0, a1 = 0, a2 = 0, a3 = 0;
+    k64_eval_word(nz0, s0, s1, xoff +  0u, a0, a1, a2, a3);
+    k64_eval_word(nz1, s0, s1, xoff +  8u, a0, a1, a2, a3);
+    k64_eval_word(nz2, s0, s1, xoff + 16u, a0, a1, a2, a3);
+    k64_eval_word(nz3, s0, s1, xoff + 24u, a0, a1, a2, a3);
+    A0 = fma(float(a0), dval * ssc[0][sc_idx], A0);
+    A1 = fma(float(a1), dval * ssc[1][sc_idx], A1);
+    A2 = fma(float(a2), dval * ssc[2][sc_idx], A2);
+    A3 = fma(float(a3), dval * ssc[3][sc_idx], A3);
+}
+#else
+void k64_eval_word(uint nzw, inout uint s0, inout uint s1, uint xbase,
+                   inout int a0, inout int a1, inout int a2, inout int a3,
+                   inout int a4, inout int a5, inout int a6, inout int a7) {
+    uint sc = s0;
+    uint w = nzw;
+    for (uint j = 0u; j < 8u; ++j) {
+        int tw = k64_nibble_s8x4(w & 15u, sc);
+        w >>= 4u;
+        uint xi = xbase + j;
+        a0 += dotPacked4x8EXT(tw, sx[0][xi]);
+        a1 += dotPacked4x8EXT(tw, sx[1][xi]);
+        a2 += dotPacked4x8EXT(tw, sx[2][xi]);
+        a3 += dotPacked4x8EXT(tw, sx[3][xi]);
+        a4 += dotPacked4x8EXT(tw, sx[4][xi]);
+        a5 += dotPacked4x8EXT(tw, sx[5][xi]);
+        a6 += dotPacked4x8EXT(tw, sx[6][xi]);
+        a7 += dotPacked4x8EXT(tw, sx[7][xi]);
+    }
+    uint c = bitCount(nzw);
+    if (c > 0u) {
+        s0 = sc | (s1 << (32u - c));
+        s1 = (c < 32u) ? (s1 >> c) : 0u;
+    }
+}
+
+void k64_eval_blk(uint nz0, uint nz1, uint nz2, uint nz3, uint s0, uint s1,
+                  uint xoff, uint sc_idx, float dval,
+                  inout float A0, inout float A1, inout float A2, inout float A3,
+                  inout float A4, inout float A5, inout float A6, inout float A7) {
+    int a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0, a6 = 0, a7 = 0;
+    k64_eval_word(nz0, s0, s1, xoff +  0u, a0, a1, a2, a3, a4, a5, a6, a7);
+    k64_eval_word(nz1, s0, s1, xoff +  8u, a0, a1, a2, a3, a4, a5, a6, a7);
+    k64_eval_word(nz2, s0, s1, xoff + 16u, a0, a1, a2, a3, a4, a5, a6, a7);
+    k64_eval_word(nz3, s0, s1, xoff + 24u, a0, a1, a2, a3, a4, a5, a6, a7);
+    A0 = fma(float(a0), dval * ssc[0][sc_idx], A0);
+    A1 = fma(float(a1), dval * ssc[1][sc_idx], A1);
+    A2 = fma(float(a2), dval * ssc[2][sc_idx], A2);
+    A3 = fma(float(a3), dval * ssc[3][sc_idx], A3);
+    A4 = fma(float(a4), dval * ssc[4][sc_idx], A4);
+    A5 = fma(float(a5), dval * ssc[5][sc_idx], A5);
+    A6 = fma(float(a6), dval * ssc[6][sc_idx], A6);
+    A7 = fma(float(a7), dval * ssc[7][sc_idx], A7);
+}
+#endif
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint col = gl_WorkGroupID.x * 64u + t;
+    uint tok0 = gl_WorkGroupID.y * uint(M_TILE);
+    if (tok0 >= pc.m_tok) return;
+    bool col_valid = (col < pc.n);
+
+    uint nb = pc.k >> 7u;
+    uint np = nb >> 1u;
+    uint rw4 = np * 3u;
+    uint k4 = pc.k >> 2u;
+    uint rg4 = min(col, pc.n - 1u) * rw4;
+    uint ru4 = (pc.n + min(col, pc.n - 1u)) * rw4;
+    uint rgs = min(col, pc.n - 1u) * np;
+    uint rus = (pc.n + min(col, pc.n - 1u)) * np;
+
+    float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+    float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
+#if M_TILE == 8
+    float g4 = 0.0, g5 = 0.0, g6 = 0.0, g7 = 0.0;
+    float u4 = 0.0, u5 = 0.0, u6 = 0.0, u7 = 0.0;
+#endif
+
+    for (uint bp = 0u; bp < np; ++bp) {
+        uint xbase = bp * 64u;
+        for (uint mt = 0u; mt < uint(M_TILE); ++mt) {
+            sx[mt][t] = XQ4[(tok0 + mt) * k4 + xbase + t];
+        }
+        if (t < uint(M_TILE) * 2u) {
+            uint mt = t >> 1u;
+            uint sbi = t & 1u;
+            ssc[mt][sbi] = XSC[(tok0 + mt) * nb + bp * 2u + sbi];
+        }
+        memoryBarrierShared();
+        barrier();
+
+        if (col_valid) {
+            uint po = bp * 3u;
+            uvec4 v0 = W4[rg4 + po + 0u];
+            uvec4 v1 = W4[rg4 + po + 1u];
+            uvec4 v2 = W4[rg4 + po + 2u];
+            vec2 dd = unpackHalf2x16(WSC[rgs + bp]);
+#if M_TILE == 4
+            k64_eval_blk(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y,  0u, 0u, dd.x, g0, g1, g2, g3);
+            k64_eval_blk(v1.z, v1.w, v2.x, v2.y, v2.z, v2.w, 32u, 1u, dd.y, g0, g1, g2, g3);
+#else
+            k64_eval_blk(v0.x, v0.y, v0.z, v0.w, v1.x, v1.y,  0u, 0u, dd.x, g0, g1, g2, g3, g4, g5, g6, g7);
+            k64_eval_blk(v1.z, v1.w, v2.x, v2.y, v2.z, v2.w, 32u, 1u, dd.y, g0, g1, g2, g3, g4, g5, g6, g7);
+#endif
+            if (pc.mode != 0u) {
+                uvec4 w0 = W4[ru4 + po + 0u];
+                uvec4 w1 = W4[ru4 + po + 1u];
+                uvec4 w2 = W4[ru4 + po + 2u];
+                vec2 du = unpackHalf2x16(WSC[rus + bp]);
+#if M_TILE == 4
+                k64_eval_blk(w0.x, w0.y, w0.z, w0.w, w1.x, w1.y,  0u, 0u, du.x, u0, u1, u2, u3);
+                k64_eval_blk(w1.z, w1.w, w2.x, w2.y, w2.z, w2.w, 32u, 1u, du.y, u0, u1, u2, u3);
+#else
+                k64_eval_blk(w0.x, w0.y, w0.z, w0.w, w1.x, w1.y,  0u, 0u, du.x, u0, u1, u2, u3, u4, u5, u6, u7);
+                k64_eval_blk(w1.z, w1.w, w2.x, w2.y, w2.z, w2.w, 32u, 1u, du.y, u0, u1, u2, u3, u4, u5, u6, u7);
+#endif
+            }
+        }
+        barrier();
+    }
+
+    if (col_valid) {
+        if (pc.mode == 0u) {
+            Y[(tok0 + 0u) * pc.n + col] = g0;
+            Y[(tok0 + 1u) * pc.n + col] = g1;
+            Y[(tok0 + 2u) * pc.n + col] = g2;
+            Y[(tok0 + 3u) * pc.n + col] = g3;
+#if M_TILE == 8
+            Y[(tok0 + 4u) * pc.n + col] = g4;
+            Y[(tok0 + 5u) * pc.n + col] = g5;
+            Y[(tok0 + 6u) * pc.n + col] = g6;
+            Y[(tok0 + 7u) * pc.n + col] = g7;
+#endif
+        } else {
+            Y[(tok0 + 0u) * pc.n + col] = tf_silu(g0) * u0;
+            Y[(tok0 + 1u) * pc.n + col] = tf_silu(g1) * u1;
+            Y[(tok0 + 2u) * pc.n + col] = tf_silu(g2) * u2;
+            Y[(tok0 + 3u) * pc.n + col] = tf_silu(g3) * u3;
+#if M_TILE == 8
+            Y[(tok0 + 4u) * pc.n + col] = tf_silu(g4) * u4;
+            Y[(tok0 + 5u) * pc.n + col] = tf_silu(g5) * u5;
+            Y[(tok0 + 6u) * pc.n + col] = tf_silu(g6) * u6;
+            Y[(tok0 + 7u) * pc.n + col] = tf_silu(g7) * u7;
+#endif
+        }
+    }
+}

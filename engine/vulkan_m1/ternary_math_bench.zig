@@ -86,6 +86,15 @@ const spv_exp_armb_m4 align(4) = @embedFile("shaders/spv_mb/mb_exp_armb_m4.spv")
 const spv_exp_armb_slm_m4 align(4) = @embedFile("shaders/spv_mb/mb_exp_armb_slm_m4.spv").*;
 const spv_exp_armb_slm_m8 align(4) = @embedFile("shaders/spv_mb/mb_exp_armb_slm_m8.spv").*;
 
+const spv_exp_k64_m1 align(4) = @embedFile("shaders/spv_mb/mb_exp_k64_fp32_m1.spv").*;
+const spv_exp_k64_m2 align(4) = @embedFile("shaders/spv_mb/mb_exp_k64_fp32_m2.spv").*;
+const spv_exp_k64_m4 align(4) = @embedFile("shaders/spv_mb/mb_exp_k64_fp32_m4.spv").*;
+const spv_exp_k64_idot_m1 align(4) = @embedFile("shaders/spv_mb/mb_exp_k64_idot_m1.spv").*;
+const spv_exp_k64_idot_m2 align(4) = @embedFile("shaders/spv_mb/mb_exp_k64_idot_m2.spv").*;
+const spv_exp_k64_idot_m4 align(4) = @embedFile("shaders/spv_mb/mb_exp_k64_idot_m4.spv").*;
+const spv_exp_k64_slm_m4 align(4) = @embedFile("shaders/spv_mb/mb_exp_k64_slm_m4.spv").*;
+const spv_exp_k64_slm_m8 align(4) = @embedFile("shaders/spv_mb/mb_exp_k64_slm_m8.spv").*;
+
 const spv_p953_armb_m1 align(4) = @embedFile("shaders/spv_mb/mb_p953_armb_m1.spv").*;
 const spv_p953_armb_m2 align(4) = @embedFile("shaders/spv_mb/mb_p953_armb_m2.spv").*;
 const spv_p953_armb_m4 align(4) = @embedFile("shaders/spv_mb/mb_p953_armb_m4.spv").*;
@@ -139,6 +148,7 @@ const ArmConfig = struct {
     pr45: bool = true,
     arma: bool = true,
     armb: bool = true,
+    k64: bool = true,
     p1: bool = true,
     p2: bool = true,
     part1: bool = true,
@@ -156,6 +166,7 @@ const ArmConfig = struct {
             self.pr45 = val;
             self.arma = val;
             self.armb = val;
+            self.k64 = val;
             self.p1 = val;
             self.p2 = val;
         } else if (std.mem.eql(u8, tok, "roof")) {
@@ -174,6 +185,8 @@ const ArmConfig = struct {
             self.arma = val;
         } else if (std.mem.eql(u8, tok, "armb") or std.mem.eql(u8, tok, "armB") or std.mem.eql(u8, tok, "idot")) {
             self.armb = val;
+        } else if (std.mem.eql(u8, tok, "k64") or std.mem.eql(u8, tok, "K64")) {
+            self.k64 = val;
         } else if (std.mem.eql(u8, tok, "p1") or std.mem.eql(u8, tok, "P1") or std.mem.eql(u8, tok, "coop_f16")) {
             self.p1 = val;
             self.coop_f16_arith = val;
@@ -190,7 +203,7 @@ const ArmConfig = struct {
         } else if (std.mem.eql(u8, tok, "part2")) {
             self.part2 = val;
         } else {
-            std.debug.print("WARN: unknown arm token '{s}' (valid: all, roof, arith, coop_f16_arith, coop_s8_arith, base, pr45, armA, armB, p1, p2, coop, part1, part2)\n", .{tok});
+            std.debug.print("WARN: unknown arm token '{s}' (valid: all, roof, arith, coop_f16_arith, coop_s8_arith, base, pr45, armA, armB, k64, p1, p2, coop, part1, part2)\n", .{tok});
         }
     }
 
@@ -237,6 +250,7 @@ const ArmConfig = struct {
         if (envOverride("MB_ARM_PR45")) |v| cfg.pr45 = v;
         if (envOverride("MB_ARM_ARMA")) |v| cfg.arma = v;
         if (envOverride("MB_ARM_ARMB")) |v| cfg.armb = v;
+        if (envOverride("MB_ARM_K64")) |v| cfg.k64 = v;
         if (envOverride("MB_ARM_P1")) |v| {
             cfg.p1 = v;
             cfg.coop_f16_arith = v;
@@ -383,6 +397,31 @@ fn packPtqPlane128(trits: []const u8, d_f16: u16, out7: []u32) void {
             (@as(u32, bytes[4 * w + 3]) << 24);
     }
     out7[6] = @as(u32, bytes[24]) | (@as(u32, bytes[25]) << 8) | (@as(u32, d_f16) << 16);
+}
+
+/// Pack a 128-trit block with EXACTLY 64 nonzeros (trits in {0, 1, 2} for {-1, 0, +1}) into
+/// 6 u32 words (24 B): [nz0, nz1, nz2, nz3, sign0, sign1].
+fn packK64Plane128(trits: []const u8, out6: []u32) void {
+    var nz: [4]u32 = .{ 0, 0, 0, 0 };
+    var sg: [2]u32 = .{ 0, 0 };
+    var sbit: u32 = 0;
+    for (0..128) |j| {
+        const t = trits[j];
+        if (t != 1) {
+            nz[j >> 5] |= @as(u32, 1) << @as(u5, @intCast(j & 31));
+            if (t == 2) {
+                sg[sbit >> 5] |= @as(u32, 1) << @as(u5, @intCast(sbit & 31));
+            }
+            sbit += 1;
+        }
+    }
+    std.debug.assert(sbit == 64);
+    out6[0] = nz[0];
+    out6[1] = nz[1];
+    out6[2] = nz[2];
+    out6[3] = nz[3];
+    out6[4] = sg[0];
+    out6[5] = sg[1];
 }
 
 /// CPU bit-identity self-tests for every new math trick (0x6400 FP16 decode, SWAR +-17 fix,
@@ -618,7 +657,7 @@ pub fn main() !u8 {
 
     var acc_fails: usize = 0;
 
-    std.debug.print("arms: roof={} arith={} coop_f16_arith={} coop_s8_arith={} base={} pr45={} armA={} armB={} P1_cf16={} P2_cs8={} (part1={} part2={})\n", .{
+    std.debug.print("arms: roof={} arith={} coop_f16_arith={} coop_s8_arith={} base={} pr45={} armA={} armB={} k64={} P1_cf16={} P2_cs8={} (part1={} part2={})\n", .{
         @intFromBool(cfg.roof),
         @intFromBool(cfg.arith),
         @intFromBool(cfg.coop_f16_arith),
@@ -627,6 +666,7 @@ pub fn main() !u8 {
         @intFromBool(cfg.pr45),
         @intFromBool(cfg.arma),
         @intFromBool(cfg.armb),
+        @intFromBool(cfg.k64),
         @intFromBool(cfg.p1),
         @intFromBool(cfg.p2),
         @intFromBool(cfg.part1),
@@ -872,6 +912,16 @@ pub fn main() !u8 {
             if (cfg.armb and caps.has_idot != 0) createPipe(vk, "mb_exp_armb_slm_m4", &spv_exp_armb_slm_m4, 5, @sizeOf(PcExp), cfg.trace) else -1,
             if (cfg.armb and caps.has_idot != 0) createPipe(vk, "mb_exp_armb_slm_m8", &spv_exp_armb_slm_m8, 5, @sizeOf(PcExp), cfg.trace) else -1,
         };
+        const p_exp_k64 = [8]i32{
+            if (cfg.k64) createPipe(vk, "mb_exp_k64_fp32_m1", &spv_exp_k64_m1, 4, @sizeOf(PcExp), cfg.trace) else -1,
+            if (cfg.k64) createPipe(vk, "mb_exp_k64_fp32_m2", &spv_exp_k64_m2, 4, @sizeOf(PcExp), cfg.trace) else -1,
+            if (cfg.k64) createPipe(vk, "mb_exp_k64_fp32_m4", &spv_exp_k64_m4, 4, @sizeOf(PcExp), cfg.trace) else -1,
+            if (cfg.k64 and caps.has_idot != 0) createPipe(vk, "mb_exp_k64_slm_m4", &spv_exp_k64_slm_m4, 5, @sizeOf(PcExp), cfg.trace) else -1,
+            if (cfg.k64 and caps.has_idot != 0) createPipe(vk, "mb_exp_k64_slm_m8", &spv_exp_k64_slm_m8, 5, @sizeOf(PcExp), cfg.trace) else -1,
+            if (cfg.k64 and caps.has_idot != 0) createPipe(vk, "mb_exp_k64_idot_m1", &spv_exp_k64_idot_m1, 5, @sizeOf(PcExp), cfg.trace) else -1,
+            if (cfg.k64 and caps.has_idot != 0) createPipe(vk, "mb_exp_k64_idot_m2", &spv_exp_k64_idot_m2, 5, @sizeOf(PcExp), cfg.trace) else -1,
+            if (cfg.k64 and caps.has_idot != 0) createPipe(vk, "mb_exp_k64_idot_m4", &spv_exp_k64_idot_m4, 5, @sizeOf(PcExp), cfg.trace) else -1,
+        };
         const p_exp_p1_down = if (cfg.p1 and caps.has_coop_f16_64x32x16 != 0 and caps.has_s16 != 0) createPipeSg(vk, "mb_exp_p1_down", &spv_exp_p1_down, 3, @sizeOf(PcExp), 64, cfg.trace) else -1;
         const p_exp_p1_down_m4 = if (cfg.p1 and caps.has_coop_f16_64x16x16 != 0 and caps.has_s16 != 0) createPipeSg(vk, "mb_exp_p1_down_m4", &spv_exp_p1_down_m4, 3, @sizeOf(PcExp), 64, cfg.trace) else -1;
         const p_exp_p1_gu = if (cfg.p1 and caps.has_coop_f16_64x16x16 != 0 and caps.has_s16 != 0) createPipeSg(vk, "mb_exp_p1_gu", &spv_exp_p1_gu, 3, @sizeOf(PcExp), 64, cfg.trace) else -1;
@@ -897,11 +947,12 @@ pub fn main() !u8 {
         const exp_ms = [_]u32{ 1, 2, 4, 16, 64, 256 };
 
         std.debug.print("\n=== Part 1: Expert Kernels (1P & 2P PTQ, L2-warm + DRAM ring at M=1,2) ===\n", .{});
-        std.debug.print("part1_pipes: base={} pr45={} armA={} armB={} P1_cf16={} P2_cs8={}\n", .{
+        std.debug.print("part1_pipes: base={} pr45={} armA={} armB={} k64={} P1_cf16={} P2_cs8={}\n", .{
             @intFromBool(p_exp_m2 >= 0 and p_exp_mb >= 0),
             @intFromBool(p_exp_pr45[0] >= 0),
             @intFromBool(p_exp_arma[0] >= 0),
             @intFromBool(p_exp_armb[0] >= 0),
+            @intFromBool(p_exp_k64[0] >= 0),
             @intFromBool(p_exp_p1_down >= 0 and p_exp_p1_gu >= 0),
             @intFromBool(p_exp_armc_down >= 0 and p_exp_armc_gu >= 0),
         });
@@ -920,6 +971,14 @@ pub fn main() !u8 {
         var w_ring: [32]Buf = undefined;
         w_ring[0] = try Buf.alloc(vk, w_bytes);
         var ring_len: usize = 1;
+
+        const w_k64_words: usize = rows_total * nb * 6;
+        const w_k64_bytes: usize = w_k64_words * 4;
+        const w_k64_sc_words: usize = rows_total * (nb / 2);
+        const w_k64_sc_bytes: usize = w_k64_sc_words * 4;
+        var w_k64_ring: [32]Buf = undefined;
+        var w_k64_sc_ring: [32]Buf = undefined;
+        var k64_ring_len: usize = 0;
 
         // Generate synthetic X [MAX_M, ec.k] in cached host RAM, then copy once to GPU
         const n_x = MAX_M * ec.k;
@@ -940,6 +999,11 @@ pub fn main() !u8 {
         defer alloc.free(w_fp32);
         const w_packed_host = try alloc.alloc(u32, rows_total * row_words);
         defer alloc.free(w_packed_host);
+        const w_k64_host: []u32 = if (ec.planes == 1 and cfg.k64) try alloc.alloc(u32, w_k64_words) else &.{};
+        defer if (ec.planes == 1 and cfg.k64) alloc.free(w_k64_host);
+        const w_k64_sc_host: []u32 = if (ec.planes == 1 and cfg.k64) try alloc.alloc(u32, w_k64_sc_words) else &.{};
+        defer if (ec.planes == 1 and cfg.k64) alloc.free(w_k64_sc_host);
+        if (ec.planes == 1 and cfg.k64) @memset(w_k64_sc_host, 0);
         var trits128: [128]u8 = undefined;
         for (0..rows_total) |r| {
             for (0..nb) |blk| {
@@ -948,12 +1012,38 @@ pub fn main() !u8 {
                     const d_raw: f32 = (if (pl == 0) @as(f32, 0.03) else @as(f32, 0.01)) + rng.float(f32) * 0.02;
                     const d_h = f32ToF16(d_raw);
                     const d_f = f16ToF32(d_h);
-                    for (0..128) |j| {
-                        // ~50% zeros like Sinkguard
-                        const rv = rng.uintLessThan(u32, 4);
-                        const t: u8 = if (rv == 0) 0 else if (rv == 1) 2 else 1;
-                        trits128[j] = t;
-                        w_fp32[r * ec.k + blk * 128 + j] += (@as(f32, @floatFromInt(@as(i32, t) - 1))) * d_f;
+                    if (ec.planes == 1) {
+                        // Exact K=64 nonzeros/128 (shuffled) so K=64 and PTQ1_0 share identical weights & reference!
+                        for (0..64) |j| trits128[j] = if (rng.uintLessThan(u32, 2) == 0) 0 else 2;
+                        for (64..128) |j| trits128[j] = 1;
+                        var sh_i: usize = 127;
+                        while (sh_i > 0) : (sh_i -= 1) {
+                            const sw = rng.uintLessThan(usize, sh_i + 1);
+                            const tmp = trits128[sh_i];
+                            trits128[sh_i] = trits128[sw];
+                            trits128[sw] = tmp;
+                        }
+                        for (0..128) |j| {
+                            w_fp32[r * ec.k + blk * 128 + j] = (@as(f32, @floatFromInt(@as(i32, trits128[j]) - 1))) * d_f;
+                        }
+                        if (cfg.k64) {
+                            const koff = (r * nb + blk) * 6;
+                            packK64Plane128(&trits128, w_k64_host[koff .. koff + 6]);
+                            const sc_idx = r * (nb / 2) + (blk >> 1);
+                            if ((blk & 1) == 0) {
+                                w_k64_sc_host[sc_idx] |= @as(u32, d_h);
+                            } else {
+                                w_k64_sc_host[sc_idx] |= @as(u32, d_h) << 16;
+                            }
+                        }
+                    } else {
+                        for (0..128) |j| {
+                            // ~50% zeros like Sinkguard
+                            const rv = rng.uintLessThan(u32, 4);
+                            const t: u8 = if (rv == 0) 0 else if (rv == 1) 2 else 1;
+                            trits128[j] = t;
+                            w_fp32[r * ec.k + blk * 128 + j] += (@as(f32, @floatFromInt(@as(i32, t) - 1))) * d_f;
+                        }
                     }
                     const off = r * row_words + (blk * ec.planes + pl) * 7;
                     packPtqPlane128(&trits128, d_h, w_packed_host[off .. off + 7]);
@@ -969,6 +1059,18 @@ pub fn main() !u8 {
                     @memcpy(rb.ptr[0..w_bytes], w_host_bytes);
                     w_ring[ring_len] = rb;
                 } else break;
+            }
+            if (cfg.k64) {
+                const k64_bytes_slice = std.mem.sliceAsBytes(w_k64_host);
+                const k64_sc_slice = std.mem.sliceAsBytes(w_k64_sc_host);
+                while (k64_ring_len < ring_len) : (k64_ring_len += 1) {
+                    const bw = Buf.tryAlloc(vk, w_k64_bytes) orelse break;
+                    const bs = Buf.tryAlloc(vk, w_k64_sc_bytes) orelse break;
+                    @memcpy(bw.ptr[0..w_k64_bytes], k64_bytes_slice);
+                    @memcpy(bs.ptr[0..w_k64_sc_bytes], k64_sc_slice);
+                    w_k64_ring[k64_ring_len] = bw;
+                    w_k64_sc_ring[k64_ring_len] = bs;
+                }
             }
         }
 
@@ -1026,6 +1128,48 @@ pub fn main() !u8 {
                         for (0.._w_ring.len) |ri| {
                             @memcpy(ids[0.._tpl.len], _tpl);
                             ids[_w_slot] = _w_ring[ri].id;
+                            sets[ri] = c.mb_l0_make_set(_vk, _pipe, &ids, @intCast(_tpl.len));
+                            if (sets[ri] < 0) return error.VkSetFailed;
+                        }
+                        @memset(_y_buf.ptr[0 .. _pc.m_tok * _pc.n * 4], 0);
+                        if (c.mb_l0_begin(_vk) != 0) return error.VkBeginFailed;
+                        c.mb_l0_dispatch(_vk, _pipe, sets[0], &_pc, @sizeOf(PcExp), _gx, _gy, 1);
+                        if (c.mb_l0_submit_wait(_vk) != 0) return error.VkSubmitFailed;
+                        const err = checkErrF32(_y_buf.asF32(), _ref, _pc.m_tok * _pc.n);
+                        if (!(err.rms_rel <= _max_rms)) {
+                            _acc_fails.* += 1;
+                            std.debug.print("ACCURACY FAIL {s} M={} ring={} {s} max_rel={e:.2} rms_rel={e:.2} > {d:.4} worst[{d}]={e:.3} vs {e:.3} (continuing)\n", .{ _shape, _pc.m_tok, _w_ring.len, _name, err.max_rel, err.rms_rel, _max_rms, err.worst_idx, err.worst_got, err.worst_ref });
+                            return .{ .us = 0.0, .err = err, .ok = false };
+                        }
+                        const us = try benchDispatch(_vk, _pipe, sets[0.._w_ring.len], &_pc, @sizeOf(PcExp), _gx, _gy, _wu, _it);
+                        return .{ .us = us, .err = err, .ok = true };
+                    }
+                    fn runPair(
+                        _vk: *anyopaque,
+                        _pipe: i32,
+                        _tpl: []const i32,
+                        _w_slot: usize,
+                        _sc_slot: usize,
+                        _w_ring: []const Buf,
+                        _sc_ring: []const Buf,
+                        _pc: PcExp,
+                        _gx: u32,
+                        _gy: u32,
+                        _y_buf: Buf,
+                        _ref: []const f64,
+                        _wu: usize,
+                        _it: usize,
+                        _max_rms: f64,
+                        _shape: []const u8,
+                        _name: []const u8,
+                        _acc_fails: *usize,
+                    ) !struct { us: f64, err: ErrStats, ok: bool } {
+                        var sets: [32]i32 = undefined;
+                        var ids: [8]i32 = undefined;
+                        for (0.._w_ring.len) |ri| {
+                            @memcpy(ids[0.._tpl.len], _tpl);
+                            ids[_w_slot] = _w_ring[ri].id;
+                            ids[_sc_slot] = _sc_ring[ri].id;
                             sets[ri] = c.mb_l0_make_set(_vk, _pipe, &ids, @intCast(_tpl.len));
                             if (sets[ri] < 0) return error.VkSetFailed;
                         }
@@ -1141,6 +1285,35 @@ pub fn main() !u8 {
                     if (p_exp_armb[4] >= 0 and (m_tok % 8 == 0)) {
                         const r = try evalExp.run(vk, p_exp_armb[4], &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, b_y_f32.id }, 3, w_ring[0..use_ring], pc, (ec.n + 63) / 64, m_tok / 8, b_y_f32, ref_buf, wu, it, 5e-2, ec.name, "armB_slm8", &acc_fails);
                         evalExp.printRow(ec.name, m_tok, use_ring, "armB_slm8", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
+                    }
+                }
+
+                // 4b. Fixed-K=64 one-plane expert arm (24 B [16 B nz, 8 B signs] paired as 3 uvec4 + packed u16 scales = 26 B/blk)
+                if (ec.planes == 1 and k64_ring_len > 0) {
+                    const use_k64_ring = @min(use_ring, k64_ring_len);
+                    const k64_bytes_fp32: f64 = @as(f64, @floatFromInt(w_k64_bytes + w_k64_sc_bytes + m_tok * ec.k * 4 + m_tok * ec.n * 4));
+                    const k64_bytes_i8: f64 = @as(f64, @floatFromInt(w_k64_bytes + w_k64_sc_bytes + m_tok * ec.k + m_tok * ec.n * 4));
+                    if (m_tok <= 4) {
+                        const k64_pipe: i32 = if (m_tok == 1) p_exp_k64[0] else if (m_tok == 2) p_exp_k64[1] else p_exp_k64[2];
+                        if (k64_pipe >= 0) {
+                            const k64_gx: u32 = if (ec.mode == 0) (ec.n + 7) / 8 else (ec.n + 3) / 4;
+                            const r = try evalExp.runPair(vk, k64_pipe, &[_]i32{ b_x_f32.id, 0, 0, b_y_f32.id }, 1, 2, w_k64_ring[0..use_k64_ring], w_k64_sc_ring[0..use_k64_ring], pc, k64_gx, 1, b_y_f32, ref_buf, wu, it, 1e-3, ec.name, "k64_fp32", &acc_fails);
+                            evalExp.printRow(ec.name, m_tok, use_k64_ring, "k64_fp32", r.us, r.ok, k64_bytes_fp32, roof, base_us, pr45_us, r.err);
+                        }
+                        const k64i_pipe: i32 = if (m_tok == 1) p_exp_k64[5] else if (m_tok == 2) p_exp_k64[6] else p_exp_k64[7];
+                        if (k64i_pipe >= 0) {
+                            const r = try evalExp.runPair(vk, k64i_pipe, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_f32.id }, 2, 3, w_k64_ring[0..use_k64_ring], w_k64_sc_ring[0..use_k64_ring], pc, (ec.n + 15) / 16, 1, b_y_f32, ref_buf, wu, it, 5e-2, ec.name, "k64_idot", &acc_fails);
+                            evalExp.printRow(ec.name, m_tok, use_k64_ring, "k64_idot", r.us, r.ok, k64_bytes_i8, roof, base_us, pr45_us, r.err);
+                        }
+                    } else {
+                        if (p_exp_k64[3] >= 0) {
+                            const r = try evalExp.runPair(vk, p_exp_k64[3], &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_f32.id }, 2, 3, w_k64_ring[0..use_k64_ring], w_k64_sc_ring[0..use_k64_ring], pc, (ec.n + 63) / 64, m_tok / 4, b_y_f32, ref_buf, wu, it, 5e-2, ec.name, "k64_slm4", &acc_fails);
+                            evalExp.printRow(ec.name, m_tok, use_k64_ring, "k64_slm4", r.us, r.ok, k64_bytes_i8, roof, base_us, pr45_us, r.err);
+                        }
+                        if (p_exp_k64[4] >= 0 and (m_tok % 8 == 0)) {
+                            const r = try evalExp.runPair(vk, p_exp_k64[4], &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_f32.id }, 2, 3, w_k64_ring[0..use_k64_ring], w_k64_sc_ring[0..use_k64_ring], pc, (ec.n + 63) / 64, m_tok / 8, b_y_f32, ref_buf, wu, it, 5e-2, ec.name, "k64_slm8", &acc_fails);
+                            evalExp.printRow(ec.name, m_tok, use_k64_ring, "k64_slm8", r.us, r.ok, k64_bytes_i8, roof, base_us, pr45_us, r.err);
+                        }
                     }
                 }
 
