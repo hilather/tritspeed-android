@@ -232,7 +232,7 @@ final class ConnectServer {
         boolean ran;
         try {
             ran = EngineBridge.tryGenerate(model, sent.toString(),
-                    () -> EngineSetup.apply(app, EngineSetup.fastModeOn(app), replyTokens, effFinal, dryMultFinal, dryAllowFinal), delta -> {
+                    () -> EngineSetup.apply(app, replyTokens, effFinal, dryMultFinal, dryAllowFinal), delta -> {
                 if (gone.get()) return;
                 paceMonitor.observeStats(EngineBridge.readStats());
                 String full = new String(delta, StandardCharsets.UTF_8);

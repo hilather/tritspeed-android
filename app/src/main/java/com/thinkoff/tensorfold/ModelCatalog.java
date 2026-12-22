@@ -167,8 +167,8 @@ final class ModelCatalog {
     static List<ModelEntry> defaultEntries() {
         ModelEntry twinplane = new ModelEntry(
                 ID_TWINPLANE,
-                "Qwen4 Twinplane",
-                "Twinplane",
+                "Qwen4 Twinplane (strong)",
+                "Twinplane (strong)",
                 "Best quality (~13 GB experts). Streams experts from storage through the default expert cache.",
                 FOLDER_TWINPLANE,
                 PackKind.TWINPLANE,
@@ -186,14 +186,14 @@ final class ModelCatalog {
 
         ModelEntry oneplane = new ModelEntry(
                 ID_ONEPLANE,
-                "Qwen4 One-Plane (Phone)",
-                "One-Plane",
-                "Faster phone build (~5.2 GB, all experts resident in memory). Lower storage and higher decode speed.",
+                "Qwen4 Sinkguard (Phone, fast)",
+                "Sinkguard (fast)",
+                "Faster phone build (~5.2 GB, one-plane experts, all kept experts resident in memory). Lower storage and higher decode speed.",
                 FOLDER_ONEPLANE,
                 PackKind.ONEPLANE,
                 PACK_ONEPLANE,
                 false,  // Heretic edit unset for one-plane phone pack
-                5000,   // 5,000 MB holds all 7,503 experts; 5,300 MB was killed for low memory on a 12 GB phone
+                5000,   // 5,000 MB holds every kept expert of the pack; 5,300 MB was killed for low memory on a 12 GB phone
                 7L * ONE_GIB,
                 Math.round(5.2 * ONE_GIB),
                 "",
@@ -1275,10 +1275,19 @@ final class ModelCatalog {
         return out;
     }
 
-    /** Effective download base URL for this install (File base URL, else Manifest URL's directory, else legacy custom URL). */
+    /** Effective download base URL for this install (File base URL, else Manifest URL's directory). */
     static String effectiveBaseUrl(Context ctx) {
-        String eff = effectiveBaseUrl(fileBaseUrl(ctx), manifestUrl(ctx));
-        if (!eff.isEmpty()) return eff;
-        return ModelDownloader.customBaseUrl(ctx);
+        return effectiveBaseUrl(fileBaseUrl(ctx), manifestUrl(ctx));
+    }
+
+    /**
+     * Moves the retired Settings field "Advanced: Custom model download URL" into Models → File base URL, once,
+     * unless a File base URL is already set, then clears it. The Models screen is the one place for the source now.
+     */
+    static void migrateLegacyCustomUrl(Context ctx) {
+        String legacy = ModelDownloader.customBaseUrl(ctx);
+        if (legacy.isEmpty()) return;
+        if (fileBaseUrl(ctx).isEmpty()) setFileBaseUrl(ctx, legacy);
+        ModelDownloader.setCustomBaseUrl(ctx, "");
     }
 }

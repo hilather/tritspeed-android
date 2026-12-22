@@ -126,6 +126,23 @@ public final class PerfSettingsTest {
         int auto12Full = EngineSetup.autoCacheMb(8000, 11085, true, false);
         check(auto12Full == 5458, "12 GB autoCacheMb cap: " + auto12Full);
 
+        // Retired 2-bit pack cleanup: deletes only experts_q2.bin(.tmp) in the twinplane folder
+        try {
+            java.io.File ext = java.nio.file.Files.createTempDirectory("tf_retired_test").toFile();
+            java.io.File twin = new java.io.File(ext, ModelCatalog.FOLDER_TWINPLANE);
+            check(twin.mkdirs(), "make twinplane dir");
+            java.nio.file.Files.write(new java.io.File(twin, "experts_q2.bin").toPath(), new byte[10]);
+            java.nio.file.Files.write(new java.io.File(twin, "experts_q2.bin.tmp").toPath(), new byte[3]);
+            java.nio.file.Files.write(new java.io.File(twin, "experts_ts.bin").toPath(), new byte[5]);
+            check(EngineSetup.deleteRetiredFiles(ext) == 13L, "retired files freed 13 bytes");
+            check(!new java.io.File(twin, "experts_q2.bin").exists(), "q2 pack deleted");
+            check(new java.io.File(twin, "experts_ts.bin").isFile(), "ternary pack kept");
+            check(EngineSetup.deleteRetiredFiles(ext) == 0L, "second run frees nothing");
+            check(EngineSetup.deleteRetiredFiles(null) == 0L, "null dir is a no-op");
+        } catch (java.io.IOException e) {
+            throw new RuntimeException(e);
+        }
+
         // Twinplane pack discovery returns null when absent
         check(EngineSetup.resolveTwinplanePack(new java.io.File("/nonexistent_tf_dir"),
                 new java.io.File("/nonexistent_tf_pack.bin")) == null, "missing pack must return null");
