@@ -555,6 +555,11 @@ public final class ChatActivity extends Activity {
     private TextView searchConfirmSendBtn;
     private TextView searchConfirmSkipBtn;
     private TextView speedReadoutView;
+    private TextView rememberedBanner;
+    private volatile int lastTurnTotalPromptTokens = 0;
+    private volatile int lastSavedStatePromptTokens = 0;
+    private volatile String pendingDeferredStateChatId = null;
+    private final java.util.concurrent.atomic.AtomicInteger stateClearGen = new java.util.concurrent.atomic.AtomicInteger(0);
     private volatile PerfStats.Snapshot lastPerfStats = PerfStats.Snapshot.EMPTY;
     private volatile Pace.Monitor activePaceMonitor;
     private volatile boolean stoppedTooHot = false;
@@ -568,10 +573,26 @@ public final class ChatActivity extends Activity {
             lastPerfStats = snap;
             Pace.Monitor pm = activePaceMonitor;
             if (pm != null) pm.observeStats(snap);
+            checkDeferredStateLoadStatusOnUi();
             updateSpeedReadout(snap);
             uiHandler.postDelayed(this, 1000);
         }
     };
+
+    /** Polls lock-free tf_vk_state_load_status() during a reply following a deferred load to drop stale states early. */
+    private void checkDeferredStateLoadStatusOnUi() {
+        final String deferredId = pendingDeferredStateChatId;
+        if (deferredId == null || !deferredId.equals(chatId)) return;
+        long st = EngineBridge.stateLoadStatus();
+        if (st == EngineBridge.STATE_STATUS_DEFERRED || st == EngineBridge.ERR_UNSUPPORTED) return;
+        pendingDeferredStateChatId = null;
+        if (EngineBridge.isStateLoadRefused(st)) {
+            lastSavedStatePromptTokens = 0;
+            showStateRefusedNote();
+            final File appFilesDir = getFilesDir();
+            ioWorker.execute(() -> StateStore.delete(appFilesDir, deferredId));
+        }
+    }
 
     private void updateSpeedReadout(PerfStats.Snapshot snap) {
         if (speedReadoutView == null) return;
@@ -617,7 +638,7 @@ public final class ChatActivity extends Activity {
     private volatile boolean busy = false;
     private boolean submitting = false;
     private boolean scrollPending = false;
-    private int epoch = 0;
+    private volatile int epoch = 0;
     private long genStartNano = 0;
     private long firstTokenNano = 0;
     private JSONArray history = new JSONArray();
@@ -631,8 +652,8 @@ public final class ChatActivity extends Activity {
     private int turnNotesAt = -1;
     /** Most tokens of notes in front of one question (ChatContext.tokens' estimate). */
     private static final int NOTES_CAP_TOKENS = 256;
-    /** The open chat's ID in ChatStore; null until its first save. */
-    private String chatId = null;
+    /** The open chat's ID in ChatStore; null until its first turn/save. */
+    private volatile String chatId = null;
     private TextView chatsBtn;
     /** The open chat was already told it is sent only in part. */
     private boolean contextTrimNoted = false;
@@ -964,6 +985,8 @@ public final class ChatActivity extends Activity {
         maybeShowWebToolsNotice();
         ioWorker.execute(() -> ImageAttachment.sweepOrphanedRgbCache(this));
         libraryWorker.execute(() -> LibraryIndex.ensureScheduledIfNeeded(getApplicationContext()));
+        // Sweep orphaned .tfs.tmp files on worker (serialized with state saves so an active temp file is never touched).
+        worker.execute(() -> StateStore.sweepOrphanedTemps(getFilesDir()));
         if (b == null) handleIncomingShareIntent(getIntent());
     }
 
@@ -1211,6 +1234,18 @@ public final class ChatActivity extends Activity {
         speedReadoutView.setMaxLines(2);
         speedReadoutView.setVisibility(View.GONE);
         wrapper.addView(speedReadoutView, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // Remembered-document state banner (shown when a saved reading state is ready for this chat)
+        rememberedBanner = new TextView(this);
+        rememberedBanner.setText("📄 Document remembered, no re-read needed");
+        rememberedBanner.setTextSize(11f);
+        rememberedBanner.setTypeface(null, Typeface.BOLD);
+        rememberedBanner.setTextColor(DOT_READY);
+        rememberedBanner.setBackgroundColor(0xD1111A16);
+        rememberedBanner.setPadding(dp(14), dp(4), dp(12), dp(5));
+        rememberedBanner.setVisibility(View.GONE);
+        wrapper.addView(rememberedBanner, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // Inline follow-up web search confirmation bar (shown in tainted turns before sending a search query)
@@ -2631,7 +2666,7 @@ public final class ChatActivity extends Activity {
     private void saveChat() {
         if (busy || bubbles.length() == 0) return;
         if (chatId == null) chatId = ChatStore.newId();
-        ChatStore.save(getFilesDir(), chatId, history, bubbles, canvasMode, lastCanvasHtml, reasoningEffort);
+        ChatStore.save(getFilesDir(), chatId, history, bubbles, canvasMode, lastCanvasHtml, reasoningEffort, chatWindowOverride);
     }
 
     /**
@@ -2652,7 +2687,8 @@ public final class ChatActivity extends Activity {
 
     /** Puts a saved chat on screen and in the model's history (the whole history is sent each turn). */
     private void drawChat(JSONObject saved) {
-        chatWindowOverride = 0;
+        int savedOverride = saved.optInt("windowOverride", 0);
+        chatWindowOverride = savedOverride > 0 ? ContextWindow.normalize(savedOverride) : 0;
         clearPendingAttachment(true);
         history = saved.optJSONArray("history");
         bubbles = saved.optJSONArray("bubbles");
@@ -2675,6 +2711,222 @@ public final class ChatActivity extends Activity {
         if (saved.has("canvasHtml")) loadCanvasHtml(saved.optString("canvasHtml"));
         if (saved.optBoolean("canvas") != canvasMode) toggleCanvasMode();
         refreshMemReadout();
+        maybePreloadRememberedState();
+    }
+
+    private void showRememberedBanner(String text, int color, int bgColor) {
+        if (rememberedBanner != null) {
+            rememberedBanner.setText(text);
+            rememberedBanner.setTextColor(color);
+            rememberedBanner.setBackgroundColor(bgColor);
+            rememberedBanner.setVisibility(View.VISIBLE);
+        }
+    }
+
+    private void updateRememberedBanner(boolean visible) {
+        if (visible) {
+            showRememberedBanner("📄 Loaded saved reading — no re-read needed", DOT_READY, 0xD1111A16);
+        } else if (rememberedBanner != null) {
+            rememberedBanner.setVisibility(View.GONE);
+        }
+    }
+
+    private void showStateRefusedNote() {
+        showRememberedBanner("Re-reading this chat from the start", TEXT_MUTED, 0xD118141E);
+    }
+
+    private String stateModelPackFingerprint() {
+        String folder = EngineSetup.modelFolder(this);
+        boolean twoBit = fastModeOn();
+        int expBits = EngineSetup.expertBits(this);
+        boolean top6 = EngineSetup.top6(this);
+        boolean draft = EngineSetup.draftingOn(this);
+        File tsPack = twoBit ? null : EngineSetup.twinplanePackFile(this);
+        String tsPath = tsPack != null ? tsPack.getAbsolutePath() : "";
+        File hereticPack = (tsPack != null && EngineSetup.hereticOn(this))
+                ? EngineSetup.hereticExpertsPackFile(this) : null;
+        String hereticPath = hereticPack != null ? hereticPack.getAbsolutePath() : "";
+        boolean q2Pack = twoBit && EngineSetup.packOn(this);
+        int pinPct = (EngineSetup.pinEnabled(this) && EngineSetup.pinPct(this) > 0)
+                ? EngineSetup.pinPct(this) : 0;
+        String mDir = EngineSetup.modelPath(this);
+        String heatPath = mDir != null ? new File(mDir, "expert_heat.bin").getAbsolutePath() : "";
+        return folder + "/q" + expBits + "/k" + (top6 ? 6 : 8) + "/mtp=" + (draft ? 1 : 0)
+                + "/q2=" + (q2Pack ? 1 : 0) + "/pin=" + pinPct
+                + "/ts=" + tsPath + "/heretic=" + hereticPath + "/heat=" + heatPath;
+    }
+
+    private String stateEngineBuildFingerprint() {
+        String base = "unknown";
+        try {
+            android.content.pm.PackageInfo pi = getPackageManager().getPackageInfo(getPackageName(), 0);
+            base = (pi.versionName == null ? "" : pi.versionName) + "/" + pi.getLongVersionCode()
+                    + "/" + pi.lastUpdateTime;
+        } catch (Exception ignored) {}
+        try {
+            String libDir = getApplicationInfo().nativeLibraryDir;
+            if (libDir != null) {
+                File so = new File(libDir, "libtensorfold_chat.so");
+                if (so.isFile()) {
+                    return base + "/" + so.length() + ":" + so.lastModified();
+                }
+            }
+        } catch (Exception ignored) {}
+        return base;
+    }
+
+    /**
+     * When reopening a chat that has a saved reading state (and engine supports state_save),
+     * verifies the model pack + engine build + context window sidecar first (deleting mismatches
+     * without calling native loadState), then preloads on the serial engine worker thread.
+     */
+    private void maybePreloadRememberedState() {
+        final String id = chatId;
+        final EngineCaps caps = currentCaps();
+        if (!caps.stateSave || id == null || !StateStore.hasState(getFilesDir(), id)) {
+            lastSavedStatePromptTokens = 0;
+            updateRememberedBanner(false);
+            return;
+        }
+        final String modelPack = stateModelPackFingerprint();
+        final String engineBuild = stateEngineBuildFingerprint();
+        final int win = activeWindow();
+        if (!StateStore.verifyOrDeleteMismatch(getFilesDir(), id, modelPack, engineBuild, win)) {
+            lastSavedStatePromptTokens = 0;
+            showStateRefusedNote();
+            return;
+        }
+        StateStore.Meta meta = StateStore.readMeta(getFilesDir(), id);
+        lastSavedStatePromptTokens = meta != null ? meta.promptTokens : 0;
+        showRememberedBanner("Loading saved reading…", TEXT_MUTED, 0xD114161D);
+        final int loadEpoch = epoch;
+        final File stateFile = StateStore.stateFile(getFilesDir(), id);
+        if (stateFile == null) {
+            updateRememberedBanner(false);
+            return;
+        }
+        worker.execute(() -> {
+            if (destroyed || epoch != loadEpoch || !id.equals(chatId)) return;
+            if (id.equals(EngineBridge.activeStateChatId())) {
+                StateStore.touch(getFilesDir(), id);
+                onUi(() -> {
+                    if (epoch == loadEpoch && id.equals(chatId)) updateRememberedBanner(true);
+                });
+                return;
+            }
+            long tok = EngineBridge.loadState(stateFile.getAbsolutePath(), id, () -> applyEngineEnv(fastModeOn()));
+            if (tok >= 0) {
+                long loadSt = EngineBridge.stateLoadStatus();
+                if (EngineBridge.isStateLoadRefused(loadSt)) {
+                    pendingDeferredStateChatId = null;
+                    StateStore.delete(getFilesDir(), id);
+                    lastSavedStatePromptTokens = 0;
+                    onUi(() -> {
+                        if (epoch == loadEpoch && id.equals(chatId)) {
+                            showStateRefusedNote();
+                        }
+                    });
+                } else {
+                    pendingDeferredStateChatId = (loadSt == EngineBridge.STATE_STATUS_DEFERRED) ? id : null;
+                    StateStore.touch(getFilesDir(), id);
+                    onUi(() -> {
+                        if (epoch == loadEpoch && id.equals(chatId)) updateRememberedBanner(true);
+                    });
+                }
+            } else if (tok != EngineBridge.ERR_UNSUPPORTED) {
+                // State refused (corrupt or incompatible): delete silently + plain note.
+                StateStore.delete(getFilesDir(), id);
+                lastSavedStatePromptTokens = 0;
+                onUi(() -> {
+                    if (epoch == loadEpoch && id.equals(chatId)) {
+                        showStateRefusedNote();
+                    }
+                });
+            } else {
+                onUi(() -> {
+                    if (epoch == loadEpoch && id.equals(chatId)) updateRememberedBanner(false);
+                });
+            }
+        });
+    }
+
+    /**
+     * Saves the current chat's reading state in the background after a reply ONLY on the first save
+     * (>= 1,000 tokens) or after meaningful prompt growth (avoiding rewriting ~400 MB on every short reply).
+     */
+    private void maybeSaveRememberedStateAsync(final String id, final int saveEpoch, final int promptTokens) {
+        final EngineCaps caps = currentCaps();
+        if (id == null || !caps.stateSave) return;
+        final File filesDir = getFilesDir();
+        final int capMb = StateStore.normalizeCapMb(getPreferences(0).getInt(StateStore.PREF_CAP_MB, StateStore.DEFAULT_CAP_MB));
+        boolean hasExisting = StateStore.hasState(filesDir, id);
+        if (!StateStore.shouldSaveAfterReply(promptTokens, lastSavedStatePromptTokens, hasExisting,
+                StateStore.DEFAULT_MIN_TOKENS, filesDir.getUsableSpace(), caps.kvBytesPerToken,
+                StateStore.capBytesFromMb(capMb))) {
+            return;
+        }
+        enqueueStateSave(id, saveEpoch, promptTokens, false);
+    }
+
+    /**
+     * Saves any unsaved prompt growth when leaving a chat (switching chats, starting a new chat, or backgrounding),
+     * optionally resetting live engine ownership afterwards on the serial worker thread.
+     */
+    private boolean maybeSaveRememberedStateOnLeave(final String id, final int promptTokens, final boolean resetAfter) {
+        final EngineCaps caps = currentCaps();
+        if (id == null || !caps.stateSave || !id.equals(EngineBridge.activeStateChatId())) return false;
+        final File filesDir = getFilesDir();
+        final int capMb = StateStore.normalizeCapMb(getPreferences(0).getInt(StateStore.PREF_CAP_MB, StateStore.DEFAULT_CAP_MB));
+        boolean hasExisting = StateStore.hasState(filesDir, id);
+        if (!StateStore.shouldSaveOnLeave(promptTokens, lastSavedStatePromptTokens, hasExisting,
+                StateStore.DEFAULT_MIN_TOKENS, filesDir.getUsableSpace(), caps.kvBytesPerToken,
+                StateStore.capBytesFromMb(capMb))) {
+            return false;
+        }
+        enqueueStateSave(id, epoch, promptTokens, resetAfter);
+        return true;
+    }
+
+    private void enqueueStateSave(final String id, final int saveEpoch, final int promptTokens, final boolean onLeave) {
+        final File filesDir = getFilesDir();
+        final int capMb = StateStore.normalizeCapMb(getPreferences(0).getInt(StateStore.PREF_CAP_MB, StateStore.DEFAULT_CAP_MB));
+        final int saveGen = stateClearGen.get();
+        final String modelPack = stateModelPackFingerprint();
+        final String engineBuild = stateEngineBuildFingerprint();
+        final int win = activeWindow();
+        worker.execute(() -> {
+            if (destroyed || stateClearGen.get() != saveGen) return;
+            if (!onLeave && (busy || epoch != saveEpoch || !id.equals(chatId))) return;
+            File tmp = StateStore.tempFile(filesDir, id);
+            if (tmp == null) return;
+            long t0 = System.nanoTime();
+            // EngineBridge.saveState atomically checks activeStateChatId == id inside EngineBridge.LOCK.
+            long written = EngineBridge.saveState(id, tmp.getAbsolutePath());
+            long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
+            StateStore.Meta meta = new StateStore.Meta(modelPack, engineBuild, win, promptTokens, System.currentTimeMillis());
+            boolean committed = written > 0 && StateStore.commitTempWithMeta(filesDir, id, meta,
+                    () -> !destroyed && stateClearGen.get() == saveGen
+                            && (onLeave || (epoch == saveEpoch && id.equals(chatId))));
+            if (committed) {
+                android.util.Log.i("tritspeed", String.format(java.util.Locale.US,
+                        "Saved chat state %s: %s (%d prompt tokens) in %d ms%s",
+                        id, StateStore.formatSize(written), promptTokens, elapsedMs, onLeave ? " [on-leave]" : ""));
+                StateStore.evictToCap(filesDir, StateStore.capBytesFromMb(capMb), id);
+                if (!onLeave) {
+                    lastSavedStatePromptTokens = promptTokens;
+                    onUi(() -> {
+                        if (epoch == saveEpoch && stateClearGen.get() == saveGen && id.equals(chatId)) {
+                            updateRememberedBanner(true);
+                        }
+                    });
+                }
+            } else if (tmp.exists()) {
+                tmp.delete();
+            }
+            if (onLeave && !id.equals(chatId)) {
+                EngineBridge.reset();
+            }
+        });
     }
 
     private void maybeShowWebToolsNotice() {
@@ -2858,6 +3110,8 @@ public final class ChatActivity extends Activity {
 
     private void clearChat() {
         if (busy) return;
+        // Flush any unsaved remembered-document growth before leaving this chat (serialized on worker ahead of reset).
+        boolean queuedLeaveSave = maybeSaveRememberedStateOnLeave(chatId, lastTurnTotalPromptTokens, true);
         voice.stop();
         epoch++;
         history = new JSONArray();
@@ -2885,7 +3139,11 @@ public final class ChatActivity extends Activity {
         destroyMessageWebViews();
         messages.removeAllViews();
         welcomeContainer.setVisibility(View.VISIBLE);
-        EngineBridge.reset();
+        updateRememberedBanner(false);
+        lastTurnTotalPromptTokens = 0;
+        lastSavedStatePromptTokens = 0;
+        pendingDeferredStateChatId = null;
+        if (!queuedLeaveSave) EngineBridge.reset();
         refreshModelCheck();
         updateNewChatButton();
     }
@@ -4167,6 +4425,16 @@ public final class ChatActivity extends Activity {
             Toast.makeText(this, "This chat is longer than the model's memory: it now remembers only the newest part. "
                     + "Start a new chat for a fresh topic.", Toast.LENGTH_LONG).show();
         }
+        int sentEstTokens = 0;
+        for (int i = 0; i < sent.length(); i++) {
+            sentEstTokens += ChatContext.estimate(sent.optJSONObject(i));
+        }
+        if (depth == 0) {
+            lastTurnTotalPromptTokens = 0;
+        }
+        final int turnSentTokens = Math.max(sentEstTokens, estimatedPromptTokens);
+        // Ensure a stable chatId exists before generation so EngineBridge tracks activeStateChatId atomically.
+        if (chatId == null) chatId = ChatStore.newId();
         final String formatted = sent.toString();
         final StringBuilder answer = new StringBuilder();
         final int[] count = {0};
@@ -4226,7 +4494,56 @@ public final class ChatActivity extends Activity {
                 uiHandler.removeCallbacks(speedTicker);
                 uiHandler.postDelayed(speedTicker, 1000);
                 try {
-                    EngineBridge.generate(modelPath, formatted, () -> applyEngineEnv(fastModeOn(), replyTokens, extraVisionMb), delta -> onUi(() -> {
+                    final String stateChatId = chatId;
+                    final boolean canStateSave = currentCaps().stateSave;
+                    final String stateModelPack = stateModelPackFingerprint();
+                    final String stateEngineBuild = stateEngineBuildFingerprint();
+                    EngineBridge.generate(modelPath, formatted, stateChatId, () -> {
+                        applyEngineEnv(fastModeOn(), replyTokens, extraVisionMb);
+                        // Reload saved state if another caller (e.g. ConnectServer) displaced the live state.
+                        if (canStateSave && stateChatId != null
+                                && !stateChatId.equals(EngineBridge.activeStateChatId())
+                                && StateStore.hasState(getFilesDir(), stateChatId)) {
+                            if (!StateStore.verifyOrDeleteMismatch(getFilesDir(), stateChatId,
+                                    stateModelPack, stateEngineBuild, win)) {
+                                lastSavedStatePromptTokens = 0;
+                                onUi(() -> {
+                                    if (epoch == turn && stateChatId.equals(chatId)) {
+                                        showStateRefusedNote();
+                                    }
+                                });
+                            } else {
+                                File sf = StateStore.stateFile(getFilesDir(), stateChatId);
+                                if (sf != null) {
+                                    long loadedTok = EngineBridge.loadState(sf.getAbsolutePath(), stateChatId, null);
+                                    if (loadedTok >= 0) {
+                                        long loadSt = EngineBridge.stateLoadStatus();
+                                        if (EngineBridge.isStateLoadRefused(loadSt)) {
+                                            pendingDeferredStateChatId = null;
+                                            StateStore.delete(getFilesDir(), stateChatId);
+                                            lastSavedStatePromptTokens = 0;
+                                            onUi(() -> {
+                                                if (epoch == turn && stateChatId.equals(chatId)) {
+                                                    showStateRefusedNote();
+                                                }
+                                            });
+                                        } else {
+                                            pendingDeferredStateChatId = (loadSt == EngineBridge.STATE_STATUS_DEFERRED) ? stateChatId : null;
+                                            StateStore.touch(getFilesDir(), stateChatId);
+                                        }
+                                    } else if (loadedTok != EngineBridge.ERR_UNSUPPORTED) {
+                                        StateStore.delete(getFilesDir(), stateChatId);
+                                        lastSavedStatePromptTokens = 0;
+                                        onUi(() -> {
+                                            if (epoch == turn && stateChatId.equals(chatId)) {
+                                                showStateRefusedNote();
+                                            }
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }, delta -> onUi(() -> {
                         if (epoch != turn) return;
                         if (firstTokenNano == 0) {
                             firstTokenNano = System.nanoTime();
@@ -4267,8 +4584,27 @@ public final class ChatActivity extends Activity {
                     uiHandler.removeCallbacks(speedTicker);
                     paceMon.stop();
                     activePaceMonitor = null;
+                    // Check outcome of any deferred state load after this first reply (handles replies shorter than 1 s too).
+                    final String deferredId = pendingDeferredStateChatId;
+                    if (deferredId != null && deferredId.equals(chatId)) {
+                        long loadSt = EngineBridge.stateLoadStatus();
+                        if (loadSt != EngineBridge.STATE_STATUS_DEFERRED) {
+                            pendingDeferredStateChatId = null;
+                        }
+                        if (EngineBridge.isStateLoadRefused(loadSt)) {
+                            StateStore.delete(getFilesDir(), deferredId);
+                            lastSavedStatePromptTokens = 0;
+                            onUi(() -> {
+                                if (epoch == turn && deferredId.equals(chatId)) {
+                                    showStateRefusedNote();
+                                }
+                            });
+                        }
+                    }
                     PerfStats.Snapshot finalSnap = EngineBridge.readStats();
                     lastPerfStats = finalSnap;
+                    int snapTotal = Math.max(finalSnap.prefillTokens, finalSnap.promptTokensTotal);
+                    lastTurnTotalPromptTokens = Math.max(lastTurnTotalPromptTokens, Math.max(turnSentTokens, snapTotal));
                     if (finalSnap.prefillTokens >= 32 && finalSnap.prefillTps() > 0.0) {
                         EngineSetup.recordPromptSpeed(ChatActivity.this, finalSnap.prefillTps());
                     }
@@ -4505,6 +4841,13 @@ public final class ChatActivity extends Activity {
             if (failedTurns >= 2) {
                 history = new JSONArray();
                 failedTurns = 0;
+                String staleId = chatId;
+                if (staleId != null) {
+                    stateClearGen.incrementAndGet();
+                    ioWorker.execute(() -> StateStore.delete(getFilesDir(), staleId));
+                }
+                EngineBridge.reset();
+                updateRememberedBanner(false);
                 reply.body.append("\n\nThis chat may be too long for the model. It starts fresh from your "
                         + "next message: the messages above stay here but are no longer in its memory.");
             } else if (depth == 0) {
@@ -4541,6 +4884,9 @@ public final class ChatActivity extends Activity {
         activeTurnWaitEstimateSecs = 0L;
         pendingTurnSteps.clear();
         if (epoch == turn) saveChat();
+        if (epoch == turn && speakOk && !stoppedByUser && !stoppedTooHot && chatId != null) {
+            maybeSaveRememberedStateAsync(chatId, turn, lastTurnTotalPromptTokens);
+        }
         getPreferences(0).edit().putBoolean("turn_active", false).apply();
         updateActionButton();
         updateVoiceButton(voice.active());
@@ -4575,6 +4921,7 @@ public final class ChatActivity extends Activity {
                     .setTitle("Delete this chat?")
                     .setMessage(c.title + "\n\nIt is removed from this phone and cannot be brought back.")
                     .setPositiveButton("Delete", (d2, w) -> {
+                        stateClearGen.incrementAndGet();
                         ChatStore.delete(getFilesDir(), c.id);
                         if (c.id.equals(chatId)) clearChat();
                         dialog.dismiss();
@@ -5222,6 +5569,77 @@ public final class ChatActivity extends Activity {
             libraryBox.setEnabled(on);
         });
 
+        // --- Remembered documents (saved reading state storage, Item 2) ---
+        final boolean stateSaveSupported = currentCaps().stateSave;
+        final int savedStateCount = StateStore.count(getFilesDir());
+        final long savedStateBytes = StateStore.totalBytes(getFilesDir());
+        final int curStateCapMb = StateStore.normalizeCapMb(prefs.getInt(StateStore.PREF_CAP_MB, StateStore.DEFAULT_CAP_MB));
+        final android.widget.Spinner stateCapSpinner = new android.widget.Spinner(this);
+        stateCapSpinner.setAdapter(new android.widget.ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_dropdown_item, StateStore.capChoiceLabels()));
+        for (int i = 0; i < StateStore.CAP_MB_CHOICES.length; i++) {
+            if (StateStore.CAP_MB_CHOICES[i] == curStateCapMb) stateCapSpinner.setSelection(i);
+        }
+        if (stateSaveSupported || savedStateCount > 0) {
+            TextView stateHdr = new TextView(this);
+            stateHdr.setText("Remembered documents (saved reading state)");
+            stateHdr.setTextColor(MAGENTA);
+            stateHdr.setTextSize(14);
+            stateHdr.setTypeface(null, Typeface.BOLD);
+            stateHdr.setPadding(0, dp(14), 0, dp(4));
+            fields.addView(stateHdr);
+
+            final TextView stateInfo = new TextView(this);
+            stateInfo.setText(savedStateCount == 0
+                    ? "No saved documents yet (chats over 1,000 tokens save automatically)"
+                    : String.format(java.util.Locale.US, "%d saved %s · %s used (oldest evicted first)",
+                            savedStateCount, savedStateCount == 1 ? "document" : "documents",
+                            StateStore.formatSize(savedStateBytes)));
+            stateInfo.setTextColor(TEXT_SOFT);
+            stateInfo.setTextSize(12.5f);
+            fields.addView(stateInfo);
+
+            TextView stateCapLbl = new TextView(this);
+            stateCapLbl.setText("Storage cap for remembered documents");
+            stateCapLbl.setTextColor(TEXT_SOFT);
+            stateCapLbl.setTextSize(12.5f);
+            stateCapLbl.setPadding(0, dp(6), 0, dp(2));
+            fields.addView(stateCapLbl);
+            fields.addView(stateCapSpinner);
+
+            TextView forgetStatesBtn = new TextView(this);
+            forgetStatesBtn.setText("Forget saved documents");
+            forgetStatesBtn.setTextColor(savedStateCount > 0 ? HOTPINK : TEXT_DIM);
+            forgetStatesBtn.setTextSize(12.5f);
+            forgetStatesBtn.setTypeface(null, Typeface.BOLD);
+            forgetStatesBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
+            forgetStatesBtn.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
+            forgetStatesBtn.setEnabled(savedStateCount > 0);
+            forgetStatesBtn.setOnClickListener(v -> {
+                stateClearGen.incrementAndGet();
+                lastSavedStatePromptTokens = 0;
+                pendingDeferredStateChatId = null;
+                EngineBridge.reset();
+                updateRememberedBanner(false);
+                forgetStatesBtn.setEnabled(false);
+                forgetStatesBtn.setTextColor(TEXT_DIM);
+                stateInfo.setText("Clearing saved documents…");
+                final File appFilesDir = getFilesDir();
+                ioWorker.execute(() -> {
+                    long freed = StateStore.clearAll(appFilesDir);
+                    onUi(() -> {
+                        stateInfo.setText("No saved documents yet");
+                        Toast.makeText(this, "Cleared saved documents (" + StateStore.formatSize(freed) + " freed)",
+                                Toast.LENGTH_SHORT).show();
+                    });
+                });
+            });
+            LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            fsLp.topMargin = dp(6);
+            fields.addView(forgetStatesBtn, fsLp);
+        }
+
         // --- Advanced: Custom local-network model download URL ---
         TextView customModelLbl = new TextView(this);
         customModelLbl.setText("Advanced: Custom model download URL (allows local/LAN IPs, e.g. http://192.168.1.50:8000/Qwen4-35B-A3B-Heretic-NVFP4; leave blank for Hugging Face. Files are always SHA-256 verified.)");
@@ -5468,6 +5886,9 @@ public final class ChatActivity extends Activity {
                     || Math.abs(dryMult - EngineSetup.dryMultiplier(this)) > 1e-4
                     || dryAllowed != EngineSetup.dryAllowedLength(this);
 
+            int stateCapPos = stateCapSpinner.getSelectedItemPosition();
+            int newStateCapMb = (stateCapPos >= 0 && stateCapPos < StateStore.CAP_MB_CHOICES.length)
+                    ? StateStore.CAP_MB_CHOICES[stateCapPos] : curStateCapMb;
             android.content.SharedPreferences.Editor ed = getPreferences(0).edit()
                     .putBoolean("system_text_custom", sysEdited)
                     .putString("system_text", sysEntered)
@@ -5475,6 +5896,7 @@ public final class ChatActivity extends Activity {
                     .putBoolean("fast_mode_q2", fastMode)
                     .putInt(EngineSetup.PREF_EXPERT_BITS, chosenExpBits)
                     .putInt(EngineSetup.PREF_MAX_CTX, chosenMaxCtx)
+                    .putInt(StateStore.PREF_CAP_MB, newStateCapMb)
                     .putString(EngineSetup.PREF_PROMPT_DEVICE, chosenPromptDev)
                     .putString(EngineSetup.PREF_DRAFTER, chosenDrafter)
                     .putBoolean(EngineSetup.PREF_SHOW_SPEED, speedBox.isChecked())
@@ -5516,7 +5938,17 @@ public final class ChatActivity extends Activity {
                 ServerMode.setOn(this, serverBox.isChecked());
                 if (serverBox.isChecked()) showServerInfo();
             }
-            if (chosenMaxCtx != curMaxCtx) chatWindowOverride = 0;
+            final String protectedChatId = chatId;
+            if (newStateCapMb < curStateCapMb) {
+                ioWorker.execute(() -> StateStore.evictToCap(getFilesDir(), StateStore.capBytesFromMb(newStateCapMb), protectedChatId));
+            }
+            if (chosenMaxCtx != curMaxCtx) {
+                chatWindowOverride = 0;
+            }
+            if (chosenMaxCtx != curMaxCtx || engineEnvChanged) {
+                EngineBridge.markActiveStateChatId(null);
+                updateRememberedBanner(false);
+            }
             updateSpeedReadout(lastPerfStats);
             refreshMemReadout();
             if (welcomeSpec != null) welcomeSpec.setText(welcomeSpecText());
@@ -5684,6 +6116,14 @@ public final class ChatActivity extends Activity {
     public void onPause() {
         if (voice != null) voice.background();
         super.onPause();
+    }
+
+    @Override
+    protected void onStop() {
+        if (!busy && chatId != null) {
+            maybeSaveRememberedStateOnLeave(chatId, lastTurnTotalPromptTokens, false);
+        }
+        super.onStop();
     }
 
     @Override

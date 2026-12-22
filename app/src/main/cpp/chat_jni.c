@@ -39,6 +39,9 @@ extern void tf_chat_stop(void);
 typedef int (*tf_vk_caps_fn)(const char*, uint8_t*, size_t);
 typedef int64_t (*tf_vk_count_tokens_fn)(const char*, const uint8_t*, size_t);
 typedef void (*tf_vk_trim_memory_fn)(int);
+typedef int64_t (*tf_vk_state_save_fn)(const char*);
+typedef int64_t (*tf_vk_state_load_fn)(const char*);
+typedef int64_t (*tf_vk_state_load_status_fn)(void);
 
 static tf_vk_caps_fn resolve_caps_fn(void) {
     return (tf_vk_caps_fn)dlsym(RTLD_DEFAULT, "tf_vk_caps");
@@ -50,6 +53,18 @@ static tf_vk_count_tokens_fn resolve_count_tokens_fn(void) {
 
 static tf_vk_trim_memory_fn resolve_trim_memory_fn(void) {
     return (tf_vk_trim_memory_fn)dlsym(RTLD_DEFAULT, "tf_vk_trim_memory");
+}
+
+static tf_vk_state_save_fn resolve_state_save_fn(void) {
+    return (tf_vk_state_save_fn)dlsym(RTLD_DEFAULT, "tf_vk_state_save");
+}
+
+static tf_vk_state_load_fn resolve_state_load_fn(void) {
+    return (tf_vk_state_load_fn)dlsym(RTLD_DEFAULT, "tf_vk_state_load");
+}
+
+static tf_vk_state_load_status_fn resolve_state_load_status_fn(void) {
+    return (tf_vk_state_load_status_fn)dlsym(RTLD_DEFAULT, "tf_vk_state_load_status");
 }
 
 typedef struct {JNIEnv *env; jobject stream; jmethodID method;} Callback;
@@ -130,4 +145,36 @@ JNIEXPORT void JNICALL Java_com_thinkoff_tensorfold_EngineBridge_trimMemoryNativ
     (void)e;(void)c;
     tf_vk_trim_memory_fn fn = resolve_trim_memory_fn();
     if (fn) fn((int)level);
+}
+
+JNIEXPORT jlong JNICALL Java_com_thinkoff_tensorfold_EngineBridge_saveStateNative(JNIEnv*e,jclass c,jstring path){
+    (void)c;
+    if (!path) return (jlong)-1;
+    tf_vk_state_save_fn fn = resolve_state_save_fn();
+    if (!fn) return (jlong)INT64_MIN;
+    const char *p = (*e)->GetStringUTFChars(e, path, 0);
+    if (!p) return (jlong)-1;
+    int64_t written = fn(p);
+    (*e)->ReleaseStringUTFChars(e, path, p);
+    return (jlong)written;
+}
+
+JNIEXPORT jlong JNICALL Java_com_thinkoff_tensorfold_EngineBridge_loadStateNative(JNIEnv*e,jclass c,jstring path){
+    (void)c;
+    if (!path) return (jlong)-1;
+    tf_vk_state_load_fn fn = resolve_state_load_fn();
+    if (!fn) return (jlong)INT64_MIN;
+    const char *p = (*e)->GetStringUTFChars(e, path, 0);
+    if (!p) return (jlong)-1;
+    int64_t tokens = fn(p);
+    (*e)->ReleaseStringUTFChars(e, path, p);
+    return (jlong)tokens;
+}
+
+JNIEXPORT jlong JNICALL Java_com_thinkoff_tensorfold_EngineBridge_stateLoadStatusNative(JNIEnv*e,jclass c){
+    (void)e;
+    (void)c;
+    tf_vk_state_load_status_fn fn = resolve_state_load_status_fn();
+    if (!fn) return (jlong)INT64_MIN;
+    return (jlong)fn();
 }

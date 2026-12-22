@@ -27,8 +27,20 @@ final class EngineBridge {
     /** True while any chat or ConnectServer generation holds the native engine lock. */
     static boolean isBusy() { return LOCK.isLocked(); }
 
+    /** Non-colliding sentinel returned when the engine binary does not export state save/load symbols. */
+    static final long ERR_UNSUPPORTED = Long.MIN_VALUE;
+    /** Returned by {@link #saveState(String, String)} when another caller displaced the live engine state. */
+    static final long ERR_DISPLACED = Long.MIN_VALUE + 1L;
+    /** Returned by {@link #stateLoadStatus()} while a deferred state load is still waiting for model load. */
+    static final long STATE_STATUS_DEFERRED = -4L;
+
+    /** True when {@code tf_vk_state_load_status()} reports a refused/stale state file ({@code -1} or {@code -3}). */
+    static boolean isStateLoadRefused(long status) {
+        return status == -1L || status == -3L;
+    }
+
     static void generate(String model, String prompt, Stream stream) {
-        generate(model, prompt, null, stream);
+        generate(model, prompt, null, null, stream);
     }
 
     /**
@@ -36,21 +48,38 @@ final class EngineBridge {
      * precision, drafter, cache, thinking, DRY) at the start of each run.
      */
     static void generate(String model, String prompt, Runnable setup, Stream stream) {
+        generate(model, prompt, null, setup, stream);
+    }
+
+    /**
+     * Runs generation under {@link #LOCK}, atomically updating {@link #activeStateChatId} inside the lock:
+     * clears it on entry (so non-chat callers like GPU self-check or failed runs never leave stale ownership)
+     * and sets it to {@code chatId} on clean return before releasing {@link #LOCK}.
+     */
+    static void generate(String model, String prompt, String chatId, Runnable setup, Stream stream) {
         if (!loaded) throw new IllegalStateException("Native engine unavailable");
         LOCK.lock();
         try {
             if (setup != null) setup.run();
+            // Clear after setup (setup may have preloaded state for chatId) and before native run so
+            // any exception leaves activeStateChatId null rather than pointing at a previous chat.
+            activeStateChatId = null;
             generateNative(model, prompt.getBytes(java.nio.charset.StandardCharsets.UTF_8), stream);
+            activeStateChatId = chatId;
         } finally {
             LOCK.unlock();
         }
     }
+
+    private static volatile String activeStateChatId;
 
     /** Like generate, but returns false at once when another generation is running. */
     static boolean tryGenerate(String model, String prompt, Runnable setup, Stream stream) {
         if (!loaded) throw new IllegalStateException("Native engine unavailable");
         if (!LOCK.tryLock()) return false;
         try {
+            // A connected app overwrites the engine's live KV/DeltaNet state.
+            activeStateChatId = null;
             if (setup != null) setup.run();
             generateNative(model, prompt.getBytes(java.nio.charset.StandardCharsets.UTF_8), stream);
             return true;
@@ -60,7 +89,66 @@ final class EngineBridge {
     }
 
     static void stop() { if (loaded) stopNative(); }
-    static void reset() { if (loaded) resetNative(); }
+    static void reset() {
+        activeStateChatId = null;
+        if (loaded) resetNative();
+    }
+
+    static String activeStateChatId() { return activeStateChatId; }
+    static void markActiveStateChatId(String chatId) { activeStateChatId = chatId; }
+
+    /**
+     * Saves the live KV/DeltaNet engine state to {@code path} under {@link #LOCK}, atomically verifying
+     * inside the lock that {@code expectedChatId} still owns the live engine state (preventing TOCTOU
+     * corruption if {@link #tryGenerate} ran between generation and save).
+     * Returns bytes written (>0), {@link #ERR_DISPLACED}, {@link #ERR_UNSUPPORTED}, or a negative engine error.
+     */
+    static long saveState(String expectedChatId, String path) {
+        if (!loaded || expectedChatId == null || path == null || path.isEmpty()) return -1L;
+        LOCK.lock();
+        try {
+            if (!expectedChatId.equals(activeStateChatId)) return ERR_DISPLACED;
+            return saveStateNative(path);
+        } catch (UnsatisfiedLinkError e) {
+            return ERR_UNSUPPORTED;
+        } finally {
+            LOCK.unlock();
+        }
+    }
+
+    /**
+     * Loads a saved state file into the engine under {@link #LOCK} (optionally running {@code setup}
+     * first so the model/window env vars match). Returns token count (>=0), {@link #ERR_UNSUPPORTED},
+     * or a negative engine refusal/error code.
+     */
+    static long loadState(String path, String chatId, Runnable setup) {
+        if (!loaded || path == null || path.isEmpty()) return -1L;
+        LOCK.lock();
+        try {
+            if (setup != null) setup.run();
+            long tok = loadStateNative(path);
+            activeStateChatId = tok >= 0 ? chatId : null;
+            return tok;
+        } catch (UnsatisfiedLinkError e) {
+            return ERR_UNSUPPORTED;
+        } finally {
+            LOCK.unlock();
+        }
+    }
+
+    /**
+     * Lock-free query for the outcome of the most recent state load (including deferred loads):
+     * {@code > 0} tokens restored, {@code 0} none asked, {@link #STATE_STATUS_DEFERRED} ({@code -4}) still deferred,
+     * {@code -1} or {@code -3} refused/stale, or {@link #ERR_UNSUPPORTED} when the engine does not export it.
+     */
+    static long stateLoadStatus() {
+        if (!loaded) return ERR_UNSUPPORTED;
+        try {
+            return stateLoadStatusNative();
+        } catch (UnsatisfiedLinkError e) {
+            return ERR_UNSUPPORTED;
+        }
+    }
 
     /** Sets the mid-run decode pace cap in tokens/sec (0 = uncapped). Safe to call from any thread mid-reply. */
     static void setPace(float tps) {
@@ -166,4 +254,7 @@ final class EngineBridge {
     private static native byte[] capsNative(String model);
     private static native long countTokensNative(String model, byte[] messages);
     private static native void trimMemoryNative(int level);
+    private static native long saveStateNative(String path);
+    private static native long loadStateNative(String path);
+    private static native long stateLoadStatusNative();
 }
