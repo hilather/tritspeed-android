@@ -256,6 +256,153 @@ public final class ChatActivity extends Activity {
         Toast.makeText(this, "Diagnostics copied (no chat text or API keys included).", Toast.LENGTH_LONG).show();
     }
 
+    /** In-app feature explainer (Item 9): loads res/raw/help.md, hides cards for absent engine caps, renders one card per feature. */
+    private void showHelpDialog() {
+        String rawMd;
+        try (java.io.InputStream in = getResources().openRawResource(R.raw.help)) {
+            java.io.ByteArrayOutputStream bos = new java.io.ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) bos.write(buf, 0, n);
+            rawMd = new String(bos.toByteArray(), StandardCharsets.UTF_8);
+        } catch (Exception e) {
+            Toast.makeText(this, "Could not load help guide.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        final java.util.List<HelpCatalog.Card> visibleCards = HelpCatalog.filterVisible(
+                HelpCatalog.parse(rawMd), currentCaps());
+
+        LinearLayout root = new LinearLayout(this);
+        root.setOrientation(LinearLayout.VERTICAL);
+        root.setPadding(dp(16), dp(12), dp(16), dp(6));
+
+        EditText filterInput = new EditText(this);
+        filterInput.setHint("Search features (e.g. voice, PDF, cool)…");
+        filterInput.setTextColor(Color.WHITE);
+        filterInput.setHintTextColor(TEXT_DIM);
+        filterInput.setTextSize(13.5f);
+        filterInput.setSingleLine(true);
+        filterInput.setPadding(dp(12), dp(8), dp(12), dp(8));
+        filterInput.setBackground(rounded(SURFACE_RAISED, 12, BORDER_STRONG, 1));
+        LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        flp.bottomMargin = dp(10);
+        root.addView(filterInput, flp);
+
+        final ScrollView sv = new ScrollView(this) {
+            @Override
+            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+                int maxH = Math.min(dp(460), (int) (getResources().getDisplayMetrics().heightPixels * 0.55f));
+                int clampedH = View.MeasureSpec.makeMeasureSpec(Math.max(dp(160), maxH), View.MeasureSpec.AT_MOST);
+                super.onMeasure(widthMeasureSpec, clampedH);
+            }
+        };
+        final LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        sv.addView(list, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+        root.addView(sv, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        final TextView emptyView = new TextView(this);
+        emptyView.setTextColor(TEXT_MUTED);
+        emptyView.setTextSize(13f);
+        emptyView.setPadding(dp(4), dp(12), dp(4), dp(12));
+        emptyView.setVisibility(View.GONE);
+        list.addView(emptyView);
+
+        // Pre-build each card view once so filtering only toggles visibility (no view churn per keystroke).
+        final java.util.List<View> cardViews = new java.util.ArrayList<>(visibleCards.size());
+        for (HelpCatalog.Card card : visibleCards) {
+            LinearLayout box = new LinearLayout(this);
+            box.setOrientation(LinearLayout.VERTICAL);
+            box.setBackground(rounded(SURFACE_RAISED, 14, BORDER, 1));
+            box.setPadding(dp(12), dp(10), dp(12), dp(10));
+
+            TextView title = new TextView(this);
+            title.setText(card.title);
+            title.setTextSize(15f);
+            title.setTypeface(null, Typeface.BOLD);
+            title.setTextColor(Color.WHITE);
+            box.addView(title);
+
+            TextView body = new TextView(this);
+            body.setText(styled(card.summary));
+            body.setTextSize(13.5f);
+            body.setTextColor(TEXT_SOFT);
+            body.setLineSpacing(dp(2), 1.0f);
+            body.setPadding(0, dp(4), 0, dp(4));
+            box.addView(body);
+
+            if (!card.where.isEmpty()) {
+                TextView wv = new TextView(this);
+                wv.setText(styled("**Where:** " + card.where));
+                wv.setTextSize(12.5f);
+                wv.setTextColor(LAVENDER);
+                wv.setPadding(0, dp(2), 0, 0);
+                box.addView(wv);
+            }
+            if (!card.example.isEmpty()) {
+                TextView ev = new TextView(this);
+                ev.setText(styled("**Example:** " + card.example));
+                ev.setTextSize(12.5f);
+                ev.setTextColor(HOTPINK);
+                ev.setPadding(0, dp(2), 0, 0);
+                box.addView(ev);
+            }
+            if (!card.cost.isEmpty()) {
+                TextView cv = new TextView(this);
+                cv.setText(styled("**Cost:** " + card.cost));
+                cv.setTextSize(12f);
+                cv.setTextColor(TEXT_MUTED);
+                cv.setPadding(0, dp(2), 0, 0);
+                box.addView(cv);
+            }
+
+            LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+            blp.bottomMargin = dp(8);
+            list.addView(box, blp);
+            cardViews.add(box);
+        }
+
+        final java.util.function.Consumer<String> applyFilter = query -> {
+            String trimmed = query == null ? "" : query.trim();
+            java.util.Set<String> matchedIds = new java.util.HashSet<>();
+            for (HelpCatalog.Card c : HelpCatalog.search(visibleCards, trimmed)) {
+                matchedIds.add(c.id);
+            }
+            int shownCount = 0;
+            for (int i = 0; i < visibleCards.size(); i++) {
+                boolean vis = matchedIds.contains(visibleCards.get(i).id);
+                cardViews.get(i).setVisibility(vis ? View.VISIBLE : View.GONE);
+                if (vis) shownCount++;
+            }
+            if (shownCount == 0) {
+                emptyView.setText(trimmed.isEmpty()
+                        ? "No help topics available."
+                        : "No features match \"" + trimmed + "\".");
+                emptyView.setVisibility(View.VISIBLE);
+            } else {
+                emptyView.setVisibility(View.GONE);
+            }
+            sv.scrollTo(0, 0);
+        };
+        applyFilter.accept("");
+        filterInput.addTextChangedListener(new TextWatcher() {
+            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            public void afterTextChanged(Editable s) { applyFilter.accept(s.toString()); }
+        });
+
+        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Help: what this app can do")
+                .setView(root)
+                .setPositiveButton("Close", null)
+                .show();
+    }
+
     private void showAboutDialog() {
         String version = "?";
         try {
@@ -1716,9 +1863,33 @@ public final class ChatActivity extends Activity {
         memRow.addView(memBtn);
         LinearLayout.LayoutParams memLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        memLp.bottomMargin = dp(12);
+        memLp.bottomMargin = dp(8);
         welcomeContainer.addView(memRow, memLp);
         refreshMemReadout();
+
+        // Start-screen Help entry (1 tap to "Help: what this app can do")
+        LinearLayout helpRow = new LinearLayout(this);
+        helpRow.setOrientation(LinearLayout.HORIZONTAL);
+        helpRow.setGravity(Gravity.CENTER_VERTICAL);
+        helpRow.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
+        helpRow.setPadding(dp(12), dp(9), dp(12), dp(9));
+        TextView helpLbl = new TextView(this);
+        helpLbl.setText("Help: what this app can do");
+        helpLbl.setTextSize(12.5f);
+        helpLbl.setTypeface(null, Typeface.BOLD);
+        helpLbl.setTextColor(LAVENDER);
+        helpRow.addView(helpLbl, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView helpArrow = new TextView(this);
+        helpArrow.setText("→");
+        helpArrow.setTextSize(14f);
+        helpArrow.setTypeface(null, Typeface.BOLD);
+        helpArrow.setTextColor(HOTPINK);
+        helpRow.addView(helpArrow);
+        helpRow.setOnClickListener(v -> showHelpDialog());
+        LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        helpLp.bottomMargin = dp(12);
+        welcomeContainer.addView(helpRow, helpLp);
 
         // Error card container (shown when model is missing / unreadable)
         errorCardContainer = new LinearLayout(this);
@@ -6116,6 +6287,15 @@ public final class ChatActivity extends Activity {
         serverRow.setTag("server_info");
         fields.addView(serverRow);
 
+        TextView helpSettingsRow = new TextView(this);
+        helpSettingsRow.setText("Help: what this app can do");
+        helpSettingsRow.setTextColor(MAGENTA);
+        helpSettingsRow.setTextSize(13.5f);
+        helpSettingsRow.setTypeface(null, Typeface.BOLD);
+        helpSettingsRow.setPadding(0, dp(12), 0, dp(4));
+        helpSettingsRow.setTag("help_info");
+        fields.addView(helpSettingsRow);
+
         TextView aboutRow = new TextView(this);
         aboutRow.setText("About " + AppInfo.APP_NAME + " & Licences (AGPL-3.0 source & model attributions)");
         aboutRow.setTextColor(MAGENTA);
@@ -6143,6 +6323,10 @@ public final class ChatActivity extends Activity {
         fields.findViewWithTag("model_check").setOnClickListener(v -> {
             dialog.dismiss();
             runModelCheck();
+        });
+        fields.findViewWithTag("help_info").setOnClickListener(v -> {
+            // Keep Settings dialog open underneath so unsaved edits are preserved when closing Help.
+            showHelpDialog();
         });
         fields.findViewWithTag("about_info").setOnClickListener(v -> {
             dialog.dismiss();

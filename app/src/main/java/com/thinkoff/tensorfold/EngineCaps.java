@@ -27,6 +27,17 @@ final class EngineCaps {
             false,
             false);
 
+    static final String FLAG_VISION = "vision";
+    static final String FLAG_STATE_SAVE = "state_save";
+    static final String FLAG_READ_PACE = "read_pace";
+
+    /** Every engine-advertised feature capability flag (verified by HelpCatalogTest). */
+    static final String[] ALL_FEATURE_FLAGS = {
+            FLAG_VISION,
+            FLAG_STATE_SAVE,
+            FLAG_READ_PACE
+    };
+
     final boolean vision;
     final int imageMaxPixels;
     final int imageMultiple;
@@ -51,6 +62,14 @@ final class EngineCaps {
         this.fromEngine = fromEngine;
     }
 
+    /** Returns whether the named engine capability flag is enabled on this build. */
+    boolean hasFlag(String flag) {
+        if (FLAG_VISION.equals(flag)) return vision;
+        if (FLAG_STATE_SAVE.equals(flag)) return stateSave;
+        if (FLAG_READ_PACE.equals(flag)) return readPace;
+        return false;
+    }
+
     /** Memory reserved for vision encoder weights during an image turn, rounded up to MiB. */
     int visionWeightMb() {
         if (!vision || visionWeightBytes <= 0L) return 0;
@@ -61,14 +80,14 @@ final class EngineCaps {
         if (json == null || json.trim().isEmpty()) return DEFAULT;
         try {
             JSONObject o = new JSONObject(json);
-            boolean vision = o.optBoolean("vision", false);
+            boolean vision = o.optBoolean(FLAG_VISION, false);
             int maxPx = o.optInt("image_max_pixels", DEFAULT_IMAGE_MAX_PIXELS);
             int mult = o.optInt("image_multiple", DEFAULT_IMAGE_MULTIPLE);
             int ctxLim = o.optInt("max_ctx_limit", DEFAULT_MAX_CTX_LIMIT);
             int kvBpt = o.optInt("kv_bytes_per_token", DEFAULT_KV_BYTES_PER_TOKEN);
             long visBytes = o.optLong("vision_weight_bytes", DEFAULT_VISION_WEIGHT_BYTES);
-            boolean stateSave = o.optBoolean("state_save", false);
-            boolean readPace = o.optBoolean("read_pace", false);
+            boolean stateSave = o.optBoolean(FLAG_STATE_SAVE, false);
+            boolean readPace = o.optBoolean(FLAG_READ_PACE, false);
             return new EngineCaps(vision, maxPx, mult, ctxLim, kvBpt, visBytes, stateSave, readPace, true);
         } catch (Exception e) {
             return DEFAULT;
