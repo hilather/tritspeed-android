@@ -615,6 +615,10 @@ final class EngineSetup {
                 Os.setenv("TF_VK_PREFILL_CHUNK", "512", true);
                 Os.setenv("TF_VK_PREFILL_MOE_MB", "1", true);
                 Os.setenv("TF_VK_PREFILL_MB", "1", true);
+                // Exact speedups checked on the phone with ternary packs (same output hashes as without):
+                // chunked DeltaNet recurrence in reading, and skipping the prefetch router while flash is idle.
+                Os.setenv("TF_VK_GDN_CHUNK", "16", true);
+                Os.setenv("TF_VK_PF_AUTO", "1", true);
                 File hereticPack = allowHeretic ? hereticExpertsPackFile(c) : null;
                 if (hereticPack != null) {
                     Os.setenv("TF_VK_HERETIC_EDIT", hereticPack.getAbsolutePath(), true);
@@ -629,6 +633,8 @@ final class EngineSetup {
                 Os.unsetenv("TF_VK_TS_PACK");
                 Os.unsetenv("TF_VK_HERETIC_EDIT");
                 Os.unsetenv("TF_VK_HERETIC_EXPERTS_ONLY");
+                Os.unsetenv("TF_VK_GDN_CHUNK");
+                Os.unsetenv("TF_VK_PF_AUTO");
                 Os.setenv("TF_VK_PREFILL_CHUNK", npu ? "1024" : "0", true);
                 Os.setenv("TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
                 Os.setenv("TF_VK_PREFILL_MB", (effectiveTwoBit || npu) ? "1" : "0", true);

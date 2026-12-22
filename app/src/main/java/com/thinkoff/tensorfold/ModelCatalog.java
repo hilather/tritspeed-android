@@ -193,7 +193,7 @@ final class ModelCatalog {
                 PackKind.ONEPLANE,
                 PACK_ONEPLANE,
                 false,  // Heretic edit unset for one-plane phone pack
-                5300,   // ~5,300 MB so all experts stay resident
+                5000,   // 5,000 MB holds all 7,503 experts; 5,300 MB was killed for low memory on a 12 GB phone
                 7L * ONE_GIB,
                 Math.round(5.2 * ONE_GIB),
                 "",
@@ -249,7 +249,7 @@ final class ModelCatalog {
                     ? false
                     : mo.optBoolean("hereticEdit", true);
             int recCacheMb = mo.optInt("recommendedCacheMb",
-                    packKind == PackKind.ONEPLANE ? 5300 : 0);
+                    packKind == PackKind.ONEPLANE ? 5000 : 0);
             if (recCacheMb < 0 || recCacheMb > EngineSetup.MAX_CACHE_MB) {
                 throw new IOException("Invalid recommendedCacheMb for " + id + ": " + recCacheMb);
             }

@@ -1,0 +1,5 @@
+#version 450
+#include "common.glsl"
+#define GDN_BLK_N 16
+#define GDN_BLK 16u
+#include "gdn_recur_chunk_body.glsl"

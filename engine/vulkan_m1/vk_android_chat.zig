@@ -300,11 +300,13 @@ fn publishPromptProgress(done: usize) void {
 }
 
 /// Engine capabilities as JSON (app handoff section 4.2). Returns the length written, or -1 if it does not fit.
+/// one_plane_pack: the engine reads pruned expert packs (absent experts, router keep masks), so the app may offer
+/// the one-plane model.
 export fn tf_vk_caps(model: ?[*:0]const u8, out: ?[*]u8, cap: usize) c_int {
     _ = model;
     const dst = out orelse return -1;
     var buf: [384]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"state_save\":true,\"read_pace\":true,\"state_status\":true,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, KV_BYTES_PER_TOKEN }) catch return -1;
+    const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"state_save\":true,\"read_pace\":true,\"state_status\":true,\"one_plane_pack\":true,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, KV_BYTES_PER_TOKEN }) catch return -1;
     if (s.len + 1 > cap) return -1;
     @memcpy(dst[0..s.len], s);
     dst[s.len] = 0;
@@ -1177,4 +1179,5 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
+    eng.printCacheAuditSummary();
 }
