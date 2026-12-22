@@ -1179,4 +1179,5 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
+    eng.printCacheAuditSummary();
 }
