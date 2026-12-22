@@ -72,7 +72,9 @@ static void *l0_pipe_worker(void *arg) {
 #define MAX_SETS 8192
 #define MAX_PIPES 128
 #define MAX_SLABS 64
+#ifndef SLAB_BYTES
 #define SLAB_BYTES (256ull * 1024ull * 1024ull)
+#endif
 
 typedef struct {
     VkDeviceMemory memory;

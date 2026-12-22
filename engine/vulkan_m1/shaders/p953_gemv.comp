@@ -1,0 +1,76 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Batch-1 (M=1) Dense P953 (3-plane 9/5/3, 128-weight blocks, fp16 scale in plane 0) GEMV.
+// 2 half-waves x 32 lanes x 4 rows/half-wave = 8 output rows per workgroup (matches q4_gemv grid).
+// Takes F32 rotated input X4[K/4], produces BF16 output Y[out_offset + 0..N-1].
+// Dispatch: ((N + 7) / 8, 1, 1) with 64 threads/group. Requires K % 128 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;   // 0 = none, 1 = hc_down_silu
+    uint streams;
+} pc;
+
+void main() {
+    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
+    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint col0 = (gl_WorkGroupID.x * 2u + hw) * 4u;
+    if (col0 >= pc.n) return;
+
+    LaneMap m = lane_map(lane);
+    uint nb = pc.k >> 7u;         // K / 128 blocks per row
+    uint row_stride = nb * 21u;   // 21 uint32 words per 128-weight P953 block
+
+    uint r0 = col0 * row_stride;
+    uint r1 = min(col0 + 1u, pc.n - 1u) * row_stride;
+    uint r2 = min(col0 + 2u, pc.n - 1u) * row_stride;
+    uint r3 = min(col0 + 3u, pc.n - 1u) * row_stride;
+
+    float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+
+    for (uint blk = 0u; blk < nb; ++blk) {
+        vec4 xa = X4[(blk << 5u) + lane];
+        uint bo = blk * 21u;
+        vec4 w;
+        float s;
+
+        P953_DECODE_LANE(W, r0 + bo, m, w, s)
+        t0 = fma(dot(w, xa), s, t0);
+
+        P953_DECODE_LANE(W, r1 + bo, m, w, s)
+        t1 = fma(dot(w, xa), s, t1);
+
+        P953_DECODE_LANE(W, r2 + bo, m, w, s)
+        t2 = fma(dot(w, xa), s, t2);
+
+        P953_DECODE_LANE(W, r3 + bo, m, w, s)
+        t3 = fma(dot(w, xa), s, t3);
+    }
+
+    t0 = xor_reduce32(t0);
+    t1 = xor_reduce32(t1);
+    t2 = xor_reduce32(t2);
+    t3 = xor_reduce32(t3);
+
+    if (lane == 0u) {
+        float vals[4] = float[4](t0, t1, t2, t3);
+        for (uint j = 0u; j < 4u; ++j) {
+            if (col0 + j < pc.n) {
+                uint16_t res = to_bf16(vals[j]);
+                if (pc.act_mode == 1u) {
+                    res = to_bf16(tf_silu(cut(bf(res) / float(pc.streams))));
+                }
+                Y[pc.out_offset + col0 + j] = res;
+            }
+        }
+    }
+}
