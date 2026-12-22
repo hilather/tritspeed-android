@@ -90,7 +90,11 @@ enum {
     VK_PIPE_TS_DOWN_IDOT_V2_MB = 84,
     VK_PIPE_TS_GATE_UP_IDOT_V2_MB_SC = 85,
     VK_PIPE_TS_DOWN_IDOT_V2_MB_SC = 86,
-    VK_PIPE_COUNT = 87
+    VK_PIPE_QSA_ATTN_CHUNK_MB = 87,
+    VK_PIPE_Q4_QUANT_BF16_I8 = 88,
+    VK_PIPE_Q4_DECODE_S8 = 89,
+    VK_PIPE_Q4_COOP_S8_GEMM = 90,
+    VK_PIPE_COUNT = 91
 };
 
 typedef struct TfVkSpv {
@@ -103,6 +107,9 @@ typedef struct TfVkSpv {
 void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count);
 void tf_vk_l0_close(void *ctx);
 int tf_vk_l0_has_idot4x8(void *ctx);
+int tf_vk_l0_has_coop_s8_body(void *ctx);
+/* Compile a lazy compute pipeline without specialization constants. Returns 0 on success. */
+int tf_vk_l0_compile_pipe(void *ctx, uint32_t pipe_id);
 /* Compile (or recompile) a lazy compute pipeline with specialization constant_id=0 set to spec_u32. */
 int tf_vk_l0_compile_pipe_spec_u32(void *ctx, uint32_t pipe_id, uint32_t spec_u32);
 

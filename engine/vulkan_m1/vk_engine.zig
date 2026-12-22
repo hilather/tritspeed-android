@@ -101,6 +101,10 @@ const c = struct {
     pub const VK_PIPE_TS_DOWN_IDOT_V2_MB: u32 = 84;
     pub const VK_PIPE_TS_GATE_UP_IDOT_V2_MB_SC: u32 = 85;
     pub const VK_PIPE_TS_DOWN_IDOT_V2_MB_SC: u32 = 86;
+    pub const VK_PIPE_QSA_ATTN_CHUNK_MB: u32 = 87;
+    pub const VK_PIPE_Q4_QUANT_BF16_I8: u32 = 88;
+    pub const VK_PIPE_Q4_DECODE_S8: u32 = 89;
+    pub const VK_PIPE_Q4_COOP_S8_GEMM: u32 = 90;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -112,6 +116,8 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_open(pipes: [*]const TfVkSpv, pipe_count: u32) ?*anyopaque;
     pub extern "c" fn tf_vk_l0_close(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_has_idot4x8(ctx: *anyopaque) c_int;
+    pub extern "c" fn tf_vk_l0_has_coop_s8_body(ctx: *anyopaque) c_int;
+    pub extern "c" fn tf_vk_l0_compile_pipe(ctx: *anyopaque, pipe_id: u32) c_int;
     pub extern "c" fn tf_vk_l0_compile_pipe_spec_u32(ctx: *anyopaque, pipe_id: u32, spec_u32: u32) c_int;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
     pub extern "c" fn tf_vk_l0_make_set(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, count: u32) i32;
@@ -235,6 +241,10 @@ const spv_ts_gate_up_idot_v2_mb align(4) = @embedFile("shaders/spv/moe_ptq_gate_
 const spv_ts_down_idot_v2_mb align(4) = @embedFile("shaders/spv/moe_ptq_down_idot_v2_mb.spv").*;
 const spv_ts_gate_up_idot_v2_mb_sc align(4) = @embedFile("shaders/spv/moe_ptq_gate_up_idot_v2_mb_sc.spv").*;
 const spv_ts_down_idot_v2_mb_sc align(4) = @embedFile("shaders/spv/moe_ptq_down_idot_v2_mb_sc.spv").*;
+const spv_qsa_attn_chunk_mb align(4) = @embedFile("shaders/spv/qsa_attn_chunk_mb.spv").*;
+const spv_q4_quant_bf16_i8 align(4) = @embedFile("shaders/spv/q4_quant_bf16_i8.spv").*;
+const spv_q4_decode_s8 align(4) = @embedFile("shaders/spv/q4_decode_s8.spv").*;
+const spv_q4_coop_s8_gemm align(4) = @embedFile("shaders/spv/q4_coop_s8_gemm.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -3288,6 +3298,18 @@ const LayerSets = struct {
     sd_b_id: i32 = -1,
     s_sh_gua_mb: i32 = -1,
     s_sh_down_mb: i32 = -1,
+    // Dense Q4 body weight IDs + GPU-batched / decode-once coop s8 descriptor sets (Job 1 + coop body)
+    proj_w_id: i32 = -1,
+    proj_s_id: i32 = -1,
+    proj_b_id: i32 = -1,
+    wout_w_id: i32 = -1,
+    wout_s_id: i32 = -1,
+    wout_b_id: i32 = -1,
+    s_proj_mb: i32 = -1,
+    s_wout_mb: i32 = -1,
+    s_qsa_attn_chunk_mb: i32 = -1,
+    s_coop_dec_proj: i32 = -1,
+    s_coop_dec_wout: i32 = -1,
 };
 
 const MtpSets = struct {
@@ -3395,6 +3417,9 @@ const PcMoeGusMb = extern struct { n_tiles: u32, n: u32, k: u32, w_stride: u32, 
 const PcMoeDownMb = extern struct { n_tiles: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32 };
 const PcQsaPrepMb = extern struct { nq: u32, nkv: u32, hd: u32, rd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, eps: f32, log2base: f32, tok_off: u32 = 0 };
 const PcQsaAttnMb = extern struct { nq: u32, nkv: u32, hd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, scale: f32, tok_off: u32 = 0 };
+const PcQ4QuantI8 = extern struct { k: u32, n_tok: u32, n_tok_pad: u32, _pad: u32 = 0 };
+const PcQ4DecS8 = extern struct { n: u32, k: u32, _p0: u32 = 0, _p1: u32 = 0 };
+const PcQ4CoopS8Gemm = extern struct { n: u32, k: u32, out_off: u32, y_stride: u32, n_tok: u32, pass_tok_off: u32, pass_n_tok: u32, _pad: u32 = 0 };
 const PcQ4SnMb = extern struct { n: u32, k: u32, out_off: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcBf16Mb = extern struct { n: u32, k: u32, act: u32, streams: u32, y_stride: u32, n_tok: u32, tok_off: u32 = 0 };
 const PcUpMixMb = extern struct { hidden: u32, streams: u32, k: u32, n_tok: u32, tok_off: u32 = 0 };
@@ -3629,6 +3654,55 @@ pub fn envPrefillMoeIdot() bool {
     return false;
 }
 
+/// Enable Job 1 GPU chunk-wide Phase A prefill batching (batched HC + Q4_GEMV_SN_MB + chunk-wide GQA QSA + batched GDN).
+/// Default OFF; implied ON when TF_VK_COOP_BODY=1.
+pub fn envPrefillGpuBatch() bool {
+    if (std.c.getenv("TF_VK_GPU_PREFILL_BATCH")) |ep| {
+        const s = std.mem.span(ep);
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+    }
+    return envCoopBody();
+}
+
+/// Enable decode-once VK_KHR_cooperative_matrix s8x8->s32 GEMM for Q4 dense body projections at chunk sizes >= 256.
+/// Default OFF (not bit-exact with FP32/BF16 Q4_GEMV due to per-64-group int8 activation quantization).
+pub fn envCoopBody() bool {
+    if (std.c.getenv("TF_VK_COOP_BODY")) |ep| {
+        const s = std.mem.span(ep);
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+    }
+    return false;
+}
+
+/// Minimum chunk token count to engage decode-once coop s8 dense body (default 256; falls back to Q4_GEMV_SN_MB below).
+pub fn envCoopBodyMinTok() u32 {
+    if (std.c.getenv("TF_VK_COOP_BODY_MIN_TOK")) |ep| {
+        if (std.fmt.parseInt(u32, std.mem.span(ep), 10)) |v| {
+            return @max(@as(u32, 64), @min(v, 1024));
+        } else |_| {}
+    }
+    return 256;
+}
+
+/// Split 512-token chunks into two 256-token coop s8 GEMM passes on K >= 4096 (2048x4096 wout/wo) sharing one Pass 1 decode.
+pub fn envCoopBodySplit512() bool {
+    if (std.c.getenv("TF_VK_COOP_BODY_SPLIT_2048X4096")) |ep| {
+        const s = std.mem.span(ep);
+        return !(s.len > 0 and s[0] == '0');
+    }
+    return true;
+}
+
+/// Enable chunk-wide 4-GQA-head x 4-token (16x KV-reuse) QSA attention kernel.
+/// Default ON inside TF_VK_GPU_PREFILL_BATCH=1 (unless TF_VK_QSA_CHUNK_ATTN=0); opt-in otherwise.
+pub fn envQsaChunkAttn(default_on: bool) bool {
+    if (std.c.getenv("TF_VK_QSA_CHUNK_ATTN")) |ep| {
+        const s = std.mem.span(ep);
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+    }
+    return default_on;
+}
+
 /// INT8 activation quantization granularity for TF_VK_PREFILL_MOE_IDOT=1:
 /// 0 = per_token, 1 = per_128 (default), 2 = per_32.
 pub fn envInt8Grain() u32 {
@@ -3779,6 +3853,17 @@ const ChunkPrefill = struct {
     s_mtp_abs_au: i32 = -1,
     s_mtp_abs_kv: i32 = -1,
     s_mtp_abs_prep: i32 = -1,
+    // Job 1 GPU chunk-wide Phase A batching + decode-once coop s8 dense body (default off).
+    gpu_batch_on: bool = false,
+    qsa_chunk_on: bool = false,
+    coop_body_on: bool = false,
+    coop_min_tok: u32 = 256,
+    coop_split_2048x4096: bool = true,
+    s_coop_quant_mixed: i32 = -1,
+    s_coop_quant_attn: i32 = -1,
+    s_coop_gemm_gdn: i32 = -1,
+    s_coop_gemm_qsa: i32 = -1,
+    s_coop_gemm_wout: i32 = -1,
 };
 
 const HereticState = struct {
@@ -4200,6 +4285,10 @@ pub const VkQwen4Engine = struct {
             spv(&spv_ts_down_idot_v2_mb, 10, 12),
             spv(&spv_ts_gate_up_idot_v2_mb_sc, 12, 12),
             spv(&spv_ts_down_idot_v2_mb_sc, 12, 12),
+            spv(&spv_qsa_attn_chunk_mb, 5, 32),
+            spv(&spv_q4_quant_bf16_i8, 4, 16),
+            spv(&spv_q4_decode_s8, 6, 16),
+            spv(&spv_q4_coop_s8_gemm, 7, 32),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -4582,6 +4671,9 @@ pub const VkQwen4Engine = struct {
                     };
                     const ns = [_]u32{ CH, VW, VH, VH };
                     const wproj = try loadDenseConcat(vk, &r, &names, &ns, D, load_scratch, q4_mode);
+                    ls.proj_w_id = wproj.w.id;
+                    ls.proj_s_id = wproj.s.id;
+                    ls.proj_b_id = wproj.b.id;
                     ls.s_gdn_proj = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wproj.w.id, wproj.s.id, wproj.b.id, b_gdn_in.id }, 5);
                     if (want_hmx_prefill) {
                         const row_b: usize = @as(usize, D) / 2;
@@ -4621,6 +4713,9 @@ pub const VkQwen4Engine = struct {
                     }
                 }
                 const wout = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.out_proj.weight", .{L}), D, VW, load_scratch, q4_mode);
+                ls.wout_w_id = wout.w.id;
+                ls.wout_s_id = wout.s.id;
+                ls.wout_b_id = wout.b.id;
                 const cw = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.conv1d.weight", .{L}), CH * 4, false, load_scratch);
                 const alog = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.A_log", .{L}), VH, false, load_scratch);
                 const dt = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.dt_bias", .{L}), VH, false, load_scratch);
@@ -4663,6 +4758,9 @@ pub const VkQwen4Engine = struct {
                     const nkv: u32 = NKV * HD;
                     const ns = [_]u32{ nq2, nkv, nkv };
                     const wqkv = try loadDenseConcat(vk, &r, &names, &ns, D, load_scratch, q4_mode);
+                    ls.proj_w_id = wqkv.w.id;
+                    ls.proj_s_id = wqkv.s.id;
+                    ls.proj_b_id = wqkv.b.id;
                     ls.s_qsa_qkv = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wqkv.w.id, wqkv.s.id, wqkv.b.id, b_qsa_in.id }, 5);
                     if (want_hmx_prefill) {
                         const row_b: usize = @as(usize, D) / 2;
@@ -4685,6 +4783,9 @@ pub const VkQwen4Engine = struct {
                     }
                 }
                 const wo = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{L}), D, NQ * HD, load_scratch, q4_mode);
+                ls.wout_w_id = wo.w.id;
+                ls.wout_s_id = wo.s.id;
+                ls.wout_b_id = wo.b.id;
                 const qn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.q_norm.weight", .{L}), HD, centered, load_scratch);
                 const kn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.k_norm.weight", .{L}), HD, centered, load_scratch);
                 const b_kc = try VkBuf.alloc(vk, MAX_CTX * NKV * HD * 2);
@@ -5034,7 +5135,7 @@ pub const VkQwen4Engine = struct {
         var ck: ?ChunkPrefill = null;
         var ck_pinned: []bool = &.{};
         const ck_env = envPrefillChunk();
-        const ck_tok: u32 = if (ck_env > 0) ck_env else if (ts_info != null and std.c.getenv("TF_VK_PREFILL_CHUNK") == null) 512 else 0;
+        const ck_tok: u32 = if (ck_env > 0) ck_env else if ((ts_info != null or envPrefillGpuBatch()) and std.c.getenv("TF_VK_PREFILL_CHUNK") == null) 512 else 0;
         if (ck_tok > 0 and ec.slots < 256 + 64) {
             std.debug.print("VK_PREFILL_CHUNK off: expert cache has {d} slots, needs >= 320\n", .{ec.slots});
         } else if (ck_tok > 0) {
@@ -5096,7 +5197,9 @@ pub const VkQwen4Engine = struct {
                 ck.?.b_mtp_emb_ck = b_mec;
                 ck.?.s_mtp_emb_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_mec.id, ms_ck.b_emb.id }, 2);
             }
-            if (want_hmx_prefill and units * ut <= 1024) {
+            const gpu_batch_shapes_ok = q4_mode and want_mtp and (D % 512 == 0) and (VW % 512 == 0) and ((NQ * HD) % 512 == 0) and (W % 512 == 0);
+            const want_gpu_batch = !want_hmx_prefill and envPrefillGpuBatch() and gpu_batch_shapes_ok and (units * ut <= 1024);
+            if ((want_hmx_prefill or want_gpu_batch) and units * ut <= 1024) {
                 const max_t: usize = @as(usize, units) * ut;
                 const gdn_stride: usize = if (want_mtp) PW_STRIDE else PW;
                 const attn_dim: usize = @max(@as(usize, VW), @as(usize, NQ * HD));
@@ -5106,7 +5209,8 @@ pub const VkQwen4Engine = struct {
                 const b_ha = try VkBuf.alloc(vk, max_t * attn_dim * 2);
                 const b_hb = try VkBuf.alloc(vk, max_t * D * 2);
                 const b_hi = try VkBuf.alloc(vk, @as(usize, units) * sz_inj);
-                ck.?.hmx_on = true;
+                ck.?.hmx_on = want_hmx_prefill;
+                ck.?.gpu_batch_on = want_gpu_batch;
                 ck.?.b_hmx_mixed = b_hm;
                 ck.?.b_hmx_gdn_in = b_hg;
                 ck.?.b_hmx_qsa_in = b_hq;
@@ -5122,27 +5226,49 @@ pub const VkQwen4Engine = struct {
                 ck.?.s_hmx_branch_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hb.id, b_branch.id }, 2);
                 ck.?.s_hmx_inj_out = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_inj.id, b_hi.id }, 2);
                 ck.?.s_hmx_inj_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hi.id, b_inj.id }, 2);
-                if (envPrefillQsaMb()) {
+                if (want_gpu_batch) {
+                    for (&layers) |*ls_b| {
+                        const out_proj_dst = if (ls_b.is_linear) b_hg.id else b_hq.id;
+                        ls_b.s_proj_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_b.proj_w_id, ls_b.proj_s_id, ls_b.proj_b_id, out_proj_dst }, 5);
+                        ls_b.s_wout_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_ha.id, ls_b.wout_w_id, ls_b.wout_s_id, ls_b.wout_b_id, b_hb.id }, 5);
+                    }
+                    std.debug.print("VK_GPU_PREFILL_BATCH on: max_tok={d} (Job 1 chunk-wide Phase A batching)\n", .{max_t});
+                }
+                const want_qsa_mb = envPrefillQsaMb() or (want_gpu_batch and std.c.getenv("TF_VK_PREFILL_QSA_MB") == null);
+                if (want_qsa_mb) {
                     const b_qm = try VkBuf.alloc(vk, max_t * NQ * HD * 2);
+                    const qsa_chunk_ok = (HD == 256) and (NKV > 0) and (NQ % 4 == 0) and ((NQ / NKV) % 4 == 0);
+                    const use_qsa_chunk = qsa_chunk_ok and envQsaChunkAttn(want_gpu_batch);
                     ck.?.qsa_mb_on = true;
+                    ck.?.qsa_chunk_on = use_qsa_chunk;
                     ck.?.b_qsa_q_mb = b_qm;
                     for (&layers) |*ls_q| {
                         if (!ls_q.is_linear) {
                             ls_q.s_qsa_prep_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP_MB, &[_]i32{ b_hq.id, ls_q.b_qn_id, ls_q.b_kn_id, b_qm.id, ls_q.b_kc_id, ls_q.b_vc_id }, 6);
                             ls_q.s_qsa_attn_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id }, 5);
+                            if (use_qsa_chunk) {
+                                ls_q.s_qsa_attn_chunk_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_CHUNK_MB, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id }, 5);
+                            }
                         }
                     }
-                    std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (4-tok KV-reuse + subgroupAdd)\n", .{max_t});
+                    if (use_qsa_chunk) {
+                        std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (chunk-wide 4-GQA-head x 4-tok 16x KV-reuse)\n", .{max_t});
+                    } else {
+                        std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (4-tok KV-reuse + subgroupAdd)\n", .{max_t});
+                    }
                 }
-                if (q4_mode and envPrefillGdnMb()) {
+                const want_gdn_mb = envPrefillGdnMb() or (want_gpu_batch and std.c.getenv("TF_VK_PREFILL_GDN_MB") == null);
+                if (q4_mode and want_gdn_mb) {
                     const b_gfm = try VkBuf.alloc(vk, max_t * CH * 4);
                     ck.?.gdn_mb_on = true;
                     ck.?.b_gdn_front_mb = b_gfm;
                     const recur_pipe = gdnRecurPipe();
                     for (&layers) |*ls_g| {
                         if (ls_g.is_linear) {
-                            ls_g.s_b_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_g.wb_w_id, ls_g.wb_s_id, ls_g.wb_b_id, b_hg.id }, 5);
-                            ls_g.s_a_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_g.wa_w_id, ls_g.wa_s_id, ls_g.wa_b_id, b_hg.id }, 5);
+                            if (ls_g.wb_w_id >= 0) {
+                                ls_g.s_b_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_g.wb_w_id, ls_g.wb_s_id, ls_g.wb_b_id, b_hg.id }, 5);
+                                ls_g.s_a_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_g.wa_w_id, ls_g.wa_s_id, ls_g.wa_b_id, b_hg.id }, 5);
+                            }
                             ls_g.s_gdn_front_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_GDN_FRONT_MB, &[_]i32{ b_hg.id, ls_g.b_conv.?.id, ls_g.cw_id, b_gfm.id }, 4);
                             ls_g.s_gdn_recur_mb = c.tf_vk_l0_make_set(vk, recur_pipe, &[_]i32{ b_hg.id, b_gfm.id, ls_g.b_state.?.id, ls_g.alog_id, ls_g.dt_id, ls_g.gnorm_id, b_ha.id }, 7);
                         }
@@ -5156,7 +5282,8 @@ pub const VkQwen4Engine = struct {
                         },
                     });
                 }
-                if (q4_mode and envPrefillHcMb()) {
+                const want_hc_mb = envPrefillHcMb() or (want_gpu_batch and std.c.getenv("TF_VK_PREFILL_HC_MB") == null);
+                if (q4_mode and want_hc_mb) {
                     const b_hcn = try VkBuf.alloc(vk, max_t * W * 2);
                     const b_hcl = try VkBuf.alloc(vk, max_t * LR * 2);
                     const b_mmx = try VkBuf.alloc(vk, max_t * D * 2);
@@ -5186,8 +5313,53 @@ pub const VkQwen4Engine = struct {
                     }
                     std.debug.print("VK_PREFILL_HC_MB on: max_tok={d} (batched A1/A5 HC + router)\n", .{max_t});
                 }
+                if (want_gpu_batch and envCoopBody()) {
+                    const coop_shapes_ok = (PW % 32 == 0) and (QSA_PW % 32 == 0) and (D % 64 == 0) and (VW % 64 == 0) and ((NQ * HD) % 64 == 0);
+                    if (!coop_shapes_ok) {
+                        std.debug.print("VK_COOP_BODY warn: incompatible dense shapes; falling back to Q4_GEMV_SN_MB\n", .{});
+                    } else if (c.tf_vk_l0_has_coop_s8_body(vk) == 0) {
+                        std.debug.print("VK_COOP_BODY warn: GPU lacks VK_KHR_cooperative_matrix s8 (64x32x32 + sg64); falling back to Q4_GEMV_SN_MB\n", .{});
+                    } else {
+                        const ok_coop = c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_Q4_QUANT_BF16_I8) == 0 and
+                            c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_Q4_DECODE_S8) == 0 and
+                            c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_Q4_COOP_S8_GEMM) == 0;
+                        if (ok_coop) {
+                            const max_t_pad: usize = ((max_t + 63) / 64) * 64;
+                            const max_k: usize = @max(@as(usize, D), attn_dim);
+                            const max_w_elems: usize = @max(@as(usize, PW) * D, @max(@as(usize, QSA_PW) * D, @as(usize, D) * attn_dim));
+                            const sz_xq: usize = max_t_pad * max_k;
+                            const sz_xsc: usize = max_t_pad * (max_k / 64) * 4;
+                            const sz_xsum: usize = sz_xsc;
+                            const sz_wkn: usize = max_w_elems;
+                            const sz_wsc: usize = (max_w_elems / 64) * 4;
+                            const sz_wbi8: usize = sz_wsc;
+                            const b_cxq = try VkBuf.alloc(vk, sz_xq);
+                            const b_cxsc = try VkBuf.alloc(vk, sz_xsc);
+                            const b_cxsum = try VkBuf.alloc(vk, sz_xsum);
+                            const b_cwkn = try VkBuf.alloc(vk, sz_wkn);
+                            const b_cwsc = try VkBuf.alloc(vk, sz_wsc);
+                            const b_cwbi8 = try VkBuf.alloc(vk, sz_wbi8);
+                            ck.?.coop_body_on = true;
+                            ck.?.coop_min_tok = envCoopBodyMinTok();
+                            ck.?.coop_split_2048x4096 = envCoopBodySplit512();
+                            ck.?.s_coop_quant_mixed = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_QUANT_BF16_I8, &[_]i32{ b_hm.id, b_cxq.id, b_cxsc.id, b_cxsum.id }, 4);
+                            ck.?.s_coop_quant_attn = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_QUANT_BF16_I8, &[_]i32{ b_ha.id, b_cxq.id, b_cxsc.id, b_cxsum.id }, 4);
+                            ck.?.s_coop_gemm_gdn = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_COOP_S8_GEMM, &[_]i32{ b_cxq.id, b_cxsc.id, b_cxsum.id, b_cwkn.id, b_cwsc.id, b_cwbi8.id, b_hg.id }, 7);
+                            ck.?.s_coop_gemm_qsa = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_COOP_S8_GEMM, &[_]i32{ b_cxq.id, b_cxsc.id, b_cxsum.id, b_cwkn.id, b_cwsc.id, b_cwbi8.id, b_hq.id }, 7);
+                            ck.?.s_coop_gemm_wout = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_COOP_S8_GEMM, &[_]i32{ b_cxq.id, b_cxsc.id, b_cxsum.id, b_cwkn.id, b_cwsc.id, b_cwbi8.id, b_hb.id }, 7);
+                            for (&layers) |*ls_c| {
+                                ls_c.s_coop_dec_proj = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_DECODE_S8, &[_]i32{ ls_c.proj_w_id, ls_c.proj_s_id, ls_c.proj_b_id, b_cwkn.id, b_cwsc.id, b_cwbi8.id }, 6);
+                                ls_c.s_coop_dec_wout = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_DECODE_S8, &[_]i32{ ls_c.wout_w_id, ls_c.wout_s_id, ls_c.wout_b_id, b_cwkn.id, b_cwsc.id, b_cwbi8.id }, 6);
+                            }
+                            const scratch_mb = @as(f64, @floatFromInt(sz_xq + sz_xsc + sz_xsum + sz_wkn + sz_wsc + sz_wbi8)) / (1024.0 * 1024.0);
+                            std.debug.print("VK_COOP_BODY on: max_tok={d} min_tok={d} split_2048x4096={d} scratch_mb={d:.2}\n", .{ max_t, ck.?.coop_min_tok, @intFromBool(ck.?.coop_split_2048x4096), scratch_mb });
+                        } else {
+                            std.debug.print("VK_COOP_BODY warn: lazy coop pipeline compile failed; falling back to Q4_GEMV_SN_MB\n", .{});
+                        }
+                    }
+                }
             }
-            const ts_moe_mb_default = (ts_info != null and std.c.getenv("TF_VK_PREFILL_MOE_MB") == null);
+            const ts_moe_mb_default = ((ts_info != null or want_gpu_batch) and std.c.getenv("TF_VK_PREFILL_MOE_MB") == null);
             if ((exp_bits == 2 or ts_info != null) and (envPrefillMoeMb() or ts_moe_mb_default)) {
                 const max_t: usize = @as(usize, units) * ut;
                 const b_mx = try VkBuf.alloc(vk, max_t * D * 2);
@@ -5557,7 +5729,7 @@ pub const VkQwen4Engine = struct {
                     .s_moe_combine = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_MOE_COMBINE, &[_]i32{ b_moe_ys.id, b_wts.id, b_picks.id, b_hu.id, b_hra.id, b_mlp_out.id }, 6),
                 };
                 if (eng.ck) |k| {
-                    if (k.hmx_on) {
+                    if (k.hmx_on or k.gpu_batch_on) {
                         hs.s_hmx_attn_proj = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_ATTN_PROJ, &[_]i32{ k.b_hmx_branch.id, b_hu.id }, 2);
                     }
                     if (k.s_combine_mb >= 0) {
@@ -8511,7 +8683,11 @@ pub const VkQwen4Engine = struct {
                             const pc_qp_mb: PcQsaPrepMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .eps = eng.mc.eps, .log2base = eng.log2_theta, .tok_off = r0 };
                             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP_MB, ls.s_qsa_prep_mb, &pc_qp_mb, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, m, 1);
                             const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = r0 };
-                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (m + 3) / 4, 1);
+                            if (ck.qsa_chunk_on and ls.s_qsa_attn_chunk_mb >= 0) {
+                                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_CHUNK_MB, ls.s_qsa_attn_chunk_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ / 4, (m + 3) / 4, 1);
+                            } else {
+                                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (m + 3) / 4, 1);
+                            }
                         }
                         if (c.tf_vk_l0_submit_async(vk) != 0) {
                 return error.VkSubmitFailed;
@@ -8581,7 +8757,11 @@ pub const VkQwen4Engine = struct {
                         .qsa_pw = eng.QSA_PW,
                         .scale = sc,
                     };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + 3) / 4, 1);
+                    if (ck.qsa_chunk_on and ls.s_qsa_attn_chunk_mb >= 0) {
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_CHUNK_MB, ls.s_qsa_attn_chunk_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ / 4, (n_tok + 3) / 4, 1);
+                    } else {
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + 3) / 4, 1);
+                    }
                 } else {
                     for (0..n_units) |u| {
                         eng.pos = @intCast(pos0 + u * 2);
@@ -8771,6 +8951,275 @@ pub const VkQwen4Engine = struct {
             }
                 if (do_prof) t_a5_ns += nowNs() - tp4;
                 }
+            } else if (ck.gpu_batch_on and ut == 2 and n_units >= 8) {
+                // Job 1 GPU chunk-wide Phase A batching (+ optional decode-once coop s8 dense body at n_tok >= coop_min_tok).
+                // Runs A1..A5 in a single GPU submit per layer (unless Heretic attn_col CPU hook or TF_VK_PREFILL_PROF=1).
+                const n_tok: u32 = @intCast(n_units * 2);
+                const n_tok_pad: u32 = ((n_tok + 63) / 64) * 64;
+                const use_coop = ck.coop_body_on and n_tok >= ck.coop_min_tok;
+                const out_k: u32 = if (ls.is_linear) eng.VW else eng.NQ * eng.HD;
+                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+
+                // A1: Attn HC mix -> b_hmx_mixed[n_tok, D]
+                if (!ls.has_ple and ck.hc_mb_on) {
+                    const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_attn_norm_mb, &pc_an, @sizeOf(PcWbNormM2), eng.S, n_tok, 1);
+                    const pc_ad: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_attn_down_mb, &pc_ad, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, (n_tok + 3) / 4, 1);
+                    const pc_ai: PcBf16Mb = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_MB, ls.s_attn_inj_mb, &pc_ai, @sizeOf(PcBf16Mb), eng.S, (n_tok + 3) / 4, 1);
+                    c.tf_vk_l0_barrier(vk);
+                    const pc_au: PcUpMixMb = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, ls.s_attn_up_mb, &pc_au, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, (n_tok + 3) / 4, 1);
+                } else {
+                    for (0..n_units) |u| {
+                        eng.copyBytes(ck.s_h_in, u * ck.h_bytes, 0, ck.h_bytes);
+                        if (ls.has_ple) eng.copyBytes(ck.s_ple_in, u * ck.ple_bytes, 0, ck.ple_bytes);
+                        c.tf_vk_l0_barrier(vk);
+                        eng.cur_bank = bank0 ^ @as(u32, @intCast(u & 1));
+                        if (ls.has_ple) {
+                            const pc_pk: PcQ8M2 = .{ .n = eng.W, .k = @intCast(eng.mc.ple_dim), .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
+                            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_ple_key, &pc_pk, @sizeOf(PcQ8M2), eng.gemvGrid(eng.W), 1, 1);
+                            const pc_pv: PcQ8M2 = .{ .n = eng.D, .k = @intCast(eng.mc.ple_dim), .out_off = eng.W, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
+                            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_ple_val, &pc_pv, @sizeOf(PcQ8M2), eng.gemvGrid(eng.D), 1, 1);
+                            c.tf_vk_l0_barrier(vk);
+                            const pc_pg: PcPleGate = .{ .hidden = eng.D, .streams = eng.S, .eps = eng.mc.eps };
+                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_PLE_GATE, ls.s_ple_gate, &pc_pg, @sizeOf(PcPleGate), eng.S, 1, 1);
+                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_PLE_GATE, ls.s_ple_gate_t1, &pc_pg, @sizeOf(PcPleGate), eng.S, 1, 1);
+                            c.tf_vk_l0_barrier(vk);
+                            const pc_pc: PcPleConvM2 = .{ .wide = eng.W, .taps = @intCast(eng.mc.ple_conv), .dil = @intCast(eng.mc.ngram), .cur_bank = eng.cur_bank };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_PLE_CONV_M2, ls.s_ple_conv, &pc_pc, @sizeOf(PcPleConvM2), (eng.W + 255) / 256, 1, 1);
+                        }
+                        const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_attn_norm, &pc_an, @sizeOf(PcWbNormM2), eng.S, 2, 1);
+                        const pc_ad: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
+                        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_attn_down, &pc_ad, @sizeOf(PcQ8M2), eng.snM2Grid(eng.LR), 1, 1);
+                        const pc_ai: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_attn_inj, &pc_ai, @sizeOf(PcBf16M2), eng.S, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_au: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls.s_attn_up, &pc_au, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        eng.copyBytes(ck.s_snap_h, 0, u * ck.snap_stride, ck.h_bytes);
+                        eng.copyBytes(ck.s_hmx_inj_out, 0, u * ck.sz_inj, ck.sz_inj);
+                        eng.copyBytes(ck.s_hmx_mixed_out, 0, u * ck.sz_mixed, ck.sz_mixed);
+                        c.tf_vk_l0_barrier(vk);
+                    }
+                }
+                var tp_stage: u64 = tp0;
+                if (do_prof) {
+                    if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                    const now1 = nowNs();
+                    t_a1_ns += now1 - tp_stage;
+                    tp_stage = now1;
+                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                }
+
+                // A2: Front dense projection (GDN wproj [PW, D] -> b_hmx_gdn_in, QSA wqkv [QSA_PW, D] -> b_hmx_qsa_in)
+                const n_proj: u32 = if (ls.is_linear) (eng.CH + eng.VW + 2 * eng.VH) else eng.QSA_PW;
+                const y_stride_proj: u32 = if (ls.is_linear) eng.PW_STRIDE else eng.QSA_PW;
+                if (use_coop) {
+                    const pc_q: PcQ4QuantI8 = .{ .k = eng.D, .n_tok = n_tok, .n_tok_pad = n_tok_pad };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_QUANT_BF16_I8, ck.s_coop_quant_mixed, &pc_q, @sizeOf(PcQ4QuantI8), eng.D / 64, n_tok_pad, 1);
+                    const pc_d: PcQ4DecS8 = .{ .n = n_proj, .k = eng.D };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_DECODE_S8, ls.s_coop_dec_proj, &pc_d, @sizeOf(PcQ4DecS8), (n_proj + 127) / 128, eng.D / 32, 1);
+                    c.tf_vk_l0_barrier(vk);
+                    const pc_g: PcQ4CoopS8Gemm = .{
+                        .n = n_proj,
+                        .k = eng.D,
+                        .out_off = 0,
+                        .y_stride = y_stride_proj,
+                        .n_tok = n_tok,
+                        .pass_tok_off = 0,
+                        .pass_n_tok = n_tok,
+                    };
+                    const gemm_set = if (ls.is_linear) ck.s_coop_gemm_gdn else ck.s_coop_gemm_qsa;
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_COOP_S8_GEMM, gemm_set, &pc_g, @sizeOf(PcQ4CoopS8Gemm), (n_tok + 63) / 64, (n_proj + 31) / 32, 1);
+                } else {
+                    const pc_p: PcQ4SnMb = .{ .n = n_proj, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = y_stride_proj, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_proj_mb, &pc_p, @sizeOf(PcQ4SnMb), (n_proj + 3) / 4, (n_tok + 3) / 4, 1);
+                }
+                if (do_prof) {
+                    if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                    const now2 = nowNs();
+                    t_a2_ns += now2 - tp_stage;
+                    tp_stage = now2;
+                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                }
+
+                // A3: Batched GDN conv + recurrence OR QSA prep + chunk-wide 4-GQA-head x 4-tok attention -> b_hmx_attn_out
+                if (ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending) {
+                    const pc_gf_mb: PcGdnFrontMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, (n_tok + 7) / 8, 1);
+                    const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
+                    const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @as(u32, @intFromBool(eng.mc.gate == .sigmoid)) | (if (gdn_4tok) @as(u32, 2) else 0), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, gdnRecurPipe(), ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
+                    eng.pos = @intCast(pos0 + (n_units - 1) * 2);
+                    eng.cur_bank = bank0 ^ @as(u32, @intCast((n_units - 1) & 1));
+                } else if (!ls.is_linear and ck.qsa_mb_on) {
+                    const pc_qp_mb: PcQsaPrepMb = .{
+                        .nq = eng.NQ,
+                        .nkv = eng.NKV,
+                        .hd = eng.HD,
+                        .rd = eng.RD,
+                        .pos0 = pos0,
+                        .n_tok = n_tok,
+                        .qsa_pw = eng.QSA_PW,
+                        .eps = eng.mc.eps,
+                        .log2base = eng.log2_theta,
+                    };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP_MB, ls.s_qsa_prep_mb, &pc_qp_mb, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, n_tok, 1);
+                    const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
+                    const pc_qa_mb: PcQsaAttnMb = .{
+                        .nq = eng.NQ,
+                        .nkv = eng.NKV,
+                        .hd = eng.HD,
+                        .pos0 = pos0,
+                        .n_tok = n_tok,
+                        .qsa_pw = eng.QSA_PW,
+                        .scale = sc,
+                    };
+                    if (ck.qsa_chunk_on and ls.s_qsa_attn_chunk_mb >= 0) {
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_CHUNK_MB, ls.s_qsa_attn_chunk_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ / 4, (n_tok + 3) / 4, 1);
+                    } else {
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + 3) / 4, 1);
+                    }
+                } else {
+                    for (0..n_units) |u| {
+                        eng.pos = @intCast(pos0 + u * 2);
+                        eng.cur_bank = bank0 ^ @as(u32, @intCast(u & 1));
+                        if (ls.is_linear) {
+                            const gdn_in_b: usize = 2 * @as(usize, eng.PW_STRIDE) * 2;
+                            const gdn_out_b: usize = 2 * @as(usize, eng.VW) * 2;
+                            eng.copyBytes(ck.s_hmx_gdn_in, u * gdn_in_b, 0, gdn_in_b);
+                            c.tf_vk_l0_barrier(vk);
+                            const pc_gf: PcGdnFrontM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_M2, ls.s_gdn_front, &pc_gf, @sizeOf(PcGdnFrontM2), eng.CH / 128, 1, 1);
+                            const pc_gr: PcGdnRecurM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE, .has_pending = @intFromBool(u == 0 and eng.gdn_pending) };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR_M2, ls.s_gdn_recur, &pc_gr, @sizeOf(PcGdnRecurM2), eng.VH, 1, 1);
+                            c.tf_vk_l0_barrier(vk);
+                            eng.copyBytes(ck.s_hmx_gdn_out, 0, u * gdn_out_b, gdn_out_b);
+                        } else {
+                            const qsa_in_b: usize = 2 * @as(usize, eng.QSA_PW) * 2;
+                            const qsa_out_b: usize = 2 * @as(usize, eng.NQ * eng.HD) * 2;
+                            eng.copyBytes(ck.s_hmx_qsa_in, u * qsa_in_b, 0, qsa_in_b);
+                            c.tf_vk_l0_barrier(vk);
+                            const pc_qp0: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.pos, .eps = eng.mc.eps, .log2base = eng.log2_theta };
+                            const pc_qp1: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.pos + 1, .eps = eng.mc.eps, .log2base = eng.log2_theta };
+                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_PREP, ls.s_qsa_prep, &pc_qp0, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
+                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_PREP, ls.s_qsa_prep_t1, &pc_qp1, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
+                            c.tf_vk_l0_barrier(vk);
+                            const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
+                            const pc_qa0: PcQsaAttn = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .ntok = eng.pos + 1, .scale = sc };
+                            const pc_qa1: PcQsaAttn = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .ntok = eng.pos + 2, .scale = sc };
+                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_ATTN, ls.s_qsa_attn, &pc_qa0, @sizeOf(PcQsaAttn), eng.NQ, 1, 1);
+                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_ATTN, ls.s_qsa_attn_t1, &pc_qa1, @sizeOf(PcQsaAttn), eng.NQ, 1, 1);
+                            c.tf_vk_l0_barrier(vk);
+                            eng.copyBytes(ck.s_hmx_qsa_out, 0, u * qsa_out_b, qsa_out_b);
+                        }
+                        c.tf_vk_l0_barrier(vk);
+                    }
+                }
+                const need_heretic_col = if (eng.heretic_state) |hs| hs.pack.hdr.hasAttnColScale() else false;
+                if (do_prof or need_heretic_col) {
+                    if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                    if (do_prof) {
+                        const now3 = nowNs();
+                        t_a3_ns += now3 - tp_stage;
+                        tp_stage = now3;
+                    }
+                    if (need_heretic_col) {
+                        eng.applyHereticHmxAttnColCpu(ls, ck.b_hmx_attn_out.asU16().ptr, n_tok, out_k);
+                    }
+                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                }
+
+                // A4: Output projection (wout/wo [D, out_k] -> b_hmx_branch[n_tok, D]).
+                // For coop s8 on 2048x4096 (out_k >= 4096), decode ONCE and split 512 -> two 256-token GEMM passes.
+                if (use_coop) {
+                    const pc_q: PcQ4QuantI8 = .{ .k = out_k, .n_tok = n_tok, .n_tok_pad = n_tok_pad };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_QUANT_BF16_I8, ck.s_coop_quant_attn, &pc_q, @sizeOf(PcQ4QuantI8), out_k / 64, n_tok_pad, 1);
+                    const pc_d: PcQ4DecS8 = .{ .n = eng.D, .k = out_k };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_DECODE_S8, ls.s_coop_dec_wout, &pc_d, @sizeOf(PcQ4DecS8), (eng.D + 127) / 128, out_k / 32, 1);
+                    c.tf_vk_l0_barrier(vk);
+                    const pass_step: u32 = if (out_k >= 4096 and ck.coop_split_2048x4096) 256 else n_tok;
+                    var pass_off: u32 = 0;
+                    while (pass_off < n_tok) : (pass_off += pass_step) {
+                        const pass_m: u32 = @min(pass_step, n_tok - pass_off);
+                        const pc_g: PcQ4CoopS8Gemm = .{
+                            .n = eng.D,
+                            .k = out_k,
+                            .out_off = 0,
+                            .y_stride = eng.D,
+                            .n_tok = n_tok,
+                            .pass_tok_off = pass_off,
+                            .pass_n_tok = pass_m,
+                        };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_COOP_S8_GEMM, ck.s_coop_gemm_wout, &pc_g, @sizeOf(PcQ4CoopS8Gemm), (pass_m + 63) / 64, (eng.D + 31) / 32, 1);
+                    }
+                } else {
+                    const pc_o: PcQ4SnMb = .{ .n = eng.D, .k = out_k, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_wout_mb, &pc_o, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (n_tok + 3) / 4, 1);
+                }
+                if (do_prof) {
+                    if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                    const now4 = nowNs();
+                    t_a4_ns += now4 - tp_stage;
+                    tp_stage = now4;
+                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                }
+
+                // A5: Attn writeback + MLP HC mix + Router
+                eng.dispatchHereticAttnProj(ls, n_tok, 0, true);
+                if (!ls.has_ple and ck.hc_mb_on) {
+                    const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm_mb, &pc_mn, @sizeOf(PcWbNormM2), eng.S, n_tok, 1);
+                    const pc_md: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_mlp_down_mb, &pc_md, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, (n_tok + 3) / 4, 1);
+                    const pc_mi: PcBf16Mb = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_MB, ls.s_mlp_inj_mb, &pc_mi, @sizeOf(PcBf16Mb), eng.S, (n_tok + 3) / 4, 1);
+                    c.tf_vk_l0_barrier(vk);
+                    const pc_mu: PcUpMixMb = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, ls.s_mlp_up_mb, &pc_mu, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, (n_tok + 3) / 4, 1);
+                    const pc_rl_mb: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = n_tok };
+                    const r_wg: u32 = (eng.NE + 2) / 2;
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (n_tok + 15) / 16, 1);
+                    const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = n_tok, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(L) };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, ck.s_route_topk_mb, &pc_tk_mb, @sizeOf(PcRouteTopkMb), n_tok, 1, 1);
+                } else {
+                    for (0..n_units) |u| {
+                        const sb = u * ck.snap_stride;
+                        eng.copyBytes(ck.s_rest_h, sb, 0, ck.h_bytes);
+                        eng.copyBytes(ck.s_hmx_inj_in, u * ck.sz_inj, 0, ck.sz_inj);
+                        eng.copyBytes(ck.s_hmx_branch_in, u * ck.sz_mixed, 0, ck.sz_mixed);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm, &pc_mn, @sizeOf(PcWbNormM2), eng.S, 2, 1);
+                        const pc_md: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
+                        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_mlp_down, &pc_md, @sizeOf(PcQ8M2), eng.snM2Grid(eng.LR), 1, 1);
+                        const pc_mi: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_mlp_inj, &pc_mi, @sizeOf(PcBf16M2), eng.S, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_mu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+                        const pc_rl_m2: PcRouterLogitsM2 = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4 };
+                        const r_wg: u32 = (eng.NE + 2) / 2;
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls.s_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), r_wg, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(L) };
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk_t1, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
+                        c.tf_vk_l0_barrier(vk);
+                        eng.copyBytes(ck.s_snap_h, 0, sb, ck.h_bytes);
+                        eng.copyBytes(ck.s_snap_mixed, 0, sb + ck.off_mixed, ck.sz_mixed);
+                        eng.copyBytes(ck.s_snap_picks, 0, sb + ck.off_picks, ck.sz_picks);
+                        eng.copyBytes(ck.s_snap_wts, 0, sb + ck.off_wts, ck.sz_picks);
+                        eng.copyBytes(ck.s_snap_inj, 0, sb + ck.off_inj, ck.sz_inj);
+                        c.tf_vk_l0_barrier(vk);
+                    }
+                }
+                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                if (do_prof) t_a5_ns += nowNs() - tp_stage;
             } else {
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 const saved_pending = eng.gdn_pending;
@@ -8803,7 +9252,7 @@ pub const VkQwen4Engine = struct {
 
             // Phase B: union of the chunk's routed experts for layer L, loaded once and pinned.
             const tpb0: u64 = if (do_prof) nowNs() else 0;
-            const fast_a5 = eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8 and !ls.has_ple and ck.hc_mb_on;
+            const fast_a5 = ((eng.hmx_prefill and ck.hmx_on) or ck.gpu_batch_on) and ut == 2 and n_units >= 8 and !ls.has_ple and ck.hc_mb_on;
             var counts: [256]u16 = @splat(0);
             var order: [256]u32 = undefined;
             var n_u: usize = 0;
@@ -9260,7 +9709,7 @@ pub const VkQwen4Engine = struct {
                         t_c_routed_ns += nowNs() - tpc0;
                         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     }
-                    if (ck.hc_mb_on and !ls.has_ple and ck.s_combine_mb >= 0 and ut == 2 and eng.hmx_prefill and ck.hmx_on and n_units >= 8) {
+                    if (ck.hc_mb_on and !ls.has_ple and ck.s_combine_mb >= 0 and ut == 2 and ((eng.hmx_prefill and ck.hmx_on) or ck.gpu_batch_on) and n_units >= 8) {
                         const n_tok_c: u32 = @intCast(n_units * 2);
                         const pc_sg_mb: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok_c };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua_mb, &pc_sg_mb, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok_c + 3) / 4, 1);

@@ -62,8 +62,13 @@ static int l0_pipe_requires_idot4x8(uint32_t pipe_id) {
            pipe_id == VK_PIPE_TS_DOWN_IDOT_V2_MB_SC;
 }
 
+static int l0_pipe_requires_coop_s8(uint32_t pipe_id) {
+    return pipe_id == VK_PIPE_Q4_COOP_S8_GEMM;
+}
+
 static int l0_pipe_is_lazy(uint32_t pipe_id) {
-    return pipe_id >= VK_PIPE_TS_QUANT_I8 && pipe_id <= VK_PIPE_TS_DOWN_IDOT_V2_MB_SC;
+    return (pipe_id >= VK_PIPE_TS_QUANT_I8 && pipe_id <= VK_PIPE_TS_DOWN_IDOT_V2_MB_SC) ||
+           (pipe_id >= VK_PIPE_Q4_QUANT_BF16_I8 && pipe_id <= VK_PIPE_Q4_COOP_S8_GEMM);
 }
 
 static void *l0_pipe_worker(void *arg) {
@@ -144,11 +149,22 @@ typedef struct {
     uint32_t last_pipe;     /* cached bound compute pipeline id (UINT32_MAX = none) */
     int auto_flush_failed;  /* an automatic mid-buffer flush failed: the next submit reports it */
     int has_idot4x8;        /* VK_KHR_shader_integer_dot_product + 4x8-bit packed signed HW accel */
+    int has_coop_s8_body;   /* VK_KHR_cooperative_matrix s8x8->s32 (64x16x32 & 64x32x32) + subgroup 64 */
+    uint32_t sg_min;
+    uint32_t sg_max;
+    uint32_t sg_stages;
+    uint32_t sg_ctrl_enabled;
+    uint32_t sg_full_enabled;
 } VkCtx;
 
 int tf_vk_l0_has_idot4x8(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     return c ? c->has_idot4x8 : 0;
+}
+
+int tf_vk_l0_has_coop_s8_body(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->has_coop_s8_body : 0;
 }
 
 static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
@@ -157,6 +173,7 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
     if (p->pipe != VK_NULL_HANDLE) return 0;
     if (!p->spv_words || p->spv_bytes == 0) return -1;
     if (!c->has_idot4x8 && l0_pipe_requires_idot4x8(pipe_id)) return -1;
+    if (!c->has_coop_s8_body && l0_pipe_requires_coop_s8(pipe_id)) return -1;
     VkShaderModuleCreateInfo smci = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = p->spv_bytes,
@@ -176,10 +193,24 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
         .dataSize = sizeof(uint32_t),
         .pData = &spec_val,
     };
+    const int need_sg64 = l0_pipe_requires_coop_s8(pipe_id) &&
+                          c->sg_ctrl_enabled &&
+                          ((c->sg_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) &&
+                          c->sg_min <= 64u && c->sg_max >= 64u;
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_req = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .requiredSubgroupSize = 64u,
+    };
+    VkPipelineShaderStageCreateFlags stage_flags = 0;
+    if (need_sg64 && c->sg_full_enabled) {
+        stage_flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    }
     VkComputePipelineCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .pNext = need_sg64 ? (const void *)&sg_req : NULL,
+            .flags = stage_flags,
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
             .module = mod,
             .pName = "main",
@@ -190,6 +221,10 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
     VkResult r = vkCreateComputePipelines(c->device, c->pipe_cache, 1, &cpci, NULL, &p->pipe);
     vkDestroyShaderModule(c->device, mod, NULL);
     return (r == VK_SUCCESS) ? 0 : -1;
+}
+
+int tf_vk_l0_compile_pipe(void *opaque, uint32_t pipe_id) {
+    return l0_ensure_pipe((VkCtx *)opaque, pipe_id);
 }
 
 int tf_vk_l0_compile_pipe_spec_u32(void *opaque, uint32_t pipe_id, uint32_t spec_u32) {
@@ -266,13 +301,16 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
         .pApplicationName = "TensorFold Fold8 Vulkan M1",
-        .apiVersion = VK_API_VERSION_1_2,
+        .apiVersion = VK_API_VERSION_1_3,
     };
     VkInstanceCreateInfo ici = {
         .sType = VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO,
         .pApplicationInfo = &app,
     };
-    CHECK(vkCreateInstance(&ici, NULL, &c->instance));
+    if (vkCreateInstance(&ici, NULL, &c->instance) != VK_SUCCESS) {
+        app.apiVersion = VK_API_VERSION_1_2;
+        CHECK(vkCreateInstance(&ici, NULL, &c->instance));
+    }
 
     uint32_t ndev = 0;
     CHECK(vkEnumeratePhysicalDevices(c->instance, &ndev, NULL));
@@ -287,41 +325,109 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         if (want < ndev) c->phys = devs[want];
     }
 
+    VkPhysicalDeviceProperties base_props;
+    vkGetPhysicalDeviceProperties(c->phys, &base_props);
+    const uint32_t dev_api = base_props.apiVersion;
+    const int is_vk13 = (VK_VERSION_MAJOR(dev_api) > 1) || (VK_VERSION_MAJOR(dev_api) == 1 && VK_VERSION_MINOR(dev_api) >= 3);
+    const int has_sg_ctrl_ext = is_vk13 || l0_has_device_ext(c->phys, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
     const int has_idot_ext = l0_has_device_ext(c->phys, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
-    VkPhysicalDeviceShaderIntegerDotProductProperties p_idot = {
-        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES,
+    const int has_coop_ext = l0_has_device_ext(c->phys, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+
+    VkPhysicalDeviceSubgroupSizeControlProperties sg_ctrl_p = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
     };
     VkPhysicalDeviceSubgroupProperties sg = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
-        .pNext = has_idot_ext ? (void *)&p_idot : NULL,
+        .pNext = has_sg_ctrl_ext ? (void *)&sg_ctrl_p : NULL,
     };
-    VkPhysicalDeviceProperties2 props2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &sg };
+    VkPhysicalDeviceCooperativeMatrixPropertiesKHR coop_p = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+        .pNext = &sg,
+    };
+    VkPhysicalDeviceShaderIntegerDotProductProperties p_idot = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES,
+        .pNext = has_coop_ext ? (void *)&coop_p : (void *)&sg,
+    };
+    VkPhysicalDeviceProperties2 props2 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
+        .pNext = (is_vk13 || has_idot_ext) ? (void *)&p_idot : (has_coop_ext ? (void *)&coop_p : (void *)&sg),
+    };
     vkGetPhysicalDeviceProperties2(c->phys, &props2);
 
+    c->sg_min = has_sg_ctrl_ext ? sg_ctrl_p.minSubgroupSize : sg.subgroupSize;
+    c->sg_max = has_sg_ctrl_ext ? sg_ctrl_p.maxSubgroupSize : sg.subgroupSize;
+    c->sg_stages = has_sg_ctrl_ext ? (uint32_t)sg_ctrl_p.requiredSubgroupSizeStages : 0u;
+
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_f = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+    };
+    VkPhysicalDeviceVulkan13Features f13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .pNext = has_coop_ext ? (void *)&coop_f : NULL,
+    };
     VkPhysicalDeviceShaderIntegerDotProductFeatures f_idot = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
+        .pNext = has_coop_ext ? (void *)&coop_f : NULL,
     };
     VkPhysicalDeviceVulkan12Features f12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-        .pNext = has_idot_ext ? (void *)&f_idot : NULL,
+        .pNext = is_vk13 ? (void *)&f13 : (has_idot_ext ? (void *)&f_idot : (has_coop_ext ? (void *)&coop_f : NULL)),
     };
     VkPhysicalDeviceVulkan11Features f11 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, .pNext = &f12 };
     VkPhysicalDeviceFeatures2 f2 = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, .pNext = &f11 };
     vkGetPhysicalDeviceFeatures2(c->phys, &f2);
     vkGetPhysicalDeviceMemoryProperties(c->phys, &c->mem_props);
-    c->has_idot4x8 = (has_idot_ext && f_idot.shaderIntegerDotProduct &&
-                      p_idot.integerDotProduct4x8BitPackedSignedAccelerated) ? 1 : 0;
+    const int idot_feat = is_vk13 ? (int)f13.shaderIntegerDotProduct : (has_idot_ext ? (int)f_idot.shaderIntegerDotProduct : 0);
+    c->has_idot4x8 = (idot_feat && p_idot.integerDotProduct4x8BitPackedSignedAccelerated) ? 1 : 0;
+    c->sg_ctrl_enabled = is_vk13 ? f13.subgroupSizeControl : 0u;
+    c->sg_full_enabled = is_vk13 ? f13.computeFullSubgroups : 0u;
+
+    const int enable_coop = is_vk13 && has_coop_ext && coop_f.cooperativeMatrix &&
+                            ((coop_p.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) &&
+                            f12.vulkanMemoryModel && f12.shaderInt8 && f12.storageBuffer8BitAccess;
+    int has_s8_16 = 0, has_s8_32 = 0;
+    if (enable_coop && sg.subgroupSize == 64u) {
+        PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR fn_coop =
+            (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
+            vkGetInstanceProcAddr(c->instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
+        if (fn_coop) {
+            uint32_t nc = 0;
+            fn_coop(c->phys, &nc, NULL);
+            if (nc > 0) {
+                VkCooperativeMatrixPropertiesKHR *cp = (VkCooperativeMatrixPropertiesKHR *)calloc(nc, sizeof(*cp));
+                if (cp) {
+                    for (uint32_t i = 0; i < nc; ++i) cp[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
+                    if (fn_coop(c->phys, &nc, cp) == VK_SUCCESS) {
+                        for (uint32_t i = 0; i < nc; ++i) {
+                            if (cp[i].saturatingAccumulation != VK_FALSE) continue;
+                            if (cp[i].scope == VK_SCOPE_SUBGROUP_KHR &&
+                                cp[i].AType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                                cp[i].BType == VK_COMPONENT_TYPE_SINT8_KHR &&
+                                cp[i].CType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                                cp[i].ResultType == VK_COMPONENT_TYPE_SINT32_KHR &&
+                                cp[i].MSize == 64 && cp[i].KSize == 32) {
+                                if (cp[i].NSize == 16) has_s8_16 = 1;
+                                if (cp[i].NSize == 32) has_s8_32 = 1;
+                            }
+                        }
+                    }
+                    free(cp);
+                }
+            }
+        }
+    }
+    c->has_coop_s8_body = (enable_coop && has_s8_32) ? 1 : 0;
 
     c->ts_period = props2.properties.limits.timestampPeriod;
     fprintf(stderr, "VK_CAPS device=\"%s\" api=%u.%u.%u subgroup=%u sg_ops=0x%x "
-            "s8=%u s16=%u f16=%u i8=%u idot4x8=%d bda=%u timeline=%u max_ssbo=%u max_shm=%u\n",
+            "s8=%u s16=%u f16=%u i8=%u idot4x8=%d coop_s8=%d bda=%u timeline=%u max_ssbo=%u max_shm=%u\n",
             props2.properties.deviceName,
             VK_VERSION_MAJOR(props2.properties.apiVersion),
             VK_VERSION_MINOR(props2.properties.apiVersion),
             VK_VERSION_PATCH(props2.properties.apiVersion),
             sg.subgroupSize, sg.supportedOperations,
             f12.storageBuffer8BitAccess, f11.storageBuffer16BitAccess,
-            f12.shaderFloat16, f12.shaderInt8, c->has_idot4x8,
+            f12.shaderFloat16, f12.shaderInt8, c->has_idot4x8, c->has_coop_s8_body,
             f12.bufferDeviceAddress, f12.timelineSemaphore,
             props2.properties.limits.maxStorageBufferRange,
             props2.properties.limits.maxComputeSharedMemorySize);
@@ -342,19 +448,33 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     }
     if (c->family == nq) goto fail;
 
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_coop = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
+        .cooperativeMatrix = c->has_coop_s8_body ? VK_TRUE : VK_FALSE,
+    };
+    VkPhysicalDeviceVulkan13Features en13 = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
+        .pNext = c->has_coop_s8_body ? (void *)&en_coop : NULL,
+        .subgroupSizeControl = f13.subgroupSizeControl,
+        .computeFullSubgroups = f13.computeFullSubgroups,
+        .shaderIntegerDotProduct = c->has_idot4x8 ? VK_TRUE : VK_FALSE,
+        .maintenance4 = f13.maintenance4,
+    };
     VkPhysicalDeviceShaderIntegerDotProductFeatures en_idot = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
         .shaderIntegerDotProduct = c->has_idot4x8 ? VK_TRUE : VK_FALSE,
     };
     VkPhysicalDeviceVulkan12Features en12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-        .pNext = c->has_idot4x8 ? (void *)&en_idot : NULL,
+        .pNext = is_vk13 ? (void *)&en13 : (c->has_idot4x8 ? (void *)&en_idot : NULL),
         .storageBuffer8BitAccess = f12.storageBuffer8BitAccess,
         .uniformAndStorageBuffer8BitAccess = f12.uniformAndStorageBuffer8BitAccess,
         .shaderInt8 = f12.shaderInt8,
         .shaderFloat16 = f12.shaderFloat16,
         .timelineSemaphore = f12.timelineSemaphore,
         .bufferDeviceAddress = f12.bufferDeviceAddress,
+        .vulkanMemoryModel = f12.vulkanMemoryModel,
+        .vulkanMemoryModelDeviceScope = f12.vulkanMemoryModelDeviceScope,
     };
     VkPhysicalDeviceVulkan11Features en11 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,
@@ -370,10 +490,11 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         .pQueuePriorities = &prio,
     };
     const int has_fb_ext = l0_has_device_ext(c->phys, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
-    const char *dev_exts[2];
+    const char *dev_exts[4];
     uint32_t dev_ext_count = 0;
     if (has_fb_ext) dev_exts[dev_ext_count++] = VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME;
-    if (c->has_idot4x8) dev_exts[dev_ext_count++] = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
+    if (!is_vk13 && c->has_idot4x8) dev_exts[dev_ext_count++] = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
+    if (c->has_coop_s8_body) dev_exts[dev_ext_count++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
 
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,

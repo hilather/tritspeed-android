@@ -21,6 +21,29 @@ fi
 mkdir -p "$VK_OUT_DIR"
 
 # The Zig sources embed shaders/spv/*.spv, so the compiled shaders stay beside the sources (ignored by Git).
+compile_coop_spv() {
+  _glslc="$1"
+  _out_spv="$2"
+  shift 2
+  "$_glslc" --target-env=vulkan1.3 -O0 "$@" -o "$_out_spv"
+  if command -v spirv-opt >/dev/null 2>&1; then
+    spirv-opt --merge-return --inline-entry-points-exhaustive --eliminate-dead-functions \
+      --eliminate-local-single-block --eliminate-local-single-store \
+      --simplify-instructions --redundancy-elimination --eliminate-dead-code-aggressive --ccp \
+      "$_out_spv" -o "${_out_spv}.tmp"
+    mv "${_out_spv}.tmp" "$_out_spv"
+  fi
+  if command -v spirv-dis >/dev/null 2>&1; then
+    _coop_ids=$(spirv-dis "$_out_spv" | awk '/OpTypeCooperativeMatrixKHR/ { gsub(/^ +/, ""); print $1 }')
+    for _cid in $_coop_ids; do
+      if spirv-dis "$_out_spv" | grep -qE "OpPhi ${_cid}( |$)"; then
+        echo "ERROR: $_out_spv contains OpPhi of cooperative matrix type $_cid (crashes Adreno 840)!" >&2
+        exit 1
+      fi
+    done
+  fi
+}
+
 compile_shaders() {
   mkdir -p "$ROOT/vulkan_m1/shaders/spv"
   glslc_idot="$GLSLC"
@@ -32,9 +55,15 @@ compile_shaders() {
       glslc_idot="$sys_glslc"
     fi
   fi
+  glslc_coop="$glslc_idot"
+  if [ -x /usr/bin/glslc ]; then
+    glslc_coop=/usr/bin/glslc
+  fi
   for f in "$ROOT/vulkan_m1/shaders"/*.comp; do
     base=$(basename "$f" .comp)
-    if grep -q 'GL_EXT_integer_dot_product' "$f"; then
+    if [ "$base" = "q4_coop_s8_gemm" ]; then
+      compile_coop_spv "$glslc_coop" "$ROOT/vulkan_m1/shaders/spv/q4_coop_s8_gemm.spv" "$f"
+    elif grep -q 'GL_EXT_integer_dot_product' "$f"; then
       "$glslc_idot" --target-env=vulkan1.2 -O "$f" -o "$ROOT/vulkan_m1/shaders/spv/$base.spv"
     else
       "$GLSLC" --target-env=vulkan1.2 -O "$f" -o "$ROOT/vulkan_m1/shaders/spv/$base.spv"
