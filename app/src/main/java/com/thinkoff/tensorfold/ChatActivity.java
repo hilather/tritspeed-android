@@ -1026,6 +1026,7 @@ public final class ChatActivity extends Activity {
             EngineSetup.prefs(this).edit().putBoolean(EngineSetup.PREF_HERETIC, getIntent().getBooleanExtra("heretic", true)).apply();
         }
         EngineSetup.dropRetiredPrefs(this);
+        ModelCatalog.migrateLegacyCustomUrl(this);
         reasoningEffort = EngineSetup.defaultReasoningEffort(this);
         applyEngineEnv();
 
@@ -6174,26 +6175,30 @@ public final class ChatActivity extends Activity {
             cacheSeek.setVisibility(isAuto ? View.GONE : View.VISIBLE);
         });
 
+        // One-plane builds keep every kept expert resident in the cache, so pinning has nothing to do there:
+        // the pin controls are shown only for models that stream experts (twinplane). Saved values are kept.
+        final boolean showPin = activeModelForSettings == null
+                || activeModelForSettings.packKind != ModelCatalog.PackKind.ONEPLANE;
         android.widget.CheckBox pinBox = new android.widget.CheckBox(this);
         pinBox.setText("Always keep the most-used parts of the model in memory (off by default)");
         pinBox.setTextColor(LAVENDER);
         pinBox.setTextSize(13f);
         pinBox.setChecked(EngineSetup.pinEnabled(this));
         pinBox.setPadding(0, dp(8), 0, dp(2));
-        fields.addView(pinBox);
+        if (showPin) fields.addView(pinBox);
 
         TextView pinPctLbl = new TextView(this);
         pinPctLbl.setText("Share of model memory kept for them, % (0–80, default 50)");
         pinPctLbl.setTextColor(TEXT_SOFT);
         pinPctLbl.setTextSize(12);
         pinPctLbl.setPadding(dp(12), dp(2), 0, 0);
-        fields.addView(pinPctLbl);
+        if (showPin) fields.addView(pinPctLbl);
 
         EditText pinPctEdit = new EditText(this);
         pinPctEdit.setTextColor(Color.WHITE);
         pinPctEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
         pinPctEdit.setText(String.valueOf(EngineSetup.pinPct(this)));
-        fields.addView(pinPctEdit);
+        if (showPin) fields.addView(pinPctEdit);
 
         android.widget.CheckBox hereticBox = new android.widget.CheckBox(this);
         boolean hereticFile = EngineSetup.hereticExpertsPackFile(this) != null;
@@ -6576,22 +6581,6 @@ public final class ChatActivity extends Activity {
         modelsRow.setTag("models_manager");
         fields.addView(modelsRow);
 
-        // --- Advanced: Custom local-network model download URL ---
-        TextView customModelLbl = new TextView(this);
-        customModelLbl.setText("Advanced: Custom model download URL (allows local/LAN IPs, e.g. http://192.168.1.50:8000/Qwen4-35B-A3B-Heretic-NVFP4; leave blank for Hugging Face. Files are always SHA-256 verified.)");
-        customModelLbl.setTextColor(TEXT_SOFT);
-        customModelLbl.setTextSize(12.5f);
-        customModelLbl.setPadding(0, dp(14), 0, dp(2));
-        fields.addView(customModelLbl);
-
-        EditText customModelEdit = new EditText(this);
-        customModelEdit.setTextColor(Color.WHITE);
-        customModelEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        customModelEdit.setHint("Blank = Hugging Face (default)");
-        customModelEdit.setHintTextColor(TEXT_DIM);
-        customModelEdit.setText(ModelDownloader.customBaseUrl(this));
-        fields.addView(customModelEdit);
-
         // --- Model check, Driver test, Connect, Server, About ---
         TextView modelCheck = new TextView(this);
         modelCheck.setText("Check the model files (sizes at once, then a full check of every file: several minutes)");
@@ -6774,12 +6763,6 @@ public final class ChatActivity extends Activity {
                     return;
                 }
             }
-            String customModelVal = customModelEdit.getText().toString().trim();
-            String customModelErr = ModelDownloader.validateCustomBaseUrl(customModelVal);
-            if (customModelErr != null) {
-                customModelEdit.setError(customModelErr);
-                return;
-            }
 
             int ms = (int) Math.round(seconds * 1000);
             int chosenMaxCtx = ctxValues[ctxSpinner.getSelectedItemPosition()];
@@ -6873,7 +6856,6 @@ public final class ChatActivity extends Activity {
                 EngineSetup.invalidateGpuCheck(this);
             }
 
-            ModelDownloader.setCustomBaseUrl(this, customModelVal);
             String braveEntered = braveEdit.getText().toString().trim();
             if (!braveEntered.isEmpty()) {
                 SecurePrefs.putSecret(this, SecurePrefs.KEY_BRAVE_API, braveEntered);
@@ -6912,58 +6894,6 @@ public final class ChatActivity extends Activity {
         }));
         dialog.setOnDismissListener(d -> voice.resumeAfterSettings());
         dialog.show();
-    }
-
-    private void showCustomModelUrlDialog(Runnable onSaved) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(14), dp(20), dp(6));
-
-        TextView desc = new TextView(this);
-        desc.setText("Serve your model folder on your local network (for example:\n"
-                + "python3 -m http.server 8000 --directory /path/to/model)\n"
-                + "and enter its base URL below (local IPs and http:// are allowed). "
-                + "Every file is still verified against its pinned SHA-256 checksum.");
-        desc.setTextColor(TEXT_SOFT);
-        desc.setTextSize(12.5f);
-        box.addView(desc);
-
-        EditText urlEdit = new EditText(this);
-        urlEdit.setTextColor(Color.WHITE);
-        urlEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        urlEdit.setHint("http://192.168.1.50:8000");
-        urlEdit.setHintTextColor(TEXT_DIM);
-        urlEdit.setText(ModelDownloader.customBaseUrl(this));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(10);
-        box.addView(urlEdit, lp);
-
-        AlertDialog d = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Custom model download URL")
-                .setView(box)
-                .setNeutralButton("Use Hugging Face", (dlg, w) -> {
-                    ModelDownloader.setCustomBaseUrl(this, "");
-                    Toast.makeText(this, "Download source reset to Hugging Face", Toast.LENGTH_SHORT).show();
-                    if (onSaved != null) onSaved.run();
-                })
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Save", null)
-                .create();
-        d.setOnShowListener(dlg -> d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            String raw = urlEdit.getText().toString().trim();
-            String err = ModelDownloader.validateCustomBaseUrl(raw);
-            if (err != null) {
-                urlEdit.setError(err);
-                return;
-            }
-            ModelDownloader.setCustomBaseUrl(this, raw);
-            Toast.makeText(this, raw.isEmpty() ? "Download source set to Hugging Face"
-                    : "Download source set to " + ModelDownloader.normalizeBaseUrl(raw), Toast.LENGTH_LONG).show();
-            d.dismiss();
-            if (onSaved != null) onSaved.run();
-        }));
-        d.show();
     }
 
     private void buildDraftHeadFromSettings() {

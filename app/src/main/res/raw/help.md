@@ -65,7 +65,7 @@ Controls how much of the conversation and attached files the model can keep in m
 
 <!-- id: remove_refusals; sections: heretic -->
 ## Remove refusals
-Turns off the model's habit of declining harmless requests when the refusal-removal file is installed in the model folder. Only the twinplane model uses it; the switch is hidden while the one-plane phone build is active, which runs without it.
+Turns off the model's habit of declining harmless requests when the refusal-removal file is installed in the model folder. Only the twinplane model uses it; the switch is hidden while the sinkguard phone build is active, which runs without it.
 **Where:** Settings → Remove refusals (twinplane model).
 **Example:** Ask candid creative, historical, or security-research questions without boilerplate refusals.
 **Cost:** Negligible time or memory impact.
@@ -121,7 +121,7 @@ Opens your phone's own memory cleaner so other apps release memory before you re
 
 <!-- id: fast_mode_draft; sections: performance_heat -->
 ## Guess-ahead, prompt reading, and memory
-Tune speed and memory in Settings: enable the built-in guess-ahead helper (two tokens per step with identical answers), choose Auto/GPU/NPU prompt reading, adjust the model memory slider, keep hot parts pinned in memory, or use 6-expert speed mode. Answer quality is set by the model you pick in Settings → Models, not by a switch here.
+Tune speed and memory in Settings: enable the built-in guess-ahead helper (two tokens per step with identical answers), choose Auto/GPU/NPU prompt reading, adjust the model memory slider, keep hot parts pinned in memory (twinplane only; sinkguard already keeps every expert in memory), or use 6-expert speed mode. Answer quality is set by the model you pick in Settings → Models, not by a switch here.
 **Where:** Settings → Performance & heat.
 **Example:** Enable the guess-ahead helper for faster replies with no quality change.
 **Cost:** Building the guess-ahead helper uses 0.45 GB of storage once; 6-expert mode trades a small amount of accuracy for speed.
@@ -142,22 +142,22 @@ Other apps on your phone can ask your permission to use the model locally. Serve
 
 <!-- id: model_manager; sections: models -->
 ## Models and switching
-Download, import, or switch between models installed on your phone. You can keep the full-quality twinplane model, the smaller one-plane phone build (when supported by your engine), or both, and switch anytime without losing your chat text.
+Download, import, or switch between models installed on your phone. You can keep the full-quality twinplane model, the smaller sinkguard phone build (when supported by your engine), or both, and switch anytime without losing your chat text.
 **Where:** Settings → Models, or tap the model name in the chat header.
 **Example:** Download from your local Wi-Fi server or import a local folder, then tap the model name at the top of the chat to switch.
 **Cost:** Switching unloads the old model and keeps each model's saved readings separate; your conversation text stays and any chat without a saved reading for the new model is re-read only when you message it.
 
 <!-- id: one_plane_model; requires: one_plane_pack -->
-## One-plane phone build
-Your engine build supports the compact one-plane phone model (~5.2 GB), which keeps all experts resident in memory for faster replies and uses less storage than the ~13 GB twinplane model.
+## Sinkguard phone build
+Your engine build supports sinkguard, the compact one-plane phone model (~5.2 GB), which keeps all of its experts resident in memory for faster replies and uses less storage than the ~13 GB twinplane model.
 **Where:** Settings → Models (shown alongside Twinplane).
-**Example:** Switch to the one-plane build for quick everyday chats and back to twinplane for long, detailed answers.
+**Example:** Switch to sinkguard for quick everyday chats and back to twinplane for long, detailed answers.
 **Cost:** Needs about 7 GB free to install; either model alone is a complete install.
 
-<!-- id: model_files_download; sections: model_files, custom_model_url -->
+<!-- id: model_files_download; sections: model_files -->
 ## Model files and local downloads
 Verify that your downloaded model files are intact anytime, or point the downloader at a server on your own Wi-Fi instead of Hugging Face. Every file is verified against its cryptographic checksum before use.
-**Where:** Settings → Advanced: Custom model download URL, and Settings → Check the model files.
+**Where:** Settings → Models (Manifest URL and File base URL), and Settings → Check the model files.
 **Example:** Host the model folder on your laptop over home Wi-Fi for a faster transfer to your phone.
 **Cost:** Full file verification reads all model weights and takes several minutes; best done on the charger.
 

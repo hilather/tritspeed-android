@@ -489,7 +489,7 @@ final class ModelDownloader {
         if (catalogEntry != null) {
             return ModelCatalog.resolveDownloadUrl(catalogEntry, f, ModelCatalog.effectiveBaseUrl(appContext));
         }
-        return resolveFileUrl(manifest, f, customBaseUrl(appContext));
+        return resolveFileUrl(manifest, f, ModelCatalog.fileBaseUrl(appContext));
     }
 
     private boolean isCustomSourceForDownload() {
@@ -497,7 +497,7 @@ final class ModelDownloader {
             String base = ModelCatalog.effectiveBaseUrl(appContext);
             return !ModelCatalog.isHuggingFaceHost(base);
         }
-        return !customBaseUrl(appContext).isEmpty();
+        return !ModelCatalog.fileBaseUrl(appContext).isEmpty();
     }
 
     private void runDownload(Listener listener) {
