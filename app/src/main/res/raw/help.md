@@ -65,8 +65,8 @@ Controls how much of the conversation and attached files the model can keep in m
 
 <!-- id: remove_refusals; sections: heretic -->
 ## Remove refusals
-Turns off the model's habit of declining harmless requests when the refusal-removal file is installed in the model folder.
-**Where:** Settings → Remove refusals.
+Turns off the model's habit of declining harmless requests when the refusal-removal file is installed in the model folder. Only the twinplane model uses it; the switch is hidden while the one-plane phone build is active, which runs without it.
+**Where:** Settings → Remove refusals (twinplane model).
 **Example:** Ask candid creative, historical, or security-research questions without boilerplate refusals.
 **Cost:** Negligible time or memory impact.
 
@@ -120,11 +120,11 @@ Opens your phone's own memory cleaner so other apps release memory before you re
 **Cost:** None — just helps the model keep more of its cache in memory.
 
 <!-- id: fast_mode_draft; sections: performance_heat -->
-## Fast mode, guess-ahead, prompt reading, and memory
-Tune speed and memory in Settings: switch between full precision and 2-bit fast mode (with an optional faster-loading 2-bit pack), enable the built-in guess-ahead helper (two tokens per step with identical answers), choose Auto/GPU/NPU prompt reading, adjust the model memory slider, keep hot parts pinned in memory, or use 6-expert speed mode.
+## Guess-ahead, prompt reading, and memory
+Tune speed and memory in Settings: enable the built-in guess-ahead helper (two tokens per step with identical answers), choose Auto/GPU/NPU prompt reading, adjust the model memory slider, keep hot parts pinned in memory, or use 6-expert speed mode. Answer quality is set by the model you pick in Settings → Models, not by a switch here.
 **Where:** Settings → Performance & heat.
 **Example:** Enable the guess-ahead helper for faster replies with no quality change.
-**Cost:** Building the guess-ahead helper uses 0.45 GB of storage once; building the faster-loading 2-bit pack creates an extra 10.4 GB file (needs 12 GB free); 2-bit or 6-expert modes trade a small amount of accuracy for speed.
+**Cost:** Building the guess-ahead helper uses 0.45 GB of storage once; 6-expert mode trades a small amount of accuracy for speed.
 
 <!-- id: stop_repeats; sections: dry -->
 ## Stop repeats

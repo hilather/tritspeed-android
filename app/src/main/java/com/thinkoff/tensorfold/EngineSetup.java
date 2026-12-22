@@ -29,9 +29,7 @@ final class EngineSetup {
     // Section 5: Performance & Heat settings
     static final String PREF_SHOW_SPEED = "show_speed_details";
     static final String PREF_DRAFTER = "drafter";                // "builtin" | "none" (extensible to "file:<name>")
-    static final String PREF_EXPERT_BITS = "expert_bits";        // 4 (default) or 2
     static final String PREF_PROMPT_DEVICE = "prompt_device";    // "auto" | "gpu" | "npu"
-    static final String PREF_EXPERT_MIGRATED = "perf_split_migrated_v1";
     static final String PREF_CACHE_MB = "expert_cache_mb";       // 0 = auto, else 256..5458 (legacy global)
     static final String PREF_CACHE_MB_PREFIX = "expert_cache_mb_"; // per-model override keyed by model id
     static final String PREF_PIN_ENABLED = "expert_pin_enabled"; // default false
@@ -80,29 +78,26 @@ final class EngineSetup {
     }
 
     /**
-     * One-time migration from legacy single fast_mode_q2 switch (Section 5d):
-     * New installs default to 4-bit experts and Auto prompt reading. Existing installs that explicitly
-     * saved fast_mode_q2 keep their choice on migration.
+     * Preferences left by the upstream 2-bit experts mode (the old NVFP4 model's "Fast mode", its 4-bit/2-bit
+     * switch and its 10.4 GB experts_q2.bin pack). The app runs ternary expert packs now and no longer reads them.
      */
-    private static void ensurePerfMigrated(Context c) {
+    static final String[] RETIRED_PREFS = {"expert_bits", "fast_mode_q2", "perf_split_migrated_v1", "q2_pack"};
+
+    /** Drops the retired preferences once; harmless when they are already gone. */
+    static void dropRetiredPrefs(Context c) {
         SharedPreferences p = prefs(c);
-        if (p.getBoolean(PREF_EXPERT_MIGRATED, false)) return;
-        SharedPreferences.Editor ed = p.edit().putBoolean(PREF_EXPERT_MIGRATED, true);
-        if (!p.contains(PREF_EXPERT_BITS)) {
-            if (p.contains("fast_mode_q2") && p.getBoolean("fast_mode_q2", false)) {
-                ed.putInt(PREF_EXPERT_BITS, 2);
-                if (!p.contains(PREF_PROMPT_DEVICE)) ed.putString(PREF_PROMPT_DEVICE, PROMPT_AUTO);
-            } else {
-                ed.putInt(PREF_EXPERT_BITS, 4);
-                if (!p.contains(PREF_PROMPT_DEVICE)) ed.putString(PREF_PROMPT_DEVICE, PROMPT_AUTO);
+        SharedPreferences.Editor ed = null;
+        for (String k : RETIRED_PREFS) {
+            if (p.contains(k)) {
+                if (ed == null) ed = p.edit();
+                ed.remove(k);
             }
         }
+        if (ed == null) return;
+        // An install that was on 2-bit experts passed its GPU check on a different engine path: check again.
+        boolean wasTwoBit = p.getInt("expert_bits", 4) == 2 || p.getBoolean("fast_mode_q2", false);
         ed.apply();
-    }
-
-    /** Legacy helper kept for compatibility: true when 2-bit experts are selected. */
-    static boolean fastModeOn(Context c) {
-        return expertBits(c) == 2;
+        if (wasTwoBit) invalidateGpuCheck(c);
     }
 
     // ---------- 5b: Speed & cache readout ----------
@@ -128,16 +123,9 @@ final class EngineSetup {
         return dir != null && DraftHeadBuilder.present(dir);
     }
 
-    // ---------- 5d: Expert precision & Prompt reading device ----------
-
-    static int expertBits(Context c) {
-        ensurePerfMigrated(c);
-        int b = prefs(c).getInt(PREF_EXPERT_BITS, 4);
-        return b == 2 ? 2 : 4;
-    }
+    // ---------- 5d: Prompt reading device ----------
 
     static String promptDevice(Context c) {
-        ensurePerfMigrated(c);
         String d = prefs(c).getString(PREF_PROMPT_DEVICE, PROMPT_AUTO);
         if (PROMPT_GPU.equals(d) || PROMPT_NPU.equals(d) || PROMPT_AUTO.equals(d)) return d;
         return PROMPT_AUTO;
@@ -198,7 +186,7 @@ final class EngineSetup {
         return PROMPT_NPU.equals(promptDevice(c));
     }
 
-    /** Clears GPU self-check so it re-runs after changing expert precision or prompt-reading device (5d). */
+    /** Clears GPU self-check so it re-runs after changing the prompt-reading device (5d). */
     static void invalidateGpuCheck(Context c) {
         long installed = 0;
         try {
@@ -531,18 +519,6 @@ final class EngineSetup {
         return Math.max(MIN_DRY_ALLOWED, Math.min(MAX_DRY_ALLOWED, v));
     }
 
-    /** Free storage the packed experts file needs before it is built: its 10.4 GB and room left for the phone. */
-    static final long PACK_FREE_BYTES = 12L * 1024 * 1024 * 1024;
-
-    static boolean packOn(Context c) {
-        SharedPreferences p = prefs(c);
-        if (p.contains("q2_pack")) return p.getBoolean("q2_pack", false);
-        String dir = modelPath(c);
-        if (dir == null) return false;
-        if (new File(dir, "experts_q2.bin").exists()) return true;
-        return new File(dir).getUsableSpace() >= PACK_FREE_BYTES;
-    }
-
     static final int MAX_CTX = 4096, MAX_REPLY = 2048;
     /** Default prompt cap when web tools aren't configured for larger page excerpts. */
     private static final int PROMPT_CAP = 1792;
@@ -573,25 +549,23 @@ final class EngineSetup {
         return Math.max(256, win - Math.max(256, replyTokens) - 64);
     }
 
-    static void apply(Context c, boolean twoBitExperts, int maxTokens) {
-        apply(c, twoBitExperts, maxTokens, defaultReasoningEffort(c), null, null, 0, 0);
+    static void apply(Context c, int maxTokens) {
+        apply(c, maxTokens, defaultReasoningEffort(c), null, null, 0, 0);
     }
 
-    static void apply(Context c, boolean twoBitExperts, int maxTokens, String reasoningEffort,
+    static void apply(Context c, int maxTokens, String reasoningEffort,
                       Double dryMultiplierOverride, Integer dryAllowedOverride) {
-        apply(c, twoBitExperts, maxTokens, reasoningEffort, dryMultiplierOverride, dryAllowedOverride, 0, 0);
+        apply(c, maxTokens, reasoningEffort, dryMultiplierOverride, dryAllowedOverride, 0, 0);
     }
 
-    static void apply(Context c, boolean twoBitExperts, int maxTokens, String reasoningEffort,
+    static void apply(Context c, int maxTokens, String reasoningEffort,
                       Double dryMultiplierOverride, Integer dryAllowedOverride,
                       int maxCtxOverride, int extraVisionMb) {
         EngineCaps caps = EngineBridge.caps(modelPath(c));
         ModelCatalog.ModelEntry active = activeModel(c, caps);
         File activeDir = modelDir(c);
         boolean allowHeretic = active == null ? hereticOn(c) : (active.hereticEdit && hereticOn(c));
-        boolean isOnePlane = active != null && active.packKind == ModelCatalog.PackKind.ONEPLANE;
-        boolean effectiveTwoBit = !isOnePlane && twoBitExperts;
-        File packFile = effectiveTwoBit ? null : resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
+        File packFile = resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
         boolean usePack = (packFile != null);
         boolean npu = effectiveNpuPrefill(c);
         File npuDir = npu ? npuLibDir(c) : null;
@@ -603,7 +577,9 @@ final class EngineSetup {
         try {
             Os.setenv("TF_VK_MAX_CTX", String.valueOf(effectiveMaxCtx), true);
             Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(maxTokens), true);
-            Os.setenv("TF_VK_EXP_Q2", effectiveTwoBit ? "1" : "0", true);
+            // The upstream 2-bit experts mode is retired: never ask the engine for it.
+            Os.unsetenv("TF_VK_EXP_Q2");
+            Os.unsetenv("TF_VK_Q2_PACK");
             Os.setenv("TF_VK_HMX_PREFILL", npu ? "1" : "0", true);
             if (npu && npuDir != null) {
                 String dspPath = npuDir.getAbsolutePath() + ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
@@ -636,13 +612,10 @@ final class EngineSetup {
                 Os.unsetenv("TF_VK_GDN_CHUNK");
                 Os.unsetenv("TF_VK_PF_AUTO");
                 Os.setenv("TF_VK_PREFILL_CHUNK", npu ? "1024" : "0", true);
-                Os.setenv("TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
-                Os.setenv("TF_VK_PREFILL_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
+                Os.setenv("TF_VK_PREFILL_MOE_MB", npu ? "1" : "0", true);
+                Os.setenv("TF_VK_PREFILL_MB", npu ? "1" : "0", true);
             }
             Os.setenv("TF_VK_MTP", draft ? "1" : "0", true);
-
-            if (effectiveTwoBit && packOn(c)) Os.setenv("TF_VK_Q2_PACK", "1", true);
-            else Os.unsetenv("TF_VK_Q2_PACK");
 
             String[] cEnv = cacheEnv(cacheMbForModel(c, active), extraReserveMb);
             if (cEnv[0] != null) Os.setenv("TF_VK_CACHE_MB", cEnv[0], true);

@@ -185,7 +185,7 @@ public final class ChatActivity extends Activity {
                 + "Android: " + android.os.Build.VERSION.RELEASE + " (SDK " + android.os.Build.VERSION.SDK_INT + ")\n"
                 + "Chip: " + socName() + "\n"
                 + "GPU: " + GpuInfo.describe() + "\n"
-                + "Mode: " + EngineSetup.expertBits(this) + "-bit answer quality, prompt reading on " + EngineSetup.promptDevice(this)
+                + "Model: " + activeModelShortName() + ", prompt reading on " + EngineSetup.promptDevice(this)
                 + (EngineSetup.effectiveNpuPrefill(this) ? " (NPU)" : " (GPU)")
                 + ", guess ahead " + EngineSetup.drafter(this)
                 + ", speed limit " + EngineSetup.paceMode(this)
@@ -474,16 +474,15 @@ public final class ChatActivity extends Activity {
      * gets its own TF_VK_CACHE_MB, which makes the engine reload (the other switches are read only at load).
      * Values: null = the engine's default. Takes a few minutes; Stop ends it after the current setting.
      */
-    private static final String[] DRIVER_TEST_KEYS = {"TF_VK_EXP_Q2", "TF_VK_HMX_PREFILL", "TF_VK_PREFILL_CHUNK",
+    private static final String[] DRIVER_TEST_KEYS = {"TF_VK_HMX_PREFILL", "TF_VK_PREFILL_CHUNK",
             "TF_VK_PREFILL_MOE_MB", "TF_VK_Q4", "TF_VK_Q4_LM", "TF_VK_MTP", "TF_VK_PREFILL_MB"};
     private static final String[][] DRIVER_TEST_SETTINGS = {
-            {"Fast (app default)", "1", "1", "1024", "1", null, null, null, "1"},
-            {"Exact", "0", "0", "0", "0", null, null, null, null},
-            {"Exact, dense 4-bit off", "0", "0", "0", "0", "0", null, null, null},
-            {"Exact, 4-bit LM head off", "0", "0", "0", "0", null, "0", null, null},
-            {"Exact, MTP off", "0", "0", "0", "0", null, null, "0", null},
-            {"Exact, batched prefill off", "0", "0", "0", "0", null, null, null, "0"},
-            {"Exact, all four off", "0", "0", "0", "0", "0", "0", "0", "0"},
+            {"App default (GPU reading in chunks of 512)", "0", "512", "1", null, null, null, "1"},
+            {"Plain reading", "0", "0", "0", null, null, null, "0"},
+            {"Plain reading, dense 4-bit off", "0", "0", "0", "0", null, null, "0"},
+            {"Plain reading, 4-bit LM head off", "0", "0", "0", null, "0", null, "0"},
+            {"Plain reading, MTP off", "0", "0", "0", null, null, "0", "0"},
+            {"Plain reading, all three off", "0", "0", "0", "0", "0", "0", "0"},
     };
 
     private void runDriverTest() {
@@ -551,7 +550,7 @@ public final class ChatActivity extends Activity {
                         }
                     } catch (Exception ignored) {
                     }
-                    applyEngineEnv(fastModeOn());
+                    applyEngineEnv();
                     busy = false;
                     updateActionButton();
                     setStatus("Ready", TEXT_MUTED, false);
@@ -918,16 +917,6 @@ public final class ChatActivity extends Activity {
         return d;
     }
 
-    /**
-     * Engine switches read from the environment. Exact mode: 4-bit experts on the GPU, bit-identical output.
-     * Fast mode: 2-bit experts, and the prompt is read in chunks of 128 tokens with the dense layers on the
-     * Snapdragon NPU (Hexagon HMX); without that NPU the engine reads the prompt on the GPU.
-     */
-    /** Fast Mode is the default since 12 Dec 2026 (petrus): an older install is switched to it once. */
-    private boolean fastModeOn() {
-        return EngineSetup.fastModeOn(this);
-    }
-
     /** The welcome screen's mode line; rewritten when Settings changes the mode. */
     private TextView welcomeSpec;
     private TextView memReadout;
@@ -945,13 +934,12 @@ public final class ChatActivity extends Activity {
     }
 
     private String welcomeSpecText() {
-        return "35B MoE · NVFP4 · On-device Vulkan\n" + (fastModeOn()
-                ? "Fast mode is on: 2-bit experts, faster and a little less exact. Exact mode is in Settings."
-                : "Exact mode is on. Fast mode (faster, a little less exact) is in Settings.");
+        return "35B MoE · ternary experts · On-device Vulkan\n"
+                + activeModelDisplayName() + ". Switch models in Settings → Models.";
     }
 
     private String modeLabel() {
-        return fastModeOn() ? "Fast mode" : "Exact mode";
+        return activeModelShortName();
     }
 
     /**
@@ -980,12 +968,12 @@ public final class ChatActivity extends Activity {
                 + ContextWindow.formatCount(activeWindow()) + " tokens · on-device";
     }
 
-    private void applyEngineEnv(boolean fastMode) {
-        applyEngineEnv(fastMode, currentReplyTokens(), 0);
+    private void applyEngineEnv() {
+        applyEngineEnv(currentReplyTokens(), 0);
     }
 
-    private void applyEngineEnv(boolean fastMode, int replyTokens, int extraVisionMb) {
-        EngineSetup.apply(this, fastMode, replyTokens, reasoningEffort, null, null,
+    private void applyEngineEnv(int replyTokens, int extraVisionMb) {
+        EngineSetup.apply(this, replyTokens, reasoningEffort, null, null,
                 activeWindow(), extraVisionMb);
     }
 
@@ -1010,7 +998,7 @@ public final class ChatActivity extends Activity {
             default: reasoningEffort = EngineSetup.EFFORT_OFF; break;
         }
         updateThinkChip();
-        applyEngineEnv(fastModeOn());
+        applyEngineEnv();
         saveChat();
     }
 
@@ -1037,8 +1025,9 @@ public final class ChatActivity extends Activity {
         if (getIntent() != null && getIntent().hasExtra("heretic")) {
             EngineSetup.prefs(this).edit().putBoolean(EngineSetup.PREF_HERETIC, getIntent().getBooleanExtra("heretic", true)).apply();
         }
+        EngineSetup.dropRetiredPrefs(this);
         reasoningEffort = EngineSetup.defaultReasoningEffort(this);
-        applyEngineEnv(fastModeOn());
+        applyEngineEnv();
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -3510,24 +3499,21 @@ public final class ChatActivity extends Activity {
         File activeDir = EngineSetup.modelDir(this);
         String modelKey = ModelCatalog.stateKey(active, activeDir);
         String folder = EngineSetup.modelFolder(this);
-        boolean isOnePlane = active != null && active.packKind == ModelCatalog.PackKind.ONEPLANE;
-        boolean effectiveTwoBit = !isOnePlane && fastModeOn();
-        int expBits = isOnePlane ? 4 : EngineSetup.expertBits(this);
+        // "q4" and "q2=0" stay in the key (the retired 2-bit mode once changed them) so saved readings still match.
         boolean top6 = EngineSetup.top6(this);
         boolean draft = EngineSetup.draftingOn(this);
-        File tsPack = effectiveTwoBit ? null : EngineSetup.activeModelPackFile(this);
+        File tsPack = EngineSetup.activeModelPackFile(this);
         String tsPath = tsPack != null ? tsPack.getAbsolutePath() : "";
         File hereticPack = (tsPack != null && EngineSetup.hereticOn(this)
                 && (active == null || active.hereticEdit))
                 ? EngineSetup.hereticExpertsPackFile(this) : null;
         String hereticPath = hereticPack != null ? hereticPack.getAbsolutePath() : "";
-        boolean q2Pack = effectiveTwoBit && EngineSetup.packOn(this);
         int pinPct = (EngineSetup.pinEnabled(this) && EngineSetup.pinPct(this) > 0)
                 ? EngineSetup.pinPct(this) : 0;
         String mDir = EngineSetup.modelPath(this);
         String heatPath = mDir != null ? new File(mDir, "expert_heat.bin").getAbsolutePath() : "";
-        return modelKey + "/" + folder + "/q" + expBits + "/k" + (top6 ? 6 : 8) + "/mtp=" + (draft ? 1 : 0)
-                + "/q2=" + (q2Pack ? 1 : 0) + "/pin=" + pinPct
+        return modelKey + "/" + folder + "/q4/k" + (top6 ? 6 : 8) + "/mtp=" + (draft ? 1 : 0)
+                + "/q2=0/pin=" + pinPct
                 + "/ts=" + tsPath + "/heretic=" + hereticPath + "/heat=" + heatPath;
     }
 
@@ -3593,7 +3579,7 @@ public final class ChatActivity extends Activity {
                 });
                 return;
             }
-            long tok = EngineBridge.loadState(stateFile.getAbsolutePath(), id, () -> applyEngineEnv(fastModeOn()));
+            long tok = EngineBridge.loadState(stateFile.getAbsolutePath(), id, () -> applyEngineEnv());
             if (tok >= 0) {
                 long loadSt = EngineBridge.stateLoadStatus();
                 if (EngineBridge.isStateLoadRefused(loadSt)) {
@@ -5342,7 +5328,7 @@ public final class ChatActivity extends Activity {
                     final String stateModelPack = stateModelPackFingerprint();
                     final String stateEngineBuild = stateEngineBuildFingerprint();
                     EngineBridge.generate(modelPath, formatted, stateChatId, () -> {
-                        applyEngineEnv(fastModeOn(), replyTokens, extraVisionMb);
+                        applyEngineEnv(replyTokens, extraVisionMb);
                         // Reload saved state for the active model if displaced (e.g. ConnectServer or model switch).
                         if (canStateSave && stateChatId != null
                                 && !stateChatId.equals(EngineBridge.activeStateChatId())
@@ -6117,21 +6103,7 @@ public final class ChatActivity extends Activity {
             fields.addView(buildDraftBtn);
         }
 
-        // 5d: Expert precision (4-bit / 2-bit) & Prompt reading device (Auto / GPU / NPU) + Fast mode preset
-        TextView expLbl = new TextView(this);
-        expLbl.setText("Answer quality (4-bit: best answers, recommended; 2-bit: faster but less accurate)");
-        expLbl.setTextColor(TEXT_SOFT);
-        expLbl.setTextSize(12.5f);
-        expLbl.setPadding(0, dp(10), 0, dp(2));
-        fields.addView(expLbl);
-
-        final int[] expValues = {4, 2};
-        final String[] expNames = {"4-bit experts (default)", "2-bit experts (faster)"};
-        android.widget.Spinner expSpinner = new android.widget.Spinner(this);
-        expSpinner.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, expNames));
-        expSpinner.setSelection(EngineSetup.expertBits(this) == 2 ? 1 : 0);
-        fields.addView(expSpinner);
-
+        // 5d: Prompt reading device (Auto / GPU / NPU)
         final boolean npuAvail = EngineSetup.npuSupported(this);
         final String[] promptValues = npuAvail
                 ? new String[]{EngineSetup.PROMPT_AUTO, EngineSetup.PROMPT_GPU, EngineSetup.PROMPT_NPU}
@@ -6152,39 +6124,6 @@ public final class ChatActivity extends Activity {
         String curPromptDev = EngineSetup.promptDevice(this);
         for (int i = 0; i < promptValues.length; i++) if (promptValues[i].equals(curPromptDev)) promptDevSpinner.setSelection(i);
         fields.addView(promptDevSpinner);
-
-        TextView fastPresetBtn = new TextView(this);
-        fastPresetBtn.setText("Apply Fast mode preset (2-bit experts" + (npuAvail ? " + NPU prompt reading)" : ")"));
-        fastPresetBtn.setTextColor(LAVENDER);
-        fastPresetBtn.setTextSize(12.5f);
-        fastPresetBtn.setTypeface(null, Typeface.BOLD);
-        fastPresetBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        fastPresetBtn.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
-        LinearLayout.LayoutParams fpLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        fpLp.topMargin = dp(6);
-        fields.addView(fastPresetBtn, fpLp);
-
-        android.widget.CheckBox packBox = new android.widget.CheckBox(this);
-        packBox.setText("Faster loading for 2-bit mode (an extra 10.4 GB file next to the model, needs 12 GB free; turning off deletes it)");
-        packBox.setTextColor(LAVENDER);
-        packBox.setTextSize(13f);
-        packBox.setChecked(EngineSetup.packOn(this));
-        packBox.setEnabled(EngineSetup.expertBits(this) == 2);
-        packBox.setPadding(0, dp(6), 0, dp(4));
-        fields.addView(packBox);
-        expSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
-                packBox.setEnabled(expValues[pos] == 2);
-            }
-            @Override public void onNothingSelected(android.widget.AdapterView<?> p) {}
-        });
-        fastPresetBtn.setOnClickListener(v -> {
-            expSpinner.setSelection(1);
-            if (npuAvail) promptDevSpinner.setSelection(2);
-            packBox.setEnabled(true);
-            Toast.makeText(this, "Fast mode preset selected — tap Save to apply", Toast.LENGTH_SHORT).show();
-        });
 
         // 5e: Expert cache slider (per-model Auto / 256..safeMax; defaults to manifest recommendedCacheMb) + Pinning
         final ModelCatalog.ModelEntry activeModelForSettings = activeModelEntry();
@@ -6264,7 +6203,11 @@ public final class ChatActivity extends Activity {
         hereticBox.setTextSize(13f);
         hereticBox.setChecked(EngineSetup.hereticOn(this));
         hereticBox.setPadding(0, dp(8), 0, dp(2));
-        fields.addView(hereticBox);
+        // Models built without the refusal edit (the one-plane phone build) never apply it, so the switch would
+        // do nothing there: show it only for a model that uses it. The saved choice is kept either way.
+        if (activeModelForSettings == null || activeModelForSettings.hereticEdit) {
+            fields.addView(hereticBox);
+        }
 
         android.widget.CheckBox top6Box = new android.widget.CheckBox(this);
         top6Box.setText("Faster, slightly less exact answers: use 6 of the model's 8 specialist parts for each token (off by default)");
@@ -6839,13 +6782,11 @@ public final class ChatActivity extends Activity {
             }
 
             int ms = (int) Math.round(seconds * 1000);
-            int chosenExpBits = expValues[expSpinner.getSelectedItemPosition()];
             int chosenMaxCtx = ctxValues[ctxSpinner.getSelectedItemPosition()];
             String chosenPromptDev = promptValues[promptDevSpinner.getSelectedItemPosition()];
             String chosenDrafter = hasDraftFile ? draftValues[draftSpinner.getSelectedItemPosition()] : curDrafter;
             String chosenPace = paceValues[paceSpinner.getSelectedItemPosition()];
             int chosenFixedTps = Pace.MIN_FIXED_TPS + paceSeek.getProgress();
-            boolean fastMode = (chosenExpBits == 2);
             boolean chosenNpuEff = npuAvail && EngineSetup.PROMPT_NPU.equals(chosenPromptDev);
             int chosenKvExtra = ContextWindow.extraKvMb(chosenMaxCtx, currentCaps().kvBytesPerToken);
             int effectiveSafeMax = Math.max(EngineSetup.MIN_CACHE_MB,
@@ -6856,18 +6797,6 @@ public final class ChatActivity extends Activity {
                 int saveCap = Math.min(EngineSetup.MAX_CACHE_MB, Math.max(effectiveSafeMax, curCachePref));
                 cacheMb = Math.min(cacheMb, saveCap);
             }
-            // Only change/delete experts_q2.bin when the user explicitly toggles packBox (never delete on 4-bit switch).
-            boolean packWas = EngineSetup.packOn(this), pack = packBox.isChecked();
-            String modelDir = EngineSetup.modelPath(this);
-            if (pack && !packWas) {
-                long free = modelDir == null ? 0 : new java.io.File(modelDir).getUsableSpace();
-                if (free < EngineSetup.PACK_FREE_BYTES) {
-                    packBox.setError("Needs 12 GB free");
-                    Toast.makeText(this, "Packed experts need 12 GB of free storage; this phone has "
-                            + (free >> 30) + " GB free.", Toast.LENGTH_LONG).show();
-                    return;
-                }
-            }
             String sysEntered = system.getText().toString();
             boolean sysEdited = !sysEntered.equals(currentDefaultSys);
             String chosenDefEff = effortValues[effortSpinner.getSelectedItemPosition()];
@@ -6876,9 +6805,8 @@ public final class ChatActivity extends Activity {
             boolean prevTools = prev.getBoolean(AgentTools.PREF, true);
             boolean prevWeb = WebTools.enabledPref(this);
             boolean prevLibrary = LibraryIndex.enabledPref(this);
-            int prevExpBits = EngineSetup.expertBits(this);
             String prevPromptDev = EngineSetup.promptDevice(this);
-            boolean placementOrPrecisionChanged = chosenExpBits != prevExpBits || !chosenPromptDev.equals(prevPromptDev);
+            boolean placementOrPrecisionChanged = !chosenPromptDev.equals(prevPromptDev);
             boolean chatChanged = (sysEdited && !sysEntered.equals(prev.getString("system_text", currentDefaultSys)))
                     || (!sysEdited && prev.getBoolean("system_text_custom", false))
                     || placementOrPrecisionChanged
@@ -6911,8 +6839,6 @@ public final class ChatActivity extends Activity {
                     .putBoolean("voice_short_answers", chosenShortSpoken)
                     .putFloat("voice_speech_rate", chosenRate)
                     .putString("voice_tts_name", chosenVoiceName)
-                    .putBoolean("fast_mode_q2", fastMode)
-                    .putInt(EngineSetup.PREF_EXPERT_BITS, chosenExpBits)
                     .putInt(EngineSetup.PREF_MAX_CTX, chosenMaxCtx)
                     .putInt(StateStore.PREF_CAP_MB, newStateCapMb)
                     .putString(EngineSetup.PREF_PROMPT_DEVICE, chosenPromptDev)
@@ -6975,22 +6901,13 @@ public final class ChatActivity extends Activity {
             updateSpeedReadout(lastPerfStats);
             refreshMemReadout();
             if (welcomeSpec != null) welcomeSpec.setText(welcomeSpecText());
-            if (engineEnvChanged && !chatChanged) applyEngineEnv(fastMode);
+            if (engineEnvChanged && !chatChanged) applyEngineEnv();
             if (chatChanged) {
-                applyEngineEnv(fastMode);
+                applyEngineEnv();
                 clearChat();
             }
             setStatus("Settings saved · window " + ContextWindow.formatCount(activeWindow())
-                    + " tokens · " + chosenExpBits + "-bit experts", DOT_READY, false);
-            if (pack != packWas) {
-                getPreferences(0).edit().putBoolean("q2_pack", pack).apply();
-                if (!pack && modelDir != null) {
-                    new java.io.File(modelDir, "experts_q2.bin").delete();
-                    new java.io.File(modelDir, "experts_q2.bin.tmp").delete();
-                }
-                Toast.makeText(this, pack ? "Packed experts are built the next time " + AppInfo.APP_NAME + " starts."
-                        : "Packed experts are off from the next time " + AppInfo.APP_NAME + " starts.", Toast.LENGTH_LONG).show();
-            }
+                    + " tokens · " + activeModelShortName(), DOT_READY, false);
             dialog.dismiss();
         }));
         dialog.setOnDismissListener(d -> voice.resumeAfterSettings());
