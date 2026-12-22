@@ -1,7 +1,16 @@
-/* Host Vulkan differential test for all 12 dense ternary (P953 + P2731) shaders and ts_rot_bf16
- * (B=256, 512, 2048). Verifies every kernel against exact CPU references across M=1, M=2, M=3, M=5, M=7,
- * act_mode=0/1, non-zero out_offset/tok_off, stream-interleaved HC up-mix, shared-expert SwiGLU,
- * P2731 scattered special head rows + max_row shortlist clipping, and end-to-end Hadamard rotation identity.
+/* Host Vulkan differential test for ALL 16 dense ternary (5-bit P953 g=256 + PTQ P2731 + fused
+ * rotation) shaders and ts_rot_bf16 (B=256, 512, 2048).
+ *
+ * Verifies every kernel against exact CPU references across:
+ *   - p953_gemv{,_m2,_sn,_sn_m2,_mb}: K=512 (tail-only), K=1536 (main+tail), K=2048 (pure main),
+ *     act_mode=0/1, non-zero out_offset/tok_off, M=1, M=2, M=5.
+ *   - hc_up_mix_p953{,_m2,_mb}: stream-interleaved weights + fused B=256 FWHT prologue.
+ *   - shared_gate_up_act_p953{,_m2,_mb}: K=2048 gate*silu*up across M=1, M=2, M=7.
+ *   - p953_gemv_rot512{,_m2,_mb}: fused B=512 FWHT prologue across M=1, M=2, M=5 (tok_off=2).
+ *   - hc_wb_norm_rot: fused writeback + RMSNorm + B=2048 FWHT epilogue (do_wb=0/1, M=1/M=3),
+ *     checking H8 writeback, OUT8 BF16, AND ROT4 FP32 simultaneously!
+ *   - p2731_rows: 4-plane PTQ special head rows with scattered IDs + max_row shortlist clipping.
+ *   - ts_rot_bf16: standalone B=256, 512, 2048 FWHT.
  *
  * Build & run (on a Vulkan ICD with subgroup size >= 32, e.g. NVIDIA or Adreno 840):
  *   cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' -Iengine/vulkan_m1 -I<vk_inc> \
@@ -89,6 +98,71 @@ static float f16_to_f32(uint16_t h) {
     return f;
 }
 
+/* 5-bit packed P953 v2 row format (g=256 fp16 scales, 16-byte aligned row stride). */
+static size_t p953_row_bytes(uint32_t K) {
+    return ((size_t)(K / 2u) + (size_t)(K / 8u) + (size_t)(K / 128u) + 15u) & ~15u;
+}
+static uint32_t encode_5b_code(int v) {
+    int enc = (v == 17) ? 15 : (v == -17 ? -15 : v);
+    return ((uint32_t)enc) & 31u;
+}
+static void pack_p953_5b_row(const int8_t *vals, const uint16_t *scales_f16, uint32_t K, uint8_t *row_out) {
+    size_t rb = p953_row_bytes(K);
+    memset(row_out, 0, rb);
+    uint32_t *wa = (uint32_t *)row_out;
+    uint32_t *wb = (uint32_t *)(row_out + K / 2u);
+    uint32_t chunks = K / 32u;
+    for (uint32_t ci = 0; ci < chunks; ++ci) {
+        uint32_t base = ci * 32u;
+        uint32_t hi10 = encode_5b_code(vals[base + 30u]) | (encode_5b_code(vals[base + 31u]) << 5u);
+        uint32_t words[5];
+        for (uint32_t j = 0; j < 5u; ++j) {
+            uint32_t w = 0u;
+            for (uint32_t p = 0; p < 6u; ++p) {
+                w |= encode_5b_code(vals[base + j * 6u + p]) << (p * 5u);
+            }
+            w |= ((hi10 >> (j * 2u)) & 3u) << 30u;
+            words[j] = w;
+        }
+        wa[ci * 4u + 0u] = words[0];
+        wa[ci * 4u + 1u] = words[1];
+        wa[ci * 4u + 2u] = words[2];
+        wa[ci * 4u + 3u] = words[3];
+        wb[ci] = words[4];
+    }
+    uint8_t *sc = row_out + K / 2u + K / 8u;
+    uint32_t ng = K / 256u;
+    for (uint32_t g = 0; g < ng; ++g) {
+        sc[2u * g + 0u] = (uint8_t)(scales_f16[g] & 0xFFu);
+        sc[2u * g + 1u] = (uint8_t)(scales_f16[g] >> 8u);
+    }
+}
+
+static void gen_p953_matrix(uint32_t N, uint32_t K, uint8_t *dst, float *w_f32) {
+    size_t rb = p953_row_bytes(K);
+    uint32_t ng = K / 256u;
+    int8_t *vals = (int8_t *)malloc(K);
+    uint16_t *scales = (uint16_t *)malloc(ng * 2u);
+    for (uint32_t r = 0; r < N; ++r) {
+        for (uint32_t g = 0; g < ng; ++g) {
+            uint16_t s_f16 = f32_to_f16(randf(0.005f, 0.04f));
+            scales[g] = s_f16;
+            float sf = f16_to_f32(s_f16);
+            for (uint32_t i = 0; i < 256u; ++i) {
+                int t0 = (int)(xorshift32() % 3u) - 1;
+                int t1 = (int)(xorshift32() % 3u) - 1;
+                int t2 = (int)(xorshift32() % 3u) - 1;
+                int lv = 9 * t0 + 5 * t1 + 3 * t2;
+                vals[g * 256u + i] = (int8_t)lv;
+                w_f32[(size_t)r * K + g * 256u + i] = (float)lv * sf;
+            }
+        }
+        pack_p953_5b_row(vals, scales, K, dst + (size_t)r * rb);
+    }
+    free(vals);
+    free(scales);
+}
+
 static uint8_t pack_trits5(const uint8_t t[5]) {
     uint32_t q = 0;
     for (int i = 0; i < 5; ++i) q = q * 3u + t[i];
@@ -118,35 +192,6 @@ static void encode_ptq_plane128(const uint8_t trits[128], uint16_t scale_f16, ui
     }
     out28[26] = (uint8_t)(scale_f16 & 0xFFu);
     out28[27] = (uint8_t)(scale_f16 >> 8);
-}
-
-/* Fill N x K P953 weights into `dst` (bytes) and also emit decoded float weights into `w_f32` [N * K]. */
-static void gen_p953_matrix(uint32_t N, uint32_t K, uint8_t *dst, float *w_f32) {
-    uint32_t nb = K / 128u;
-    for (uint32_t r = 0; r < N; ++r) {
-        for (uint32_t blk = 0; blk < nb; ++blk) {
-            uint16_t s_f16;
-            if ((blk & 1u) == 0u) {
-                s_f16 = f32_to_f16(randf(0.005f, 0.04f));
-            } else {
-                const uint8_t *prev = dst + ((size_t)r * nb + (blk - 1u)) * 84u;
-                s_f16 = (uint16_t)prev[26] | ((uint16_t)prev[27] << 8);
-            }
-            float sf = f16_to_f32(s_f16);
-            uint8_t t0[128], t1[128], t2[128];
-            for (int i = 0; i < 128; ++i) {
-                t0[i] = (uint8_t)(xorshift32() % 3u);
-                t1[i] = (uint8_t)(xorshift32() % 3u);
-                t2[i] = (uint8_t)(xorshift32() % 3u);
-                int lv = 9 * ((int)t0[i] - 1) + 5 * ((int)t1[i] - 1) + 3 * ((int)t2[i] - 1);
-                w_f32[(size_t)r * K + blk * 128u + i] = (float)lv * sf;
-            }
-            uint8_t *out = dst + ((size_t)r * nb + blk) * 84u;
-            encode_ptq_plane128(t0, s_f16, out + 0);
-            encode_ptq_plane128(t1, 0, out + 28);
-            encode_ptq_plane128(t2, 0, out + 56);
-        }
-    }
 }
 
 static void gen_p2731_matrix(uint32_t N, uint32_t K, uint8_t *dst, float *w_f32) {
@@ -201,6 +246,7 @@ typedef struct { uint32_t n, k; } PcShGua;
 typedef struct { uint32_t n, k, n_tok; } PcShGuaMb;
 typedef struct { uint32_t n_spec, k, y_stride, n_tok, max_row; } PcP2731;
 typedef struct { uint32_t len, n; float inv_sqrt_n; } PcTsRot;
+typedef struct { uint32_t hidden, streams, do_wb, round_hf; float eps; uint32_t inj_stride, tok_off; } PcWbNormM2;
 
 static void check_bf16_vec(const char *label, const uint16_t *gpu, const uint16_t *cpu, size_t n, int max_allow_ulp) {
     int max_ulp = 0;
@@ -210,7 +256,7 @@ static void check_bf16_vec(const char *label, const uint16_t *gpu, const uint16_
         if (d > 0) diffs++;
         if (d > max_ulp) max_ulp = d;
     }
-    printf("  %-28s n=%-5zu diffs=%-4zu max_bf16_ulp=%d %s\n",
+    printf("  %-34s n=%-5zu diffs=%-4zu max_bf16_ulp=%d %s\n",
            label, n, diffs, max_ulp, max_ulp <= max_allow_ulp ? "PASS" : "FAIL");
     if (max_ulp > max_allow_ulp) exit(1);
 }
@@ -233,130 +279,151 @@ static void cpu_fwht_block(const uint16_t *in_bf16, const int8_t *signs, uint32_
 }
 
 int main(void) {
-    const char *names[13] = {
-        "engine/vulkan_m1/shaders/spv/p953_gemv.spv",
-        "engine/vulkan_m1/shaders/spv/p953_gemv_m2.spv",
-        "engine/vulkan_m1/shaders/spv/p953_gemv_sn.spv",
-        "engine/vulkan_m1/shaders/spv/p953_gemv_sn_m2.spv",
-        "engine/vulkan_m1/shaders/spv/p953_gemv_mb.spv",
-        "engine/vulkan_m1/shaders/spv/hc_up_mix_p953.spv",
-        "engine/vulkan_m1/shaders/spv/hc_up_mix_p953_m2.spv",
-        "engine/vulkan_m1/shaders/spv/hc_up_mix_p953_mb.spv",
-        "engine/vulkan_m1/shaders/spv/shared_gate_up_act_p953.spv",
-        "engine/vulkan_m1/shaders/spv/shared_gate_up_act_p953_m2.spv",
-        "engine/vulkan_m1/shaders/spv/shared_gate_up_act_p953_mb.spv",
-        "engine/vulkan_m1/shaders/spv/p2731_rows.spv",
-        "engine/vulkan_m1/shaders/spv/ts_rot_bf16.spv",
+    const char *names[17] = {
+        "engine/vulkan_m1/shaders/spv/p953_gemv.spv",                /* 0  */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_m2.spv",             /* 1  */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_sn.spv",             /* 2  */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_sn_m2.spv",          /* 3  */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_mb.spv",             /* 4  */
+        "engine/vulkan_m1/shaders/spv/hc_up_mix_p953.spv",           /* 5  */
+        "engine/vulkan_m1/shaders/spv/hc_up_mix_p953_m2.spv",        /* 6  */
+        "engine/vulkan_m1/shaders/spv/hc_up_mix_p953_mb.spv",        /* 7  */
+        "engine/vulkan_m1/shaders/spv/shared_gate_up_act_p953.spv",  /* 8  */
+        "engine/vulkan_m1/shaders/spv/shared_gate_up_act_p953_m2.spv",/* 9 */
+        "engine/vulkan_m1/shaders/spv/shared_gate_up_act_p953_mb.spv",/* 10*/
+        "engine/vulkan_m1/shaders/spv/p2731_rows.spv",               /* 11 */
+        "engine/vulkan_m1/shaders/spv/ts_rot_bf16.spv",              /* 12 */
+        "engine/vulkan_m1/shaders/spv/hc_wb_norm_rot.spv",           /* 13 */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_rot512.spv",         /* 14 */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_rot512_m2.spv",      /* 15 */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_rot512_mb.spv",      /* 16 */
     };
-    const uint32_t binds[13] = { 3, 3, 3, 3, 3, 4, 4, 4, 4, 4, 4, 4, 3 };
-    const uint32_t pcs[13] = {
+    const uint32_t binds[17] = { 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 4, 3, 7, 5, 5, 5 };
+    const uint32_t pcs[17] = {
         sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcMb),
         sizeof(PcUpMix), sizeof(PcUpMix), sizeof(PcUpMixMb),
         sizeof(PcShGua), sizeof(PcShGua), sizeof(PcShGuaMb),
         sizeof(PcP2731), sizeof(PcTsRot),
+        sizeof(PcWbNormM2), sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcMb),
     };
-    TfVkSpv spvs[13];
-    for (int i = 0; i < 13; ++i) {
+    TfVkSpv spvs[17];
+    for (int i = 0; i < 17; ++i) {
         size_t len = 0;
         uint32_t *w = load_spv(names[i], &len);
         if (!w) return 1;
         spvs[i] = (TfVkSpv){ w, len, binds[i], pcs[i] };
     }
-    void *vk = tf_vk_l0_open(spvs, 13);
+    void *vk = tf_vk_l0_open(spvs, 17);
     if (!vk) { fprintf(stderr, "tf_vk_l0_open failed\n"); return 1; }
 
-    printf("=== Piece 1: Dense Ternary Kernels Differential Test ===\n");
+    printf("=== Dense Ternary v2 (5-bit g=256 + Fused Rotations) Differential Test ===\n");
 
-    /* 1. Test p953_gemv, p953_gemv_m2, p953_gemv_sn, p953_gemv_sn_m2, p953_gemv_mb */
+    /* 1. Test p953_gemv{,_m2,_sn,_sn_m2,_mb} across K=512 (tail), K=1536 (main+tail), K=2048 (pure main) */
     {
-        const uint32_t N = 260, K = 512, MAX_T = 7, Y_STRIDE = 300, OUT_OFF = 12;
+        const uint32_t ks[3] = { 512, 1536, 2048 };
+        const uint32_t N = 260, MAX_T = 7, Y_STRIDE = 300, OUT_OFF = 12;
         void *px, *pw, *py;
-        int32_t bx = tf_vk_l0_alloc(vk, MAX_T * K * 4, &px);
-        int32_t bw = tf_vk_l0_alloc(vk, (size_t)N * (K / 128) * 84, &pw);
+        int32_t bx = tf_vk_l0_alloc(vk, MAX_T * 2048 * 4, &px);
+        int32_t bw = tf_vk_l0_alloc(vk, (size_t)N * p953_row_bytes(2048), &pw);
         int32_t by = tf_vk_l0_alloc(vk, MAX_T * Y_STRIDE * 2, &py);
-        float *xf = (float *)px;
-        for (size_t i = 0; i < MAX_T * K; ++i) xf[i] = randf(-1.2f, 1.2f);
-        float *wf = (float *)malloc((size_t)N * K * sizeof(float));
-        gen_p953_matrix(N, K, (uint8_t *)pw, wf);
-
-        int32_t b3[3] = { bx, bw, by };
-        int32_t s_m1 = tf_vk_l0_make_set(vk, 0, b3, 3);
-        int32_t s_m2 = tf_vk_l0_make_set(vk, 1, b3, 3);
-        int32_t s_sn1 = tf_vk_l0_make_set(vk, 2, b3, 3);
-        int32_t s_sn2 = tf_vk_l0_make_set(vk, 3, b3, 3);
-        int32_t s_mb = tf_vk_l0_make_set(vk, 4, b3, 3);
-
+        int32_t b4[4] = { bx, bw, bw, by };
+        int32_t s_m1  = tf_vk_l0_make_set(vk, 0, b4, 4);
+        int32_t s_m2  = tf_vk_l0_make_set(vk, 1, b4, 4);
+        int32_t s_sn1 = tf_vk_l0_make_set(vk, 2, b4, 4);
+        int32_t s_sn2 = tf_vk_l0_make_set(vk, 3, b4, 4);
+        int32_t s_mb  = tf_vk_l0_make_set(vk, 4, b4, 4);
         uint16_t *y_ref = (uint16_t *)calloc(MAX_T * Y_STRIDE, 2);
         uint16_t *y_gpu = (uint16_t *)py;
 
-        for (uint32_t act = 0; act <= 1; ++act) {
-            for (uint32_t t = 0; t < MAX_T; ++t) {
-                for (uint32_t r = 0; r < N; ++r) {
-                    double acc = 0.0;
-                    for (uint32_t c = 0; c < K; ++c) acc += (double)wf[(size_t)r * K + c] * (double)xf[(size_t)t * K + c];
-                    uint16_t res = f32_to_bf16((float)acc);
-                    if (act == 1) res = f32_to_bf16(tf_silu(cut_bf16(bf16_to_f32(res) / 4.0f)));
-                    y_ref[t * Y_STRIDE + OUT_OFF + r] = res;
+        for (int ki = 0; ki < 3; ++ki) {
+            uint32_t K = ks[ki];
+            float *xf = (float *)px;
+            for (size_t i = 0; i < (size_t)MAX_T * K; ++i) xf[i] = randf(-1.2f, 1.2f);
+            float *wf = (float *)malloc((size_t)N * K * sizeof(float));
+            gen_p953_matrix(N, K, (uint8_t *)pw, wf);
+
+            for (uint32_t act = 0; act <= 1; ++act) {
+                if (ki > 0 && act == 1) continue; /* act=1 already verified at K=512 */
+                for (uint32_t t = 0; t < MAX_T; ++t) {
+                    for (uint32_t r = 0; r < N; ++r) {
+                        double acc = 0.0;
+                        for (uint32_t c = 0; c < K; ++c) acc += (double)wf[(size_t)r * K + c] * (double)xf[(size_t)t * K + c];
+                        uint16_t res = f32_to_bf16((float)acc);
+                        if (act == 1) res = f32_to_bf16(tf_silu(cut_bf16(bf16_to_f32(res) / 4.0f)));
+                        y_ref[t * Y_STRIDE + OUT_OFF + r] = res;
+                    }
                 }
+                char lbl[64];
+
+                /* M=1 */
+                memset(py, 0, MAX_T * Y_STRIDE * 2);
+                PcQ8 pc1 = { N, K, OUT_OFF, act, 4 };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 0, s_m1, &pc1, sizeof(pc1), (N + 3) / 4, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                snprintf(lbl, sizeof(lbl), "p953_gemv(K=%u,act=%u)", K, act);
+                check_bf16_vec(lbl, y_gpu + OUT_OFF, y_ref + OUT_OFF, N, 1);
+
+                /* M=1 SN */
+                memset(py, 0, MAX_T * Y_STRIDE * 2);
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 2, s_sn1, &pc1, sizeof(pc1), N, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                snprintf(lbl, sizeof(lbl), "p953_gemv_sn(K=%u,act=%u)", K, act);
+                check_bf16_vec(lbl, y_gpu + OUT_OFF, y_ref + OUT_OFF, N, 1);
+
+                /* M=2 */
+                memset(py, 0, MAX_T * Y_STRIDE * 2);
+                PcQ8M2 pc2 = { N, K, OUT_OFF, act, 4, Y_STRIDE };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 1, s_m2, &pc2, sizeof(pc2), (N + 3) / 4, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                snprintf(lbl, sizeof(lbl), "p953_gemv_m2(K=%u,act=%u)", K, act);
+                check_bf16_vec(lbl, y_gpu, y_ref, 2 * Y_STRIDE, 1);
+
+                /* M=2 SN */
+                memset(py, 0, MAX_T * Y_STRIDE * 2);
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 3, s_sn2, &pc2, sizeof(pc2), N, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                snprintf(lbl, sizeof(lbl), "p953_gemv_sn_m2(K=%u,act=%u)", K, act);
+                check_bf16_vec(lbl, y_gpu, y_ref, 2 * Y_STRIDE, 1);
+
+                /* MB (tok_off=2, n_tok=5) */
+                memset(py, 0, MAX_T * Y_STRIDE * 2);
+                PcMb pcmb = { N, K, OUT_OFF, act, 4, Y_STRIDE, 5, 2 };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 4, s_mb, &pcmb, sizeof(pcmb), (N + 3) / 4, (5 + 3) / 4, 1);
+                tf_vk_l0_submit_wait(vk);
+                snprintf(lbl, sizeof(lbl), "p953_gemv_mb(K=%u,act=%u,n5)", K, act);
+                check_bf16_vec(lbl, y_gpu + 2 * Y_STRIDE, y_ref + 2 * Y_STRIDE, 5 * Y_STRIDE, 1);
             }
-            /* M=1 */
-            memset(py, 0, MAX_T * Y_STRIDE * 2);
-            PcQ8 pc1 = { N, K, OUT_OFF, act, 4 };
-            tf_vk_l0_begin(vk);
-            tf_vk_l0_dispatch(vk, 0, s_m1, &pc1, sizeof(pc1), (N + 7) / 8, 1, 1);
-            tf_vk_l0_submit_wait(vk);
-            check_bf16_vec(act ? "p953_gemv(act=1)" : "p953_gemv(act=0)", y_gpu + OUT_OFF, y_ref + OUT_OFF, N, 1);
-
-            /* M=1 SN */
-            memset(py, 0, MAX_T * Y_STRIDE * 2);
-            tf_vk_l0_begin(vk);
-            tf_vk_l0_dispatch(vk, 2, s_sn1, &pc1, sizeof(pc1), N, 1, 1);
-            tf_vk_l0_submit_wait(vk);
-            check_bf16_vec(act ? "p953_gemv_sn(act=1)" : "p953_gemv_sn(act=0)", y_gpu + OUT_OFF, y_ref + OUT_OFF, N, 1);
-
-            /* M=2 */
-            memset(py, 0, MAX_T * Y_STRIDE * 2);
-            PcQ8M2 pc2 = { N, K, OUT_OFF, act, 4, Y_STRIDE };
-            tf_vk_l0_begin(vk);
-            tf_vk_l0_dispatch(vk, 1, s_m2, &pc2, sizeof(pc2), (N + 7) / 8, 1, 1);
-            tf_vk_l0_submit_wait(vk);
-            check_bf16_vec(act ? "p953_gemv_m2(act=1)" : "p953_gemv_m2(act=0)", y_gpu, y_ref, 2 * Y_STRIDE, 1);
-
-            /* M=2 SN */
-            memset(py, 0, MAX_T * Y_STRIDE * 2);
-            tf_vk_l0_begin(vk);
-            tf_vk_l0_dispatch(vk, 3, s_sn2, &pc2, sizeof(pc2), N, 1, 1);
-            tf_vk_l0_submit_wait(vk);
-            check_bf16_vec(act ? "p953_gemv_sn_m2(act=1)" : "p953_gemv_sn_m2(act=0)", y_gpu, y_ref, 2 * Y_STRIDE, 1);
-
-            /* MB with tok_off=2, n_tok=5 (covers full tile of 4 + partial tile of 1!) */
-            memset(py, 0, MAX_T * Y_STRIDE * 2);
-            PcMb pcmb = { N, K, OUT_OFF, act, 4, Y_STRIDE, 5, 2 };
-            tf_vk_l0_begin(vk);
-            tf_vk_l0_dispatch(vk, 4, s_mb, &pcmb, sizeof(pcmb), (N + 3) / 4, (5 + 3) / 4, 1);
-            tf_vk_l0_submit_wait(vk);
-            check_bf16_vec(act ? "p953_gemv_mb(act=1,off2,n5)" : "p953_gemv_mb(act=0,off2,n5)",
-                           y_gpu + 2 * Y_STRIDE, y_ref + 2 * Y_STRIDE, 5 * Y_STRIDE, 1);
+            free(wf);
         }
-        free(wf);
         free(y_ref);
     }
 
-    /* 2. Test hc_up_mix_p953 (M=1, M=2, MB) with stream-interleaved weights */
+    /* 2. Test hc_up_mix_p953 (M=1, M=2, MB) with fused B=256 FWHT prologue */
     {
         const uint32_t HID = 128, S = 4, K = 256, MAX_T = 7;
-        void *plow, *pw, *pnorm, *pmix;
-        int32_t blow = tf_vk_l0_alloc(vk, MAX_T * K * 4, &plow);
-        int32_t bw = tf_vk_l0_alloc(vk, (size_t)HID * S * (K / 128) * 84, &pw);
+        void *plow, *pw, *pnorm, *psgn, *pmix;
+        int32_t blow  = tf_vk_l0_alloc(vk, MAX_T * K * 2, &plow);
+        int32_t bw    = tf_vk_l0_alloc(vk, (size_t)HID * S * p953_row_bytes(K), &pw);
         int32_t bnorm = tf_vk_l0_alloc(vk, MAX_T * S * HID * 2, &pnorm);
-        int32_t bmix = tf_vk_l0_alloc(vk, MAX_T * HID * 2, &pmix);
+        int32_t bsgn  = tf_vk_l0_alloc(vk, K, &psgn);
+        int32_t bmix  = tf_vk_l0_alloc(vk, MAX_T * HID * 2, &pmix);
 
-        float *lowf = (float *)plow;
-        for (size_t i = 0; i < MAX_T * K; ++i) lowf[i] = randf(-1.0f, 1.0f);
+        uint16_t *lowh = (uint16_t *)plow;
+        for (size_t i = 0; i < MAX_T * K; ++i) lowh[i] = f32_to_bf16(randf(-1.0f, 1.0f));
+        int8_t *sgn = (int8_t *)psgn;
+        for (uint32_t i = 0; i < K; ++i) sgn[i] = (xorshift32() & 1u) ? 1 : -1;
         uint16_t *normh = (uint16_t *)pnorm;
         for (size_t i = 0; i < MAX_T * S * HID; ++i) normh[i] = f32_to_bf16(randf(-2.0f, 2.0f));
         float *wf = (float *)malloc((size_t)HID * S * K * sizeof(float));
-        gen_p953_matrix(HID * S, K, (uint8_t *)pw, wf); /* already stream-interleaved row r = j*4 + s */
+        gen_p953_matrix(HID * S, K, (uint8_t *)pw, wf);
+
+        float *low_rot = (float *)malloc(MAX_T * K * sizeof(float));
+        for (uint32_t t = 0; t < MAX_T; ++t) cpu_fwht_block(lowh + t * K, sgn, K, 256, low_rot + t * K);
 
         uint16_t *mix_ref = (uint16_t *)calloc(MAX_T * HID, 2);
         for (uint32_t t = 0; t < MAX_T; ++t) {
@@ -365,7 +432,7 @@ int main(void) {
                 for (uint32_t s = 0; s < S; ++s) {
                     double dot = 0.0;
                     uint32_t r = j * S + s;
-                    for (uint32_t c = 0; c < K; ++c) dot += (double)wf[(size_t)r * K + c] * (double)lowf[(size_t)t * K + c];
+                    for (uint32_t c = 0; c < K; ++c) dot += (double)wf[(size_t)r * K + c] * (double)low_rot[(size_t)t * K + c];
                     float gate = cut_bf16(tf_sigmoid(bf16_to_f32(f32_to_bf16((float)dot))));
                     acc += cut_bf16(gate * bf16_to_f32(normh[t * S * HID + s * HID + j]));
                 }
@@ -373,10 +440,10 @@ int main(void) {
             }
         }
 
-        int32_t b4[4] = { blow, bw, bnorm, bmix };
-        int32_t s1 = tf_vk_l0_make_set(vk, 5, b4, 4);
-        int32_t s2 = tf_vk_l0_make_set(vk, 6, b4, 4);
-        int32_t smb = tf_vk_l0_make_set(vk, 7, b4, 4);
+        int32_t b6[6] = { blow, bw, bw, bnorm, bsgn, bmix };
+        int32_t s1  = tf_vk_l0_make_set(vk, 5, b6, 6);
+        int32_t s2  = tf_vk_l0_make_set(vk, 6, b6, 6);
+        int32_t smb = tf_vk_l0_make_set(vk, 7, b6, 6);
         uint16_t *mix_gpu = (uint16_t *)pmix;
 
         PcUpMix pc = { HID, S, K };
@@ -384,33 +451,34 @@ int main(void) {
         tf_vk_l0_begin(vk);
         tf_vk_l0_dispatch(vk, 5, s1, &pc, sizeof(pc), (HID + 1) / 2, 1, 1);
         tf_vk_l0_submit_wait(vk);
-        check_bf16_vec("hc_up_mix_p953 (M=1)", mix_gpu, mix_ref, HID, 1);
+        check_bf16_vec("hc_up_mix_p953+rot256 (M=1)", mix_gpu, mix_ref, HID, 1);
 
         memset(pmix, 0, MAX_T * HID * 2);
         tf_vk_l0_begin(vk);
         tf_vk_l0_dispatch(vk, 6, s2, &pc, sizeof(pc), (HID + 1) / 2, 1, 1);
         tf_vk_l0_submit_wait(vk);
-        check_bf16_vec("hc_up_mix_p953_m2 (M=2)", mix_gpu, mix_ref, 2 * HID, 1);
+        check_bf16_vec("hc_up_mix_p953_m2+rot256 (M=2)", mix_gpu, mix_ref, 2 * HID, 1);
 
         memset(pmix, 0, MAX_T * HID * 2);
         PcUpMixMb pcmb = { HID, S, K, 6, 1 };
         tf_vk_l0_begin(vk);
         tf_vk_l0_dispatch(vk, 7, smb, &pcmb, sizeof(pcmb), (HID + 1) / 2, (6 + 3) / 4, 1);
         tf_vk_l0_submit_wait(vk);
-        check_bf16_vec("hc_up_mix_p953_mb (off1,n6)", mix_gpu + HID, mix_ref + HID, 6 * HID, 1);
+        check_bf16_vec("hc_up_mix_p953_mb+rot256 (n6)", mix_gpu + HID, mix_ref + HID, 6 * HID, 1);
 
         free(wf);
+        free(low_rot);
         free(mix_ref);
     }
 
-    /* 3. Test shared_gate_up_act_p953 (M=1, M=2, MB) */
+    /* 3. Test shared_gate_up_act_p953 (M=1, M=2, MB) at K=2048 */
     {
-        const uint32_t N = 130, K = 512, MAX_T = 7;
+        const uint32_t N = 130, K = 2048, MAX_T = 7;
         void *px, *pwg, *pwu, *py;
-        int32_t bx = tf_vk_l0_alloc(vk, MAX_T * K * 4, &px);
-        int32_t bwg = tf_vk_l0_alloc(vk, (size_t)N * (K / 128) * 84, &pwg);
-        int32_t bwu = tf_vk_l0_alloc(vk, (size_t)N * (K / 128) * 84, &pwu);
-        int32_t by = tf_vk_l0_alloc(vk, MAX_T * N * 2, &py);
+        int32_t bx  = tf_vk_l0_alloc(vk, MAX_T * K * 4, &px);
+        int32_t bwg = tf_vk_l0_alloc(vk, (size_t)N * p953_row_bytes(K), &pwg);
+        int32_t bwu = tf_vk_l0_alloc(vk, (size_t)N * p953_row_bytes(K), &pwu);
+        int32_t by  = tf_vk_l0_alloc(vk, MAX_T * N * 2, &py);
 
         float *xf = (float *)px;
         for (size_t i = 0; i < MAX_T * K; ++i) xf[i] = randf(-1.0f, 1.0f);
@@ -431,10 +499,10 @@ int main(void) {
             }
         }
 
-        int32_t b4[4] = { bx, bwg, bwu, by };
-        int32_t s1 = tf_vk_l0_make_set(vk, 8, b4, 4);
-        int32_t s2 = tf_vk_l0_make_set(vk, 9, b4, 4);
-        int32_t smb = tf_vk_l0_make_set(vk, 10, b4, 4);
+        int32_t b6[6] = { bx, bwg, bwg, bwu, bwu, by };
+        int32_t s1  = tf_vk_l0_make_set(vk, 8, b6, 6);
+        int32_t s2  = tf_vk_l0_make_set(vk, 9, b6, 6);
+        int32_t smb = tf_vk_l0_make_set(vk, 10, b6, 6);
         uint16_t *y_gpu = (uint16_t *)py;
 
         PcShGua pc = { N, K };
@@ -442,39 +510,187 @@ int main(void) {
         tf_vk_l0_begin(vk);
         tf_vk_l0_dispatch(vk, 8, s1, &pc, sizeof(pc), (N + 3) / 4, 1, 1);
         tf_vk_l0_submit_wait(vk);
-        check_bf16_vec("shared_gua_p953 (M=1)", y_gpu, y_ref, N, 1);
+        check_bf16_vec("shared_gua_p953 (M=1,K=2048)", y_gpu, y_ref, N, 1);
 
         memset(py, 0, MAX_T * N * 2);
         tf_vk_l0_begin(vk);
         tf_vk_l0_dispatch(vk, 9, s2, &pc, sizeof(pc), (N + 3) / 4, 1, 1);
         tf_vk_l0_submit_wait(vk);
-        check_bf16_vec("shared_gua_p953_m2 (M=2)", y_gpu, y_ref, 2 * N, 1);
+        check_bf16_vec("shared_gua_p953_m2 (M=2,K=2048)", y_gpu, y_ref, 2 * N, 1);
 
         memset(py, 0, MAX_T * N * 2);
         PcShGuaMb pcmb = { N, K, MAX_T };
         tf_vk_l0_begin(vk);
         tf_vk_l0_dispatch(vk, 10, smb, &pcmb, sizeof(pcmb), (N + 1) / 2, (MAX_T + 3) / 4, 1);
         tf_vk_l0_submit_wait(vk);
-        check_bf16_vec("shared_gua_p953_mb (n=7)", y_gpu, y_ref, MAX_T * N, 1);
+        check_bf16_vec("shared_gua_p953_mb (n=7,K=2048)", y_gpu, y_ref, MAX_T * N, 1);
 
         free(wgf);
         free(wuf);
         free(y_ref);
     }
 
-    /* 4. Test p2731_rows (four-plane special head rows, scattered IDs + max_row shortlist clipping) */
+    /* 4. Test p953_gemv_rot512 (M=1, M=2, MB) with fused B=512 FWHT prologue */
+    {
+        const uint32_t N = 260, K = 512, MAX_T = 7, Y_STRIDE = 300, OUT_OFF = 12;
+        void *px, *pw, *psgn, *py;
+        int32_t bx   = tf_vk_l0_alloc(vk, MAX_T * K * 2, &px);
+        int32_t bw   = tf_vk_l0_alloc(vk, (size_t)N * p953_row_bytes(K), &pw);
+        int32_t bsgn = tf_vk_l0_alloc(vk, K, &psgn);
+        int32_t by   = tf_vk_l0_alloc(vk, MAX_T * Y_STRIDE * 2, &py);
+
+        uint16_t *xh = (uint16_t *)px;
+        for (size_t i = 0; i < MAX_T * K; ++i) xh[i] = f32_to_bf16(randf(-1.2f, 1.2f));
+        int8_t *sgn = (int8_t *)psgn;
+        for (uint32_t i = 0; i < K; ++i) sgn[i] = (xorshift32() & 1u) ? 1 : -1;
+        float *wf = (float *)malloc((size_t)N * K * sizeof(float));
+        gen_p953_matrix(N, K, (uint8_t *)pw, wf);
+
+        float *x_rot = (float *)malloc(MAX_T * K * sizeof(float));
+        for (uint32_t t = 0; t < MAX_T; ++t) cpu_fwht_block(xh + t * K, sgn, K, 512, x_rot + t * K);
+
+        uint16_t *y_ref = (uint16_t *)calloc(MAX_T * Y_STRIDE, 2);
+        for (uint32_t t = 0; t < MAX_T; ++t) {
+            for (uint32_t r = 0; r < N; ++r) {
+                double acc = 0.0;
+                for (uint32_t c = 0; c < K; ++c) acc += (double)wf[(size_t)r * K + c] * (double)x_rot[(size_t)t * K + c];
+                y_ref[t * Y_STRIDE + OUT_OFF + r] = f32_to_bf16((float)acc);
+            }
+        }
+
+        int32_t b5[5] = { bx, bw, bw, bsgn, by };
+        int32_t s1  = tf_vk_l0_make_set(vk, 14, b5, 5);
+        int32_t s2  = tf_vk_l0_make_set(vk, 15, b5, 5);
+        int32_t smb = tf_vk_l0_make_set(vk, 16, b5, 5);
+        uint16_t *y_gpu = (uint16_t *)py;
+
+        memset(py, 0, MAX_T * Y_STRIDE * 2);
+        PcQ8 pc1 = { N, K, OUT_OFF, 0, 4 };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, 14, s1, &pc1, sizeof(pc1), (N + 3) / 4, 1, 1);
+        tf_vk_l0_submit_wait(vk);
+        check_bf16_vec("p953_gemv_rot512 (M=1)", y_gpu + OUT_OFF, y_ref + OUT_OFF, N, 1);
+
+        memset(py, 0, MAX_T * Y_STRIDE * 2);
+        PcQ8M2 pc2 = { N, K, OUT_OFF, 0, 4, Y_STRIDE };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, 15, s2, &pc2, sizeof(pc2), (N + 3) / 4, 1, 1);
+        tf_vk_l0_submit_wait(vk);
+        check_bf16_vec("p953_gemv_rot512_m2 (M=2)", y_gpu, y_ref, 2 * Y_STRIDE, 1);
+
+        memset(py, 0, MAX_T * Y_STRIDE * 2);
+        PcMb pcmb = { N, K, OUT_OFF, 0, 4, Y_STRIDE, 5, 2 };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, 16, smb, &pcmb, sizeof(pcmb), (N + 3) / 4, (5 + 3) / 4, 1);
+        tf_vk_l0_submit_wait(vk);
+        check_bf16_vec("p953_gemv_rot512_mb (off2,n5)", y_gpu + 2 * Y_STRIDE, y_ref + 2 * Y_STRIDE, 5 * Y_STRIDE, 1);
+
+        free(wf);
+        free(x_rot);
+        free(y_ref);
+    }
+
+    /* 5. Test hc_wb_norm_rot (fused writeback + RMSNorm + B=2048 FWHT epilogue, do_wb=0/1, M=1/3) */
+    {
+        const uint32_t D = 2048, S = 4, W = S * D, MAX_T = 3, INJ_STRIDE = 128;
+        void *ph, *pbr, *pinj, *pnw, *pout, *psgn, *prot;
+        int32_t bh   = tf_vk_l0_alloc(vk, MAX_T * W * 2, &ph);
+        int32_t bbr  = tf_vk_l0_alloc(vk, MAX_T * D * 2, &pbr);
+        int32_t binj = tf_vk_l0_alloc(vk, MAX_T * INJ_STRIDE * 2, &pinj);
+        int32_t bnw  = tf_vk_l0_alloc(vk, W * 4, &pnw);
+        int32_t bout = tf_vk_l0_alloc(vk, MAX_T * W * 2, &pout);
+        int32_t bsgn = tf_vk_l0_alloc(vk, D, &psgn);
+        int32_t brot = tf_vk_l0_alloc(vk, MAX_T * W * 4, &prot);
+
+        int32_t b7[7] = { bh, bbr, binj, bnw, bout, bsgn, brot };
+        int32_t s_rot = tf_vk_l0_make_set(vk, 13, b7, 7);
+
+        uint16_t *brh  = (uint16_t *)pbr;
+        uint16_t *injh = (uint16_t *)pinj;
+        float    *nwf  = (float *)pnw;
+        int8_t   *sgn  = (int8_t *)psgn;
+        for (size_t i = 0; i < MAX_T * D; ++i) brh[i] = f32_to_bf16(randf(-1.0f, 1.0f));
+        for (size_t i = 0; i < MAX_T * INJ_STRIDE; ++i) injh[i] = f32_to_bf16(randf(-0.5f, 0.5f));
+        for (size_t i = 0; i < W; ++i) nwf[i] = randf(0.5f, 1.5f);
+        for (uint32_t i = 0; i < D; ++i) sgn[i] = (xorshift32() & 1u) ? 1 : -1;
+
+        uint16_t *h_ref   = (uint16_t *)malloc(MAX_T * W * 2);
+        uint16_t *out_ref = (uint16_t *)malloc(MAX_T * W * 2);
+        float    *rot_ref = (float *)malloc(MAX_T * W * 4);
+        const float EPS = 1e-6f;
+
+        for (uint32_t do_wb = 0; do_wb <= 1; ++do_wb) {
+            uint32_t n_tok = (do_wb == 0) ? 1u : 3u;
+            uint16_t *hh = (uint16_t *)ph;
+            for (size_t i = 0; i < n_tok * W; ++i) {
+                hh[i] = f32_to_bf16(randf(-2.0f, 2.0f));
+                h_ref[i] = hh[i];
+            }
+            memset(pout, 0, n_tok * W * 2);
+            memset(prot, 0, n_tok * W * 4);
+
+            for (uint32_t t = 0; t < n_tok; ++t) {
+                for (uint32_t s = 0; s < S; ++s) {
+                    float iv = bf16_to_f32(injh[t * INJ_STRIDE + s]);
+                    double ss = 0.0;
+                    for (uint32_t j = 0; j < D; ++j) {
+                        size_t idx = (size_t)t * W + (size_t)s * D + j;
+                        float hv = bf16_to_f32(h_ref[idx]);
+                        if (do_wb) {
+                            hv = cut_bf16(hv + cut_bf16(bf16_to_f32(brh[t * D + j]) * iv));
+                            h_ref[idx] = f32_to_bf16(hv);
+                        }
+                        ss += (double)hv * (double)hv;
+                    }
+                    float inv = 1.0f / sqrtf((float)(ss / (double)D) + EPS);
+                    for (uint32_t j = 0; j < D; ++j) {
+                        size_t idx = (size_t)t * W + (size_t)s * D + j;
+                        out_ref[idx] = f32_to_bf16(bf16_to_f32(h_ref[idx]) * inv * nwf[s * D + j]);
+                    }
+                    cpu_fwht_block(out_ref + (size_t)t * W + (size_t)s * D, sgn, D, D,
+                                   rot_ref + (size_t)t * W + (size_t)s * D);
+                }
+            }
+
+            PcWbNormM2 pc = { D, S, do_wb, 1, EPS, INJ_STRIDE, 0 };
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, 13, s_rot, &pc, sizeof(pc), S, n_tok, 1);
+            tf_vk_l0_submit_wait(vk);
+
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "hc_wb_norm_rot H8 (wb=%u,n=%u)", do_wb, n_tok);
+            check_bf16_vec(lbl, (const uint16_t *)ph, h_ref, (size_t)n_tok * W, 0);
+            snprintf(lbl, sizeof(lbl), "hc_wb_norm_rot OUT8 (wb=%u,n=%u)", do_wb, n_tok);
+            check_bf16_vec(lbl, (const uint16_t *)pout, out_ref, (size_t)n_tok * W, 1);
+
+            const float *rot_gpu = (const float *)prot;
+            float max_f32 = 0.0f;
+            for (size_t i = 0; i < (size_t)n_tok * W; ++i) {
+                float d = fabsf(rot_gpu[i] - rot_ref[i]);
+                if (d > max_f32) max_f32 = d;
+            }
+            printf("  hc_wb_norm_rot ROT4 (wb=%u,n=%u)    n=%-5zu max_f32_diff=%.3e %s\n",
+                   do_wb, n_tok, (size_t)n_tok * W, max_f32, max_f32 < 2e-2f ? "PASS" : "FAIL");
+            if (max_f32 >= 2e-2f) return 1;
+        }
+        free(h_ref);
+        free(out_ref);
+        free(rot_ref);
+    }
+
+    /* 6. Test p2731_rows (four-plane special head rows, scattered IDs + max_row shortlist clipping) */
     {
         const uint32_t VOCAB = 1024, N_SPEC = 276, K = 512, N_TOK = 3;
         void *px, *pw, *pids, *py;
-        int32_t bx = tf_vk_l0_alloc(vk, 4 * K * 4, &px);
-        int32_t bw = tf_vk_l0_alloc(vk, (size_t)N_SPEC * (K / 128) * 112, &pw);
+        int32_t bx   = tf_vk_l0_alloc(vk, 4 * K * 4, &px);
+        int32_t bw   = tf_vk_l0_alloc(vk, (size_t)N_SPEC * (K / 128) * 112, &pw);
         int32_t bids = tf_vk_l0_alloc(vk, N_SPEC * 4, &pids);
-        int32_t by = tf_vk_l0_alloc(vk, 4 * VOCAB * 2, &py);
+        int32_t by   = tf_vk_l0_alloc(vk, 4 * VOCAB * 2, &py);
 
         float *xf = (float *)px;
         for (size_t i = 0; i < 4 * K; ++i) xf[i] = randf(-1.0f, 1.0f);
         uint32_t *ids = (uint32_t *)pids;
-        for (uint32_t s = 0; s < N_SPEC; ++s) ids[s] = s * 3u + 17u; /* scattered in [17..842] */
+        for (uint32_t s = 0; s < N_SPEC; ++s) ids[s] = s * 3u + 17u;
         float *wf = (float *)malloc((size_t)N_SPEC * K * sizeof(float));
         gen_p2731_matrix(N_SPEC, K, (uint8_t *)pw, wf);
 
@@ -503,7 +719,7 @@ int main(void) {
         free(y_ref);
     }
 
-    /* 5. Test ts_rot_bf16 for B = 256, 512, 2048 against CPU FWHT */
+    /* 7. Test ts_rot_bf16 for B = 256, 512, 2048 against CPU FWHT */
     {
         const uint32_t bs[3] = { 256, 512, 2048 };
         for (int bi = 0; bi < 3; ++bi) {
@@ -511,7 +727,7 @@ int main(void) {
             uint32_t LEN = (B == 2048) ? 8192 : B * 2;
             uint32_t VEC = 3;
             void *pin, *psgn, *pout;
-            int32_t bin = tf_vk_l0_alloc(vk, VEC * LEN * 2, &pin);
+            int32_t bin  = tf_vk_l0_alloc(vk, VEC * LEN * 2, &pin);
             int32_t bsgn = tf_vk_l0_alloc(vk, B, &psgn);
             int32_t bout = tf_vk_l0_alloc(vk, VEC * LEN * 4, &pout);
             uint16_t *inh = (uint16_t *)pin;
@@ -534,7 +750,7 @@ int main(void) {
                 float d = fabsf(got[i] - ref[i]);
                 if (d > max_diff) max_diff = d;
             }
-            printf("  ts_rot_bf16 (B=%-4u len=%-4u) max_f32_diff=%.3e %s\n",
+            printf("  ts_rot_bf16 (B=%-4u len=%-4u)      max_f32_diff=%.3e %s\n",
                    B, LEN, max_diff, max_diff < 1e-5f ? "PASS" : "FAIL");
             if (max_diff >= 1e-5f) return 1;
             free(ref);
@@ -542,6 +758,6 @@ int main(void) {
     }
 
     tf_vk_l0_close(vk);
-    printf("=== ALL 12 DENSE TERNARY KERNELS + 3 ROTATION SIZES PASSED ===\n");
+    printf("=== ALL 16 DENSE TERNARY + FUSED-ROTATION KERNELS + 3 ROTATION SIZES PASSED ===\n");
     return 0;
 }

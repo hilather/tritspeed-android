@@ -133,7 +133,7 @@ void main() {
             set_ind(base,  2u, body_ts ? ((pc.MI + 3u) / 4u) : ((pc.MI + 7u) / 8u), 1u, 1u); // sh_gua_m2
             set_ind(base,  3u, pc.MI / pc.rot_mid,       2u * pc.topk,    1u); // ts_rot_mid
             set_ind(base,  4u, (pc.D + 7u) / 8u,         n_uniq,          1u); // ts_dn_m2
-            set_ind(base,  5u, (pc.D + 7u) / 8u,         1u,              1u); // sh_down_m2 / wout_m2
+            set_ind(base,  5u, body_ts ? ((pc.D + 3u) / 4u) : ((pc.D + 7u) / 8u), 1u, 1u); // sh_down_m2 / wout_m2
             set_ind(base,  6u, pc.D / 128u,              2u,              1u); // combine_m2
             set_ind(base,  7u, pc.S,                     2u,              1u); // hc_wb_norm_m2
             set_ind(base,  8u, pc.LR,                    1u,              1u); // down_m2 (N WGs for both Q4 and P953!)
@@ -154,10 +154,11 @@ void main() {
             set_ind(base, 18u, 2u,                       1u,              1u); // route_topk_m2
 
             // Ternary dense body rotation & P2731 special head slots (24..29)
+            // Slots 25 (rot_sh_act), 26 (rot_normed), 27 (rot_low) are fused into sh_down, hc_wb_norm_rot, and hc_up_mix.
             set_ind(base, 24u, (body_ts || (pc.layer == 39u && head_ts)) ? (pc.D / 2048u) : 0u, 2u, 1u); // rot_mixed (B=2048, 2 tok)
-            set_ind(base, 25u, body_ts ? (pc.MI / 512u) : 0u, 2u, 1u);                                   // rot_sh_act (B=512, 2 tok)
-            set_ind(base, 26u, body_ts ? ((pc.S * pc.D) / 2048u) : 0u, 2u, 1u);                          // rot_normed (B=2048, 2 tok)
-            set_ind(base, 27u, body_ts ? (pc.LR / 256u) : 0u, 2u, 1u);                                   // rot_low (B=256, 2 tok)
+            set_ind(base, 25u, 0u, 0u, 0u);
+            set_ind(base, 26u, 0u, 0u, 0u);
+            set_ind(base, 27u, 0u, 0u, 0u);
             set_ind(base, 28u, body_ts ? pc.attn_rot_gx : 0u, 2u, 1u);                                   // rot_attn_out (B=2048, 2 tok)
             set_ind(base, 29u, (pc.layer == 39u && head_ts) ? pc.lm_spec_gx : 0u, 1u, 1u);               // p2731_rows
         }

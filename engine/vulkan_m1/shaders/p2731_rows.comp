@@ -1,8 +1,8 @@
 #version 450
 #include "common.glsl"
-#include "p953_common.glsl"
 
 // Four-plane P2731 (27/9/3/1) special head rows overwrite kernel (supports n_tok in 1..4).
+// Uses the PTQ 128-weight 28-byte plane encoding (4 planes x 7 u32 words = 28 u32 / 128w).
 // Writes each special row's exact P2731 logit into Y[t * y_stride + ROW_IDS[s]] whenever ROW_IDS[s] < max_row.
 // 2 half-waves x 32 lanes = 2 special rows per workgroup; decodes P2731 weights ONCE for all n_tok tokens.
 // Dispatch: ((n_spec + 1) / 2, 1, 1) with 64 threads/group. Requires K % 128 == 0.
@@ -21,9 +21,49 @@ layout(push_constant) uniform PC {
     uint max_row;   // skip rows with ROW_IDS[s] >= max_row (supports MTP adaptive shortlist draft_v)
 } pc;
 
+struct LaneMap { uint word; uint emask; uint mpk; };
+
+LaneMap lane_map(uint L) {
+    LaneMap m;
+    const uint pow3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    uint byte0, n0, n2;
+    if (L < 20u) {
+        byte0 = 4u * (L & 3u);
+        n0 = L >> 2u;
+        n2 = n0;
+    } else if (L < 30u) {
+        uint j = L - 20u;
+        byte0 = 16u + 4u * (j & 1u);
+        n0 = j >> 1u;
+        n2 = n0;
+    } else {
+        uint j = L - 30u;
+        byte0 = 24u;
+        n0 = 2u * j;
+        n2 = n0 + 1u;
+    }
+    m.word = byte0 >> 2u;
+    if (L < 30u) {
+        m.emask = 0x00FF00FFu;
+        m.mpk = pow3[n0];
+    } else {
+        m.emask = 0x000000FFu;
+        m.mpk = pow3[n0] | (pow3[n2] << 16u);
+    }
+    return m;
+}
+
+vec4 lane_trits_swar(uint wv, LaneMap m) {
+    uint pe = ((wv & m.emask) * m.mpk) & 0x00FF00FFu;
+    uint po = (((wv >> 8u) & m.emask) * m.mpk) & 0x00FF00FFu;
+    uint e = (pe + (pe << 1u)) >> 8u;
+    uint o = (po + (po << 1u)) >> 8u;
+    return vec4(float(e & 3u), float(o & 3u), float(e >> 16u), float(o >> 16u));
+}
+
 void main() {
-    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
-    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint hw = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
     uint s_idx = gl_WorkGroupID.x * 2u + hw;
     if (s_idx >= pc.n_spec) return;
 
@@ -33,14 +73,18 @@ void main() {
     LaneMap m = lane_map(lane);
     uint K4 = pc.k >> 2u;
     uint nb = pc.k >> 7u;
-    uint r0 = s_idx * nb * 28u; // 28 uint32 words (4 planes x 7 words) per 128-weight P2731 block
+    uint r0 = s_idx * nb * 28u;
 
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
     for (uint blk = 0u; blk < nb; ++blk) {
         uint xi = (blk << 5u) + lane;
-        vec4 w;
-        float sc;
-        P2731_DECODE_LANE(W, r0 + blk * 28u, m, w, sc)
+        uint b0 = r0 + blk * 28u;
+        vec4 t0 = lane_trits_swar(W[b0 + m.word], m);
+        vec4 t1 = lane_trits_swar(W[b0 + 7u + m.word], m);
+        vec4 t2 = lane_trits_swar(W[b0 + 14u + m.word], m);
+        vec4 t3 = lane_trits_swar(W[b0 + 21u + m.word], m);
+        vec4 w = fma(vec4(27.0), t0, fma(vec4(9.0), t1, fma(vec4(3.0), t2, t3))) - vec4(40.0);
+        float sc = unpackHalf2x16(W[b0 + 6u]).y;
 
         a0 = fma(dot(w, X4[xi]), sc, a0);
         if (pc.n_tok >= 2u) a1 = fma(dot(w, X4[K4 + xi]), sc, a1);

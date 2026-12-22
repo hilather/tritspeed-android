@@ -2,15 +2,17 @@
 #include "common.glsl"
 #include "p953_common.glsl"
 
-// Fused M=1 shared expert P953 gate + up + SwiGLU in 1 dispatch.
-// 2 half-waves x 32 lanes x 2 outputs/half-wave = 4 outputs/WG.
-// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group. Requires K % 128 == 0.
+// Fused M=1 shared expert P953 (5-bit packed, g=256 fp16 scale) gate + up + SwiGLU.
+// 2 half-waves x 32 lanes x 2 outputs/half-wave = 4 outputs/WG, 32 weights/lane.
+// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group. Requires K % 256 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
-layout(set = 0, binding = 1) readonly buffer WgBuf { uint WG[]; };
-layout(set = 0, binding = 2) readonly buffer WuBuf { uint WU[]; };
-layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+layout(set = 0, binding = 0) readonly buffer XBuf   { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WgABuf { uvec4 WG_A[]; };
+layout(set = 0, binding = 2) readonly buffer WgBBuf { uint WG_B[]; };
+layout(set = 0, binding = 3) readonly buffer WuABuf { uvec4 WU_A[]; };
+layout(set = 0, binding = 4) readonly buffer WuBBuf { uint WU_B[]; };
+layout(set = 0, binding = 5) writeonly buffer YBuf  { uint16_t Y[]; };
 
 layout(push_constant) uniform PC {
     uint n;
@@ -18,35 +20,49 @@ layout(push_constant) uniform PC {
 } pc;
 
 void main() {
-    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
-    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint hw   = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
     uint col0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
     if (col0 >= pc.n) return;
 
-    LaneMap m = lane_map(lane);
-    uint nb = pc.k >> 7u;
-    uint row_stride = nb * 21u;
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint row_u4  = row_bytes >> 4u;
+    uint row_u32 = row_bytes >> 2u;
+    uint wb_off  = pc.k >> 3u;
+    uint sc_off  = wb_off + (pc.k >> 5u);
+    uint K32 = pc.k >> 5u;
+    uint lgrp = lane >> 3u;
+    uint lgrp_w = lgrp >> 1u;
+    bool lgrp_hi = (lgrp & 1u) != 0u;
+
     uint c0 = col0;
     uint c1 = min(col0 + 1u, pc.n - 1u);
-    uint r0 = c0 * row_stride;
-    uint r1 = c1 * row_stride;
+    uint wa0 = c0 * row_u4,  wa1 = c1 * row_u4;
+    uint wb0 = c0 * row_u32 + wb_off, wb1 = c1 * row_u32 + wb_off;
+    uint sc0 = c0 * row_u32 + sc_off, sc1 = c1 * row_u32 + sc_off;
 
     float tg0 = 0.0, tu0 = 0.0, tg1 = 0.0, tu1 = 0.0;
-    for (uint blk = 0u; blk < nb; ++blk) {
-        vec4 xa = X4[(blk << 5u) + lane];
-        uint bo = blk * 21u;
-        vec4 w;
-        float s;
 
-        P953_DECODE_LANE(WG, r0 + bo, m, w, s)
-        tg0 = fma(dot(w, xa), s, tg0);
-        P953_DECODE_LANE(WU, r0 + bo, m, w, s)
-        tu0 = fma(dot(w, xa), s, tu0);
+    for (uint base = 0u; base < K32; base += 32u) {
+        uint wi = base + lane;
+        if (wi < K32) {
+            uint xi = wi << 3u;
+            uint sci = (base >> 4u) + lgrp_w;
 
-        P953_DECODE_LANE(WG, r1 + bo, m, w, s)
-        tg1 = fma(dot(w, xa), s, tg1);
-        P953_DECODE_LANE(WU, r1 + bo, m, w, s)
-        tu1 = fma(dot(w, xa), s, tu1);
+            vec4 x0 = X4[xi + 0u], x1 = X4[xi + 1u], x2 = X4[xi + 2u], x3 = X4[xi + 3u];
+            vec4 x4 = X4[xi + 4u], x5 = X4[xi + 5u], x6 = X4[xi + 6u], x7 = X4[xi + 7u];
+
+            vec2 sp;
+            sp = unpackHalf2x16(WG_B[sc0 + sci]);
+            tg0 = fma(dot32_5b(WG_A[wa0 + wi], WG_B[wb0 + wi], x0, x1, x2, x3, x4, x5, x6, x7), lgrp_hi ? sp.y : sp.x, tg0);
+            sp = unpackHalf2x16(WU_B[sc0 + sci]);
+            tu0 = fma(dot32_5b(WU_A[wa0 + wi], WU_B[wb0 + wi], x0, x1, x2, x3, x4, x5, x6, x7), lgrp_hi ? sp.y : sp.x, tu0);
+
+            sp = unpackHalf2x16(WG_B[sc1 + sci]);
+            tg1 = fma(dot32_5b(WG_A[wa1 + wi], WG_B[wb1 + wi], x0, x1, x2, x3, x4, x5, x6, x7), lgrp_hi ? sp.y : sp.x, tg1);
+            sp = unpackHalf2x16(WU_B[sc1 + sci]);
+            tu1 = fma(dot32_5b(WU_A[wa1 + wi], WU_B[wb1 + wi], x0, x1, x2, x3, x4, x5, x6, x7), lgrp_hi ? sp.y : sp.x, tu1);
+        }
     }
 
     tg0 = xor_reduce32(tg0); tu0 = xor_reduce32(tu0);

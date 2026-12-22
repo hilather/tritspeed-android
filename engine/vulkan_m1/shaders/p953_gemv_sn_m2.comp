@@ -2,15 +2,15 @@
 #include "common.glsl"
 #include "p953_common.glsl"
 
-// High-occupancy small-N M=2 Dense P953 GEMV (matches q4_gemv_sn_m2 grid = (N, 1, 1)!).
-// 1 full 64-lane wave per output row (2 half-waves process 2x128 = 256 weights/iter).
-// Decodes each P953 block ONCE and applies to both tokens xa and xb.
+// Small-N M=2 Dense P953 (5-bit packed, g=256 fp16 scale) GEMV.
+// 1 output row per 64-thread workgroup (64 lanes x 32w = 2048 weights/iter), streaming both tokens.
 // Dispatch: (N, 1, 1) with 64 threads/group. Requires K % 256 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
-layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
-layout(set = 0, binding = 2) writeonly buffer YBuf { uint16_t Y[]; };
+layout(set = 0, binding = 0) readonly buffer XBuf  { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WABuf { uvec4 W_A[]; };
+layout(set = 0, binding = 2) readonly buffer WBBuf { uint W_B[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
 
 layout(push_constant) uniform PC {
     uint n;
@@ -21,45 +21,64 @@ layout(push_constant) uniform PC {
     uint y_stride;
 } pc;
 
-shared vec2 sh_half[2];
+shared float hw_sum0[2];
+shared float hw_sum1[2];
 
 void main() {
-    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
-    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
-    uint c0 = gl_WorkGroupID.x;
-    if (c0 >= pc.n) return;
+    uint row  = gl_WorkGroupID.x;
+    if (row >= pc.n) return;
+    uint tid  = gl_LocalInvocationID.x;
+    uint hw   = tid >> 5u;
+    uint lane = tid & 31u;
 
-    LaneMap m = lane_map(lane);
     uint K4 = pc.k >> 2u;
-    uint nb = pc.k >> 7u;
-    uint row_off = c0 * nb * 21u;
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint wa0 = row * (row_bytes >> 4u);
+    uint wb0 = row * (row_bytes >> 2u) + (pc.k >> 3u);
+    uint sc0 = wb0 + (pc.k >> 5u);
+    uint K32 = pc.k >> 5u;
 
     float t0 = 0.0, u0 = 0.0;
-    for (uint blk = hw; blk < nb; blk += 2u) {
-        uint xi = (blk << 5u) + lane;
-        vec4 xa = X4[xi];
-        vec4 xb = X4[K4 + xi];
-        vec4 w;
-        float s;
-        P953_DECODE_LANE(W, row_off + blk * 21u, m, w, s)
-        t0 = fma(dot(w, xa), s, t0);
-        u0 = fma(dot(w, xb), s, u0);
+    for (uint base = 0u; base < K32; base += 64u) {
+        uint wi = base + tid;
+        if (wi < K32) {
+            uint xi = wi << 3u;
+            uint g  = wi >> 3u;
+            uvec4 w0a = W_A[wa0 + wi];
+            uint  w0b = W_B[wb0 + wi];
+            vec2 sp = unpackHalf2x16(W_B[sc0 + (g >> 1u)]);
+            float d = ((g & 1u) != 0u) ? sp.y : sp.x;
+            float a0s = 0.0, b0s = 0.0;
+
+            dot12_5b_m2(w0a.x, w0a.y,
+                        X4[xi + 0u], X4[xi + 1u], X4[xi + 2u],
+                        X4[K4 + xi + 0u], X4[K4 + xi + 1u], X4[K4 + xi + 2u], a0s, b0s);
+            dot12_5b_m2(w0a.z, w0a.w,
+                        X4[xi + 3u], X4[xi + 4u], X4[xi + 5u],
+                        X4[K4 + xi + 3u], X4[K4 + xi + 4u], X4[K4 + xi + 5u], a0s, b0s);
+            dot8_tail_5b_m2(w0b, p953_hi10(w0a, w0b),
+                            X4[xi + 6u], X4[xi + 7u],
+                            X4[K4 + xi + 6u], X4[K4 + xi + 7u], a0s, b0s);
+            t0 = fma(a0s, d, t0);
+            u0 = fma(b0s, d, u0);
+        }
     }
 
     t0 = xor_reduce32(t0);
     u0 = xor_reduce32(u0);
-    if (lane == 0u) sh_half[hw] = vec2(t0, u0);
+    if (lane == 0u) {
+        hw_sum0[hw] = t0;
+        hw_sum1[hw] = u0;
+    }
     barrier();
-
-    if (gl_LocalInvocationID.x == 0u) {
-        vec2 res = sh_half[0] + sh_half[1];
-        uint16_t r0 = to_bf16(res.x);
-        uint16_t r1 = to_bf16(res.y);
+    if (tid == 0u) {
+        uint16_t r0 = to_bf16(hw_sum0[0] + hw_sum0[1]);
+        uint16_t r1 = to_bf16(hw_sum1[0] + hw_sum1[1]);
         if (pc.act_mode == 1u) {
             r0 = to_bf16(tf_silu(cut(bf(r0) / float(pc.streams))));
             r1 = to_bf16(tf_silu(cut(bf(r1) / float(pc.streams))));
         }
-        Y[pc.out_offset + c0] = r0;
-        Y[pc.y_stride + pc.out_offset + c0] = r1;
+        Y[pc.out_offset + row] = r0;
+        Y[pc.y_stride + pc.out_offset + row] = r1;
     }
 }

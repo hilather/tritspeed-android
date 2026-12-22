@@ -62,7 +62,7 @@ from typing import Any
 import numpy as np
 
 MAGIC = b"TFVTSBD1"
-VERSION = 1
+VERSION = 2
 HEADER_BYTES = 4096
 ALIGN = 4096
 SIGN_ENTRY_BYTES = 24
@@ -206,6 +206,120 @@ def unpack_g256_f32(planes_u8: np.ndarray, scales_f16: np.ndarray, gear: str) ->
     int_sum = (trits * w_vec[None, None, :, None]).sum(axis=2)  # [rc, ng, 256]
     sc = np.asarray(scales_f16, dtype=np.float32)[..., None]
     return (int_sum * sc).reshape(rc, ng * 256)
+
+
+def row_bytes_for_gear(gear: str, cols: int) -> int:
+    if gear == "P953":
+        assert cols % 256 == 0, f"P953 requires cols % 256 == 0, got {cols}"
+        kb = (cols // 2) + (cols // 8) + (cols // 128)
+        return (kb + 15) & ~15
+    assert cols % 128 == 0, f"{gear} requires cols % 128 == 0, got {cols}"
+    return (cols // 128) * len(PLANE_WEIGHTS[gear]) * 28
+
+
+def encode_p953_5b_rows(vals_i8: np.ndarray, scales_f16: np.ndarray) -> np.ndarray:
+    """Encode P953 int values [rc, K] in {0, +-1..+-9, +-11, +-12, +-14, +-17} + scales [rc, K/256]
+    into v2 5-bit packed rows uint8 [rc, align16(K/2 + K/8 + K/128)].
+    """
+    rc, cols = vals_i8.shape
+    ng = cols // 256
+    chunks = cols // 32
+    assert cols % 256 == 0 and scales_f16.shape == (rc, ng)
+    rb = row_bytes_for_gear("P953", cols)
+    enc = vals_i8.astype(np.int32).copy()
+    enc[enc == 17] = 15
+    enc[enc == -17] = -15
+    q = (enc & 31).astype(np.uint32).reshape(rc, chunks, 32)
+    hi10 = q[:, :, 30] | (q[:, :, 31] << np.uint32(5))
+    words = np.empty((rc, chunks, 5), dtype=np.uint32)
+    for j in range(5):
+        w = (
+            q[:, :, 6 * j + 0]
+            | (q[:, :, 6 * j + 1] << np.uint32(5))
+            | (q[:, :, 6 * j + 2] << np.uint32(10))
+            | (q[:, :, 6 * j + 3] << np.uint32(15))
+            | (q[:, :, 6 * j + 4] << np.uint32(20))
+            | (q[:, :, 6 * j + 5] << np.uint32(25))
+            | (((hi10 >> np.uint32(2 * j)) & np.uint32(3)) << np.uint32(30))
+        )
+        words[:, :, j] = w
+    out = np.zeros((rc, rb), dtype=np.uint8)
+    wa_end = cols // 2
+    wb_end = wa_end + cols // 8
+    sc_end = wb_end + cols // 128
+    out[:, :wa_end] = np.ascontiguousarray(words[:, :, :4], dtype="<u4").view(np.uint8).reshape(rc, wa_end)
+    out[:, wa_end:wb_end] = np.ascontiguousarray(words[:, :, 4], dtype="<u4").view(np.uint8).reshape(rc, cols // 8)
+    out[:, wb_end:sc_end] = np.ascontiguousarray(scales_f16, dtype="<f2").view(np.uint8).reshape(rc, cols // 128)
+    return out
+
+
+def decode_p953_5b_rows(raw_u8: np.ndarray, cols: int) -> np.ndarray:
+    """Decode v2 5-bit packed P953 rows uint8 [rc, row_bytes] -> float32 [rc, cols]."""
+    rc = raw_u8.shape[0]
+    chunks = cols // 32
+    ng = cols // 256
+    wa_end = cols // 2
+    wb_end = wa_end + cols // 8
+    sc_end = wb_end + cols // 128
+    wa = np.ascontiguousarray(raw_u8[:, :wa_end]).view("<u4").reshape(rc, chunks, 4)
+    wb = np.ascontiguousarray(raw_u8[:, wa_end:wb_end]).view("<u4").reshape(rc, chunks)
+    sc = np.ascontiguousarray(raw_u8[:, wb_end:sc_end]).view("<f2").astype(np.float32).reshape(rc, ng, 1)
+    words = np.concatenate([wa, wb[:, :, None]], axis=2)  # [rc, chunks, 5]
+    q = np.empty((rc, chunks, 32), dtype=np.uint32)
+    for j in range(5):
+        w = words[:, :, j]
+        for p in range(6):
+            q[:, :, 6 * j + p] = (w >> np.uint32(5 * p)) & np.uint32(31)
+    hi10 = (
+        (wa[:, :, 0] >> np.uint32(30))
+        | ((wa[:, :, 1] >> np.uint32(28)) & np.uint32(12))
+        | ((wa[:, :, 2] >> np.uint32(26)) & np.uint32(48))
+        | ((wa[:, :, 3] >> np.uint32(24)) & np.uint32(192))
+        | ((wb >> np.uint32(22)) & np.uint32(768))
+    )
+    q[:, :, 30] = hi10 & np.uint32(31)
+    q[:, :, 31] = (hi10 >> np.uint32(5)) & np.uint32(31)
+    s = np.where((q & 16) != 0, q.astype(np.int32) - 32, q.astype(np.int32))
+    s = np.where(s == 15, 17, np.where(s == -15, -17, s)).astype(np.float32)
+    return (s.reshape(rc, ng, 256) * sc).reshape(rc, cols)
+
+
+def repack_g256_to_phone_bytes(
+    planes_u8: np.ndarray,
+    scales_f16: np.ndarray,
+    gear: str,
+    row_chunk: int = 8192,
+) -> bytes:
+    """Convert Stage 2 [Out, In/256, P, 52] + scales [Out, In/256] -> flat phone bytes
+    (v2 5-bit packed for P953; 4-plane PTQ 112 B/128w for P2731)."""
+    out_rows, ng, P, b52 = planes_u8.shape
+    cols = ng * 256
+    assert b52 == 52 and P == len(PLANE_WEIGHTS[gear])
+    if gear != "P953":
+        return repack_g256_to_ptq_bytes(planes_u8, scales_f16, gear, row_chunk=row_chunk)
+    row_bytes = row_bytes_for_gear("P953", cols)
+    buf = bytearray(out_rows * row_bytes)
+    mv = memoryview(buf)
+    for r0 in range(0, out_rows, row_chunk):
+        r1 = min(out_rows, r0 + row_chunk)
+        rc = r1 - r0
+        trits256 = unpack_g256_trits(planes_u8[r0:r1])  # [rc, ng, 3, 256]
+        vals = (
+            9 * trits256[:, :, 0, :].astype(np.int16)
+            + 5 * trits256[:, :, 1, :].astype(np.int16)
+            + 3 * trits256[:, :, 2, :].astype(np.int16)
+        ).astype(np.int8).reshape(rc, cols)
+        enc = encode_p953_5b_rows(vals, np.asarray(scales_f16[r0:r1], dtype="<f2"))
+        mv[r0 * row_bytes : r1 * row_bytes] = enc.tobytes()
+    return bytes(buf)
+
+
+def decode_phone_rows(raw_u8: np.ndarray, gear: str, cols: int) -> np.ndarray:
+    if gear == "P953":
+        return decode_p953_5b_rows(raw_u8, cols)
+    nb128 = cols // 128
+    P = len(PLANE_WEIGHTS[gear])
+    return decode_ptq_planes(raw_u8.reshape(raw_u8.shape[0], nb128, P, 28), gear)
 
 
 def repack_g256_to_ptq_bytes(
@@ -619,8 +733,7 @@ def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None) -> Non
             rot_B = choose_rot_block(cols)
             rot_seed = seeds_map[rot_B]
             rot_sidx = sign_idx_of[rot_B]
-            nb128 = cols // 128
-            row_bytes = nb128 * len(PLANE_WEIGHTS[gear]) * 28
+            row_bytes = row_bytes_for_gear(gear, cols)
             mat_data_bytes = rows * row_bytes
 
             # Align matrix data to 4096
@@ -634,7 +747,7 @@ def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None) -> Non
                 reg = sp["pkg_reg"]
                 reg_planes = _to_numpy(reg["planes_u8"])
                 reg_scales = _to_numpy(reg["scales_fp16"])
-                reg_raw = repack_g256_to_ptq_bytes(reg_planes, reg_scales, gear)
+                reg_raw = repack_g256_to_phone_bytes(reg_planes, reg_scales, gear)
                 sp_ids = sp["special_ids"]
                 spc_rows = len(sp_ids)
                 # Build full-row P953 buffer: place regular rows in non-special slots (contiguous 0..reg_rows-1
@@ -674,7 +787,7 @@ def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None) -> Non
                 sp_data_off = cur_data
                 spc = sp["pkg_spc"]
                 sp_gear = sp["special_gear"]
-                sp_raw = repack_g256_to_ptq_bytes(_to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"]), sp_gear)
+                sp_raw = repack_g256_to_phone_bytes(_to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"]), sp_gear)
                 f.write(sp_raw)
                 sp_data_bytes = len(sp_raw)
                 cur_data += sp_data_bytes
@@ -683,7 +796,7 @@ def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None) -> Non
                 sp_cnt = spc_rows
             else:
                 pkg = sp["pkg"]
-                raw = repack_g256_to_ptq_bytes(_to_numpy(pkg["planes_u8"]), _to_numpy(pkg["scales_fp16"]), gear)
+                raw = repack_g256_to_phone_bytes(_to_numpy(pkg["planes_u8"]), _to_numpy(pkg["scales_fp16"]), gear)
                 assert len(raw) == mat_data_bytes
                 f.write(raw)
                 cur_data += mat_data_bytes
@@ -707,7 +820,7 @@ def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None) -> Non
                     sp_data_off = cur_data
                     spc = sp["pkg_spc"]
                     sp_gear = sp["special_gear"]
-                    sp_raw = repack_g256_to_ptq_bytes(_to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"]), sp_gear)
+                    sp_raw = repack_g256_to_phone_bytes(_to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"]), sp_gear)
                     f.write(sp_raw)
                     sp_data_bytes = len(sp_raw)
                     cur_data += sp_data_bytes
@@ -880,9 +993,9 @@ def check_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, max_r
                 if not np.array_equal(got_ids, sp_ids):
                     raise SystemExit(f"FAIL: {name} special_ids mismatch")
                 f.seek(me["special_data_off"])
-                P_sp = len(PLANE_WEIGHTS[me["special_gear"]])
-                got_sp_raw = np.frombuffer(f.read(me["special_data_bytes"]), dtype=np.uint8).reshape(len(sp_ids), nb128, P_sp, 28)
-                got_sp = decode_ptq_planes(got_sp_raw, me["special_gear"])
+                sp_rb = row_bytes_for_gear(me["special_gear"], cols)
+                got_sp_raw = np.frombuffer(f.read(me["special_data_bytes"]), dtype=np.uint8).reshape(len(sp_ids), sp_rb)
+                got_sp = decode_phone_rows(got_sp_raw, me["special_gear"], cols)
                 ref_sp = unpack_g256_f32(spc_p, spc_s, me["special_gear"])
                 diff_sp = float(np.max(np.abs(got_sp - ref_sp)))
                 worst_diff = max(worst_diff, diff_sp)
@@ -891,8 +1004,7 @@ def check_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, max_r
                     raise SystemExit(f"FAIL: {name} special rows max_diff={diff_sp}")
 
                 # Check sample of regular rows (head + tail)
-                P_reg = len(PLANE_WEIGHTS[me["gear"]])
-                row_b = nb128 * P_reg * 28
+                row_b = row_bytes_for_gear(me["gear"], cols)
                 n_reg = reg_p.shape[0]
                 sample = list(range(min(n_reg, max_rows_per_mat // 2)))
                 if n_reg > max_rows_per_mat // 2:
@@ -902,9 +1014,10 @@ def check_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, max_r
                 for ri in sample:
                     full_r = reg_to_full[ri]
                     f.seek(me["data_off"] + full_r * row_b)
-                    got_r = decode_ptq_planes(
-                        np.frombuffer(f.read(row_b), dtype=np.uint8).reshape(1, nb128, P_reg, 28),
+                    got_r = decode_phone_rows(
+                        np.frombuffer(f.read(row_b), dtype=np.uint8).reshape(1, row_b),
                         me["gear"],
+                        cols,
                     )
                     ref_r = unpack_g256_f32(reg_p[ri : ri + 1], reg_s[ri : ri + 1], me["gear"])
                     diff = float(np.max(np.abs(got_r - ref_r)))
@@ -916,16 +1029,16 @@ def check_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, max_r
                 pkg = sp["pkg"]
                 p_u8 = _to_numpy(pkg["planes_u8"])
                 s_f16 = _to_numpy(pkg["scales_fp16"])
-                P = len(PLANE_WEIGHTS[me["gear"]])
-                row_b = nb128 * P * 28
+                row_b = row_bytes_for_gear(me["gear"], cols)
                 sample = list(range(min(rows, max_rows_per_mat // 2)))
                 if rows > max_rows_per_mat // 2:
                     sample += list(range(max(len(sample), rows - max_rows_per_mat // 2), rows))
                 for r in sample:
                     f.seek(me["data_off"] + r * row_b)
-                    got_r = decode_ptq_planes(
-                        np.frombuffer(f.read(row_b), dtype=np.uint8).reshape(1, nb128, P, 28),
+                    got_r = decode_phone_rows(
+                        np.frombuffer(f.read(row_b), dtype=np.uint8).reshape(1, row_b),
                         me["gear"],
+                        cols,
                     )
                     ref_r = unpack_g256_f32(p_u8[r : r + 1], s_f16[r : r + 1], me["gear"])
                     diff = float(np.max(np.abs(got_r - ref_r)))
@@ -1109,8 +1222,9 @@ def self_test(out_dir: Path) -> None:
         me = meta["matrices"]["model.language_model.layers.0.linear_attn.in_proj_qkv.weight"]
         with open(bin_path, "rb") as f:
             f.seek(me["data_off"])
-            got_raw = np.frombuffer(f.read(me["data_bytes"]), dtype=np.uint8).reshape(64, 16, 3, 28)
-        got_t = decode_ptq_planes(got_raw, "P953")
+            rb = row_bytes_for_gear("P953", 2048)
+            got_raw = np.frombuffer(f.read(me["data_bytes"]), dtype=np.uint8).reshape(64, rb)
+        got_t = decode_phone_rows(got_raw, "P953", 2048)
         diff = float(np.max(np.abs(got_t - ref_t)))
         assert diff == 0.0, f"Cross-check against qwen4_stage2_planes.unpack_planes_g256 failed: {diff}"
         print(f"ts_body_pack SELF-TEST: qwen4_stage2_planes.unpack_planes_g256 cross-check max_diff={diff:.3e} PASS")

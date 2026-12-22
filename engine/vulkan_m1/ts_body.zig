@@ -1,11 +1,11 @@
-//! body_ts.bin (TFVTSBD1): full-ternary dense body + head pack for the Vulkan phone engine.
+//! body_ts.bin (TFVTSBD1 v2): full-ternary dense body + head pack for the Vulkan phone engine.
 //!
 //! Packed by scripts/ts_body_pack.py from Stage 2 P953/P2731 planes (`pack_planes_g256`).
 //! Layout, little-endian:
 //!
 //!   header, 4096 bytes:
 //!     0    magic "TFVTSBD1"
-//!     8    u32 version (1)
+//!     8    u32 version (2: 5-bit packed P953 g=256 + 4-plane PTQ P2731)
 //!     12   u32 alignment (4096)
 //!     16   u32 n_signs              (number of distinct rotation sign vectors, e.g. 3 for B=256/512/2048)
 //!     20   u32 n_matrices           (number of dense matrices stored)
@@ -28,29 +28,36 @@
 //!     0    u32 name_off             (offset within names blob)
 //!     4    u32 name_len             (UTF-8 byte length)
 //!     8    u32 rows                 (output dimension Out)
-//!     12   u32 cols                 (input dimension In, multiple of 128)
+//!     12   u32 cols                 (input dimension In, multiple of 256 for P953, 128 for P2731)
 //!     16   u32 rot_block            (Hadamard block size B, 0 if unrotated)
 //!     20   u32 rot_seed             (informational)
 //!     24   u32 rot_sign_idx         (index into sign table, 0xFFFFFFFF if unrotated)
-//!     28   u8  gear                 (0 = P953, 1 = P2731)
-//!     29   u8  special_gear         (0xFF = none, 1 = P2731)
+//!     28   u8  gear                 (0 = P953 5b, 1 = P2731 ptq)
+//!     29   u8  special_gear         (0xFF = none, 1 = P2731 ptq)
 //!     30   u16 flags                (0 = standard row-major)
-//!     32   u64 data_off             (aligned offset of primary matrix blocks)
-//!     40   u64 data_bytes           (rows * (cols/128) * gear.blockBytes())
+//!     32   u64 data_off             (aligned offset of primary matrix rows)
+//!     40   u64 data_bytes           (rows * gear.rowBytes(cols))
 //!     48   u32 special_count        (number of mixed-gear override rows, e.g. 276 for lm_head)
 //!     52   u32 reserved             (0)
 //!     56   u64 special_ids_off      (offset of special_count u32 row indices, 0 if special_count == 0)
 //!     64   u64 special_data_off     (offset of special_count rows in special_gear, 0 if special_count == 0)
-//!     72   u64 special_data_bytes   (special_count * (cols/128) * special_gear.blockBytes())
+//!     72   u64 special_data_bytes   (special_count * special_gear.rowBytes(cols))
 //!
-//!   Block layout (reuses routed-expert ptq 128-weight planes, 28 bytes = 7 u32 words per plane):
-//!     - P953  (84 bytes / 128 weights): 3 planes back-to-back, weights 9/5/3, fp16 scale s in plane 0 bytes 26..27.
-//!     - P2731 (112 bytes / 128 weights): 4 planes back-to-back, weights 27/9/3/1, fp16 scale s in plane 0 bytes 26..27.
+//!   Row layouts:
+//!     - P953  (v2, 5-bit packed, g=256 fp16 scale, Adreno 840 winner `5b_u4_4r_alu`):
+//!       row_bytes = align16(K/2 + K/8 + K/128) (5.0625 bpw = 1.125x of Q4):
+//!         [0 .. K/2)              W_A : (K/32) uvec4s (words 0..3 per 32w chunk)
+//!         [K/2 .. K/2 + K/8)      W_B : (K/32) uints  (word 4 per 32w chunk)
+//!         [K/2 + K/8 .. + K/128)  SC  : (K/256) fp16 scales (exact Stage 2 g=256 grouping)
+//!       Each weight v in {0, +-1..+-9, +-11, +-12, +-14, +-17} is stored as signed 5-bit two's
+//!       complement with +17 -> +15 and -17 -> -15.
+//!     - P2731 (special lm_head rows, 112 bytes / 128 weights):
+//!       4 PTQ planes back-to-back (28 B/plane), weights 27/9/3/1, fp16 scale in plane 0 bytes 26..27.
 
 const std = @import("std");
 
 pub const magic = "TFVTSBD1".*;
-pub const version: u32 = 1;
+pub const version: u32 = 2;
 pub const header_bytes: usize = 4096;
 pub const sign_entry_bytes: usize = 24;
 pub const matrix_entry_bytes: usize = 80;
@@ -68,13 +75,19 @@ pub const Gear = enum(u8) {
         };
     }
 
-    pub fn blockBytes(g: Gear) usize {
-        return g.planes() * 28;
-    }
-
     pub fn rowBytes(g: Gear, cols: u32) usize {
-        std.debug.assert(cols % 128 == 0);
-        return (@as(usize, cols) / 128) * g.blockBytes();
+        const k: usize = cols;
+        return switch (g) {
+            .p953 => blk: {
+                std.debug.assert(cols % 256 == 0);
+                const kb = (k / 2) + (k / 8) + (k / 128);
+                break :blk (kb + 15) & ~@as(usize, 15);
+            },
+            .p2731 => blk: {
+                std.debug.assert(cols % 128 == 0);
+                break :blk (k / 128) * 112;
+            },
+        };
     }
 };
 
@@ -211,7 +224,8 @@ pub fn parseMatrixEntry(h: *const Header, signs: []const SignEntry, buf: []const
     };
     if (rd32(buf, at + 52) != 0 or e.flags != 0) return error.BadIndex;
     if (e.name_len == 0 or !inRange(e.name_off, e.name_len, h.names_bytes)) return error.BadIndex;
-    if (e.rows == 0 or e.cols == 0 or e.cols % 128 != 0) return error.BadIndex;
+    const min_col_mult: u32 = if (gear == .p953) 256 else 128;
+    if (e.rows == 0 or e.cols == 0 or e.cols % min_col_mult != 0) return error.BadIndex;
     if (e.rot_block == 0) {
         if (e.rot_sign_idx != no_rot_sign) return error.BadIndex;
     } else {
@@ -363,11 +377,78 @@ pub const BodyPack = struct {
     }
 };
 
-// ---------------------------------------------------------------- CPU decoders (for tests & TS_CHECK)
+// ---------------------------------------------------------------- CPU codecs (for tests & TS_CHECK)
 
 inline fn halfToF32(lo: u8, hi: u8) f32 {
     const bits: u16 = @as(u16, lo) | (@as(u16, hi) << 8);
     return @floatCast(@as(f16, @bitCast(bits)));
+}
+
+inline fn decode5bCode(q: u32) i32 {
+    const s: i32 = if ((q & 16) != 0) @as(i32, @intCast(q & 31)) - 32 else @as(i32, @intCast(q & 31));
+    return if (s == 15) 17 else if (s == -15) -17 else s;
+}
+
+pub fn encode5bCode(v: i8) u32 {
+    const enc: i32 = if (v == 17) 15 else if (v == -17) -15 else @as(i32, v);
+    return @as(u32, @bitCast(enc)) & 31;
+}
+
+/// Encode one P953 row of `vals` (each in {0, +-1..+-9, +-11, +-12, +-14, +-17}) + `scales_f16` (K/256)
+/// into the v2 5-bit packed row layout (`rowBytes(.p953, K)` bytes).
+pub fn encodeP953Row5b(vals: []const i8, scales_f16: []const u16, row_out: []u8) void {
+    const k = vals.len;
+    std.debug.assert(k % 256 == 0 and scales_f16.len == k / 256 and row_out.len >= Gear.p953.rowBytes(@intCast(k)));
+    @memset(row_out[0..Gear.p953.rowBytes(@intCast(k))], 0);
+    const chunks = k / 32;
+    const wb_off = k / 2;
+    const sc_off = wb_off + k / 8;
+    for (0..chunks) |ci| {
+        const base = ci * 32;
+        const q30 = encode5bCode(vals[base + 30]);
+        const q31 = encode5bCode(vals[base + 31]);
+        const hi10: u32 = q30 | (q31 << 5);
+        for (0..5) |j| {
+            var w: u32 = 0;
+            for (0..6) |p| {
+                w |= encode5bCode(vals[base + j * 6 + p]) << @as(u5, @intCast(p * 5));
+            }
+            w |= ((hi10 >> @as(u5, @intCast(j * 2))) & 3) << 30;
+            const at = if (j < 4) (ci * 16 + j * 4) else (wb_off + ci * 4);
+            std.mem.writeInt(u32, row_out[at..][0..4], w, .little);
+        }
+    }
+    for (scales_f16, 0..) |sb, g| {
+        std.mem.writeInt(u16, row_out[sc_off + 2 * g ..][0..2], sb, .little);
+    }
+}
+
+/// Decode one v2 5-bit packed P953 row (`rowBytes(.p953, cols)` bytes) into `out[0..cols]`.
+pub fn decodeP953Row5b(row_bytes: []const u8, cols: usize, out: []f32) void {
+    std.debug.assert(cols % 256 == 0 and out.len >= cols and row_bytes.len >= Gear.p953.rowBytes(@intCast(cols)));
+    const chunks = cols / 32;
+    const wb_off = cols / 2;
+    const sc_off = wb_off + cols / 8;
+    for (0..chunks) |ci| {
+        const g = ci / 8;
+        const s = halfToF32(row_bytes[sc_off + 2 * g], row_bytes[sc_off + 2 * g + 1]);
+        const w0 = rd32(row_bytes, ci * 16 + 0);
+        const w1 = rd32(row_bytes, ci * 16 + 4);
+        const w2 = rd32(row_bytes, ci * 16 + 8);
+        const w3 = rd32(row_bytes, ci * 16 + 12);
+        const w4 = rd32(row_bytes, wb_off + ci * 4);
+        const words = [5]u32{ w0, w1, w2, w3, w4 };
+        const base = ci * 32;
+        for (0..5) |j| {
+            for (0..6) |p| {
+                const q = (words[j] >> @as(u5, @intCast(p * 5))) & 31;
+                out[base + j * 6 + p] = @as(f32, @floatFromInt(decode5bCode(q))) * s;
+            }
+        }
+        const hi10 = (w0 >> 30) | ((w1 >> 28) & 12) | ((w2 >> 26) & 48) | ((w3 >> 24) & 192) | ((w4 >> 22) & 768);
+        out[base + 30] = @as(f32, @floatFromInt(decode5bCode(hi10 & 31))) * s;
+        out[base + 31] = @as(f32, @floatFromInt(decode5bCode((hi10 >> 5) & 31))) * s;
+    }
 }
 
 inline fn tritI32(q: u8, pow3: u8) i32 {
@@ -395,22 +476,6 @@ pub fn decodePtqPlaneTrits(blk28: []const u8, out: *[128]i32) void {
     }
 }
 
-/// Decode one 84-byte P953 block into 128 f32 weights: s * (9*t0 + 5*t1 + 3*t2).
-pub fn decodeP953Block(blk84: []const u8, out: *[128]f32) void {
-    std.debug.assert(blk84.len >= 84);
-    const s = halfToF32(blk84[26], blk84[27]);
-    var t0: [128]i32 = undefined;
-    var t1: [128]i32 = undefined;
-    var t2: [128]i32 = undefined;
-    decodePtqPlaneTrits(blk84[0..28], &t0);
-    decodePtqPlaneTrits(blk84[28..56], &t1);
-    decodePtqPlaneTrits(blk84[56..84], &t2);
-    for (0..128) |i| {
-        const lv: f32 = @floatFromInt(9 * t0[i] + 5 * t1[i] + 3 * t2[i]);
-        out[i] = lv * s;
-    }
-}
-
 /// Decode one 112-byte P2731 block into 128 f32 weights: s * (27*t0 + 9*t1 + 3*t2 + t3).
 pub fn decodeP2731Block(blk112: []const u8, out: *[128]f32) void {
     std.debug.assert(blk112.len >= 112);
@@ -429,7 +494,7 @@ pub fn decodeP2731Block(blk112: []const u8, out: *[128]f32) void {
     }
 }
 
-/// CPU reference blockwise signed Walsh-Hadamard transform matching ts_rot_bf16.comp / ts_rot.comp.
+/// CPU reference blockwise signed Walsh-Hadamard transform matching ts_rot_bf16.comp / hc_wb_norm_rot.comp.
 pub fn fwhtRotateCpu(in_f32: []const f32, signs: []const i8, out_f32: []f32) void {
     const B = signs.len;
     std.debug.assert(in_f32.len == out_f32.len and B >= 128 and (B & (B - 1)) == 0 and in_f32.len % B == 0);
@@ -453,22 +518,47 @@ pub fn fwhtRotateCpu(in_f32: []const f32, signs: []const i8, out_f32: []f32) voi
     }
 }
 
-/// CPU dot product of one P953 or P2731 row against rotated f32 vector `x_rot` (in f64 accumulation).
+/// CPU dot product of one P953 (5b) or P2731 (ptq) row against rotated f32 vector `x_rot` (in f64 accumulation).
 pub fn dotRowCpu(gear: Gear, row_bytes: []const u8, x_rot: []const f32) f32 {
-    const nb = x_rot.len / 128;
-    const bs = gear.blockBytes();
-    std.debug.assert(x_rot.len % 128 == 0 and row_bytes.len >= nb * bs);
+    const cols = x_rot.len;
+    std.debug.assert(row_bytes.len >= gear.rowBytes(@intCast(cols)));
     var acc: f64 = 0.0;
-    var w: [128]f32 = undefined;
-    for (0..nb) |b| {
-        const blk = row_bytes[b * bs ..][0..bs];
-        switch (gear) {
-            .p953 => decodeP953Block(blk, &w),
-            .p2731 => decodeP2731Block(blk, &w),
-        }
-        for (0..128) |i| {
-            acc += @as(f64, w[i]) * @as(f64, x_rot[b * 128 + i]);
-        }
+    switch (gear) {
+        .p953 => {
+            const chunks = cols / 32;
+            const wb_off = cols / 2;
+            const sc_off = wb_off + cols / 8;
+            for (0..chunks) |ci| {
+                const g = ci / 8;
+                const s: f64 = @floatCast(halfToF32(row_bytes[sc_off + 2 * g], row_bytes[sc_off + 2 * g + 1]));
+                const w0 = rd32(row_bytes, ci * 16 + 0);
+                const w1 = rd32(row_bytes, ci * 16 + 4);
+                const w2 = rd32(row_bytes, ci * 16 + 8);
+                const w3 = rd32(row_bytes, ci * 16 + 12);
+                const w4 = rd32(row_bytes, wb_off + ci * 4);
+                const words = [5]u32{ w0, w1, w2, w3, w4 };
+                const base = ci * 32;
+                for (0..5) |j| {
+                    for (0..6) |p| {
+                        const q = (words[j] >> @as(u5, @intCast(p * 5))) & 31;
+                        acc += (@as(f64, @floatFromInt(decode5bCode(q))) * s) * @as(f64, x_rot[base + j * 6 + p]);
+                    }
+                }
+                const hi10 = (w0 >> 30) | ((w1 >> 28) & 12) | ((w2 >> 26) & 48) | ((w3 >> 24) & 192) | ((w4 >> 22) & 768);
+                acc += (@as(f64, @floatFromInt(decode5bCode(hi10 & 31))) * s) * @as(f64, x_rot[base + 30]);
+                acc += (@as(f64, @floatFromInt(decode5bCode((hi10 >> 5) & 31))) * s) * @as(f64, x_rot[base + 31]);
+            }
+        },
+        .p2731 => {
+            const nb = cols / 128;
+            var w: [128]f32 = undefined;
+            for (0..nb) |b| {
+                decodeP2731Block(row_bytes[b * 112 ..][0..112], &w);
+                for (0..128) |i| {
+                    acc += @as(f64, w[i]) * @as(f64, x_rot[b * 128 + i]);
+                }
+            }
+        },
     }
     return @floatCast(acc);
 }
@@ -506,40 +596,45 @@ fn encodePlane(trits: *const [128]u8, scale_f16: u16, out: *[28]u8) void {
     out[27] = @truncate(scale_f16 >> 8);
 }
 
-test "P953 and P2731 decode every trit level exactly" {
-    var t0: [128]u8 = undefined;
-    var t1: [128]u8 = undefined;
-    var t2: [128]u8 = undefined;
-    var t3: [128]u8 = undefined;
-    for (0..128) |i| {
-        t0[i] = @intCast(i % 3);
-        t1[i] = @intCast((i / 3) % 3);
-        t2[i] = @intCast((i / 9) % 3);
-        t3[i] = @intCast((i / 27) % 3);
+test "P953 5-bit packed and P2731 decode every trit level exactly" {
+    var vals: [256]i8 = undefined;
+    for (0..256) |i| {
+        const t0: i32 = @as(i32, @intCast(i % 3)) - 1;
+        const t1: i32 = @as(i32, @intCast((i / 3) % 3)) - 1;
+        const t2: i32 = @as(i32, @intCast((i / 9) % 3)) - 1;
+        vals[i] = @intCast(9 * t0 + 5 * t1 + 3 * t2);
     }
     const sf: f16 = 0.25;
     const sb: u16 = @bitCast(sf);
-
-    var b953: [84]u8 = undefined;
-    encodePlane(&t0, sb, b953[0..28]);
-    encodePlane(&t1, 0, b953[28..56]);
-    encodePlane(&t2, 0, b953[56..84]);
-    var out953: [128]f32 = undefined;
-    decodeP953Block(&b953, &out953);
-    for (0..128) |i| {
-        const want: f32 = @as(f32, @floatFromInt(9 * (@as(i32, t0[i]) - 1) + 5 * (@as(i32, t1[i]) - 1) + 3 * (@as(i32, t2[i]) - 1))) * 0.25;
+    const scales = [1]u16{sb};
+    var row5b: [176]u8 = undefined;
+    encodeP953Row5b(&vals, &scales, &row5b);
+    var out953: [256]f32 = undefined;
+    decodeP953Row5b(&row5b, 256, &out953);
+    for (0..256) |i| {
+        const want: f32 = @as(f32, @floatFromInt(vals[i])) * 0.25;
         try std.testing.expectEqual(want, out953[i]);
     }
 
+    var t0_a: [128]u8 = undefined;
+    var t1_a: [128]u8 = undefined;
+    var t2_a: [128]u8 = undefined;
+    var t3_a: [128]u8 = undefined;
+    for (0..128) |i| {
+        t0_a[i] = @intCast(i % 3);
+        t1_a[i] = @intCast((i / 3) % 3);
+        t2_a[i] = @intCast((i / 9) % 3);
+        t3_a[i] = @intCast((i / 27) % 3);
+    }
     var b2731: [112]u8 = undefined;
-    encodePlane(&t0, sb, b2731[0..28]);
-    encodePlane(&t1, 0, b2731[28..56]);
-    encodePlane(&t2, 0, b2731[56..84]);
-    encodePlane(&t3, 0, b2731[84..112]);
+    encodePlane(&t0_a, sb, b2731[0..28]);
+    encodePlane(&t1_a, 0, b2731[28..56]);
+    encodePlane(&t2_a, 0, b2731[56..84]);
+    encodePlane(&t3_a, 0, b2731[84..112]);
     var out2731: [128]f32 = undefined;
     decodeP2731Block(&b2731, &out2731);
     for (0..128) |i| {
-        const want: f32 = @as(f32, @floatFromInt(27 * (@as(i32, t0[i]) - 1) + 9 * (@as(i32, t1[i]) - 1) + 3 * (@as(i32, t2[i]) - 1) + (@as(i32, t3[i]) - 1))) * 0.25;
+        const want: f32 = @as(f32, @floatFromInt(27 * (@as(i32, t0_a[i]) - 1) + 9 * (@as(i32, t1_a[i]) - 1) + 3 * (@as(i32, t2_a[i]) - 1) + (@as(i32, t3_a[i]) - 1))) * 0.25;
         try std.testing.expectEqual(want, out2731[i]);
     }
 }
@@ -549,17 +644,19 @@ test "header and matrix entry validation refuses malformed inputs" {
     @memcpy(hbuf[0..8], &magic);
     std.mem.writeInt(u32, hbuf[8..12], version, .little);
     std.mem.writeInt(u32, hbuf[12..16], 4096, .little);
-    std.mem.writeInt(u32, hbuf[16..20], 1, .little); // n_signs
-    std.mem.writeInt(u32, hbuf[20..24], 1, .little); // n_matrices
-    std.mem.writeInt(u64, hbuf[24..32], 4096, .little); // signs_off
-    std.mem.writeInt(u64, hbuf[32..40], 4096 + 24, .little); // index_off
-    std.mem.writeInt(u64, hbuf[40..48], 4096 + 24 + 80, .little); // names_off
-    std.mem.writeInt(u64, hbuf[48..56], 16, .little); // names_bytes
-    std.mem.writeInt(u64, hbuf[56..64], 8192, .little); // data_off
-    std.mem.writeInt(u64, hbuf[64..72], 16384, .little); // file_bytes
+    std.mem.writeInt(u32, hbuf[16..20], 1, .little);
+    std.mem.writeInt(u32, hbuf[20..24], 1, .little);
+    std.mem.writeInt(u64, hbuf[24..32], 4096, .little);
+    std.mem.writeInt(u64, hbuf[32..40], 4096 + 24, .little);
+    std.mem.writeInt(u64, hbuf[40..48], 4096 + 24 + 80, .little);
+    std.mem.writeInt(u64, hbuf[48..56], 16, .little);
+    std.mem.writeInt(u64, hbuf[56..64], 8192, .little);
+    std.mem.writeInt(u64, hbuf[64..72], 16384, .little);
     const h = try parseHeader(&hbuf, 16384);
     try std.testing.expectEqual(@as(u32, 1), h.n_matrices);
     try std.testing.expectError(error.BadHeader, parseHeader(&hbuf, 16385));
+    std.mem.writeInt(u32, hbuf[8..12], 1, .little);
+    try std.testing.expectError(error.BadVersion, parseHeader(&hbuf, 16384));
     hbuf[0] = 'X';
     try std.testing.expectError(error.BadMagic, parseHeader(&hbuf, 16384));
 }
@@ -614,7 +711,7 @@ test "optional cross-check against scripts/ts_body_pack.py --self-test output" {
         }
     }.load;
 
-    // Bit-exact check on P953 row 0
+    // Bit-exact check on P953 5-bit packed row 0
     const qkv_row_b = qkv.gear.rowBytes(qkv.cols);
     const qkv_raw = try a.alloc(u8, qkv_row_b);
     defer a.free(qkv_raw);
@@ -623,12 +720,10 @@ test "optional cross-check against scripts/ts_body_pack.py --self-test output" {
     defer a.free(qkv_ref_p);
     const qkv_ref = try readF32File(a, qkv_ref_p, 2048);
     defer a.free(qkv_ref);
-    var blk_out: [128]f32 = undefined;
-    for (0..16) |b| {
-        decodeP953Block(qkv_raw[b * 84 ..][0..84], &blk_out);
-        for (0..128) |i| {
-            try std.testing.expectEqual(qkv_ref[b * 128 + i], blk_out[i]);
-        }
+    var qkv_out: [2048]f32 = undefined;
+    decodeP953Row5b(qkv_raw, 2048, &qkv_out);
+    for (0..2048) |i| {
+        try std.testing.expectEqual(qkv_ref[i], qkv_out[i]);
     }
 
     // Bit-exact check on P2731 special row 0
@@ -640,6 +735,7 @@ test "optional cross-check against scripts/ts_body_pack.py --self-test output" {
     defer a.free(sp_ref_p);
     const sp_ref = try readF32File(a, sp_ref_p, 2048);
     defer a.free(sp_ref);
+    var blk_out: [128]f32 = undefined;
     for (0..16) |b| {
         decodeP2731Block(sp_raw[b * 112 ..][0..112], &blk_out);
         for (0..128) |i| {

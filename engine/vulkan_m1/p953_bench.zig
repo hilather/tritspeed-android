@@ -1,14 +1,8 @@
-//! Piece 0 microbenchmark: P953 dense GEMV candidates (M=1 and M=2) vs Q4 GEMV on a 2048x4096 matrix.
+//! Piece 0 microbenchmark: production P953 5-bit packed GEMV (4r/WG pure-ALU, g=256 fp16 scale)
+//! vs Q4 GEMV (M=1 and M=2) on a 2048x4096 matrix.
 //!
-//! Compares:
-//!   - q4_gemv / q4_gemv_m2            : baseline 4-bit group=64 GEMV (4.50 bpw)
-//!   - p953_ptq                        : original 3-plane PTQ SWAR (5.25 bpw, 4w/lane)
-//!   - p953_4p1_u2_{alu,lut}           : 4+1 sign-mag (5.0625 bpw, 16w/lane uvec2, 8r/WG)
-//!   - p953_5b_u4_4r_{alu,clut,slut}   : 5-bit packed (5.0625 bpw, 32w/lane uvec4+u32, 4r/WG)
-//!   - p953_5b_u4_8r_{clut,slut}       : 5-bit packed (5.0625 bpw, 32w/lane uvec4+u32, 8r/WG)
-//!
-//! Every candidate is checked against an fp64 CPU reference on the exact same random P953 weights,
-//! then benchmarked for 1,000 calls (single-matrix L2-warm and ring=8 DRAM-streaming).
+//! Checks GPU output against an fp64 CPU reference, then benchmarks 1,000 calls both L2-warm
+//! (single matrix) and DRAM-streaming (ring=8).
 
 const std = @import("std");
 const c = struct {
@@ -32,47 +26,14 @@ const c = struct {
 
 const spv_q4_gemv align(4) = @embedFile("shaders/spv/q4_gemv.spv").*;
 const spv_q4_gemv_m2 align(4) = @embedFile("shaders/spv/q4_gemv_m2.spv").*;
-const spv_p953_ptq align(4) = @embedFile("shaders/spv/p953_gemv.spv").*;
-const spv_p953_ptq_m2 align(4) = @embedFile("shaders/spv/p953_gemv_m2.spv").*;
+const spv_p953_gemv align(4) = @embedFile("shaders/spv/p953_gemv.spv").*;
+const spv_p953_gemv_m2 align(4) = @embedFile("shaders/spv/p953_gemv_m2.spv").*;
 
-const spv_4p1_u2_alu align(4) = @embedFile("shaders/spv/bench_4p1_u2_alu.spv").*;
-const spv_4p1_u2_alu_m2 align(4) = @embedFile("shaders/spv/bench_4p1_u2_alu_m2.spv").*;
-
-const spv_5b_u4_4r_alu align(4) = @embedFile("shaders/spv/bench_5b_u4_4r_alu.spv").*;
-const spv_5b_u4_4r_alu_m2 align(4) = @embedFile("shaders/spv/bench_5b_u4_4r_alu_m2.spv").*;
-const spv_5b_u4_4r_slut align(4) = @embedFile("shaders/spv/bench_5b_u4_4r_slut.spv").*;
-const spv_5b_u4_4r_slut_m2 align(4) = @embedFile("shaders/spv/bench_5b_u4_4r_slut_m2.spv").*;
-const spv_5b_u4_8r_alu align(4) = @embedFile("shaders/spv/bench_5b_u4_8r_alu.spv").*;
-const spv_5b_u4_8r_alu_m2 align(4) = @embedFile("shaders/spv/bench_5b_u4_8r_alu_m2.spv").*;
-const spv_5b_u4_8r_slut align(4) = @embedFile("shaders/spv/bench_5b_u4_8r_slut.spv").*;
-const spv_5b_u4_8r_slut_m2 align(4) = @embedFile("shaders/spv/bench_5b_u4_8r_slut_m2.spv").*;
-const spv_5b_u4_8r_clut align(4) = @embedFile("shaders/spv/bench_5b_u4_8r_clut.spv").*;
-const spv_5b_u4_8r_clut_m2 align(4) = @embedFile("shaders/spv/bench_5b_u4_8r_clut_m2.spv").*;
-
-const PcGemv = extern struct {
-    n: u32,
-    k: u32,
-    out_offset: u32,
-    act_mode: u32,
-    streams: u32,
-};
-
-const PcGemvM2 = extern struct {
-    n: u32,
-    k: u32,
-    out_offset: u32,
-    act_mode: u32,
-    streams: u32,
-    y_stride: u32,
-};
+const PcGemv = extern struct { n: u32, k: u32, out_offset: u32, act_mode: u32, streams: u32 };
+const PcGemvM2 = extern struct { n: u32, k: u32, out_offset: u32, act_mode: u32, streams: u32, y_stride: u32 };
 
 fn makeSpv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
-    return .{
-        .words = @ptrCast(@alignCast(bytes)),
-        .byte_len = bytes.len,
-        .binding_count = bindings,
-        .pc_bytes = pc_bytes,
-    };
+    return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
 }
 
 fn f32ToBf16(x: f32) u16 {
@@ -91,65 +52,13 @@ fn bf16UlpDiff(a_u16: u16, b_u16: u16) i32 {
     return @intCast(@abs(a - b));
 }
 
-fn packTrits5(t: [5]u8) u8 {
-    var q: u16 = 0;
-    for (t) |x| q = q * 3 + x;
-    return @intCast((q * 256 + 242) / 243);
-}
-
-fn packTrits4(t: [4]u8) u8 {
-    var q: u16 = 0;
-    for (t) |x| q = q * 3 + x;
-    q *= 3;
-    return @intCast((q * 256 + 242) / 243);
-}
-
-fn encodePtqPlane128(trits_u8: *const [128]u8, scale_f16_bits: u16, out28: *[28]u8) void {
-    for (0..16) |m| {
-        var t: [5]u8 = undefined;
-        for (0..5) |n| t[n] = trits_u8[n * 16 + m];
-        out28[m] = packTrits5(t);
-    }
-    for (0..8) |m| {
-        var t: [5]u8 = undefined;
-        for (0..5) |n| t[n] = trits_u8[80 + n * 8 + m];
-        out28[16 + m] = packTrits5(t);
-    }
-    for (0..2) |m| {
-        var t: [4]u8 = undefined;
-        for (0..4) |n| t[n] = trits_u8[120 + n * 2 + m];
-        out28[24 + m] = packTrits4(t);
-    }
-    out28[26] = @truncate(scale_f16_bits);
-    out28[27] = @truncate(scale_f16_bits >> 8);
-}
-
-fn pack4p1Row(vals: []const i8, scales_f16: []const u16, row_out: []u8) void {
-    const K = vals.len;
-    const lo_bytes = K / 2;
-    const hi_bytes = K / 8;
-    @memset(row_out, 0);
-    // LO4: 2 nibbles/byte (abs(v), with 17 -> 15)
-    for (0..K) |i| {
-        const v: i32 = vals[i];
-        const mag_i: u32 = @intCast(@abs(v));
-        const mag4: u8 = @intCast(if (mag_i == 17) 15 else mag_i);
-        const shift: u3 = if ((i & 1) == 0) 0 else 4;
-        row_out[i >> 1] |= mag4 << shift;
-        if (v < 0) {
-            row_out[lo_bytes + (i >> 3)] |= @as(u8, 1) << @as(u3, @intCast(i & 7));
-        }
-    }
-    const sc_off = lo_bytes + hi_bytes;
-    for (scales_f16, 0..) |sb, g| {
-        row_out[sc_off + 2 * g] = @truncate(sb);
-        row_out[sc_off + 2 * g + 1] = @truncate(sb >> 8);
-    }
-}
-
 fn encode5bCode(v: i8) u32 {
     const enc: i32 = if (v == 17) 15 else if (v == -17) -15 else @as(i32, v);
     return @as(u32, @bitCast(enc)) & 31;
+}
+
+fn p953RowBytes(k: usize) usize {
+    return (k / 2 + k / 8 + k / 128 + 15) & ~@as(usize, 15);
 }
 
 fn pack5bRow(vals: []const i8, scales_f16: []const u16, row_out: []u8) void {
@@ -253,17 +162,6 @@ fn runBench(
     return .{ .gpu_us = gpu_us, .wall_us = wall_us };
 }
 
-const LayoutKind = enum { ptq, p4p1, p5b };
-
-const Cand = struct {
-    name: []const u8,
-    pipe_m1: u32,
-    pipe_m2: u32,
-    rows_per_wg: u32,
-    layout: LayoutKind,
-    w_bytes: usize,
-};
-
 fn checkOne(
     vk: *anyopaque,
     pipe: u32,
@@ -294,240 +192,167 @@ fn checkOne(
 pub fn main() !void {
     const N: u32 = 2048;
     const K: u32 = 4096;
-    const NB: usize = K / 128; // 32 blocks per row
-    const NG: usize = K / 256; // 16 groups per row
+    const NG: usize = K / 256;
     const MAX_RING: usize = 8;
     const WARMUP: usize = 100;
     const ITERS: usize = 1000;
-    const want_ring: usize = blk: {
-        if (std.c.getenv("P953_BENCH_RING")) |v| {
-            const parsed = std.fmt.parseInt(usize, std.mem.span(v), 10) catch MAX_RING;
-            break :blk @max(@as(usize, 1), @min(MAX_RING, parsed));
-        }
-        break :blk MAX_RING;
-    };
 
     const pipes = [_]c.TfVkSpv{
-        makeSpv(&spv_q4_gemv, 5, @sizeOf(PcGemv)),          // 0
-        makeSpv(&spv_q4_gemv_m2, 5, @sizeOf(PcGemvM2)),     // 1
-        makeSpv(&spv_p953_ptq, 3, @sizeOf(PcGemv)),         // 2
-        makeSpv(&spv_p953_ptq_m2, 3, @sizeOf(PcGemvM2)),    // 3
-        makeSpv(&spv_4p1_u2_alu, 4, @sizeOf(PcGemv)),       // 4
-        makeSpv(&spv_4p1_u2_alu_m2, 4, @sizeOf(PcGemvM2)),  // 5
-        makeSpv(&spv_5b_u4_4r_alu, 4, @sizeOf(PcGemv)),     // 6
-        makeSpv(&spv_5b_u4_4r_alu_m2, 4, @sizeOf(PcGemvM2)),// 7
-        makeSpv(&spv_5b_u4_4r_slut, 4, @sizeOf(PcGemv)),    // 8
-        makeSpv(&spv_5b_u4_4r_slut_m2, 4, @sizeOf(PcGemvM2)),// 9
-        makeSpv(&spv_5b_u4_8r_alu, 4, @sizeOf(PcGemv)),     // 10
-        makeSpv(&spv_5b_u4_8r_alu_m2, 4, @sizeOf(PcGemvM2)),// 11
-        makeSpv(&spv_5b_u4_8r_slut, 4, @sizeOf(PcGemv)),    // 12
-        makeSpv(&spv_5b_u4_8r_slut_m2, 4, @sizeOf(PcGemvM2)),// 13
-        makeSpv(&spv_5b_u4_8r_clut, 4, @sizeOf(PcGemv)),    // 14
-        makeSpv(&spv_5b_u4_8r_clut_m2, 4, @sizeOf(PcGemvM2)),// 15
+        makeSpv(&spv_q4_gemv, 5, @sizeOf(PcGemv)),
+        makeSpv(&spv_q4_gemv_m2, 5, @sizeOf(PcGemvM2)),
+        makeSpv(&spv_p953_gemv, 4, @sizeOf(PcGemv)),
+        makeSpv(&spv_p953_gemv_m2, 4, @sizeOf(PcGemvM2)),
     };
-
-    const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse {
-        std.debug.print("p953_bench: tf_vk_l0_open failed\n", .{});
-        return error.VkOpenFailed;
-    };
+    const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
     defer c.tf_vk_l0_close(vk);
 
-    const ptq_w_bytes: usize = @as(usize, N) * NB * 84;
-    const row5_bytes: usize = ((@as(usize, K) / 2 + @as(usize, K) / 8 + @as(usize, K) / 128) + 15) & ~@as(usize, 15);
-    const p5_w_bytes: usize = @as(usize, N) * row5_bytes;
-    const q4_w_bytes: usize = (@as(usize, N) * K) / 2;
-    const q4_g_bytes: usize = ((@as(usize, N) * K) / 64) * 2;
+    const a = std.heap.c_allocator;
+    const q4_w_bytes: usize = @as(usize, N) * @as(usize, K) / 2;
+    const q4_sb_bytes: usize = @as(usize, N) * (@as(usize, K) / 64) * 2;
+    const q4_total_bytes: usize = q4_w_bytes + 2 * q4_sb_bytes;
+    const p953_row_b: usize = p953RowBytes(K);
+    const p953_bytes: usize = @as(usize, N) * p953_row_b;
 
-    const cands = [_]Cand{
-        .{ .name = "p953_ptq",         .pipe_m1 = 2,  .pipe_m2 = 3,  .rows_per_wg = 8, .layout = .ptq,  .w_bytes = ptq_w_bytes },
-        .{ .name = "4p1_u2_8r_alu",    .pipe_m1 = 4,  .pipe_m2 = 5,  .rows_per_wg = 8, .layout = .p4p1, .w_bytes = p5_w_bytes },
-        .{ .name = "5b_u4_4r_alu",     .pipe_m1 = 6,  .pipe_m2 = 7,  .rows_per_wg = 4, .layout = .p5b,  .w_bytes = p5_w_bytes },
-        .{ .name = "5b_u4_4r_slut",    .pipe_m1 = 8,  .pipe_m2 = 9,  .rows_per_wg = 4, .layout = .p5b,  .w_bytes = p5_w_bytes },
-        .{ .name = "5b_u4_8r_alu",     .pipe_m1 = 10, .pipe_m2 = 11, .rows_per_wg = 8, .layout = .p5b,  .w_bytes = p5_w_bytes },
-        .{ .name = "5b_u4_8r_slut",    .pipe_m1 = 12, .pipe_m2 = 13, .rows_per_wg = 8, .layout = .p5b,  .w_bytes = p5_w_bytes },
-        .{ .name = "5b_u4_8r_clut",    .pipe_m1 = 14, .pipe_m2 = 15, .rows_per_wg = 8, .layout = .p5b,  .w_bytes = p5_w_bytes },
-    };
+    const b_x_bf16 = try Buf.alloc(vk, 2 * K * 2);
+    const b_x_f32 = try Buf.alloc(vk, 2 * K * 4);
+    const b_y = try Buf.alloc(vk, 2 * N * 2);
 
-    const b_x_f32 = try Buf.alloc(vk, 2 * @as(usize, K) * 4);
-    const b_x_bf16 = try Buf.alloc(vk, 2 * @as(usize, K) * 2);
-    const b_y_p953 = try Buf.alloc(vk, 2 * @as(usize, N) * 2);
-    const b_y_q4 = try Buf.alloc(vk, 2 * @as(usize, N) * 2);
-
-    var ptq_w: [MAX_RING]Buf = undefined;
-    var p4p1_w: [MAX_RING]Buf = undefined;
-    var p5b_w: [MAX_RING]Buf = undefined;
-    var q4_w: [MAX_RING]Buf = undefined;
-    var q4_s: [MAX_RING]Buf = undefined;
-    var q4_b: [MAX_RING]Buf = undefined;
-    var ring: usize = 0;
-    for (0..want_ring) |r| {
-        ptq_w[r] = Buf.alloc(vk, ptq_w_bytes) catch break;
-        p4p1_w[r] = Buf.alloc(vk, p5_w_bytes) catch break;
-        p5b_w[r] = Buf.alloc(vk, p5_w_bytes) catch break;
-        q4_w[r] = Buf.alloc(vk, q4_w_bytes) catch break;
-        q4_s[r] = Buf.alloc(vk, q4_g_bytes) catch break;
-        q4_b[r] = Buf.alloc(vk, q4_g_bytes) catch break;
-        ring = r + 1;
-    }
-    if (ring == 0) return error.VkAllocFailed;
-
-    var prng = std.Random.DefaultPrng.init(0x9530_2026_1222);
-    const rand = prng.random();
-
-    const xf = b_x_f32.asF32();
-    const xb = b_x_bf16.asU16();
+    var prng = std.Random.DefaultPrng.init(0x2026_0953_5000);
+    const rng = prng.random();
+    const x_bf = b_x_bf16.asU16();
+    const x_f32 = b_x_f32.asF32();
     for (0..2 * K) |i| {
-        const v: f32 = (rand.float(f32) * 2.0 - 1.0) * 1.5;
-        xf[i] = v;
-        xb[i] = f32ToBf16(v);
+        const v: f32 = (rng.float(f32) * 2.0 - 1.0) * 1.5;
+        const h = f32ToBf16(v);
+        x_bf[i] = h;
+        x_f32[i] = bf16ToF32(h);
     }
 
-    const cpu_f64_bf16 = try std.heap.c_allocator.alloc(u16, 2 * N);
-    defer std.heap.c_allocator.free(cpu_f64_bf16);
+    const b_q4_w0 = try Buf.alloc(vk, q4_w_bytes);
+    const b_q4_s0 = try Buf.alloc(vk, q4_sb_bytes);
+    const b_q4_b0 = try Buf.alloc(vk, q4_sb_bytes);
+    rng.bytes(b_q4_w0.ptr[0..q4_w_bytes]);
+    for (b_q4_s0.asU16()) |*s| s.* = f32ToBf16(0.01 + rng.float(f32) * 0.04);
+    for (b_q4_b0.asU16()) |*b| b.* = f32ToBf16(-0.15 + rng.float(f32) * 0.30);
 
-    const ptq0_bytes = ptq_w[0].ptr[0..ptq_w_bytes];
-    const p4p10_bytes = p4p1_w[0].ptr[0..p5_w_bytes];
-    const p5b0_bytes = p5b_w[0].ptr[0..p5_w_bytes];
+    const b_p953_w0 = try Buf.alloc(vk, p953_bytes);
+    @memset(b_p953_w0.ptr[0..p953_bytes], 0);
+
+    const ref_m1 = try a.alloc(u16, N);
+    defer a.free(ref_m1);
+    const ref_m2 = try a.alloc(u16, 2 * N);
+    defer a.free(ref_m2);
+
     var row_vals: [K]i8 = undefined;
     var row_scales: [NG]u16 = undefined;
-    var t0_arr: [128]u8 = undefined;
-    var t1_arr: [128]u8 = undefined;
-    var t2_arr: [128]u8 = undefined;
-
     for (0..N) |row| {
-        var sum0_f64: f64 = 0.0;
-        var sum1_f64: f64 = 0.0;
-
-        for (0..NB) |blk| {
-            var s_bits: u16 = undefined;
-            if ((blk & 1) == 0) {
-                const sf: f16 = @floatCast(0.005 + rand.float(f32) * 0.035);
-                s_bits = @bitCast(sf);
-                row_scales[blk >> 1] = s_bits;
-            } else {
-                s_bits = row_scales[blk >> 1];
-            }
-            const s_f32: f32 = @floatCast(@as(f16, @bitCast(s_bits)));
-
-            for (0..128) |i| {
-                t0_arr[i] = rand.uintLessThan(u8, 3);
-                t1_arr[i] = rand.uintLessThan(u8, 3);
-                t2_arr[i] = rand.uintLessThan(u8, 3);
-                const wi_i: i32 = 9 * (@as(i32, t0_arr[i]) - 1) +
-                    5 * (@as(i32, t1_arr[i]) - 1) +
-                    3 * (@as(i32, t2_arr[i]) - 1);
-                row_vals[blk * 128 + i] = @intCast(wi_i);
-                const x0v = xf[blk * 128 + i];
-                const x1v = xf[K + blk * 128 + i];
-                sum0_f64 += (@as(f64, @floatFromInt(wi_i)) * @as(f64, s_f32)) * @as(f64, x0v);
-                sum1_f64 += (@as(f64, @floatFromInt(wi_i)) * @as(f64, s_f32)) * @as(f64, x1v);
-            }
-            const blk_off = (row * NB + blk) * 84;
-            encodePtqPlane128(&t0_arr, s_bits, ptq0_bytes[blk_off..][0..28]);
-            encodePtqPlane128(&t1_arr, 0, ptq0_bytes[blk_off + 28 ..][0..28]);
-            encodePtqPlane128(&t2_arr, 0, ptq0_bytes[blk_off + 56 ..][0..28]);
-        }
-        pack4p1Row(&row_vals, &row_scales, p4p10_bytes[row * row5_bytes ..][0..row5_bytes]);
-        pack5bRow(&row_vals, &row_scales, p5b0_bytes[row * row5_bytes ..][0..row5_bytes]);
-        cpu_f64_bf16[row] = f32ToBf16(@floatCast(sum0_f64));
-        cpu_f64_bf16[N + row] = f32ToBf16(@floatCast(sum1_f64));
-    }
-
-    rand.bytes(q4_w[0].ptr[0..q4_w_bytes]);
-    const q4s0 = q4_s[0].asU16();
-    const q4b0 = q4_b[0].asU16();
-    for (0..q4s0.len) |i| {
-        q4s0[i] = f32ToBf16(0.01);
-        q4b0[i] = f32ToBf16(-0.07);
-    }
-    for (1..ring) |r| {
-        @memcpy(ptq_w[r].ptr[0..ptq_w_bytes], ptq0_bytes);
-        @memcpy(p4p1_w[r].ptr[0..p5_w_bytes], p4p10_bytes);
-        @memcpy(p5b_w[r].ptr[0..p5_w_bytes], p5b0_bytes);
-        @memcpy(q4_w[r].ptr[0..q4_w_bytes], q4_w[0].ptr[0..q4_w_bytes]);
-        @memcpy(q4_s[r].ptr[0..q4_g_bytes], q4_s[0].ptr[0..q4_g_bytes]);
-        @memcpy(q4_b[r].ptr[0..q4_g_bytes], q4_b[0].ptr[0..q4_g_bytes]);
-    }
-
-    var s_q4_m1: [MAX_RING]i32 = undefined;
-    var s_q4_m2: [MAX_RING]i32 = undefined;
-    var s_cand_m1: [cands.len][MAX_RING]i32 = undefined;
-    var s_cand_m2: [cands.len][MAX_RING]i32 = undefined;
-    for (0..ring) |r| {
-        s_q4_m1[r] = c.tf_vk_l0_make_set(vk, 0, &[_]i32{ b_x_bf16.id, q4_w[r].id, q4_s[r].id, q4_b[r].id, b_y_q4.id }, 5);
-        s_q4_m2[r] = c.tf_vk_l0_make_set(vk, 1, &[_]i32{ b_x_bf16.id, q4_w[r].id, q4_s[r].id, q4_b[r].id, b_y_q4.id }, 5);
-        for (cands, 0..) |cand, ci| {
-            switch (cand.layout) {
-                .ptq => {
-                    s_cand_m1[ci][r] = c.tf_vk_l0_make_set(vk, cand.pipe_m1, &[_]i32{ b_x_f32.id, ptq_w[r].id, b_y_p953.id }, 3);
-                    s_cand_m2[ci][r] = c.tf_vk_l0_make_set(vk, cand.pipe_m2, &[_]i32{ b_x_f32.id, ptq_w[r].id, b_y_p953.id }, 3);
-                },
-                .p4p1 => {
-                    s_cand_m1[ci][r] = c.tf_vk_l0_make_set(vk, cand.pipe_m1, &[_]i32{ b_x_f32.id, p4p1_w[r].id, p4p1_w[r].id, b_y_p953.id }, 4);
-                    s_cand_m2[ci][r] = c.tf_vk_l0_make_set(vk, cand.pipe_m2, &[_]i32{ b_x_f32.id, p4p1_w[r].id, p4p1_w[r].id, b_y_p953.id }, 4);
-                },
-                .p5b => {
-                    s_cand_m1[ci][r] = c.tf_vk_l0_make_set(vk, cand.pipe_m1, &[_]i32{ b_x_f32.id, p5b_w[r].id, p5b_w[r].id, b_y_p953.id }, 4);
-                    s_cand_m2[ci][r] = c.tf_vk_l0_make_set(vk, cand.pipe_m2, &[_]i32{ b_x_f32.id, p5b_w[r].id, p5b_w[r].id, b_y_p953.id }, 4);
-                },
+        var acc0: f64 = 0.0;
+        var acc1: f64 = 0.0;
+        for (0..NG) |g| {
+            const sf_f16: f16 = @floatCast(0.005 + rng.float(f32) * 0.035);
+            row_scales[g] = @bitCast(sf_f16);
+            const sf: f64 = @floatCast(sf_f16);
+            for (0..256) |i| {
+                const t0: i32 = @as(i32, @intCast(rng.uintLessThan(u8, 3))) - 1;
+                const t1: i32 = @as(i32, @intCast(rng.uintLessThan(u8, 3))) - 1;
+                const t2: i32 = @as(i32, @intCast(rng.uintLessThan(u8, 3))) - 1;
+                const v: i32 = 9 * t0 + 5 * t1 + 3 * t2;
+                const col = g * 256 + i;
+                row_vals[col] = @intCast(v);
+                const w: f64 = @as(f64, @floatFromInt(v)) * sf;
+                acc0 += w * @as(f64, x_f32[col]);
+                acc1 += w * @as(f64, x_f32[K + col]);
             }
         }
+        pack5bRow(&row_vals, &row_scales, b_p953_w0.ptr[row * p953_row_b ..][0..p953_row_b]);
+        ref_m1[row] = f32ToBf16(@floatCast(acc0));
+        ref_m2[row] = f32ToBf16(@floatCast(acc0));
+        ref_m2[N + row] = f32ToBf16(@floatCast(acc1));
     }
 
-    const pc_m1: PcGemv = .{ .n = N, .k = K, .out_offset = 0, .act_mode = 0, .streams = 4 };
-    const pc_m2: PcGemvM2 = .{ .n = N, .k = K, .out_offset = 0, .act_mode = 0, .streams = 4, .y_stride = N };
-    const gx_q4: u32 = (N + 7) / 8;
+    const pc1: PcGemv = .{ .n = N, .k = K, .out_offset = 0, .act_mode = 0, .streams = 4 };
+    const pc2: PcGemvM2 = .{ .n = N, .k = K, .out_offset = 0, .act_mode = 0, .streams = 4, .y_stride = N };
 
-    std.debug.print("P953 Tuned Microbenchmark (N={d}, K={d}, warmup={d}, iters={d}, ring={d})\n", .{ N, K, WARMUP, ITERS, ring });
-    for (cands, 0..) |cand, ci| {
-        const gx = (N + cand.rows_per_wg - 1) / cand.rows_per_wg;
-        const c1 = try checkOne(vk, cand.pipe_m1, s_cand_m1[ci][0], &pc_m1, @sizeOf(PcGemv), gx, b_y_p953, cpu_f64_bf16, N);
-        const c2 = try checkOne(vk, cand.pipe_m2, s_cand_m2[ci][0], &pc_m2, @sizeOf(PcGemvM2), gx, b_y_p953, cpu_f64_bf16, 2 * N);
-        std.debug.print("CHECK {s:<15}: M1 diffs={d:4}/{d} max_ulp={d} | M2 diffs={d:4}/{d} max_ulp={d}\n", .{
-            cand.name, c1.diffs, N, c1.max_ulp, c2.diffs, 2 * N, c2.max_ulp,
-        });
-        if (c1.max_ulp > 1 or c2.max_ulp > 1) {
-            std.debug.print("FAIL: {s} exceeded 1 BF16 ULP!\n", .{cand.name});
-            return error.CheckFailed;
-        }
+    const s_q4_m1 = c.tf_vk_l0_make_set(vk, 0, &[_]i32{ b_x_bf16.id, b_q4_w0.id, b_q4_s0.id, b_q4_b0.id, b_y.id }, 5);
+    const s_q4_m2 = c.tf_vk_l0_make_set(vk, 1, &[_]i32{ b_x_bf16.id, b_q4_w0.id, b_q4_s0.id, b_q4_b0.id, b_y.id }, 5);
+    const s_p9_m1 = c.tf_vk_l0_make_set(vk, 2, &[_]i32{ b_x_f32.id, b_p953_w0.id, b_p953_w0.id, b_y.id }, 4);
+    const s_p9_m2 = c.tf_vk_l0_make_set(vk, 3, &[_]i32{ b_x_f32.id, b_p953_w0.id, b_p953_w0.id, b_y.id }, 4);
+
+    const chk1 = try checkOne(vk, 2, s_p9_m1, &pc1, @sizeOf(PcGemv), N / 4, b_y, ref_m1, N);
+    const chk2 = try checkOne(vk, 3, s_p9_m2, &pc2, @sizeOf(PcGemvM2), N / 4, b_y, ref_m2, 2 * N);
+    std.debug.print(
+        \\=== P953 5-bit Production Microbenchmark (N={d}, K={d}, {d} iters) ===
+        \\Weights: q4={d} B ({d:.2} bpw), p953_5b={d} B ({d:.4} bpw, {d:.3}x bytes)
+        \\CPU Check M=1: diffs={d}/{d} max_bf16_ulp={d} ({s})
+        \\CPU Check M=2: diffs={d}/{d} max_bf16_ulp={d} ({s})
+        \\
+    , .{
+        N, K, ITERS,
+        q4_total_bytes, @as(f64, @floatFromInt(q4_total_bytes * 8)) / @as(f64, @floatFromInt(N * K)),
+        p953_bytes, @as(f64, @floatFromInt(p953_bytes * 8)) / @as(f64, @floatFromInt(N * K)),
+        @as(f64, @floatFromInt(p953_bytes)) / @as(f64, @floatFromInt(q4_total_bytes)),
+        chk1.diffs, N, chk1.max_ulp, if (chk1.max_ulp <= 1) "PASS" else "FAIL",
+        chk2.diffs, 2 * N, chk2.max_ulp, if (chk2.max_ulp <= 1) "PASS" else "FAIL",
+    });
+    if (chk1.max_ulp > 1 or chk2.max_ulp > 1) return error.CpuCheckFailed;
+
+    const r_q4_m1 = try runBench(vk, 0, &.{s_q4_m1}, &pc1, @sizeOf(PcGemv), N / 8, WARMUP, ITERS);
+    const r_q4_m2 = try runBench(vk, 1, &.{s_q4_m2}, &pc2, @sizeOf(PcGemvM2), N / 8, WARMUP, ITERS);
+    const r_p9_m1 = try runBench(vk, 2, &.{s_p9_m1}, &pc1, @sizeOf(PcGemv), N / 4, WARMUP, ITERS);
+    const r_p9_m2 = try runBench(vk, 3, &.{s_p9_m2}, &pc2, @sizeOf(PcGemvM2), N / 4, WARMUP, ITERS);
+
+    std.debug.print(
+        \\[L2-warm, 1 matrix]
+        \\  q4_gemv      M=1: gpu={d:6.1} us  ({d:5.1} GB/s)   M=2: gpu={d:6.1} us  ({d:5.1} GB/s)
+        \\  p953_gemv    M=1: gpu={d:6.1} us  ({d:5.1} GB/s, {d:.2}x q4)   M=2: gpu={d:6.1} us  ({d:5.1} GB/s, {d:.2}x q4)
+        \\
+    , .{
+        r_q4_m1.gpu_us, @as(f64, @floatFromInt(q4_total_bytes)) / (r_q4_m1.gpu_us * 1e3),
+        r_q4_m2.gpu_us, @as(f64, @floatFromInt(q4_total_bytes)) / (r_q4_m2.gpu_us * 1e3),
+        r_p9_m1.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (r_p9_m1.gpu_us * 1e3), r_p9_m1.gpu_us / r_q4_m1.gpu_us,
+        r_p9_m2.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (r_p9_m2.gpu_us * 1e3), r_p9_m2.gpu_us / r_q4_m2.gpu_us,
+    });
+
+    // Ring=8 DRAM streaming benchmark (falls back to smaller ring if VRAM slab is tight).
+    var q4_sets_m1: [MAX_RING]i32 = undefined;
+    var q4_sets_m2: [MAX_RING]i32 = undefined;
+    var p9_sets_m1: [MAX_RING]i32 = undefined;
+    var p9_sets_m2: [MAX_RING]i32 = undefined;
+    q4_sets_m1[0] = s_q4_m1;
+    q4_sets_m2[0] = s_q4_m2;
+    p9_sets_m1[0] = s_p9_m1;
+    p9_sets_m2[0] = s_p9_m2;
+    var ring: usize = 1;
+    while (ring < MAX_RING) : (ring += 1) {
+        const qw = Buf.alloc(vk, q4_w_bytes) catch break;
+        const qs = Buf.alloc(vk, q4_sb_bytes) catch break;
+        const qb = Buf.alloc(vk, q4_sb_bytes) catch break;
+        const pw = Buf.alloc(vk, p953_bytes) catch break;
+        @memcpy(qw.ptr[0..q4_w_bytes], b_q4_w0.ptr[0..q4_w_bytes]);
+        @memcpy(qs.ptr[0..q4_sb_bytes], b_q4_s0.ptr[0..q4_sb_bytes]);
+        @memcpy(qb.ptr[0..q4_sb_bytes], b_q4_b0.ptr[0..q4_sb_bytes]);
+        @memcpy(pw.ptr[0..p953_bytes], b_p953_w0.ptr[0..p953_bytes]);
+        q4_sets_m1[ring] = c.tf_vk_l0_make_set(vk, 0, &[_]i32{ b_x_bf16.id, qw.id, qs.id, qb.id, b_y.id }, 5);
+        q4_sets_m2[ring] = c.tf_vk_l0_make_set(vk, 1, &[_]i32{ b_x_bf16.id, qw.id, qs.id, qb.id, b_y.id }, 5);
+        p9_sets_m1[ring] = c.tf_vk_l0_make_set(vk, 2, &[_]i32{ b_x_f32.id, pw.id, pw.id, b_y.id }, 4);
+        p9_sets_m2[ring] = c.tf_vk_l0_make_set(vk, 3, &[_]i32{ b_x_f32.id, pw.id, pw.id, b_y.id }, 4);
     }
-
-    const bytes_q4_m1: f64 = @floatFromInt(q4_w_bytes + 2 * q4_g_bytes + K * 2 + N * 2);
-    const bytes_q4_m2: f64 = @floatFromInt(q4_w_bytes + 2 * q4_g_bytes + 2 * K * 2 + 2 * N * 2);
-
-    const modes = [_]struct { label: []const u8, r: usize }{
-        .{ .label = "Single-matrix (L2/SLC-warm)", .r = 1 },
-        .{ .label = "DRAM-streaming ring", .r = ring },
-    };
-
-    for (modes) |mode| {
-        if (mode.r == 1 and ring == 1 and std.mem.eql(u8, mode.label, "DRAM-streaming ring")) continue;
-        std.debug.print("\n=== {s} (ring={d}, {d} calls) ===\n", .{ mode.label, mode.r, ITERS });
-        const q4_m1 = try runBench(vk, 0, s_q4_m1[0..mode.r], &pc_m1, @sizeOf(PcGemv), gx_q4, WARMUP, ITERS);
-        const q4_m2 = try runBench(vk, 1, s_q4_m2[0..mode.r], &pc_m2, @sizeOf(PcGemvM2), gx_q4, WARMUP, ITERS);
-
-        std.debug.print("M=1 | {s:<15} | {d:7.2} us | {d:6.2} GB/s | {d:.3} MB | 1.000x (bytes 1.000x)\n", .{
-            "q4_gemv", q4_m1.gpu_us, (bytes_q4_m1 / 1e3) / q4_m1.gpu_us, bytes_q4_m1 / 1e6,
+    if (ring > 1) {
+        const d_q4_m1 = try runBench(vk, 0, q4_sets_m1[0..ring], &pc1, @sizeOf(PcGemv), N / 8, WARMUP, ITERS);
+        const d_q4_m2 = try runBench(vk, 1, q4_sets_m2[0..ring], &pc2, @sizeOf(PcGemvM2), N / 8, WARMUP, ITERS);
+        const d_p9_m1 = try runBench(vk, 2, p9_sets_m1[0..ring], &pc1, @sizeOf(PcGemv), N / 4, WARMUP, ITERS);
+        const d_p9_m2 = try runBench(vk, 3, p9_sets_m2[0..ring], &pc2, @sizeOf(PcGemvM2), N / 4, WARMUP, ITERS);
+        std.debug.print(
+            \\[DRAM-streaming, ring={d}]
+            \\  q4_gemv      M=1: gpu={d:6.1} us  ({d:5.1} GB/s)   M=2: gpu={d:6.1} us  ({d:5.1} GB/s)
+            \\  p953_gemv    M=1: gpu={d:6.1} us  ({d:5.1} GB/s, {d:.2}x q4)   M=2: gpu={d:6.1} us  ({d:5.1} GB/s, {d:.2}x q4)
+            \\
+        , .{
+            ring,
+            d_q4_m1.gpu_us, @as(f64, @floatFromInt(q4_total_bytes)) / (d_q4_m1.gpu_us * 1e3),
+            d_q4_m2.gpu_us, @as(f64, @floatFromInt(q4_total_bytes)) / (d_q4_m2.gpu_us * 1e3),
+            d_p9_m1.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (d_p9_m1.gpu_us * 1e3), d_p9_m1.gpu_us / d_q4_m1.gpu_us,
+            d_p9_m2.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (d_p9_m2.gpu_us * 1e3), d_p9_m2.gpu_us / d_q4_m2.gpu_us,
         });
-        for (cands, 0..) |cand, ci| {
-            const gx = (N + cand.rows_per_wg - 1) / cand.rows_per_wg;
-            const bm = try runBench(vk, cand.pipe_m1, s_cand_m1[ci][0..mode.r], &pc_m1, @sizeOf(PcGemv), gx, WARMUP, ITERS);
-            const b_m1: f64 = @floatFromInt(cand.w_bytes + K * 4 + N * 2);
-            std.debug.print("M=1 | {s:<15} | {d:7.2} us | {d:6.2} GB/s | {d:.3} MB | {d:.3}x (bytes {d:.3}x)\n", .{
-                cand.name, bm.gpu_us, (b_m1 / 1e3) / bm.gpu_us, b_m1 / 1e6, bm.gpu_us / q4_m1.gpu_us, b_m1 / bytes_q4_m1,
-            });
-        }
-
-        std.debug.print("M=2 | {s:<15} | {d:7.2} us | {d:6.2} GB/s | {d:.3} MB | 1.000x (bytes 1.000x)\n", .{
-            "q4_gemv_m2", q4_m2.gpu_us, (bytes_q4_m2 / 1e3) / q4_m2.gpu_us, bytes_q4_m2 / 1e6,
-        });
-        for (cands, 0..) |cand, ci| {
-            const gx = (N + cand.rows_per_wg - 1) / cand.rows_per_wg;
-            const bm = try runBench(vk, cand.pipe_m2, s_cand_m2[ci][0..mode.r], &pc_m2, @sizeOf(PcGemvM2), gx, WARMUP, ITERS);
-            const b_m2: f64 = @floatFromInt(cand.w_bytes + 2 * K * 4 + 2 * N * 2);
-            std.debug.print("M=2 | {s:<15} | {d:7.2} us | {d:6.2} GB/s | {d:.3} MB | {d:.3}x (bytes {d:.3}x)\n", .{
-                cand.name, bm.gpu_us, (b_m2 / 1e3) / bm.gpu_us, b_m2 / 1e6, bm.gpu_us / q4_m2.gpu_us, b_m2 / bytes_q4_m2,
-            });
-        }
     }
 }

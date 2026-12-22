@@ -2,15 +2,19 @@
 #include "common.glsl"
 #include "p953_common.glsl"
 
-// Fused M=1 HC up (P953, stream-interleaved row order [j*4 + s]) + hcMix (4 streams -> [hidden]).
-// 2 half-waves x 32 lanes = 2 hidden dims per workgroup.
-// Dispatch: ((hidden + 1) / 2, 1, 1) with 64 threads/group. Requires K % 128 == 0.
+// Fused M=1 B=256 FWHT prologue + HC up (5-bit P953, stream-interleaved [j*4 + s]) + hcMix.
+// Eliminates the separate ts_rot_bf16(B=256) dispatch before hc_up!
+// 2 half-waves x 32 lanes = 2 hidden dims per WG; inside each half-wave, 4 sub-groups of 8 lanes
+// process all 4 streams in parallel (1 uvec4 + 1 uint per lane when K=256).
+// Dispatch: ((hidden + 1) / 2, 1, 1) with 64 threads/group. Requires K % 256 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer LowBuf { vec4 LOW4[]; };
-layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
-layout(set = 0, binding = 2) readonly buffer NormBuf { uint16_t NORMED[]; };
-layout(set = 0, binding = 3) writeonly buffer MixBuf { uint16_t MIXED[]; };
+layout(set = 0, binding = 0) readonly buffer LowBuf   { uint16_t LOW[]; };
+layout(set = 0, binding = 1) readonly buffer WABuf    { uvec4 W_A[]; };
+layout(set = 0, binding = 2) readonly buffer WBBuf    { uint W_B[]; };
+layout(set = 0, binding = 3) readonly buffer NormBuf  { uint16_t NORMED[]; };
+layout(set = 0, binding = 4) readonly buffer SignBuf  { int8_t SIGNS[]; };
+layout(set = 0, binding = 5) writeonly buffer MixBuf  { uint16_t MIXED[]; };
 
 layout(push_constant) uniform PC {
     uint hidden;   // 2048
@@ -18,47 +22,100 @@ layout(push_constant) uniform PC {
     uint k;        // 256
 } pc;
 
+shared float xrot[256];
+shared float st[2][4];
+
+float xor_reduce8(float v) {
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void fwht256_load(uint tid, uint tok_off_elem, uint blk_off) {
+    uint i0 = tid << 2u;
+    float v0 = bf(LOW[tok_off_elem + blk_off + i0 + 0u]) * float(SIGNS[i0 + 0u]);
+    float v1 = bf(LOW[tok_off_elem + blk_off + i0 + 1u]) * float(SIGNS[i0 + 1u]);
+    float v2 = bf(LOW[tok_off_elem + blk_off + i0 + 2u]) * float(SIGNS[i0 + 2u]);
+    float v3 = bf(LOW[tok_off_elem + blk_off + i0 + 3u]) * float(SIGNS[i0 + 3u]);
+    // Stages h = 1, 2 in-register
+    float a0 = v0 + v1, a1 = v0 - v1;
+    float a2 = v2 + v3, a3 = v2 - v3;
+    xrot[i0 + 0u] = a0 + a2;
+    xrot[i0 + 1u] = a1 + a3;
+    xrot[i0 + 2u] = a0 - a2;
+    xrot[i0 + 3u] = a1 - a3;
+    barrier();
+    for (uint h = 4u; h < 256u; h <<= 1u) {
+        uint mask = h - 1u;
+        for (uint p = tid; p < 128u; p += 64u) {
+            uint idx = ((p & ~mask) << 1u) | (p & mask);
+            float a = xrot[idx];
+            float b = xrot[idx + h];
+            xrot[idx] = a + b;
+            xrot[idx + h] = a - b;
+        }
+        barrier();
+    }
+    xrot[i0 + 0u] *= 0.0625;
+    xrot[i0 + 1u] *= 0.0625;
+    xrot[i0 + 2u] *= 0.0625;
+    xrot[i0 + 3u] *= 0.0625;
+    barrier();
+}
+
 void main() {
-    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
-    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
-    uint j = gl_WorkGroupID.x * 2u + hw;
-    if (j >= pc.hidden) return;
+    uint tid   = gl_LocalInvocationID.x;
+    uint hw    = tid >> 5u;
+    uint lane  = tid & 31u;
+    uint s_idx = lane >> 3u;  // 0..3
+    uint lane8 = lane & 7u;   // 0..7 (32 weights/lane x 8 lanes = 256 weights)
+    uint j     = gl_WorkGroupID.x * 2u + hw;
+    bool valid = (j < pc.hidden);
 
-    LaneMap m = lane_map(lane);
-    uint nb = pc.k >> 7u;
-    uint row_stride = nb * 21u;
-    uint r0 = (j * 4u) * row_stride;
-    uint r1 = r0 + row_stride;
-    uint r2 = r1 + row_stride;
-    uint r3 = r2 + row_stride;
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint row_u4  = row_bytes >> 4u;
+    uint row_u32 = row_bytes >> 2u;
+    uint wb_off  = pc.k >> 3u;
+    uint sc_off  = wb_off + (pc.k >> 5u);
+    uint row = valid ? (j * 4u + s_idx) : 0u;
+    uint wa0 = row * row_u4;
+    uint wb0 = row * row_u32 + wb_off;
+    uint sc0 = row * row_u32 + sc_off;
 
-    float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
-    for (uint blk = 0u; blk < nb; ++blk) {
-        vec4 xa = LOW4[(blk << 5u) + lane];
-        uint bo = blk * 21u;
-        vec4 w;
-        float s;
-        P953_DECODE_LANE(W, r0 + bo, m, w, s)
-        t0 = fma(dot(w, xa), s, t0);
-        P953_DECODE_LANE(W, r1 + bo, m, w, s)
-        t1 = fma(dot(w, xa), s, t1);
-        P953_DECODE_LANE(W, r2 + bo, m, w, s)
-        t2 = fma(dot(w, xa), s, t2);
-        P953_DECODE_LANE(W, r3 + bo, m, w, s)
-        t3 = fma(dot(w, xa), s, t3);
+    uint nb256 = pc.k >> 8u;
+    float acc = 0.0;
+
+    for (uint g = 0u; g < nb256; ++g) {
+        fwht256_load(tid, 0u, g << 8u);
+        if (valid) {
+            uint wi = (g << 3u) + lane8;
+            uint xi = lane8 << 5u;
+            vec2 sp = unpackHalf2x16(W_B[sc0 + (g >> 1u)]);
+            float d = ((g & 1u) != 0u) ? sp.y : sp.x;
+            vec4 x0 = vec4(xrot[xi + 0u],  xrot[xi + 1u],  xrot[xi + 2u],  xrot[xi + 3u]);
+            vec4 x1 = vec4(xrot[xi + 4u],  xrot[xi + 5u],  xrot[xi + 6u],  xrot[xi + 7u]);
+            vec4 x2 = vec4(xrot[xi + 8u],  xrot[xi + 9u],  xrot[xi + 10u], xrot[xi + 11u]);
+            vec4 x3 = vec4(xrot[xi + 12u], xrot[xi + 13u], xrot[xi + 14u], xrot[xi + 15u]);
+            vec4 x4 = vec4(xrot[xi + 16u], xrot[xi + 17u], xrot[xi + 18u], xrot[xi + 19u]);
+            vec4 x5 = vec4(xrot[xi + 20u], xrot[xi + 21u], xrot[xi + 22u], xrot[xi + 23u]);
+            vec4 x6 = vec4(xrot[xi + 24u], xrot[xi + 25u], xrot[xi + 26u], xrot[xi + 27u]);
+            vec4 x7 = vec4(xrot[xi + 28u], xrot[xi + 29u], xrot[xi + 30u], xrot[xi + 31u]);
+            acc = fma(dot32_5b(W_A[wa0 + wi], W_B[wb0 + wi], x0, x1, x2, x3, x4, x5, x6, x7), d, acc);
+        }
+        if (nb256 > 1u) barrier();
     }
 
-    t0 = xor_reduce32(t0);
-    t1 = xor_reduce32(t1);
-    t2 = xor_reduce32(t2);
-    t3 = xor_reduce32(t3);
+    acc = xor_reduce8(acc);
+    if (lane8 == 0u) st[hw][s_idx] = acc;
+    barrier();
 
-    if (lane == 0u) {
-        float acc = 0.0;
-        acc += cut(cut(tf_sigmoid(bf(to_bf16(t0)))) * bf(NORMED[j]));
-        acc += cut(cut(tf_sigmoid(bf(to_bf16(t1)))) * bf(NORMED[pc.hidden + j]));
-        acc += cut(cut(tf_sigmoid(bf(to_bf16(t2)))) * bf(NORMED[2u * pc.hidden + j]));
-        acc += cut(cut(tf_sigmoid(bf(to_bf16(t3)))) * bf(NORMED[3u * pc.hidden + j]));
-        MIXED[j] = to_bf16(acc / float(pc.streams));
+    if (valid && lane == 0u) {
+        float mix_s = 0.0;
+        mix_s += cut(cut(tf_sigmoid(bf(to_bf16(st[hw][0])))) * bf(NORMED[j]));
+        mix_s += cut(cut(tf_sigmoid(bf(to_bf16(st[hw][1])))) * bf(NORMED[pc.hidden + j]));
+        mix_s += cut(cut(tf_sigmoid(bf(to_bf16(st[hw][2])))) * bf(NORMED[2u * pc.hidden + j]));
+        mix_s += cut(cut(tf_sigmoid(bf(to_bf16(st[hw][3])))) * bf(NORMED[3u * pc.hidden + j]));
+        MIXED[j] = to_bf16(mix_s / float(pc.streams));
     }
 }
