@@ -225,7 +225,9 @@ final class ConnectServer {
         final String effFinal = reasoningEffort;
         final double dryMultFinal = dryMultiplier;
         final int dryAllowFinal = dryAllowedLength;
-        Pace.Monitor paceMonitor = new Pace.Monitor(app, EngineSetup.paceMode(app), EngineSetup.paceFixedTps(app), null);
+        String effectivePace = EngineSetup.coolMode(app) ? Pace.MODE_COOL : EngineSetup.paceMode(app);
+        boolean readPaceAvail = EngineBridge.caps(model).readPace;
+        Pace.Monitor paceMonitor = new Pace.Monitor(app, effectivePace, EngineSetup.paceFixedTps(app), readPaceAvail, null);
         paceMonitor.start();
         boolean ran;
         try {

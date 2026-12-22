@@ -6,8 +6,8 @@ import org.json.JSONObject;
  * Engine capability snapshot returned by {@code tf_vk_caps} (Section 4.2 of the handoff contract).
  *
  * When the installed engine does not yet export {@code tf_vk_caps}, {@link #DEFAULT} reports
- * {@code vision = false} (hiding image attachment UI per Section 4.1) while keeping standard
- * geometry, KV memory, and window defaults so all window and document flows work cleanly.
+ * {@code vision = false} and {@code readPace = false} while keeping standard geometry, KV memory,
+ * and window defaults so all window and document flows work cleanly.
  */
 final class EngineCaps {
     static final int DEFAULT_IMAGE_MAX_PIXELS = 1_003_520;
@@ -24,6 +24,7 @@ final class EngineCaps {
             DEFAULT_KV_BYTES_PER_TOKEN,
             DEFAULT_VISION_WEIGHT_BYTES,
             false,
+            false,
             false);
 
     final boolean vision;
@@ -33,10 +34,12 @@ final class EngineCaps {
     final int kvBytesPerToken;
     final long visionWeightBytes;
     final boolean stateSave;
+    final boolean readPace;
     final boolean fromEngine;
 
     EngineCaps(boolean vision, int imageMaxPixels, int imageMultiple,
-               int maxCtxLimit, int kvBytesPerToken, long visionWeightBytes, boolean stateSave, boolean fromEngine) {
+               int maxCtxLimit, int kvBytesPerToken, long visionWeightBytes,
+               boolean stateSave, boolean readPace, boolean fromEngine) {
         this.vision = vision;
         this.imageMaxPixels = Math.max(64 * 64, imageMaxPixels);
         this.imageMultiple = Math.max(1, imageMultiple);
@@ -44,6 +47,7 @@ final class EngineCaps {
         this.kvBytesPerToken = Math.max(1024, kvBytesPerToken);
         this.visionWeightBytes = Math.max(0L, visionWeightBytes);
         this.stateSave = stateSave;
+        this.readPace = readPace;
         this.fromEngine = fromEngine;
     }
 
@@ -64,7 +68,8 @@ final class EngineCaps {
             int kvBpt = o.optInt("kv_bytes_per_token", DEFAULT_KV_BYTES_PER_TOKEN);
             long visBytes = o.optLong("vision_weight_bytes", DEFAULT_VISION_WEIGHT_BYTES);
             boolean stateSave = o.optBoolean("state_save", false);
-            return new EngineCaps(vision, maxPx, mult, ctxLim, kvBpt, visBytes, stateSave, true);
+            boolean readPace = o.optBoolean("read_pace", false);
+            return new EngineCaps(vision, maxPx, mult, ctxLim, kvBpt, visBytes, stateSave, readPace, true);
         } catch (Exception e) {
             return DEFAULT;
         }
