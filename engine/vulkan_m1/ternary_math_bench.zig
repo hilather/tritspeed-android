@@ -175,6 +175,8 @@ const ArmConfig = struct {
             self.part1 = val;
         } else if (std.mem.eql(u8, tok, "part2")) {
             self.part2 = val;
+        } else {
+            std.debug.print("WARN: unknown arm token '{s}' (valid: all, roof, arith, coop_f16_arith, coop_s8_arith, base, pr45, armA, armB, p1, p2, coop, part1, part2)\n", .{tok});
         }
     }
 
@@ -199,6 +201,15 @@ const ArmConfig = struct {
             const s = std.mem.span(p);
             if (s.len > 0) {
                 cfg.setToken("all", false);
+                var has_part_tok = false;
+                var scan = std.mem.tokenizeAny(u8, s, ",; ");
+                while (scan.next()) |tok| {
+                    if (std.mem.eql(u8, tok, "part1") or std.mem.eql(u8, tok, "part2")) has_part_tok = true;
+                }
+                if (has_part_tok) {
+                    cfg.part1 = false;
+                    cfg.part2 = false;
+                }
                 cfg.applyList(s, true);
             }
         }
@@ -595,6 +606,7 @@ pub fn main() !void {
             const actual_dram = b_dram.bytes;
             @memset(b_dram.ptr[0..actual_dram], 0x5A);
             const set_r = c.mb_l0_make_set(vk, p_roof, &[_]i32{ b_dram.id, b_sink.id }, 2);
+            if (set_r < 0) return error.VkSetFailed;
             const wg_r: u32 = 256;
             // Warm (4.7 MB prefix)
             const pc_w = PcRoof{ .n_vec4 = @intCast(warm_bytes / 16), .stride = wg_r * 256 };
@@ -619,6 +631,7 @@ pub fn main() !void {
             const p_af32 = createPipe(vk, "mb_arith_f32", &spv_arith_f32, 1, @sizeOf(PcArith), cfg.trace);
             if (p_af32 >= 0) {
                 const s_f32 = c.mb_l0_make_set(vk, p_af32, &[_]i32{b_sink.id}, 1);
+                if (s_f32 < 0) return error.VkSetFailed;
                 const us_f32 = try benchDispatch(vk, p_af32, &[_]i32{s_f32}, &pc_a, @sizeOf(PcArith), wg_a, 1, warmup_lg, iters_lg);
                 std.debug.print("  arith_fp32     (vec4 fma):      {d:7.1} us  -> {d:6.3} TFLOPS\n", .{ us_f32, ops_per_dispatch_vec / (us_f32 * 1e-6) / 1e12 });
             }
@@ -626,6 +639,7 @@ pub fn main() !void {
             const p_af16 = if (caps.has_f16 != 0) createPipe(vk, "mb_arith_f16", &spv_arith_f16, 1, @sizeOf(PcArith), cfg.trace) else -1;
             if (p_af16 >= 0) {
                 const s_f16 = c.mb_l0_make_set(vk, p_af16, &[_]i32{b_sink.id}, 1);
+                if (s_f16 < 0) return error.VkSetFailed;
                 const us_f16 = try benchDispatch(vk, p_af16, &[_]i32{s_f16}, &pc_a, @sizeOf(PcArith), wg_a, 1, warmup_lg, iters_lg);
                 std.debug.print("  arith_fp16     (f16vec2 fma):   {d:7.1} us  -> {d:6.3} TFLOPS\n", .{ us_f16, ops_per_dispatch_vec / (us_f16 * 1e-6) / 1e12 });
             } else std.debug.print("  arith_fp16     : UNSUPPORTED on this GPU\n", .{});
@@ -633,6 +647,7 @@ pub fn main() !void {
             const p_aidot = if (caps.has_idot != 0) createPipe(vk, "mb_arith_idot", &spv_arith_idot, 1, @sizeOf(PcArith), cfg.trace) else -1;
             if (p_aidot >= 0) {
                 const s_id = c.mb_l0_make_set(vk, p_aidot, &[_]i32{b_sink.id}, 1);
+                if (s_id < 0) return error.VkSetFailed;
                 const us_id = try benchDispatch(vk, p_aidot, &[_]i32{s_id}, &pc_a, @sizeOf(PcArith), wg_a, 1, warmup_lg, iters_lg);
                 std.debug.print("  arith_idot     (dotPacked4x8):  {d:7.1} us  -> {d:6.3} TOPS\n", .{ us_id, ops_per_dispatch_vec / (us_id * 1e-6) / 1e12 });
             } else std.debug.print("  arith_idot     : UNSUPPORTED on this GPU\n", .{});
@@ -649,6 +664,7 @@ pub fn main() !void {
                 // 2 independent accumulators x 2 (FMA) x 64 x 32 x 16 x iters
                 const ops_c: f64 = @as(f64, @floatFromInt(wg_a)) * 2.0 * 2.0 * 64.0 * 32.0 * 16.0 * @as(f64, @floatFromInt(pc_c.iters));
                 const s_cf = c.mb_l0_make_set(vk, p_acoop_f16, &[_]i32{b_sink.id}, 1);
+                if (s_cf < 0) return error.VkSetFailed;
                 const us_cf = try benchDispatch(vk, p_acoop_f16, &[_]i32{s_cf}, &pc_c, @sizeOf(PcArith), wg_a, 1, warmup_lg, iters_lg);
                 std.debug.print("  arith_coop_f16 (64x32x16):      {d:7.1} us  -> {d:6.3} TFLOPS\n", .{ us_cf, ops_c / (us_cf * 1e-6) / 1e12 });
             } else std.debug.print("  arith_coop_f16 : UNSUPPORTED on this GPU\n", .{});
@@ -663,6 +679,7 @@ pub fn main() !void {
                 // 2 independent accumulators x 2 (MAC) x 64 x 32 x 32 x iters
                 const ops_c: f64 = @as(f64, @floatFromInt(wg_a)) * 2.0 * 2.0 * 64.0 * 32.0 * 32.0 * @as(f64, @floatFromInt(pc_c.iters));
                 const s_cs = c.mb_l0_make_set(vk, p_acoop_s8, &[_]i32{b_sink.id}, 1);
+                if (s_cs < 0) return error.VkSetFailed;
                 const us_cs = try benchDispatch(vk, p_acoop_s8, &[_]i32{s_cs}, &pc_c, @sizeOf(PcArith), wg_a, 1, warmup_lg, iters_lg);
                 std.debug.print("  arith_coop_s8  (64x32x32):      {d:7.1} us  -> {d:6.3} TOPS\n", .{ us_cs, ops_c / (us_cs * 1e-6) / 1e12 });
             } else std.debug.print("  arith_coop_s8  : UNSUPPORTED on this GPU\n", .{});

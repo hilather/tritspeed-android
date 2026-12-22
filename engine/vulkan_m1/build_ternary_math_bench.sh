@@ -44,7 +44,7 @@ compile_coop_shader() {
   shift 2
   "$_glslc" --target-env=vulkan1.3 -O0 "$@" -o "$_out_spv"
   if command -v spirv-opt >/dev/null 2>&1; then
-    spirv-opt --inline-entry-points-exhaustive --eliminate-dead-functions "$_out_spv" -o "${_out_spv}.tmp"
+    spirv-opt --merge-return --inline-entry-points-exhaustive --eliminate-dead-functions "$_out_spv" -o "${_out_spv}.tmp"
     mv "${_out_spv}.tmp" "$_out_spv"
   fi
   if command -v spirv-dis >/dev/null 2>&1; then

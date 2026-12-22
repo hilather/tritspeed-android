@@ -47,6 +47,8 @@ typedef struct {
     VkFence fence;
     VkQueryPool qpool;
     float ts_period;
+    uint32_t ts_valid_bits;
+    uint64_t ts_mask;
     VkDescriptorPool desc_pool;
     MbPipe pipes[MB_MAX_PIPES];
     uint32_t pipe_count;
@@ -148,6 +150,20 @@ void *mb_l0_open(MbCaps *caps_out) {
     if (ndev > 16) ndev = 16;
     CHECK(vkEnumeratePhysicalDevices(c->instance, &ndev, devs));
     c->phys = devs[0];
+    const char *dev_idx_env = getenv("MB_DEV_IDX");
+    if (dev_idx_env && dev_idx_env[0]) {
+        uint32_t want = (uint32_t)strtoul(dev_idx_env, NULL, 10);
+        if (want < ndev) c->phys = devs[want];
+    } else if (ndev > 1) {
+        for (uint32_t i = 0; i < ndev; ++i) {
+            VkPhysicalDeviceProperties dp;
+            vkGetPhysicalDeviceProperties(devs[i], &dp);
+            if (dp.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+                c->phys = devs[i];
+                break;
+            }
+        }
+    }
 
     const int has_idot_ext = has_ext(c->phys, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
     const int has_coop_ext = has_ext(c->phys, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
@@ -288,6 +304,8 @@ void *mb_l0_open(MbCaps *caps_out) {
         if (qprops[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { c->family = i; break; }
     }
     if (c->family == nq) goto fail;
+    c->ts_valid_bits = qprops[c->family].timestampValidBits;
+    c->ts_mask = (c->ts_valid_bits >= 64u) ? ~0ull : (c->ts_valid_bits > 0u ? ((1ull << c->ts_valid_bits) - 1ull) : 0ull);
 
     const char *exts[8];
     uint32_t ext_n = 0;
@@ -375,12 +393,14 @@ void *mb_l0_open(MbCaps *caps_out) {
     CHECK(vkAllocateCommandBuffers(c->device, &cbai, &c->cmd));
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     CHECK(vkCreateFence(c->device, &fci, NULL, &c->fence));
-    VkQueryPoolCreateInfo qpci = {
-        .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
-        .queryType = VK_QUERY_TYPE_TIMESTAMP,
-        .queryCount = 64,
-    };
-    CHECK(vkCreateQueryPool(c->device, &qpci, NULL, &c->qpool));
+    if (c->ts_valid_bits > 0u) {
+        VkQueryPoolCreateInfo qpci = {
+            .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+            .queryType = VK_QUERY_TYPE_TIMESTAMP,
+            .queryCount = 64,
+        };
+        CHECK(vkCreateQueryPool(c->device, &qpci, NULL, &c->qpool));
+    }
 
     if (caps_out) *caps_out = caps;
     return c;
@@ -392,8 +412,9 @@ fail:
 
 int32_t mb_l0_create_pipe(void *opaque, const uint32_t *words, size_t byte_len, uint32_t binding_count, uint32_t pc_bytes) {
     MbCtx *c = (MbCtx *)opaque;
-    if (!c || c->pipe_count >= MB_MAX_PIPES || !words || byte_len == 0) return -1;
+    if (!c || c->pipe_count >= MB_MAX_PIPES || !words || byte_len == 0 || binding_count > 16u) return -1;
     uint32_t idx = c->pipe_count;
+    memset(&c->pipes[idx], 0, sizeof(c->pipes[idx]));
 
     VkDescriptorSetLayoutBinding b[16];
     for (uint32_t j = 0; j < binding_count; ++j) {
@@ -419,7 +440,11 @@ int32_t mb_l0_create_pipe(void *opaque, const uint32_t *words, size_t byte_len, 
         .pushConstantRangeCount = pc_bytes ? 1 : 0,
         .pPushConstantRanges = pc_bytes ? &pcr : NULL,
     };
-    if (vkCreatePipelineLayout(c->device, &plci, NULL, &c->pipes[idx].pl) != VK_SUCCESS) return -1;
+    if (vkCreatePipelineLayout(c->device, &plci, NULL, &c->pipes[idx].pl) != VK_SUCCESS) {
+        vkDestroyDescriptorSetLayout(c->device, c->pipes[idx].dsl, NULL);
+        memset(&c->pipes[idx], 0, sizeof(c->pipes[idx]));
+        return -1;
+    }
 
     VkShaderModuleCreateInfo smci = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
@@ -427,7 +452,12 @@ int32_t mb_l0_create_pipe(void *opaque, const uint32_t *words, size_t byte_len, 
         .pCode = words,
     };
     VkShaderModule mod = VK_NULL_HANDLE;
-    if (vkCreateShaderModule(c->device, &smci, NULL, &mod) != VK_SUCCESS) return -1;
+    if (vkCreateShaderModule(c->device, &smci, NULL, &mod) != VK_SUCCESS) {
+        vkDestroyPipelineLayout(c->device, c->pipes[idx].pl, NULL);
+        vkDestroyDescriptorSetLayout(c->device, c->pipes[idx].dsl, NULL);
+        memset(&c->pipes[idx], 0, sizeof(c->pipes[idx]));
+        return -1;
+    }
 
     VkComputePipelineCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
@@ -442,6 +472,8 @@ int32_t mb_l0_create_pipe(void *opaque, const uint32_t *words, size_t byte_len, 
     VkResult r = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &cpci, NULL, &c->pipes[idx].pipe);
     vkDestroyShaderModule(c->device, mod, NULL);
     if (r != VK_SUCCESS) {
+        fprintf(stderr, "MB_L0_PIPE_ERR bytes=%zu bindings=%u pc=%u res=%d\n", byte_len, binding_count, pc_bytes, (int)r);
+        fflush(stderr);
         vkDestroyPipelineLayout(c->device, c->pipes[idx].pl, NULL);
         vkDestroyDescriptorSetLayout(c->device, c->pipes[idx].dsl, NULL);
         memset(&c->pipes[idx], 0, sizeof(c->pipes[idx]));
@@ -548,7 +580,10 @@ int32_t mb_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
 
 int32_t mb_l0_make_set(void *opaque, int32_t pipe_id, const int32_t *buf_ids, uint32_t count) {
     MbCtx *c = (MbCtx *)opaque;
-    if (!c || pipe_id < 0 || (uint32_t)pipe_id >= c->pipe_count || c->set_count >= MB_MAX_SETS) return -1;
+    if (!c || pipe_id < 0 || (uint32_t)pipe_id >= c->pipe_count || c->set_count >= MB_MAX_SETS || count > 16u || !buf_ids) return -1;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (buf_ids[i] < 0 || (uint32_t)buf_ids[i] >= c->buf_count) return -1;
+    }
     VkDescriptorSetAllocateInfo dsai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = c->desc_pool,
@@ -668,7 +703,8 @@ int mb_l0_ts_read(void *opaque, uint32_t count, double *out_ms) {
     }
     uint64_t t0 = vals[0];
     for (uint32_t i = 0; i < count; ++i) {
-        out_ms[i] = (double)(vals[i] - t0) * (double)c->ts_period * 1e-6;
+        uint64_t dt = (vals[i] - t0) & c->ts_mask;
+        out_ms[i] = (double)dt * (double)c->ts_period * 1e-6;
     }
     return 0;
 }

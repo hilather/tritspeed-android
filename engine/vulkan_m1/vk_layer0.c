@@ -132,6 +132,8 @@ typedef struct {
     VkQueryPool kprof_pool;
     uint32_t kprof_cap;
     uint32_t kprof_count;
+    uint32_t ts_valid_bits;
+    uint64_t ts_mask;
     uint32_t *kprof_pipes;
     uint64_t *kprof_raw;
     double kprof_ns[MAX_PIPES];
@@ -261,6 +263,8 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         if (qprops[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { c->family = i; break; }
     }
     if (c->family == nq) goto fail;
+    c->ts_valid_bits = qprops[c->family].timestampValidBits;
+    c->ts_mask = (c->ts_valid_bits >= 64u) ? ~0ull : (c->ts_valid_bits > 0u ? ((1ull << c->ts_valid_bits) - 1ull) : 0ull);
 
     VkPhysicalDeviceVulkan12Features en12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
@@ -606,7 +610,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     vkCreateQueryPool(c->device, &qpci, NULL, &c->qpool);
 
     const char *kpe = getenv("TF_VK_KERNEL_PROF");
-    if (kpe && kpe[0] != '\0' && kpe[0] != '0') {
+    if (kpe && kpe[0] != '\0' && kpe[0] != '0' && c->ts_valid_bits > 0u) {
         const uint32_t cap = 4096;
         VkQueryPoolCreateInfo kqpci = {
             .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
@@ -1044,7 +1048,8 @@ static void l0_kprof_harvest(VkCtx *c) {
         if (p < MAX_PIPES) {
             uint64_t t0 = c->kprof_raw[i * 2];
             uint64_t t1 = c->kprof_raw[i * 2 + 1];
-            if (t1 >= t0) c->kprof_ns[p] += (double)(t1 - t0) * period;
+            uint64_t dt = (t1 - t0) & c->ts_mask;
+            c->kprof_ns[p] += (double)dt * period;
             c->kprof_calls[p]++;
         }
     }

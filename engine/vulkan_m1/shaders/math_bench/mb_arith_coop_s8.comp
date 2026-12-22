@@ -39,7 +39,7 @@ void main() {
     coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c0 =
         coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(0);
     coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c1 =
-        coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(0);
+        coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(1);
 
     for (uint i = 0u; i < pc.iters; ++i) {
         c0 = coopMatMulAdd(mA, mB, c0);
