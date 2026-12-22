@@ -64,7 +64,7 @@ public final class ModelCatalogTest {
 
         // Per-model engine settings defaults matching engine contract
         check(twin.hereticEdit && twin.recommendedCacheMb == 0, "twinplane: Heretic on, default auto cache");
-        check(!one.hereticEdit && one.recommendedCacheMb == 5300, "oneplane: Heretic off, ~5300 MB cache");
+        check(!one.hereticEdit && one.recommendedCacheMb == 5000, "oneplane: Heretic off, ~5000 MB cache");
         check(!twin.folder.equals(one.folder), "distinct folders per model");
 
         // Caps gating: one-plane hidden by default, shown when engine advertises one_plane_pack or dropped_experts
