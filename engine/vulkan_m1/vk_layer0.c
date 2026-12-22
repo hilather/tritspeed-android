@@ -1,4 +1,5 @@
 #include "vk_layer0.h"
+#include "vk_alloc_plan.h"
 #include "vk_pipe_cache.h"
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -71,8 +72,9 @@ static void *l0_pipe_worker(void *arg) {
 #define MAX_BUFS 4096
 #define MAX_SETS 8192
 #define MAX_PIPES 128
-#define MAX_SLABS 64
-#define SLAB_BYTES (256ull * 1024ull * 1024ull)
+#define MAX_SLABS TF_VK_MAX_SLABS
+#define SLAB_BYTES TF_VK_DEFAULT_SLAB_BYTES
+#define DEDICATED_MIN_BYTES TF_VK_DEFAULT_DEDICATED_MIN
 
 typedef struct {
     VkDeviceMemory memory;
@@ -84,9 +86,11 @@ typedef struct {
 
 typedef struct {
     VkBuffer buffer;
-    VkDeviceMemory memory; // non-null only for dedicated (> SLAB_BYTES) allocations
+    VkDeviceMemory memory; // non-null only for dedicated allocations
     void *mapped;
-    VkDeviceSize size;
+    VkDeviceSize size;       // requested buffer size
+    VkDeviceSize alloc_size; // Vulkan mr.size
+    int32_t slab_idx;        // >= 0 slab index, or -1 if dedicated
 } VkBuf;
 
 typedef struct {
@@ -117,6 +121,8 @@ typedef struct {
     uint32_t pipe_count;
     VkSlab slabs[MAX_SLABS];
     uint32_t slab_count;
+    VkDeviceSize slab_bytes;
+    VkDeviceSize dedicated_min;
     VkBuf bufs[MAX_BUFS];
     uint32_t buf_count;
     VkDescriptorSet sets[MAX_SETS];
@@ -180,6 +186,8 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     if (!pipes || pipe_count == 0 || pipe_count > MAX_PIPES) return NULL;
     VkCtx *c = (VkCtx *)calloc(1, sizeof(VkCtx));
     if (!c) return NULL;
+    c->slab_bytes = tf_vk_alloc_parse_mb(getenv("TF_VK_SLAB_MB"), SLAB_BYTES, 4, 512);
+    c->dedicated_min = tf_vk_alloc_parse_mb(getenv("TF_VK_DEDICATED_MB"), DEDICATED_MIN_BYTES, 1, 512);
 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -615,18 +623,24 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         }
     }
     if (idx == UINT32_MAX) { drop_buf(c, &b); return -1; }
-    if (mr.size < SLAB_BYTES) {
-        VkDeviceSize align = mr.alignment < 256 ? 256 : mr.alignment;
-        int32_t sidx = -1;
-        for (uint32_t s = 0; s < c->slab_count; ++s) {
-            if (c->slabs[s].mem_type != idx) continue;
-            VkDeviceSize off = (c->slabs[s].used + align - 1) & ~(align - 1);
-            if (off + mr.size <= c->slabs[s].size) { sidx = (int32_t)s; break; }
-        }
-        if (sidx < 0) {
-            if (c->slab_count >= MAX_SLABS) { drop_buf(c, &b); return -1; }
+    uint64_t slab_used[MAX_SLABS];
+    uint64_t slab_size[MAX_SLABS];
+    uint32_t slab_mtype[MAX_SLABS];
+    for (uint32_t s = 0; s < c->slab_count; ++s) {
+        slab_used[s] = c->slabs[s].used;
+        slab_size[s] = c->slabs[s].size;
+        slab_mtype[s] = c->slabs[s].mem_type;
+    }
+    int32_t sidx = -1;
+    uint64_t off = 0;
+    int route = tf_vk_alloc_route(
+        slab_used, slab_size, slab_mtype, c->slab_count, MAX_SLABS,
+        c->slab_bytes, c->dedicated_min, idx, mr.size, mr.alignment,
+        &sidx, &off);
+    if (route == TF_VK_ALLOC_EXISTING_SLAB || route == TF_VK_ALLOC_NEW_SLAB) {
+        if (route == TF_VK_ALLOC_NEW_SLAB) {
             VkSlab sl = {0};
-            sl.size = SLAB_BYTES;
+            sl.size = c->slab_bytes;
             sl.mem_type = idx;
             VkMemoryAllocateInfo mai = {
                 .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -641,12 +655,13 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
             }
             sidx = (int32_t)c->slab_count++;
             c->slabs[sidx] = sl;
+            off = 0;
         }
         VkSlab *sl = &c->slabs[sidx];
-        VkDeviceSize off = (sl->used + align - 1) & ~(align - 1);
         if (vkBindBufferMemory(c->device, b.buffer, sl->memory, off) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
         b.mapped = sl->mapped + off;
         b.memory = VK_NULL_HANDLE;
+        b.slab_idx = sidx;
         sl->used = off + mr.size;
     } else {
         VkMemoryAllocateInfo mai = {
@@ -657,12 +672,85 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         if (vkAllocateMemory(c->device, &mai, NULL, &b.memory) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
         if (vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
         if (vkMapMemory(c->device, b.memory, 0, bytes, 0, &b.mapped) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
+        b.slab_idx = -1;
     }
     b.size = bytes;
+    b.alloc_size = mr.size;
     int32_t id = (int32_t)c->buf_count++;
     c->bufs[id] = b;
     if (out_mapped) *out_mapped = b.mapped;
     return id;
+}
+
+void tf_vk_l0_audit_allocs(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return;
+    const double mib = 1024.0 * 1024.0;
+    uint64_t slab_alloc_total = 0;
+    uint64_t slab_used_total = 0;
+    for (uint32_t s = 0; s < c->slab_count; ++s) {
+        slab_alloc_total += c->slabs[s].size;
+        slab_used_total += c->slabs[s].used;
+    }
+    uint64_t slab_slack_total = slab_alloc_total - slab_used_total;
+
+    uint32_t ded_count = 0;
+    uint64_t ded_bytes = 0;
+    TfVkAllocRec top20[20];
+    uint32_t n_top = 0;
+    for (uint32_t i = 0; i < c->buf_count; ++i) {
+        TfVkAllocRec rec = {
+            .buf_id = (int32_t)i,
+            .req_bytes = c->bufs[i].size,
+            .alloc_bytes = c->bufs[i].alloc_size,
+            .slab_idx = c->bufs[i].slab_idx,
+        };
+        tf_vk_alloc_top_k_push(&rec, top20, &n_top, 20);
+        if (c->bufs[i].slab_idx < 0) {
+            ded_count++;
+            ded_bytes += c->bufs[i].alloc_size;
+        }
+    }
+    uint64_t total_alloc = slab_alloc_total + ded_bytes;
+
+    fprintf(stderr,
+            "VK_ALLOC_AUDIT slabs=%u slab_mb=%.1f dedicated_min_mb=%.1f "
+            "slab_alloc=%llu (%.2f MiB) slab_used=%llu (%.2f MiB) slab_slack=%llu (%.2f MiB) "
+            "dedicated_count=%u dedicated_bytes=%llu (%.2f MiB) "
+            "total_alloc=%llu (%.2f MiB) bufs=%u\n",
+            c->slab_count, (double)c->slab_bytes / mib, (double)c->dedicated_min / mib,
+            (unsigned long long)slab_alloc_total, (double)slab_alloc_total / mib,
+            (unsigned long long)slab_used_total, (double)slab_used_total / mib,
+            (unsigned long long)slab_slack_total, (double)slab_slack_total / mib,
+            ded_count, (unsigned long long)ded_bytes, (double)ded_bytes / mib,
+            (unsigned long long)total_alloc, (double)total_alloc / mib,
+            c->buf_count);
+    for (uint32_t s = 0; s < c->slab_count; ++s) {
+        uint64_t slack = c->slabs[s].size - c->slabs[s].used;
+        fprintf(stderr,
+                "VK_ALLOC_AUDIT slab[%u] used=%llu (%.2f MiB) size=%llu (%.2f MiB) slack=%llu (%.2f MiB) mem_type=%u\n",
+                s,
+                (unsigned long long)c->slabs[s].used, (double)c->slabs[s].used / mib,
+                (unsigned long long)c->slabs[s].size, (double)c->slabs[s].size / mib,
+                (unsigned long long)slack, (double)slack / mib,
+                c->slabs[s].mem_type);
+    }
+    for (uint32_t i = 0; i < n_top; ++i) {
+        if (top20[i].slab_idx < 0) {
+            fprintf(stderr,
+                    "VK_ALLOC_AUDIT top20[%u] buf_id=%d req=%llu (%.2f MiB) alloc=%llu (%.2f MiB) where=dedicated\n",
+                    i, top20[i].buf_id,
+                    (unsigned long long)top20[i].req_bytes, (double)top20[i].req_bytes / mib,
+                    (unsigned long long)top20[i].alloc_bytes, (double)top20[i].alloc_bytes / mib);
+        } else {
+            fprintf(stderr,
+                    "VK_ALLOC_AUDIT top20[%u] buf_id=%d req=%llu (%.2f MiB) alloc=%llu (%.2f MiB) where=slab[%d]\n",
+                    i, top20[i].buf_id,
+                    (unsigned long long)top20[i].req_bytes, (double)top20[i].req_bytes / mib,
+                    (unsigned long long)top20[i].alloc_bytes, (double)top20[i].alloc_bytes / mib,
+                    top20[i].slab_idx);
+        }
+    }
 }
 
 int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,

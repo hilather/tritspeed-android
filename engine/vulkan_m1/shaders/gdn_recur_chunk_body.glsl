@@ -7,7 +7,7 @@ layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };        // [n_tok * x_stride]
 layout(set = 0, binding = 1) readonly buffer FrontBuf { float FRONT[]; };  // [n_tok * ch]
-layout(set = 0, binding = 2) buffer StateBuf { float STATE[]; };           // [2 * values * 128 * 128]
+layout(set = 0, binding = 2) buffer StateBuf { float STATE[]; };           // [values * 128 * 128]
 layout(set = 0, binding = 3) readonly buffer AlogBuf { float ALOG[]; };    // [values]
 layout(set = 0, binding = 4) readonly buffer DtBuf { float DT[]; };        // [values]
 layout(set = 0, binding = 5) readonly buffer NormBuf { float NORM[]; };    // [128]
@@ -19,7 +19,7 @@ layout(push_constant) uniform PC {
     uint gate_sigmoid;  // bit 0: 1 = sigmoid, 0 = silu
     uint norm_mid_bf16; // 1 = true
     float eps;
-    uint cur_bank;      // 0 or 1 (starting bank)
+    uint cur_bank;      // unused (single-bank STATE); kept for push-constant layout compatibility
     uint x_stride;      // element stride between tokens in X (PW_STRIDE)
     uint n_tok;         // even, >= 2
     uint tok_off;       // starting token offset in X, FRONT, OUT
@@ -61,14 +61,7 @@ void main() {
     }
     float norm_d = NORM[d];
 
-    uint bank_elems = pc.values * 128u * 128u;
-    uint work_base = pc.cur_bank * bank_elems + head * 128u * 128u;
-
-    uint n_units = pc.n_tok >> 1u;
-    uint last_bank = pc.cur_bank ^ ((n_units - 1u) & 1u);
-    uint alt_bank = 1u - last_bank;
-    uint last_base = last_bank * bank_elems + head * 128u * 128u;
-    uint alt_base = alt_bank * bank_elems + head * 128u * 128u;
+    uint work_base = head * 128u * 128u;
 
     uint k_head_off = pc.keys * 128u + kh * 128u;
     uint q_head_off = kh * 128u;
@@ -381,8 +374,7 @@ void main() {
                     for (uint j = 0u; j + 1u < B; ++j) {
                         s_prev = fma(sh_tmp[kb + j], sh_mat[j * 128u + d], s_prev);
                     }
-                    STATE[last_base + off] = s_prev;
-                    STATE[alt_base + off] = fma(s_prev, dec_last, sh_tmp[kb + (B - 1u)] * sh_mat[(B - 1u) * 128u + d]);
+                    STATE[work_base + off] = fma(s_prev, dec_last, sh_tmp[kb + (B - 1u)] * sh_mat[(B - 1u) * 128u + d]);
                 }
             }
             barrier();
