@@ -44,6 +44,7 @@ final class StateStore {
     private static final long DELTANET_BASE_BYTES = 140L * 1024L * 1024L;
 
     private static final Pattern ID_PATTERN = Pattern.compile("[0-9]{1,19}");
+    private static final Pattern KEY_SEG_PATTERN = Pattern.compile("[A-Za-z0-9._-]{1,64}");
     private static final Object IO_LOCK = new Object();
 
     static final class Meta {
@@ -52,13 +53,22 @@ final class StateStore {
         final int maxCtx;
         final int promptTokens;
         final long savedAt;
+        final String modelId;
+        final String packHash;
 
         Meta(String modelPack, String engineBuild, int maxCtx, int promptTokens, long savedAt) {
+            this(modelPack, engineBuild, maxCtx, promptTokens, savedAt, "", "");
+        }
+
+        Meta(String modelPack, String engineBuild, int maxCtx, int promptTokens, long savedAt,
+             String modelId, String packHash) {
             this.modelPack = modelPack == null ? "" : modelPack;
             this.engineBuild = engineBuild == null ? "" : engineBuild;
             this.maxCtx = maxCtx;
             this.promptTokens = Math.max(0, promptTokens);
             this.savedAt = savedAt;
+            this.modelId = modelId == null ? "" : modelId;
+            this.packHash = packHash == null ? "" : packHash;
         }
 
         boolean matches(String expectedModelPack, String expectedEngineBuild, int expectedMaxCtx) {
@@ -69,15 +79,25 @@ final class StateStore {
                     && maxCtx == expectedMaxCtx;
         }
 
+        boolean matchesModelKey(String expectedModelId, String expectedPackHash) {
+            if (expectedModelId == null || expectedModelId.isEmpty()
+                    || expectedPackHash == null || expectedPackHash.isEmpty()) {
+                return false;
+            }
+            return expectedModelId.equals(modelId) && expectedPackHash.equals(packHash);
+        }
+
         String toJsonString() {
             try {
-                return new JSONObject()
+                JSONObject o = new JSONObject()
                         .put("modelPack", modelPack)
                         .put("engineBuild", engineBuild)
                         .put("maxCtx", maxCtx)
                         .put("promptTokens", promptTokens)
-                        .put("savedAt", savedAt)
-                        .toString();
+                        .put("savedAt", savedAt);
+                if (!modelId.isEmpty()) o.put("modelId", modelId);
+                if (!packHash.isEmpty()) o.put("packHash", packHash);
+                return o.toString();
             } catch (Exception e) {
                 return "{}";
             }
@@ -92,8 +112,10 @@ final class StateStore {
                 int ctx = o.optInt("maxCtx", 0);
                 int pt = o.optInt("promptTokens", 0);
                 long at = o.optLong("savedAt", 0L);
+                String mid = o.optString("modelId", "");
+                String ph = o.optString("packHash", "");
                 if (mp.isEmpty() || eb.isEmpty() || ctx <= 0) return null;
-                return new Meta(mp, eb, ctx, pt, at);
+                return new Meta(mp, eb, ctx, pt, at, mid, ph);
             } catch (Exception e) {
                 return null;
             }
@@ -102,6 +124,46 @@ final class StateStore {
 
     static boolean validId(String chatId) {
         return chatId != null && ID_PATTERN.matcher(chatId).matches();
+    }
+
+    /**
+     * Builds the on-disk filename stem for a chat's reading state:
+     * {@code <chatId>__<modelId>__<packHash>} when model-keyed (keeping each model's saved readings
+     * separate across switches), or legacy {@code <chatId>} when modelId/packHash are omitted.
+     */
+    static String stateStem(String chatId, String modelId, String packHash) {
+        if (!validId(chatId)) return null;
+        if (modelId == null || modelId.isEmpty() || packHash == null || packHash.isEmpty()) {
+            return chatId;
+        }
+        if (modelId.contains("__") || packHash.contains("__")
+                || !KEY_SEG_PATTERN.matcher(modelId).matches()
+                || !KEY_SEG_PATTERN.matcher(packHash).matches()) {
+            return null;
+        }
+        return chatId + "__" + modelId + "__" + packHash;
+    }
+
+    static boolean validStem(String stem) {
+        if (stem == null || stem.isEmpty()) return false;
+        if (validId(stem)) return true;
+        String[] parts = stem.split("__", -1);
+        return parts.length == 3
+                && validId(parts[0])
+                && KEY_SEG_PATTERN.matcher(parts[1]).matches()
+                && KEY_SEG_PATTERN.matcher(parts[2]).matches();
+    }
+
+    static String chatIdFromStem(String stem) {
+        if (!validStem(stem)) return null;
+        int sep = stem.indexOf("__");
+        return sep >= 0 ? stem.substring(0, sep) : stem;
+    }
+
+    static String modelIdFromStem(String stem) {
+        if (stem == null) return "";
+        String[] parts = stem.split("__", -1);
+        return (parts.length == 3 && validStem(stem)) ? parts[1] : "";
     }
 
     static int normalizeCapMb(int mb) {
@@ -125,25 +187,44 @@ final class StateStore {
 
     /** Returns the state file path without creating the directory on read/check. */
     static File stateFile(File filesDir, String chatId) {
-        if (filesDir == null || !validId(chatId)) return null;
-        return new File(statesDirPath(filesDir), chatId + EXT);
+        return stateFile(filesDir, chatId, null, null);
+    }
+
+    static File stateFile(File filesDir, String chatId, String modelId, String packHash) {
+        String stem = stateStem(chatId, modelId, packHash);
+        if (filesDir == null || stem == null) return null;
+        return new File(statesDirPath(filesDir), stem + EXT);
     }
 
     /** Returns the sidecar metadata file path without creating the directory. */
     static File metaFile(File filesDir, String chatId) {
-        if (filesDir == null || !validId(chatId)) return null;
-        return new File(statesDirPath(filesDir), chatId + META_EXT);
+        return metaFile(filesDir, chatId, null, null);
+    }
+
+    static File metaFile(File filesDir, String chatId, String modelId, String packHash) {
+        String stem = stateStem(chatId, modelId, packHash);
+        if (filesDir == null || stem == null) return null;
+        return new File(statesDirPath(filesDir), stem + META_EXT);
     }
 
     /** Returns the temp file path, creating {@code files/states/} so native writers can open it. */
     static File tempFile(File filesDir, String chatId) {
-        if (filesDir == null || !validId(chatId)) return null;
-        return new File(ensureStatesDir(filesDir), chatId + TMP_EXT);
+        return tempFile(filesDir, chatId, null, null);
+    }
+
+    static File tempFile(File filesDir, String chatId, String modelId, String packHash) {
+        String stem = stateStem(chatId, modelId, packHash);
+        if (filesDir == null || stem == null) return null;
+        return new File(ensureStatesDir(filesDir), stem + TMP_EXT);
     }
 
     static boolean hasState(File filesDir, String chatId) {
+        return hasState(filesDir, chatId, null, null);
+    }
+
+    static boolean hasState(File filesDir, String chatId, String modelId, String packHash) {
         synchronized (IO_LOCK) {
-            File f = stateFile(filesDir, chatId);
+            File f = stateFile(filesDir, chatId, modelId, packHash);
             return f != null && f.isFile() && f.length() > 0L;
         }
     }
@@ -161,17 +242,29 @@ final class StateStore {
                 if (!f.isFile() || f.length() <= 0L) continue;
                 String name = f.getName();
                 if (!name.endsWith(EXT)) continue;
-                String id = name.substring(0, name.length() - EXT.length());
-                if (validId(id)) out.add(id);
+                String stem = name.substring(0, name.length() - EXT.length());
+                String cid = chatIdFromStem(stem);
+                if (cid != null) out.add(cid);
             }
         }
         return out;
     }
 
     static Meta readMeta(File filesDir, String chatId) {
+        return readMeta(filesDir, chatId, null, null);
+    }
+
+    static Meta readMeta(File filesDir, String chatId, String modelId, String packHash) {
+        String stem = stateStem(chatId, modelId, packHash);
+        if (filesDir == null || stem == null) return null;
+        return readMetaByStem(filesDir, stem);
+    }
+
+    private static Meta readMetaByStem(File filesDir, String stem) {
         synchronized (IO_LOCK) {
-            File mf = metaFile(filesDir, chatId);
-            if (mf == null || !mf.isFile()) return null;
+            if (filesDir == null || !validStem(stem)) return null;
+            File mf = new File(statesDirPath(filesDir), stem + META_EXT);
+            if (!mf.isFile()) return null;
             try {
                 byte[] bytes = Files.readAllBytes(mf.toPath());
                 return Meta.fromJsonString(new String(bytes, StandardCharsets.UTF_8));
@@ -189,21 +282,68 @@ final class StateStore {
     static boolean verifyOrDeleteMismatch(File filesDir, String chatId,
                                           String expectedModelPack, String expectedEngineBuild,
                                           int expectedMaxCtx) {
+        return verifyOrDeleteMismatch(filesDir, chatId, expectedModelPack, expectedEngineBuild,
+                expectedMaxCtx, null, null);
+    }
+
+    /**
+     * Checks that the model-keyed saved state file for {@code (chatId, expectedModelId, expectedPackHash)}
+     * matches the active model pack, engine build, and context window. Only touches that model's own stem,
+     * leaving other models' saved readings intact.
+     */
+    static boolean verifyOrDeleteMismatch(File filesDir, String chatId,
+                                          String expectedModelPack, String expectedEngineBuild,
+                                          int expectedMaxCtx, String expectedModelId, String expectedPackHash) {
         synchronized (IO_LOCK) {
-            File f = stateFile(filesDir, chatId);
-            if (f == null || !f.isFile() || f.length() <= 0L) return false;
-            Meta meta = readMeta(filesDir, chatId);
-            if (meta != null && meta.matches(expectedModelPack, expectedEngineBuild, expectedMaxCtx)) {
+            String stem = stateStem(chatId, expectedModelId, expectedPackHash);
+            if (filesDir == null || stem == null) return false;
+            File f = new File(statesDirPath(filesDir), stem + EXT);
+            if (!f.isFile() || f.length() <= 0L) return false;
+            Meta meta = readMetaByStem(filesDir, stem);
+            boolean modelKeyOk = (expectedModelId == null || expectedModelId.isEmpty())
+                    || (meta != null && meta.matchesModelKey(expectedModelId, expectedPackHash));
+            if (meta != null && modelKeyOk
+                    && meta.matches(expectedModelPack, expectedEngineBuild, expectedMaxCtx)) {
                 return true;
             }
-            delete(filesDir, chatId);
+            deleteStemLocked(filesDir, stem);
             return false;
         }
     }
 
+    /** Deletes all saved reading states tied to a specific deleted or re-imported {@code modelId}. */
+    static long deleteStatesForModel(File filesDir, String modelId) {
+        if (filesDir == null || modelId == null || modelId.isEmpty()) return 0L;
+        long freed = 0L;
+        synchronized (IO_LOCK) {
+            File dir = statesDirPath(filesDir);
+            if (!dir.isDirectory()) return 0L;
+            File[] files = dir.listFiles();
+            if (files == null) return 0L;
+            for (File f : files) {
+                if (!f.isFile()) continue;
+                String name = f.getName();
+                if (!name.endsWith(EXT)) continue;
+                String stem = name.substring(0, name.length() - EXT.length());
+                if (!validStem(stem)) continue;
+                String stemModel = modelIdFromStem(stem);
+                boolean matches = modelId.equals(stemModel);
+                if (!matches) {
+                    Meta meta = readMetaByStem(filesDir, stem);
+                    matches = (meta != null && modelId.equals(meta.modelId));
+                }
+                if (matches) {
+                    freed += f.length();
+                    deleteStemLocked(filesDir, stem);
+                }
+            }
+        }
+        return freed;
+    }
+
     /** Atomically moves {@code <chatId>.tfs.tmp} over {@code <chatId>.tfs}, preserving prior file on failure. */
     static boolean commitTemp(File filesDir, String chatId) {
-        return commitTempWithMeta(filesDir, chatId, null, null);
+        return commitTempWithMeta(filesDir, chatId, null, null, null, null);
     }
 
     /**
@@ -212,7 +352,7 @@ final class StateStore {
      * cannot be resurrected by a finishing background save.
      */
     static boolean commitTempIf(File filesDir, String chatId, BooleanSupplier allowCommit) {
-        return commitTempWithMeta(filesDir, chatId, null, allowCommit);
+        return commitTempWithMeta(filesDir, chatId, null, null, null, allowCommit);
     }
 
     /**
@@ -220,11 +360,17 @@ final class StateStore {
      * (when {@code meta != null}) under {@link #IO_LOCK}.
      */
     static boolean commitTempWithMeta(File filesDir, String chatId, Meta meta, BooleanSupplier allowCommit) {
+        return commitTempWithMeta(filesDir, chatId, null, null, meta, allowCommit);
+    }
+
+    static boolean commitTempWithMeta(File filesDir, String chatId, String modelId, String packHash,
+                                      Meta meta, BooleanSupplier allowCommit) {
         synchronized (IO_LOCK) {
-            if (filesDir == null || !validId(chatId)) return false;
+            String stem = stateStem(chatId, modelId, packHash);
+            if (filesDir == null || stem == null) return false;
             File dir = statesDirPath(filesDir);
-            File tmp = new File(dir, chatId + TMP_EXT);
-            File dst = new File(dir, chatId + EXT);
+            File tmp = new File(dir, stem + TMP_EXT);
+            File dst = new File(dir, stem + EXT);
             if (allowCommit != null && !allowCommit.getAsBoolean()) {
                 if (tmp.exists()) tmp.delete();
                 return false;
@@ -251,15 +397,15 @@ final class StateStore {
             }
             dst.setLastModified(System.currentTimeMillis());
             if (meta != null) {
-                writeMetaLocked(dir, chatId, meta);
+                writeMetaLocked(dir, stem, meta);
             }
             return true;
         }
     }
 
-    private static void writeMetaLocked(File dir, String chatId, Meta meta) {
-        File mtmp = new File(dir, chatId + META_TMP_EXT);
-        File mdst = new File(dir, chatId + META_EXT);
+    private static void writeMetaLocked(File dir, String stem, Meta meta) {
+        File mtmp = new File(dir, stem + META_TMP_EXT);
+        File mdst = new File(dir, stem + META_EXT);
         try {
             Files.write(mtmp.toPath(), meta.toJsonString().getBytes(StandardCharsets.UTF_8));
             try {
@@ -275,30 +421,59 @@ final class StateStore {
 
     /** Refreshes last-used timestamp on load so oldest-unused states evict first. */
     static void touch(File filesDir, String chatId) {
+        touch(filesDir, chatId, null, null);
+    }
+
+    static void touch(File filesDir, String chatId, String modelId, String packHash) {
         synchronized (IO_LOCK) {
-            File f = stateFile(filesDir, chatId);
+            File f = stateFile(filesDir, chatId, modelId, packHash);
             if (f != null && f.isFile()) {
                 f.setLastModified(System.currentTimeMillis());
             }
         }
     }
 
+    /** Deletes a single model-keyed state file (leaving other models' states for the same chat untouched). */
+    static void delete(File filesDir, String chatId, String modelId, String packHash) {
+        synchronized (IO_LOCK) {
+            String stem = stateStem(chatId, modelId, packHash);
+            if (filesDir == null || stem == null) return;
+            deleteStemLocked(filesDir, stem);
+        }
+    }
+
+    /** Deletes ALL saved reading states for {@code chatId} across all models (used when deleting a chat). */
     static void delete(File filesDir, String chatId) {
         synchronized (IO_LOCK) {
             if (filesDir == null || !validId(chatId)) return;
             File d = statesDirPath(filesDir);
             if (!d.isDirectory()) return;
-            File f = new File(d, chatId + EXT);
-            if (f.exists()) f.delete();
-            File tmp = new File(d, chatId + TMP_EXT);
-            if (tmp.exists()) tmp.delete();
-            File ntmp = new File(d, chatId + NATIVE_TMP_EXT);
-            if (ntmp.exists()) ntmp.delete();
-            File mf = new File(d, chatId + META_EXT);
-            if (mf.exists()) mf.delete();
-            File mtmp = new File(d, chatId + META_TMP_EXT);
-            if (mtmp.exists()) mtmp.delete();
+            deleteStemLocked(filesDir, chatId);
+            String prefix = chatId + "__";
+            File[] all = d.listFiles();
+            if (all != null) {
+                for (File f : all) {
+                    if (f.isFile() && f.getName().startsWith(prefix)) {
+                        f.delete();
+                    }
+                }
+            }
         }
+    }
+
+    private static void deleteStemLocked(File filesDir, String stem) {
+        File d = statesDirPath(filesDir);
+        if (!d.isDirectory() || !validStem(stem)) return;
+        File f = new File(d, stem + EXT);
+        if (f.exists()) f.delete();
+        File tmp = new File(d, stem + TMP_EXT);
+        if (tmp.exists()) tmp.delete();
+        File ntmp = new File(d, stem + NATIVE_TMP_EXT);
+        if (ntmp.exists()) ntmp.delete();
+        File mf = new File(d, stem + META_EXT);
+        if (mf.exists()) mf.delete();
+        File mtmp = new File(d, stem + META_TMP_EXT);
+        if (mtmp.exists()) mtmp.delete();
     }
 
     /** Deletes orphaned .tfs.tmp / .tfs.tmp.tmp / .tfs.meta.tmp files left behind by a killed save. */
@@ -351,8 +526,8 @@ final class StateStore {
             if (files == null) return out;
             for (File f : files) {
                 String name = f.getName();
-                String id = name.substring(0, name.length() - EXT.length());
-                if (f.isFile() && validId(id)) out.add(f);
+                String stem = name.substring(0, name.length() - EXT.length());
+                if (f.isFile() && validStem(stem)) out.add(f);
             }
             return out;
         }
@@ -403,14 +578,16 @@ final class StateStore {
             if (total <= cap) return 0;
 
             entries.sort(Comparator.comparingLong((SnapshotEntry e) -> e.mtime).thenComparing(e -> e.name));
-            String protectedName = validId(protectedChatId) ? (protectedChatId + EXT) : null;
+            String protectedName = validStem(protectedChatId) ? (protectedChatId + EXT) : null;
+            String protectedPrefix = validId(protectedChatId) ? (protectedChatId + "__") : null;
             int evicted = 0;
             for (SnapshotEntry e : entries) {
                 if (total <= cap) break;
                 if (protectedName != null && protectedName.equals(e.name)) continue;
+                if (protectedPrefix != null && e.name.startsWith(protectedPrefix)) continue;
                 if (e.file.delete()) {
-                    String chatId = e.name.substring(0, e.name.length() - EXT.length());
-                    File mf = new File(statesDirPath(filesDir), chatId + META_EXT);
+                    String stem = e.name.substring(0, e.name.length() - EXT.length());
+                    File mf = new File(statesDirPath(filesDir), stem + META_EXT);
                     if (mf.exists()) mf.delete();
                     total -= e.size;
                     evicted++;

@@ -145,6 +145,10 @@ public final class ChatActivity extends Activity {
     private static final int PICK_DOCUMENT_REQUEST = 7342;
     private static final int PICK_IMAGE_REQUEST = 7343;
     private static final int PICK_LIBRARY_FOLDER_REQUEST = 7344;
+    private static final int PICK_MODEL_FOLDER_REQUEST = 7345;
+    private TextView headerModelTitle;
+    private TextView welcomeModelTitle;
+    private volatile ModelCatalog.ModelEntry pendingImportModel;
     private volatile boolean stoppedByUser;
     private boolean canvasMode = false;
     private boolean modelLoadedOnce = false;
@@ -574,18 +578,28 @@ public final class ChatActivity extends Activity {
      * can be deleted so the download fetches only that one again.
      */
     private void runModelCheck() {
+        runModelCheck(activeModelEntry());
+    }
+
+    private void runModelCheck(ModelCatalog.ModelEntry entry) {
         if (busy) {
             Toast.makeText(this, "Wait for the current answer to finish first.", Toast.LENGTH_SHORT).show();
             return;
         }
         final ModelDownloader.Manifest manifest;
         try {
-            manifest = ModelDownloader.loadManifest(this);
+            if (entry != null && entry.hasDownloadFiles()) {
+                manifest = entry.toDownloaderManifest();
+            } else {
+                manifest = ModelDownloader.loadManifest(this);
+            }
         } catch (Exception e) {
-            Toast.makeText(this, "The model list in this build could not be read: " + e.getMessage(), Toast.LENGTH_LONG).show();
+            Toast.makeText(this, "The model file list could not be read: " + e.getMessage(), Toast.LENGTH_LONG).show();
             return;
         }
-        final File dir = EngineSetup.modelDir(this);
+        final File dir = entry != null
+                ? ModelCatalog.modelDir(getExternalFilesDir(null), entry)
+                : EngineSetup.modelDir(this);
         if (dir == null) {
             Toast.makeText(this, "External storage unavailable.", Toast.LENGTH_LONG).show();
             return;
@@ -713,6 +727,9 @@ public final class ChatActivity extends Activity {
     private volatile int lastTurnTotalPromptTokens = 0;
     private volatile int lastSavedStatePromptTokens = 0;
     private volatile String pendingDeferredStateChatId = null;
+    private volatile String pendingDeferredStateModelId = "";
+    private volatile String pendingDeferredStatePackHash = "";
+    private volatile boolean modelImportRunning = false;
     private final java.util.concurrent.atomic.AtomicInteger stateClearGen = new java.util.concurrent.atomic.AtomicInteger(0);
     private volatile PerfStats.Snapshot lastPerfStats = PerfStats.Snapshot.EMPTY;
     private volatile Pace.Monitor activePaceMonitor;
@@ -739,15 +756,19 @@ public final class ChatActivity extends Activity {
     /** Polls lock-free tf_vk_state_load_status() during a reply following a deferred load to drop stale states early. */
     private void checkDeferredStateLoadStatusOnUi() {
         final String deferredId = pendingDeferredStateChatId;
+        final String deferredModelId = pendingDeferredStateModelId;
+        final String deferredPackHash = pendingDeferredStatePackHash;
         if (deferredId == null || !deferredId.equals(chatId)) return;
         long st = EngineBridge.stateLoadStatus();
         if (st == EngineBridge.STATE_STATUS_DEFERRED || st == EngineBridge.ERR_UNSUPPORTED) return;
         pendingDeferredStateChatId = null;
+        pendingDeferredStateModelId = "";
+        pendingDeferredStatePackHash = "";
         if (EngineBridge.isStateLoadRefused(st)) {
             lastSavedStatePromptTokens = 0;
             showStateRefusedNote();
             final File appFilesDir = getFilesDir();
-            ioWorker.execute(() -> StateStore.delete(appFilesDir, deferredId));
+            ioWorker.execute(() -> StateStore.delete(appFilesDir, deferredId, deferredModelId, deferredPackHash));
         }
     }
 
@@ -1173,7 +1194,17 @@ public final class ChatActivity extends Activity {
             voice.restoreHandsFreeDesired(true);
         }
         maybeShowWebToolsNotice();
-        ioWorker.execute(() -> ImageAttachment.sweepOrphanedRgbCache(this));
+        ioWorker.execute(() -> {
+            ImageAttachment.sweepOrphanedRgbCache(this);
+            if (ModelCatalog.recoverInterruptedImports(getExternalFilesDir(null))) {
+                onUi(() -> {
+                    if (destroyed) return;
+                    updateActiveModelViews();
+                    refreshModelCheck();
+                    updateActionButton();
+                });
+            }
+        });
         libraryWorker.execute(() -> LibraryIndex.ensureScheduledIfNeeded(getApplicationContext()));
         // Sweep orphaned .tfs.tmp files on worker (serialized with state saves so an active temp file is never touched).
         worker.execute(() -> StateStore.sweepOrphanedTemps(getFilesDir()));
@@ -1204,7 +1235,429 @@ public final class ChatActivity extends Activity {
             attachImageFromUri(uri, true);
         } else if (requestCode == PICK_LIBRARY_FOLDER_REQUEST) {
             onLibraryFolderPicked(uri, data.getFlags());
+        } else if (requestCode == PICK_MODEL_FOLDER_REQUEST) {
+            onModelFolderPicked(uri);
         }
+    }
+
+    private ModelCatalog.ModelEntry activeModelEntry() {
+        return ModelCatalog.activeModel(this, currentCaps());
+    }
+
+    private String activeModelDisplayName() {
+        ModelCatalog.ModelEntry e = activeModelEntry();
+        return e != null ? e.name : MODEL_DISPLAY;
+    }
+
+    private String activeModelShortName() {
+        ModelCatalog.ModelEntry e = activeModelEntry();
+        return e != null ? e.shortName : MODEL_DISPLAY;
+    }
+
+    private void updateActiveModelViews() {
+        String name = activeModelDisplayName();
+        if (headerModelTitle != null) headerModelTitle.setText(name + " ▾");
+        if (welcomeModelTitle != null) welcomeModelTitle.setText(name);
+        if (welcomeSpec != null) welcomeSpec.setText(welcomeSpecText());
+        if (input != null) input.setHint("Message " + name + "...");
+    }
+
+    private ModelManagerDialog.Host modelManagerHost() {
+        return new ModelManagerDialog.Host() {
+            @Override public EngineCaps caps() { return currentCaps(); }
+            @Override public boolean isBusy() { return busy; }
+            @Override public java.util.concurrent.ExecutorService ioExecutor() { return ioWorker; }
+
+            @Override
+            public void onSwitchModel(ModelCatalog.ModelEntry target) {
+                switchToModel(target);
+            }
+
+            @Override
+            public void onDeleteModel(ModelCatalog.ModelEntry target, Runnable onDone) {
+                deleteInstalledModel(target, onDone);
+            }
+
+            @Override
+            public void onStartDownload(ModelCatalog.ModelEntry target, ModelDownloader.Listener listener) {
+                if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(
+                        android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                    requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_REQUEST);
+                }
+                // Free cached engine memory before starting a multi-GB download (trimMemoryNative(2)).
+                if (!busy) {
+                    worker.execute(() -> {
+                        EngineBridge.unloadEngine();
+                        modelLoadedOnce = false;
+                        lastTurnTotalPromptTokens = 0;
+                    });
+                }
+                DownloadService.ui = listener;
+                DownloadService.start(ChatActivity.this, target.id);
+            }
+
+            @Override public void onPauseDownload() { DownloadService.pause(ChatActivity.this); }
+            @Override public void onCancelDownload() { DownloadService.cancel(ChatActivity.this); }
+            @Override public void onImportFolder(ModelCatalog.ModelEntry target) { launchModelFolderImport(target); }
+            @Override public void onVerifyModel(ModelCatalog.ModelEntry target) { runModelCheck(target); }
+
+            @Override
+            public void onCatalogChanged() {
+                updateActiveModelViews();
+                refreshModelCheck();
+                updateActionButton();
+            }
+        };
+    }
+
+    /**
+     * Switches the active model: unloads the running engine, persists the new selection,
+     * preserves each model's saved reading states separately on disk (never eagerly re-reading
+     * chats at switch time), and keeps all chat history text intact.
+     */
+    private void switchToModel(final ModelCatalog.ModelEntry target) {
+        if (target == null) return;
+        if (busy) {
+            Toast.makeText(this, "Wait for the current reply to finish before switching models.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (ModelDownloader.isAnyRunning() || modelImportRunning) {
+            Toast.makeText(this, "Wait for the active model download or import to finish before switching models.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final File extDir = getExternalFilesDir(null);
+        final File filesDir = getFilesDir();
+        if (!ModelCatalog.isInstalled(extDir, target)) {
+            Toast.makeText(this, target.name + " is not installed yet.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final String openChatId = chatId;
+        setStatus("Switching to " + target.name + "…", HOTPINK, true);
+        stateClearGen.incrementAndGet();
+        pendingDeferredStateChatId = null;
+        pendingDeferredStateModelId = "";
+        pendingDeferredStatePackHash = "";
+        lastTurnTotalPromptTokens = 0;
+        lastSavedStatePromptTokens = 0;
+        lastPerfStats = PerfStats.Snapshot.EMPTY;
+        updateRememberedBanner(false);
+
+        worker.execute(() -> {
+            EngineBridge.unloadEngine();
+            ModelCatalog.setActiveModelId(ChatActivity.this, target.id);
+            File targetDir = ModelCatalog.modelDir(extDir, target);
+            String packHash = ModelCatalog.computePackHash(targetDir, target);
+            final boolean hasSavedForTarget = openChatId != null
+                    && StateStore.hasState(filesDir, openChatId, target.id, packHash);
+            modelLoadedOnce = false;
+            onUi(() -> {
+                if (destroyed) return;
+                updateActiveModelViews();
+                refreshModelCheck();
+                updateActionButton();
+                if (history != null && history.length() > 1) {
+                    if (hasSavedForTarget) {
+                        showRememberedBanner("Switched to " + target.shortName + " — saved reading ready on next reply",
+                                DOT_READY, 0xD1111A16);
+                    } else {
+                        showRememberedBanner("Switched to " + target.shortName + " — will re-read this chat on next reply",
+                                TEXT_MUTED, 0xD118141E);
+                    }
+                }
+                setStatus("Switched to " + target.name, DOT_READY, false);
+                Toast.makeText(ChatActivity.this,
+                        "Switched to " + target.name + " (saved readings kept per model; chat text kept)",
+                        Toast.LENGTH_LONG).show();
+            });
+        });
+    }
+
+    private void deleteInstalledModel(final ModelCatalog.ModelEntry target, final Runnable onDone) {
+        if (target == null || busy || modelImportRunning || ModelDownloader.isAnyRunning()) return;
+        final File extDir = getExternalFilesDir(null);
+        final File filesDir = getFilesDir();
+        final ModelCatalog.ModelEntry curActive = activeModelEntry();
+        final boolean deletingActive = curActive != null && target.id.equals(curActive.id);
+        worker.execute(() -> {
+            if (deletingActive) {
+                EngineBridge.unloadEngine();
+                stateClearGen.incrementAndGet();
+                pendingDeferredStateChatId = null;
+                pendingDeferredStateModelId = "";
+                pendingDeferredStatePackHash = "";
+                lastTurnTotalPromptTokens = 0;
+                lastSavedStatePromptTokens = 0;
+                lastPerfStats = PerfStats.Snapshot.EMPTY;
+                modelLoadedOnce = false;
+            }
+            StateStore.deleteStatesForModel(filesDir, target.id);
+            long freed = ModelCatalog.deleteModelFiles(extDir, target);
+            if (deletingActive) {
+                ModelCatalog.setActiveModelId(ChatActivity.this, "");
+                ModelCatalog.ModelEntry fallback = ModelCatalog.activeModel(ChatActivity.this, currentCaps());
+                if (fallback != null && ModelCatalog.isInstalled(extDir, fallback)) {
+                    ModelCatalog.setActiveModelId(ChatActivity.this, fallback.id);
+                }
+            }
+            onUi(() -> {
+                if (destroyed) return;
+                if (deletingActive) updateRememberedBanner(false);
+                updateActiveModelViews();
+                refreshModelCheck();
+                updateActionButton();
+                Toast.makeText(ChatActivity.this,
+                        "Deleted " + target.name + " (" + ModelDownloader.formatBytes(freed) + " freed)",
+                        Toast.LENGTH_LONG).show();
+                if (onDone != null) onDone.run();
+            });
+        });
+    }
+
+    private void launchModelFolderImport(ModelCatalog.ModelEntry target) {
+        if (target == null) return;
+        if (busy) {
+            Toast.makeText(this, "Wait for the current reply to finish before importing a model.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (ModelDownloader.isAnyRunning() || modelImportRunning) {
+            Toast.makeText(this, "Wait for the active model download or import to finish first.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        pendingImportModel = target;
+        Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+        i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+        try {
+            startActivityForResult(i, PICK_MODEL_FOLDER_REQUEST);
+        } catch (Exception e) {
+            pendingImportModel = null;
+            Toast.makeText(this, "Could not open folder picker.", Toast.LENGTH_SHORT).show();
+        }
+    }
+
+    private void onModelFolderPicked(final Uri treeUri) {
+        final ModelCatalog.ModelEntry target = pendingImportModel != null ? pendingImportModel : activeModelEntry();
+        pendingImportModel = null;
+        if (target == null) return;
+        if (busy || ModelDownloader.isAnyRunning() || modelImportRunning) {
+            Toast.makeText(this, "Cannot import while replying or while another download/import is running.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final File extDir = getExternalFilesDir(null);
+        final File filesDir = getFilesDir();
+        final File destDir = ModelCatalog.modelDir(extDir, target);
+        if (extDir == null || destDir == null) {
+            Toast.makeText(this, "External storage unavailable.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        try {
+            ModelDownloader.validateFolder(target.folder);
+        } catch (Exception e) {
+            Toast.makeText(this, "Invalid target model folder.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        modelImportRunning = true;
+        setStatus("Importing " + target.name + "…", HOTPINK, true);
+        Toast.makeText(this, "Checking & importing local folder for " + target.name + "…", Toast.LENGTH_SHORT).show();
+        ioWorker.execute(() -> {
+            File stagingDir = new File(extDir, target.folder + ModelCatalog.IMPORT_STAGING_SUFFIX);
+            try {
+                // Build expected manifest SHA-256 map when manifest lists files for this model.
+                java.util.Map<String, ModelDownloader.ManifestFile> manifestByPath = new java.util.HashMap<>();
+                for (ModelDownloader.ManifestFile mf : target.files) {
+                    manifestByPath.put(mf.path, mf);
+                }
+                String rootDocId = android.provider.DocumentsContract.getTreeDocumentId(treeUri);
+                // 1. Measure source bytes and check free space before touching existing files or engine state.
+                long[] totalSourceBytes = {0L};
+                measureSafTreeBytes(treeUri, rootDocId, "", totalSourceBytes);
+                long freeBytes = extDir.getUsableSpace();
+                long requiredBytes = totalSourceBytes[0] + (512L * 1024L * 1024L);
+                if (freeBytes < requiredBytes) {
+                    throw new java.io.IOException("Not enough free storage (need "
+                            + ModelDownloader.formatBytes(requiredBytes) + ", have "
+                            + ModelDownloader.formatBytes(freeBytes) + ")");
+                }
+
+                // 2. Copy into staging folder, verifying SHA-256 for any file listed in the manifest.
+                deleteTreeQuietly(stagingDir);
+                if (!stagingDir.mkdirs()) {
+                    throw new java.io.IOException("Could not create staging folder: " + stagingDir.getName());
+                }
+                int[] count = {0};
+                String[] verifiedPackSha = {null};
+                copySafTreeToDir(treeUri, rootDocId, stagingDir, "", count, manifestByPath, target.packFile, verifiedPackSha);
+                if (count[0] <= 0) {
+                    throw new java.io.IOException("Selected folder contained no files.");
+                }
+
+                // 3. Verify that staging + untouched files from existing folder will form a complete model
+                // BEFORE unloading the engine, deleting saved states, or moving any files.
+                if (!ModelCatalog.willStagingFormInstalledModel(stagingDir, destDir, target)) {
+                    throw new java.io.IOException("Selected folder is incomplete for " + target.name
+                            + " (needs config.json, tokenizer.json, and " + target.packFile + ").");
+                }
+
+                // 4. Synchronously unload engine and drop saved reading states for this model BEFORE merging/swapping.
+                // Engine load signature keys on path string, so unloading + clearing saved states ensures
+                // stale states never load into newly imported weights.
+                java.util.concurrent.CountDownLatch unloadLatch = new java.util.concurrent.CountDownLatch(1);
+                worker.execute(() -> {
+                    try {
+                        EngineBridge.unloadEngine();
+                        stateClearGen.incrementAndGet();
+                        pendingDeferredStateChatId = null;
+                        pendingDeferredStateModelId = "";
+                        pendingDeferredStatePackHash = "";
+                        lastTurnTotalPromptTokens = 0;
+                        lastSavedStatePromptTokens = 0;
+                        lastPerfStats = PerfStats.Snapshot.EMPTY;
+                        modelLoadedOnce = false;
+                    } finally {
+                        unloadLatch.countDown();
+                    }
+                });
+                unloadLatch.await();
+                StateStore.deleteStatesForModel(filesDir, target.id);
+
+                // 5. Merge untouched files from destDir into stagingDir, verify ModelCatalog.isInstalledDir,
+                // atomically swap stagingDir -> destDir, and delete backup only after swap succeeds.
+                ModelCatalog.commitStagedImport(extDir, target, stagingDir, verifiedPackSha[0]);
+
+                boolean installed = ModelCatalog.isInstalled(extDir, target);
+                if (installed && ModelCatalog.savedActiveModelId(ChatActivity.this).isEmpty()) {
+                    ModelCatalog.setActiveModelId(ChatActivity.this, target.id);
+                }
+                onUi(() -> {
+                    if (destroyed) return;
+                    updateRememberedBanner(false);
+                    updateActiveModelViews();
+                    refreshModelCheck();
+                    updateActionButton();
+                    setStatus(installed ? ("Imported " + target.name) : readyStatusText(), DOT_READY, false);
+                    Toast.makeText(ChatActivity.this,
+                            "Imported " + count[0] + " files for " + target.name,
+                            Toast.LENGTH_LONG).show();
+                });
+            } catch (Exception e) {
+                // Only clean up staging if backupDir does not still depend on carried-over files.
+                if (!new File(extDir, target.folder + ModelCatalog.IMPORT_BACKUP_SUFFIX).exists()) {
+                    deleteTreeQuietly(stagingDir);
+                }
+                onUi(() -> {
+                    if (destroyed) return;
+                    setStatus("Import failed", DOT_ERROR, false);
+                    Toast.makeText(ChatActivity.this, "Folder import failed: " + e.getMessage(), Toast.LENGTH_LONG).show();
+                });
+            } finally {
+                modelImportRunning = false;
+            }
+        });
+    }
+
+    private void measureSafTreeBytes(Uri treeUri, String parentDocId, String relPrefix, long[] totalBytes) throws Exception {
+        Uri childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] cols = {
+                android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE,
+                android.provider.DocumentsContract.Document.COLUMN_SIZE
+        };
+        try (android.database.Cursor cur = getContentResolver().query(childrenUri, cols, null, null, null)) {
+            if (cur == null) return;
+            while (cur.moveToNext()) {
+                String docId = cur.getString(0);
+                String name = cur.getString(1);
+                String mime = cur.getString(2);
+                long size = cur.isNull(3) ? 0L : Math.max(0L, cur.getLong(3));
+                if (name == null || name.isEmpty() || name.contains("/") || name.contains("\\") || "..".equals(name) || ".".equals(name)) {
+                    continue;
+                }
+                String rel = relPrefix.isEmpty() ? name : (relPrefix + "/" + name);
+                ModelDownloader.validateRelativePath(rel);
+                if (android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    measureSafTreeBytes(treeUri, docId, rel, totalBytes);
+                } else {
+                    totalBytes[0] += size;
+                }
+            }
+        }
+    }
+
+    private void copySafTreeToDir(Uri treeUri, String parentDocId, File destRoot, String relPrefix, int[] copied,
+                                  java.util.Map<String, ModelDownloader.ManifestFile> manifestByPath,
+                                  String packFileRel, String[] verifiedPackSha) throws Exception {
+        Uri childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
+        String[] cols = {
+                android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                android.provider.DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                android.provider.DocumentsContract.Document.COLUMN_MIME_TYPE
+        };
+        try (android.database.Cursor cur = getContentResolver().query(childrenUri, cols, null, null, null)) {
+            if (cur == null) return;
+            while (cur.moveToNext()) {
+                String docId = cur.getString(0);
+                String name = cur.getString(1);
+                String mime = cur.getString(2);
+                if (name == null || name.isEmpty() || name.contains("/") || name.contains("\\") || "..".equals(name) || ".".equals(name)) {
+                    continue;
+                }
+                String rel = relPrefix.isEmpty() ? name : (relPrefix + "/" + name);
+                ModelDownloader.validateRelativePath(rel);
+                if (android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    File sub = new File(destRoot, rel);
+                    if (!sub.exists()) sub.mkdirs();
+                    copySafTreeToDir(treeUri, docId, destRoot, rel, copied, manifestByPath, packFileRel, verifiedPackSha);
+                } else {
+                    Uri fileUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
+                    File dst = new File(destRoot, rel);
+                    File parent = dst.getParentFile();
+                    if (parent != null && !parent.exists()) parent.mkdirs();
+                    ModelDownloader.ManifestFile mf = manifestByPath != null ? manifestByPath.get(rel) : null;
+                    java.security.MessageDigest md = mf != null ? java.security.MessageDigest.getInstance("SHA-256") : null;
+                    long written = 0L;
+                    try (java.io.InputStream in = getContentResolver().openInputStream(fileUri);
+                         java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
+                        if (in == null) continue;
+                        byte[] buf = new byte[256 * 1024];
+                        int n;
+                        while ((n = in.read(buf)) != -1) {
+                            out.write(buf, 0, n);
+                            if (md != null) md.update(buf, 0, n);
+                            written += n;
+                        }
+                    }
+                    if (mf != null) {
+                        if (mf.size > 0L && written != mf.size) {
+                            throw new java.io.IOException("Size mismatch for " + rel + " (expected "
+                                    + mf.size + ", got " + written + ")");
+                        }
+                        byte[] d = md.digest();
+                        StringBuilder hex = new StringBuilder(64);
+                        for (byte b : d) hex.append(String.format(java.util.Locale.US, "%02x", b & 0xff));
+                        String gotSha = hex.toString();
+                        if (!gotSha.equalsIgnoreCase(mf.sha256)) {
+                            throw new java.io.IOException("Checksum mismatch for " + rel);
+                        }
+                        if (packFileRel != null && packFileRel.equals(rel) && verifiedPackSha != null && verifiedPackSha.length > 0) {
+                            verifiedPackSha[0] = gotSha;
+                        }
+                    }
+                    copied[0]++;
+                    final int cNow = copied[0];
+                    final String fName = name;
+                    onUi(() -> setStatus("Importing (" + cNow + "): " + fName, HOTPINK, true));
+                }
+            }
+        }
+    }
+
+    private static void deleteTreeQuietly(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) {
+            for (File k : kids) deleteTreeQuietly(k);
+        }
+        f.delete();
     }
 
     private void launchLibraryFolderPicker() {
@@ -1320,13 +1773,17 @@ public final class ChatActivity extends Activity {
         centerLp.setMargins(dp(8), 0, dp(8), 0);
 
         TextView title = new TextView(this);
-        title.setText(MODEL_DISPLAY);
+        title.setText(activeModelDisplayName() + " ▾");
         title.setTextSize(15);
         title.setTypeface(null, Typeface.BOLD);
         title.setTextColor(Color.WHITE);
         title.setSingleLine(true);
         title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        headerModelTitle = title;
         titleCol.addView(title);
+        titleCol.setClickable(true);
+        titleCol.setFocusable(true);
+        titleCol.setOnClickListener(v -> ModelManagerDialog.showQuickSwitcher(this, modelManagerHost()));
 
         LinearLayout subRow = new LinearLayout(this);
         subRow.setOrientation(LinearLayout.HORIZONTAL);
@@ -1801,10 +2258,11 @@ public final class ChatActivity extends Activity {
 
         // Model Title
         TextView modelTitle = new TextView(this);
-        modelTitle.setText(MODEL_DISPLAY);
+        modelTitle.setText(activeModelDisplayName());
         modelTitle.setTextSize(22);
         modelTitle.setTypeface(null, Typeface.BOLD);
         modelTitle.setTextColor(Color.WHITE);
+        welcomeModelTitle = modelTitle;
         welcomeContainer.addView(modelTitle);
 
         // Engine attribution pill
@@ -1945,35 +2403,22 @@ public final class ChatActivity extends Activity {
         if (!EngineBridge.ready()) {
             return "Native Vulkan engine library is not packaged in this build.";
         }
-        File modelDir = EngineSetup.modelDir(this);
-        if (modelDir == null) {
+        File extDir = getExternalFilesDir(null);
+        if (extDir == null) {
             return "External storage is unavailable.";
         }
-        if (!modelDir.exists()) {
-            return "Model folder not found.\nCopy " + EngineSetup.modelFolder(this) + " files to:\n" + modelDir.getAbsolutePath();
+        ModelCatalog.ModelEntry active = activeModelEntry();
+        if (active != null && ModelCatalog.isInstalled(extDir, active)) {
+            return null;
+        }
+        File modelDir = EngineSetup.modelDir(this);
+        if (modelDir == null || !modelDir.exists()) {
+            return "No model installed yet. Choose a model to download or import from local storage.";
         }
         if (!modelDir.canRead() || !modelDir.canExecute()) {
             return "Model folder exists but cannot be read by the app (check folder permissions):\n" + modelDir.getAbsolutePath();
         }
-        File cfg = new File(modelDir, "config.json");
-        File tok = new File(modelDir, "tokenizer.json");
-        File idx = new File(modelDir, "model.safetensors.index.json");
-        File lastShard = new File(modelDir, "model-00011-of-00011.safetensors");
-        if (!cfg.isFile() || !tok.isFile() || !idx.isFile() || !lastShard.isFile()) {
-            return "Model files incomplete in:\n" + modelDir.getAbsolutePath();
-        }
-        // Every file this build expects, at its size: an empty or half-written file is not an installed model.
-        try {
-            ModelCheck.Report sizes = ModelCheck.sizes(modelDir, ModelDownloader.loadManifest(this).files);
-            int bad = sizes.count(ModelCheck.State.MISSING) + sizes.count(ModelCheck.State.WRONG_SIZE);
-            if (bad > 0) return bad + " model file(s) missing or of the wrong size in:\n" + modelDir.getAbsolutePath();
-        } catch (Exception e) {
-            android.util.Log.w("TensorFold", "Model sizes not checked: " + e);
-        }
-        if (!DraftHeadBuilder.present(modelDir)) {
-            return "Draft head not prepared yet (mtp_experts_nvfp4.safetensors).";
-        }
-        return null;
+        return "Model files incomplete in:\n" + modelDir.getAbsolutePath();
     }
 
     private boolean refreshModelCheck() {
@@ -2005,202 +2450,103 @@ public final class ChatActivity extends Activity {
             card.addView(msg, msgLp);
 
             if (canDownload) {
-                File modelDir = EngineSetup.modelDir(this);
-                try {
-                    if (downloader == null) downloader = ModelDownloader.get(this);
-                    ModelDownloader.Manifest mf = downloader.getManifest();
-                    title.setText("Download Model (" + ModelDownloader.formatBytes(mf.totalBytes) + ")");
-                    long done = downloader.currentDownloadedBytes();
-                    long avail = downloader.availableBytes();
-                    String info = mf.name + " · " + ModelDownloader.formatBytes(mf.totalBytes)
-                            + " · Free: " + ModelDownloader.formatBytes(avail)
-                            + "\nResumable download from Hugging Face (" + mf.licenseName + "), SHA-256 verified.";
-                    msg.setText(info);
+                EngineCaps caps = currentCaps();
+                java.util.List<ModelCatalog.ModelEntry> visibleModels = ModelCatalog.visibleEntries(this, caps);
+                title.setText(visibleModels.size() > 1 ? "Choose a Model to Install" : "Install a Model");
+                msg.setText(visibleModels.size() > 1
+                        ? "Pick either model (or install both later in Settings → Models). Download from your local Wi-Fi server / HTTPS manifest or import a local folder."
+                        : "Set a Manifest URL in Settings → Models (LAN HTTP or HTTPS), or import a local model folder.");
 
-                    ProgressBar bar = new ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal);
-                    bar.setMax(1000);
-                    int initPct = mf.totalBytes > 0 ? (int) ((done * 1000L) / mf.totalBytes) : 0;
-                    bar.setProgress(initPct);
-                    bar.setProgressTintList(ColorStateList.valueOf(HOTPINK));
-                    bar.setProgressBackgroundTintList(ColorStateList.valueOf(SURFACE_RAISED));
-                    LinearLayout.LayoutParams barLp = new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT, dp(8));
-                    barLp.bottomMargin = dp(8);
-                    card.addView(bar, barLp);
+                for (final ModelCatalog.ModelEntry entry : visibleModels) {
+                    LinearLayout mCard = new LinearLayout(this);
+                    mCard.setOrientation(LinearLayout.VERTICAL);
+                    mCard.setBackground(rounded(SURFACE_RAISED, 12, BORDER_STRONG, dp(1)));
+                    mCard.setPadding(dp(12), dp(10), dp(12), dp(10));
 
-                    TextView dlDetail = new TextView(this);
-                    dlDetail.setTextSize(11.5f);
-                    dlDetail.setTextColor(TEXT_MUTED);
-                    dlDetail.setGravity(Gravity.CENTER);
-                    dlDetail.setText(done > 0
-                            ? String.format(java.util.Locale.US, "Downloaded %s / %s (%.1f%%)",
-                                ModelDownloader.formatBytes(done), ModelDownloader.formatBytes(mf.totalBytes),
-                                100.0 * done / Math.max(1L, mf.totalBytes))
-                            : "Keeps going with the screen off · runs 100% offline once downloaded");
-                    LinearLayout.LayoutParams detLp = new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                    detLp.bottomMargin = dp(10);
-                    card.addView(dlDetail, detLp);
+                    TextView mn = new TextView(this);
+                    mn.setText(entry.name + " · " + entry.packKind.label
+                            + (entry.totalBytes > 0 ? (" · " + ModelDownloader.formatBytes(entry.totalBytes)) : ""));
+                    mn.setTextSize(13.5f);
+                    mn.setTypeface(null, Typeface.BOLD);
+                    mn.setTextColor(Color.WHITE);
+                    mCard.addView(mn);
 
-                    LinearLayout btnRow = new LinearLayout(this);
-                    btnRow.setOrientation(LinearLayout.HORIZONTAL);
-                    btnRow.setGravity(Gravity.CENTER);
-
-                    TextView dlBtn = new TextView(this);
-                    dlBtn.setText(done > 0 ? "Resume Download" : "Download Model");
-                    dlBtn.setTextSize(13.5f);
-                    dlBtn.setTypeface(null, Typeface.BOLD);
-                    dlBtn.setTextColor(Color.WHITE);
-                    dlBtn.setBackground(userGradient(20));
-                    dlBtn.setPadding(dp(22), dp(9), dp(22), dp(9));
-                    btnRow.addView(dlBtn);
-
-                    TextView recheckBtn = new TextView(this);
-                    recheckBtn.setText("Recheck");
-                    recheckBtn.setTextSize(12.5f);
-                    recheckBtn.setTextColor(TEXT_SOFT);
-                    recheckBtn.setBackground(rounded(SURFACE_RAISED, 20, BORDER_STRONG, dp(1)));
-                    recheckBtn.setPadding(dp(14), dp(9), dp(14), dp(9));
-                    LinearLayout.LayoutParams rcLp = new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                    rcLp.leftMargin = dp(8);
-                    recheckBtn.setOnClickListener(v -> refreshModelCheck());
-                    btnRow.addView(recheckBtn, rcLp);
-
-                    card.addView(btnRow);
-
-                    android.widget.CheckBox mobile = new android.widget.CheckBox(this);
-                    mobile.setText("Use mobile data (off: Wi-Fi only)");
-                    mobile.setTextSize(11.5f);
-                    mobile.setTextColor(TEXT_MUTED);
-                    mobile.setButtonTintList(ColorStateList.valueOf(HOTPINK));
-                    mobile.setChecked(ModelDownloader.mobileDataAllowed(this));
-                    mobile.setOnCheckedChangeListener((cb, on) -> ModelDownloader.setMobileDataAllowed(this, on));
-                    LinearLayout.LayoutParams mLp = new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                    mLp.topMargin = dp(6);
-                    mLp.gravity = Gravity.CENTER_HORIZONTAL;
-                    card.addView(mobile, mLp);
-
-                    ModelDownloader.Listener uiListener = new ModelDownloader.Listener() {
-                            @Override
-                            public void onProgress(long d, long tot, int idx, int cnt, String file, double mbps, String phase) {
-                                uiHandler.post(() -> {
-                                    int p = tot > 0 ? (int) ((d * 1000L) / tot) : 0;
-                                    bar.setProgress(p);
-                                    double pct = tot > 0 ? (100.0 * d / tot) : 0.0;
-                                    String spd = mbps > 0.05 ? String.format(java.util.Locale.US, " · %.1f MB/s", mbps) : "";
-                                    dlDetail.setText(String.format(java.util.Locale.US,
-                                            "%s (%d/%d): %s\n%s / %s (%.1f%%)%s",
-                                            phase, idx, cnt, file,
-                                            ModelDownloader.formatBytes(d), ModelDownloader.formatBytes(tot), pct, spd));
-                                    setStatus(String.format(java.util.Locale.US, "Downloading %.1f%%%s", pct, spd), HOTPINK, true);
-                                });
-                            }
-                            @Override
-                            public void onComplete() {
-                                uiHandler.post(() -> {
-                                    Toast.makeText(ChatActivity.this, "Model downloaded and verified!", Toast.LENGTH_LONG).show();
-                                    refreshModelCheck();
-                                    updateActionButton();
-                                });
-                            }
-                            @Override
-                            public void onPaused(long d, long tot) {
-                                uiHandler.post(() -> {
-                                    dlBtn.setEnabled(true);
-                                    dlBtn.setText("Resume Download");
-                                    double pct = tot > 0 ? (100.0 * d / tot) : 0.0;
-                                    dlDetail.setText(String.format(java.util.Locale.US,
-                                            "Paused at %s / %s (%.1f%%)",
-                                            ModelDownloader.formatBytes(d), ModelDownloader.formatBytes(tot), pct));
-                                    setStatus("Download paused", TEXT_MUTED, false);
-                                });
-                            }
-                            @Override
-                            public void onError(String errMsg) {
-                                uiHandler.post(() -> {
-                                    dlBtn.setEnabled(true);
-                                    dlBtn.setText("Retry / Resume");
-                                    dlDetail.setText("Error: " + errMsg);
-                                    dlDetail.setTextColor(DOT_ERROR);
-                                    setStatus("Download error — tap Retry", DOT_ERROR, false);
-                                });
-                            }
-                    };
-                    DownloadService.ui = uiListener;
-                    if (downloader.isRunning()) {
-                        dlBtn.setText("Pause");
-                        setStatus("Downloading model…", HOTPINK, true);
+                    if (!entry.description.isEmpty()) {
+                        TextView md = new TextView(this);
+                        md.setText(entry.description);
+                        md.setTextSize(12f);
+                        md.setTextColor(TEXT_SOFT);
+                        md.setPadding(0, dp(3), 0, dp(6));
+                        mCard.addView(md);
                     }
 
-                    dlBtn.setOnClickListener(v -> {
-                        if (downloader.isRunning()) {
-                            DownloadService.pause(this);
-                            dlBtn.setText("Pausing…");
-                            dlBtn.setEnabled(false);
-                            return;
-                        }
-                        String net = ModelDownloader.networkProblem(this);
-                        if (net != null) {
-                            dlDetail.setText(net);
-                            dlDetail.setTextColor(DOT_ERROR);
-                            return;
-                        }
-                        dlDetail.setTextColor(TEXT_MUTED);
-                        if (android.os.Build.VERSION.SDK_INT >= 33 && checkSelfPermission(
-                                android.Manifest.permission.POST_NOTIFICATIONS) != android.content.pm.PackageManager.PERMISSION_GRANTED) {
-                            // Only for the progress notification; the download runs either way.
-                            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, NOTIFICATION_REQUEST);
-                        }
-                        dlBtn.setText("Pause");
-                        setStatus("Downloading model…", HOTPINK, true);
-                        DownloadService.ui = uiListener;
-                        DownloadService.start(this);
+                    LinearLayout mBtns = new LinearLayout(this);
+                    mBtns.setOrientation(LinearLayout.HORIZONTAL);
+                    TextView pickBtn = new TextView(this);
+                    pickBtn.setText(entry.hasDownloadFiles() ? "Download" : "Get / Configure");
+                    pickBtn.setTextSize(12.5f);
+                    pickBtn.setTypeface(null, Typeface.BOLD);
+                    pickBtn.setTextColor(Color.WHITE);
+                    pickBtn.setBackground(userGradient(16));
+                    pickBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+                    pickBtn.setOnClickListener(v -> {
+                        ModelCatalog.setActiveModelId(this, entry.id);
+                        ModelManagerDialog.show(this, modelManagerHost());
                     });
+                    mBtns.addView(pickBtn);
 
-                    String curCustom = ModelDownloader.customBaseUrl(this);
-                    TextView srcLine = new TextView(this);
-                    srcLine.setText(curCustom.isEmpty()
-                            ? "Source: Hugging Face (SHA-256 verified)"
-                            : "Source: " + curCustom + " (SHA-256 verified)");
-                    srcLine.setTextSize(11);
-                    srcLine.setTextColor(curCustom.isEmpty() ? TEXT_DIM : LAVENDER);
-                    srcLine.setGravity(Gravity.CENTER);
-                    LinearLayout.LayoutParams sLp = new LinearLayout.LayoutParams(
+                    TextView impBtn = new TextView(this);
+                    impBtn.setText("Import folder");
+                    impBtn.setTextSize(12.5f);
+                    impBtn.setTextColor(LAVENDER);
+                    impBtn.setBackground(rounded(SURFACE, 16, BORDER_STRONG, dp(1)));
+                    impBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+                    LinearLayout.LayoutParams iLp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                    iLp.leftMargin = dp(8);
+                    impBtn.setOnClickListener(v -> launchModelFolderImport(entry));
+                    mBtns.addView(impBtn, iLp);
+                    mCard.addView(mBtns);
+
+                    LinearLayout.LayoutParams mcLp = new LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                    sLp.topMargin = dp(8);
-                    card.addView(srcLine, sLp);
+                    mcLp.bottomMargin = dp(8);
+                    card.addView(mCard, mcLp);
+                }
 
-                    TextView customUrlLink = new TextView(this);
-                    customUrlLink.setText(curCustom.isEmpty()
-                            ? "Use local network / custom download URL…"
-                            : "Change local network download URL…");
-                    customUrlLink.setTextSize(12);
-                    customUrlLink.setTextColor(MAGENTA);
-                    customUrlLink.setTypeface(null, Typeface.BOLD);
-                    customUrlLink.setGravity(Gravity.CENTER);
-                    customUrlLink.setPadding(dp(8), dp(6), dp(8), dp(4));
-                    customUrlLink.setOnClickListener(v -> {
-                        if (downloader.isRunning()) {
-                            Toast.makeText(this, "Pause the download first before changing the source URL.", Toast.LENGTH_SHORT).show();
-                            return;
-                        }
-                        showCustomModelUrlDialog(this::refreshModelCheck);
-                    });
-                    card.addView(customUrlLink);
+                LinearLayout footRow = new LinearLayout(this);
+                footRow.setOrientation(LinearLayout.HORIZONTAL);
+                footRow.setGravity(Gravity.CENTER);
+                TextView openMgrBtn = new TextView(this);
+                openMgrBtn.setText("Open Model Manager");
+                openMgrBtn.setTextSize(12.5f);
+                openMgrBtn.setTypeface(null, Typeface.BOLD);
+                openMgrBtn.setTextColor(HOTPINK);
+                openMgrBtn.setPadding(dp(12), dp(8), dp(12), dp(8));
+                openMgrBtn.setOnClickListener(v -> ModelManagerDialog.show(this, modelManagerHost()));
+                footRow.addView(openMgrBtn);
 
+                TextView recheckBtn = new TextView(this);
+                recheckBtn.setText("Recheck");
+                recheckBtn.setTextSize(12.5f);
+                recheckBtn.setTextColor(TEXT_SOFT);
+                recheckBtn.setBackground(rounded(SURFACE_RAISED, 16, BORDER_STRONG, dp(1)));
+                recheckBtn.setPadding(dp(14), dp(8), dp(14), dp(8));
+                recheckBtn.setOnClickListener(v -> refreshModelCheck());
+                footRow.addView(recheckBtn);
+                card.addView(footRow);
+
+                File modelDir = EngineSetup.modelDir(this);
+                if (modelDir != null) {
                     TextView hint = new TextView(this);
-                    hint.setText("Or copy files via PC to: " + modelDir.getAbsolutePath());
+                    hint.setText("Or adb push files to: " + modelDir.getAbsolutePath());
                     hint.setTextSize(10.5f);
                     hint.setTextColor(TEXT_DIM);
                     hint.setGravity(Gravity.CENTER);
                     LinearLayout.LayoutParams hLp = new LinearLayout.LayoutParams(
                             LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                    hLp.topMargin = dp(4);
+                    hLp.topMargin = dp(6);
                     card.addView(hint, hLp);
-                } catch (Throwable t) {
-                    msg.setText(err);
                 }
             } else {
                 msg.setText(err);
@@ -2677,7 +3023,8 @@ public final class ChatActivity extends Activity {
         int prefillTokens = hasEngineSnap ? Math.max(0, snap.prefillTokens) : -1;
         int prefillMs = hasEngineSnap ? Math.max(0, snap.prefillMs) : 0;
         boolean prefillNpu = hasEngineSnap && snap.prefillNpu;
-        return new PerfStats.ReplyStats(prefillTokens, prefillMs, prefillNpu, totalGen, finalDecodeTps, peakTemp);
+        return new PerfStats.ReplyStats(prefillTokens, prefillMs, prefillNpu, totalGen,
+                finalDecodeTps, peakTemp, activeModelShortName());
     }
 
     /** Updates the header status line at end of reply with both read and write speeds. */
@@ -3159,22 +3506,27 @@ public final class ChatActivity extends Activity {
     }
 
     private String stateModelPackFingerprint() {
+        ModelCatalog.ModelEntry active = activeModelEntry();
+        File activeDir = EngineSetup.modelDir(this);
+        String modelKey = ModelCatalog.stateKey(active, activeDir);
         String folder = EngineSetup.modelFolder(this);
-        boolean twoBit = fastModeOn();
-        int expBits = EngineSetup.expertBits(this);
+        boolean isOnePlane = active != null && active.packKind == ModelCatalog.PackKind.ONEPLANE;
+        boolean effectiveTwoBit = !isOnePlane && fastModeOn();
+        int expBits = isOnePlane ? 4 : EngineSetup.expertBits(this);
         boolean top6 = EngineSetup.top6(this);
         boolean draft = EngineSetup.draftingOn(this);
-        File tsPack = twoBit ? null : EngineSetup.twinplanePackFile(this);
+        File tsPack = effectiveTwoBit ? null : EngineSetup.activeModelPackFile(this);
         String tsPath = tsPack != null ? tsPack.getAbsolutePath() : "";
-        File hereticPack = (tsPack != null && EngineSetup.hereticOn(this))
+        File hereticPack = (tsPack != null && EngineSetup.hereticOn(this)
+                && (active == null || active.hereticEdit))
                 ? EngineSetup.hereticExpertsPackFile(this) : null;
         String hereticPath = hereticPack != null ? hereticPack.getAbsolutePath() : "";
-        boolean q2Pack = twoBit && EngineSetup.packOn(this);
+        boolean q2Pack = effectiveTwoBit && EngineSetup.packOn(this);
         int pinPct = (EngineSetup.pinEnabled(this) && EngineSetup.pinPct(this) > 0)
                 ? EngineSetup.pinPct(this) : 0;
         String mDir = EngineSetup.modelPath(this);
         String heatPath = mDir != null ? new File(mDir, "expert_heat.bin").getAbsolutePath() : "";
-        return folder + "/q" + expBits + "/k" + (top6 ? 6 : 8) + "/mtp=" + (draft ? 1 : 0)
+        return modelKey + "/" + folder + "/q" + expBits + "/k" + (top6 ? 6 : 8) + "/mtp=" + (draft ? 1 : 0)
                 + "/q2=" + (q2Pack ? 1 : 0) + "/pin=" + pinPct
                 + "/ts=" + tsPath + "/heretic=" + hereticPath + "/heat=" + heatPath;
     }
@@ -3199,14 +3551,18 @@ public final class ChatActivity extends Activity {
     }
 
     /**
-     * When reopening a chat that has a saved reading state (and engine supports state_save),
-     * verifies the model pack + engine build + context window sidecar first (deleting mismatches
-     * without calling native loadState), then preloads on the serial engine worker thread.
+     * When reopening a chat that has a saved reading state for the active model (and engine supports state_save),
+     * verifies the model pack + engine build + context window sidecar first (deleting mismatches for that model
+     * without calling native loadState), then preloads on the serial engine worker thread. If no saved reading
+     * exists for the active model, returns immediately (lazy re-read only when the user sends a message).
      */
     private void maybePreloadRememberedState() {
         final String id = chatId;
         final EngineCaps caps = currentCaps();
-        if (!caps.stateSave || id == null || !StateStore.hasState(getFilesDir(), id)) {
+        final ModelCatalog.ModelEntry active = activeModelEntry();
+        final String activeId = active != null ? active.id : "";
+        final String activePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), active);
+        if (!caps.stateSave || id == null || !StateStore.hasState(getFilesDir(), id, activeId, activePackHash)) {
             lastSavedStatePromptTokens = 0;
             updateRememberedBanner(false);
             return;
@@ -3214,16 +3570,16 @@ public final class ChatActivity extends Activity {
         final String modelPack = stateModelPackFingerprint();
         final String engineBuild = stateEngineBuildFingerprint();
         final int win = activeWindow();
-        if (!StateStore.verifyOrDeleteMismatch(getFilesDir(), id, modelPack, engineBuild, win)) {
+        if (!StateStore.verifyOrDeleteMismatch(getFilesDir(), id, modelPack, engineBuild, win, activeId, activePackHash)) {
             lastSavedStatePromptTokens = 0;
             showStateRefusedNote();
             return;
         }
-        StateStore.Meta meta = StateStore.readMeta(getFilesDir(), id);
+        StateStore.Meta meta = StateStore.readMeta(getFilesDir(), id, activeId, activePackHash);
         lastSavedStatePromptTokens = meta != null ? meta.promptTokens : 0;
         showRememberedBanner("Loading saved reading…", TEXT_MUTED, 0xD114161D);
         final int loadEpoch = epoch;
-        final File stateFile = StateStore.stateFile(getFilesDir(), id);
+        final File stateFile = StateStore.stateFile(getFilesDir(), id, activeId, activePackHash);
         if (stateFile == null) {
             updateRememberedBanner(false);
             return;
@@ -3231,7 +3587,7 @@ public final class ChatActivity extends Activity {
         worker.execute(() -> {
             if (destroyed || epoch != loadEpoch || !id.equals(chatId)) return;
             if (id.equals(EngineBridge.activeStateChatId())) {
-                StateStore.touch(getFilesDir(), id);
+                StateStore.touch(getFilesDir(), id, activeId, activePackHash);
                 onUi(() -> {
                     if (epoch == loadEpoch && id.equals(chatId)) updateRememberedBanner(true);
                 });
@@ -3242,7 +3598,9 @@ public final class ChatActivity extends Activity {
                 long loadSt = EngineBridge.stateLoadStatus();
                 if (EngineBridge.isStateLoadRefused(loadSt)) {
                     pendingDeferredStateChatId = null;
-                    StateStore.delete(getFilesDir(), id);
+                    pendingDeferredStateModelId = "";
+                    pendingDeferredStatePackHash = "";
+                    StateStore.delete(getFilesDir(), id, activeId, activePackHash);
                     lastSavedStatePromptTokens = 0;
                     onUi(() -> {
                         if (epoch == loadEpoch && id.equals(chatId)) {
@@ -3250,15 +3608,23 @@ public final class ChatActivity extends Activity {
                         }
                     });
                 } else {
-                    pendingDeferredStateChatId = (loadSt == EngineBridge.STATE_STATUS_DEFERRED) ? id : null;
-                    StateStore.touch(getFilesDir(), id);
+                    if (loadSt == EngineBridge.STATE_STATUS_DEFERRED) {
+                        pendingDeferredStateChatId = id;
+                        pendingDeferredStateModelId = activeId;
+                        pendingDeferredStatePackHash = activePackHash;
+                    } else {
+                        pendingDeferredStateChatId = null;
+                        pendingDeferredStateModelId = "";
+                        pendingDeferredStatePackHash = "";
+                    }
+                    StateStore.touch(getFilesDir(), id, activeId, activePackHash);
                     onUi(() -> {
                         if (epoch == loadEpoch && id.equals(chatId)) updateRememberedBanner(true);
                     });
                 }
             } else if (tok != EngineBridge.ERR_UNSUPPORTED) {
-                // State refused (corrupt or incompatible): delete silently + plain note.
-                StateStore.delete(getFilesDir(), id);
+                // State refused (corrupt or incompatible): delete only this model's stale file + plain note.
+                StateStore.delete(getFilesDir(), id, activeId, activePackHash);
                 lastSavedStatePromptTokens = 0;
                 onUi(() -> {
                     if (epoch == loadEpoch && id.equals(chatId)) {
@@ -3281,8 +3647,11 @@ public final class ChatActivity extends Activity {
         final EngineCaps caps = currentCaps();
         if (id == null || !caps.stateSave) return;
         final File filesDir = getFilesDir();
+        final ModelCatalog.ModelEntry active = activeModelEntry();
+        final String activeId = active != null ? active.id : "";
+        final String activePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), active);
         final int capMb = StateStore.normalizeCapMb(getPreferences(0).getInt(StateStore.PREF_CAP_MB, StateStore.DEFAULT_CAP_MB));
-        boolean hasExisting = StateStore.hasState(filesDir, id);
+        boolean hasExisting = StateStore.hasState(filesDir, id, activeId, activePackHash);
         if (!StateStore.shouldSaveAfterReply(promptTokens, lastSavedStatePromptTokens, hasExisting,
                 StateStore.DEFAULT_MIN_TOKENS, filesDir.getUsableSpace(), caps.kvBytesPerToken,
                 StateStore.capBytesFromMb(capMb))) {
@@ -3299,8 +3668,11 @@ public final class ChatActivity extends Activity {
         final EngineCaps caps = currentCaps();
         if (id == null || !caps.stateSave || !id.equals(EngineBridge.activeStateChatId())) return false;
         final File filesDir = getFilesDir();
+        final ModelCatalog.ModelEntry active = activeModelEntry();
+        final String activeId = active != null ? active.id : "";
+        final String activePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), active);
         final int capMb = StateStore.normalizeCapMb(getPreferences(0).getInt(StateStore.PREF_CAP_MB, StateStore.DEFAULT_CAP_MB));
-        boolean hasExisting = StateStore.hasState(filesDir, id);
+        boolean hasExisting = StateStore.hasState(filesDir, id, activeId, activePackHash);
         if (!StateStore.shouldSaveOnLeave(promptTokens, lastSavedStatePromptTokens, hasExisting,
                 StateStore.DEFAULT_MIN_TOKENS, filesDir.getUsableSpace(), caps.kvBytesPerToken,
                 StateStore.capBytesFromMb(capMb))) {
@@ -3314,27 +3686,32 @@ public final class ChatActivity extends Activity {
         final File filesDir = getFilesDir();
         final int capMb = StateStore.normalizeCapMb(getPreferences(0).getInt(StateStore.PREF_CAP_MB, StateStore.DEFAULT_CAP_MB));
         final int saveGen = stateClearGen.get();
+        final ModelCatalog.ModelEntry active = activeModelEntry();
+        final String activeId = active != null ? active.id : "";
+        final String activePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), active);
         final String modelPack = stateModelPackFingerprint();
         final String engineBuild = stateEngineBuildFingerprint();
         final int win = activeWindow();
         worker.execute(() -> {
             if (destroyed || stateClearGen.get() != saveGen) return;
             if (!onLeave && (busy || epoch != saveEpoch || !id.equals(chatId))) return;
-            File tmp = StateStore.tempFile(filesDir, id);
+            File tmp = StateStore.tempFile(filesDir, id, activeId, activePackHash);
             if (tmp == null) return;
             long t0 = System.nanoTime();
             // EngineBridge.saveState atomically checks activeStateChatId == id inside EngineBridge.LOCK.
             long written = EngineBridge.saveState(id, tmp.getAbsolutePath());
             long elapsedMs = (System.nanoTime() - t0) / 1_000_000L;
-            StateStore.Meta meta = new StateStore.Meta(modelPack, engineBuild, win, promptTokens, System.currentTimeMillis());
-            boolean committed = written > 0 && StateStore.commitTempWithMeta(filesDir, id, meta,
+            StateStore.Meta meta = new StateStore.Meta(modelPack, engineBuild, win, promptTokens,
+                    System.currentTimeMillis(), activeId, activePackHash);
+            boolean committed = written > 0 && StateStore.commitTempWithMeta(filesDir, id, activeId, activePackHash, meta,
                     () -> !destroyed && stateClearGen.get() == saveGen
                             && (onLeave || (epoch == saveEpoch && id.equals(chatId))));
             if (committed) {
                 android.util.Log.i("tritspeed", String.format(java.util.Locale.US,
-                        "Saved chat state %s: %s (%d prompt tokens) in %d ms%s",
-                        id, StateStore.formatSize(written), promptTokens, elapsedMs, onLeave ? " [on-leave]" : ""));
-                StateStore.evictToCap(filesDir, StateStore.capBytesFromMb(capMb), id);
+                        "Saved chat state %s (%s): %s (%d prompt tokens) in %d ms%s",
+                        id, activeId, StateStore.formatSize(written), promptTokens, elapsedMs, onLeave ? " [on-leave]" : ""));
+                StateStore.evictToCap(filesDir, StateStore.capBytesFromMb(capMb),
+                        StateStore.stateStem(id, activeId, activePackHash));
                 if (!onLeave) {
                     lastSavedStatePromptTokens = promptTokens;
                     onUi(() -> {
@@ -4959,16 +5336,19 @@ public final class ChatActivity extends Activity {
                 try {
                     final String stateChatId = chatId;
                     final boolean canStateSave = currentCaps().stateSave;
+                    final ModelCatalog.ModelEntry activeForState = activeModelEntry();
+                    final String stateModelId = activeForState != null ? activeForState.id : "";
+                    final String statePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), activeForState);
                     final String stateModelPack = stateModelPackFingerprint();
                     final String stateEngineBuild = stateEngineBuildFingerprint();
                     EngineBridge.generate(modelPath, formatted, stateChatId, () -> {
                         applyEngineEnv(fastModeOn(), replyTokens, extraVisionMb);
-                        // Reload saved state if another caller (e.g. ConnectServer) displaced the live state.
+                        // Reload saved state for the active model if displaced (e.g. ConnectServer or model switch).
                         if (canStateSave && stateChatId != null
                                 && !stateChatId.equals(EngineBridge.activeStateChatId())
-                                && StateStore.hasState(getFilesDir(), stateChatId)) {
+                                && StateStore.hasState(getFilesDir(), stateChatId, stateModelId, statePackHash)) {
                             if (!StateStore.verifyOrDeleteMismatch(getFilesDir(), stateChatId,
-                                    stateModelPack, stateEngineBuild, win)) {
+                                    stateModelPack, stateEngineBuild, win, stateModelId, statePackHash)) {
                                 lastSavedStatePromptTokens = 0;
                                 onUi(() -> {
                                     if (epoch == turn && stateChatId.equals(chatId)) {
@@ -4976,14 +5356,16 @@ public final class ChatActivity extends Activity {
                                     }
                                 });
                             } else {
-                                File sf = StateStore.stateFile(getFilesDir(), stateChatId);
+                                File sf = StateStore.stateFile(getFilesDir(), stateChatId, stateModelId, statePackHash);
                                 if (sf != null) {
                                     long loadedTok = EngineBridge.loadState(sf.getAbsolutePath(), stateChatId, null);
                                     if (loadedTok >= 0) {
                                         long loadSt = EngineBridge.stateLoadStatus();
                                         if (EngineBridge.isStateLoadRefused(loadSt)) {
                                             pendingDeferredStateChatId = null;
-                                            StateStore.delete(getFilesDir(), stateChatId);
+                                            pendingDeferredStateModelId = "";
+                                            pendingDeferredStatePackHash = "";
+                                            StateStore.delete(getFilesDir(), stateChatId, stateModelId, statePackHash);
                                             lastSavedStatePromptTokens = 0;
                                             onUi(() -> {
                                                 if (epoch == turn && stateChatId.equals(chatId)) {
@@ -4991,11 +5373,21 @@ public final class ChatActivity extends Activity {
                                                 }
                                             });
                                         } else {
-                                            pendingDeferredStateChatId = (loadSt == EngineBridge.STATE_STATUS_DEFERRED) ? stateChatId : null;
-                                            StateStore.touch(getFilesDir(), stateChatId);
+                                            if (loadSt == EngineBridge.STATE_STATUS_DEFERRED) {
+                                                pendingDeferredStateChatId = stateChatId;
+                                                pendingDeferredStateModelId = stateModelId;
+                                                pendingDeferredStatePackHash = statePackHash;
+                                            } else {
+                                                pendingDeferredStateChatId = null;
+                                                pendingDeferredStateModelId = "";
+                                                pendingDeferredStatePackHash = "";
+                                            }
+                                            StateStore.Meta m = StateStore.readMeta(getFilesDir(), stateChatId, stateModelId, statePackHash);
+                                            if (m != null) lastSavedStatePromptTokens = m.promptTokens;
+                                            StateStore.touch(getFilesDir(), stateChatId, stateModelId, statePackHash);
                                         }
                                     } else if (loadedTok != EngineBridge.ERR_UNSUPPORTED) {
-                                        StateStore.delete(getFilesDir(), stateChatId);
+                                        StateStore.delete(getFilesDir(), stateChatId, stateModelId, statePackHash);
                                         lastSavedStatePromptTokens = 0;
                                         onUi(() -> {
                                             if (epoch == turn && stateChatId.equals(chatId)) {
@@ -5053,13 +5445,17 @@ public final class ChatActivity extends Activity {
                     activePaceMonitor = null;
                     // Check outcome of any deferred state load after this first reply (handles replies shorter than 1 s too).
                     final String deferredId = pendingDeferredStateChatId;
+                    final String deferredModelId = pendingDeferredStateModelId;
+                    final String deferredPackHash = pendingDeferredStatePackHash;
                     if (deferredId != null && deferredId.equals(chatId)) {
                         long loadSt = EngineBridge.stateLoadStatus();
                         if (loadSt != EngineBridge.STATE_STATUS_DEFERRED) {
                             pendingDeferredStateChatId = null;
+                            pendingDeferredStateModelId = "";
+                            pendingDeferredStatePackHash = "";
                         }
                         if (EngineBridge.isStateLoadRefused(loadSt)) {
-                            StateStore.delete(getFilesDir(), deferredId);
+                            StateStore.delete(getFilesDir(), deferredId, deferredModelId, deferredPackHash);
                             lastSavedStatePromptTokens = 0;
                             onUi(() -> {
                                 if (epoch == turn && deferredId.equals(chatId)) {
@@ -5790,16 +6186,20 @@ public final class ChatActivity extends Activity {
             Toast.makeText(this, "Fast mode preset selected — tap Save to apply", Toast.LENGTH_SHORT).show();
         });
 
-        // 5e: Expert cache slider (Auto / 256..safeMax) + Pinning
+        // 5e: Expert cache slider (per-model Auto / 256..safeMax; defaults to manifest recommendedCacheMb) + Pinning
+        final ModelCatalog.ModelEntry activeModelForSettings = activeModelEntry();
         final long[] memInfo = EngineSetup.readMemInfoMb();
         final boolean curNpuEff = EngineSetup.effectiveNpuPrefill(this);
         final int curKvExtra = ContextWindow.extraKvMb(curMaxCtx, currentCaps().kvBytesPerToken);
         final int autoCacheVal = EngineSetup.autoCacheMb(memInfo[1], memInfo[0], true, curNpuEff, curKvExtra);
         final int safeMaxCache = Math.max(EngineSetup.MIN_CACHE_MB, EngineSetup.safeMaxCacheMb(memInfo[1], memInfo[0], 0, curNpuEff, curKvExtra));
-        final int curCachePref = EngineSetup.cacheMbPref(this);
+        final int curCachePref = EngineSetup.cacheMbForModel(this, activeModelForSettings);
+        final int manifestRecCache = activeModelForSettings != null ? activeModelForSettings.recommendedCacheMb : 0;
 
         android.widget.CheckBox cacheAutoBox = new android.widget.CheckBox(this);
-        cacheAutoBox.setText("Model memory: Auto (currently " + autoCacheVal + " MB; safe max " + safeMaxCache + " MB)");
+        cacheAutoBox.setText("Model memory (" + activeModelShortName() + "): Auto (currently " + autoCacheVal + " MB"
+                + (manifestRecCache > 0 ? ("; manifest rec. " + manifestRecCache + " MB") : "")
+                + "; safe max " + safeMaxCache + " MB)");
         cacheAutoBox.setTextColor(LAVENDER);
         cacheAutoBox.setTextSize(13.5f);
         cacheAutoBox.setChecked(curCachePref == 0);
@@ -6200,6 +6600,8 @@ public final class ChatActivity extends Activity {
                 stateClearGen.incrementAndGet();
                 lastSavedStatePromptTokens = 0;
                 pendingDeferredStateChatId = null;
+                pendingDeferredStateModelId = "";
+                pendingDeferredStatePackHash = "";
                 EngineBridge.reset();
                 updateRememberedBanner(false);
                 forgetStatesBtn.setEnabled(false);
@@ -6220,6 +6622,16 @@ public final class ChatActivity extends Activity {
             fsLp.topMargin = dp(6);
             fields.addView(forgetStatesBtn, fsLp);
         }
+
+        // --- Models manager (download, import, switch) ---
+        TextView modelsRow = new TextView(this);
+        modelsRow.setText("Models (active: " + activeModelDisplayName() + ") — download, import, or switch");
+        modelsRow.setTextColor(MAGENTA);
+        modelsRow.setTypeface(null, Typeface.BOLD);
+        modelsRow.setTextSize(14f);
+        modelsRow.setPadding(0, dp(14), 0, dp(4));
+        modelsRow.setTag("models_manager");
+        fields.addView(modelsRow);
 
         // --- Advanced: Custom local-network model download URL ---
         TextView customModelLbl = new TextView(this);
@@ -6314,6 +6726,10 @@ public final class ChatActivity extends Activity {
         fields.findViewWithTag("connected_apps").setOnClickListener(v -> {
             dialog.dismiss();
             showConnectedApps();
+        });
+        fields.findViewWithTag("models_manager").setOnClickListener(v -> {
+            dialog.dismiss();
+            ModelManagerDialog.show(this, modelManagerHost());
         });
         fields.findViewWithTag("model_check").setOnClickListener(v -> {
             dialog.dismiss();
@@ -6524,6 +6940,9 @@ public final class ChatActivity extends Activity {
                     .putString(WebTools.PREF_SEARXNG_URL, searxVal);
             ed.apply();
 
+            if (activeModelForSettings != null) {
+                EngineSetup.setCacheMbForModel(this, activeModelForSettings.id, cacheMb);
+            }
             if (placementOrPrecisionChanged) {
                 EngineSetup.invalidateGpuCheck(this);
             }

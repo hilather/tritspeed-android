@@ -25,17 +25,20 @@ final class EngineCaps {
             DEFAULT_VISION_WEIGHT_BYTES,
             false,
             false,
+            false,
             false);
 
     static final String FLAG_VISION = "vision";
     static final String FLAG_STATE_SAVE = "state_save";
     static final String FLAG_READ_PACE = "read_pace";
+    static final String FLAG_ONE_PLANE_PACK = "one_plane_pack";
 
     /** Every engine-advertised feature capability flag (verified by HelpCatalogTest). */
     static final String[] ALL_FEATURE_FLAGS = {
             FLAG_VISION,
             FLAG_STATE_SAVE,
-            FLAG_READ_PACE
+            FLAG_READ_PACE,
+            FLAG_ONE_PLANE_PACK
     };
 
     final boolean vision;
@@ -46,11 +49,19 @@ final class EngineCaps {
     final long visionWeightBytes;
     final boolean stateSave;
     final boolean readPace;
+    final boolean onePlanePack;
     final boolean fromEngine;
 
     EngineCaps(boolean vision, int imageMaxPixels, int imageMultiple,
                int maxCtxLimit, int kvBytesPerToken, long visionWeightBytes,
                boolean stateSave, boolean readPace, boolean fromEngine) {
+        this(vision, imageMaxPixels, imageMultiple, maxCtxLimit, kvBytesPerToken,
+                visionWeightBytes, stateSave, readPace, false, fromEngine);
+    }
+
+    EngineCaps(boolean vision, int imageMaxPixels, int imageMultiple,
+               int maxCtxLimit, int kvBytesPerToken, long visionWeightBytes,
+               boolean stateSave, boolean readPace, boolean onePlanePack, boolean fromEngine) {
         this.vision = vision;
         this.imageMaxPixels = Math.max(64 * 64, imageMaxPixels);
         this.imageMultiple = Math.max(1, imageMultiple);
@@ -59,6 +70,7 @@ final class EngineCaps {
         this.visionWeightBytes = Math.max(0L, visionWeightBytes);
         this.stateSave = stateSave;
         this.readPace = readPace;
+        this.onePlanePack = onePlanePack;
         this.fromEngine = fromEngine;
     }
 
@@ -67,6 +79,7 @@ final class EngineCaps {
         if (FLAG_VISION.equals(flag)) return vision;
         if (FLAG_STATE_SAVE.equals(flag)) return stateSave;
         if (FLAG_READ_PACE.equals(flag)) return readPace;
+        if (FLAG_ONE_PLANE_PACK.equals(flag)) return onePlanePack;
         return false;
     }
 
@@ -88,7 +101,8 @@ final class EngineCaps {
             long visBytes = o.optLong("vision_weight_bytes", DEFAULT_VISION_WEIGHT_BYTES);
             boolean stateSave = o.optBoolean(FLAG_STATE_SAVE, false);
             boolean readPace = o.optBoolean(FLAG_READ_PACE, false);
-            return new EngineCaps(vision, maxPx, mult, ctxLim, kvBpt, visBytes, stateSave, readPace, true);
+            boolean onePlane = o.optBoolean(FLAG_ONE_PLANE_PACK, false) || o.optBoolean("dropped_experts", false);
+            return new EngineCaps(vision, maxPx, mult, ctxLim, kvBpt, visBytes, stateSave, readPace, onePlane, true);
         } catch (Exception e) {
             return DEFAULT;
         }

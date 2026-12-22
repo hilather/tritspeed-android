@@ -94,6 +94,28 @@ final class EngineBridge {
         if (loaded) resetNative();
     }
 
+    /**
+     * Unloads the cached native engine and tokenizer under {@link #LOCK} (used when switching or
+     * deleting models), dropping live reading state and cached capabilities so the next turn
+     * cleanly loads the newly selected model pack.
+     */
+    static void unloadEngine() {
+        cachedCapsModel = null;
+        cachedCaps = null;
+        activeStateChatId = null;
+        if (!loaded) return;
+        LOCK.lock();
+        try {
+            activeStateChatId = null;
+            try {
+                trimMemoryNative(2);
+            } catch (UnsatisfiedLinkError ignored) {}
+            resetNative();
+        } finally {
+            LOCK.unlock();
+        }
+    }
+
     static String activeStateChatId() { return activeStateChatId; }
     static void markActiveStateChatId(String chatId) { activeStateChatId = chatId; }
 
@@ -177,11 +199,22 @@ final class EngineBridge {
     private static volatile EngineCaps cachedCaps;
 
     /**
+     * Returns the current engine capabilities, querying the native binary once if not yet cached.
+     * Safe to call before a model folder is chosen (returns {@link EngineCaps#DEFAULT} when unloaded).
+     */
+    static EngineCaps currentCaps() {
+        EngineCaps cur = cachedCaps;
+        if (cur != null) return cur;
+        if (!loaded) return EngineCaps.DEFAULT;
+        return caps("");
+    }
+
+    /**
      * Queries {@code tf_vk_caps} for the given model folder (cached per model path).
      * Returns {@link EngineCaps#DEFAULT} if the engine does not yet export {@code tf_vk_caps}.
      */
     static EngineCaps caps(String modelPath) {
-        if (!loaded || modelPath == null || modelPath.isEmpty()) return EngineCaps.DEFAULT;
+        if (!loaded || modelPath == null) return EngineCaps.DEFAULT;
         EngineCaps cur = cachedCaps;
         if (cur != null && modelPath.equals(cachedCapsModel)) return cur;
         try {
@@ -244,6 +277,7 @@ final class EngineBridge {
         TRIM_EXEC.execute(() -> {
             if (depth >= 2 && LOCK.tryLock()) {
                 try {
+                    activeStateChatId = null;
                     trimMemoryNative(2);
                 } catch (UnsatisfiedLinkError ignored) {
                 } finally {

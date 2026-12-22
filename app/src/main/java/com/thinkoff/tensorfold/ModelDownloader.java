@@ -125,15 +125,18 @@ final class ModelDownloader {
     }
 
     private final Manifest manifest;
+    private final ModelCatalog.ModelEntry catalogEntry;
     private final File destDir;
     private final Context appContext;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
+    private final AtomicBoolean deletePartsOnStop = new AtomicBoolean(false);
     private final AtomicBoolean running = new AtomicBoolean(false);
     private Thread worker;
     /** The connection being read, so pause() can close it instead of waiting out a blocked read (up to 60 s). */
     private volatile HttpURLConnection activeConn;
 
     private static ModelDownloader instance;
+    private static String instanceModelId = "";
 
     /** One downloader per process, shared by the activity (progress) and DownloadService (the work). */
     static synchronized ModelDownloader get(Context ctx) throws Exception {
@@ -142,20 +145,60 @@ final class ModelDownloader {
             Manifest mf = loadManifest(app);
             File ext = app.getExternalFilesDir(null);
             if (ext == null) throw new IOException("External storage unavailable");
-            instance = new ModelDownloader(app, mf, new File(ext, mf.folder));
+            instance = new ModelDownloader(app, mf, null, new File(ext, mf.folder));
+            instanceModelId = "";
         }
         return instance;
     }
 
+    /**
+     * Returns a downloader bound to a specific {@link ModelCatalog.ModelEntry}.
+     * Refuses to replace an actively running download for another model.
+     */
+    static synchronized ModelDownloader forEntry(Context ctx, ModelCatalog.ModelEntry entry) throws Exception {
+        if (entry == null) throw new IOException("No model selected");
+        if (instance != null && instance.isRunning()) {
+            if (entry.id.equals(instanceModelId)) return instance;
+            throw new IOException("Another model download is already running (" + instance.manifest.name + "). Pause or cancel it first.");
+        }
+        Context app = ctx.getApplicationContext();
+        File ext = app.getExternalFilesDir(null);
+        if (ext == null) throw new IOException("External storage unavailable");
+        Manifest mf = entry.toDownloaderManifest();
+        File dir = new File(ext, entry.folder);
+        instance = new ModelDownloader(app, mf, entry, dir);
+        instanceModelId = entry.id;
+        return instance;
+    }
+
+    static synchronized ModelDownloader currentInstance() {
+        return instance;
+    }
+
+    static synchronized String activeModelId() {
+        return (instance != null && instance.isRunning()) ? instanceModelId : "";
+    }
+
+    static synchronized boolean isAnyRunning() {
+        return instance != null && instance.isRunning();
+    }
+
     ModelDownloader(Context ctx, File destDir) throws Exception {
-        this(ctx, loadManifest(ctx), destDir);
+        this(ctx, loadManifest(ctx), null, destDir);
     }
 
     ModelDownloader(Context ctx, Manifest manifest, File destDir) {
+        this(ctx, manifest, null, destDir);
+    }
+
+    ModelDownloader(Context ctx, Manifest manifest, ModelCatalog.ModelEntry catalogEntry, File destDir) {
         this.appContext = ctx.getApplicationContext();
         this.manifest = manifest;
+        this.catalogEntry = catalogEntry;
         this.destDir = destDir;
     }
+
+    ModelCatalog.ModelEntry getCatalogEntry() { return catalogEntry; }
 
     File getDestDir() { return destDir; }
 
@@ -239,21 +282,34 @@ final class ModelDownloader {
 
     /** Null if downloading is fine on the current network, else the reason it is not. */
     static String networkProblem(Context ctx) {
+        return networkProblem(ctx, ModelCatalog.effectiveBaseUrl(ctx));
+    }
+
+    static String networkProblem(Context ctx, String targetBaseUrl) {
         ConnectivityManager cm = (ConnectivityManager) ctx.getSystemService(Context.CONNECTIVITY_SERVICE);
         Network n = cm == null ? null : cm.getActiveNetwork();
         NetworkCapabilities caps = n == null ? null : cm.getNetworkCapabilities(n);
-        boolean hasCustom = !customBaseUrl(ctx).isEmpty();
+        boolean hasCustom = targetBaseUrl != null && !targetBaseUrl.trim().isEmpty();
+        boolean isLan = false;
+        if (hasCustom) {
+            try {
+                isLan = ModelCatalog.isPrivateLanHost(new java.net.URI(targetBaseUrl.trim()).getHost());
+            } catch (Exception ignored) {}
+        }
         if (caps == null) {
-            return hasCustom ? "No Wi-Fi or network connection." : "No internet connection.";
+            return isLan ? "No Wi-Fi or local network connection." : "No internet connection.";
         }
         boolean hasLocalTransport = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
                 || caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
-        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && !(hasCustom && hasLocalTransport)) {
-            return hasCustom ? "Connect to your local Wi-Fi network." : "No internet connection.";
+        if (isLan && !hasLocalTransport) {
+            return "Connect to your local Wi-Fi network for LAN downloads.";
         }
-        boolean unmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) || (hasCustom && hasLocalTransport);
+        if (!caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && !(isLan && hasLocalTransport)) {
+            return isLan ? "Connect to your local Wi-Fi network." : "No internet connection.";
+        }
+        boolean unmetered = caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED) || (isLan && hasLocalTransport);
         if (!unmetered && !mobileDataAllowed(ctx)) {
-            return "On mobile data. Connect to Wi-Fi, or turn on \"Use mobile data\" below.";
+            return "On mobile data. Connect to Wi-Fi, or allow mobile data in Settings → Models.";
         }
         return null;
     }
@@ -336,8 +392,9 @@ final class ModelDownloader {
     }
 
     static void validateFolder(String folder) throws IOException {
-        if (folder == null || folder.isEmpty() || folder.contains("/") || folder.contains("\\")
-                || folder.contains("..") || !folder.matches("[A-Za-z0-9._-]+")) {
+        if (folder == null || folder.isEmpty() || folder.startsWith(".")
+                || folder.contains("/") || folder.contains("\\")
+                || folder.contains("..") || !folder.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")) {
             throw new IOException("Unsafe manifest folder: " + folder);
         }
     }
@@ -385,6 +442,7 @@ final class ModelDownloader {
     }
 
     void pause() {
+        deletePartsOnStop.set(false);
         cancelled.set(true);
         Thread t = worker;
         if (t != null) t.interrupt();
@@ -392,32 +450,87 @@ final class ModelDownloader {
         if (c != null) new Thread(c::disconnect, "download-pause").start();
     }
 
+    /** Stops the transfer and removes partial .part files so the download is cancelled cleanly. */
+    void cancel() {
+        deletePartsOnStop.set(true);
+        cancelled.set(true);
+        Thread t = worker;
+        if (t != null) t.interrupt();
+        HttpURLConnection c = activeConn;
+        if (c != null) new Thread(c::disconnect, "download-cancel").start();
+        cleanupPartialFiles();
+    }
+
+    void cleanupPartialFiles() {
+        for (ManifestFile f : manifest.files) {
+            File part = new File(destDir, f.path + ".part");
+            File meta = new File(destDir, f.path + ".part.meta");
+            if (part.isFile()) part.delete();
+            if (meta.isFile()) meta.delete();
+        }
+    }
+
     void start(Listener listener) {
         if (!running.compareAndSet(false, true)) return;
         cancelled.set(false);
+        deletePartsOnStop.set(false);
         worker = new Thread(() -> {
             try {
                 runDownload(listener);
             } finally {
+                if (deletePartsOnStop.get()) cleanupPartialFiles();
                 running.set(false);
             }
         }, "tf-model-dl");
         worker.start();
     }
 
+    private String resolveUrlForDownload(ManifestFile f) throws IOException {
+        if (catalogEntry != null) {
+            return ModelCatalog.resolveDownloadUrl(catalogEntry, f, ModelCatalog.effectiveBaseUrl(appContext));
+        }
+        return resolveFileUrl(manifest, f, customBaseUrl(appContext));
+    }
+
+    private boolean isCustomSourceForDownload() {
+        if (catalogEntry != null) {
+            String base = ModelCatalog.effectiveBaseUrl(appContext);
+            return !ModelCatalog.isHuggingFaceHost(base);
+        }
+        return !customBaseUrl(appContext).isEmpty();
+    }
+
     private void runDownload(Listener listener) {
         try {
+            if (manifest.files.isEmpty()) {
+                listener.onError("No file list in manifest. Fetch a manifest URL in Settings → Models or import a local folder.");
+                return;
+            }
             if (!destDir.exists() && !destDir.mkdirs()) {
                 listener.onError("Could not create model directory: " + destDir.getAbsolutePath());
                 return;
             }
+            long doneBeforeStart = currentDownloadedBytes();
             long rem = remainingBytes();
-            if (!DraftHeadBuilder.present(destDir)) rem += DraftHeadBuilder.expectedSize();
+            boolean expectsSafetensorsDraft = false;
+            for (ManifestFile f : manifest.files) {
+                if ("model.safetensors.index.json".equals(f.path)) {
+                    expectsSafetensorsDraft = true;
+                    break;
+                }
+            }
+            if (expectsSafetensorsDraft && !DraftHeadBuilder.present(destDir)) {
+                rem += DraftHeadBuilder.expectedSize();
+            }
+            long needBytes = rem + SAFETY_MARGIN_BYTES;
+            if (catalogEntry != null && catalogEntry.minFreeBytes > 0L && doneBeforeStart == 0L) {
+                needBytes = Math.max(needBytes, catalogEntry.minFreeBytes);
+            }
             long avail = availableBytes();
-            if (avail >= 0 && rem + SAFETY_MARGIN_BYTES > avail) {
+            if (avail >= 0 && needBytes > avail) {
                 listener.onError(String.format(Locale.US,
-                        "Not enough storage: need %s free (+1 GB margin), only %s available.",
-                        formatBytes(rem), formatBytes(avail)));
+                        "Not enough storage: need %s free, only %s available.",
+                        formatBytes(needBytes), formatBytes(avail)));
                 return;
             }
 
@@ -450,7 +563,8 @@ final class ModelDownloader {
 
                 File part = new File(destDir, f.path + ".part");
                 File partMeta = new File(destDir, f.path + ".part.meta");
-                String expectedMeta = f.sha256 + "\n" + resolveFileUrl(manifest, f, customBaseUrl(appContext));
+                String expectedUrl = resolveUrlForDownload(f);
+                String expectedMeta = f.sha256 + "\n" + expectedUrl;
                 if (part.isFile()) {
                     boolean stale = part.length() > f.size;
                     if (!stale && partMeta.isFile()) {
@@ -478,14 +592,19 @@ final class ModelDownloader {
                     try {
                         String net = networkProblem(appContext);
                         if (net != null) throw new IOException(net);
-                        downloadSingleFile(f, part, completedBeforeCurrent, i + 1, totalFiles, listener);
+                        String streamedSha = downloadSingleFile(f, part, completedBeforeCurrent, i + 1, totalFiles, listener);
                         if (cancelled.get()) {
                             listener.onPaused(currentDownloadedBytes(), manifest.totalBytes);
                             return;
                         }
-                        listener.onProgress(completedBeforeCurrent + f.size, manifest.totalBytes,
-                                i + 1, totalFiles, f.path, 0.0, "Verifying SHA-256");
-                        String actualSha = sha256File(part);
+                        String actualSha;
+                        if (streamedSha != null && !streamedSha.isEmpty()) {
+                            actualSha = streamedSha;
+                        } else {
+                            listener.onProgress(completedBeforeCurrent + f.size, manifest.totalBytes,
+                                    i + 1, totalFiles, f.path, 0.0, "Verifying SHA-256");
+                            actualSha = sha256File(part);
+                        }
                         if (cancelled.get()) {
                             listener.onPaused(currentDownloadedBytes(), manifest.totalBytes);
                             return;
@@ -531,6 +650,9 @@ final class ModelDownloader {
                     listener.onError("Could not finalize file: " + f.path);
                     return;
                 }
+                if (catalogEntry != null && f.path.equals(catalogEntry.packFile)) {
+                    ModelCatalog.writeVerifiedPackSha(destDir, target, f.sha256);
+                }
                 partMeta.delete();
                 completedBeforeCurrent += f.size;
             }
@@ -544,9 +666,9 @@ final class ModelDownloader {
                 }
             }
 
-            // The draft head (two tokens per pass) is not in the checkpoint as the engine needs it;
-            // build it once from the downloaded weights (about 430 MB, a minute or two).
-            if (!DraftHeadBuilder.present(destDir)) {
+            // The draft head (two tokens per pass) is built once from safetensors shards when present.
+            if (expectsSafetensorsDraft && new File(destDir, "model.safetensors.index.json").isFile()
+                    && !DraftHeadBuilder.present(destDir)) {
                 String src = manifest.repo.substring(manifest.repo.lastIndexOf('/') + 1);
                 boolean built;
                 try {
@@ -578,14 +700,18 @@ final class ModelDownloader {
         }
     }
 
-    private void downloadSingleFile(ManifestFile f, File part, long baseCompleted,
-                                    int fileIdx, int fileCount, Listener listener) throws IOException {
+    /**
+     * Downloads one file (resuming from {@code part} if present). When downloaded fresh from offset 0,
+     * computes SHA-256 inline while streaming and returns the lowercase hex digest to skip a second full-disk
+     * read pass; returns {@code null} when resumed or already at target size (caller hashes the file).
+     */
+    private String downloadSingleFile(ManifestFile f, File part, long baseCompleted,
+                                      int fileIdx, int fileCount, Listener listener) throws IOException {
         long existing = part.isFile() ? part.length() : 0L;
-        if (existing == f.size) return;
+        if (existing == f.size) return null;
 
-        String customBase = customBaseUrl(appContext);
-        boolean isCustom = !customBase.isEmpty();
-        String fileUrl = resolveFileUrl(manifest, f, customBase);
+        boolean isCustom = isCustomSourceForDownload();
+        String fileUrl = resolveUrlForDownload(f);
         HttpURLConnection conn = openFollowingRedirects(fileUrl, existing, isCustom);
         activeConn = conn;
         if (cancelled.get()) conn.disconnect();
@@ -621,6 +747,15 @@ final class ModelDownloader {
                 }
             }
 
+            MessageDigest streamMd = null;
+            if (!append && existing == 0L) {
+                try {
+                    streamMd = MessageDigest.getInstance("SHA-256");
+                } catch (Exception ignored) {
+                    streamMd = null;
+                }
+            }
+
             long written = existing;
             long lastReportMs = System.currentTimeMillis();
             long lastReportBytes = written;
@@ -630,12 +765,13 @@ final class ModelDownloader {
                  OutputStream out = new FileOutputStream(part, append)) {
                 int n;
                 while ((n = in.read(buf)) != -1) {
-                    if (cancelled.get()) return;
+                    if (cancelled.get()) return null;
                     if (written + n > f.size) {
                         throw new IOException("Download exceeded expected size for " + f.path
                                 + " (expected " + formatBytes(f.size) + ")");
                     }
                     out.write(buf, 0, n);
+                    if (streamMd != null) streamMd.update(buf, 0, n);
                     written += n;
                     long now = System.currentTimeMillis();
                     long dt = now - lastReportMs;
@@ -654,6 +790,10 @@ final class ModelDownloader {
                 throw new IOException("Truncated download for " + f.path
                         + " (" + formatBytes(written) + " / " + formatBytes(f.size) + ")");
             }
+            if (!cancelled.get() && streamMd != null) {
+                return ModelCheck.hex(streamMd.digest());
+            }
+            return null;
         } finally {
             activeConn = null;
             conn.disconnect();
@@ -683,6 +823,9 @@ final class ModelDownloader {
         if (!isCustomSource && !"https".equals(proto)) {
             return "Refused non-HTTPS redirect during Hugging Face download";
         }
+        if (isCustomSource && "http".equals(proto) && !ModelCatalog.isPrivateLanHost(current.getHost())) {
+            return "Refused cleartext HTTP to non-LAN host: " + current.getHost();
+        }
         if (isCustomSource && hop > 0) {
             boolean initialHttps = "https".equalsIgnoreCase(initial.getProtocol());
             if (initialHttps && !"https".equals(proto)) {
@@ -704,6 +847,9 @@ final class ModelDownloader {
             URL curUrl = new URL(current);
             String hopErr = validateRedirectHop(initial, curUrl, hops, isCustomSource);
             if (hopErr != null) throw new IOException(hopErr);
+            if ("http".equalsIgnoreCase(curUrl.getProtocol())) {
+                ModelCatalog.verifyResolvedPrivateLanHost(curUrl.getHost());
+            }
             HttpURLConnection conn = (HttpURLConnection) curUrl.openConnection();
             conn.setInstanceFollowRedirects(false);
             conn.setConnectTimeout(CONNECT_TIMEOUT_MS);
