@@ -5,17 +5,37 @@
 #extension GL_EXT_shader_16bit_storage : require
 #include "../common.glsl"
 
-// P1 (near-exact, M = 64 / 256): VK_KHR_cooperative_matrix f16x16->f16 (M64 x N32 x K16)
-// for 5-bit P953 body!
-// - Uses scalar float16_t shared arrays (matching coopmat component type) and RowMajor layout for ALL
-//   coopMatLoad/coopMatStore calls so Stride/Layout are unambiguous on Adreno 840.
-// - Unpacks 64 P953 weights per row ONCE into RowMajor shB[64, 32] via 0x64006400 magic decode.
-// - Runs 4 x K=16 coopMatMulAdds per K=64 sub-block (safe against fp16 overflow even for +-17 weights),
-//   then widens to FP32 and accumulates into shAcc with the g=256 fp16 scale!
-// - 18 KB SLM total (<= 32 KB). Dispatch: ((N + 31) / 32, (M + 63) / 64, 1) with 64 threads/WG.
+// P1 (near-exact, M=64/256): M-reusing VK_KHR_cooperative_matrix f16x16->f16 for 5-bit P953 body!
+// - Direct StorageBuffer coopMatLoad(mA, XH, ...) -> ZERO shA copy, ZERO shA barriers!
+// - Decodes each 5-bit weight tile ONCE into RowMajor shB and reuses register-resident mB across
+//   ALL M_TILES (up to 4 x 64 = 256 tokens per WG)!
+// - Variants:
+//     * -DN_TILE=32 -DM_TILES=1 (M=64 wide shapes):  K_STEP=64  (2 chunks/row), 16.1 KB SLM
+//     * -DN_TILE=16 -DM_TILES=1 (M=64 N<=512):       K_STEP=128 (4 chunks/row, all 64 lanes active!), 10.1 KB SLM
+//     * -DN_TILE=16 -DM_TILES=4 (M=256 all shapes):  K_STEP=128 (4x weight reuse, all 64 lanes active!), 22.1 KB SLM
+// Dispatch: ((N + N_TILE - 1) / N_TILE, (M + 64*M_TILES - 1) / (64*M_TILES), 1) with 64 threads/WG.
+#ifndef N_TILE
+#define N_TILE 32
+#endif
+#ifndef M_TILES
+#define M_TILES 1
+#endif
+
+#if N_TILE == 16
+#define K_STEP 128
+#define N_STEPS 2
+#define N_CHUNKS 4
+#define N_SUBS 8
+#else
+#define K_STEP 64
+#define N_STEPS 4
+#define N_CHUNKS 2
+#define N_SUBS 4
+#endif
+
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf  { uvec4 XH8[]; }; // [M, K/8]
+layout(set = 0, binding = 0) readonly buffer XBuf  { float16_t XH[]; }; // [M, K] RowMajor
 layout(set = 0, binding = 1) readonly buffer WABuf { uvec4 W_A[]; };
 layout(set = 0, binding = 2) readonly buffer WBBuf { uint  W_B[]; };
 layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
@@ -27,11 +47,10 @@ layout(push_constant) uniform PC {
     uint _pad;
 } pc;
 
-shared float16_t shA[64 * 16];     // 2 KB RowMajor [64, 16], stride = 16
-shared float16_t shB[64 * 32];     // 4 KB RowMajor [64, 32], stride = 32
-shared float     shWsc[32];
-shared float16_t shC[64 * 32];     // 4 KB
-shared float     shAcc[64 * 32];   // 8 KB
+shared float16_t shB[K_STEP * N_TILE];          // 4 KB
+shared float     shWsc[N_TILE];
+shared float16_t shC[64 * N_TILE];              // 2 KB (N=16) or 4 KB (N=32)
+shared float     shAcc[M_TILES][64 * N_TILE];   // 4..16 KB
 
 uint p953_row_bytes(uint k) {
     return ((k >> 1u) + (k >> 3u) + (k >> 7u) + 15u) & ~15u;
@@ -44,15 +63,9 @@ f16vec2 dec2_5b_f16(uint pair_lo5) {
     return h + mix(f16vec2(float16_t(0.0)), delta, is15);
 }
 
-void store_f16x2_shA(uint base, uint v) {
-    f16vec2 h = unpackFloat2x16(v);
-    shA[base + 0u] = h.x;
-    shA[base + 1u] = h.y;
-}
-
 void store_f16x2_shB(uint k0, uint rloc, f16vec2 h) {
-    shB[(k0 + 0u) * 32u + rloc] = h.x;
-    shB[(k0 + 1u) * 32u + rloc] = h.y;
+    shB[(k0 + 0u) * uint(N_TILE) + rloc] = h.x;
+    shB[(k0 + 1u) * uint(N_TILE) + rloc] = h.y;
 }
 
 void unpack6_to_shB(uint w, uint k0, uint rloc) {
@@ -64,40 +77,54 @@ void unpack6_to_shB(uint w, uint k0, uint rloc) {
     store_f16x2_shB(k0 + 4u, rloc, dec2_5b_f16(p2));
 }
 
+#define ACCUM_SHC_MT(MT, MC_VAR) { \
+    coopMatStore((MC_VAR), shC, 0, uint(N_TILE), gl_CooperativeMatrixLayoutRowMajor); \
+    barrier(); \
+    for (uint i = t; i < 64u * uint(N_TILE); i += 64u) { \
+        uint rl = i % uint(N_TILE); \
+        shAcc[(MT)][i] = fma(float(shC[i]), shWsc[rl], shAcc[(MT)][i]); \
+    } \
+    barrier(); \
+}
+
 void main() {
     uint t = gl_LocalInvocationID.x;
-    uint row0 = gl_WorkGroupID.x * 32u;
-    uint tok0 = gl_WorkGroupID.y * 64u;
+    uint row0 = gl_WorkGroupID.x * uint(N_TILE);
+    uint tok0 = gl_WorkGroupID.y * uint(64 * M_TILES);
     if (row0 >= pc.n || tok0 >= pc.m_tok) return;
-    uint tok_idx = min(tok0 + t, pc.m_tok - 1u);
 
     uint rb = p953_row_bytes(pc.k);
     uint ng = pc.k >> 8u;
-    uint k8 = pc.k >> 3u;
     uint wb_off_b = pc.k >> 1u;
     uint sc_off_b = (pc.k >> 1u) + (pc.k >> 3u);
 
-    for (uint i = t; i < 64u * 32u; i += 64u) shAcc[i] = 0.0;
+    for (uint mt = 0u; mt < uint(M_TILES); ++mt) {
+        for (uint i = t; i < 64u * uint(N_TILE); i += 64u) shAcc[mt][i] = 0.0;
+    }
     barrier();
 
-    uint rloc = t >> 1u;
-    uint csub = t & 1u;
+#if N_TILE == 16
+    uint rloc = t >> 2u;   // 0..15
+    uint csub = t & 3u;    // 0..3 (4 chunks = 128 weights/row, 100% active!)
+#else
+    uint rloc = t >> 1u;   // 0..31
+    uint csub = t & 1u;    // 0..1 (2 chunks = 64 weights/row, 100% active!)
+#endif
     uint rglob = min(row0 + rloc, pc.n - 1u);
     uint wa_row = (rglob * rb) >> 4u;
     uint wb_row = (rglob * rb + wb_off_b) >> 2u;
-    uint a0 = t * 16u;
     uint kb0 = csub * 32u;
 
     for (uint g = 0u; g < ng; ++g) {
-        if (t < 32u) {
+        if (t < uint(N_TILE)) {
             uint rg = min(row0 + t, pc.n - 1u);
             uint scr = (rg * rb + sc_off_b) >> 2u;
             vec2 sc2 = unpackHalf2x16(W_B[scr + (g >> 1u)]);
             shWsc[t] = ((g & 1u) == 0u) ? sc2.x : sc2.y;
         }
 
-        for (uint s64 = 0u; s64 < 4u; ++s64) {
-            uint ci = g * 8u + s64 * 2u + csub;
+        for (uint st = 0u; st < uint(N_STEPS); ++st) {
+            uint ci = g * 8u + st * uint(N_CHUNKS) + csub;
             uvec4 wa = W_A[wa_row + ci];
             uint wb = W_B[wb_row + ci];
             uint hi10 = ((wa.x >> 30u) & 3u)
@@ -113,44 +140,59 @@ void main() {
             store_f16x2_shB(kb0 + 30u, rloc, dec2_5b_f16((hi10 & 0x0000001Fu) | ((hi10 & 0x000003E0u) << 11u)));
             barrier();
 
-            coopmat<float16_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> mC =
-                coopmat<float16_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(float16_t(0.0));
-            for (uint sub = 0u; sub < 4u; ++sub) {
-                uint x_u4 = tok_idx * k8 + g * 32u + s64 * 8u + sub * 2u;
-                uvec4 xa0 = XH8[x_u4 + 0u];
-                uvec4 xa1 = XH8[x_u4 + 1u];
-                store_f16x2_shA(a0 +  0u, xa0.x);
-                store_f16x2_shA(a0 +  2u, xa0.y);
-                store_f16x2_shA(a0 +  4u, xa0.z);
-                store_f16x2_shA(a0 +  6u, xa0.w);
-                store_f16x2_shA(a0 +  8u, xa1.x);
-                store_f16x2_shA(a0 + 10u, xa1.y);
-                store_f16x2_shA(a0 + 12u, xa1.z);
-                store_f16x2_shA(a0 + 14u, xa1.w);
-                barrier();
+            coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator> mC0 =
+                coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator>(float16_t(0.0));
+#if M_TILES >= 2
+            coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator> mC1 =
+                coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator>(float16_t(0.0));
+#endif
+#if M_TILES >= 4
+            coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator> mC2 =
+                coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator>(float16_t(0.0));
+            coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator> mC3 =
+                coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator>(float16_t(0.0));
+#endif
+
+            uint k_base = g * 256u + st * uint(K_STEP);
+            for (uint sub = 0u; sub < uint(N_SUBS); ++sub) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, N_TILE, gl_MatrixUseB> mB;
+                coopMatLoad(mB, shB, sub * 16u * uint(N_TILE), uint(N_TILE), gl_CooperativeMatrixLayoutRowMajor);
+                uint k_off = k_base + sub * 16u;
+
                 coopmat<float16_t, gl_ScopeSubgroup, 64, 16, gl_MatrixUseA> mA;
-                coopmat<float16_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseB> mB;
-                coopMatLoad(mA, shA, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(mB, shB, sub * 16u * 32u, 32, gl_CooperativeMatrixLayoutRowMajor);
-                mC = coopMatMulAdd(mA, mB, mC);
-                barrier();
+                coopMatLoad(mA, XH, (tok0 + 0u) * pc.k + k_off, pc.k, gl_CooperativeMatrixLayoutRowMajor);
+                mC0 = coopMatMulAdd(mA, mB, mC0);
+#if M_TILES >= 2
+                coopMatLoad(mA, XH, (tok0 + 64u) * pc.k + k_off, pc.k, gl_CooperativeMatrixLayoutRowMajor);
+                mC1 = coopMatMulAdd(mA, mB, mC1);
+#endif
+#if M_TILES >= 4
+                coopMatLoad(mA, XH, (tok0 + 128u) * pc.k + k_off, pc.k, gl_CooperativeMatrixLayoutRowMajor);
+                mC2 = coopMatMulAdd(mA, mB, mC2);
+                coopMatLoad(mA, XH, (tok0 + 192u) * pc.k + k_off, pc.k, gl_CooperativeMatrixLayoutRowMajor);
+                mC3 = coopMatMulAdd(mA, mB, mC3);
+#endif
             }
 
-            coopMatStore(mC, shC, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
-            barrier();
-            for (uint i = t; i < 64u * 32u; i += 64u) {
-                uint rl = i & 31u;
-                shAcc[i] = fma(float(shC[i]), shWsc[rl], shAcc[i]);
-            }
-            barrier();
+            ACCUM_SHC_MT(0, mC0)
+#if M_TILES >= 2
+            ACCUM_SHC_MT(1, mC1)
+#endif
+#if M_TILES >= 4
+            ACCUM_SHC_MT(2, mC2)
+            ACCUM_SHC_MT(3, mC3)
+#endif
         }
     }
 
-    for (uint i = t; i < 64u * 32u; i += 64u) {
-        uint m = i >> 5u;
-        uint rl = i & 31u;
-        if (tok0 + m < pc.m_tok && row0 + rl < pc.n) {
-            Y[(tok0 + m) * pc.n + row0 + rl] = to_bf16(shAcc[i]);
+    for (uint mt = 0u; mt < uint(M_TILES); ++mt) {
+        uint tm0 = tok0 + mt * 64u;
+        for (uint i = t; i < 64u * uint(N_TILE); i += 64u) {
+            uint m = i / uint(N_TILE);
+            uint rl = i - m * uint(N_TILE);
+            if (tm0 + m < pc.m_tok && row0 + rl < pc.n) {
+                Y[(tm0 + m) * pc.n + row0 + rl] = to_bf16(shAcc[mt][i]);
+            }
         }
     }
 }

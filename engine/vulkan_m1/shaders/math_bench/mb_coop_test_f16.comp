@@ -4,17 +4,20 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
 #extension GL_EXT_shader_16bit_storage : require
 
-// Step 0 Deterministic Self-Test for VK_KHR_cooperative_matrix f16 (64x32x16, scalar RowMajor, 2 K-subtiles).
-// Exercises both non-zero element offset in coopMatLoad(shB, sub * 16 * 32, ...) and loop-carried mC accumulation!
+// Step 0 Deterministic Self-Test for VK_KHR_cooperative_matrix f16 (64x32x16):
+// Exercises:
+//   1. Direct StorageBuffer coopMatLoad(mA, GA, sub * 16u, 32u, RowMajor) (non-tight global stride!)
+//   2. Workgroup scalar RowMajor coopMatLoad(mB, shB, sub * 16u * 32u, 32u, RowMajor) (non-zero offset!)
+//   3. Loop-carried mC = coopMatMulAdd(mA, mB, mC) across 2 K-subtiles (K_total = 32)
 // Computes C[m, n] = 32*m + n + 1 (exact in fp16 for all m in 0..63, n in 0..31: max = 2048):
-//   sub=0: A0[m, 0] = 1, A0[m, 1] = m;  B0[0, n] = n, B0[1, n] = 32   -> 32*m + n
-//   sub=1: A1[m, 15] = 1;               B1[15, n] = 1                  -> +1
-// Dispatch: (1, 1, 1) with 64 threads. Output: float OUT[64 * 32].
+//   sub=0: GA[m, 0] = 1, GA[m, 1] = m;  B0[0, n] = n, B0[1, n] = 32   -> 32*m + n
+//   sub=1: GA[m, 31] = 1;               B1[15, n] = 1                  -> +1
+// Dispatch: (1, 1, 1) with 64 threads.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) writeonly buffer OutBuf { float OUT[]; };
+layout(set = 0, binding = 0) readonly  buffer InABuf { float16_t GA[]; }; // [64, 32] RowMajor
+layout(set = 0, binding = 1) writeonly buffer OutBuf { float OUT[]; };    // [64, 32]
 
-shared float16_t shA[64 * 16];
 shared float16_t shB[32 * 32]; // 2 x [16, 32] RowMajor K-subtiles
 shared float16_t shC[64 * 32];
 
@@ -32,19 +35,11 @@ void main() {
         coopmat<float16_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(float16_t(0.0));
 
     for (uint sub = 0u; sub < 2u; ++sub) {
-        for (uint k = 0u; k < 16u; ++k) {
-            float v = (sub == 0u)
-                ? ((k == 0u) ? 1.0 : ((k == 1u) ? float(t) : 0.0))
-                : ((k == 15u) ? 1.0 : 0.0);
-            shA[t * 16u + k] = float16_t(v);
-        }
-        barrier();
         coopmat<float16_t, gl_ScopeSubgroup, 64, 16, gl_MatrixUseA> mA;
         coopmat<float16_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseB> mB;
-        coopMatLoad(mA, shA, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mA, GA, sub * 16u, 32, gl_CooperativeMatrixLayoutRowMajor);
         coopMatLoad(mB, shB, sub * 16u * 32u, 32, gl_CooperativeMatrixLayoutRowMajor);
         mC = coopMatMulAdd(mA, mB, mC);
-        barrier();
     }
     coopMatStore(mC, shC, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
     barrier();
