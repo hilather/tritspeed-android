@@ -76,7 +76,16 @@ enum {
     VK_PIPE_HERETIC_COL_SCALE = 70,
     VK_PIPE_GDN_RECUR_CHUNK16 = 71,
     VK_PIPE_GDN_RECUR_CHUNK32 = 72,
-    VK_PIPE_COUNT = 73
+    VK_PIPE_HC_DOWN_INJ_Q4_M2 = 73,
+    VK_PIPE_GDN_FUSED_M2 = 74,
+    VK_PIPE_QSA_FUSED_M2 = 75,
+    VK_PIPE_MOE_COMBINE_WB_NORM_M2 = 76,
+    VK_PIPE_Q4_GEMV_WB_NORM_M2 = 77,
+    VK_PIPE_ROUTER_FUSED_M2 = 78,
+    VK_PIPE_TS_GATE_UP_ROT_SH_M2 = 79,
+    VK_PIPE_TS_DOWN_ROT_SH_M2 = 80,
+    VK_PIPE_ARGMAX_M2 = 81,
+    VK_PIPE_COUNT = 82
 };
 
 typedef struct TfVkSpv {
@@ -123,6 +132,7 @@ int tf_vk_l0_submit_static_wait(void *ctx, uint32_t slot);
 void tf_vk_l0_ts_reset(void *ctx, uint32_t count);
 void tf_vk_l0_ts(void *ctx, uint32_t idx);
 int tf_vk_l0_ts_read(void *ctx, uint32_t count, double *out_ms);
+void tf_vk_l0_get_counts(void *ctx, uint64_t *out_dispatches, uint64_t *out_barriers);
 int tf_vk_thermal_status(void);
 void tf_vk_install_sigusr1_noop(void);
 uint32_t tf_vk_sigusr1_count(void);

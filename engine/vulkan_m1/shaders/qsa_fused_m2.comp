@@ -1,0 +1,240 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+
+// Fused M=2 QSA Q/K prep (RMSNorm + partial RoPE + KV cache store) + causal attention + sigmoid gate.
+// Eliminates qsa_prep_mb dispatch, barrier, and b_qsa_q DRAM round-trip; 100% bit-identical to qsa_prep_mb + qsa_attn_mb.
+// Only head == kvh * (nq / nkv) writes KC/VC at pos0 and pos0+1; all heads use register-computed K/V for pos0..pos0+1 (zero race!).
+// Dispatch: (NQ, 1, 1) with 64 threads/group. Requires hd == 256, rd == 64.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QkvBuf { uint16_t P[]; };   // [2 * qsa_pw]
+layout(set = 0, binding = 1) readonly buffer QwBuf { float QW[]; };      // [HD]
+layout(set = 0, binding = 2) readonly buffer KwBuf { float KW[]; };      // [HD]
+layout(set = 0, binding = 3) buffer KcBuf { uint16_t KC[]; };            // [max_ctx * NKV * HD]
+layout(set = 0, binding = 4) buffer VcBuf { uint16_t VC[]; };            // [max_ctx * NKV * HD]
+layout(set = 0, binding = 5) writeonly buffer OutBuf { uint16_t OUT[]; };// [2 * NQ * HD]
+
+layout(push_constant) uniform PC {
+    uint nq;        // 16
+    uint nkv;       // 2
+    uint hd;        // 256
+    uint rd;        // 64
+    uint pos0;      // position of token 0
+    uint qsa_pw;    // stride of P per token
+    float eps;      // 1e-6
+    float log2base; // log2(1e7)
+    float scale;    // 1 / sqrt(256)
+} pc;
+
+shared vec2 sh_half[64];
+
+float reduce64_f(float v, uint t, bool sg64) {
+    if (sg64) {
+        v += subgroupShuffleXor(v, 32u);
+    } else {
+        sh_half[t].x = v;
+        barrier();
+        v += sh_half[t ^ 32u].x;
+        barrier();
+    }
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+vec2 reduce64_v2(vec2 v, uint t, bool sg64) {
+    if (sg64) {
+        v += subgroupShuffleXor(v, 32u);
+    } else {
+        sh_half[t] = v;
+        barrier();
+        v += sh_half[t ^ 32u];
+        barrier();
+    }
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void prep_vec(uint src_base, bool isq, uint pos, uint t, bool sg64, float freq,
+              out uint16_t out0, out uint16_t out1, out uint16_t out2, out uint16_t out3) {
+    uint d0 = t, d1 = t + 64u, d2 = t + 128u, d3 = t + 192u;
+    float x0 = bf(P[src_base + d0]);
+    float x1 = bf(P[src_base + d1]);
+    float x2 = bf(P[src_base + d2]);
+    float x3 = bf(P[src_base + d3]);
+
+    float ss = (x0 * x0 + x2 * x2) + (x1 * x1 + x3 * x3);
+    ss = reduce64_f(ss, t, sg64);
+    float inv = inversesqrt(ss / float(pc.hd) + pc.eps);
+    float n0 = cut((x0 * inv) * (isq ? QW[d0] : KW[d0]));
+    float n1 = cut((x1 * inv) * (isq ? QW[d1] : KW[d1]));
+    float n2 = cut((x2 * inv) * (isq ? QW[d2] : KW[d2]));
+    float n3 = cut((x3 * inv) * (isq ? QW[d3] : KW[d3]));
+
+    float partner;
+    if (sg64) {
+        partner = subgroupShuffleXor(n0, 32u);
+    } else {
+        sh_half[t].x = n0;
+        barrier();
+        partner = sh_half[t ^ 32u].x;
+        barrier();
+    }
+    float angle = float(pos) * freq;
+    float co = cos(angle);
+    float si = sin(angle);
+    float r0 = (t < (pc.rd >> 1u)) ? (n0 * co - partner * si) : (partner * si + n0 * co);
+
+    out0 = to_bf16(r0);
+    out1 = to_bf16(n1);
+    out2 = to_bf16(n2);
+    out3 = to_bf16(n3);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..63
+    uint head = gl_WorkGroupID.x;    // 0..NQ-1
+    if (head >= pc.nq) return;
+
+    uint gqa = pc.nq / pc.nkv;
+    uint kvh = head / gqa;
+    bool sg64 = (gl_SubgroupSize >= 64u);
+    uint d0 = t, d1 = t + 64u, d2 = t + 128u, d3 = t + 192u;
+    uint hr = pc.rd >> 1u;
+    float freq = exp2(-(float(t & 31u) / float(hr)) * pc.log2base);
+
+    // Prep Q for tok 0 and tok 1 in registers (bit-exact BF16 rounded).
+    uint16_t q0_0, q0_1, q0_2, q0_3;
+    uint16_t q1_0, q1_1, q1_2, q1_3;
+    prep_vec(head * 2u * pc.hd, true, pc.pos0, t, sg64, freq, q0_0, q0_1, q0_2, q0_3);
+    prep_vec(pc.qsa_pw + head * 2u * pc.hd, true, pc.pos0 + 1u, t, sg64, freq, q1_0, q1_1, q1_2, q1_3);
+
+    vec2 q0 = vec2(bf(q0_0), bf(q1_0));
+    vec2 q1 = vec2(bf(q0_1), bf(q1_1));
+    vec2 q2 = vec2(bf(q0_2), bf(q1_2));
+    vec2 q3 = vec2(bf(q0_3), bf(q1_3));
+
+    // Prep K and V for tok 0 (pos0) and tok 1 (pos0+1) in registers.
+    uint16_t k0_0, k0_1, k0_2, k0_3;
+    uint16_t k1_0, k1_1, k1_2, k1_3;
+    uint k_off = pc.nq * 2u * pc.hd + kvh * pc.hd;
+    uint v_off = pc.nq * 2u * pc.hd + (pc.nkv + kvh) * pc.hd;
+    prep_vec(k_off, false, pc.pos0, t, sg64, freq, k0_0, k0_1, k0_2, k0_3);
+    prep_vec(pc.qsa_pw + k_off, false, pc.pos0 + 1u, t, sg64, freq, k1_0, k1_1, k1_2, k1_3);
+
+    uint16_t v0_0 = P[v_off + d0], v0_1 = P[v_off + d1], v0_2 = P[v_off + d2], v0_3 = P[v_off + d3];
+    uint16_t v1_0 = P[pc.qsa_pw + v_off + d0], v1_1 = P[pc.qsa_pw + v_off + d1];
+    uint16_t v1_2 = P[pc.qsa_pw + v_off + d2], v1_3 = P[pc.qsa_pw + v_off + d3];
+
+    // Single leader head per KV head stores new K/V into cache (disjoint from pos < pos0 read below).
+    if (head == kvh * gqa) {
+        uint kv0 = (pc.pos0 * pc.nkv + kvh) * pc.hd;
+        KC[kv0 + d0] = k0_0; KC[kv0 + d1] = k0_1; KC[kv0 + d2] = k0_2; KC[kv0 + d3] = k0_3;
+        VC[kv0 + d0] = v0_0; VC[kv0 + d1] = v0_1; VC[kv0 + d2] = v0_2; VC[kv0 + d3] = v0_3;
+        uint kv1 = ((pc.pos0 + 1u) * pc.nkv + kvh) * pc.hd;
+        KC[kv1 + d0] = k1_0; KC[kv1 + d1] = k1_1; KC[kv1 + d2] = k1_2; KC[kv1 + d3] = k1_3;
+        VC[kv1 + d0] = v1_0; VC[kv1 + d1] = v1_1; VC[kv1 + d2] = v1_2; VC[kv1 + d3] = v1_3;
+    }
+
+    float m0 = -3.402823466e38, l0 = 0.0;
+    float m1 = -3.402823466e38, l1 = 0.0;
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+
+    // Past KV cache entries [0 .. pos0 - 1]
+    for (uint pos = 0u; pos < pc.pos0; ++pos) {
+        uint kv_base = (pos * pc.nkv + kvh) * pc.hd;
+        float kc0 = bf(KC[kv_base + d0]);
+        float kc1 = bf(KC[kv_base + d1]);
+        float kc2 = bf(KC[kv_base + d2]);
+        float kc3 = bf(KC[kv_base + d3]);
+        vec2 v = (q0 * kc0 + q2 * kc2) + (q1 * kc1 + q3 * kc3);
+        vec2 dots = reduce64_v2(v, t, sg64);
+
+        vec4 vv = vec4(bf(VC[kv_base + d0]), bf(VC[kv_base + d1]),
+                       bf(VC[kv_base + d2]), bf(VC[kv_base + d3]));
+        {
+            float sc = dots.x * pc.scale;
+            float mn = max(m0, sc);
+            float al = exp(m0 - mn);
+            float p = exp(sc - mn);
+            acc0 = fma(acc0, vec4(al), p * vv);
+            l0 = fma(l0, al, p);
+            m0 = mn;
+        }
+        {
+            float sc = dots.y * pc.scale;
+            float mn = max(m1, sc);
+            float al = exp(m1 - mn);
+            float p = exp(sc - mn);
+            acc1 = fma(acc1, vec4(al), p * vv);
+            l1 = fma(l1, al, p);
+            m1 = mn;
+        }
+    }
+
+    // Current pos == pos0 (register K/V; visible to both tok0 and tok1)
+    {
+        float kc0 = bf(k0_0), kc1 = bf(k0_1), kc2 = bf(k0_2), kc3 = bf(k0_3);
+        vec2 v = (q0 * kc0 + q2 * kc2) + (q1 * kc1 + q3 * kc3);
+        vec2 dots = reduce64_v2(v, t, sg64);
+        vec4 vv = vec4(bf(v0_0), bf(v0_1), bf(v0_2), bf(v0_3));
+        {
+            float sc = dots.x * pc.scale;
+            float mn = max(m0, sc);
+            float al = exp(m0 - mn);
+            float p = exp(sc - mn);
+            acc0 = fma(acc0, vec4(al), p * vv);
+            l0 = fma(l0, al, p);
+            m0 = mn;
+        }
+        {
+            float sc = dots.y * pc.scale;
+            float mn = max(m1, sc);
+            float al = exp(m1 - mn);
+            float p = exp(sc - mn);
+            acc1 = fma(acc1, vec4(al), p * vv);
+            l1 = fma(l1, al, p);
+            m1 = mn;
+        }
+    }
+
+    // Current pos == pos0 + 1 (register K/V; visible to tok1 only)
+    {
+        float kc0 = bf(k1_0), kc1 = bf(k1_1), kc2 = bf(k1_2), kc3 = bf(k1_3);
+        vec2 v = (q0 * kc0 + q2 * kc2) + (q1 * kc1 + q3 * kc3);
+        vec2 dots = reduce64_v2(v, t, sg64);
+        vec4 vv = vec4(bf(v1_0), bf(v1_1), bf(v1_2), bf(v1_3));
+        float sc = dots.y * pc.scale;
+        float mn = max(m1, sc);
+        float al = exp(m1 - mn);
+        float p = exp(sc - mn);
+        acc1 = fma(acc1, vec4(al), p * vv);
+        l1 = fma(l1, al, p);
+        m1 = mn;
+    }
+
+    uint q_stride = pc.nq * pc.hd;
+    uint out0 = head * pc.hd;
+    uint out1 = q_stride + head * pc.hd;
+    uint gate0 = (head * 2u + 1u) * pc.hd;
+    uint gate1 = pc.qsa_pw + (head * 2u + 1u) * pc.hd;
+
+    OUT[out0 + d0] = to_bf16(cut(acc0.x / l0) * cut(tf_sigmoid(bf(P[gate0 + d0]))));
+    OUT[out0 + d1] = to_bf16(cut(acc0.y / l0) * cut(tf_sigmoid(bf(P[gate0 + d1]))));
+    OUT[out0 + d2] = to_bf16(cut(acc0.z / l0) * cut(tf_sigmoid(bf(P[gate0 + d2]))));
+    OUT[out0 + d3] = to_bf16(cut(acc0.w / l0) * cut(tf_sigmoid(bf(P[gate0 + d3]))));
+
+    OUT[out1 + d0] = to_bf16(cut(acc1.x / l1) * cut(tf_sigmoid(bf(P[gate1 + d0]))));
+    OUT[out1 + d1] = to_bf16(cut(acc1.y / l1) * cut(tf_sigmoid(bf(P[gate1 + d1]))));
+    OUT[out1 + d2] = to_bf16(cut(acc1.z / l1) * cut(tf_sigmoid(bf(P[gate1 + d2]))));
+    OUT[out1 + d3] = to_bf16(cut(acc1.w / l1) * cut(tf_sigmoid(bf(P[gate1 + d3]))));
+}
