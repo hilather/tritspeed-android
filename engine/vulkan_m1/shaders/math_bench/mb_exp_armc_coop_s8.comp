@@ -4,14 +4,14 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #include "../common.glsl"
 
-// Arm C (M=64 prompt reading): VK_KHR_cooperative_matrix s8x8->s32 for 1P/2P PTQ experts!
-// - Vectorized uvec4 loads into shA[64 * 2] (2 x 128-bit loads/thread = 2 KB total).
-// - Decodes exact signed {-1, 0, +1}x4 packed uint32 into shB[N_TILE * 32] ONCE for all 64 tokens!
+// Arm C (M=16/64/256 prompt reading): VK_KHR_cooperative_matrix s8x8->s32 for 1P/2P PTQ experts!
+// - Uses scalar int8_t shared arrays (matching coopmat component type) and RowMajor layout for ALL
+//   coopMatLoad/coopMatStore calls so Stride/Layout are unambiguous on Adreno 840.
+// - Decodes exact signed {-1, 0, +1} int8 weights into RowMajor shB[128, N_TILE] ONCE for all 64 tokens!
 //   Because trits are exact signed int8 in shB, coopMatMulAdd needs ZERO sum-correction!
-// - Uses ColumnMajor layout for B (stride=32 uints = 128 bytes along K) for contiguous writes!
 // - Compile with:
-//     plain (down 2048x512):      -DN_TILE=32 -DFUSED_GU=0  (22 KB SLM, dispatch ((N+31)/32, M/64, 1))
-//     gate_up (2x512 x 2048):     -DN_TILE=16 -DFUSED_GU=1  (16 KB SLM, dispatch ((N+15)/16, M/64, 1))
+//     plain (down 2048x512):      -DN_TILE=32 -DFUSED_GU=0  (22 KB SLM, dispatch ((N+31)/32, (M+63)/64, 1))
+//     gate_up (2x512 x 2048):     -DN_TILE=16 -DFUSED_GU=1  (16 KB SLM, dispatch ((N+15)/16, (M+63)/64, 1))
 #ifndef N_TILE
 #define N_TILE 32
 #endif
@@ -34,14 +34,14 @@ layout(push_constant) uniform PC {
     uint m_tok;
 } pc;
 
-shared uvec4 shA[64 * 2];             // 2 KB (stride = 2 uvec4s = 32 int8s)
-shared uint  shB[N_TILE * 32];        // 4 KB (N=32) or 2 KB (N=16), 32 uints = 128 int8s/row
-shared float shD[N_TILE];
-shared float shXsc[64];
-shared int   shC[64 * N_TILE];        // 8 KB (N=32) or 4 KB (N=16)
-shared float shAcc[64 * N_TILE];      // 8 KB (N=32) or 4 KB (N=16)
+shared int8_t shA[64 * 32];           // 2 KB RowMajor [64, 32], stride = 32
+shared int8_t shB[128 * N_TILE];      // 4 KB (N=32) or 2 KB (N=16), RowMajor [128, N_TILE], stride = N_TILE
+shared float  shD[N_TILE];
+shared float  shXsc[64];
+shared int    shC[64 * N_TILE];       // 8 KB (N=32) or 4 KB (N=16)
+shared float  shAcc[64 * N_TILE];     // 8 KB (N=32) or 4 KB (N=16)
 #if FUSED_GU
-shared float shAccU[64 * N_TILE];     // +4 KB -> 16 KB total
+shared float  shAccU[64 * N_TILE];    // +4 KB -> 16 KB total
 #endif
 
 uint step_s8x4(inout uint e, inout uint o) {
@@ -55,30 +55,44 @@ uint step_s8x4(inout uint e, inout uint o) {
     return (p + 0x7F7F7F7Fu) ^ 0x80808080u;
 }
 
-// Decode one 128-trit PTQ plane into shB[rloc * 32 .. +31] (each uint = 4 exact signed int8 trits!).
+void store_s8x4_shA(uint base, uint v) {
+    shA[base + 0u] = int8_t(v & 0xFFu);
+    shA[base + 1u] = int8_t((v >> 8u) & 0xFFu);
+    shA[base + 2u] = int8_t((v >> 16u) & 0xFFu);
+    shA[base + 3u] = int8_t(v >> 24u);
+}
+
+void store_s8x4_shB(uint k4, uint rloc, uint v) {
+    uint k0 = k4 * 4u;
+    shB[(k0 + 0u) * uint(N_TILE) + rloc] = int8_t(v & 0xFFu);
+    shB[(k0 + 1u) * uint(N_TILE) + rloc] = int8_t((v >> 8u) & 0xFFu);
+    shB[(k0 + 2u) * uint(N_TILE) + rloc] = int8_t((v >> 16u) & 0xFFu);
+    shB[(k0 + 3u) * uint(N_TILE) + rloc] = int8_t(v >> 24u);
+}
+
+// Decode one 128-trit PTQ plane into RowMajor shB[k * N_TILE + rloc] (exact signed int8 trits!).
 void decode_plane_to_shB(uint b, uint rloc, uint half_id) {
-    uint dst0 = rloc * 32u;
     if (half_id == 0u) {
         for (uint wd = 0u; wd < 4u; ++wd) {
             uint wv = W[b + wd];
             uint e = wv & 0x00FF00FFu;
             uint o = (wv >> 8u) & 0x00FF00FFu;
-            shB[dst0 +  0u + wd] = step_s8x4(e, o);
-            shB[dst0 +  4u + wd] = step_s8x4(e, o);
-            shB[dst0 +  8u + wd] = step_s8x4(e, o);
-            shB[dst0 + 12u + wd] = step_s8x4(e, o);
-            shB[dst0 + 16u + wd] = step_s8x4(e, o);
+            store_s8x4_shB( 0u + wd, rloc, step_s8x4(e, o));
+            store_s8x4_shB( 4u + wd, rloc, step_s8x4(e, o));
+            store_s8x4_shB( 8u + wd, rloc, step_s8x4(e, o));
+            store_s8x4_shB(12u + wd, rloc, step_s8x4(e, o));
+            store_s8x4_shB(16u + wd, rloc, step_s8x4(e, o));
         }
     } else {
         for (uint wd = 0u; wd < 2u; ++wd) {
             uint wv = W[b + 4u + wd];
             uint e = wv & 0x00FF00FFu;
             uint o = (wv >> 8u) & 0x00FF00FFu;
-            shB[dst0 + 20u + wd] = step_s8x4(e, o);
-            shB[dst0 + 22u + wd] = step_s8x4(e, o);
-            shB[dst0 + 24u + wd] = step_s8x4(e, o);
-            shB[dst0 + 26u + wd] = step_s8x4(e, o);
-            shB[dst0 + 28u + wd] = step_s8x4(e, o);
+            store_s8x4_shB(20u + wd, rloc, step_s8x4(e, o));
+            store_s8x4_shB(22u + wd, rloc, step_s8x4(e, o));
+            store_s8x4_shB(24u + wd, rloc, step_s8x4(e, o));
+            store_s8x4_shB(26u + wd, rloc, step_s8x4(e, o));
+            store_s8x4_shB(28u + wd, rloc, step_s8x4(e, o));
         }
         uint w6 = W[b + 6u];
         shD[rloc] = unpackHalf2x16(w6 >> 16u).x;
@@ -86,23 +100,26 @@ void decode_plane_to_shB(uint b, uint rloc, uint half_id) {
         uint o6 = (w6 >> 8u) & 0xFFu;
         e6 |= (((e6 + (e6 << 1u)) & 0xFFu) << 16u);
         o6 |= (((o6 + (o6 << 1u)) & 0xFFu) << 16u);
-        shB[dst0 + 30u] = step_s8x4(e6, o6);
+        store_s8x4_shB(30u, rloc, step_s8x4(e6, o6));
         e6 = (e6 + (e6 << 1u)) & 0x00FF00FFu;
         o6 = (o6 + (o6 << 1u)) & 0x00FF00FFu;
-        shB[dst0 + 31u] = step_s8x4(e6, o6);
+        store_s8x4_shB(31u, rloc, step_s8x4(e6, o6));
     }
 }
 
-void run_plane_128(uint t, uint row0, uint tok_idx, uint blk, uint rw, uint bo_p, bool to_up) {
+void run_plane_128(uint t, uint col0, uint row_base, uint tok_idx, uint blk, uint rw, uint bo_p, bool to_up) {
     if (t < uint(N_TILE) * 2u) {
         uint rloc = t >> 1u;
-        uint rglob = row0 + rloc;
-        if (rglob < pc.n * (FUSED_GU != 0 ? 2u : 1u)) {
-            decode_plane_to_shB(rglob * rw + bo_p, rloc, t & 1u);
+        uint half_id = t & 1u;
+        if (col0 + rloc < pc.n) {
+            decode_plane_to_shB((row_base + rloc) * rw + bo_p, rloc, half_id);
         } else {
-            uint dst0 = rloc * 32u + (t & 1u) * 16u;
-            for (uint z = 0u; z < 16u; ++z) shB[dst0 + z] = 0u;
-            if ((t & 1u) != 0u) shD[rloc] = 0.0;
+            uint k_start = (half_id == 0u) ? 0u : 80u;
+            uint k_end   = (half_id == 0u) ? 80u : 128u;
+            for (uint kk = k_start; kk < k_end; ++kk) {
+                shB[kk * uint(N_TILE) + rloc] = int8_t(0);
+            }
+            if (half_id != 0u) shD[rloc] = 0.0;
         }
     }
     barrier();
@@ -110,20 +127,29 @@ void run_plane_128(uint t, uint row0, uint tok_idx, uint blk, uint rw, uint bo_p
     coopmat<int, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator> mC =
         coopmat<int, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator>(0);
     uint k16 = pc.k >> 4u;
+    uint a0 = t * 32u;
     for (uint sub = 0u; sub < 4u; ++sub) {
         uint x_u4 = tok_idx * k16 + blk * 8u + sub * 2u;
-        shA[t * 2u + 0u] = XQ16[x_u4 + 0u];
-        shA[t * 2u + 1u] = XQ16[x_u4 + 1u];
+        uvec4 xa0 = XQ16[x_u4 + 0u];
+        uvec4 xa1 = XQ16[x_u4 + 1u];
+        store_s8x4_shA(a0 +  0u, xa0.x);
+        store_s8x4_shA(a0 +  4u, xa0.y);
+        store_s8x4_shA(a0 +  8u, xa0.z);
+        store_s8x4_shA(a0 + 12u, xa0.w);
+        store_s8x4_shA(a0 + 16u, xa1.x);
+        store_s8x4_shA(a0 + 20u, xa1.y);
+        store_s8x4_shA(a0 + 24u, xa1.z);
+        store_s8x4_shA(a0 + 28u, xa1.w);
         barrier();
         coopmat<int8_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseA> mA;
         coopmat<int8_t, gl_ScopeSubgroup, 32, N_TILE, gl_MatrixUseB> mB;
-        coopMatLoad(mA, shA, 0, 2, gl_CooperativeMatrixLayoutRowMajor);
-        coopMatLoad(mB, shB, sub * 8u, 32, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(mA, shA, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB, shB, sub * 32u * uint(N_TILE), uint(N_TILE), gl_CooperativeMatrixLayoutRowMajor);
         mC = coopMatMulAdd(mA, mB, mC);
         barrier();
     }
 
-    coopMatStore(mC, shC, 0, N_TILE, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(mC, shC, 0, uint(N_TILE), gl_CooperativeMatrixLayoutRowMajor);
     barrier();
     for (uint i = t; i < 64u * uint(N_TILE); i += 64u) {
         uint m = i / uint(N_TILE);
@@ -162,9 +188,9 @@ void main() {
         shXsc[t] = XSC[tok_idx * nb + blk];
         uint bo = blk * bw;
         for (uint p = 0u; p < pc.planes; ++p) {
-            run_plane_128(t, col0, tok_idx, blk, rw, bo + 7u * p, false);
+            run_plane_128(t, col0, col0, tok_idx, blk, rw, bo + 7u * p, false);
 #if FUSED_GU
-            run_plane_128(t, pc.n + col0, tok_idx, blk, rw, bo + 7u * p, true);
+            run_plane_128(t, col0, pc.n + col0, tok_idx, blk, rw, bo + 7u * p, true);
 #endif
         }
     }

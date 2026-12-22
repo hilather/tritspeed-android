@@ -4,13 +4,14 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #include "../common.glsl"
 
-// Arm C (M=64 prompt reading): VK_KHR_cooperative_matrix s8x8->s32 for 5-bit P953 body!
+// Arm C (M=64/256 prompt reading): VK_KHR_cooperative_matrix s8x8->s32 for 5-bit P953 body!
 // - M=64 x N=32 x K=32 (1 subgroup = 64 threads, 20 KB SLM).
-// - Vectorized uvec4 loads into shA[64 * 2] (2 x 128-bit loads/thread).
-// - Each thread decodes 1 5-word chunk (32 exact signed int8 weights in {-17..+17}) packed
-//   as 8 uint32 words into shB[32 rows x 16 uints] (2 KB) ONCE for all 64 tokens!
+// - Uses scalar int8_t shared arrays (matching coopmat component type) and RowMajor layout for ALL
+//   coopMatLoad/coopMatStore calls so Stride/Layout are unambiguous on Adreno 840.
+// - Each thread decodes 1 5-word chunk (32 exact signed int8 weights in {-17..+17}) into RowMajor
+//   shB[64, 32] ONCE for all 64 tokens!
 // - Runs 4 x K=64 (= 8 coopMatMulAdds) per g=256 scale group, then 1 coopMatStore + scale!
-// Dispatch: ((N + 31) / 32, M / 64, 1) with 64 threads/WG.
+// Dispatch: ((N + 31) / 32, (M + 63) / 64, 1) with 64 threads/WG.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer XBuf  { uvec4 XQ16[]; }; // [M, K/16]
@@ -26,12 +27,12 @@ layout(push_constant) uniform PC {
     uint _pad;
 } pc;
 
-shared uvec4 shA[64 * 2];      // 2 KB (stride = 2 uvec4s = 32 int8s)
-shared uint  shB[32 * 16];     // 2 KB (32 rows x 16 uints = 64 int8s/row, ColumnMajor stride=16)
-shared float shWsc[32];
-shared float shXsc[64];
-shared int   shC[64 * 32];     // 8 KB
-shared float shAcc[64 * 32];   // 8 KB
+shared int8_t shA[64 * 32];    // 2 KB RowMajor [64, 32], stride = 32
+shared int8_t shB[64 * 32];    // 2 KB RowMajor [64, 32], stride = 32
+shared float  shWsc[32];
+shared float  shXsc[64];
+shared int    shC[64 * 32];    // 8 KB
+shared float  shAcc[64 * 32];  // 8 KB
 
 uint p953_row_bytes(uint k) {
     return ((k >> 1u) + (k >> 3u) + (k >> 7u) + 15u) & ~15u;
@@ -42,10 +43,21 @@ uint pack4_p953_s8(uint c0, uint c1, uint c2, uint c3) {
     uint u = ((c0 & 31u) | ((c1 & 31u) << 8u) | ((c2 & 31u) << 16u) | ((c3 & 31u) << 24u)) ^ 0x10101010u;
     uint m31 = ((u + 0x01010101u) >> 5u) & 0x01010101u;
     uint m01 = ((0x21212121u - u) >> 5u) & 0x01010101u;
-    // u_exact = u + 2*m31 - 2*m01 in [-1..33]? Wait: u in [1..31], u==31->33, u==1->-1; shift by +16:
-    // Signed v = (u - 16) + 2*m31 - 2*m01 in [-17..+17].
-    // In unsigned byte + 128 space: (u + 112 + 2*m31 - 2*m01) ^ 0x80808080u -> exact two's complement s8!
     return (((u + 0x70707070u + (m31 << 1u)) - (m01 << 1u)) ^ 0x80808080u);
+}
+
+void store_s8x4_shA(uint base, uint v) {
+    shA[base + 0u] = int8_t(v & 0xFFu);
+    shA[base + 1u] = int8_t((v >> 8u) & 0xFFu);
+    shA[base + 2u] = int8_t((v >> 16u) & 0xFFu);
+    shA[base + 3u] = int8_t(v >> 24u);
+}
+
+void store_s8x4_shB(uint k0, uint rloc, uint v) {
+    shB[(k0 + 0u) * 32u + rloc] = int8_t(v & 0xFFu);
+    shB[(k0 + 1u) * 32u + rloc] = int8_t((v >> 8u) & 0xFFu);
+    shB[(k0 + 2u) * 32u + rloc] = int8_t((v >> 16u) & 0xFFu);
+    shB[(k0 + 3u) * 32u + rloc] = int8_t(v >> 24u);
 }
 
 void main() {
@@ -69,6 +81,8 @@ void main() {
     uint rglob = min(row0 + rloc, pc.n - 1u);
     uint wa_row = (rglob * rb) >> 4u;
     uint wb_row = (rglob * rb + wb_off_b) >> 2u;
+    uint a0 = t * 32u;
+    uint kb0 = csub * 32u;
 
     for (uint g = 0u; g < ng; ++g) {
         shXsc[t] = XSC[tok_idx * ng + g];
@@ -90,26 +104,33 @@ void main() {
                       | (((wa.z >> 30u) & 3u) << 4u)
                       | (((wa.w >> 30u) & 3u) << 6u)
                       | (((wb   >> 30u) & 3u) << 8u);
-            uint dst = rloc * 16u + csub * 8u;
-            shB[dst + 0u] = pack4_p953_s8(wa.x,       wa.x >> 5u,  wa.x >> 10u, wa.x >> 15u);
-            shB[dst + 1u] = pack4_p953_s8(wa.x >> 20u, wa.x >> 25u, wa.y,        wa.y >> 5u);
-            shB[dst + 2u] = pack4_p953_s8(wa.y >> 10u, wa.y >> 15u, wa.y >> 20u, wa.y >> 25u);
-            shB[dst + 3u] = pack4_p953_s8(wa.z,       wa.z >> 5u,  wa.z >> 10u, wa.z >> 15u);
-            shB[dst + 4u] = pack4_p953_s8(wa.z >> 20u, wa.z >> 25u, wa.w,        wa.w >> 5u);
-            shB[dst + 5u] = pack4_p953_s8(wa.w >> 10u, wa.w >> 15u, wa.w >> 20u, wa.w >> 25u);
-            shB[dst + 6u] = pack4_p953_s8(wb,         wb >> 5u,    wb >> 10u,   wb >> 15u);
-            shB[dst + 7u] = pack4_p953_s8(wb >> 20u,  wb >> 25u,   hi10,        hi10 >> 5u);
+            store_s8x4_shB(kb0 +  0u, rloc, pack4_p953_s8(wa.x,       wa.x >> 5u,  wa.x >> 10u, wa.x >> 15u));
+            store_s8x4_shB(kb0 +  4u, rloc, pack4_p953_s8(wa.x >> 20u, wa.x >> 25u, wa.y,        wa.y >> 5u));
+            store_s8x4_shB(kb0 +  8u, rloc, pack4_p953_s8(wa.y >> 10u, wa.y >> 15u, wa.y >> 20u, wa.y >> 25u));
+            store_s8x4_shB(kb0 + 12u, rloc, pack4_p953_s8(wa.z,       wa.z >> 5u,  wa.z >> 10u, wa.z >> 15u));
+            store_s8x4_shB(kb0 + 16u, rloc, pack4_p953_s8(wa.z >> 20u, wa.z >> 25u, wa.w,        wa.w >> 5u));
+            store_s8x4_shB(kb0 + 20u, rloc, pack4_p953_s8(wa.w >> 10u, wa.w >> 15u, wa.w >> 20u, wa.w >> 25u));
+            store_s8x4_shB(kb0 + 24u, rloc, pack4_p953_s8(wb,         wb >> 5u,    wb >> 10u,   wb >> 15u));
+            store_s8x4_shB(kb0 + 28u, rloc, pack4_p953_s8(wb >> 20u,  wb >> 25u,   hi10,        hi10 >> 5u));
             barrier();
 
             for (uint sub = 0u; sub < 2u; ++sub) {
                 uint x_u4 = tok_idx * k16 + g * 16u + s64 * 4u + sub * 2u;
-                shA[t * 2u + 0u] = XQ16[x_u4 + 0u];
-                shA[t * 2u + 1u] = XQ16[x_u4 + 1u];
+                uvec4 xa0 = XQ16[x_u4 + 0u];
+                uvec4 xa1 = XQ16[x_u4 + 1u];
+                store_s8x4_shA(a0 +  0u, xa0.x);
+                store_s8x4_shA(a0 +  4u, xa0.y);
+                store_s8x4_shA(a0 +  8u, xa0.z);
+                store_s8x4_shA(a0 + 12u, xa0.w);
+                store_s8x4_shA(a0 + 16u, xa1.x);
+                store_s8x4_shA(a0 + 20u, xa1.y);
+                store_s8x4_shA(a0 + 24u, xa1.z);
+                store_s8x4_shA(a0 + 28u, xa1.w);
                 barrier();
                 coopmat<int8_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseA> mA;
                 coopmat<int8_t, gl_ScopeSubgroup, 32, 32, gl_MatrixUseB> mB;
-                coopMatLoad(mA, shA, 0, 2, gl_CooperativeMatrixLayoutRowMajor);
-                coopMatLoad(mB, shB, sub * 8u, 16, gl_CooperativeMatrixLayoutColumnMajor);
+                coopMatLoad(mA, shA, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(mB, shB, sub * 32u * 32u, 32, gl_CooperativeMatrixLayoutRowMajor);
                 mC = coopMatMulAdd(mA, mB, mC);
                 barrier();
             }

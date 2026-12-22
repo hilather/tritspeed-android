@@ -192,6 +192,7 @@ void main() {
             sh_x[mt][l] = XQ4[(tok0 + mt) * k4 + blk * 32u + l];
         }
         if (t < uint(M_TILE)) sh_sc[t] = XSC[(tok0 + t) * nb + blk];
+        memoryBarrierShared();
         barrier();
         if (is_active) {
             uint bo = blk * bw;

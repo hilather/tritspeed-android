@@ -28,6 +28,7 @@ typedef struct {
 void *mb_l0_open(MbCaps *caps_out);
 void mb_l0_close(void *ctx);
 int32_t mb_l0_create_pipe(void *ctx, const uint32_t *words, size_t byte_len, uint32_t binding_count, uint32_t pc_bytes);
+int32_t mb_l0_create_pipe_sg(void *ctx, const uint32_t *words, size_t byte_len, uint32_t binding_count, uint32_t pc_bytes, uint32_t req_sg_size);
 int32_t mb_l0_alloc(void *ctx, size_t bytes, void **out_mapped);
 int32_t mb_l0_make_set(void *ctx, int32_t pipe_id, const int32_t *buf_ids, uint32_t count);
 int mb_l0_begin(void *ctx);

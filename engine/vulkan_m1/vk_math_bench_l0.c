@@ -49,6 +49,11 @@ typedef struct {
     float ts_period;
     uint32_t ts_valid_bits;
     uint64_t ts_mask;
+    uint32_t sg_ctrl_enabled;
+    uint32_t sg_full_enabled;
+    uint32_t sg_min;
+    uint32_t sg_max;
+    uint32_t sg_stages;
     VkDescriptorPool desc_pool;
     MbPipe pipes[MB_MAX_PIPES];
     uint32_t pipe_count;
@@ -165,12 +170,24 @@ void *mb_l0_open(MbCaps *caps_out) {
         }
     }
 
+    VkPhysicalDeviceProperties base_props;
+    vkGetPhysicalDeviceProperties(c->phys, &base_props);
+    const uint32_t dev_api = base_props.apiVersion;
+    const int is_vk13 = (VK_VERSION_MAJOR(dev_api) > 1) || (VK_VERSION_MAJOR(dev_api) == 1 && VK_VERSION_MINOR(dev_api) >= 3);
+    const int has_sg_ctrl_ext = is_vk13 || has_ext(c->phys, VK_EXT_SUBGROUP_SIZE_CONTROL_EXTENSION_NAME);
+
     const int has_idot_ext = has_ext(c->phys, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
     const int has_coop_ext = has_ext(c->phys, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
     const char *no_coop_env = getenv("MB_NO_COOP_EXT");
     const int allow_coop_ext = !(no_coop_env && no_coop_env[0] == '1');
 
-    VkPhysicalDeviceSubgroupProperties sg = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+    VkPhysicalDeviceSubgroupSizeControlProperties sg_ctrl_p = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES,
+    };
+    VkPhysicalDeviceSubgroupProperties sg = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES,
+        .pNext = has_sg_ctrl_ext ? (void *)&sg_ctrl_p : NULL,
+    };
     VkPhysicalDeviceCooperativeMatrixPropertiesKHR coop_p = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
         .pNext = &sg,
@@ -185,8 +202,9 @@ void *mb_l0_open(MbCaps *caps_out) {
     };
     vkGetPhysicalDeviceProperties2(c->phys, &props2);
 
-    const uint32_t dev_api = props2.properties.apiVersion;
-    const int is_vk13 = (VK_VERSION_MAJOR(dev_api) > 1) || (VK_VERSION_MAJOR(dev_api) == 1 && VK_VERSION_MINOR(dev_api) >= 3);
+    c->sg_min = has_sg_ctrl_ext ? sg_ctrl_p.minSubgroupSize : sg.subgroupSize;
+    c->sg_max = has_sg_ctrl_ext ? sg_ctrl_p.maxSubgroupSize : sg.subgroupSize;
+    c->sg_stages = has_sg_ctrl_ext ? (uint32_t)sg_ctrl_p.requiredSubgroupSizeStages : 0u;
 
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR coop_f = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
@@ -230,13 +248,17 @@ void *mb_l0_open(MbCaps *caps_out) {
     caps.coop_stages = has_coop_ext ? (uint32_t)coop_p.cooperativeMatrixSupportedStages : 0u;
 
     printf("=== Step 0: Device Features & Capabilities ===\n");
-    printf("device=\"%s\" api=%u.%u.%u driver=0x%x subgroup=%u max_shm=%u max_wg=%u ts_period_ns=%.3f\n",
+    printf("device=\"%s\" api=%u.%u.%u driver=0x%x subgroup=%u (min=%u max=%u ctrl=%u full=%u stages=0x%x) max_shm=%u max_wg=%u ts_period_ns=%.3f\n",
            props2.properties.deviceName,
            VK_VERSION_MAJOR(dev_api), VK_VERSION_MINOR(dev_api), VK_VERSION_PATCH(dev_api),
            props2.properties.driverVersion, sg.subgroupSize,
+           c->sg_min, c->sg_max, is_vk13 ? f13.subgroupSizeControl : 0u,
+           is_vk13 ? f13.computeFullSubgroups : 0u, c->sg_stages,
            props2.properties.limits.maxComputeSharedMemorySize,
            props2.properties.limits.maxComputeWorkGroupInvocations,
            (double)c->ts_period);
+    c->sg_ctrl_enabled = is_vk13 ? f13.subgroupSizeControl : 0u;
+    c->sg_full_enabled = is_vk13 ? f13.computeFullSubgroups : 0u;
     printf("features: shaderFloat16=%u shaderInt8=%u shaderInt16=%u s8=%u s16=%u vkMemModel=%u\n",
            caps.has_f16, caps.has_i8, caps.has_i16, caps.has_s8, caps.has_s16, f12.vulkanMemoryModel);
     printf("int_dot:  shaderIntegerDotProduct=%u dot4x8_signed_acc=%u dot4x8_mixed_acc=%u dot8_scalar_acc=%u\n",
@@ -410,7 +432,7 @@ fail:
     return NULL;
 }
 
-int32_t mb_l0_create_pipe(void *opaque, const uint32_t *words, size_t byte_len, uint32_t binding_count, uint32_t pc_bytes) {
+int32_t mb_l0_create_pipe_sg(void *opaque, const uint32_t *words, size_t byte_len, uint32_t binding_count, uint32_t pc_bytes, uint32_t req_sg_size) {
     MbCtx *c = (MbCtx *)opaque;
     if (!c || c->pipe_count >= MB_MAX_PIPES || !words || byte_len == 0 || binding_count > 16u) return -1;
     uint32_t idx = c->pipe_count;
@@ -459,10 +481,24 @@ int32_t mb_l0_create_pipe(void *opaque, const uint32_t *words, size_t byte_len, 
         return -1;
     }
 
+    VkPipelineShaderStageRequiredSubgroupSizeCreateInfo sg_req = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO,
+        .requiredSubgroupSize = req_sg_size,
+    };
+    const int use_sg_req = (req_sg_size != 0u) && c->sg_ctrl_enabled &&
+                           ((c->sg_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0u) &&
+                           (req_sg_size >= c->sg_min) && (req_sg_size <= c->sg_max);
+    VkPipelineShaderStageCreateFlags stage_flags = 0;
+    if (use_sg_req && c->sg_full_enabled) {
+        stage_flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
+    }
+
     VkComputePipelineCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
         .stage = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
+            .pNext = use_sg_req ? (void *)&sg_req : NULL,
+            .flags = stage_flags,
             .stage = VK_SHADER_STAGE_COMPUTE_BIT,
             .module = mod,
             .pName = "main",
@@ -472,7 +508,7 @@ int32_t mb_l0_create_pipe(void *opaque, const uint32_t *words, size_t byte_len, 
     VkResult r = vkCreateComputePipelines(c->device, VK_NULL_HANDLE, 1, &cpci, NULL, &c->pipes[idx].pipe);
     vkDestroyShaderModule(c->device, mod, NULL);
     if (r != VK_SUCCESS) {
-        fprintf(stderr, "MB_L0_PIPE_ERR bytes=%zu bindings=%u pc=%u res=%d\n", byte_len, binding_count, pc_bytes, (int)r);
+        fprintf(stderr, "MB_L0_PIPE_ERR bytes=%zu bindings=%u pc=%u req_sg=%u res=%d\n", byte_len, binding_count, pc_bytes, req_sg_size, (int)r);
         fflush(stderr);
         vkDestroyPipelineLayout(c->device, c->pipes[idx].pl, NULL);
         vkDestroyDescriptorSetLayout(c->device, c->pipes[idx].dsl, NULL);
@@ -483,6 +519,10 @@ int32_t mb_l0_create_pipe(void *opaque, const uint32_t *words, size_t byte_len, 
     c->pipes[idx].pc_bytes = pc_bytes;
     c->pipe_count++;
     return (int32_t)idx;
+}
+
+int32_t mb_l0_create_pipe(void *opaque, const uint32_t *words, size_t byte_len, uint32_t binding_count, uint32_t pc_bytes) {
+    return mb_l0_create_pipe_sg(opaque, words, byte_len, binding_count, pc_bytes, 0u);
 }
 
 static int find_mem_type(const VkPhysicalDeviceMemoryProperties *mp, uint32_t bits, VkMemoryPropertyFlags req) {

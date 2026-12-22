@@ -6,9 +6,8 @@
 
 // Step 0 Arithmetic Ceiling: pure VK_KHR_cooperative_matrix f16x16->f16 (M64 x N32 x K16) throughput.
 // 2 independent accumulators x iters per subgroup -> 2 * 2 * 64 * 32 * 16 = 131,072 FP16 ops/iter/subgroup.
-// Uses 16-byte/4-byte aligned shared uvec4/uint buffers (matching the real GEMM kernels) and avoids
-// OpFAdd on coopmat. Compiled with -O0 (no --ssa-rewrite) to avoid Qualcomm Adreno 840 SPVCodegen.cpp
-// OpPhi SIGSEGV (llama.cpp#29952).
+// Uses scalar float16_t shared buffers (matching the GEMM kernels) and RowMajor layout everywhere.
+// Compiled with -O0 (no --ssa-rewrite) to avoid Qualcomm Adreno 840 SPVCodegen.cpp OpPhi SIGSEGV.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) writeonly buffer OutBuf { float SINK[]; };
@@ -17,27 +16,28 @@ layout(push_constant) uniform PC {
     uint iters;
 } pc;
 
-shared uvec4     shA[64 * 2];  // 2 KB (stride = 2 uvec4s = 16 fp16s)
-shared uint      shB[16 * 16]; // 1 KB (stride = 16 uints = 32 fp16s)
+shared float16_t shA[64 * 16]; // 2 KB RowMajor [64, 16], stride = 16
+shared float16_t shB[16 * 32]; // 1 KB RowMajor [16, 32], stride = 32
 shared float16_t shC[64 * 32]; // 4 KB
 
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint wg = gl_WorkGroupID.x;
-    uint pA = packFloat2x16(f16vec2(float16_t(0.05 * float((wg & 3u) + 1u)), float16_t(-0.05)));
-    shA[t * 2u + 0u] = uvec4(pA, pA, pA, pA);
-    shA[t * 2u + 1u] = uvec4(pA, pA, pA, pA);
-    uint pB0 = packFloat2x16(f16vec2(float16_t(1.0), float16_t(-1.0)));
-    uint pB1 = packFloat2x16(f16vec2(float16_t(0.0), float16_t(1.0)));
-    for (uint i = t; i < 16u * 16u; i += 64u) {
-        shB[i] = ((i & 1u) == 0u) ? pB0 : pB1;
+    float16_t va = float16_t(0.05 * float((wg & 3u) + 1u));
+    float16_t vb = float16_t(-0.05);
+    for (uint k = 0u; k < 16u; ++k) {
+        shA[t * 16u + k] = ((k & 1u) == 0u) ? va : vb;
+    }
+    for (uint i = t; i < 16u * 32u; i += 64u) {
+        uint mod3 = i % 3u;
+        shB[i] = (mod3 == 0u) ? float16_t(1.0) : ((mod3 == 1u) ? float16_t(-1.0) : float16_t(0.0));
     }
     barrier();
 
     coopmat<float16_t, gl_ScopeSubgroup, 64, 16, gl_MatrixUseA> mA;
     coopmat<float16_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseB> mB;
-    coopMatLoad(mA, shA, 0, 2, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(mB, shB, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mA, shA, 0, 16, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mB, shB, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
 
     coopmat<float16_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c0 =
         coopmat<float16_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(float16_t(0.0));

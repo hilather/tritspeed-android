@@ -69,6 +69,8 @@ compile_mb_shaders() {
   "$_glslc" --target-env=vulkan1.3 -O "$_sh/mb_arith_f32.comp" -o "$_out/mb_arith_f32.spv"
   "$_glslc" --target-env=vulkan1.3 -O "$_sh/mb_arith_f16.comp" -o "$_out/mb_arith_f16.spv"
   "$_glslc" --target-env=vulkan1.3 -O "$_sh/mb_arith_idot.comp" -o "$_out/mb_arith_idot.spv"
+  compile_coop_shader "$_glslc" "$_out/mb_coop_test_f16.spv" "$_sh/mb_coop_test_f16.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_coop_test_s8.spv" "$_sh/mb_coop_test_s8.comp"
   compile_coop_shader "$_glslc" "$_out/mb_arith_coop_s8.spv" "$_sh/mb_arith_coop_s8.comp"
   compile_coop_shader "$_glslc" "$_out/mb_arith_coop_f16.spv" "$_sh/mb_arith_coop_f16.comp"
 
@@ -79,10 +81,8 @@ compile_mb_shaders() {
   "$_glslc" --target-env=vulkan1.3 -O "$_sh/mb_exp_base_m2.comp" -o "$_out/mb_exp_base_m2.spv"
   "$_glslc" --target-env=vulkan1.3 -O "$_sh/mb_exp_base_mb.comp" -o "$_out/mb_exp_base_mb.spv"
 
-  for m in 1 2 4 8; do
-    "$_glslc" --target-env=vulkan1.3 -O -DM_TILE=$m "$_sh/mb_exp_arma_f16.comp" -o "$_out/mb_exp_arma_f16_m$m.spv"
-  done
   for m in 1 2 4; do
+    "$_glslc" --target-env=vulkan1.3 -O -DM_TILE=$m "$_sh/mb_exp_arma_f16.comp" -o "$_out/mb_exp_arma_f16_m$m.spv"
     "$_glslc" --target-env=vulkan1.3 -O -DM_TILE=$m "$_sh/mb_p953_arma_f16.comp" -o "$_out/mb_p953_arma_f16_m$m.spv"
     "$_glslc" --target-env=vulkan1.3 -O -DM_TILE=$m "$_sh/mb_exp_pr45_idot.comp" -o "$_out/mb_exp_pr45_m$m.spv"
     "$_glslc" --target-env=vulkan1.3 -O -DM_TILE=$m "$_sh/mb_exp_armb_idot.comp" -o "$_out/mb_exp_armb_m$m.spv"
@@ -99,6 +99,12 @@ compile_mb_shaders() {
   compile_coop_shader "$_glslc" "$_out/mb_exp_p1_down.spv" -DN_TILE=32 -DFUSED_GU=0 "$_sh/mb_exp_p1_coop_f16.comp"
   compile_coop_shader "$_glslc" "$_out/mb_exp_p1_gu.spv" -DN_TILE=16 -DFUSED_GU=1 "$_sh/mb_exp_p1_coop_f16.comp"
   compile_coop_shader "$_glslc" "$_out/mb_p953_p1.spv" "$_sh/mb_p953_p1_coop_f16.comp"
+
+  if command -v spirv-val >/dev/null 2>&1; then
+    for _spv in "$_out"/*.spv; do
+      spirv-val --target-env vulkan1.3 "$_spv"
+    done
+  fi
 }
 
 GLSLC_USE=$(pick_glslc)

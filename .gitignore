@@ -2,6 +2,7 @@
 .gradle/
 **/build/
 .native/
+.native-host/
 .zig-cache/
 zig-out/
 engine/vulkan_m1/shaders/spv/
