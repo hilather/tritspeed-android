@@ -265,6 +265,23 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
     "$out/vk_pipe_cache_test"
+    if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_idot_v2_mb.spv ] && [ -f /usr/lib/libvulkan.so -o -f /usr/lib/x86_64-linux-gnu/libvulkan.so.1 -o -f /usr/lib/libvulkan.so.1 ]; then
+        vk_inc=""
+        if [ ! -f /usr/include/vulkan/vulkan.h ]; then
+            for cand in "${VULKAN_INCLUDE_DIR:-}" "$HOME/.local/opt/android-sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"; do
+                if [ -n "$cand" ] && [ -f "$cand/vulkan/vulkan.h" ]; then
+                    mkdir -p "$out/vk_inc"
+                    ln -sfn "$cand/vulkan" "$out/vk_inc/vulkan"
+                    if [ -d "$cand/vk_video" ]; then ln -sfn "$cand/vk_video" "$out/vk_inc/vk_video"; fi
+                    vk_inc="-I$out/vk_inc"
+                    break
+                fi
+            done
+        fi
+        echo "c test tests/ts_prefill_idot_mb_test.c"
+        "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc tests/ts_prefill_idot_mb_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_prefill_idot_mb_test"
+        "$out/ts_prefill_idot_mb_test"
+    fi
 else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2
     exit 1
