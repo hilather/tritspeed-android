@@ -51,6 +51,7 @@ final class WebTools {
     static final String PREF_MAX_CHARS = "web_max_chars";
     static final String PREF_AUTO_FETCH_TOP = "web_auto_fetch_top";
     static final String PREF_WIFI_ONLY = "web_wifi_only";
+    static final String PREF_STRICT_AFTER_LOOKUP = "web_strict_after_lookup";
 
     static final String PROVIDER_DDG = "duckduckgo";
     static final String PROVIDER_WIKI = "wikipedia";
@@ -114,6 +115,10 @@ final class WebTools {
 
     static boolean wifiOnly(Context c) {
         return EngineSetup.prefs(c).getBoolean(PREF_WIFI_ONLY, false);
+    }
+
+    static boolean strictAfterLookup(Context c) {
+        return EngineSetup.prefs(c).getBoolean(PREF_STRICT_AFTER_LOOKUP, false);
     }
 
     static int clampMaxChars(int n) {

@@ -92,6 +92,8 @@ final class ChatContext {
 
     private static String trimKeepingFooter(String content, int limit) {
         int footerIdx = content.lastIndexOf("\n[End of web content");
+        int libFooterIdx = content.lastIndexOf("\n[End of library content");
+        if (libFooterIdx > footerIdx) footerIdx = libFooterIdx;
         String footer = footerIdx >= 0 ? content.substring(footerIdx) : "";
         String suffix = "\n[trimmed]" + footer;
         int keep = Math.max(0, limit - suffix.length());

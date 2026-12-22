@@ -24,6 +24,9 @@ final class EngineBridge {
 
     static boolean ready() { return loaded; }
 
+    /** True while any chat or ConnectServer generation holds the native engine lock. */
+    static boolean isBusy() { return LOCK.isLocked(); }
+
     static void generate(String model, String prompt, Stream stream) {
         generate(model, prompt, null, stream);
     }
