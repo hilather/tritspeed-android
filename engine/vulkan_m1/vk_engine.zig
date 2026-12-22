@@ -86,21 +86,22 @@ const c = struct {
     pub const VK_PIPE_HERETIC_COL_SCALE: u32 = 70;
     pub const VK_PIPE_GDN_RECUR_CHUNK16: u32 = 71;
     pub const VK_PIPE_GDN_RECUR_CHUNK32: u32 = 72;
-    pub const VK_PIPE_P953_GEMV: u32 = 73;
-    pub const VK_PIPE_P953_GEMV_SN: u32 = 74;
-    pub const VK_PIPE_P953_GEMV_M2: u32 = 75;
-    pub const VK_PIPE_P953_GEMV_SN_M2: u32 = 76;
-    pub const VK_PIPE_P953_GEMV_MB: u32 = 77;
-    pub const VK_PIPE_HC_UP_MIX_P953: u32 = 78;
-    pub const VK_PIPE_HC_UP_MIX_P953_M2: u32 = 79;
-    pub const VK_PIPE_HC_UP_MIX_P953_MB: u32 = 80;
-    pub const VK_PIPE_SHARED_GUA_P953: u32 = 81;
-    pub const VK_PIPE_SHARED_GUA_P953_M2: u32 = 82;
-    pub const VK_PIPE_SHARED_GUA_P953_MB: u32 = 83;
-    pub const VK_PIPE_P2731_ROWS: u32 = 84;
+    // 73..78 reserved for PR 56 (feat/sinkguard-sidecars)
+    pub const VK_PIPE_P953_GEMV: u32 = 79;
+    pub const VK_PIPE_P953_GEMV_SN: u32 = 80;
+    pub const VK_PIPE_P953_GEMV_M2: u32 = 81;
+    pub const VK_PIPE_P953_GEMV_SN_M2: u32 = 82;
+    pub const VK_PIPE_P953_GEMV_MB: u32 = 83;
+    pub const VK_PIPE_HC_UP_MIX_P953: u32 = 84;
+    pub const VK_PIPE_HC_UP_MIX_P953_M2: u32 = 85;
+    pub const VK_PIPE_HC_UP_MIX_P953_MB: u32 = 86;
+    pub const VK_PIPE_SHARED_GUA_P953: u32 = 87;
+    pub const VK_PIPE_SHARED_GUA_P953_M2: u32 = 88;
+    pub const VK_PIPE_SHARED_GUA_P953_MB: u32 = 89;
+    pub const VK_PIPE_P2731_ROWS: u32 = 90;
 
     pub const TfVkSpv = extern struct {
-        words: [*]const u32,
+        words: ?[*]const u32,
         byte_len: usize,
         binding_count: u32,
         pc_bytes: u32,
@@ -233,6 +234,10 @@ fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
 }
 
+fn spvReserved() c.TfVkSpv {
+    return .{ .words = null, .byte_len = 0, .binding_count = 0, .pc_bytes = 0 };
+}
+
 inline fn bf(bits: u16) f32 {
     return @bitCast(@as(u32, bits) << 16);
 }
@@ -241,6 +246,12 @@ inline fn roundBf16(x: f32) u16 {
     const bits: u32 = @bitCast(x);
     if ((bits & 0x7fff_ffff) > 0x7f80_0000) return @intCast((bits >> 16) | 0x40);
     return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
+}
+
+inline fn bf16UlpDiff(a_u16: u16, b_u16: u16) u32 {
+    const a: i32 = if ((a_u16 & 0x8000) != 0) -@as(i32, a_u16 & 0x7fff) else @as(i32, a_u16 & 0x7fff);
+    const b: i32 = if ((b_u16 & 0x8000) != 0) -@as(i32, b_u16 & 0x7fff) else @as(i32, b_u16 & 0x7fff);
+    return @intCast(@abs(a - b));
 }
 
 inline fn fp8E4M3(code: u8) f32 {
@@ -4200,6 +4211,12 @@ pub const VkQwen4Engine = struct {
             spv(&spv_heretic_col_scale, 3, 20),
             spv(&spv_gdn_recur_chunk16, 7, 36),
             spv(&spv_gdn_recur_chunk32, 7, 36),
+            spvReserved(), // 73 reserved for PR 56
+            spvReserved(), // 74 reserved for PR 56
+            spvReserved(), // 75 reserved for PR 56
+            spvReserved(), // 76 reserved for PR 56
+            spvReserved(), // 77 reserved for PR 56
+            spvReserved(), // 78 reserved for PR 56
             spv(&spv_p953_gemv, 3, 20),
             spv(&spv_p953_gemv_sn, 3, 20),
             spv(&spv_p953_gemv_m2, 3, 24),
@@ -5560,7 +5577,7 @@ pub const VkQwen4Engine = struct {
             .s_combine = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_COMBINE, &[_]i32{ b_moe_ys.id, b_wts.id, b_mlp_out.id }, 3),
             .s_wb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_WRITEBACK, &[_]i32{ b_h.id, b_mlp_out.id, b_inj.id }, 3),
             .s_final_norm = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_HC_WB_NORM_M2 else c.VK_PIPE_HC_WB_NORM, &[_]i32{ b_h.id, if (want_mtp) b_mlp_out.id else b_branch.id, b_inj.id, fn_norm.id, b_normed.id }, 5),
-            .s_final_down = makeDenseSet(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv, if (want_mtp) c.VK_PIPE_P953_GEMV_SN_M2 else c.VK_PIPE_P953_GEMV, b_normed.id, b_body_rot_normed.id, fn_down, b_low.id),
+            .s_final_down = makeDenseSet(vk, if (want_mtp) p_gemv_m2 else p_gemv, if (want_mtp) c.VK_PIPE_P953_GEMV_SN_M2 else c.VK_PIPE_P953_GEMV, b_normed.id, b_body_rot_normed.id, fn_down, b_low.id),
             .s_final_up = makeHcUpSet(vk, if (want_mtp) p_hc_up_m2 else p_hc_up, if (want_mtp) c.VK_PIPE_HC_UP_MIX_P953_M2 else c.VK_PIPE_HC_UP_MIX_P953, b_low.id, b_body_rot_low.id, fn_up, b_normed.id, b_mixed.id),
             .s_lm_head = makeDenseSet(vk, if (want_mtp) p_lm_m2 else p_lm, if (want_mtp) c.VK_PIPE_P953_GEMV_M2 else c.VK_PIPE_P953_GEMV, b_mixed.id, b_body_rot_mixed.id, w_lm, b_logits.id),
             .body_on = body_on,
@@ -5842,7 +5859,7 @@ pub const VkQwen4Engine = struct {
                     }
                     const ref_u = roundBf16(ref_f32);
                     const got_u = y_bf[r_idx];
-                    const ulp: u32 = if (got_u >= ref_u) got_u - ref_u else ref_u - got_u;
+                    const ulp: u32 = bf16UlpDiff(got_u, ref_u);
                     const diff = @abs(@as(f64, bf(got_u)) - @as(f64, ref_f32));
                     const rel = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
                     cat_worst_rel[rec.cat] = @max(cat_worst_rel[rec.cat], rel);
@@ -5856,7 +5873,7 @@ pub const VkQwen4Engine = struct {
                         const ref_f32 = ts_body.dotRowCpu(.p2731, rec.spec_w_buf.?.ptr[si * row_b4 ..][0..row_b4], x_rot[0..cols]);
                         const ref_u = roundBf16(ref_f32);
                         const got_u = y_bf[rid];
-                        const ulp: u32 = if (got_u >= ref_u) got_u - ref_u else ref_u - got_u;
+                        const ulp: u32 = bf16UlpDiff(got_u, ref_u);
                         const diff = @abs(@as(f64, bf(got_u)) - @as(f64, ref_f32));
                         const rel = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
                         cat_worst_rel[10] = @max(cat_worst_rel[10], rel);
@@ -5872,7 +5889,7 @@ pub const VkQwen4Engine = struct {
                     cat_cnt[ci],
                     cat_worst_rel[ci],
                     cat_max_ulp[ci],
-                    if (cat_max_ulp[ci] <= 2) "OK" else "WARN",
+                    if (cat_max_ulp[ci] <= 1) "OK" else "FAIL",
                 });
             }
         }

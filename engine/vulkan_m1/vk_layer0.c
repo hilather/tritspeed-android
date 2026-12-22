@@ -60,6 +60,7 @@ static void *l0_pipe_worker(void *arg) {
     for (;;) {
         uint32_t idx = __sync_fetch_and_add(w->next_idx, 1u);
         if (idx >= w->pipe_count) break;
+        if (w->cpcis[idx].sType == 0) continue;
         VkResult r = vkCreateComputePipelines(w->device, w->cache, 1, &w->cpcis[idx], NULL, &w->out_pipes[idx]);
         if (r != VK_SUCCESS && w->fail_res == VK_SUCCESS) {
             w->fail_res = r;
@@ -350,8 +351,11 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     memset(fb_cis, 0, sizeof(fb_cis));
 
     c->pipe_count = pipe_count;
+    uint32_t active_pipes = 0;
     VkResult pipe_prep_err = VK_SUCCESS;
     for (uint32_t i = 0; i < pipe_count; ++i) {
+        if (!pipes[i].words || pipes[i].byte_len == 0) continue;
+        active_pipes++;
         VkDescriptorSetLayoutBinding b[16];
         for (uint32_t j = 0; j < pipes[i].binding_count; ++j) {
             b[j] = (VkDescriptorSetLayoutBinding){
@@ -431,6 +435,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
 
         if (use_threads <= 1) {
             for (uint32_t i = 0; i < pipe_count; ++i) {
+                if (cpcis[i].sType == 0) continue;
                 VkResult pr = vkCreateComputePipelines(c->device, main_cache, 1, &cpcis[i], NULL, &out_pipes[i]);
                 if (pr != VK_SUCCESS) { pipe_prep_err = pr; break; }
             }
@@ -516,7 +521,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         size_t blob_sz = 0;
         if (vkGetPipelineCacheData(c->device, main_cache, &blob_sz, NULL) == VK_SUCCESS &&
             blob_sz > 0 && blob_sz <= TF_PIPE_CACHE_MAX_BYTES) {
-            const int need_save = !cache_loaded || (has_fb_ext && fb_hits < pipe_count) || (blob_sz != loaded_size);
+            const int need_save = !cache_loaded || (has_fb_ext && fb_hits < active_pipes) || (blob_sz != loaded_size);
             if (need_save) {
                 uint8_t *blob = (uint8_t *)malloc(blob_sz);
                 if (blob) {
@@ -670,7 +675,7 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
 int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,
                                  const uint64_t *offsets, const uint64_t *ranges, uint32_t count) {
     VkCtx *c = (VkCtx *)opaque;
-    if (!c || pipe_id >= c->pipe_count || c->set_count >= MAX_SETS || count != c->pipes[pipe_id].bindings) return -1;
+    if (!c || pipe_id >= c->pipe_count || c->pipes[pipe_id].pipe == VK_NULL_HANDLE || c->set_count >= MAX_SETS || count != c->pipes[pipe_id].bindings) return -1;
     VkDescriptorSetAllocateInfo dsai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = c->desc_pool,

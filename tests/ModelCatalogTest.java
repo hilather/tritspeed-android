@@ -373,6 +373,23 @@ public final class ModelCatalogTest {
             check(fakeTwinFallback.equals(EngineSetup.resolveModelPack(twin, new File(ext, "empty"), fakeTwinFallback)),
                     "twinplane still allows legacy fallback");
 
+            // Ternary body pack gating: strictly model-folder only and gated by catalog entry bodyFile
+            File bodyFile = new File(oneDir, EngineSetup.TERNARY_BODY_PACK_NAME);
+            Files.write(bodyFile.toPath(), new byte[]{7, 7, 7, 7});
+            check(EngineSetup.resolveTernaryBodyPack(twin, oneDir) == null,
+                    "twinplane must not pick up body_ts.bin without catalog bodyFile");
+            check(EngineSetup.resolveTernaryBodyPack(one, oneDir) == null,
+                    "one-plane must not pick up body_ts.bin without catalog bodyFile");
+            ModelCatalog.ModelEntry ternaryBodyModel = new ModelCatalog.ModelEntry(
+                    "qwen4-ternary-body", "Qwen4 Ternary Body", "Ternary", "",
+                    "Qwen4-Ternary", ModelCatalog.PackKind.TWINPLANE, ModelCatalog.PACK_TWINPLANE,
+                    EngineSetup.TERNARY_BODY_PACK_NAME, true, 0, 0L, 0L, "", "", "",
+                    "Apache-2.0", null, null);
+            check(bodyFile.equals(EngineSetup.resolveTernaryBodyPack(ternaryBodyModel, oneDir)),
+                    "catalog entry with bodyFile resolves body_ts.bin in model dir");
+            check(EngineSetup.resolveTernaryBodyPack(ternaryBodyModel, new File(ext, "empty")) == null,
+                    "catalog entry with bodyFile returns null when absent from model dir");
+
             // Per-model cache resolution (manifest default vs user override)
             check(EngineSetup.resolveModelCacheMb(-1, 5300) == 5300, "one-plane uses manifest 5300 MB");
             check(EngineSetup.resolveModelCacheMb(-1, 0) == 0, "twinplane uses auto picker");

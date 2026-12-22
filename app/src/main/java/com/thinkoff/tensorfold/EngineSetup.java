@@ -59,7 +59,6 @@ final class EngineSetup {
     static final String TWINPLANE_PACK_NAME = "experts_ts.bin";
     static final String TWINPLANE_FALLBACK_PATH = "/data/local/tmp/experts_ts.bin";
     static final String TERNARY_BODY_PACK_NAME = "body_ts.bin";
-    static final String TERNARY_BODY_FALLBACK_PATH = "/data/local/tmp/body_ts.bin";
     static final String HERETIC_EXPERTS_PACK_NAME = "heretic_experts.tshe";
     static final String HERETIC_EXPERTS_ALT_NAME = "heretic_qwen4_nocol_experts_only.tshe";
     static final String HERETIC_EXPERTS_FALLBACK_PATH = "/data/local/tmp/heretic_experts.tshe";
@@ -414,20 +413,22 @@ final class EngineSetup {
         return activeModelPackFile(c);
     }
 
-    /** Pure-Java helper: locates an optional ternary dense body file (body_ts.bin) in modelDir first, then fallbackFile. */
-    static File resolveTernaryBodyPack(File modelDir, File fallbackFile) {
-        if (modelDir != null) {
-            File local = new File(modelDir, TERNARY_BODY_PACK_NAME);
-            if (local.isFile() && local.canRead() && local.length() > 0L) return local;
+    /**
+     * Pure-Java helper: locates the active model's ternary dense body pack in modelDir ONLY when its
+     * catalog entry declares a {@code bodyFile} (e.g. {@code body_ts.bin}). Never falls back to
+     * {@code /data/local/tmp} so unrelated catalog models keep NPU prefill and default weights untouched.
+     */
+    static File resolveTernaryBodyPack(ModelCatalog.ModelEntry entry, File modelDir) {
+        if (entry == null || entry.bodyFile == null || entry.bodyFile.isEmpty() || modelDir == null) {
+            return null;
         }
-        if (fallbackFile != null && fallbackFile.isFile() && fallbackFile.canRead() && fallbackFile.length() > 0L) {
-            return fallbackFile;
-        }
+        File local = new File(modelDir, entry.bodyFile);
+        if (local.isFile() && local.canRead() && local.length() > 0L) return local;
         return null;
     }
 
     static File ternaryBodyPackFile(Context c) {
-        return resolveTernaryBodyPack(modelDir(c), new File(TERNARY_BODY_FALLBACK_PATH));
+        return resolveTernaryBodyPack(activeModel(c), modelDir(c));
     }
 
     /**
@@ -611,7 +612,7 @@ final class EngineSetup {
         boolean effectiveTwoBit = !isOnePlane && twoBitExperts;
         File packFile = effectiveTwoBit ? null : resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
         boolean usePack = (packFile != null);
-        File ternaryBodyFile = resolveTernaryBodyPack(activeDir, new File(TERNARY_BODY_FALLBACK_PATH));
+        File ternaryBodyFile = resolveTernaryBodyPack(active, activeDir);
         boolean useTernaryBody = (ternaryBodyFile != null);
         boolean npu = !useTernaryBody && effectiveNpuPrefill(c);
         File npuDir = npu ? npuLibDir(c) : null;
