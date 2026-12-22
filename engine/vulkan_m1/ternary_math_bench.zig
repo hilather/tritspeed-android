@@ -97,6 +97,11 @@ const spv_p953_armb_m1 align(4) = @embedFile("shaders/spv_mb/mb_p953_armb_m1.spv
 const spv_p953_armb_m2 align(4) = @embedFile("shaders/spv_mb/mb_p953_armb_m2.spv").*;
 const spv_p953_armb_m4 align(4) = @embedFile("shaders/spv_mb/mb_p953_armb_m4.spv").*;
 
+const spv_p953_decode_s8 align(4) = @embedFile("shaders/spv_mb/mb_p953_decode_s8.spv").*;
+const spv_p953_gemm_s8_n32 align(4) = @embedFile("shaders/spv_mb/mb_p953_gemm_s8_n32.spv").*;
+const spv_p953_gemm_s8_n16 align(4) = @embedFile("shaders/spv_mb/mb_p953_gemm_s8_n16.spv").*;
+const spv_p953_gemm_s8_m2 align(4) = @embedFile("shaders/spv_mb/mb_p953_gemm_s8_m2.spv").*;
+
 const spv_p953_armc align(4) = @embedFile("shaders/spv_mb/mb_p953_armc.spv").*;
 const spv_p953_armc_n16 align(4) = @embedFile("shaders/spv_mb/mb_p953_armc_n16.spv").*;
 const spv_p953_armc_m2 align(4) = @embedFile("shaders/spv_mb/mb_p953_armc_m2.spv").*;
@@ -515,17 +520,20 @@ fn benchDispatch(
     warmup: usize,
     iters: usize,
 ) !f64 {
-    // 1-dispatch probe to size per-submit chunks safely (<150 ms per vkQueueSubmit -> never trips Adreno watchdog!)
+    // 1-dispatch probe to size per-submit chunks safely (<=120 ms per vkQueueSubmit -> never trips Adreno watchdog!)
     const tp0 = nowNs();
     if (c.mb_l0_begin(vk) != 0) return error.VkBeginFailed;
     c.mb_l0_dispatch(vk, pipe, sets[0], pc_ptr, pc_bytes, gx, gy, 1);
     try submitWaitOrErr(vk);
     const probe_ms: f64 = @max(0.1, @as(f64, @floatFromInt(nowNs() - tp0)) / 1e6);
 
-    // Cap per-submit dispatches so each vkQueueSubmit stays <= 150 ms, and cap total iters for slow kernels.
-    const chunk: usize = @max(@as(usize, 1), @min(@as(usize, 50), @as(usize, @intFromFloat(150.0 / probe_ms))));
-    const eff_warmup: usize = if (probe_ms > 50.0) @min(warmup, 2) else warmup;
-    const eff_iters: usize = if (probe_ms > 50.0) @min(iters, 4) else @min(iters, @max(@as(usize, 5), @as(usize, @intFromFloat(600.0 / probe_ms))));
+    // Hard per-dispatch work cap: if a single dispatch already takes >500 ms, report probe directly without looping.
+    if (probe_ms > 500.0) return probe_ms * 1000.0;
+
+    // Cap per-submit dispatches so each vkQueueSubmit stays <= 120 ms, and cap total iters for slow kernels.
+    const chunk: usize = @max(@as(usize, 1), @min(@as(usize, 50), @as(usize, @intFromFloat(120.0 / probe_ms))));
+    const eff_warmup: usize = if (probe_ms > 150.0) 1 else if (probe_ms > 50.0) @min(warmup, 2) else warmup;
+    const eff_iters: usize = if (probe_ms > 150.0) 2 else if (probe_ms > 50.0) @min(iters, 4) else @min(iters, @max(@as(usize, 5), @as(usize, @intFromFloat(600.0 / probe_ms))));
 
     var wdone: usize = 0;
     while (wdone < eff_warmup) {
@@ -696,6 +704,7 @@ pub fn main() !u8 {
     const b_sink = try Buf.alloc(vk, 65536 * 4);
     var roof_warm_gbs: f64 = 0.0;
     var roof_dram_gbs: f64 = 0.0;
+    var ceil_coop_s8_tops: f64 = 12.0;
     if (cfg.roof) {
         const p_roof = createPipe(vk, "mb_read_roofline", &spv_read_roofline, 2, @sizeOf(PcRoof), cfg.trace);
         if (p_roof >= 0) {
@@ -780,7 +789,8 @@ pub fn main() !u8 {
                 const s_cs = c.mb_l0_make_set(vk, p_acoop_s8, &[_]i32{b_sink.id}, 1);
                 if (s_cs < 0) return error.VkSetFailed;
                 const us_cs = try benchDispatch(vk, p_acoop_s8, &[_]i32{s_cs}, &pc_c, @sizeOf(PcArith), wg_a, 1, warmup_lg, iters_lg);
-                std.debug.print("  arith_coop_s8  (64x32x32):      {d:7.1} us  -> {d:6.3} TOPS\n", .{ us_cs, ops_c / (us_cs * 1e-6) / 1e12 });
+                ceil_coop_s8_tops = ops_c / (us_cs * 1e-6) / 1e12;
+                std.debug.print("  arith_coop_s8  (64x32x32):      {d:7.1} us  -> {d:6.3} TOPS\n", .{ us_cs, ceil_coop_s8_tops });
             } else std.debug.print("  arith_coop_s8  : UNSUPPORTED on this GPU\n", .{});
         }
 
@@ -874,8 +884,9 @@ pub fn main() !u8 {
         }
     }
 
-    // Shared activation & output buffers (sized for max M=256, max K=8192, max N=4096)
-    const MAX_M: usize = 256;
+    // Shared activation & output buffers (sized for max M=512, max K=8192, max N=4096)
+    const MAX_M: usize = 512;
+    const EXP_MAX_M: usize = 256;
     const MAX_K: usize = 8192;
     const MAX_N: usize = 4096;
     const b_x_f32 = try Buf.alloc(vk, MAX_M * MAX_K * 4);
@@ -883,7 +894,7 @@ pub fn main() !u8 {
     const b_x_i8 = try Buf.alloc(vk, MAX_M * MAX_K);
     const b_x_sc = try Buf.alloc(vk, MAX_M * (MAX_K / 128) * 4);
     const b_x_sum = try Buf.alloc(vk, MAX_M * (MAX_K / 128) * 4);
-    const b_y_f32 = try Buf.alloc(vk, MAX_M * MAX_N * 4);
+    const b_y_f32 = try Buf.alloc(vk, EXP_MAX_M * 2048 * 4);
     const b_y_bf16 = try Buf.alloc(vk, MAX_M * MAX_N * 2);
 
     var prng = std.Random.DefaultPrng.init(0x2026_1222_ABCD);
@@ -983,20 +994,20 @@ pub fn main() !u8 {
         var w_k64_sc_ring: [32]Buf = undefined;
         var k64_ring_len: usize = 0;
 
-        // Generate synthetic X [MAX_M, ec.k] in cached host RAM, then copy once to GPU
-        const n_x = MAX_M * ec.k;
+        // Generate synthetic X [EXP_MAX_M, ec.k] in cached host RAM, then copy once to GPU
+        const n_x = EXP_MAX_M * ec.k;
         for (0..n_x) |i| {
             const v: f32 = (rng.float(f32) * 2.0 - 1.0) * 1.25;
             const h = f32ToF16(v);
             x_f16_host[i] = h;
             x_host[i] = f16ToF32(h); // exact fp16 inputs so Arm A & P1 compare cleanly
         }
-        quantizeXInt8(x_host[0..n_x], MAX_M, ec.k, 128, x_i8_host[0..n_x], x_sc_host[0 .. MAX_M * nb], x_sum_host[0 .. MAX_M * nb]);
+        quantizeXInt8(x_host[0..n_x], EXP_MAX_M, ec.k, 128, x_i8_host[0..n_x], x_sc_host[0 .. EXP_MAX_M * nb], x_sum_host[0 .. EXP_MAX_M * nb]);
         @memcpy(b_x_f32.asF32()[0..n_x], x_host[0..n_x]);
         @memcpy(b_x_f16.asU16()[0..n_x], x_f16_host[0..n_x]);
         @memcpy(b_x_i8.asI8()[0..n_x], x_i8_host[0..n_x]);
-        @memcpy(b_x_sc.asF32()[0 .. MAX_M * nb], x_sc_host[0 .. MAX_M * nb]);
-        @memcpy(b_x_sum.asI32()[0 .. MAX_M * nb], x_sum_host[0 .. MAX_M * nb]);
+        @memcpy(b_x_sc.asF32()[0 .. EXP_MAX_M * nb], x_sc_host[0 .. EXP_MAX_M * nb]);
+        @memcpy(b_x_sum.asI32()[0 .. EXP_MAX_M * nb], x_sum_host[0 .. EXP_MAX_M * nb]);
 
         const w_fp32 = try alloc.alloc(f32, rows_total * ec.k);
         defer alloc.free(w_fp32);
@@ -1077,8 +1088,8 @@ pub fn main() !u8 {
             }
         }
 
-        // Compute FP64 CPU reference for all MAX_M tokens (in cached host RAM!)
-        for (0..MAX_M) |m| {
+        // Compute FP64 CPU reference for all EXP_MAX_M tokens (in cached host RAM!)
+        for (0..EXP_MAX_M) |m| {
             const xm = x_host[m * ec.k .. (m + 1) * ec.k];
             for (0..ec.n) |col| {
                 var g: f64 = 0.0;
@@ -1369,6 +1380,14 @@ pub fn main() !u8 {
         const p_p953_armc_n16 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_armc_n16", &spv_p953_armc_n16, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
         const p_p953_armc_m2 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_armc_m2", &spv_p953_armc_m2, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
         const p_p953_armc_m4 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_armc_m4", &spv_p953_armc_m4, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
+        const p_p953_dec_s8 = if (cfg.p2) createPipe(vk, "mb_p953_decode_s8", &spv_p953_decode_s8, 4, @sizeOf(PcP953New), cfg.trace) else -1;
+        const p_p953_gemm_n32 = if (cfg.p2 and caps.has_coop_s8_64x32x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_gemm_s8_n32", &spv_p953_gemm_s8_n32, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
+        const p_p953_gemm_n16 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_gemm_s8_n16", &spv_p953_gemm_s8_n16, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
+        const p_p953_gemm_m2 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_gemm_s8_m2", &spv_p953_gemm_s8_m2, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
+
+        // Reusable transient decode-once scratch buffers (8.0 MiB W_KN int8 + 512 KiB W_SC fp32, shared across all layers/shapes)
+        const b_w_kn = try Buf.alloc(vk, 4096 * 2048);
+        const b_w_sc = try Buf.alloc(vk, 4096 * 32 * 4);
 
         const BodyCase = struct { name: []const u8, n: u32, k: u32, do_dram: bool };
         const body_cases = [_]BodyCase{
@@ -1377,18 +1396,21 @@ pub fn main() !u8 {
             .{ .name = "p953_2048x2048", .n = 2048, .k = 2048, .do_dram = false },
             .{ .name = "p953_256x8192", .n = 256, .k = 8192, .do_dram = false },
         };
-        const body_ms = [_]u32{ 1, 2, 4, 64, 256 };
+        const body_ms = [_]u32{ 1, 2, 4, 64, 256, 512 };
 
-        std.debug.print("\n=== Part 2: 5-bit P953 Body Kernels (g=256 fp16 scale) ===\n", .{});
-        std.debug.print("part2_pipes: base={} armA={} armB={} P1_cf16={} P2_cs8={}\n", .{
+        std.debug.print("\n=== Part 2: 5-bit P953 Body Kernels (g=256 fp16 scale, coop_s8_ceil={d:.2} TOPS) ===\n", .{ceil_coop_s8_tops});
+        std.debug.print("part2_pipes: base={} armA={} armB={} P1_cf16={} P2_dec={} P2_gemm_n32={} P2_gemm_m2={} P2_fused={}\n", .{
             @intFromBool(p_p953_m1 >= 0 and p_p953_m2 >= 0 and p_p953_mb >= 0),
             @intFromBool(p_p953_arma[0] >= 0),
             @intFromBool(p_p953_armb[0] >= 0),
             @intFromBool(p_p953_p1 >= 0),
+            @intFromBool(p_p953_dec_s8 >= 0),
+            @intFromBool(p_p953_gemm_n32 >= 0),
+            @intFromBool(p_p953_gemm_m2 >= 0),
             @intFromBool(p_p953_armc >= 0),
         });
-        std.debug.print("{s:<14} {s:>4} {s:>5} | {s:<14} | {s:>8} | {s:>7} | {s:>6} | {s:>7} | {s:>8} | {s:>8}\n", .{
-            "shape", "M", "ring", "arm", "us", "GB/s", "%roof", "vsBase", "maxRel", "rmsRel",
+        std.debug.print("{s:<14} {s:>4} {s:>5} | {s:<14} | {s:>8} | {s:>7} | {s:>6} | {s:>6} | {s:>6} | {s:>7} | {s:>8} | {s:>8}\n", .{
+            "shape", "M", "ring", "arm", "us", "GB/s", "%roof", "TOPS", "%12T", "vsBase", "maxRel", "rmsRel",
         });
 
         const p953_levels = [_]i8{
@@ -1424,6 +1446,10 @@ pub fn main() !u8 {
         defer alloc.free(row_vals);
         const row_scales = try alloc.alloc(u16, ng);
         defer alloc.free(row_scales);
+        const w_vals_all = try alloc.alloc(i8, @as(usize, bc.n) * bc.k);
+        defer alloc.free(w_vals_all);
+        const w_scales_all = try alloc.alloc(f32, @as(usize, bc.n) * ng);
+        defer alloc.free(w_scales_all);
         const w_fp32 = try alloc.alloc(f32, @as(usize, bc.n) * bc.k);
         defer alloc.free(w_fp32);
         const w_packed_host = try alloc.alloc(u8, w_bytes);
@@ -1435,9 +1461,11 @@ pub fn main() !u8 {
                 const sh = f32ToF16(0.008 + rng.float(f32) * 0.02);
                 const sf = f16ToF32(sh);
                 row_scales[g] = sh;
+                w_scales_all[r * ng + g] = sf;
                 for (0..256) |j| {
                     const v = p953_levels[rng.uintLessThan(usize, p953_levels.len)];
                     row_vals[g * 256 + j] = v;
+                    w_vals_all[r * bc.k + g * 256 + j] = v;
                     w_fp32[r * bc.k + g * 256 + j] = @as(f32, @floatFromInt(v)) * sf;
                 }
             }
@@ -1455,15 +1483,96 @@ pub fn main() !u8 {
             }
         }
 
-        // Compute FP64 reference for M=1..MAX_M (in cached host RAM!)
-        const ref_m: usize = if (bc.do_dram) 256 else 64;
-        for (0..ref_m) |m| {
+        // Compute FP64 reference for all MAX_M=512 tokens (vectorized f64x4 in cached host RAM!)
+        for (0..MAX_M) |m| {
             const xm = x_host[m * bc.k .. (m + 1) * bc.k];
             for (0..bc.n) |r| {
-                var acc: f64 = 0.0;
+                var vacc: @Vector(4, f64) = @splat(0.0);
                 const wr = w_fp32[r * bc.k .. (r + 1) * bc.k];
-                for (0..bc.k) |j| acc += @as(f64, wr[j]) * @as(f64, xm[j]);
-                ref_buf[m * bc.n + r] = acc;
+                var j: usize = 0;
+                while (j < bc.k) : (j += 4) {
+                    const vw = @Vector(4, f64){ wr[j], wr[j + 1], wr[j + 2], wr[j + 3] };
+                    const vx = @Vector(4, f64){ xm[j], xm[j + 1], xm[j + 2], xm[j + 3] };
+                    vacc += vw * vx;
+                }
+                ref_buf[m * bc.n + r] = @reduce(.Add, vacc);
+            }
+        }
+
+        // Pass 1 (Decode-Once Scratch): decode P953 [N, K] -> W_KN int8 [K, N] + W_SC fp32 [K/256, N], verify 100% bit-exact, & time separately
+        var dec_us: f64 = 0.0;
+        var dec_ok = false;
+        if (p_p953_dec_s8 >= 0) {
+            const pc_dec = PcP953New{ .n = bc.n, .k = bc.k, .m_tok = 0, ._pad = 0 };
+            const gx_dec: u32 = bc.n / 32;
+            const gy_dec: u32 = bc.k / 64;
+            var dec_sets: [8]i32 = undefined;
+            for (0..ring_len) |ri| {
+                const ids = [_]i32{ w_ring[ri].id, w_ring[ri].id, b_w_kn.id, b_w_sc.id };
+                dec_sets[ri] = c.mb_l0_make_set(vk, p_p953_dec_s8, &ids, 4);
+                if (dec_sets[ri] < 0) return error.VkSetFailed;
+            }
+            @memset(b_w_kn.ptr[0 .. @as(usize, bc.n) * bc.k], 0x7F);
+            @memset(b_w_sc.ptr[0 .. @as(usize, bc.n) * ng * 4], 0);
+            if (c.mb_l0_begin(vk) != 0) return error.VkBeginFailed;
+            c.mb_l0_dispatch(vk, p_p953_dec_s8, dec_sets[0], &pc_dec, @sizeOf(PcP953New), gx_dec, gy_dec, 1);
+            try submitWaitOrErr(vk);
+
+            // Bit-exact verification of every decoded int8 byte and every fp32 scale!
+            const got_kn = b_w_kn.asI8();
+            const got_sc = b_w_sc.asF32();
+            var bad_w: usize = 0;
+            var bad_s: usize = 0;
+            var first_w_idx: usize = 0;
+            var first_w_got: i8 = 0;
+            var first_w_exp: i8 = 0;
+            for (0..bc.k) |kk| {
+                const row_off = kk * bc.n;
+                for (0..bc.n) |r| {
+                    const gval = got_kn[row_off + r];
+                    const eval = w_vals_all[r * bc.k + kk];
+                    if (gval != eval) {
+                        if (bad_w == 0) {
+                            first_w_idx = row_off + r;
+                            first_w_got = gval;
+                            first_w_exp = eval;
+                        }
+                        bad_w += 1;
+                    }
+                }
+            }
+            for (0..ng) |g| {
+                for (0..bc.n) |r| {
+                    const gs = got_sc[g * bc.n + r];
+                    const es = w_scales_all[r * ng + g];
+                    if (gs != es) bad_s += 1;
+                }
+            }
+            const dec_bytes: f64 = @as(f64, @floatFromInt(w_bytes + @as(usize, bc.n) * bc.k + @as(usize, bc.n) * ng * 4));
+            if (bad_w == 0 and bad_s == 0) {
+                dec_ok = true;
+                dec_us = try benchDispatch(vk, p_p953_dec_s8, dec_sets[0..1], &pc_dec, @sizeOf(PcP953New), gx_dec, gy_dec, warmup_lg, iters_lg);
+                const gbs_w = (dec_bytes / (dec_us * 1e-6)) / 1e9;
+                var b_rw: [16]u8 = undefined;
+                const s_rw = if (roof_warm_gbs > 0.0) (std.fmt.bufPrint(&b_rw, "{d:5.1}%", .{100.0 * gbs_w / roof_warm_gbs}) catch "-") else "-";
+                std.debug.print("{s:<14} {s:>4} {d:>5} | {s:<14} | {d:8.1} | {d:7.2} | {s:>6} | {s:>6} | {s:>6} | {s:>7} | {d:8.5} | {d:8.5}\n", .{
+                    bc.name, "dec", @as(usize, 1), "P2_dec_s8", dec_us, gbs_w, s_rw, "-", "-", "-", @as(f64, 0.0), @as(f64, 0.0),
+                });
+                if (ring_len > 1) {
+                    const dec_dram_us = try benchDispatch(vk, p_p953_dec_s8, dec_sets[0..ring_len], &pc_dec, @sizeOf(PcP953New), gx_dec, gy_dec, warmup_lg, iters_lg);
+                    const gbs_d = (dec_bytes / (dec_dram_us * 1e-6)) / 1e9;
+                    var b_rd: [16]u8 = undefined;
+                    const s_rd = if (roof_dram_gbs > 0.0) (std.fmt.bufPrint(&b_rd, "{d:5.1}%", .{100.0 * gbs_d / roof_dram_gbs}) catch "-") else "-";
+                    std.debug.print("{s:<14} {s:>4} {d:>5} | {s:<14} | {d:8.1} | {d:7.2} | {s:>6} | {s:>6} | {s:>6} | {s:>7} | {d:8.5} | {d:8.5}\n", .{
+                        bc.name, "dec", ring_len, "P2_dec_s8", dec_dram_us, gbs_d, s_rd, "-", "-", "-", @as(f64, 0.0), @as(f64, 0.0),
+                    });
+                    // Restore ring[0] decoded data into b_w_kn/b_w_sc (all ring copies have identical weights anyway)
+                }
+            } else {
+                acc_fails += 1;
+                std.debug.print("ACCURACY FAIL {s} P2_dec_s8 bad_w={d} bad_s={d} first_w[{d}]={d} vs {d} (continuing)\n", .{
+                    bc.name, bad_w, bad_s, first_w_idx, first_w_got, first_w_exp,
+                });
             }
         }
 
@@ -1472,11 +1581,11 @@ pub fn main() !u8 {
             if (use_ring == 0) continue;
             const roof = if (use_ring > 1) roof_dram_gbs else roof_warm_gbs;
             for (body_ms) |m_tok| {
-                if (m_tok == 256 and !bc.do_dram) continue;
                 if (use_ring > 1 and m_tok > 2) continue;
                 const wu = if (m_tok <= 4) warmup_sm else warmup_lg;
                 const it = if (m_tok <= 4) iters_sm else iters_lg;
                 const bytes_moved: f64 = @as(f64, @floatFromInt(w_bytes + m_tok * bc.k * 2 + m_tok * bc.n * 2));
+                const gemm_ops: f64 = 2.0 * @as(f64, @floatFromInt(m_tok)) * @as(f64, @floatFromInt(bc.n)) * @as(f64, @floatFromInt(bc.k));
 
                 const evalBody = struct {
                     fn run(
@@ -1537,6 +1646,54 @@ pub fn main() !u8 {
                         };
                         return .{ .us = us, .err = err, .ok = true };
                     }
+                    fn runFixed(
+                        _vk: *anyopaque,
+                        _pipe: i32,
+                        _ids: []const i32,
+                        _pc_ptr: *const anyopaque,
+                        _pc_bytes: u32,
+                        _gx: u32,
+                        _gy: u32,
+                        _y_buf: Buf,
+                        _ref: []const f64,
+                        _count: usize,
+                        _wu: usize,
+                        _it: usize,
+                        _max_rms: f64,
+                        _shape: []const u8,
+                        _m_tok: u32,
+                        _name: []const u8,
+                        _acc_fails: *usize,
+                    ) !struct { us: f64, err: ErrStats, ok: bool } {
+                        const set_id = c.mb_l0_make_set(_vk, _pipe, _ids.ptr, @intCast(_ids.len));
+                        if (set_id < 0) return error.VkSetFailed;
+                        @memset(_y_buf.ptr[0 .. _count * 2], 0);
+                        if (c.mb_l0_begin(_vk) != 0) return error.VkBeginFailed;
+                        c.mb_l0_dispatch(_vk, _pipe, set_id, _pc_ptr, _pc_bytes, _gx, _gy, 1);
+                        submitWaitOrErr(_vk) catch |e| {
+                            if (e == error.VkTimeout) {
+                                _acc_fails.* += 1;
+                                std.debug.print("TIMEOUT {s} M={} ring=1 {s} (skipping)\n", .{ _shape, _m_tok, _name });
+                                return .{ .us = -1.0, .err = .{ .max_rel = 0.0, .rms_rel = 0.0 }, .ok = false };
+                            }
+                            return e;
+                        };
+                        const err = checkErrBf16(_y_buf.asU16(), _ref, _count);
+                        if (!(err.rms_rel <= _max_rms)) {
+                            _acc_fails.* += 1;
+                            std.debug.print("ACCURACY FAIL {s} M={} ring=1 {s} max_rel={e:.2} rms_rel={e:.2} > {d:.4} worst[{d}]={e:.3} vs {e:.3} (continuing)\n", .{ _shape, _m_tok, _name, err.max_rel, err.rms_rel, _max_rms, err.worst_idx, err.worst_got, err.worst_ref });
+                            return .{ .us = 0.0, .err = err, .ok = false };
+                        }
+                        const us = benchDispatch(_vk, _pipe, &[_]i32{set_id}, _pc_ptr, _pc_bytes, _gx, _gy, _wu, _it) catch |e| {
+                            if (e == error.VkTimeout) {
+                                _acc_fails.* += 1;
+                                std.debug.print("TIMEOUT {s} M={} ring=1 {s} during timing (skipping)\n", .{ _shape, _m_tok, _name });
+                                return .{ .us = -1.0, .err = err, .ok = false };
+                            }
+                            return e;
+                        };
+                        return .{ .us = us, .err = err, .ok = true };
+                    }
                     fn fmtErr(buf: *[16]u8, v: f64) []const u8 {
                         if (v >= 0.0 and v < 100.0) {
                             return std.fmt.bufPrint(buf, "{d:8.5}", .{v}) catch "err";
@@ -1552,6 +1709,8 @@ pub fn main() !u8 {
                         ok: bool,
                         bytes_f: f64,
                         roof_gbs: f64,
+                        ops_f: f64,
+                        ceil_tops: f64,
                         base_us: f64,
                         err: ErrStats,
                     ) void {
@@ -1561,18 +1720,21 @@ pub fn main() !u8 {
                         const s_rms = fmtErr(&b_rms, err.rms_rel);
                         if (!ok) {
                             const tag = if (us < 0.0) "TIMEOUT" else "ACCFAIL";
-                            std.debug.print("{s:<14} {d:>4} {d:>5} | {s:<14} | {s:>8} | {s:>7} | {s:>6} | {s:>7} | {s:>8} | {s:>8}\n", .{
-                                shape_name, m, ring, arm_name, tag, "-", "-", "-", s_max, s_rms,
+                            std.debug.print("{s:<14} {d:>4} {d:>5} | {s:<14} | {s:>8} | {s:>7} | {s:>6} | {s:>6} | {s:>6} | {s:>7} | {s:>8} | {s:>8}\n", .{
+                                shape_name, m, ring, arm_name, tag, "-", "-", "-", "-", "-", s_max, s_rms,
                             });
                             return;
                         }
                         const gbs = (bytes_f / (us * 1e-6)) / 1e9;
+                        const tops = (ops_f / (us * 1e-6)) / 1e12;
                         var b_roof: [16]u8 = undefined;
+                        var b_pct: [16]u8 = undefined;
                         var b_base: [16]u8 = undefined;
                         const s_roof = if (roof_gbs > 0.0) (std.fmt.bufPrint(&b_roof, "{d:5.1}%", .{100.0 * gbs / roof_gbs}) catch "-") else "-";
+                        const s_pct = if (ceil_tops > 0.0) (std.fmt.bufPrint(&b_pct, "{d:5.1}%", .{100.0 * tops / ceil_tops}) catch "-") else "-";
                         const s_base = if (base_us > 0.0) (std.fmt.bufPrint(&b_base, "{d:6.2}x", .{base_us / us}) catch "-") else "-";
-                        std.debug.print("{s:<14} {d:>4} {d:>5} | {s:<14} | {d:8.1} | {d:7.2} | {s:>6} | {s:>7} | {s:>8} | {s:>8}\n", .{
-                            shape_name, m, ring, arm_name, us, gbs, s_roof, s_base, s_max, s_rms,
+                        std.debug.print("{s:<14} {d:>4} {d:>5} | {s:<14} | {d:8.1} | {d:7.2} | {s:>6} | {d:6.2} | {s:>6} | {s:>7} | {s:>8} | {s:>8}\n", .{
+                            shape_name, m, ring, arm_name, us, gbs, s_roof, tops, s_pct, s_base, s_max, s_rms,
                         });
                     }
                 };
@@ -1583,17 +1745,17 @@ pub fn main() !u8 {
                     const pc1 = PcP953Gemv{ .n = bc.n, .k = bc.k, .out_offset = 0, .act_mode = 0, .streams = 1 };
                     const r = try evalBody.run(vk, p_p953_m1, &[_]i32{ b_x_f32.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pc1, @sizeOf(PcP953Gemv), (bc.n + 3) / 4, 1, b_y_bf16, ref_buf, bc.n, wu, it, 1e-2, bc.name, m_tok, "p953_base_m1", &acc_fails);
                     base_us = if (r.ok) r.us else 0.0;
-                    evalBody.printRow(bc.name, m_tok, use_ring, "base_5b_4r", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                    evalBody.printRow(bc.name, m_tok, use_ring, "base_5b_4r", r.us, r.ok, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                 } else if (m_tok == 2 and p_p953_m2 >= 0) {
                     const pc2 = PcP953GemvM2{ .n = bc.n, .k = bc.k, .out_offset = 0, .act_mode = 0, .streams = 1, .y_stride = bc.n };
                     const r = try evalBody.run(vk, p_p953_m2, &[_]i32{ b_x_f32.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pc2, @sizeOf(PcP953GemvM2), (bc.n + 3) / 4, 1, b_y_bf16, ref_buf, 2 * bc.n, wu, it, 1e-2, bc.name, m_tok, "p953_base_m2", &acc_fails);
                     base_us = if (r.ok) r.us else 0.0;
-                    evalBody.printRow(bc.name, m_tok, use_ring, "base_5b_4r", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                    evalBody.printRow(bc.name, m_tok, use_ring, "base_5b_4r", r.us, r.ok, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                 } else if (m_tok > 2 and p_p953_mb >= 0) {
                     const pcmb = PcP953GemvMb{ .n = bc.n, .k = bc.k, .out_offset = 0, .act_mode = 0, .streams = 1, .y_stride = bc.n, .n_tok = m_tok, .tok_off = 0 };
                     const r = try evalBody.run(vk, p_p953_mb, &[_]i32{ b_x_f32.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcmb, @sizeOf(PcP953GemvMb), (bc.n + 3) / 4, (m_tok + 3) / 4, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1e-2, bc.name, m_tok, "p953_base_mb", &acc_fails);
                     base_us = if (r.ok) r.us else 0.0;
-                    evalBody.printRow(bc.name, m_tok, use_ring, "base_5b_4r", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                    evalBody.printRow(bc.name, m_tok, use_ring, "base_5b_4r", r.us, r.ok, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                 }
 
                 const pcn = PcP953New{ .n = bc.n, .k = bc.k, .m_tok = m_tok, ._pad = 0 };
@@ -1603,7 +1765,7 @@ pub fn main() !u8 {
                 if (arma_p >= 0) {
                     const gy: u32 = if (m_tok <= 2) 1 else m_tok / 4;
                     const r = try evalBody.run(vk, arma_p, &[_]i32{ b_x_f16.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 3) / 4, gy, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1.5e-2, bc.name, m_tok, "p953_armA_f16", &acc_fails);
-                    evalBody.printRow(bc.name, m_tok, use_ring, "armA_f16", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                    evalBody.printRow(bc.name, m_tok, use_ring, "armA_f16", r.us, r.ok, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                 }
 
                 // 3. Arm B (dotPacked4x8AccSatEXT + 1-DP4A +-17 fix + sum(x))
@@ -1611,19 +1773,19 @@ pub fn main() !u8 {
                 if (armb_p >= 0) {
                     const gy: u32 = if (m_tok <= 2) 1 else m_tok / 4;
                     const r = try evalBody.run(vk, armb_p, &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, 0, b_y_bf16.id }, 3, 4, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 3) / 4, gy, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "p953_armB_idot", &acc_fails);
-                    evalBody.printRow(bc.name, m_tok, use_ring, "armB_idot", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                    evalBody.printRow(bc.name, m_tok, use_ring, "armB_idot", r.us, r.ok, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                 }
 
-                // 4. P1 (coopMat f16 K16, direct gA + zero-spill 1-mC M-reuse at M=256) at M >= 64
+                // 4. P1 (coopMat f16 K16) at M >= 64
                 if (m_tok >= 64) {
                     if (m_tok >= 256) {
                         if (p_p953_p1_m2 >= 0) {
                             const r = try evalBody.run(vk, p_p953_p1_m2, &[_]i32{ b_x_f16.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 15) / 16, (m_tok + 127) / 128, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1.5e-2, bc.name, m_tok, "p953_P1_cf16_m2", &acc_fails);
-                            evalBody.printRow(bc.name, m_tok, use_ring, "P1_cf16_m2", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P1_cf16_m2", r.us, r.ok, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                         }
                         if (p_p953_p1_m4 >= 0) {
                             const r = try evalBody.run(vk, p_p953_p1_m4, &[_]i32{ b_x_f16.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 15) / 16, (m_tok + 255) / 256, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1.5e-2, bc.name, m_tok, "p953_P1_cf16_m4", &acc_fails);
-                            evalBody.printRow(bc.name, m_tok, use_ring, "P1_cf16_m4", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P1_cf16_m4", r.us, r.ok, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                         }
                     } else {
                         const use_n16 = (bc.n <= 512 and p_p953_p1_n16 >= 0);
@@ -1631,29 +1793,52 @@ pub fn main() !u8 {
                         const nt_p1: u32 = if (use_n16) 16 else 32;
                         if (pipe_p1 >= 0) {
                             const r = try evalBody.run(vk, pipe_p1, &[_]i32{ b_x_f16.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + nt_p1 - 1) / nt_p1, (m_tok + 63) / 64, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1.5e-2, bc.name, m_tok, "p953_P1_cf16", &acc_fails);
-                            evalBody.printRow(bc.name, m_tok, use_ring, "P1_coop_f16", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P1_coop_f16", r.us, r.ok, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                         }
                     }
                 }
 
-                // 5. P2 / Arm C (coopMat s8 K32, direct gA + zero-spill 1-mC 256-K shB M-reuse at M=256) at M >= 64
+                // 5. P2 Decode-Once Scratch (Pass 2: pure StorageBuffer coopMatLoad s8 GEMM, 0 decode / 0 shB / 0 inner barriers)
+                if (m_tok >= 64 and dec_ok) {
+                    const gemm_ids = [_]i32{ b_x_i8.id, b_x_sc.id, b_w_kn.id, b_w_sc.id, b_y_bf16.id };
+                    const gemm_bytes: f64 = @as(f64, @floatFromInt(@as(usize, bc.n) * bc.k + m_tok * bc.k + m_tok * bc.n * 2));
+                    const use_n16 = (bc.n <= 512 and m_tok == 64 and p_p953_gemm_n16 >= 0);
+                    const pipe_g1: i32 = if (use_n16) p_p953_gemm_n16 else p_p953_gemm_n32;
+                    const nt_g1: u32 = if (use_n16) 16 else 32;
+                    if (pipe_g1 >= 0) {
+                        const r = try evalBody.runFixed(vk, pipe_g1, &gemm_ids, &pcn, @sizeOf(PcP953New), (bc.n + nt_g1 - 1) / nt_g1, (m_tok + 63) / 64, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "P2_gemm_n32", &acc_fails);
+                        evalBody.printRow(bc.name, m_tok, use_ring, if (use_n16) "P2_gemm_n16" else "P2_gemm_n32", r.us, r.ok, gemm_bytes, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
+                        if (r.ok) {
+                            evalBody.printRow(bc.name, m_tok, use_ring, if (use_n16) "P2_tot_n16" else "P2_tot_n32", dec_us + r.us, true, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
+                        }
+                    }
+                    if (m_tok >= 128 and p_p953_gemm_m2 >= 0) {
+                        const r = try evalBody.runFixed(vk, p_p953_gemm_m2, &gemm_ids, &pcn, @sizeOf(PcP953New), (bc.n + 15) / 16, (m_tok + 127) / 128, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "P2_gemm_m2", &acc_fails);
+                        evalBody.printRow(bc.name, m_tok, use_ring, "P2_gemm_m2", r.us, r.ok, gemm_bytes, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
+                        if (r.ok) {
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_tot_m2", dec_us + r.us, true, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
+                        }
+                    }
+                }
+
+                // 6. P2 Fused baseline (inline decode into shB, kept for direct comparison with decode-once scratch)
                 if (m_tok >= 64) {
                     if (m_tok >= 256) {
                         if (p_p953_armc_m2 >= 0) {
-                            const r = try evalBody.run(vk, p_p953_armc_m2, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_bf16.id }, 2, 3, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 15) / 16, (m_tok + 127) / 128, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "p953_P2_cs8_m2", &acc_fails);
-                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_cs8_m2", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                            const r = try evalBody.run(vk, p_p953_armc_m2, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_bf16.id }, 2, 3, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 15) / 16, (m_tok + 127) / 128, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "p953_P2_fused_m2", &acc_fails);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_fused_m2", r.us, r.ok, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                         }
-                        if (p_p953_armc_m4 >= 0) {
-                            const r = try evalBody.run(vk, p_p953_armc_m4, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_bf16.id }, 2, 3, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 15) / 16, (m_tok + 255) / 256, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "p953_P2_cs8_m4", &acc_fails);
-                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_cs8_m4", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                        if (p_p953_armc_m4 >= 0 and m_tok == 256) {
+                            const r = try evalBody.run(vk, p_p953_armc_m4, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_bf16.id }, 2, 3, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 15) / 16, (m_tok + 255) / 256, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "p953_P2_fused_m4", &acc_fails);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_fused_m4", r.us, r.ok, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                         }
                     } else {
                         const use_n16 = (bc.n <= 512 and p_p953_armc_n16 >= 0);
                         const pipe_ac: i32 = if (use_n16) p_p953_armc_n16 else p_p953_armc;
                         const nt_ac: u32 = if (use_n16) 16 else 32;
                         if (pipe_ac >= 0) {
-                            const r = try evalBody.run(vk, pipe_ac, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_bf16.id }, 2, 3, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + nt_ac - 1) / nt_ac, (m_tok + 63) / 64, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "p953_P2_cs8", &acc_fails);
-                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_coop_s8", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                            const r = try evalBody.run(vk, pipe_ac, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_bf16.id }, 2, 3, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + nt_ac - 1) / nt_ac, (m_tok + 63) / 64, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "p953_P2_fused", &acc_fails);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_fused_s8", r.us, r.ok, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                         }
                     }
                 }

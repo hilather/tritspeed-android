@@ -1,0 +1,104 @@
+#version 450
+#include "../common.glsl"
+
+// Pass 1 of decode-once scratch coop s8 dense body:
+// Decodes a 5-bit P953 body weight matrix [N, K] (g=256 fp16 scale, values in [-17, +17]) ONCE into:
+//   - W_KN4: plain int8_t [K, N] RowMajor (stored as uint32_t [K, N/4], 100% coalesced 4-byte stores)
+//   - W_SC:  plain float  [K/256, N] RowMajor per-group scales
+// Transient scratch (~8.4 MB for 2048x4096, ~19 MB max across Qwen4), reused across layers.
+// Dispatch: (N / 32, K / 64, 1) with 64 threads/WG. Requires N % 32 == 0 and K % 256 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WABuf   { uvec4 W_A[]; };
+layout(set = 0, binding = 1) readonly buffer WBBuf   { uint  W_B[]; };
+layout(set = 0, binding = 2) writeonly buffer WKnBuf { uint  W_KN4[]; }; // int8[K, N] packed as uint[K, N/4]
+layout(set = 0, binding = 3) writeonly buffer WScBuf { float W_SC[]; };  // float[K/256, N]
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint _p0;
+    uint _p1;
+} pc;
+
+// Pad inner stride to 36 bytes (9 uints) to eliminate SLM bank conflicts on transposed store.
+shared uint shT[64][36];
+
+uint p953_row_bytes(uint k) {
+    return ((k >> 1u) + (k >> 3u) + (k >> 7u) + 15u) & ~15u;
+}
+
+uint pack4_p953_s8(uint c0, uint c1, uint c2, uint c3) {
+    uint u = ((c0 & 31u) | ((c1 & 31u) << 8u) | ((c2 & 31u) << 16u) | ((c3 & 31u) << 24u)) ^ 0x10101010u;
+    uint m31 = ((u + 0x01010101u) >> 5u) & 0x01010101u;
+    uint m01 = ((0x21212121u - u) >> 5u) & 0x01010101u;
+    return (((u + 0x70707070u + (m31 << 1u)) - (m01 << 1u)) ^ 0x80808080u);
+}
+
+void store_u8x4_shT(uint k0, uint rloc, uint v) {
+    shT[k0 + 0u][rloc] = v & 0xFFu;
+    shT[k0 + 1u][rloc] = (v >> 8u) & 0xFFu;
+    shT[k0 + 2u][rloc] = (v >> 16u) & 0xFFu;
+    shT[k0 + 3u][rloc] = v >> 24u;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint row0 = gl_WorkGroupID.x * 32u;
+    uint k0 = gl_WorkGroupID.y * 64u;
+    if (row0 >= pc.n || k0 >= pc.k) return;
+
+    uint rb = p953_row_bytes(pc.k);
+    uint wb_off_b = pc.k >> 1u;
+    uint sc_off_b = (pc.k >> 1u) + (pc.k >> 3u);
+
+    uint rloc = t >> 1u; // 0..31
+    uint csub = t & 1u;  // 0..1 (2 chunks = 64 weights/row)
+    uint rglob = row0 + rloc;
+    uint ci = (k0 >> 5u) + csub;
+    uint wa_idx = ((rglob * rb) >> 4u) + ci;
+    uint wb_idx = ((rglob * rb + wb_off_b) >> 2u) + ci;
+
+    uvec4 wa = W_A[wa_idx];
+    uint wb = W_B[wb_idx];
+    uint hi10 = ((wa.x >> 30u) & 3u)
+              | (((wa.y >> 30u) & 3u) << 2u)
+              | (((wa.z >> 30u) & 3u) << 4u)
+              | (((wa.w >> 30u) & 3u) << 6u)
+              | (((wb   >> 30u) & 3u) << 8u);
+
+    uint kb0 = csub * 32u;
+    store_u8x4_shT(kb0 +  0u, rloc, pack4_p953_s8(wa.x,       wa.x >> 5u,  wa.x >> 10u, wa.x >> 15u));
+    store_u8x4_shT(kb0 +  4u, rloc, pack4_p953_s8(wa.x >> 20u, wa.x >> 25u, wa.y,        wa.y >> 5u));
+    store_u8x4_shT(kb0 +  8u, rloc, pack4_p953_s8(wa.y >> 10u, wa.y >> 15u, wa.y >> 20u, wa.y >> 25u));
+    store_u8x4_shT(kb0 + 12u, rloc, pack4_p953_s8(wa.z,       wa.z >> 5u,  wa.z >> 10u, wa.z >> 15u));
+    store_u8x4_shT(kb0 + 16u, rloc, pack4_p953_s8(wa.z >> 20u, wa.z >> 25u, wa.w,        wa.w >> 5u));
+    store_u8x4_shT(kb0 + 20u, rloc, pack4_p953_s8(wa.w >> 10u, wa.w >> 15u, wa.w >> 20u, wa.w >> 25u));
+    store_u8x4_shT(kb0 + 24u, rloc, pack4_p953_s8(wb,         wb >> 5u,    wb >> 10u,   wb >> 15u));
+    store_u8x4_shT(kb0 + 28u, rloc, pack4_p953_s8(wb >> 20u,  wb >> 25u,   hi10,        hi10 >> 5u));
+
+    // Write per-256-group scale once per group (on the first 64-K tile of each 256-group).
+    if ((k0 & 255u) == 0u && csub == 0u) {
+        uint g = k0 >> 8u;
+        uint scr = (rglob * rb + sc_off_b) >> 2u;
+        vec2 sc2 = unpackHalf2x16(W_B[scr + (g >> 1u)]);
+        W_SC[g * pc.n + rglob] = ((g & 1u) == 0u) ? sc2.x : sc2.y;
+    }
+
+    barrier();
+
+    // Coalesced transposed write: 8 threads across r4=0..7 write 32 consecutive bytes to row k0+kk!
+    uint n4 = pc.n >> 2u;
+    uint r4 = t & 7u;
+    uint k_sub = t >> 3u;
+    uint r0 = r4 * 4u;
+    uint col4 = (row0 >> 2u) + r4;
+    for (uint ks = 0u; ks < 8u; ++ks) {
+        uint kk = k_sub + ks * 8u;
+        uint packed = shT[kk][r0 + 0u]
+                    | (shT[kk][r0 + 1u] << 8u)
+                    | (shT[kk][r0 + 2u] << 16u)
+                    | (shT[kk][r0 + 3u] << 24u);
+        W_KN4[(k0 + kk) * n4 + col4] = packed;
+    }
+}
