@@ -1,0 +1,106 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Batched multi-token (4 tokens/WG) fused shared expert P953 gate + up + SwiGLU.
+// 2 half-waves x 32 lanes = 2 outputs/WG; decodes each gate/up weight block ONCE per 4-token tile.
+// Dispatch: ((N + 1) / 2, (n_tok + 3) / 4, 1) with 64 threads/group. Requires K % 128 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WgBuf { uint WG[]; };
+layout(set = 0, binding = 2) readonly buffer WuBuf { uint WU[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint n_tok;
+} pc;
+
+void main() {
+    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
+    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint c0 = gl_WorkGroupID.x * 2u + hw;
+    uint tok0 = gl_WorkGroupID.y * 4u;
+    if (c0 >= pc.n || tok0 >= pc.n_tok) return;
+
+    uint cnt = min(4u, pc.n_tok - tok0);
+    LaneMap m = lane_map(lane);
+    uint K4 = pc.k >> 2u;
+    uint nb = pc.k >> 7u;
+    uint r0 = c0 * nb * 21u;
+
+    uint xb0 = tok0 * K4;
+    uint xb1 = (tok0 + 1u) * K4;
+    uint xb2 = (tok0 + 2u) * K4;
+    uint xb3 = (tok0 + 3u) * K4;
+
+    float tg0 = 0.0, tu0 = 0.0;
+    float tg1 = 0.0, tu1 = 0.0;
+    float tg2 = 0.0, tu2 = 0.0;
+    float tg3 = 0.0, tu3 = 0.0;
+
+    if (cnt == 4u) {
+        for (uint blk = 0u; blk < nb; ++blk) {
+            uint xi = (blk << 5u) + lane;
+            uint bo = blk * 21u;
+            vec4 wg, wu;
+            float sg, su;
+            P953_DECODE_LANE(WG, r0 + bo, m, wg, sg)
+            P953_DECODE_LANE(WU, r0 + bo, m, wu, su)
+
+            vec4 x0 = X4[xb0 + xi];
+            tg0 = fma(dot(wg, x0), sg, tg0);
+            tu0 = fma(dot(wu, x0), su, tu0);
+
+            vec4 x1 = X4[xb1 + xi];
+            tg1 = fma(dot(wg, x1), sg, tg1);
+            tu1 = fma(dot(wu, x1), su, tu1);
+
+            vec4 x2 = X4[xb2 + xi];
+            tg2 = fma(dot(wg, x2), sg, tg2);
+            tu2 = fma(dot(wu, x2), su, tu2);
+
+            vec4 x3 = X4[xb3 + xi];
+            tg3 = fma(dot(wg, x3), sg, tg3);
+            tu3 = fma(dot(wu, x3), su, tu3);
+        }
+    } else {
+        for (uint blk = 0u; blk < nb; ++blk) {
+            uint xi = (blk << 5u) + lane;
+            uint bo = blk * 21u;
+            vec4 wg, wu;
+            float sg, su;
+            P953_DECODE_LANE(WG, r0 + bo, m, wg, sg)
+            P953_DECODE_LANE(WU, r0 + bo, m, wu, su)
+
+            vec4 x0 = X4[xb0 + xi];
+            tg0 = fma(dot(wg, x0), sg, tg0);
+            tu0 = fma(dot(wu, x0), su, tu0);
+
+            if (cnt >= 2u) {
+                vec4 x1 = X4[xb1 + xi];
+                tg1 = fma(dot(wg, x1), sg, tg1);
+                tu1 = fma(dot(wu, x1), su, tu1);
+            }
+            if (cnt >= 3u) {
+                vec4 x2 = X4[xb2 + xi];
+                tg2 = fma(dot(wg, x2), sg, tg2);
+                tu2 = fma(dot(wu, x2), su, tu2);
+            }
+        }
+    }
+
+    tg0 = xor_reduce32(tg0); tu0 = xor_reduce32(tu0);
+    if (cnt >= 2u) { tg1 = xor_reduce32(tg1); tu1 = xor_reduce32(tu1); }
+    if (cnt >= 3u) { tg2 = xor_reduce32(tg2); tu2 = xor_reduce32(tu2); }
+    if (cnt >= 4u) { tg3 = xor_reduce32(tg3); tu3 = xor_reduce32(tu3); }
+
+    if (lane == 0u) {
+        Y[tok0 * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg0)))) * bf(to_bf16(tu0)));
+        if (cnt >= 2u) Y[(tok0 + 1u) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg1)))) * bf(to_bf16(tu1)));
+        if (cnt >= 3u) Y[(tok0 + 2u) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg2)))) * bf(to_bf16(tu2)));
+        if (cnt >= 4u) Y[(tok0 + 3u) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg3)))) * bf(to_bf16(tu3)));
+    }
+}

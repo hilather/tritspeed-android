@@ -1,0 +1,61 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Fused M=1 shared expert P953 gate + up + SwiGLU in 1 dispatch.
+// 2 half-waves x 32 lanes x 2 outputs/half-wave = 4 outputs/WG.
+// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group. Requires K % 128 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WgBuf { uint WG[]; };
+layout(set = 0, binding = 2) readonly buffer WuBuf { uint WU[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+} pc;
+
+void main() {
+    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
+    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint col0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+    if (col0 >= pc.n) return;
+
+    LaneMap m = lane_map(lane);
+    uint nb = pc.k >> 7u;
+    uint row_stride = nb * 21u;
+    uint c0 = col0;
+    uint c1 = min(col0 + 1u, pc.n - 1u);
+    uint r0 = c0 * row_stride;
+    uint r1 = c1 * row_stride;
+
+    float tg0 = 0.0, tu0 = 0.0, tg1 = 0.0, tu1 = 0.0;
+    for (uint blk = 0u; blk < nb; ++blk) {
+        vec4 xa = X4[(blk << 5u) + lane];
+        uint bo = blk * 21u;
+        vec4 w;
+        float s;
+
+        P953_DECODE_LANE(WG, r0 + bo, m, w, s)
+        tg0 = fma(dot(w, xa), s, tg0);
+        P953_DECODE_LANE(WU, r0 + bo, m, w, s)
+        tu0 = fma(dot(w, xa), s, tu0);
+
+        P953_DECODE_LANE(WG, r1 + bo, m, w, s)
+        tg1 = fma(dot(w, xa), s, tg1);
+        P953_DECODE_LANE(WU, r1 + bo, m, w, s)
+        tu1 = fma(dot(w, xa), s, tu1);
+    }
+
+    tg0 = xor_reduce32(tg0); tu0 = xor_reduce32(tu0);
+    tg1 = xor_reduce32(tg1); tu1 = xor_reduce32(tu1);
+
+    if (lane == 0u) {
+        Y[c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg0)))) * bf(to_bf16(tu0)));
+        if (col0 + 1u < pc.n) {
+            Y[c1] = to_bf16(cut(tf_silu(bf(to_bf16(tg1)))) * bf(to_bf16(tu1)));
+        }
+    }
+}

@@ -1,0 +1,64 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Fused M=1 HC up (P953, stream-interleaved row order [j*4 + s]) + hcMix (4 streams -> [hidden]).
+// 2 half-waves x 32 lanes = 2 hidden dims per workgroup.
+// Dispatch: ((hidden + 1) / 2, 1, 1) with 64 threads/group. Requires K % 128 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LowBuf { vec4 LOW4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 2) readonly buffer NormBuf { uint16_t NORMED[]; };
+layout(set = 0, binding = 3) writeonly buffer MixBuf { uint16_t MIXED[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden;   // 2048
+    uint streams;  // 4
+    uint k;        // 256
+} pc;
+
+void main() {
+    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
+    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint j = gl_WorkGroupID.x * 2u + hw;
+    if (j >= pc.hidden) return;
+
+    LaneMap m = lane_map(lane);
+    uint nb = pc.k >> 7u;
+    uint row_stride = nb * 21u;
+    uint r0 = (j * 4u) * row_stride;
+    uint r1 = r0 + row_stride;
+    uint r2 = r1 + row_stride;
+    uint r3 = r2 + row_stride;
+
+    float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+    for (uint blk = 0u; blk < nb; ++blk) {
+        vec4 xa = LOW4[(blk << 5u) + lane];
+        uint bo = blk * 21u;
+        vec4 w;
+        float s;
+        P953_DECODE_LANE(W, r0 + bo, m, w, s)
+        t0 = fma(dot(w, xa), s, t0);
+        P953_DECODE_LANE(W, r1 + bo, m, w, s)
+        t1 = fma(dot(w, xa), s, t1);
+        P953_DECODE_LANE(W, r2 + bo, m, w, s)
+        t2 = fma(dot(w, xa), s, t2);
+        P953_DECODE_LANE(W, r3 + bo, m, w, s)
+        t3 = fma(dot(w, xa), s, t3);
+    }
+
+    t0 = xor_reduce32(t0);
+    t1 = xor_reduce32(t1);
+    t2 = xor_reduce32(t2);
+    t3 = xor_reduce32(t3);
+
+    if (lane == 0u) {
+        float acc = 0.0;
+        acc += cut(cut(tf_sigmoid(bf(to_bf16(t0)))) * bf(NORMED[j]));
+        acc += cut(cut(tf_sigmoid(bf(to_bf16(t1)))) * bf(NORMED[pc.hidden + j]));
+        acc += cut(cut(tf_sigmoid(bf(to_bf16(t2)))) * bf(NORMED[2u * pc.hidden + j]));
+        acc += cut(cut(tf_sigmoid(bf(to_bf16(t3)))) * bf(NORMED[3u * pc.hidden + j]));
+        MIXED[j] = to_bf16(acc / float(pc.streams));
+    }
+}

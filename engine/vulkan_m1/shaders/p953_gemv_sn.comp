@@ -1,0 +1,54 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// High-occupancy small-N M=1 Dense P953 GEMV.
+// 1 full 64-lane wave per output row (2 half-waves process 2x128 = 256 weights/iter).
+// Dispatch: (N, 1, 1) with 64 threads/group. Requires K % 256 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+} pc;
+
+shared float sh_half[2];
+
+void main() {
+    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
+    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint c0 = gl_WorkGroupID.x;
+    if (c0 >= pc.n) return;
+
+    LaneMap m = lane_map(lane);
+    uint nb = pc.k >> 7u;         // K / 128 blocks (even since K % 256 == 0)
+    uint row_off = c0 * nb * 21u;
+
+    float acc = 0.0;
+    for (uint blk = hw; blk < nb; blk += 2u) {
+        vec4 xa = X4[(blk << 5u) + lane];
+        vec4 w;
+        float s;
+        P953_DECODE_LANE(W, row_off + blk * 21u, m, w, s)
+        acc = fma(dot(w, xa), s, acc);
+    }
+
+    acc = xor_reduce32(acc);
+    if (lane == 0u) sh_half[hw] = acc;
+    barrier();
+
+    if (gl_LocalInvocationID.x == 0u) {
+        uint16_t r = to_bf16(sh_half[0] + sh_half[1]);
+        if (pc.act_mode == 1u) {
+            r = to_bf16(tf_silu(cut(bf(r) / float(pc.streams))));
+        }
+        Y[pc.out_offset + c0] = r;
+    }
+}

@@ -1,0 +1,62 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Four-plane P2731 (27/9/3/1) special head rows overwrite kernel (supports n_tok in 1..4).
+// Writes each special row's exact P2731 logit into Y[t * y_stride + ROW_IDS[s]] whenever ROW_IDS[s] < max_row.
+// 2 half-waves x 32 lanes = 2 special rows per workgroup; decodes P2731 weights ONCE for all n_tok tokens.
+// Dispatch: ((n_spec + 1) / 2, 1, 1) with 64 threads/group. Requires K % 128 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 2) readonly buffer IdxBuf { uint ROW_IDS[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n_spec;
+    uint k;
+    uint y_stride;
+    uint n_tok;
+    uint max_row;   // skip rows with ROW_IDS[s] >= max_row (supports MTP adaptive shortlist draft_v)
+} pc;
+
+void main() {
+    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
+    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint s_idx = gl_WorkGroupID.x * 2u + hw;
+    if (s_idx >= pc.n_spec) return;
+
+    uint row_id = ROW_IDS[s_idx];
+    if (row_id >= pc.max_row) return;
+
+    LaneMap m = lane_map(lane);
+    uint K4 = pc.k >> 2u;
+    uint nb = pc.k >> 7u;
+    uint r0 = s_idx * nb * 28u; // 28 uint32 words (4 planes x 7 words) per 128-weight P2731 block
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    for (uint blk = 0u; blk < nb; ++blk) {
+        uint xi = (blk << 5u) + lane;
+        vec4 w;
+        float sc;
+        P2731_DECODE_LANE(W, r0 + blk * 28u, m, w, sc)
+
+        a0 = fma(dot(w, X4[xi]), sc, a0);
+        if (pc.n_tok >= 2u) a1 = fma(dot(w, X4[K4 + xi]), sc, a1);
+        if (pc.n_tok >= 3u) a2 = fma(dot(w, X4[2u * K4 + xi]), sc, a2);
+        if (pc.n_tok >= 4u) a3 = fma(dot(w, X4[3u * K4 + xi]), sc, a3);
+    }
+
+    a0 = xor_reduce32(a0);
+    if (pc.n_tok >= 2u) a1 = xor_reduce32(a1);
+    if (pc.n_tok >= 3u) a2 = xor_reduce32(a2);
+    if (pc.n_tok >= 4u) a3 = xor_reduce32(a3);
+
+    if (lane == 0u) {
+        Y[row_id] = to_bf16(a0);
+        if (pc.n_tok >= 2u) Y[pc.y_stride + row_id] = to_bf16(a1);
+        if (pc.n_tok >= 3u) Y[2u * pc.y_stride + row_id] = to_bf16(a2);
+        if (pc.n_tok >= 4u) Y[3u * pc.y_stride + row_id] = to_bf16(a3);
+    }
+}

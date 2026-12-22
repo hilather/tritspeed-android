@@ -1,0 +1,76 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Fused M=2 shared expert P953 gate + up + SwiGLU in 1 dispatch.
+// 2 half-waves x 32 lanes x 2 outputs/half-wave = 4 outputs/WG; decodes each block ONCE for both tokens.
+// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group. Requires K % 128 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WgBuf { uint WG[]; };
+layout(set = 0, binding = 2) readonly buffer WuBuf { uint WU[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+} pc;
+
+void main() {
+    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
+    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint col0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+    if (col0 >= pc.n) return;
+
+    LaneMap m = lane_map(lane);
+    uint K4 = pc.k >> 2u;
+    uint nb = pc.k >> 7u;
+    uint row_stride = nb * 21u;
+    uint c0 = col0;
+    uint c1 = min(col0 + 1u, pc.n - 1u);
+    uint r0 = c0 * row_stride;
+    uint r1 = c1 * row_stride;
+
+    float tg0_0 = 0.0, tu0_0 = 0.0, tg1_0 = 0.0, tu1_0 = 0.0;
+    float tg0_1 = 0.0, tu0_1 = 0.0, tg1_1 = 0.0, tu1_1 = 0.0;
+
+    for (uint blk = 0u; blk < nb; ++blk) {
+        uint xi = (blk << 5u) + lane;
+        vec4 xa = X4[xi];
+        vec4 xb = X4[K4 + xi];
+        uint bo = blk * 21u;
+        vec4 w;
+        float s;
+
+        P953_DECODE_LANE(WG, r0 + bo, m, w, s)
+        tg0_0 = fma(dot(w, xa), s, tg0_0);
+        tg0_1 = fma(dot(w, xb), s, tg0_1);
+
+        P953_DECODE_LANE(WU, r0 + bo, m, w, s)
+        tu0_0 = fma(dot(w, xa), s, tu0_0);
+        tu0_1 = fma(dot(w, xb), s, tu0_1);
+
+        P953_DECODE_LANE(WG, r1 + bo, m, w, s)
+        tg1_0 = fma(dot(w, xa), s, tg1_0);
+        tg1_1 = fma(dot(w, xb), s, tg1_1);
+
+        P953_DECODE_LANE(WU, r1 + bo, m, w, s)
+        tu1_0 = fma(dot(w, xa), s, tu1_0);
+        tu1_1 = fma(dot(w, xb), s, tu1_1);
+    }
+
+    tg0_0 = xor_reduce32(tg0_0); tu0_0 = xor_reduce32(tu0_0);
+    tg0_1 = xor_reduce32(tg0_1); tu0_1 = xor_reduce32(tu0_1);
+    tg1_0 = xor_reduce32(tg1_0); tu1_0 = xor_reduce32(tu1_0);
+    tg1_1 = xor_reduce32(tg1_1); tu1_1 = xor_reduce32(tu1_1);
+
+    if (lane == 0u) {
+        Y[c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg0_0)))) * bf(to_bf16(tu0_0)));
+        Y[pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg0_1)))) * bf(to_bf16(tu0_1)));
+        if (col0 + 1u < pc.n) {
+            Y[c1] = to_bf16(cut(tf_silu(bf(to_bf16(tg1_0)))) * bf(to_bf16(tu1_0)));
+            Y[pc.n + c1] = to_bf16(cut(tf_silu(bf(to_bf16(tg1_1)))) * bf(to_bf16(tu1_1)));
+        }
+    }
+}

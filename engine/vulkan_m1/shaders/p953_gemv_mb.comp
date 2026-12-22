@@ -1,0 +1,165 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Batched multi-token (4 tokens/WG) Dense P953 GEMM for GPU prefill and M<=4 speculative verify.
+// 2 half-waves x 32 lanes x 2 rows/half-wave = 4 rows/WG, streaming up to 4 tokens per weight load.
+// Matches q4_gemv_sn_mb push constants and dispatch grid: ((N + 3) / 4, (n_tok + 3) / 4, 1).
+// Requires K % 128 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+    uint n_tok;
+    uint tok_off;
+} pc;
+
+void main() {
+    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
+    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint c0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+    uint loc0 = gl_WorkGroupID.y * 4u;
+    if (c0 >= pc.n || loc0 >= pc.n_tok) return;
+
+    bool has1 = (c0 + 1u < pc.n);
+    uint c1 = has1 ? (c0 + 1u) : c0;
+    uint cnt = min(4u, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
+
+    LaneMap m = lane_map(lane);
+    uint K4 = pc.k >> 2u;
+    uint nb = pc.k >> 7u;
+    uint row_stride = nb * 21u;
+    uint r0 = c0 * row_stride;
+    uint r1 = c1 * row_stride;
+
+    uint xb0 = tok0 * K4;
+    uint xb1 = (tok0 + 1u) * K4;
+    uint xb2 = (tok0 + 2u) * K4;
+    uint xb3 = (tok0 + 3u) * K4;
+
+    float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
+    float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0;
+
+    if (cnt == 4u) {
+        for (uint blk = 0u; blk < nb; ++blk) {
+            uint xi = (blk << 5u) + lane;
+            uint bo = blk * 21u;
+            vec4 w0, w1;
+            float s0, s1;
+            P953_DECODE_LANE(W, r0 + bo, m, w0, s0)
+            P953_DECODE_LANE(W, r1 + bo, m, w1, s1)
+
+            vec4 x0 = X4[xb0 + xi];
+            a0 = fma(dot(w0, x0), s0, a0);
+            b0 = fma(dot(w1, x0), s1, b0);
+
+            vec4 x1 = X4[xb1 + xi];
+            a1 = fma(dot(w0, x1), s0, a1);
+            b1 = fma(dot(w1, x1), s1, b1);
+
+            vec4 x2 = X4[xb2 + xi];
+            a2 = fma(dot(w0, x2), s0, a2);
+            b2 = fma(dot(w1, x2), s1, b2);
+
+            vec4 x3 = X4[xb3 + xi];
+            a3 = fma(dot(w0, x3), s0, a3);
+            b3 = fma(dot(w1, x3), s1, b3);
+        }
+    } else {
+        for (uint blk = 0u; blk < nb; ++blk) {
+            uint xi = (blk << 5u) + lane;
+            uint bo = blk * 21u;
+            vec4 w0, w1;
+            float s0, s1;
+            P953_DECODE_LANE(W, r0 + bo, m, w0, s0)
+            P953_DECODE_LANE(W, r1 + bo, m, w1, s1)
+
+            vec4 x0 = X4[xb0 + xi];
+            a0 = fma(dot(w0, x0), s0, a0);
+            b0 = fma(dot(w1, x0), s1, b0);
+
+            if (cnt >= 2u) {
+                vec4 x1 = X4[xb1 + xi];
+                a1 = fma(dot(w0, x1), s0, a1);
+                b1 = fma(dot(w1, x1), s1, b1);
+            }
+            if (cnt >= 3u) {
+                vec4 x2 = X4[xb2 + xi];
+                a2 = fma(dot(w0, x2), s0, a2);
+                b2 = fma(dot(w1, x2), s1, b2);
+            }
+        }
+    }
+
+    float f_streams = float(pc.streams);
+    {
+        float ra = xor_reduce32(a0);
+        float rb = has1 ? xor_reduce32(b0) : 0.0;
+        if (lane == 0u) {
+            uint yb = tok0 * pc.y_stride + pc.out_offset;
+            uint16_t va = to_bf16(ra);
+            if (pc.act_mode == 1u) va = to_bf16(tf_silu(cut(bf(va) / f_streams)));
+            Y[yb + c0] = va;
+            if (has1) {
+                uint16_t vb = to_bf16(rb);
+                if (pc.act_mode == 1u) vb = to_bf16(tf_silu(cut(bf(vb) / f_streams)));
+                Y[yb + c1] = vb;
+            }
+        }
+    }
+    if (cnt >= 2u) {
+        float ra = xor_reduce32(a1);
+        float rb = has1 ? xor_reduce32(b1) : 0.0;
+        if (lane == 0u) {
+            uint yb = (tok0 + 1u) * pc.y_stride + pc.out_offset;
+            uint16_t va = to_bf16(ra);
+            if (pc.act_mode == 1u) va = to_bf16(tf_silu(cut(bf(va) / f_streams)));
+            Y[yb + c0] = va;
+            if (has1) {
+                uint16_t vb = to_bf16(rb);
+                if (pc.act_mode == 1u) vb = to_bf16(tf_silu(cut(bf(vb) / f_streams)));
+                Y[yb + c1] = vb;
+            }
+        }
+    }
+    if (cnt >= 3u) {
+        float ra = xor_reduce32(a2);
+        float rb = has1 ? xor_reduce32(b2) : 0.0;
+        if (lane == 0u) {
+            uint yb = (tok0 + 2u) * pc.y_stride + pc.out_offset;
+            uint16_t va = to_bf16(ra);
+            if (pc.act_mode == 1u) va = to_bf16(tf_silu(cut(bf(va) / f_streams)));
+            Y[yb + c0] = va;
+            if (has1) {
+                uint16_t vb = to_bf16(rb);
+                if (pc.act_mode == 1u) vb = to_bf16(tf_silu(cut(bf(vb) / f_streams)));
+                Y[yb + c1] = vb;
+            }
+        }
+    }
+    if (cnt >= 4u) {
+        float ra = xor_reduce32(a3);
+        float rb = has1 ? xor_reduce32(b3) : 0.0;
+        if (lane == 0u) {
+            uint yb = (tok0 + 3u) * pc.y_stride + pc.out_offset;
+            uint16_t va = to_bf16(ra);
+            if (pc.act_mode == 1u) va = to_bf16(tf_silu(cut(bf(va) / f_streams)));
+            Y[yb + c0] = va;
+            if (has1) {
+                uint16_t vb = to_bf16(rb);
+                if (pc.act_mode == 1u) vb = to_bf16(tf_silu(cut(bf(vb) / f_streams)));
+                Y[yb + c1] = vb;
+            }
+        }
+    }
+}

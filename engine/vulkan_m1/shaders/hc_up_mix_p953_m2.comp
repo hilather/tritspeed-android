@@ -1,0 +1,88 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Fused M=2 HC up (P953, stream-interleaved row order [j*4 + s]) + hcMix (4 streams -> [hidden]).
+// 2 half-waves x 32 lanes = 2 hidden dims per workgroup; decodes each weight block ONCE for both tokens.
+// Dispatch: ((hidden + 1) / 2, 1, 1) with 64 threads/group. Requires K % 128 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LowBuf { vec4 LOW4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 2) readonly buffer NormBuf { uint16_t NORMED[]; };
+layout(set = 0, binding = 3) writeonly buffer MixBuf { uint16_t MIXED[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden;   // 2048
+    uint streams;  // 4
+    uint k;        // 256
+} pc;
+
+void main() {
+    uint hw = gl_LocalInvocationID.x >> 5u;   // 0..1
+    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint j = gl_WorkGroupID.x * 2u + hw;
+    if (j >= pc.hidden) return;
+
+    LaneMap m = lane_map(lane);
+    uint K4 = pc.k >> 2u;
+    uint nb = pc.k >> 7u;
+    uint row_stride = nb * 21u;
+    uint r0 = (j * 4u) * row_stride;
+    uint r1 = r0 + row_stride;
+    uint r2 = r1 + row_stride;
+    uint r3 = r2 + row_stride;
+    uint W_norm = pc.streams * pc.hidden;
+
+    float t0_0 = 0.0, t1_0 = 0.0, t2_0 = 0.0, t3_0 = 0.0;
+    float t0_1 = 0.0, t1_1 = 0.0, t2_1 = 0.0, t3_1 = 0.0;
+
+    for (uint blk = 0u; blk < nb; ++blk) {
+        uint xi = (blk << 5u) + lane;
+        vec4 xa = LOW4[xi];
+        vec4 xb = LOW4[K4 + xi];
+        uint bo = blk * 21u;
+        vec4 w;
+        float s;
+
+        P953_DECODE_LANE(W, r0 + bo, m, w, s)
+        t0_0 = fma(dot(w, xa), s, t0_0);
+        t0_1 = fma(dot(w, xb), s, t0_1);
+
+        P953_DECODE_LANE(W, r1 + bo, m, w, s)
+        t1_0 = fma(dot(w, xa), s, t1_0);
+        t1_1 = fma(dot(w, xb), s, t1_1);
+
+        P953_DECODE_LANE(W, r2 + bo, m, w, s)
+        t2_0 = fma(dot(w, xa), s, t2_0);
+        t2_1 = fma(dot(w, xb), s, t2_1);
+
+        P953_DECODE_LANE(W, r3 + bo, m, w, s)
+        t3_0 = fma(dot(w, xa), s, t3_0);
+        t3_1 = fma(dot(w, xb), s, t3_1);
+    }
+
+    t0_0 = xor_reduce32(t0_0); t1_0 = xor_reduce32(t1_0); t2_0 = xor_reduce32(t2_0); t3_0 = xor_reduce32(t3_0);
+    t0_1 = xor_reduce32(t0_1); t1_1 = xor_reduce32(t1_1); t2_1 = xor_reduce32(t2_1); t3_1 = xor_reduce32(t3_1);
+
+    if (lane == 0u) {
+        uint c0 = j;
+        uint c1 = pc.hidden + j;
+        uint c2 = 2u * pc.hidden + j;
+        uint c3 = 3u * pc.hidden + j;
+
+        float s0 = 0.0;
+        s0 += cut(cut(tf_sigmoid(bf(to_bf16(t0_0)))) * bf(NORMED[c0]));
+        s0 += cut(cut(tf_sigmoid(bf(to_bf16(t1_0)))) * bf(NORMED[c1]));
+        s0 += cut(cut(tf_sigmoid(bf(to_bf16(t2_0)))) * bf(NORMED[c2]));
+        s0 += cut(cut(tf_sigmoid(bf(to_bf16(t3_0)))) * bf(NORMED[c3]));
+        MIXED[j] = to_bf16(s0 / float(pc.streams));
+
+        float s1 = 0.0;
+        s1 += cut(cut(tf_sigmoid(bf(to_bf16(t0_1)))) * bf(NORMED[W_norm + c0]));
+        s1 += cut(cut(tf_sigmoid(bf(to_bf16(t1_1)))) * bf(NORMED[W_norm + c1]));
+        s1 += cut(cut(tf_sigmoid(bf(to_bf16(t2_1)))) * bf(NORMED[W_norm + c2]));
+        s1 += cut(cut(tf_sigmoid(bf(to_bf16(t3_1)))) * bf(NORMED[W_norm + c3]));
+        MIXED[pc.hidden + j] = to_bf16(s1 / float(pc.streams));
+    }
+}
