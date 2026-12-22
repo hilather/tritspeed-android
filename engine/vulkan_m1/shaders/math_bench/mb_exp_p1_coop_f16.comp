@@ -110,8 +110,10 @@ void run_plane_128(uint t, uint row0, uint tok_idx, uint blk, uint rw, uint bo_p
         uint rglob = row0 + rloc;
         if (rglob < pc.n * (FUSED_GU != 0 ? 2u : 1u)) {
             decode_plane_to_shB_f16(rglob * rw + bo_p, rloc, t & 1u);
-        } else if ((t & 1u) != 0u) {
-            shD[rloc] = 0.0;
+        } else {
+            uint dst0 = rloc * 64u + (t & 1u) * 32u;
+            for (uint z = 0u; z < 32u; ++z) shB[dst0 + z] = 0u;
+            if ((t & 1u) != 0u) shD[rloc] = 0.0;
         }
     }
     barrier();

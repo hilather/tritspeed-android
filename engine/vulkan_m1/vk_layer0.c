@@ -907,9 +907,9 @@ void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
         if (c->kprof_count < c->kprof_cap) {
             uint32_t slot = c->kprof_count++;
             c->kprof_pipes[slot] = pipe_id;
-            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->kprof_pool, slot * 2);
+            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->kprof_pool, slot * 2);
             vkCmdDispatch(c->cur_cmd, gx, gy, gz);
-            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->kprof_pool, slot * 2 + 1);
+            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->kprof_pool, slot * 2 + 1);
         } else {
             c->kprof_dropped++;
             vkCmdDispatch(c->cur_cmd, gx, gy, gz);
@@ -962,9 +962,9 @@ void tf_vk_l0_dispatch_ind_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
         if (c->kprof_count < c->kprof_cap) {
             uint32_t slot = c->kprof_count++;
             c->kprof_pipes[slot] = pipe_id;
-            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->kprof_pool, slot * 2);
+            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->kprof_pool, slot * 2);
             vkCmdDispatchIndirect(c->cur_cmd, c->bufs[ind_buf_id].buffer, (VkDeviceSize)ind_off);
-            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->kprof_pool, slot * 2 + 1);
+            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->kprof_pool, slot * 2 + 1);
         } else {
             c->kprof_dropped++;
             vkCmdDispatchIndirect(c->cur_cmd, c->bufs[ind_buf_id].buffer, (VkDeviceSize)ind_off);
