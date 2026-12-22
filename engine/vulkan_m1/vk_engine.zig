@@ -1823,15 +1823,7 @@ const ExpertCache = struct {
 
     fn deinit(ec: *ExpertCache, a: std.mem.Allocator) void {
         ec.stopWorkers(a);
-        if (ec.audit_on) {
-            std.debug.print("VK_CACHE_AUDIT summary checks={d} pending={d} sinfo_changed={d} pool_mismatch={d} overlap={d}\n", .{
-                ec.audit_checks,
-                ec.audit_pending_hits,
-                ec.audit_sinfo_changes,
-                ec.audit_pool_mismatches,
-                ec.audit_overlap_hits,
-            });
-        }
+        ec.printAuditSummary();
         if (ec.slot_pending.len > 0) a.free(ec.slot_pending);
         if (ec.ple_cache_keys.len > 0) a.free(ec.ple_cache_keys);
         if (ec.ple_cache_vals.len > 0) a.free(ec.ple_cache_vals);
@@ -2838,6 +2830,17 @@ const ExpertCache = struct {
                 }
             }
         }
+    }
+
+    fn printAuditSummary(ec: *const ExpertCache) void {
+        if (!ec.audit_on) return;
+        std.debug.print("VK_CACHE_AUDIT summary checks={d} pending={d} sinfo_changed={d} pool_mismatch={d} overlap={d}\n", .{
+            ec.audit_checks,
+            ec.audit_pending_hits,
+            ec.audit_sinfo_changes,
+            ec.audit_pool_mismatches,
+            ec.audit_overlap_hits,
+        });
     }
 
     fn auditCheckChained(ec: *ExpertCache, base_layer: usize, n_chained: u32, ind: []const u32, uchain: []const u32) void {
@@ -5880,6 +5883,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         }
         eng.ec.perm_pinned_count = pinned_n;
         std.debug.print("[vk_pin] pinned {d}/{d} slots ({d}% cap) from {s}\n", .{ pinned_n, eng.ec.slots, pin_pct, heat_path });
+    }
+
+    pub fn printCacheAuditSummary(eng: *const VkQwen4Engine) void {
+        eng.ec.printAuditSummary();
     }
 
     pub fn saveHeatFile(eng: *VkQwen4Engine, a: std.mem.Allocator) void {
