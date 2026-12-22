@@ -99,8 +99,11 @@ const spv_p953_armb_m4 align(4) = @embedFile("shaders/spv_mb/mb_p953_armb_m4.spv
 
 const spv_p953_decode_s8 align(4) = @embedFile("shaders/spv_mb/mb_p953_decode_s8.spv").*;
 const spv_p953_gemm_s8_n32 align(4) = @embedFile("shaders/spv_mb/mb_p953_gemm_s8_n32.spv").*;
+const spv_p953_gemm_s8_n32_row align(4) = @embedFile("shaders/spv_mb/mb_p953_gemm_s8_n32_row.spv").*;
 const spv_p953_gemm_s8_n16 align(4) = @embedFile("shaders/spv_mb/mb_p953_gemm_s8_n16.spv").*;
 const spv_p953_gemm_s8_m2 align(4) = @embedFile("shaders/spv_mb/mb_p953_gemm_s8_m2.spv").*;
+const spv_p953_gemm_slm_m2 align(4) = @embedFile("shaders/spv_mb/mb_p953_gemm_slm_m2.spv").*;
+const spv_p953_gemm_slm_m4 align(4) = @embedFile("shaders/spv_mb/mb_p953_gemm_slm_m4.spv").*;
 
 const spv_p953_armc align(4) = @embedFile("shaders/spv_mb/mb_p953_armc.spv").*;
 const spv_p953_armc_n16 align(4) = @embedFile("shaders/spv_mb/mb_p953_armc_n16.spv").*;
@@ -1382,8 +1385,11 @@ pub fn main() !u8 {
         const p_p953_armc_m4 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_armc_m4", &spv_p953_armc_m4, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
         const p_p953_dec_s8 = if (cfg.p2) createPipe(vk, "mb_p953_decode_s8", &spv_p953_decode_s8, 4, @sizeOf(PcP953New), cfg.trace) else -1;
         const p_p953_gemm_n32 = if (cfg.p2 and caps.has_coop_s8_64x32x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_gemm_s8_n32", &spv_p953_gemm_s8_n32, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
+        const p_p953_gemm_n32_row = if (cfg.p2 and caps.has_coop_s8_64x32x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_gemm_s8_n32_row", &spv_p953_gemm_s8_n32_row, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
         const p_p953_gemm_n16 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_gemm_s8_n16", &spv_p953_gemm_s8_n16, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
         const p_p953_gemm_m2 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_gemm_s8_m2", &spv_p953_gemm_s8_m2, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
+        const p_p953_gemm_slm_m2 = if (cfg.p2 and caps.has_coop_s8_64x32x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_gemm_slm_m2", &spv_p953_gemm_slm_m2, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
+        const p_p953_gemm_slm_m4 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_gemm_slm_m4", &spv_p953_gemm_slm_m4, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
 
         // Reusable transient decode-once scratch buffers (8.0 MiB W_KN int8 + 512 KiB W_SC fp32, shared across all layers/shapes)
         const b_w_kn = try Buf.alloc(vk, 4096 * 2048);
@@ -1504,7 +1510,7 @@ pub fn main() !u8 {
         var dec_ok = false;
         if (p_p953_dec_s8 >= 0) {
             const pc_dec = PcP953New{ .n = bc.n, .k = bc.k, .m_tok = 0, ._pad = 0 };
-            const gx_dec: u32 = bc.n / 32;
+            const gx_dec: u32 = bc.n / 64;
             const gy_dec: u32 = bc.k / 64;
             var dec_sets: [8]i32 = undefined;
             for (0..ring_len) |ri| {
@@ -1798,7 +1804,7 @@ pub fn main() !u8 {
                     }
                 }
 
-                // 5. P2 Decode-Once Scratch (Pass 2: pure StorageBuffer coopMatLoad s8 GEMM, 0 decode / 0 shB / 0 inner barriers)
+                // 5. P2 Decode-Once Scratch (Pass 2: unrolled 8-MMA, M-major L2 swizzle + 1-mC SLM larger tiles)
                 if (m_tok >= 64 and dec_ok) {
                     const gemm_ids = [_]i32{ b_x_i8.id, b_x_sc.id, b_w_kn.id, b_w_sc.id, b_y_bf16.id };
                     const gemm_bytes: f64 = @as(f64, @floatFromInt(@as(usize, bc.n) * bc.k + m_tok * bc.k + m_tok * bc.n * 2));
@@ -1806,17 +1812,40 @@ pub fn main() !u8 {
                     const pipe_g1: i32 = if (use_n16) p_p953_gemm_n16 else p_p953_gemm_n32;
                     const nt_g1: u32 = if (use_n16) 16 else 32;
                     if (pipe_g1 >= 0) {
-                        const r = try evalBody.runFixed(vk, pipe_g1, &gemm_ids, &pcn, @sizeOf(PcP953New), (bc.n + nt_g1 - 1) / nt_g1, (m_tok + 63) / 64, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "P2_gemm_n32", &acc_fails);
+                        // M-major L2-swizzled: gx = M_tiles, gy = N_tiles
+                        const r = try evalBody.runFixed(vk, pipe_g1, &gemm_ids, &pcn, @sizeOf(PcP953New), (m_tok + 63) / 64, (bc.n + nt_g1 - 1) / nt_g1, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "P2_gemm_swiz", &acc_fails);
                         evalBody.printRow(bc.name, m_tok, use_ring, if (use_n16) "P2_gemm_n16" else "P2_gemm_n32", r.us, r.ok, gemm_bytes, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                         if (r.ok) {
                             evalBody.printRow(bc.name, m_tok, use_ring, if (use_n16) "P2_tot_n16" else "P2_tot_n32", dec_us + r.us, true, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                         }
                     }
-                    if (m_tok >= 128 and p_p953_gemm_m2 >= 0) {
-                        const r = try evalBody.runFixed(vk, p_p953_gemm_m2, &gemm_ids, &pcn, @sizeOf(PcP953New), (bc.n + 15) / 16, (m_tok + 127) / 128, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "P2_gemm_m2", &acc_fails);
-                        evalBody.printRow(bc.name, m_tok, use_ring, "P2_gemm_m2", r.us, r.ok, gemm_bytes, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
+                    // N-major control at M=256/512 to isolate L2 swizzle impact on the M=512 cliff
+                    if (m_tok >= 256 and p_p953_gemm_n32_row >= 0) {
+                        const r = try evalBody.runFixed(vk, p_p953_gemm_n32_row, &gemm_ids, &pcn, @sizeOf(PcP953New), (bc.n + 31) / 32, (m_tok + 63) / 64, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "P2_gemm_row", &acc_fails);
+                        evalBody.printRow(bc.name, m_tok, use_ring, "P2_gemm_row", r.us, r.ok, gemm_bytes, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
+                    }
+                    // Guaranteed-safe 1-mC SLM 128x32 (2x W_KN reuse)
+                    if (m_tok >= 128 and p_p953_gemm_slm_m2 >= 0) {
+                        const r = try evalBody.runFixed(vk, p_p953_gemm_slm_m2, &gemm_ids, &pcn, @sizeOf(PcP953New), (m_tok + 127) / 128, (bc.n + 31) / 32, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "P2_slm_m2", &acc_fails);
+                        evalBody.printRow(bc.name, m_tok, use_ring, "P2_slm_m2", r.us, r.ok, gemm_bytes, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                         if (r.ok) {
-                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_tot_m2", dec_us + r.us, true, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_tot_sm2", dec_us + r.us, true, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
+                        }
+                    }
+                    // Guaranteed-safe 1-mC SLM 256x16 (4x W_KN reuse)
+                    if (m_tok >= 256 and p_p953_gemm_slm_m4 >= 0) {
+                        const r = try evalBody.runFixed(vk, p_p953_gemm_slm_m4, &gemm_ids, &pcn, @sizeOf(PcP953New), (m_tok + 255) / 256, (bc.n + 15) / 16, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "P2_slm_m4", &acc_fails);
+                        evalBody.printRow(bc.name, m_tok, use_ring, "P2_slm_m4", r.us, r.ok, gemm_bytes, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
+                        if (r.ok) {
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_tot_sm4", dec_us + r.us, true, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
+                        }
+                    }
+                    // Pure-SSA unrolled 128x16 2x mC (diagnostic: tests if removing OpVariable/loop fixes Adreno dual-mC)
+                    if (m_tok >= 128 and p_p953_gemm_m2 >= 0) {
+                        const r = try evalBody.runFixed(vk, p_p953_gemm_m2, &gemm_ids, &pcn, @sizeOf(PcP953New), (m_tok + 127) / 128, (bc.n + 15) / 16, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "P2_m2_ssa", &acc_fails);
+                        evalBody.printRow(bc.name, m_tok, use_ring, "P2_m2_ssa", r.us, r.ok, gemm_bytes, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
+                        if (r.ok) {
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_tot_m2s", dec_us + r.us, true, bytes_moved, roof, gemm_ops, ceil_coop_s8_tops, base_us, r.err);
                         }
                     }
                 }

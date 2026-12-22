@@ -1,13 +1,12 @@
 #version 450
 #include "../common.glsl"
 
-// Pass 1 of decode-once scratch coop s8 dense body:
+// Pass 1 of decode-once scratch coop s8 dense body (balanced 64x64 tile: 32B coalesced reads + 64B coalesced writes!):
 // Decodes a 5-bit P953 body weight matrix [N, K] (g=256 fp16 scale, values in [-17, +17]) ONCE into:
-//   - W_KN4: plain int8_t [K, N] RowMajor (stored as uint32_t [K, N/4], 100% coalesced 4-byte stores)
+//   - W_KN4: plain int8_t [K, N] RowMajor (stored as uint32_t [K, N/4])
 //   - W_SC:  plain float  [K/256, N] RowMajor per-group scales
-// Transient scratch (~8.4 MB for 2048x4096, ~19 MB max across Qwen4), reused across layers.
-// Dispatch: (N / 32, K / 64, 1) with 64 threads/WG. Requires N % 32 == 0 and K % 256 == 0.
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+// Dispatch: (N / 64, K / 64, 1) with 128 threads/WG (64 rows x 2 K-chunks/row). Requires N % 64 == 0, K % 256 == 0.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer WABuf   { uvec4 W_A[]; };
 layout(set = 0, binding = 1) readonly buffer WBBuf   { uint  W_B[]; };
@@ -21,8 +20,8 @@ layout(push_constant) uniform PC {
     uint _p1;
 } pc;
 
-// Pad inner stride to 36 bytes (9 uints) to eliminate SLM bank conflicts on transposed store.
-shared uint shT[64][36];
+// 64 rows x 16 uints (64 K-bytes/row), padded stride 17 for zero SLM bank conflicts (4,352 B total).
+shared uint shR[64][17];
 
 uint p953_row_bytes(uint k) {
     return ((k >> 1u) + (k >> 3u) + (k >> 7u) + 15u) & ~15u;
@@ -35,16 +34,9 @@ uint pack4_p953_s8(uint c0, uint c1, uint c2, uint c3) {
     return (((u + 0x70707070u + (m31 << 1u)) - (m01 << 1u)) ^ 0x80808080u);
 }
 
-void store_u8x4_shT(uint k0, uint rloc, uint v) {
-    shT[k0 + 0u][rloc] = v & 0xFFu;
-    shT[k0 + 1u][rloc] = (v >> 8u) & 0xFFu;
-    shT[k0 + 2u][rloc] = (v >> 16u) & 0xFFu;
-    shT[k0 + 3u][rloc] = v >> 24u;
-}
-
 void main() {
-    uint t = gl_LocalInvocationID.x;
-    uint row0 = gl_WorkGroupID.x * 32u;
+    uint t = gl_LocalInvocationID.x; // 0..127
+    uint row0 = gl_WorkGroupID.x * 64u;
     uint k0 = gl_WorkGroupID.y * 64u;
     if (row0 >= pc.n || k0 >= pc.k) return;
 
@@ -52,8 +44,8 @@ void main() {
     uint wb_off_b = pc.k >> 1u;
     uint sc_off_b = (pc.k >> 1u) + (pc.k >> 3u);
 
-    uint rloc = t >> 1u; // 0..31
-    uint csub = t & 1u;  // 0..1 (2 chunks = 64 weights/row)
+    uint rloc = t >> 1u; // 0..63
+    uint csub = t & 1u;  // 0..1 (2 consecutive chunks = 32B coalesced W_A read per row!)
     uint rglob = row0 + rloc;
     uint ci = (k0 >> 5u) + csub;
     uint wa_idx = ((rglob * rb) >> 4u) + ci;
@@ -67,17 +59,16 @@ void main() {
               | (((wa.w >> 30u) & 3u) << 6u)
               | (((wb   >> 30u) & 3u) << 8u);
 
-    uint kb0 = csub * 32u;
-    store_u8x4_shT(kb0 +  0u, rloc, pack4_p953_s8(wa.x,       wa.x >> 5u,  wa.x >> 10u, wa.x >> 15u));
-    store_u8x4_shT(kb0 +  4u, rloc, pack4_p953_s8(wa.x >> 20u, wa.x >> 25u, wa.y,        wa.y >> 5u));
-    store_u8x4_shT(kb0 +  8u, rloc, pack4_p953_s8(wa.y >> 10u, wa.y >> 15u, wa.y >> 20u, wa.y >> 25u));
-    store_u8x4_shT(kb0 + 12u, rloc, pack4_p953_s8(wa.z,       wa.z >> 5u,  wa.z >> 10u, wa.z >> 15u));
-    store_u8x4_shT(kb0 + 16u, rloc, pack4_p953_s8(wa.z >> 20u, wa.z >> 25u, wa.w,        wa.w >> 5u));
-    store_u8x4_shT(kb0 + 20u, rloc, pack4_p953_s8(wa.w >> 10u, wa.w >> 15u, wa.w >> 20u, wa.w >> 25u));
-    store_u8x4_shT(kb0 + 24u, rloc, pack4_p953_s8(wb,         wb >> 5u,    wb >> 10u,   wb >> 15u));
-    store_u8x4_shT(kb0 + 28u, rloc, pack4_p953_s8(wb >> 20u,  wb >> 25u,   hi10,        hi10 >> 5u));
+    uint w0 = csub << 3u;
+    shR[rloc][w0 + 0u] = pack4_p953_s8(wa.x,        wa.x >> 5u,  wa.x >> 10u, wa.x >> 15u);
+    shR[rloc][w0 + 1u] = pack4_p953_s8(wa.x >> 20u, wa.x >> 25u, wa.y,        wa.y >> 5u);
+    shR[rloc][w0 + 2u] = pack4_p953_s8(wa.y >> 10u, wa.y >> 15u, wa.y >> 20u, wa.y >> 25u);
+    shR[rloc][w0 + 3u] = pack4_p953_s8(wa.z,        wa.z >> 5u,  wa.z >> 10u, wa.z >> 15u);
+    shR[rloc][w0 + 4u] = pack4_p953_s8(wa.z >> 20u, wa.z >> 25u, wa.w,        wa.w >> 5u);
+    shR[rloc][w0 + 5u] = pack4_p953_s8(wa.w >> 10u, wa.w >> 15u, wa.w >> 20u, wa.w >> 25u);
+    shR[rloc][w0 + 6u] = pack4_p953_s8(wb,          wb >> 5u,    wb >> 10u,   wb >> 15u);
+    shR[rloc][w0 + 7u] = pack4_p953_s8(wb >> 20u,   wb >> 25u,   hi10,        hi10 >> 5u);
 
-    // Write per-256-group scale once per group (on the first 64-K tile of each 256-group).
     if ((k0 & 255u) == 0u && csub == 0u) {
         uint g = k0 >> 8u;
         uint scr = (rglob * rb + sc_off_b) >> 2u;
@@ -87,18 +78,23 @@ void main() {
 
     barrier();
 
-    // Coalesced transposed write: 8 threads across r4=0..7 write 32 consecutive bytes to row k0+kk!
+    // Coalesced 64-byte-wide transposed writes: 16 lanes across r4=0..15 write 16 uints (64 B) per K-row!
+    // 8 groups across k_grp=0..7 x 2 halves = all 16 K-words (64 K-rows).
     uint n4 = pc.n >> 2u;
-    uint r4 = t & 7u;
-    uint k_sub = t >> 3u;
+    uint r4 = t & 15u;
+    uint k_grp = t >> 4u; // 0..7
     uint r0 = r4 * 4u;
     uint col4 = (row0 >> 2u) + r4;
-    for (uint ks = 0u; ks < 8u; ++ks) {
-        uint kk = k_sub + ks * 8u;
-        uint packed = shT[kk][r0 + 0u]
-                    | (shT[kk][r0 + 1u] << 8u)
-                    | (shT[kk][r0 + 2u] << 16u)
-                    | (shT[kk][r0 + 3u] << 24u);
-        W_KN4[(k0 + kk) * n4 + col4] = packed;
+    for (uint kh = 0u; kh < 2u; ++kh) {
+        uint kw = k_grp + kh * 8u;
+        uint v0 = shR[r0 + 0u][kw];
+        uint v1 = shR[r0 + 1u][kw];
+        uint v2 = shR[r0 + 2u][kw];
+        uint v3 = shR[r0 + 3u][kw];
+        uint kbase = k0 + kw * 4u;
+        W_KN4[(kbase + 0u) * n4 + col4] = (v0 & 0xFFu) | ((v1 & 0xFFu) << 8u) | ((v2 & 0xFFu) << 16u) | ((v3 & 0xFFu) << 24u);
+        W_KN4[(kbase + 1u) * n4 + col4] = ((v0 >> 8u) & 0xFFu) | (((v1 >> 8u) & 0xFFu) << 8u) | (((v2 >> 8u) & 0xFFu) << 16u) | (((v3 >> 8u) & 0xFFu) << 24u);
+        W_KN4[(kbase + 2u) * n4 + col4] = ((v0 >> 16u) & 0xFFu) | (((v1 >> 16u) & 0xFFu) << 8u) | (((v2 >> 16u) & 0xFFu) << 16u) | (((v3 >> 16u) & 0xFFu) << 24u);
+        W_KN4[(kbase + 3u) * n4 + col4] = (v0 >> 24u) | ((v1 >> 24u) << 8u) | ((v2 >> 24u) << 16u) | ((v3 >> 24u) << 24u);
     }
 }

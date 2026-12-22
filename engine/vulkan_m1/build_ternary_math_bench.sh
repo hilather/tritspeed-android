@@ -105,9 +105,12 @@ compile_mb_shaders() {
   compile_coop_shader "$_glslc" "$_out/mb_p953_armc_m2.spv" -DN_TILE=16 -DM_TILES=2 "$_sh/mb_p953_armc_coop_s8.comp"
   compile_coop_shader "$_glslc" "$_out/mb_p953_armc_m4.spv" -DN_TILE=16 -DM_TILES=4 "$_sh/mb_p953_armc_coop_s8.comp"
 
-  compile_coop_shader "$_glslc" "$_out/mb_p953_gemm_s8_n32.spv" -DN_TILE=32 -DM_TILES=1 "$_sh/mb_p953_coop_s8_gemm.comp"
-  compile_coop_shader "$_glslc" "$_out/mb_p953_gemm_s8_n16.spv" -DN_TILE=16 -DM_TILES=1 "$_sh/mb_p953_coop_s8_gemm.comp"
-  compile_coop_shader "$_glslc" "$_out/mb_p953_gemm_s8_m2.spv"  -DN_TILE=16 -DM_TILES=2 "$_sh/mb_p953_coop_s8_gemm.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_p953_gemm_s8_n32.spv"     -DN_TILE=32 -DM_TILES=1 -DGRID_SWIZ=1 "$_sh/mb_p953_coop_s8_gemm.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_p953_gemm_s8_n32_row.spv" -DN_TILE=32 -DM_TILES=1 -DGRID_SWIZ=0 "$_sh/mb_p953_coop_s8_gemm.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_p953_gemm_s8_n16.spv"     -DN_TILE=16 -DM_TILES=1 -DGRID_SWIZ=1 "$_sh/mb_p953_coop_s8_gemm.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_p953_gemm_s8_m2.spv"      -DN_TILE=16 -DM_TILES=2 -DGRID_SWIZ=1 "$_sh/mb_p953_coop_s8_gemm.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_p953_gemm_slm_m2.spv"     -DN_TILE=32 -DM_TILES=2 "$_sh/mb_p953_coop_s8_slm.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_p953_gemm_slm_m4.spv"     -DN_TILE=16 -DM_TILES=4 "$_sh/mb_p953_coop_s8_slm.comp"
 
   compile_coop_shader "$_glslc" "$_out/mb_p953_p1.spv" -DN_TILE=32 -DM_TILES=1 "$_sh/mb_p953_p1_coop_f16.comp"
   compile_coop_shader "$_glslc" "$_out/mb_p953_p1_n16.spv" -DN_TILE=16 -DM_TILES=1 "$_sh/mb_p953_p1_coop_f16.comp"
