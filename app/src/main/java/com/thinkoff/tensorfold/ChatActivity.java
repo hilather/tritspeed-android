@@ -636,12 +636,14 @@ public final class ChatActivity extends Activity {
 
     /** Per-chat context window override raised from the over-limit dialog (0 = use Settings value). */
     private int chatWindowOverride = 0;
-    /** Pending document or image attachment waiting in the composer. */
-    private DocumentAttachment.Extracted pendingDoc = null;
+    /** Pending document(s) or image(s) waiting in the composer (supports ACTION_SEND_MULTIPLE). */
+    private final java.util.List<DocumentAttachment.Extracted> pendingDocs = new java.util.ArrayList<>();
     private int pendingDocTokens = 0;
-    private ImageAttachment.Prepared pendingImage = null;
+    private final java.util.List<ImageAttachment.Prepared> pendingImages = new java.util.ArrayList<>();
+    private ShareHelper.SharedLink pendingSharedSource = null;
     /** Live turn state for RGB cache cleanup, saved-history sanitization, and prompt progress status. */
-    private String activeTurnRgbPath = null;
+    private final java.util.List<String> activeTurnRgbPaths = new java.util.ArrayList<>();
+    private final java.util.List<String> activeTurnThumbPaths = new java.util.ArrayList<>();
     private int activeTurnHistoryImageIndex = -1;
     private boolean activeTurnHasFile = false;
     private long activeTurnWaitEstimateSecs = 0L;
@@ -958,7 +960,7 @@ public final class ChatActivity extends Activity {
         updateVoiceButton(false);
         maybeShowWebToolsNotice();
         ioWorker.execute(() -> ImageAttachment.sweepOrphanedRgbCache(this));
-        handleIncomingShareIntent(getIntent());
+        if (b == null) handleIncomingShareIntent(getIntent());
     }
 
     @Override
@@ -1885,7 +1887,7 @@ public final class ChatActivity extends Activity {
             return;
         }
         boolean hasText = input != null && !input.getText().toString().trim().isEmpty();
-        boolean hasAttachment = pendingDoc != null || pendingImage != null;
+        boolean hasAttachment = !pendingDocs.isEmpty() || !pendingImages.isEmpty();
         boolean canSend = EngineBridge.ready() && (hasText || hasAttachment);
         actionBtn.setText("↑");
         actionBtn.setTextColor(canSend ? Color.WHITE : TEXT_DIM);
@@ -2001,33 +2003,79 @@ public final class ChatActivity extends Activity {
         col.setGravity(Gravity.END);
 
         if (imageMeta != null) {
-            String thumbRel = imageMeta.optString("thumb", "");
-            File thumbFile = ImageAttachment.resolveThumbFile(getFilesDir(), thumbRel);
+            java.util.List<String> thumbPaths = new java.util.ArrayList<>();
+            JSONArray extraThumbs = imageMeta.optJSONArray("thumbs");
+            if (extraThumbs != null) {
+                for (int ti = 0; ti < extraThumbs.length(); ti++) {
+                    String tp = extraThumbs.optString(ti, "");
+                    if (!tp.isEmpty()) thumbPaths.add(tp);
+                }
+            }
+            if (thumbPaths.isEmpty()) {
+                String thumbRel = imageMeta.optString("thumb", "");
+                if (!thumbRel.isEmpty()) thumbPaths.add(thumbRel);
+            }
             int w = imageMeta.optInt("width", 0);
             int h = imageMeta.optInt("height", 0);
             int tok = imageMeta.optInt("tokens", 0);
+            String imgName = imageMeta.optString("name", "");
             LinearLayout imgCard = new LinearLayout(this);
             imgCard.setOrientation(LinearLayout.VERTICAL);
             imgCard.setBackground(rounded(SURFACE_RAISED, 14, BORDER_STRONG, 1));
             imgCard.setPadding(dp(6), dp(6), dp(6), dp(6));
-            if (thumbFile != null && thumbFile.isFile()) {
-                Bitmap bmp = BitmapFactory.decodeFile(thumbFile.getAbsolutePath());
-                if (bmp != null) {
+            if (thumbPaths.size() > 1) {
+                android.widget.HorizontalScrollView strip = new android.widget.HorizontalScrollView(this);
+                LinearLayout stripRow = new LinearLayout(this);
+                stripRow.setOrientation(LinearLayout.HORIZONTAL);
+                for (String tp : thumbPaths) {
+                    final File tf = ImageAttachment.resolveThumbFile(getFilesDir(), tp);
+                    if (tf == null || !tf.isFile()) continue;
+                    Bitmap bmp = BitmapFactory.decodeFile(tf.getAbsolutePath());
+                    if (bmp == null) continue;
                     ImageView iv = new ImageView(this);
                     iv.setImageBitmap(bmp);
                     iv.setAdjustViewBounds(true);
-                    iv.setMaxWidth(dp(220));
-                    iv.setMaxHeight(dp(220));
-                    iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
-                    imgCard.addView(iv, new LinearLayout.LayoutParams(
-                            LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-                    imgCard.setOnClickListener(v -> showImageThumbnailDialog(thumbFile, w, h, tok));
+                    iv.setMaxWidth(dp(140));
+                    iv.setMaxHeight(dp(120));
+                    iv.setScaleType(ImageView.ScaleType.CENTER_CROP);
+                    iv.setOnClickListener(v -> showImageThumbnailDialog(tf, w, h, tok));
+                    LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(
+                            LinearLayout.LayoutParams.WRAP_CONTENT, dp(120));
+                    ilp.setMarginEnd(dp(6));
+                    stripRow.addView(iv, ilp);
+                }
+                strip.addView(stripRow);
+                imgCard.addView(strip, new LinearLayout.LayoutParams(
+                        LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+            } else if (thumbPaths.size() == 1) {
+                final File thumbFile = ImageAttachment.resolveThumbFile(getFilesDir(), thumbPaths.get(0));
+                if (thumbFile != null && thumbFile.isFile()) {
+                    Bitmap bmp = BitmapFactory.decodeFile(thumbFile.getAbsolutePath());
+                    if (bmp != null) {
+                        ImageView iv = new ImageView(this);
+                        iv.setImageBitmap(bmp);
+                        iv.setAdjustViewBounds(true);
+                        iv.setMaxWidth(dp(220));
+                        iv.setMaxHeight(dp(220));
+                        iv.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                        imgCard.addView(iv, new LinearLayout.LayoutParams(
+                                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                        imgCard.setOnClickListener(v -> showImageThumbnailDialog(thumbFile, w, h, tok));
+                    }
                 }
             }
             TextView cap = new TextView(this);
-            String capStr = w > 0 && h > 0
-                    ? String.format(java.util.Locale.US, "Image · %d×%d · ~%s tokens", w, h, ContextWindow.formatCount(tok))
-                    : "[image]";
+            String capStr;
+            if (thumbPaths.size() > 1) {
+                capStr = String.format(java.util.Locale.US, "%s · ~%s tokens",
+                        imgName.isEmpty() ? (thumbPaths.size() + " images") : imgName,
+                        ContextWindow.formatCount(tok));
+            } else if (w > 0 && h > 0) {
+                capStr = String.format(java.util.Locale.US, "Image · %d×%d · ~%s tokens",
+                        w, h, ContextWindow.formatCount(tok));
+            } else {
+                capStr = "[image]";
+            }
             cap.setText(capStr);
             cap.setTextSize(11.5f);
             cap.setTextColor(LAVENDER);
@@ -2776,28 +2824,343 @@ public final class ChatActivity extends Activity {
         }
     }
 
-    private void handleIncomingShareIntent(Intent intent) {
-        if (intent == null || !Intent.ACTION_SEND.equals(intent.getAction())) return;
-        String mime = intent.getType();
-        Uri stream = intent.getParcelableExtra(Intent.EXTRA_STREAM);
-        if (stream != null) {
-            String effectiveMime = mime != null ? mime : getContentResolver().getType(stream);
-            if (DocumentAttachment.isImageMimeOrName(queryDisplayName(stream), effectiveMime)) {
-                attachImageFromUri(stream, true);
-            } else {
-                attachDocumentFromUri(stream, effectiveMime);
+    private static final class LoadedShare {
+        final java.util.List<DocumentAttachment.Extracted> docs = new java.util.ArrayList<>();
+        final java.util.List<ImageAttachment.Prepared> images = new java.util.ArrayList<>();
+        int totalDocTokens;
+        ShareHelper.SharedLink sourceLink;
+        String textToInsert;
+        String note;
+        int failedCount;
+        int skippedVisionCount;
+        int truncatedCount;
+        int scannedPdfCount;
+
+        boolean hasContent() {
+            return !docs.isEmpty() || !images.isEmpty() || (textToInsert != null && !textToInsert.isEmpty());
+        }
+
+        void cleanupImages(android.content.Context c) {
+            for (ImageAttachment.Prepared img : images) {
+                ImageAttachment.deleteRgbFile(img.rgbPath);
+                ImageAttachment.deleteThumbnail(c, img.thumbPath);
             }
-            // Clear action so configuration changes don't re-process the same share intent.
+            images.clear();
+        }
+    }
+
+    private void handleIncomingShareIntent(Intent intent) {
+        if (intent == null) return;
+        // Ignore stale share intents re-delivered when reopening the task from Android Recents.
+        if ((intent.getFlags() & Intent.FLAG_ACTIVITY_LAUNCHED_FROM_HISTORY) != 0) return;
+
+        String action = intent.getAction();
+        if (Intent.ACTION_PROCESS_TEXT.equals(action)) {
+            CharSequence sel = intent.getCharSequenceExtra(Intent.EXTRA_PROCESS_TEXT);
             intent.setAction(Intent.ACTION_MAIN);
+            if (sel == null || sel.toString().trim().isEmpty()) return;
+            if (busy || submitting) {
+                Toast.makeText(this, "Wait for the current reply to finish first.", Toast.LENGTH_LONG).show();
+                return;
+            }
+            String quoted = ShareHelper.quoteSelection(sel.toString());
+            if (!quoted.isEmpty()) {
+                LoadedShare procShare = new LoadedShare();
+                procShare.textToInsert = quoted;
+                deliverLoadedShare(procShare);
+            }
             return;
         }
-        CharSequence sharedText = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
-        if (sharedText != null && sharedText.length() > 0 && input != null) {
-            String existing = input.getText().toString();
-            input.setText(existing.isEmpty() ? sharedText.toString() : existing + "\n" + sharedText);
-            input.setSelection(input.getText().length());
+        if (!Intent.ACTION_SEND.equals(action) && !Intent.ACTION_SEND_MULTIPLE.equals(action)) return;
+        if (busy || submitting) {
             intent.setAction(Intent.ACTION_MAIN);
+            Toast.makeText(this, "Wait for the current reply to finish before sharing into the app.", Toast.LENGTH_LONG).show();
+            return;
         }
+
+        final String mime = intent.getType();
+        final String subject = intent.getStringExtra(Intent.EXTRA_SUBJECT);
+        final CharSequence sharedTextCs = intent.getCharSequenceExtra(Intent.EXTRA_TEXT);
+        final String sharedText = sharedTextCs == null ? "" : sharedTextCs.toString();
+        final java.util.List<Uri> uris = new java.util.ArrayList<>();
+        int droppedOverCap = 0;
+        try {
+            if (Intent.ACTION_SEND_MULTIPLE.equals(action)) {
+                java.util.ArrayList<?> rawList = intent.getParcelableArrayListExtra(Intent.EXTRA_STREAM);
+                if (rawList != null) {
+                    for (Object obj : rawList) {
+                        if (!(obj instanceof Uri)) continue;
+                        Uri u = (Uri) obj;
+                        if (!"content".equalsIgnoreCase(u.getScheme())) continue; // block file:// local disclosure
+                        if (uris.size() < ShareHelper.MAX_SHARED_ITEMS) uris.add(u);
+                        else droppedOverCap++;
+                    }
+                }
+                if (uris.isEmpty() && intent.getClipData() != null) {
+                    ClipData cd = intent.getClipData();
+                    for (int i = 0; i < cd.getItemCount(); i++) {
+                        Uri u = cd.getItemAt(i).getUri();
+                        if (u == null || !"content".equalsIgnoreCase(u.getScheme())) continue;
+                        if (uris.size() < ShareHelper.MAX_SHARED_ITEMS) uris.add(u);
+                        else droppedOverCap++;
+                    }
+                }
+            } else {
+                Object singleObj = intent.getParcelableExtra(Intent.EXTRA_STREAM);
+                Uri single = (singleObj instanceof Uri) ? (Uri) singleObj : null;
+                if (single == null && intent.getClipData() != null && intent.getClipData().getItemCount() > 0) {
+                    single = intent.getClipData().getItemAt(0).getUri();
+                }
+                if (single != null && "content".equalsIgnoreCase(single.getScheme())) {
+                    uris.add(single);
+                }
+            }
+        } catch (Exception e) {
+            android.util.Log.w("tritspeed", "Malformed share intent extras: " + e);
+        }
+        intent.setAction(Intent.ACTION_MAIN);
+
+        if (!uris.isEmpty()) {
+            loadSharedUrisAndPromptTarget(uris, mime, sharedText.trim(), droppedOverCap);
+            return;
+        }
+        if (sharedText.trim().isEmpty()) return;
+
+        final ShareHelper.SharedLink link = ShareHelper.extractSharedUrl(subject, sharedText);
+        if (link != null) {
+            if (!WebTools.enabledPref(this)) {
+                LoadedShare offlineLink = new LoadedShare();
+                offlineLink.textToInsert = sharedText.trim();
+                offlineLink.note = "Web lookups are turned off in Settings — pasted link instead.";
+                deliverLoadedShare(offlineLink);
+                return;
+            }
+            setStatus("Fetching shared link…", HOTPINK, true);
+            ioWorker.execute(() -> {
+                LoadedShare loaded = new LoadedShare();
+                try {
+                    WebSecurity.StrippedPage page = WebTools.fetchSharedPage(this, link.url,
+                            msg -> onUi(() -> { if (!busy) setStatus(msg, HOTPINK, true); }));
+                    String rawTitle = (page.title != null && !page.title.isEmpty())
+                            ? page.title : (!link.title.isEmpty() ? link.title : WebSecurity.hostOf(link.url));
+                    String fileBase = rawTitle.replace('/', '-').replace('\\', '-');
+                    String docName = DocumentAttachment.sanitizeFileName(fileBase) + ".txt";
+                    String body = "Source URL: " + link.url + "\n\n" + page.text;
+                    DocumentAttachment.Extracted ext = new DocumentAttachment.Extracted(
+                            docName, "text/plain", body, 0, false, 0);
+                    loaded.docs.add(ext);
+                    loaded.totalDocTokens = estimateAttachedDocTokens(ext);
+                    loaded.sourceLink = new ShareHelper.SharedLink(rawTitle, link.url);
+                } catch (Exception e) {
+                    String errMsg = e.getMessage() != null && !e.getMessage().isEmpty()
+                            ? e.getMessage() : e.getClass().getSimpleName();
+                    loaded.textToInsert = sharedText.trim();
+                    loaded.note = "Could not fetch page (" + errMsg + ") — pasted link instead.";
+                }
+                if (destroyed || isDestroyed() || isFinishing()) {
+                    loaded.cleanupImages(getApplicationContext());
+                    return;
+                }
+                onUi(() -> {
+                    if (!busy) setStatus(readyStatusText(), DOT_READY, false);
+                    deliverLoadedShare(loaded);
+                });
+            });
+            return;
+        }
+
+        LoadedShare textShare = new LoadedShare();
+        textShare.textToInsert = sharedText.trim();
+        deliverLoadedShare(textShare);
+    }
+
+    /**
+     * Reads all shared content:// URIs immediately off the UI thread while Android's intent read-URI
+     * grant is active, then lets the user pick New chat vs Add to current chat.
+     */
+    private void loadSharedUrisAndPromptTarget(final java.util.List<Uri> uris, final String mimeHint,
+                                               final String captionText, final int droppedOverCap) {
+        final EngineCaps caps = currentCaps();
+        setStatus(uris.size() == 1 ? "Reading shared item…" : ("Reading " + uris.size() + " shared items…"), HOTPINK, true);
+        ioWorker.execute(() -> {
+            LoadedShare loaded = new LoadedShare();
+            loaded.truncatedCount = droppedOverCap;
+            if (captionText != null && !captionText.isEmpty()) loaded.textToInsert = captionText;
+            long batchBytes = 0L;
+            for (Uri uri : uris) {
+                if (destroyed || isDestroyed()) break;
+                try {
+                    long declaredSize = queryUriSize(uri);
+                    if (declaredSize > DocumentAttachment.MAX_FILE_BYTES
+                            || (declaredSize > 0 && batchBytes + declaredSize > ShareHelper.MAX_BATCH_BYTES)) {
+                        loaded.failedCount++;
+                        continue;
+                    }
+                    String name = queryDisplayName(uri);
+                    String effMime = getContentResolver().getType(uri);
+                    if (effMime == null || effMime.isEmpty() || "*/*".equals(effMime)) {
+                        effMime = mimeHint;
+                    }
+                    if (DocumentAttachment.isImageMimeOrName(name, effMime)) {
+                        if (!caps.vision) {
+                            loaded.skippedVisionCount++;
+                            continue;
+                        }
+                        ImageAttachment.Prepared prep = ImageAttachment.prepareFromUri(this, uri, name, caps);
+                        loaded.images.add(prep);
+                    } else {
+                        byte[] raw;
+                        long remainingCap = Math.min(DocumentAttachment.MAX_FILE_BYTES,
+                                Math.max(1L, ShareHelper.MAX_BATCH_BYTES - batchBytes));
+                        try (java.io.InputStream in = getContentResolver().openInputStream(uri)) {
+                            raw = DocumentAttachment.readBounded(in, remainingCap);
+                        }
+                        batchBytes += raw.length;
+                        DocumentAttachment.Extracted ext = DocumentAttachment.isPdfMimeOrName(name, effMime)
+                                ? PdfTextExtractor.extractFromBytes(this, raw, name)
+                                : DocumentAttachment.extractTextBytes(raw, name, effMime);
+                        if (ext.isPdf() && ext.looksScanned) {
+                            loaded.scannedPdfCount++;
+                        }
+                        loaded.docs.add(ext);
+                        loaded.totalDocTokens += estimateAttachedDocTokens(ext);
+                    }
+                } catch (Exception e) {
+                    loaded.failedCount++;
+                }
+            }
+            if (destroyed || isDestroyed() || isFinishing()) {
+                loaded.cleanupImages(getApplicationContext());
+                return;
+            }
+            onUi(() -> {
+                if (!busy) setStatus(readyStatusText(), DOT_READY, false);
+                if (!loaded.hasContent()) {
+                    loaded.cleanupImages(getApplicationContext());
+                    if (loaded.skippedVisionCount > 0) {
+                        Toast.makeText(this, "Images are not supported by this engine build yet.", Toast.LENGTH_LONG).show();
+                    } else {
+                        Toast.makeText(this, "Could not read shared item(s).", Toast.LENGTH_LONG).show();
+                    }
+                    return;
+                }
+                deliverLoadedShare(loaded);
+            });
+        });
+    }
+
+    private void deliverLoadedShare(final LoadedShare loaded) {
+        if (loaded == null || !loaded.hasContent()) return;
+        if (destroyed || isDestroyed() || isFinishing()) {
+            loaded.cleanupImages(getApplicationContext());
+            return;
+        }
+        if (busy || submitting) {
+            loaded.cleanupImages(getApplicationContext());
+            Toast.makeText(this, "Wait for the current reply to finish before sharing.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (bubbles.length() == 0) {
+            applyLoadedShare(loaded, false);
+            return;
+        }
+        String currentTitle = ChatStore.titleOf(bubbles);
+        String[] choices = {"New chat (default)", "Add to: " + currentTitle};
+        final boolean[] chosen = {false};
+        AlertDialog dlg = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Share to " + AppInfo.APP_NAME)
+                .setItems(choices, (d, which) -> {
+                    chosen[0] = true;
+                    applyLoadedShare(loaded, which == 0);
+                })
+                .setNegativeButton("Cancel", null)
+                .create();
+        dlg.setOnDismissListener(d -> {
+            if (!chosen[0]) loaded.cleanupImages(getApplicationContext());
+        });
+        dlg.show();
+    }
+
+    private void applyLoadedShare(LoadedShare loaded, boolean startNewChat) {
+        if (busy || submitting) {
+            loaded.cleanupImages(getApplicationContext());
+            Toast.makeText(this, "Wait for the current reply to finish first.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (startNewChat) {
+            clearChat();
+            if (input != null) input.setText("");
+        }
+        if (!loaded.docs.isEmpty() || !loaded.images.isEmpty()) {
+            clearPendingAttachment(true);
+            pendingDocs.addAll(loaded.docs);
+            pendingDocTokens = loaded.totalDocTokens;
+            pendingImages.addAll(loaded.images);
+            pendingSharedSource = loaded.sourceLink;
+            updateAttachmentChipBar();
+            updateActionButton();
+            checkSharedBigFileWarning(true);
+        }
+        if (loaded.textToInsert != null && !loaded.textToInsert.isEmpty() && input != null) {
+            String existing = input.getText().toString();
+            input.setText(existing.isEmpty() ? loaded.textToInsert : existing + "\n" + loaded.textToInsert);
+            input.setSelection(input.getText().length());
+            input.requestFocus();
+            input.post(() -> {
+                android.view.inputmethod.InputMethodManager imm =
+                        (android.view.inputmethod.InputMethodManager) getSystemService(INPUT_METHOD_SERVICE);
+                if (imm != null) imm.showSoftInput(input, android.view.inputmethod.InputMethodManager.SHOW_IMPLICIT);
+            });
+        }
+        if (loaded.note != null) {
+            Toast.makeText(this, loaded.note, Toast.LENGTH_LONG).show();
+        } else if (loaded.scannedPdfCount > 0) {
+            Toast.makeText(this, "Scanned PDF detected (little selectable text).", Toast.LENGTH_LONG).show();
+        } else if (loaded.truncatedCount > 0) {
+            Toast.makeText(this, "Attached first " + ShareHelper.MAX_SHARED_ITEMS + " items ("
+                    + loaded.truncatedCount + " extra skipped).", Toast.LENGTH_LONG).show();
+        } else if (loaded.failedCount > 0) {
+            Toast.makeText(this, "Skipped " + loaded.failedCount + " unreadable or oversized shared item(s).",
+                    Toast.LENGTH_LONG).show();
+        } else if (loaded.skippedVisionCount > 0) {
+            Toast.makeText(this, "Skipped " + loaded.skippedVisionCount + " image(s) (vision not enabled in engine).",
+                    Toast.LENGTH_LONG).show();
+        }
+    }
+
+    /** Warns (and optionally offers the window-increase prompt) when attached items + history exceed the active window. */
+    private void checkSharedBigFileWarning(boolean promptRaise) {
+        int totalTok = pendingDocTokens;
+        for (ImageAttachment.Prepared img : pendingImages) totalTok += img.tokenCount;
+        if (history.length() > 0) {
+            totalTok += ContextWindow.estimateMessagesTokensFallback(
+                    ThinkParser.stripThinkingFromHistory(history), currentCaps().imageMultiple);
+        }
+        int win = activeWindow();
+        boolean thinkingOn = !EngineSetup.EFFORT_OFF.equals(reasoningEffort);
+        if (!ShareHelper.needsWindowWarning(totalTok, win, thinkingOn)) return;
+        setStatus("Attached ~" + ContextWindow.formatCount(totalTok) + " tokens (window is "
+                + ContextWindow.formatCount(win) + ") — tap Send to raise window or trim", HOTPINK, false);
+        if (!promptRaise || destroyed || isFinishing()) return;
+        EngineCaps caps = currentCaps();
+        final int targetWin = ContextWindow.chooseWindow(totalTok, thinkingOn, caps.maxCtxLimit);
+        long waitSecs = ContextWindow.estimateWaitSeconds(totalTok,
+                EngineSetup.loadPromptSpeeds(this).medianTps(), targetWin > 0);
+        String msg = ContextWindow.buildOverLimitMessage(
+                AppInfo.APP_NAME, !pendingDocs.isEmpty(), totalTok, win, targetWin,
+                EngineSetup.maxCtx(this), caps.maxCtxLimit, waitSecs);
+        AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Shared item is longer than the model can see right now.")
+                .setMessage(msg)
+                .setNegativeButton("Keep " + ContextWindow.formatCount(win), null);
+        if (targetWin > 0) {
+            b.setPositiveButton("Raise window to " + ContextWindow.formatCount(targetWin), (d, w) -> {
+                chatWindowOverride = targetWin;
+                refreshMemReadout();
+                setStatus(readyStatusText(), DOT_READY, false);
+            });
+        }
+        b.show();
     }
 
     private String queryDisplayName(Uri uri) {
@@ -2978,7 +3341,8 @@ public final class ChatActivity extends Activity {
             Toast.makeText(this, "Images are not supported by this engine build yet.", Toast.LENGTH_LONG).show();
             return;
         }
-        final ImageAttachment.Prepared[] shown = {initial != null ? initial : pendingImage};
+        final ImageAttachment.Prepared currentFirst = pendingImages.isEmpty() ? null : pendingImages.get(0);
+        final ImageAttachment.Prepared[] shown = {initial != null ? initial : currentFirst};
 
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
@@ -3065,7 +3429,7 @@ public final class ChatActivity extends Activity {
                 })
                 .setNeutralButton("Remove", (d, w) -> {
                     committed[0] = true;
-                    if (shown[0] != null && shown[0] != pendingImage) {
+                    if (shown[0] != null && !pendingImages.contains(shown[0])) {
                         ImageAttachment.deleteRgbFile(shown[0].rgbPath);
                         ImageAttachment.deleteThumbnail(this, shown[0].thumbPath);
                     }
@@ -3075,7 +3439,7 @@ public final class ChatActivity extends Activity {
                 .create();
 
         dialog.setOnDismissListener(d -> {
-            if (!committed[0] && shown[0] != null && shown[0] != pendingImage) {
+            if (!committed[0] && shown[0] != null && !pendingImages.contains(shown[0])) {
                 ImageAttachment.deleteRgbFile(shown[0].rgbPath);
                 ImageAttachment.deleteThumbnail(this, shown[0].thumbPath);
             }
@@ -3093,7 +3457,7 @@ public final class ChatActivity extends Activity {
                     ImageAttachment.Prepared prep = ImageAttachment.prepareFromUri(
                             this, clipUri, "screenshot.png", currentCaps());
                     onUi(() -> {
-                        if (shown[0] != null && shown[0] != pendingImage) {
+                        if (shown[0] != null && !pendingImages.contains(shown[0])) {
                             ImageAttachment.deleteRgbFile(shown[0].rgbPath);
                             ImageAttachment.deleteThumbnail(this, shown[0].thumbPath);
                         }
@@ -3134,33 +3498,42 @@ public final class ChatActivity extends Activity {
 
     private void setPendingDocument(DocumentAttachment.Extracted ext, int tokens) {
         clearPendingAttachment(true);
-        pendingDoc = ext;
+        if (ext != null) pendingDocs.add(ext);
         pendingDocTokens = Math.max(0, tokens);
         updateAttachmentChipBar();
         updateActionButton();
+        checkSharedBigFileWarning(false);
     }
 
     private void setPendingImage(ImageAttachment.Prepared prep) {
-        if (pendingImage != null && pendingImage != prep) {
-            ImageAttachment.deleteRgbFile(pendingImage.rgbPath);
-            ImageAttachment.deleteThumbnail(this, pendingImage.thumbPath);
+        for (ImageAttachment.Prepared old : pendingImages) {
+            if (old != prep) {
+                ImageAttachment.deleteRgbFile(old.rgbPath);
+                ImageAttachment.deleteThumbnail(this, old.thumbPath);
+            }
         }
-        pendingDoc = null;
+        pendingImages.clear();
+        pendingDocs.clear();
         pendingDocTokens = 0;
-        pendingImage = prep;
+        pendingSharedSource = null;
+        if (prep != null) pendingImages.add(prep);
         updateAttachmentChipBar();
         updateActionButton();
+        checkSharedBigFileWarning(false);
     }
 
     private void clearPendingAttachment(boolean deleteUnsentImageFiles) {
-        pendingDoc = null;
+        pendingDocs.clear();
         pendingDocTokens = 0;
-        if (pendingImage != null) {
+        pendingSharedSource = null;
+        if (!pendingImages.isEmpty()) {
             if (deleteUnsentImageFiles) {
-                ImageAttachment.deleteRgbFile(pendingImage.rgbPath);
-                ImageAttachment.deleteThumbnail(this, pendingImage.thumbPath);
+                for (ImageAttachment.Prepared img : pendingImages) {
+                    ImageAttachment.deleteRgbFile(img.rgbPath);
+                    ImageAttachment.deleteThumbnail(this, img.thumbPath);
+                }
             }
-            pendingImage = null;
+            pendingImages.clear();
         }
         updateAttachmentChipBar();
         updateActionButton();
@@ -3168,13 +3541,13 @@ public final class ChatActivity extends Activity {
 
     private void updateAttachmentChipBar() {
         if (attachmentChipBar == null) return;
-        if (pendingDoc != null) {
-            attachmentChipThumb.setVisibility(View.GONE);
-            attachmentChipLabel.setText("📄 " + DocumentAttachment.chipLabel(
-                    pendingDoc.fileName, pendingDoc.pageCount, pendingDocTokens));
-            attachmentChipBar.setVisibility(View.VISIBLE);
-        } else if (pendingImage != null) {
-            File tf = ImageAttachment.resolveThumbFile(getFilesDir(), pendingImage.thumbPath);
+        if (pendingDocs.isEmpty() && pendingImages.isEmpty()) {
+            attachmentChipBar.setVisibility(View.GONE);
+            return;
+        }
+        if (!pendingImages.isEmpty()) {
+            ImageAttachment.Prepared first = pendingImages.get(0);
+            File tf = ImageAttachment.resolveThumbFile(getFilesDir(), first.thumbPath);
             if (tf != null && tf.isFile()) {
                 Bitmap bmp = BitmapFactory.decodeFile(tf.getAbsolutePath());
                 if (bmp != null) {
@@ -3186,18 +3559,50 @@ public final class ChatActivity extends Activity {
             } else {
                 attachmentChipThumb.setVisibility(View.GONE);
             }
-            attachmentChipLabel.setText("🖼 " + pendingImage.chipLabel());
-            attachmentChipBar.setVisibility(View.VISIBLE);
         } else {
-            attachmentChipBar.setVisibility(View.GONE);
+            attachmentChipThumb.setVisibility(View.GONE);
         }
+        String icon = pendingImages.isEmpty() ? (pendingSharedSource != null ? "🌐 " : "📄 ") : "🖼 ";
+        attachmentChipLabel.setText(icon + ShareHelper.chipSummary(pendingDocs, pendingDocTokens, pendingImages));
+        attachmentChipBar.setVisibility(View.VISIBLE);
     }
 
     private void previewPendingAttachment() {
-        if (pendingDoc != null) {
-            showDocumentPreviewDialog(pendingDoc.fileName, pendingDoc.pageCount, pendingDocTokens, pendingDoc.text);
-        } else if (pendingImage != null) {
-            openScreenshotPasteScreen(pendingImage);
+        if (pendingImages.size() > 1 || (!pendingDocs.isEmpty() && !pendingImages.isEmpty())) {
+            StringBuilder summary = new StringBuilder();
+            if (!pendingImages.isEmpty()) {
+                summary.append("Images (").append(pendingImages.size()).append("):\n");
+                for (ImageAttachment.Prepared img : pendingImages) {
+                    summary.append("• ").append(img.chipLabel()).append('\n');
+                }
+            }
+            if (!pendingDocs.isEmpty()) {
+                if (summary.length() > 0) summary.append('\n');
+                summary.append("Files (").append(pendingDocs.size()).append("):\n");
+                for (DocumentAttachment.Extracted d : pendingDocs) {
+                    summary.append("• ").append(d.fileName);
+                    if (d.pageCount > 0) summary.append(" (").append(d.pageCount).append(" pages)");
+                    summary.append('\n');
+                }
+            }
+            new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                    .setTitle("Attached items")
+                    .setMessage(summary.toString().trim())
+                    .setNeutralButton("Clear all", (d, w) -> clearPendingAttachment(true))
+                    .setPositiveButton("Close", null)
+                    .show();
+            return;
+        }
+        if (!pendingDocs.isEmpty()) {
+            if (pendingDocs.size() == 1) {
+                DocumentAttachment.Extracted d = pendingDocs.get(0);
+                showDocumentPreviewDialog(d.fileName, d.pageCount, pendingDocTokens, d.text);
+            } else {
+                showDocumentPreviewDialog(pendingDocs.size() + " attached files", 0, pendingDocTokens,
+                        ShareHelper.joinRawDocuments(pendingDocs));
+            }
+        } else if (!pendingImages.isEmpty()) {
+            openScreenshotPasteScreen(pendingImages.get(0));
         }
     }
 
@@ -3240,10 +3645,11 @@ public final class ChatActivity extends Activity {
 
     private void submit() {
         final String prompt = input.getText().toString().trim();
-        final DocumentAttachment.Extracted doc = pendingDoc;
+        final java.util.List<DocumentAttachment.Extracted> docs = new java.util.ArrayList<>(pendingDocs);
         final int docTokens = pendingDocTokens;
-        final ImageAttachment.Prepared img = pendingImage;
-        if (busy || submitting || (prompt.isEmpty() && doc == null && img == null)) return;
+        final java.util.List<ImageAttachment.Prepared> imgs = new java.util.ArrayList<>(pendingImages);
+        final ShareHelper.SharedLink sharedSrc = pendingSharedSource;
+        if (busy || submitting || (prompt.isEmpty() && docs.isEmpty() && imgs.isEmpty())) return;
 
         if (!refreshModelCheck()) {
             voice.stop();
@@ -3260,14 +3666,11 @@ public final class ChatActivity extends Activity {
         final EngineCaps caps = currentCaps();
         final String modelPath = EngineSetup.modelPath(this);
         final int submitEpoch = epoch;
-        final boolean hasAttachment = (doc != null || img != null);
+        final boolean hasAttachment = (!docs.isEmpty() || !imgs.isEmpty());
 
-        // Build candidate message list to count exact prompt tokens (Section 2.3 / 3.2).
-        // When no file/image is attached, check only [system, this message] for the over-limit dialog
-        // so normal long multi-turn chats keep sliding cleanly via ChatContext.fit without nagging.
         final JSONArray candidate;
         try {
-            candidate = buildCandidateMessages(prompt, doc, img, tools, webOn, hasAttachment);
+            candidate = buildCandidateMessages(prompt, docs, imgs, tools, webOn, hasAttachment);
         } catch (JSONException e) {
             setStatus("Message could not be encoded", DOT_ERROR, false);
             return;
@@ -3290,16 +3693,16 @@ public final class ChatActivity extends Activity {
                     double speed = EngineSetup.loadPromptSpeeds(this).medianTps();
                     long waitEst = promptTokens >= 1000
                             ? ContextWindow.estimateWaitSeconds(promptTokens, speed, false) : 0L;
-                    commitAndSend(prompt, doc, docTokens, img, tools, webOn, promptTokens, waitEst);
+                    commitAndSend(prompt, docs, docTokens, imgs, sharedSrc, tools, webOn, promptTokens, waitEst);
                     return;
                 }
-                showOverLimitDialog(prompt, doc, docTokens, img, tools, webOn, promptTokens, currentWin, thinkingOn, caps);
+                showOverLimitDialog(prompt, docs, docTokens, imgs, sharedSrc, tools, webOn, promptTokens, currentWin, thinkingOn, caps);
             });
         });
     }
 
-    private JSONArray buildCandidateMessages(String prompt, DocumentAttachment.Extracted doc,
-                                             ImageAttachment.Prepared img, boolean tools, boolean webOn,
+    private JSONArray buildCandidateMessages(String prompt, java.util.List<DocumentAttachment.Extracted> docs,
+                                             java.util.List<ImageAttachment.Prepared> imgs, boolean tools, boolean webOn,
                                              boolean includePriorHistory) throws JSONException {
         JSONArray out = new JSONArray();
         if (history.length() == 0) {
@@ -3314,7 +3717,7 @@ public final class ChatActivity extends Activity {
         }
         JSONObject first = out.optJSONObject(0);
         boolean canvasChat = first != null && CANVAS_SYSTEM.equals(first.optString("content"));
-        out.put(buildUserMessageForEngine(prompt, doc, img, canvasChat));
+        out.put(buildUserMessageForEngine(prompt, docs, imgs, canvasChat));
         return out;
     }
 
@@ -3331,32 +3734,27 @@ public final class ChatActivity extends Activity {
         return system;
     }
 
-    private JSONObject buildUserMessageForEngine(String prompt, DocumentAttachment.Extracted doc,
-                                                 ImageAttachment.Prepared img, boolean canvasChat) throws JSONException {
+    private JSONObject buildUserMessageForEngine(String prompt, java.util.List<DocumentAttachment.Extracted> docs,
+                                                 java.util.List<ImageAttachment.Prepared> imgs, boolean canvasChat) throws JSONException {
         String textPart = canvasMode && !canvasChat && !prompt.isEmpty() ? prompt + CANVAS_TURN : prompt;
-        if (img != null) {
-            return ImageAttachment.buildUserMessageJson(img.rgbPath, img.width, img.height, textPart);
-        }
-        if (doc != null) {
-            String full = DocumentAttachment.formatForModel(doc.fileName, doc.pageCount, doc.text, textPart);
-            return new JSONObject().put("role", "user").put("content", full);
-        }
-        return new JSONObject().put("role", "user").put("content", textPart);
+        return ShareHelper.buildMultiAttachmentUserMessage(imgs, docs, textPart);
     }
 
-    private void showOverLimitDialog(final String prompt, final DocumentAttachment.Extracted doc,
-                                     final int docTokens, final ImageAttachment.Prepared img,
+    private void showOverLimitDialog(final String prompt, final java.util.List<DocumentAttachment.Extracted> docs,
+                                     final int docTokens, final java.util.List<ImageAttachment.Prepared> imgs,
+                                     final ShareHelper.SharedLink sharedSrc,
                                      final boolean tools, final boolean webOn, final int promptTokens,
                                      final int currentWin, final boolean thinkingOn, final EngineCaps caps) {
         final int targetWin = ContextWindow.chooseWindow(promptTokens, thinkingOn, caps.maxCtxLimit);
         final int settingWin = EngineSetup.maxCtx(this);
         final double speed = EngineSetup.loadPromptSpeeds(this).medianTps();
         final long waitSecs = ContextWindow.estimateWaitSeconds(promptTokens, speed, true);
-        final String title = doc != null
+        final boolean hasDocs = docs != null && !docs.isEmpty();
+        final String title = hasDocs
                 ? "This file is longer than the model can see right now."
                 : "This message is longer than the model can see right now.";
         final String msg = ContextWindow.buildOverLimitMessage(
-                AppInfo.APP_NAME, doc != null, promptTokens, currentWin, targetWin, settingWin,
+                AppInfo.APP_NAME, hasDocs, promptTokens, currentWin, targetWin, settingWin,
                 caps.maxCtxLimit, waitSecs);
 
         AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
@@ -3368,13 +3766,14 @@ public final class ChatActivity extends Activity {
             b.setPositiveButton("Raise the window and read it", (d, w) -> {
                 chatWindowOverride = targetWin;
                 refreshMemReadout();
-                commitAndSend(prompt, doc, docTokens, img, tools, webOn, promptTokens, waitSecs);
+                commitAndSend(prompt, docs, docTokens, imgs, sharedSrc, tools, webOn, promptTokens, waitSecs);
             });
         }
-        if (doc != null) {
+        if (hasDocs) {
             b.setNeutralButton("Use only the first part", (d, w) -> {
                 int minReply = ContextWindow.minReplyRoom(thinkingOn);
-                int fallbackDocEst = Math.max(1, ContextWindow.estimateTokensFallback(doc.text));
+                String combinedRaw = ShareHelper.joinRawDocuments(docs);
+                int fallbackDocEst = Math.max(1, ContextWindow.estimateTokensFallback(combinedRaw));
                 int docEst = Math.max(1, docTokens > 0 ? docTokens : fallbackDocEst);
                 int overhead = Math.max(0, promptTokens - docEst);
                 int maxDocTokens = currentWin - minReply - overhead - 24;
@@ -3383,56 +3782,73 @@ public final class ChatActivity extends Activity {
                             Toast.LENGTH_LONG).show();
                     return;
                 }
-                // If the real tokenizer counted denser tokens than 1/3.6 chars (e.g. code/JSON),
-                // tighten the fallback target proportionally so the trimmed prefix fits cleanly.
                 int trimBudget = docEst > fallbackDocEst
                         ? Math.max(32, (int) Math.floor(maxDocTokens * ((double) fallbackDocEst / docEst)))
                         : maxDocTokens;
-                String trimmedText = ContextWindow.trimDocumentToFit(doc.text, trimBudget, doc.isPdf());
-                DocumentAttachment.Extracted trimmedDoc = doc.withText(trimmedText);
+                DocumentAttachment.Extracted first = docs.get(0);
+                String trimmedText = ContextWindow.trimDocumentToFit(
+                        docs.size() == 1 ? first.text : combinedRaw, trimBudget, docs.size() == 1 && first.isPdf());
+                DocumentAttachment.Extracted trimmedDoc = docs.size() == 1
+                        ? first.withText(trimmedText)
+                        : new DocumentAttachment.Extracted(docs.size() + " files", "text/plain", trimmedText, 0, false, 0);
                 int trimmedTok = docEst > fallbackDocEst
                         ? (int) Math.ceil(ContextWindow.estimateTokensFallback(trimmedText) * ((double) docEst / fallbackDocEst))
                         : ContextWindow.estimateTokensFallback(trimmedText);
                 int newPromptTokens = overhead + trimmedTok;
                 long est = newPromptTokens >= 1000
                         ? ContextWindow.estimateWaitSeconds(newPromptTokens, speed, false) : 0L;
-                commitAndSend(prompt, trimmedDoc, trimmedTok, img, tools, webOn, newPromptTokens, est);
+                commitAndSend(prompt, java.util.Collections.singletonList(trimmedDoc), trimmedTok, imgs,
+                        sharedSrc, tools, webOn, newPromptTokens, est);
             });
         }
         b.show();
     }
 
-    private void commitAndSend(String prompt, DocumentAttachment.Extracted doc, int docTokens,
-                               ImageAttachment.Prepared img, boolean tools, boolean webOn,
-                               int estimatedPromptTokens, long waitEstimateSecs) {
+    private void commitAndSend(String prompt, java.util.List<DocumentAttachment.Extracted> docs, int docTokens,
+                               java.util.List<ImageAttachment.Prepared> imgs, ShareHelper.SharedLink sharedSrc,
+                               boolean tools, boolean webOn, int estimatedPromptTokens, long waitEstimateSecs) {
         input.setText("");
-        // Take ownership of the pending attachment without deleting the image files yet.
         clearPendingAttachment(false);
 
         JSONObject attBubbleMeta = null;
         JSONObject imgBubbleMeta = null;
         try {
-            if (doc != null) {
+            if (docs != null && !docs.isEmpty()) {
+                DocumentAttachment.Extracted first = docs.get(0);
+                String labelName = docs.size() == 1 ? first.fileName : (first.fileName + " +" + (docs.size() - 1));
                 attBubbleMeta = new JSONObject()
-                        .put("name", doc.fileName)
-                        .put("pages", doc.pageCount)
+                        .put("name", labelName)
+                        .put("pages", docs.size() == 1 ? first.pageCount : 0)
                         .put("tokens", docTokens)
-                        .put("text", doc.text);
+                        .put("text", docs.size() == 1 ? first.text : ShareHelper.joinRawDocuments(docs));
             }
-            if (img != null) {
+            if (imgs != null && !imgs.isEmpty()) {
+                ImageAttachment.Prepared first = imgs.get(0);
+                int totalImgTok = 0;
+                JSONArray thumbsArr = new JSONArray();
+                for (ImageAttachment.Prepared im : imgs) {
+                    totalImgTok += im.tokenCount;
+                    if (im.thumbPath != null && !im.thumbPath.isEmpty()) thumbsArr.put(im.thumbPath);
+                }
+                String labelName = imgs.size() == 1 ? first.displayName : (imgs.size() + " images");
                 imgBubbleMeta = new JSONObject()
-                        .put("name", img.displayName)
-                        .put("thumb", img.thumbPath != null ? img.thumbPath : "")
-                        .put("width", img.width)
-                        .put("height", img.height)
-                        .put("tokens", img.tokenCount);
+                        .put("name", labelName)
+                        .put("thumb", first.thumbPath != null ? first.thumbPath : "")
+                        .put("thumbs", thumbsArr)
+                        .put("width", first.width)
+                        .put("height", first.height)
+                        .put("tokens", totalImgTok);
             }
         } catch (JSONException ignored) {}
 
         turnViewMark = messages.getChildCount();
         addUserBubble(prompt, attBubbleMeta, imgBubbleMeta);
 
-        turnGuard.startTurn(prompt);
+        turnGuard.startTurn(prompt + (sharedSrc != null ? (" " + sharedSrc.url) : ""));
+        if (sharedSrc != null) {
+            turnGuard.markTainted();
+            turnGuard.registerFetchedPage(sharedSrc.url, sharedSrc.title);
+        }
         pendingTurnSteps.clear();
         final String offlineNote = tools ? WebTools.availabilityNote(this) : null;
         final boolean liveWebOn = tools && WebTools.enabled(this) && offlineNote == null;
@@ -3442,9 +3858,16 @@ public final class ChatActivity extends Activity {
         turnHistoryMark = history.length();
         turnBubbleMark = bubbles.length();
         turnPrompt = prompt;
-        activeTurnRgbPath = img != null ? img.rgbPath : null;
+        activeTurnRgbPaths.clear();
+        activeTurnThumbPaths.clear();
+        if (imgs != null) {
+            for (ImageAttachment.Prepared im : imgs) {
+                if (im.rgbPath != null) activeTurnRgbPaths.add(im.rgbPath);
+                if (im.thumbPath != null && !im.thumbPath.isEmpty()) activeTurnThumbPaths.add(im.thumbPath);
+            }
+        }
         activeTurnHistoryImageIndex = -1;
-        activeTurnHasFile = (doc != null);
+        activeTurnHasFile = (docs != null && !docs.isEmpty());
         activeTurnWaitEstimateSecs = waitEstimateSecs;
         try {
             if (history.length() == 0) {
@@ -3455,8 +3878,6 @@ public final class ChatActivity extends Activity {
             }
             JSONObject first = history.optJSONObject(0);
             boolean canvasChat = first != null && CANVAS_SYSTEM.equals(first.optString("content"));
-            // Notes from memory (the save_note tool's notes.json): the ones that match this question go in front of
-            // it when it is sent, quoted, under NOTES_CAP_TOKENS. The saved chat keeps the question alone.
             turnNotes = "";
             turnNotesAt = -1;
             if (tools && !prompt.isEmpty()) {
@@ -3472,8 +3893,8 @@ public final class ChatActivity extends Activity {
                     }
                 }
             }
-            JSONObject userMsg = buildUserMessageForEngine(prompt, doc, img, canvasChat);
-            if (img != null) activeTurnHistoryImageIndex = history.length();
+            JSONObject userMsg = buildUserMessageForEngine(prompt, docs, imgs, canvasChat);
+            if (!activeTurnRgbPaths.isEmpty()) activeTurnHistoryImageIndex = history.length();
             history.put(userMsg);
 
             JSONObject ub = new JSONObject().put("role", "user").put("text", prompt);
@@ -3481,12 +3902,14 @@ public final class ChatActivity extends Activity {
             if (imgBubbleMeta != null) ub.put("image", imgBubbleMeta);
             bubbles.put(ub);
         } catch (JSONException e) {
-            ImageAttachment.deleteRgbFile(activeTurnRgbPath);
-            activeTurnRgbPath = null;
+            for (String p : activeTurnRgbPaths) ImageAttachment.deleteRgbFile(p);
+            for (String t : activeTurnThumbPaths) ImageAttachment.deleteThumbnail(this, t);
+            activeTurnRgbPaths.clear();
+            activeTurnThumbPaths.clear();
+            if (messages.getChildCount() > turnViewMark) messages.removeViewAt(turnViewMark);
             setStatus("Message could not be encoded", DOT_ERROR, false);
             return;
         }
-        // Only save chat immediately if it doesn't hold a temporary live rgb_path (sanitized on finish).
         if (activeTurnHistoryImageIndex < 0) saveChat();
         getPreferences(0).edit().putBoolean("turn_active", true).apply();
         generate(addAssistantBubble(), 0, tools, estimatedPromptTokens);
@@ -3607,7 +4030,7 @@ public final class ChatActivity extends Activity {
                 withNotes = prepared;
             }
         }
-        boolean hasAtt = activeTurnHasFile || activeTurnRgbPath != null;
+        boolean hasAtt = activeTurnHasFile || !activeTurnRgbPaths.isEmpty();
         JSONArray sent = ChatContext.fit(withNotes, EngineSetup.promptBudget(replyTokens, webMaxChars, win, hasAtt));
         if (sent.length() < withNotes.length() && !contextTrimNoted) {
             contextTrimNoted = true;
@@ -3618,7 +4041,7 @@ public final class ChatActivity extends Activity {
         final StringBuilder answer = new StringBuilder();
         final int[] count = {0};
         final boolean[] success = {false};
-        final int extraVisionMb = activeTurnRgbPath != null ? currentCaps().visionWeightMb() : 0;
+        final int extraVisionMb = !activeTurnRgbPaths.isEmpty() ? currentCaps().visionWeightMb() : 0;
 
         busy = true;
         stoppedByUser = false;
@@ -3967,6 +4390,8 @@ public final class ChatActivity extends Activity {
             } else if (depth == 0) {
                 truncate(history, turnHistoryMark);
                 truncate(bubbles, turnBubbleMark);
+                for (String t : activeTurnThumbPaths) ImageAttachment.deleteThumbnail(this, t);
+                activeTurnThumbPaths.clear();
                 if (messages.getChildCount() > turnViewMark + 1) messages.removeViewAt(turnViewMark);
                 if (input.getText().length() == 0 && turnPrompt != null) input.setText(turnPrompt);
             }
@@ -3976,10 +4401,10 @@ public final class ChatActivity extends Activity {
 
     private void finishTurnIdle(AssistantBubble reply, int turn, String spoken, boolean speakOk) {
         busy = false;
-        // Section 4.1: delete the temporary .rgb file after the reply finishes and keep "[image]" in saved history.
-        if (activeTurnRgbPath != null) {
-            ImageAttachment.deleteRgbFile(activeTurnRgbPath);
-            activeTurnRgbPath = null;
+        // Section 4.1: delete temporary .rgb files after the reply finishes and keep "[image]" in saved history.
+        if (!activeTurnRgbPaths.isEmpty()) {
+            for (String p : activeTurnRgbPaths) ImageAttachment.deleteRgbFile(p);
+            activeTurnRgbPaths.clear();
         }
         if (activeTurnHistoryImageIndex >= 0 && activeTurnHistoryImageIndex < history.length()) {
             try {
@@ -3991,6 +4416,7 @@ public final class ChatActivity extends Activity {
             } catch (JSONException ignored) {}
         }
         activeTurnHistoryImageIndex = -1;
+        activeTurnThumbPaths.clear();
         activeTurnHasFile = false;
         activeTurnWaitEstimateSecs = 0L;
         pendingTurnSteps.clear();
@@ -5044,13 +5470,15 @@ public final class ChatActivity extends Activity {
         if (l != null) l.countDown();
         voice.destroy();
         EngineBridge.stop();
-        if (pendingImage != null) {
-            ImageAttachment.deleteRgbFile(pendingImage.rgbPath);
-            ImageAttachment.deleteThumbnail(this, pendingImage.thumbPath);
-            pendingImage = null;
+        if (!pendingImages.isEmpty()) {
+            for (ImageAttachment.Prepared im : pendingImages) {
+                ImageAttachment.deleteRgbFile(im.rgbPath);
+                ImageAttachment.deleteThumbnail(this, im.thumbPath);
+            }
+            pendingImages.clear();
         }
-        ImageAttachment.deleteRgbFile(activeTurnRgbPath);
-        activeTurnRgbPath = null;
+        for (String p : activeTurnRgbPaths) ImageAttachment.deleteRgbFile(p);
+        activeTurnRgbPaths.clear();
         worker.shutdown();
         ioWorker.shutdown();
         super.onDestroy();

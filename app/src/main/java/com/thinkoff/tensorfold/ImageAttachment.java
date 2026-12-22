@@ -197,9 +197,11 @@ final class ImageAttachment {
         return userMsg;
     }
 
+    private static final java.util.concurrent.atomic.AtomicInteger UNIQUE_SEQ = new java.util.concurrent.atomic.AtomicInteger();
+
     /**
      * Converts a live multimodal image message into its saved-history form (Section 4.1):
-     * deletes the temporary {@code rgb_path} reference and keeps {@code "[image]"} plus the user's text.
+     * deletes the temporary {@code rgb_path} reference and keeps {@code "[image]"} (or {@code "[N images]"}) plus text.
      */
     static JSONObject sanitizeImageMessageForSavedHistory(JSONObject userMsg) throws JSONException {
         if (userMsg == null) return null;
@@ -207,13 +209,13 @@ final class ImageAttachment {
         if (!(content instanceof JSONArray)) return userMsg;
         JSONArray parts = (JSONArray) content;
         StringBuilder text = new StringBuilder();
-        boolean hadImage = false;
+        int imageCount = 0;
         for (int i = 0; i < parts.length(); i++) {
             JSONObject p = parts.optJSONObject(i);
             if (p == null) continue;
             String type = p.optString("type", "");
             if ("image".equals(type)) {
-                hadImage = true;
+                imageCount++;
             } else if ("text".equals(type)) {
                 String t = p.optString("text", "").trim();
                 if (!t.isEmpty()) {
@@ -222,8 +224,9 @@ final class ImageAttachment {
                 }
             }
         }
-        if (!hadImage) return userMsg;
-        String merged = text.length() > 0 ? "[image]\n" + text : "[image]";
+        if (imageCount == 0) return userMsg;
+        String marker = imageCount == 1 ? "[image]" : ("[" + imageCount + " images]");
+        String merged = text.length() > 0 ? marker + "\n" + text : marker;
         return new JSONObject()
                 .put("role", userMsg.optString("role", "user"))
                 .put("content", merged);
@@ -313,7 +316,7 @@ final class ImageAttachment {
             scaled.getPixels(pixels, 0, w, 0, 0, w, h);
             byte[] rgb = argbToRgbBytes(pixels, w, h);
 
-            String id = System.currentTimeMillis() + "-" + (System.nanoTime() & 0xFFFF);
+            String id = System.currentTimeMillis() + "-" + UNIQUE_SEQ.incrementAndGet();
             File rgbDir = new File(ctx.getCacheDir(), RGB_CACHE_SUBDIR);
             if (!rgbDir.isDirectory() && !rgbDir.mkdirs()) {
                 throw new IOException("Could not create image cache folder.");

@@ -507,6 +507,54 @@ final class WebTools {
         }
     }
 
+    /**
+     * Fetches and strips a user-shared public HTTPS URL (Item 3: Share-to-app) using the same
+     * hardened HTTPS/DNS-pinning/2MB-cap/HTML-stripper pipeline as {@link #runFetch}.
+     * Must be called off the UI thread.
+     */
+    static WebSecurity.StrippedPage fetchSharedPage(Context c, String rawUrl, StatusSink status) throws IOException {
+        String urlErr = WebSecurity.validatePublicHttpsUrl(rawUrl);
+        if (urlErr != null) throw new SecurityException(urlErr);
+        // Respect both offline state and the Wi-Fi-only web lookup preference.
+        String availErr = availabilityNote(c);
+        if (availErr == null) {
+            availErr = offlineDecision(true, hasInternet(c), wifiOnly(c), isOnWifiOrEthernet(c));
+        }
+        if (availErr != null) throw new IOException(availErr);
+
+        resetCancel();
+        String normUrl = WebSecurity.normalizeUrl(rawUrl);
+        if (normUrl == null) throw new SecurityException("malformed URL");
+        String host = WebSecurity.hostOf(normUrl);
+        int maxChars = maxFetchChars(c);
+        if (status != null) {
+            status.update("🌐 Fetching shared page from " + host + "…");
+        }
+        WebSecurity.StrippedPage page = tryFetchWikipediaExtract(normUrl, maxChars);
+        if (page == null) {
+            FetchResponse resp = fetchPublicHttps(normUrl, true);
+            String ct = resp.contentType.toLowerCase(Locale.ROOT);
+            if (!isAllowedTextContentType(ct)) {
+                throw new IOException("Unsupported page type: " + (ct.isEmpty() ? "unknown" : ct));
+            }
+            String bodyStr = new String(resp.bytes, StandardCharsets.UTF_8);
+            if (ct.contains("html") || ct.contains("xhtml")) {
+                page = WebSecurity.stripHtml(bodyStr, maxChars);
+                if (WebSecurity.isCaptiveOrLoginPage(bodyStr, page.text)) {
+                    throw new IOException("Page requires sign-in or returned no readable text");
+                }
+            } else {
+                boolean cut = bodyStr.length() > maxChars;
+                String text = cut ? bodyStr.substring(0, maxChars).trim() + "\n[cut]" : bodyStr.trim();
+                page = new WebSecurity.StrippedPage(host, text, cut);
+            }
+        }
+        String cleanTitle = WebSecurity.sanitizeUntrustedText(page.title == null ? "" : page.title).replace('\n', ' ').trim();
+        String cleanBody = WebSecurity.sanitizeUntrustedText(page.text == null ? "" : page.text).trim();
+        String wrapped = WebSecurity.wrapUntrusted(host, cleanTitle.isEmpty() ? host : (cleanTitle + " — " + host), cleanBody);
+        return new WebSecurity.StrippedPage(cleanTitle, wrapped, page.cut);
+    }
+
     static boolean isAllowedTextContentType(String contentType) {
         if (contentType == null) return false;
         String ct = contentType.toLowerCase(Locale.ROOT);
