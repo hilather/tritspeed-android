@@ -222,6 +222,7 @@ if [ -z "${ZIG:-}" ]; then
 fi
 if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     for tf in \
+        engine/vulkan_m1/cache_routing.zig \
         engine/vulkan_m1/dry.zig \
         engine/vulkan_m1/heretic_edit.zig \
         engine/vulkan_m1/perf_runtime.zig \

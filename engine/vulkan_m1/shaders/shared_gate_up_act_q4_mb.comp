@@ -2,11 +2,13 @@
 #include "common.glsl"
 
 // Batched multi-token (BM <= 4) shared expert Q4 group-64 gate + up + SwiGLU.
-// Reads Q4 gate+up weights ONCE per 4 tokens (bit-exact with shared_gate_up_act_q4_m2.comp).
+// Uses coalesced 16-byte uvec4 X8 (8x bf16) loads (4x fewer load instructions), unpacks Q4 gate/up
+// weights once per 4-token tile (4x fewer nibble shifts & uint->float casts), and has a branchless
+// fast path for full 4-token tiles. Bit-exact with shared_gate_up_act_q4_m2.comp.
 // Dispatch: ((N + 3) / 4, (n_tok + 3) / 4, 1) with 64 threads/group (4 sub-warps x 16 lanes).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf { uint X2[]; };
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
 layout(set = 0, binding = 1) readonly buffer WgBuf { uint WG8[]; };
 layout(set = 0, binding = 2) readonly buffer SgBuf { uint16_t SG[]; };
 layout(set = 0, binding = 3) readonly buffer BgBuf { uint16_t BG[]; };
@@ -29,19 +31,31 @@ float xor_reduce16(float v) {
     return v;
 }
 
-float dot8_q4(uint w8, float sc, float bi, float asum,
-              float a0, float a1, float a2, float a3,
-              float a4, float a5, float a6, float a7) {
-    float s = float(w8 & 15u) * a0;
-    s = fma(float((w8 >> 4u) & 15u), a1, s);
-    s = fma(float((w8 >> 8u) & 15u), a2, s);
-    s = fma(float((w8 >> 12u) & 15u), a3, s);
-    s = fma(float((w8 >> 16u) & 15u), a4, s);
-    s = fma(float((w8 >> 20u) & 15u), a5, s);
-    s = fma(float((w8 >> 24u) & 15u), a6, s);
-    s = fma(float(w8 >> 28u), a7, s);
+float dot8_unpacked(vec4 wl, vec4 wh, float sc, float bi, float asum,
+                    float a0, float a1, float a2, float a3,
+                    float a4, float a5, float a6, float a7) {
+    float s = wl.x * a0;
+    s = fma(wl.y, a1, s);
+    s = fma(wl.z, a2, s);
+    s = fma(wl.w, a3, s);
+    s = fma(wh.x, a4, s);
+    s = fma(wh.y, a5, s);
+    s = fma(wh.z, a6, s);
+    s = fma(wh.w, a7, s);
     return fma(s, sc, bi * asum);
 }
+
+#define SH_GUA_TOK(XB, TG, TU)                                                           \
+    {                                                                                    \
+        uvec4 xv = X8[(XB) + x_idx];                                                     \
+        float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv.x & 0xffff0000u); \
+        float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv.y & 0xffff0000u); \
+        float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv.z & 0xffff0000u); \
+        float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv.w & 0xffff0000u); \
+        float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));                  \
+        TG += dot8_unpacked(wgl, wgh, scg, big, asum, a0, a1, a2, a3, a4, a5, a6, a7);   \
+        TU += dot8_unpacked(wul, wuh, scu, biu, asum, a0, a1, a2, a3, a4, a5, a6, a7);   \
+    }
 
 void main() {
     uint sub = gl_LocalInvocationID.x >> 4u;
@@ -51,7 +65,6 @@ void main() {
     if (c0 >= pc.n || tok0 >= pc.n_tok) return;
 
     uint cnt = min(4u, pc.n_tok - tok0);
-    uint K2 = pc.k >> 1u;
     uint K8 = pc.k >> 3u;
     uint G = pc.k >> 6u;
     uint G2 = pc.k >> 7u;
@@ -59,66 +72,48 @@ void main() {
 
     uint w_row = c0 * K8;
     uint g_row = c0 * G;
-    uint xb0 = tok0 * K2;
-    uint xb1 = (tok0 + 1u) * K2;
-    uint xb2 = (tok0 + 2u) * K2;
-    uint xb3 = (tok0 + 3u) * K2;
+    uint xb0 = tok0 * K8;
+    uint xb1 = (tok0 + 1u) * K8;
+    uint xb2 = (tok0 + 2u) * K8;
+    uint xb3 = (tok0 + 3u) * K8;
 
     float tg0 = 0.0, tu0 = 0.0;
     float tg1 = 0.0, tu1 = 0.0;
     float tg2 = 0.0, tu2 = 0.0;
     float tg3 = 0.0, tu3 = 0.0;
 
-    for (uint g2 = 0u; g2 < G2; ++g2) {
-        uint x_idx = (g2 << 6u) + (lane << 2u);
-        uint w_off = w_row + (g2 << 4u) + lane;
-        uint gi = g_row + (g2 << 1u) + half_g;
-        uint wg = WG8[w_off]; float scg = bf(SG[gi]), big = bf(BG[gi]);
-        uint wu = WU8[w_off]; float scu = bf(SU[gi]), biu = bf(BU[gi]);
+    if (cnt == 4u) {
+        for (uint g2 = 0u; g2 < G2; ++g2) {
+            uint x_idx = (g2 << 4u) + lane;
+            uint w_off = w_row + x_idx;
+            uint gi = g_row + (g2 << 1u) + half_g;
+            uint wg = WG8[w_off]; float scg = bf(SG[gi]), big = bf(BG[gi]);
+            uint wu = WU8[w_off]; float scu = bf(SU[gi]), biu = bf(BU[gi]);
+            vec4 wgl = vec4(float(wg & 15u), float((wg >> 4u) & 15u), float((wg >> 8u) & 15u), float((wg >> 12u) & 15u));
+            vec4 wgh = vec4(float((wg >> 16u) & 15u), float((wg >> 20u) & 15u), float((wg >> 24u) & 15u), float(wg >> 28u));
+            vec4 wul = vec4(float(wu & 15u), float((wu >> 4u) & 15u), float((wu >> 8u) & 15u), float((wu >> 12u) & 15u));
+            vec4 wuh = vec4(float((wu >> 16u) & 15u), float((wu >> 20u) & 15u), float((wu >> 24u) & 15u), float(wu >> 28u));
 
-        {
-            uint x01 = X2[xb0 + x_idx];      uint x23 = X2[xb0 + x_idx + 1u];
-            uint x45 = X2[xb0 + x_idx + 2u]; uint x67 = X2[xb0 + x_idx + 3u];
-            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
-            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
-            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
-            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
-            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-            tg0 += dot8_q4(wg, scg, big, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            tu0 += dot8_q4(wu, scu, biu, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+            SH_GUA_TOK(xb0, tg0, tu0)
+            SH_GUA_TOK(xb1, tg1, tu1)
+            SH_GUA_TOK(xb2, tg2, tu2)
+            SH_GUA_TOK(xb3, tg3, tu3)
         }
-        if (cnt > 1u) {
-            uint x01 = X2[xb1 + x_idx];      uint x23 = X2[xb1 + x_idx + 1u];
-            uint x45 = X2[xb1 + x_idx + 2u]; uint x67 = X2[xb1 + x_idx + 3u];
-            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
-            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
-            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
-            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
-            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-            tg1 += dot8_q4(wg, scg, big, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            tu1 += dot8_q4(wu, scu, biu, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        }
-        if (cnt > 2u) {
-            uint x01 = X2[xb2 + x_idx];      uint x23 = X2[xb2 + x_idx + 1u];
-            uint x45 = X2[xb2 + x_idx + 2u]; uint x67 = X2[xb2 + x_idx + 3u];
-            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
-            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
-            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
-            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
-            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-            tg2 += dot8_q4(wg, scg, big, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            tu2 += dot8_q4(wu, scu, biu, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-        }
-        if (cnt > 3u) {
-            uint x01 = X2[xb3 + x_idx];      uint x23 = X2[xb3 + x_idx + 1u];
-            uint x45 = X2[xb3 + x_idx + 2u]; uint x67 = X2[xb3 + x_idx + 3u];
-            float a0 = uintBitsToFloat((x01 & 0xffffu) << 16u); float a1 = uintBitsToFloat(x01 & 0xffff0000u);
-            float a2 = uintBitsToFloat((x23 & 0xffffu) << 16u); float a3 = uintBitsToFloat(x23 & 0xffff0000u);
-            float a4 = uintBitsToFloat((x45 & 0xffffu) << 16u); float a5 = uintBitsToFloat(x45 & 0xffff0000u);
-            float a6 = uintBitsToFloat((x67 & 0xffffu) << 16u); float a7 = uintBitsToFloat(x67 & 0xffff0000u);
-            float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-            tg3 += dot8_q4(wg, scg, big, asum, a0, a1, a2, a3, a4, a5, a6, a7);
-            tu3 += dot8_q4(wu, scu, biu, asum, a0, a1, a2, a3, a4, a5, a6, a7);
+    } else {
+        for (uint g2 = 0u; g2 < G2; ++g2) {
+            uint x_idx = (g2 << 4u) + lane;
+            uint w_off = w_row + x_idx;
+            uint gi = g_row + (g2 << 1u) + half_g;
+            uint wg = WG8[w_off]; float scg = bf(SG[gi]), big = bf(BG[gi]);
+            uint wu = WU8[w_off]; float scu = bf(SU[gi]), biu = bf(BU[gi]);
+            vec4 wgl = vec4(float(wg & 15u), float((wg >> 4u) & 15u), float((wg >> 8u) & 15u), float((wg >> 12u) & 15u));
+            vec4 wgh = vec4(float((wg >> 16u) & 15u), float((wg >> 20u) & 15u), float((wg >> 24u) & 15u), float(wg >> 28u));
+            vec4 wul = vec4(float(wu & 15u), float((wu >> 4u) & 15u), float((wu >> 8u) & 15u), float((wu >> 12u) & 15u));
+            vec4 wuh = vec4(float((wu >> 16u) & 15u), float((wu >> 20u) & 15u), float((wu >> 24u) & 15u), float(wu >> 28u));
+
+            SH_GUA_TOK(xb0, tg0, tu0)
+            if (cnt > 1u) { SH_GUA_TOK(xb1, tg1, tu1) }
+            if (cnt > 2u) { SH_GUA_TOK(xb2, tg2, tu2) }
         }
     }
 
