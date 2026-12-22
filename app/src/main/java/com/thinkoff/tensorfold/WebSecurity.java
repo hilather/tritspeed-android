@@ -740,7 +740,11 @@ final class WebSecurity {
             int n = o.optInt("n", 0);
             String url = o.optString("url", "");
             if (n <= 0 || validatePublicHttpsUrl(url) != null) return null;
-            return new Source(n, o.optString("title", ""), o.optString("host", hostOf(url)), url, o.optBoolean("fetched", false));
+            String host = o.optString("host", "").trim();
+            if (host.isEmpty()) host = hostOf(url);
+            String title = o.optString("title", "").trim();
+            if (title.isEmpty()) title = host;
+            return new Source(n, title, host, url, o.optBoolean("fetched", false));
         }
     }
 

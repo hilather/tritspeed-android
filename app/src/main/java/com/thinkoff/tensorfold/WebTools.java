@@ -49,6 +49,8 @@ final class WebTools {
     static final String PREF_SEARXNG_URL = "web_searxng_url";
     static final String PREF_WIKI_LANG = "web_wiki_lang";
     static final String PREF_MAX_CHARS = "web_max_chars";
+    static final String PREF_AUTO_FETCH_TOP = "web_auto_fetch_top";
+    static final String PREF_WIFI_ONLY = "web_wifi_only";
 
     static final String PROVIDER_DDG = "duckduckgo";
     static final String PROVIDER_WIKI = "wikipedia";
@@ -64,6 +66,9 @@ final class WebTools {
     static final int MAX_REDIRECTS = 5;
     static final int MAX_SEARCH_RESULTS = 5;
     static final int MAX_SNIPPET_CHARS = 200;
+    static final int AUTO_FETCH_TOP_COUNT = 2;
+    static final int AUTO_FETCH_MAX_ATTEMPTS = 3;
+    static final boolean DEFAULT_AUTO_FETCH_TOP = false;
 
     private static volatile HttpURLConnection activeConn;
     private static volatile boolean cancelled;
@@ -103,6 +108,14 @@ final class WebTools {
         return clampMaxChars(EngineSetup.prefs(c).getInt(PREF_MAX_CHARS, DEFAULT_MAX_CHARS));
     }
 
+    static boolean autoFetchTop(Context c) {
+        return EngineSetup.prefs(c).getBoolean(PREF_AUTO_FETCH_TOP, DEFAULT_AUTO_FETCH_TOP);
+    }
+
+    static boolean wifiOnly(Context c) {
+        return EngineSetup.prefs(c).getBoolean(PREF_WIFI_ONLY, false);
+    }
+
     static int clampMaxChars(int n) {
         return Math.max(MIN_MAX_CHARS, Math.min(MAX_MAX_CHARS, n));
     }
@@ -126,6 +139,68 @@ final class WebTools {
         Network n = cm.getActiveNetwork();
         NetworkCapabilities caps = n == null ? null : cm.getNetworkCapabilities(n);
         return caps != null && caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET);
+    }
+
+    /**
+     * Pure-Java Wi-Fi / Ethernet check that never mistakes a VPN over mobile data for Wi-Fi
+     * (even when the VPN service marks its TUN interface NOT_METERED without declaring underlying transports).
+     */
+    static boolean isWifiOrEthernetTransports(boolean activeWifi, boolean activeEthernet,
+                                              boolean activeCellular, boolean activeVpn,
+                                              boolean anyNonVpnWifiOrEthernet) {
+        if (activeCellular) return false;
+        if (activeWifi || activeEthernet) return true;
+        return activeVpn && anyNonVpnWifiOrEthernet;
+    }
+
+    static boolean isOnWifiOrEthernet(Context c) {
+        ConnectivityManager cm = (ConnectivityManager) c.getSystemService(Context.CONNECTIVITY_SERVICE);
+        if (cm == null) return false;
+        Network n = cm.getActiveNetwork();
+        NetworkCapabilities caps = n == null ? null : cm.getNetworkCapabilities(n);
+        if (caps == null) return false;
+        boolean activeWifi = caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI);
+        boolean activeEth = caps.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET);
+        boolean activeCell = caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR);
+        boolean activeVpn = caps.hasTransport(NetworkCapabilities.TRANSPORT_VPN);
+        boolean anyNonVpnWifiOrEth = false;
+        if (activeVpn && !activeWifi && !activeEth && !activeCell) {
+            Network[] all = cm.getAllNetworks();
+            if (all != null) {
+                for (Network net : all) {
+                    NetworkCapabilities nc = cm.getNetworkCapabilities(net);
+                    if (nc == null || nc.hasTransport(NetworkCapabilities.TRANSPORT_VPN)) continue;
+                    if (!nc.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)) continue;
+                    if (nc.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)
+                            || nc.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)) {
+                        anyNonVpnWifiOrEth = true;
+                        break;
+                    }
+                }
+            }
+        }
+        return isWifiOrEthernetTransports(activeWifi, activeEth, activeCell, activeVpn, anyNonVpnWifiOrEth);
+    }
+
+    /**
+     * Pure-Java decision for whether web lookups can run on the current network.
+     * Returns null when allowed, or a short one-line user note when unavailable.
+     */
+    static String offlineDecision(boolean webEnabled, boolean hasInternet, boolean wifiOnly, boolean onWifi) {
+        if (!webEnabled) return null;
+        if (!hasInternet) return "No internet connection — answering without web lookups.";
+        if (wifiOnly && !onWifi) return "Web lookups are limited to Wi-Fi — answering without web lookups.";
+        return null;
+    }
+
+    /** Returns null when web lookups are ready to run, or a one-line status note when offline / Wi-Fi-blocked. */
+    static String availabilityNote(Context c) {
+        return offlineDecision(enabled(c), hasInternet(c), wifiOnly(c), isOnWifiOrEthernet(c));
+    }
+
+    /** True when web lookups are both enabled in Settings and permitted on the current connection. */
+    static boolean canUseWebNow(Context c) {
+        return enabled(c) && availabilityNote(c) == null;
     }
 
     /** Returns an optional status note when on a metered network or Battery Saver, else null. */
@@ -157,10 +232,17 @@ final class WebTools {
     // ---------- Tool entry points (MUST be called off the UI thread) ----------
 
     static AgentTools.Result runSearch(Context c, String query, WebSecurity.TurnGuard guard, StatusSink status) {
-        String q = query == null ? "" : query.trim();
+        String q = query == null ? "" : query.replaceAll("\\s+", " ").trim();
         if (q.isEmpty()) return AgentTools.Result.refused("the search query is empty");
         if (q.length() > 300) q = q.substring(0, 300).trim();
-        if (!hasInternet(c)) return AgentTools.Result.refused("no internet connection");
+        String offline = availabilityNote(c);
+        if (offline != null) {
+            List<AgentTools.Step> st = java.util.Collections.singletonList(
+                    new AgentTools.Step("Offline · web lookup skipped", offline));
+            return new AgentTools.Result(
+                    "No internet access for web lookups (" + offline + "). Answer from your own knowledge and note that you could not check the web.",
+                    "📡 " + offline, true, st);
+        }
 
         String cond = networkConditionNote(c);
         String prov = provider(c);
@@ -199,38 +281,176 @@ final class WebTools {
         guard.markTainted();
         if (hits == null) {
             String msg = "Search is unavailable right now" + (failureNote != null && !failureNote.isEmpty() ? " (" + failureNote + ")" : "");
-            return new AgentTools.Result(msg, "🔎 Search unavailable: " + q, true);
+            List<AgentTools.Step> st = java.util.Collections.singletonList(
+                    new AgentTools.Step("Search unavailable: " + q, msg));
+            return new AgentTools.Result(msg, "🔎 Search unavailable: " + q, true, st);
         }
         if (hits.isEmpty()) {
-            return new AgentTools.Result("No search results found for: " + q, "🔎 Searched: " + q + " (0 results)", true);
+            List<AgentTools.Step> st = java.util.Collections.singletonList(
+                    new AgentTools.Step("Searched: " + q + " · 0 results", "No results returned by " + usedProvider + "."));
+            return new AgentTools.Result("No search results found for: " + q, "🔎 Searched: " + q + " · 0 results", true, st);
         }
 
+        int maxTotalChars = maxFetchChars(c);
+        java.util.Map<String, WebSecurity.StrippedPage> autoFetched = new java.util.LinkedHashMap<>();
+        if (autoFetchTop(c)) {
+            int attempts = 0;
+            java.util.Set<String> triedNormUrls = new java.util.HashSet<>();
+            for (SearchHit hit : hits) {
+                if (cancelled || autoFetched.size() >= AUTO_FETCH_TOP_COUNT || attempts >= AUTO_FETCH_MAX_ATTEMPTS) break;
+                String norm = WebSecurity.normalizeUrl(hit.url);
+                if (norm == null || WebSecurity.validatePublicHttpsUrl(norm) != null || !triedNormUrls.add(norm)) {
+                    continue;
+                }
+                attempts++;
+                String host = WebSecurity.hostOf(norm);
+                if (status != null) {
+                    status.update("🌐 Reading " + host + " (" + (autoFetched.size() + 1) + "/" + AUTO_FETCH_TOP_COUNT + ")…");
+                }
+                try {
+                    // Fetch up to maxTotalChars so if only 1 of 2 pages succeeds it gets the full budget;
+                    // formatSearchResult divides the total budget cleanly across all fetched pages.
+                    WebSecurity.StrippedPage page = fetchPageContent(norm, maxTotalChars);
+                    if (page != null && page.text != null && !page.text.trim().isEmpty()) {
+                        autoFetched.put(norm, page);
+                    }
+                } catch (Exception ignored) {
+                    // Best-effort auto-fetch: skip inaccessible or captive pages and continue to the next result.
+                }
+            }
+            if (cancelled) return AgentTools.Result.refused("search stopped");
+        }
+
+        return formatSearchResult(q, usedProvider, hits, autoFetched, maxTotalChars, guard);
+    }
+
+    /**
+     * Pure-Java formatter for {@code web_search} results with optional auto-fetched page excerpts folded into
+     * the same turn, trimmed to {@code maxTotalChars}, plus structured collapsible {@link AgentTools.Step} records.
+     */
+    static AgentTools.Result formatSearchResult(String rawQuery, String usedProvider, List<SearchHit> hits,
+                                                java.util.Map<String, WebSecurity.StrippedPage> autoFetched,
+                                                int maxTotalChars, WebSecurity.TurnGuard guard) {
+        String q = rawQuery == null ? "" : rawQuery.replaceAll("\\s+", " ").trim();
+        int totalPageBudget = clampMaxChars(maxTotalChars);
         StringBuilder modelBody = new StringBuilder();
         modelBody.append("Search results for \"").append(WebSecurity.sanitizeUntrustedText(q))
                 .append("\" via ").append(usedProvider).append(":\n");
-        StringBuilder shown = new StringBuilder();
-        shown.append("🔎 Searched: ").append(q).append(" (").append(hits.size()).append(hits.size() == 1 ? " result)" : " results)");
+
+        StringBuilder searchDetail = new StringBuilder();
+        List<AgentTools.Step> steps = new ArrayList<>();
+        List<WebSecurity.Source> keptSources = new ArrayList<>();
+        List<String> keptNormUrls = new ArrayList<>();
+        java.util.Set<String> seenNormUrls = new java.util.HashSet<>();
 
         int kept = 0;
         for (SearchHit hit : hits) {
             if (kept >= MAX_SEARCH_RESULTS) break;
             WebSecurity.Source src = guard.registerSearchResult(hit.url, hit.title);
-            if (src == null) continue; // skip any non-HTTPS or private/local URL
+            if (src == null || !seenNormUrls.add(src.url)) continue; // skip unsafe or duplicate normalized URLs
             String snip = WebSecurity.sanitizeUntrustedText(hit.snippet).replace('\n', ' ').trim();
             if (snip.length() > MAX_SNIPPET_CHARS) snip = snip.substring(0, MAX_SNIPPET_CHARS).trim() + "…";
             modelBody.append("\n[").append(src.number).append("] ").append(src.title).append(" — ").append(src.host)
                     .append("\nURL: ").append(src.url);
             if (!snip.isEmpty()) modelBody.append("\nSnippet: ").append(snip);
             modelBody.append('\n');
+
+            if (searchDetail.length() > 0) searchDetail.append("\n\n");
+            searchDetail.append("[").append(src.number).append("] ").append(src.title).append(" — ").append(src.host);
+            if (!snip.isEmpty()) searchDetail.append('\n').append(snip);
+
+            keptSources.add(src);
+            keptNormUrls.add(src.url);
             kept++;
         }
 
         if (kept == 0) {
+            steps.add(new AgentTools.Step("Searched: " + q + " · 0 results", "No safe public search results found."));
             return new AgentTools.Result("No safe public search results found for: " + q,
-                    "🔎 Searched: " + q + " (0 safe results)", true);
+                    "🔎 Searched: " + q + " · 0 safe results", true, steps);
         }
+
+        steps.add(new AgentTools.Step(
+                "Searched: " + q + " · " + kept + (kept == 1 ? " result" : " results"),
+                searchDetail.toString()));
+
+        StringBuilder shown = new StringBuilder();
+        shown.append("🔎 Searched: ").append(q).append(" · ").append(kept).append(kept == 1 ? " result" : " results");
+
+        if (autoFetched != null && !autoFetched.isEmpty()) {
+            int matchingPages = 0;
+            for (String normUrl : keptNormUrls) {
+                WebSecurity.StrippedPage p = autoFetched.get(normUrl);
+                if (p != null && p.text != null && !p.text.trim().isEmpty()) matchingPages++;
+            }
+            if (matchingPages > 0) {
+                int remainingBudget = totalPageBudget;
+                int pagesLeft = matchingPages;
+                modelBody.append("\nFetched page excerpts:\n");
+                for (int i = 0; i < keptSources.size(); i++) {
+                    String normUrl = keptNormUrls.get(i);
+                    WebSecurity.StrippedPage page = autoFetched.get(normUrl);
+                    if (page == null || page.text == null || page.text.trim().isEmpty()) continue;
+                    int share = Math.max(100, remainingBudget / Math.max(1, pagesLeft));
+                    String text = WebSecurity.sanitizeUntrustedText(page.text).trim();
+                    boolean wasCut = page.cut;
+                    if (text.endsWith("\n[cut]")) {
+                        text = text.substring(0, text.length() - 6).trim();
+                        wasCut = true;
+                    } else if (text.endsWith("[cut]")) {
+                        text = text.substring(0, text.length() - 5).trim();
+                        wasCut = true;
+                    }
+                    final String cutSuffix = "\n[cut]";
+                    if (text.length() > share - (wasCut ? cutSuffix.length() : 0)) {
+                        int bodyCap = Math.max(32, share - cutSuffix.length());
+                        text = text.substring(0, Math.min(text.length(), bodyCap)).trim() + cutSuffix;
+                    } else if (wasCut) {
+                        text = text + cutSuffix;
+                    }
+                    remainingBudget = Math.max(0, remainingBudget - text.length());
+                    pagesLeft--;
+
+                    WebSecurity.Source src = guard.registerFetchedPage(normUrl,
+                            (page.title != null && !page.title.isEmpty()) ? page.title : keptSources.get(i).title);
+                    int num = src != null ? src.number : keptSources.get(i).number;
+                    String title = src != null ? src.title : keptSources.get(i).title;
+                    String host = src != null ? src.host : keptSources.get(i).host;
+
+                    modelBody.append("\n--- [").append(num).append("] ").append(title).append(" — ").append(host)
+                            .append(" ---\n").append(text).append('\n');
+                    steps.add(new AgentTools.Step("Read: " + host,
+                            "[" + num + "] " + title + " — " + host + "\n\n" + text));
+                    shown.append("\n🌐 Read: ").append(host);
+                }
+            }
+        }
+
         String wrapped = WebSecurity.wrapUntrusted(usedProvider, "", modelBody.toString());
-        return new AgentTools.Result(wrapped, shown.toString(), true);
+        return new AgentTools.Result(wrapped, shown.toString(), true, steps);
+    }
+
+    /** Fetches and strips a single public HTTPS page, returning null if it is a captive portal or login wall. */
+    private static WebSecurity.StrippedPage fetchPageContent(String normUrl, int maxChars) throws IOException {
+        WebSecurity.StrippedPage page = tryFetchWikipediaExtract(normUrl, maxChars);
+        if (page != null) return page;
+        FetchResponse resp = fetchPublicHttps(normUrl, true);
+        String ct = resp.contentType.toLowerCase(Locale.ROOT);
+        if (!isAllowedTextContentType(ct)) {
+            throw new IOException("unsupported content type: " + (ct.isEmpty() ? "unknown" : ct));
+        }
+        String bodyStr = new String(resp.bytes, StandardCharsets.UTF_8);
+        String host = WebSecurity.hostOf(normUrl);
+        if (ct.contains("html") || ct.contains("xhtml")) {
+            page = WebSecurity.stripHtml(bodyStr, maxChars);
+            if (WebSecurity.isCaptiveOrLoginPage(bodyStr, page.text)) {
+                return null;
+            }
+            return page;
+        }
+        boolean cut = bodyStr.length() > maxChars;
+        String text = cut ? bodyStr.substring(0, maxChars).trim() + "\n[cut]" : bodyStr.trim();
+        return new WebSecurity.StrippedPage(host, text, cut);
     }
 
     static AgentTools.Result runFetch(Context c, String rawUrl, WebSecurity.TurnGuard guard, StatusSink status) {
@@ -239,7 +459,14 @@ final class WebTools {
         if (!guard.isUrlAllowedForFetch(rawUrl)) {
             return AgentTools.Result.refused("URL was not in this turn's search results or your message");
         }
-        if (!hasInternet(c)) return AgentTools.Result.refused("no internet connection");
+        String offline = availabilityNote(c);
+        if (offline != null) {
+            List<AgentTools.Step> st = java.util.Collections.singletonList(
+                    new AgentTools.Step("Offline · page read skipped", offline));
+            return new AgentTools.Result(
+                    "No internet access to read web pages (" + offline + "). Answer from what you know and note that the page could not be opened.",
+                    "📡 " + offline, true, st);
+        }
 
         String normUrl = WebSecurity.normalizeUrl(rawUrl);
         String host = WebSecurity.hostOf(normUrl);
@@ -251,26 +478,12 @@ final class WebTools {
 
         guard.markTainted();
         try {
-            // Special clean path for Wikipedia article URLs via prop=extracts
-            WebSecurity.StrippedPage page = tryFetchWikipediaExtract(normUrl, maxChars);
+            WebSecurity.StrippedPage page = fetchPageContent(normUrl, maxChars);
             if (page == null) {
-                FetchResponse resp = fetchPublicHttps(normUrl, true);
-                String ct = resp.contentType.toLowerCase(Locale.ROOT);
-                if (!isAllowedTextContentType(ct)) {
-                    return AgentTools.Result.refused("unsupported content type: " + (ct.isEmpty() ? "unknown" : ct));
-                }
-                String bodyStr = new String(resp.bytes, StandardCharsets.UTF_8);
-                if (ct.contains("html") || ct.contains("xhtml")) {
-                    page = WebSecurity.stripHtml(bodyStr, maxChars);
-                    if (WebSecurity.isCaptiveOrLoginPage(bodyStr, page.text)) {
-                        return new AgentTools.Result("Page unavailable (login wall, captive portal, or empty page).",
-                                "🌐 Unavailable: " + host, true);
-                    }
-                } else {
-                    boolean cut = bodyStr.length() > maxChars;
-                    String text = cut ? bodyStr.substring(0, maxChars).trim() + "\n[cut]" : bodyStr.trim();
-                    page = new WebSecurity.StrippedPage(host, text, cut);
-                }
+                List<AgentTools.Step> st = java.util.Collections.singletonList(
+                        new AgentTools.Step("Unavailable: " + host, "Login wall, captive portal, or empty page."));
+                return new AgentTools.Result("Page unavailable (login wall, captive portal, or empty page).",
+                        "🌐 Unavailable: " + host, true, st);
             }
 
             WebSecurity.Source src = guard.registerFetchedPage(normUrl, page.title);
@@ -278,14 +491,19 @@ final class WebTools {
                     ? "[" + src.number + "] " + src.title + " — " + src.host
                     : (page.title.isEmpty() ? host : page.title + " — " + host);
             String wrapped = WebSecurity.wrapUntrusted(host, label, page.text);
+            String stepDetail = label + "\n\n" + WebSecurity.sanitizeUntrustedText(page.text).trim();
+            List<AgentTools.Step> st = java.util.Collections.singletonList(
+                    new AgentTools.Step("Read: " + host, stepDetail));
             return new AgentTools.Result(wrapped,
-                    "🌐 Read: " + host + " (" + page.text.length() + " chars)", true);
+                    "🌐 Read: " + host + " (" + page.text.length() + " chars)", true, st);
         } catch (SecurityException se) {
             return AgentTools.Result.refused(se.getMessage());
         } catch (Exception e) {
             if (cancelled) return AgentTools.Result.refused("fetch stopped");
+            List<AgentTools.Step> st = java.util.Collections.singletonList(
+                    new AgentTools.Step("Read failed: " + host, e.getMessage() != null ? e.getMessage() : "network error"));
             return new AgentTools.Result("Could not read page from " + host + ": " + e.getMessage(),
-                    "🌐 Read failed: " + host, true);
+                    "🌐 Read failed: " + host, true, st);
         }
     }
 

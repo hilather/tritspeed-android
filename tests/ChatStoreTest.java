@@ -42,6 +42,58 @@ public final class ChatStoreTest {
         ChatStore.delete(dir, id2);
         check(ChatStore.current(dir) == null, "deleted chat still current");
         check(ChatStore.list(dir).size() == 1, "delete");
+
+        // Sources and collapsible lookup steps survive save/reload per assistant bubble.
+        String id3 = String.valueOf(System.currentTimeMillis() + 50);
+        WebSecurity.TurnGuard g = new WebSecurity.TurnGuard();
+        g.startTurn("When does the Galaxy S26 ship?");
+        g.registerSearchResult("https://news.samsung.com/global/s26", "Samsung S26 Announcement");
+        g.registerFetchedPage("https://news.samsung.com/global/s26", "Samsung S26 Announcement");
+        g.registerSearchResult("https://www.gsmarena.com/samsung_s26.php", "GSMArena S26");
+        java.util.List<WebSecurity.Source> srcs = g.finalSources("Ships in March [1] per [2].");
+        java.util.List<AgentTools.Step> steps = java.util.Arrays.asList(
+                new AgentTools.Step("Searched: S26 release date · 2 results", "[1] Samsung S26 — news.samsung.com"),
+                new AgentTools.Step("Read: news.samsung.com", "Official launch details."));
+        JSONArray bWithWeb = new JSONArray()
+                .put(new JSONObject().put("role", "user").put("text", "When does the Galaxy S26 ship?"))
+                .put(new JSONObject().put("role", "assistant").put("text", "Ships in March [1] per [2].")
+                        .put("sources", WebSecurity.TurnGuard.sourcesToJson(srcs))
+                        .put("steps", AgentTools.Step.listToJson(steps)));
+        ChatStore.save(dir, id3, new JSONArray(), bWithWeb, false, null, "off");
+        JSONObject loadedWeb = ChatStore.load(dir, id3);
+        check(loadedWeb != null, "web chat reload");
+        JSONObject assistantBubble = loadedWeb.getJSONArray("bubbles").getJSONObject(1);
+        java.util.List<WebSecurity.Source> restoredSrcs = ChatStore.bubbleSources(assistantBubble);
+        check(restoredSrcs.size() == 2, "restored sources count: " + restoredSrcs.size());
+        check(restoredSrcs.get(0).number == 1 && restoredSrcs.get(0).fetched
+                && "https://news.samsung.com/global/s26".equals(restoredSrcs.get(0).url), "source 1 intact");
+        check(restoredSrcs.get(1).number == 2 && !restoredSrcs.get(1).fetched
+                && "https://www.gsmarena.com/samsung_s26.php".equals(restoredSrcs.get(1).url), "source 2 intact");
+        java.util.List<AgentTools.Step> restoredSteps = ChatStore.bubbleSteps(assistantBubble);
+        check(restoredSteps.size() == 2, "restored steps count: " + restoredSteps.size());
+        check(restoredSteps.get(0).summary.contains("Searched: S26 release date"), "step 0 summary");
+        check(restoredSteps.get(0).detail.contains("news.samsung.com"), "step 0 detail");
+        check("Read: news.samsung.com".equals(restoredSteps.get(1).summary), "step 1 summary");
+
+        // Legacy bubbles without sources/steps return empty lists; unsafe/malformed entries are filtered out.
+        JSONObject legacyBubble = new JSONObject().put("role", "assistant").put("text", "plain");
+        check(ChatStore.bubbleSources(legacyBubble).isEmpty(), "legacy bubble sources empty");
+        check(ChatStore.bubbleSteps(legacyBubble).isEmpty(), "legacy bubble steps empty");
+        JSONArray dirtySources = new JSONArray()
+                .put(new JSONObject().put("n", 1).put("url", "javascript:alert(1)").put("title", "bad"))
+                .put(new JSONObject().put("n", 2).put("url", "http://127.0.0.1/").put("title", "local"))
+                .put(new JSONObject().put("n", 3).put("url", "https://example.org/ok").put("title", "").put("host", ""));
+        JSONArray dirtySteps = new JSONArray()
+                .put(new JSONObject().put("summary", "   ").put("detail", "empty"))
+                .put(new JSONObject().put("summary", "Read: example.org").put("detail", "safe excerpt"));
+        JSONObject dirtyBubble = new JSONObject().put("role", "assistant").put("text", "x")
+                .put("sources", dirtySources).put("steps", dirtySteps);
+        java.util.List<WebSecurity.Source> cleanSrcs = ChatStore.bubbleSources(dirtyBubble);
+        check(cleanSrcs.size() == 1 && "example.org".equals(cleanSrcs.get(0).host)
+                && "example.org".equals(cleanSrcs.get(0).title), "only safe source survives with host/title fallback");
+        java.util.List<AgentTools.Step> cleanSteps = ChatStore.bubbleSteps(dirtyBubble);
+        check(cleanSteps.size() == 1 && "Read: example.org".equals(cleanSteps.get(0).summary), "only valid step survives");
+
         System.out.println("ChatStoreTest ok");
     }
 }

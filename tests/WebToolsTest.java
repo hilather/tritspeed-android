@@ -39,6 +39,9 @@ public final class WebToolsTest {
         testSourceListAndPersistence();
         testPromptInjectionAndLeakFixtures();
         testContextTrimAndDynamicBudget();
+        testAutoFetchFoldingAndSteps();
+        testOfflineAndWifiOnlyDecisions();
+        testPrefixStabilityAcrossPreparations();
         System.out.println("WebToolsTest ok");
     }
 
@@ -427,6 +430,133 @@ public final class WebToolsTest {
         int bLarge = EngineSetup.promptBudget(512, 12000);
         check(bDefault == EngineSetup.promptBudget(512) && bDefault == 1728, "default budget: " + bDefault);
         check(bLarge > bDefault && bLarge <= 4096 - 512 - 64, "large budget: " + bLarge);
+    }
+
+    // 9. Auto-fetch top-2 folding, budget trimming, and structured lookup steps
+    private static void testAutoFetchFoldingAndSteps() {
+        WebSecurity.TurnGuard g = new WebSecurity.TurnGuard();
+        g.startTurn("S26 release date");
+        List<WebTools.SearchHit> hits = Arrays.asList(
+                new WebTools.SearchHit("Samsung S26 Launch", "https://news.samsung.com/s26", "Announced in early 2026."),
+                new WebTools.SearchHit("GSMArena Review", "https://www.gsmarena.com/s26.php", "Hands-on specs and price."),
+                new WebTools.SearchHit("TechBlog Summary", "https://techblog.example/s26", "Third result snippet.")
+        );
+        Map<String, WebSecurity.StrippedPage> fetched = new LinkedHashMap<>();
+        fetched.put(WebSecurity.normalizeUrl("https://news.samsung.com/s26"),
+                new WebSecurity.StrippedPage("Samsung S26 Launch", repeat('A', 3000), false));
+        fetched.put(WebSecurity.normalizeUrl("https://www.gsmarena.com/s26.php"),
+                new WebSecurity.StrippedPage("GSMArena Review", "Specs: Snapdragon SM8850.\n" + repeat('B', 3000), false));
+
+        AgentTools.Result res = WebTools.formatSearchResult("S26 release date", "DuckDuckGo", hits, fetched, 1200, g);
+        check(res.answer, "auto-fetch search must trigger model answer");
+        check(res.steps.size() == 3, "expected 1 search step + 2 read steps, got " + res.steps.size());
+        check(res.steps.get(0).summary.equals("Searched: S26 release date · 3 results"),
+                "step 0 summary: " + res.steps.get(0).summary);
+        check(res.steps.get(0).detail.contains("Announced in early 2026"), "step 0 snippets missing");
+        check(res.steps.get(1).summary.equals("Read: news.samsung.com"), "step 1: " + res.steps.get(1).summary);
+        check(res.steps.get(2).summary.equals("Read: www.gsmarena.com"), "step 2: " + res.steps.get(2).summary);
+        check(res.forModel.contains("Fetched page excerpts:"), "folded excerpts missing");
+        check(res.forModel.contains("[cut]"), "budget trim marker missing");
+        // Verify both auto-fetched pages are marked fetched=true in TurnGuard so finalSources includes them even without [n]
+        List<WebSecurity.Source> srcs = g.finalSources("The S26 launched in early 2026.");
+        check(srcs.size() == 2 && srcs.get(0).fetched && srcs.get(1).fetched,
+                "auto-fetched pages must be marked fetched in TurnGuard: " + srcs.size());
+        // Step JSON round-trip
+        List<AgentTools.Step> roundTripped = AgentTools.Step.listFromJson(AgentTools.Step.listToJson(res.steps));
+        check(roundTripped.size() == 3 && roundTripped.get(2).summary.equals("Read: www.gsmarena.com"),
+                "step JSON round-trip failed");
+
+        // Regression test: pre-cut page with invisible chars must never produce double/sliced [cut] marker,
+        // duplicate fragment URLs must be deduplicated, and single fetched page gets the full budget.
+        WebSecurity.TurnGuard g2 = new WebSecurity.TurnGuard();
+        g2.startTurn("budget test");
+        List<WebTools.SearchHit> dupHits = Arrays.asList(
+                new WebTools.SearchHit("Doc A", "https://docs.example.org/a#sec1", "First"),
+                new WebTools.SearchHit("Doc A dup", "https://docs.example.org/a#sec2", "Dup fragment")
+        );
+        Map<String, WebSecurity.StrippedPage> preCut = new LinkedHashMap<>();
+        preCut.put(WebSecurity.normalizeUrl("https://docs.example.org/a"),
+                new WebSecurity.StrippedPage("Doc A", repeat('Z', 900) + "\u200B\n[cut]", true));
+        AgentTools.Result res2 = WebTools.formatSearchResult("multi\nline  query", "DuckDuckGo", dupHits, preCut, 1000, g2);
+        check(res2.steps.size() == 2, "duplicate URL must not emit duplicate Read step: " + res2.steps.size());
+        check("Searched: multi line query · 1 result".equals(res2.steps.get(0).summary),
+                "newline in query must be normalized: " + res2.steps.get(0).summary);
+        String readDetail = res2.steps.get(1).detail;
+        check(readDetail.endsWith("\n[cut]"), "single clean [cut] expected: " + readDetail.substring(Math.max(0, readDetail.length() - 25)));
+        check(!readDetail.contains("[c\n[cut]") && readDetail.indexOf("[cut]") == readDetail.lastIndexOf("[cut]"),
+                "double or sliced [cut] marker detected");
+        check(readDetail.length() > 850, "single fetched page should use full budget (~900 chars), got " + readDetail.length());
+    }
+
+    // 10. Offline & Wi-Fi-only pre-flight decisions (including VPN over cellular vs VPN over Wi-Fi)
+    private static void testOfflineAndWifiOnlyDecisions() {
+        check(!WebTools.DEFAULT_AUTO_FETCH_TOP, "auto-fetch top 2 must default to false");
+        check(WebTools.offlineDecision(false, false, false, false) == null, "disabled web tools needs no offline note");
+        check(WebTools.offlineDecision(true, true, false, false) == null, "online cellular ok when wifiOnly=false");
+        check(WebTools.offlineDecision(true, true, true, true) == null, "online wifi ok when wifiOnly=true");
+        String noNet = WebTools.offlineDecision(true, false, false, false);
+        check(noNet != null && noNet.toLowerCase().contains("no internet"), "offline note: " + noNet);
+        String wifiBlocked = WebTools.offlineDecision(true, true, true, false);
+        check(wifiBlocked != null && wifiBlocked.toLowerCase().contains("wi-fi"), "wifi-only note: " + wifiBlocked);
+
+        // Transport matrix: VPN over mobile data must NEVER count as Wi-Fi!
+        check(WebTools.isWifiOrEthernetTransports(true, false, false, false, false), "plain Wi-Fi");
+        check(WebTools.isWifiOrEthernetTransports(false, true, false, false, false), "plain Ethernet");
+        check(!WebTools.isWifiOrEthernetTransports(false, false, true, false, false), "plain cellular");
+        check(WebTools.isWifiOrEthernetTransports(true, false, false, true, false), "VPN declaring Wi-Fi underlying");
+        check(WebTools.isWifiOrEthernetTransports(false, false, false, true, true), "VPN without underlying, Wi-Fi active");
+        check(!WebTools.isWifiOrEthernetTransports(false, false, true, true, false), "VPN declaring cellular underlying");
+        check(!WebTools.isWifiOrEthernetTransports(false, false, false, true, false), "VPN over cellular without underlying");
+        check(!WebTools.isWifiOrEthernetTransports(true, false, true, true, true), "cellular present alongside Wi-Fi/VPN");
+    }
+
+    // 11. Exact KV prefix stability: message 0 stays identical across repeated preparations & online/offline notes
+    private static void testPrefixStabilityAcrossPreparations() throws Exception {
+        String sysWithTime = "System prompt. " + AgentTools.systemBlock(new java.util.Date(1700000000000L), true);
+        JSONArray history = new JSONArray()
+                .put(new JSONObject().put("role", "system").put("content", sysWithTime))
+                .put(new JSONObject().put("role", "user").put("content", "First question"))
+                .put(new JSONObject().put("role", "assistant").put("content", "First answer"))
+                .put(new JSONObject().put("role", "user").put("content", "Second question"));
+
+        // Preparation 1 and Preparation 2 of the same chat must produce the exact same prefix!
+        JSONArray prep1 = ThinkParser.stripThinkingFromHistory(history);
+        String n1 = ChatContext.webStatusNoteForHistory(prep1, true, true, true, null);
+        check(n1 == null, "online chat with online sys prompt needs no note");
+        prep1 = ChatContext.appendAppNoteToLastUser(prep1, n1);
+
+        JSONArray prep2 = ThinkParser.stripThinkingFromHistory(history);
+        String n2 = ChatContext.webStatusNoteForHistory(prep2, true, true, true, null);
+        prep2 = ChatContext.appendAppNoteToLastUser(prep2, n2);
+
+        check(prep1.toString().equals(prep2.toString()), "two preparations must be byte-for-byte identical");
+        check(prep1.getJSONObject(0).getString("content").equals(sysWithTime), "message 0 unchanged");
+
+        // Going offline mid-chat must NOT touch message 0 or prior turns; only newest user turn gets [App] note
+        String offNote = ChatContext.webStatusNoteForHistory(history, true, true, false,
+                "No internet connection — answering without web lookups.");
+        JSONArray savedOffHistory = ChatContext.appendAppNoteToLastUser(history, offNote);
+        check(savedOffHistory.getJSONObject(0).toString().equals(prep1.getJSONObject(0).toString()),
+                "offline note must keep message 0 byte-identical for KV prefix reuse");
+        check(savedOffHistory.getJSONObject(1).toString().equals(prep1.getJSONObject(1).toString()),
+                "prior user turn unchanged");
+        check(savedOffHistory.getJSONObject(2).toString().equals(prep1.getJSONObject(2).toString()),
+                "prior assistant turn unchanged");
+        check(savedOffHistory.getJSONObject(3).getString("content").contains("[App] No internet connection"),
+                "newest user turn gets [App] note");
+        // Idempotent when called twice with same note
+        check(ChatContext.appendAppNoteToLastUser(savedOffHistory, offNote).toString().equals(savedOffHistory.toString()),
+                "appendAppNoteToLastUser must be idempotent");
+        // Saving the [App] note in history keeps the exact KV prefix intact on the next turn (even when back online)
+        JSONArray nextTurnHistory = new JSONArray(savedOffHistory.toString())
+                .put(new JSONObject().put("role", "assistant").put("content", "Answered offline."))
+                .put(new JSONObject().put("role", "user").put("content", "Third question"));
+        JSONArray prepTurn1 = ThinkParser.stripThinkingFromHistory(savedOffHistory);
+        JSONArray prepTurn2 = ThinkParser.stripThinkingFromHistory(nextTurnHistory);
+        for (int i = 0; i < prepTurn1.length(); i++) {
+            check(prepTurn2.getJSONObject(i).toString().equals(prepTurn1.getJSONObject(i).toString()),
+                    "saved [App] note preserves exact KV prefix at index " + i);
+        }
     }
 
     private static String repeat(char ch, int n) {

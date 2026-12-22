@@ -99,6 +99,83 @@ final class ChatContext {
         return content.substring(0, keep) + suffix;
     }
 
+    /**
+     * Appends a short {@code [App]} note onto the newest {@code role="user"} message in a shallow copy of
+     * {@code messages}, keeping message 0 (the system prompt) and all prior turns byte-for-byte intact so
+     * the engine's exact-prefix KV cache reuse never misses across minutes or tool follow-ups.
+     */
+    static JSONArray appendAppNoteToLastUser(JSONArray messages, String appNote) {
+        if (messages == null || messages.length() == 0 || appNote == null || appNote.trim().isEmpty()) {
+            return messages;
+        }
+        int lastUserIdx = -1;
+        for (int i = messages.length() - 1; i >= 0; i--) {
+            JSONObject m = messages.optJSONObject(i);
+            if (m != null && "user".equals(m.optString("role"))) {
+                lastUserIdx = i;
+                break;
+            }
+        }
+        if (lastUserIdx < 0) return messages;
+        String suffix = "\n\n[App] " + appNote.trim();
+        try {
+            JSONObject orig = messages.getJSONObject(lastUserIdx);
+            JSONObject copy = new JSONObject(orig.toString());
+            Object content = copy.opt("content");
+            if (content instanceof String) {
+                String s = (String) content;
+                if (s.endsWith(suffix)) return messages;
+                copy.put("content", s + suffix);
+            } else if (content instanceof JSONArray) {
+                JSONArray parts = (JSONArray) content;
+                boolean appended = false;
+                for (int i = parts.length() - 1; i >= 0; i--) {
+                    JSONObject p = parts.optJSONObject(i);
+                    if (p != null && "text".equals(p.optString("type"))) {
+                        String t = p.optString("text", "");
+                        if (t.endsWith(suffix)) return messages;
+                        p.put("text", t + suffix);
+                        appended = true;
+                        break;
+                    }
+                }
+                if (!appended) {
+                    parts.put(new JSONObject().put("type", "text").put("text", suffix.trim()));
+                }
+            } else {
+                return messages;
+            }
+            JSONArray out = new JSONArray();
+            for (int i = 0; i < messages.length(); i++) {
+                out.put(i == lastUserIdx ? copy : messages.get(i));
+            }
+            return out;
+        } catch (org.json.JSONException e) {
+            return messages;
+        }
+    }
+
+    /**
+     * Computes a deterministic web-availability note for the newest user turn without ever rewriting
+     * message 0 (system prompt). Returns null when live availability already matches message 0.
+     */
+    static String webStatusNoteForHistory(JSONArray messages, boolean toolsOn, boolean webPrefOn,
+                                          boolean webCanRunNow, String availabilityNote) {
+        if (!toolsOn || !webPrefOn || messages == null || messages.length() == 0) return null;
+        JSONObject sys0 = messages.optJSONObject(0);
+        boolean sysMentionsWeb = sys0 != null && "system".equals(sys0.optString("role"))
+                && sys0.optString("content", "").contains("web_search");
+        if (!webCanRunNow) {
+            return availabilityNote != null && !availabilityNote.trim().isEmpty()
+                    ? availabilityNote.trim()
+                    : "Web lookups are unavailable right now; answer offline from what you know.";
+        }
+        if (!sysMentionsWeb) {
+            return "Web lookups are available now; you may use web_search and fetch_page when current facts are needed.";
+        }
+        return null;
+    }
+
     /** The chat itself when it fits; otherwise a copy with the oldest turns left out (never the last one). */
     static JSONArray fit(JSONArray history, int budget) {
         int total = 0;

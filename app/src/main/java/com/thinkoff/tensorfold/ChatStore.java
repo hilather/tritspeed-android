@@ -73,6 +73,18 @@ final class ChatStore {
         return "Chat";
     }
 
+    /** Verified sources saved on an assistant bubble (empty if none). */
+    static List<WebSecurity.Source> bubbleSources(JSONObject bubble) {
+        if (bubble == null) return Collections.emptyList();
+        return WebSecurity.TurnGuard.sourcesFromJson(bubble.optJSONArray("sources"));
+    }
+
+    /** Collapsible lookup steps saved on an assistant bubble (empty if none). */
+    static List<AgentTools.Step> bubbleSteps(JSONObject bubble) {
+        if (bubble == null) return Collections.emptyList();
+        return AgentTools.Step.listFromJson(bubble.optJSONArray("steps"));
+    }
+
     static void save(File dir, String id, JSONArray history, JSONArray bubbles, boolean canvas, String canvasHtml) {
         save(dir, id, history, bubbles, canvas, canvasHtml, null);
     }
