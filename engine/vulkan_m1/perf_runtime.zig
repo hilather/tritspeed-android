@@ -348,6 +348,33 @@ pub fn decodeTsSinfo(info: u32) TsSinfoDecoded {
     return .{ .words = words, .buf_id = buf_id, .planes = planes };
 }
 
+/// True when every present one-plane and two-plane expert in a ternary pack fits into the allocated cache pools.
+pub fn packFitsCache(n_one: u32, n_two: u32, slots: u32, slots_p2: u32, aux_two: bool) bool {
+    if (n_one == 0 and n_two == 0) return false;
+    if (slots_p2 == slots) {
+        return @as(u64, n_one) + @as(u64, n_two) <= @as(u64, slots);
+    }
+    const aux_slots = slots - slots_p2;
+    if (aux_two) {
+        return n_one <= slots_p2 and n_two <= aux_slots;
+    }
+    return n_two <= slots_p2 and n_one <= aux_slots;
+}
+
+test "packFitsCache distinguishes full-fit packs from evicting packs" {
+    // Sinkguard at 5,000 MB (mostly-one-plane: 7,450 one-plane in main, 53 two-plane in aux)
+    try std.testing.expect(packFitsCache(7450, 53, 7503, 7450, true));
+    // Sinkguard at 2,500 MB (only 3,600 main slots)
+    try std.testing.expect(!packFitsCache(7450, 53, 3653, 3600, true));
+    // All-one-plane pack (single pool)
+    try std.testing.expect(packFitsCache(7503, 0, 7503, 7503, false));
+    try std.testing.expect(!packFitsCache(7503, 0, 7502, 7502, false));
+    // Twinplane at 5,000 MB (mixed: 8,397 two-plane, 2,099 one-plane; ~3,300 p2 + 800 p1)
+    try std.testing.expect(!packFitsCache(2099, 8397, 4100, 3300, false));
+    // Empty pack
+    try std.testing.expect(!packFitsCache(0, 0, 100, 100, false));
+}
+
 test "mostly-one-plane packs get slots for every expert when they fit" {
     try std.testing.expect(mostlyOnePlane(7450, 53));
     try std.testing.expect(!mostlyOnePlane(7503, 0));

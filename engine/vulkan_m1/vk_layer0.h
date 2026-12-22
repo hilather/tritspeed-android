@@ -82,7 +82,19 @@ enum {
     VK_PIPE_TS_SC_PROJ_MB = 76,
     VK_PIPE_TS_GATE_UP_MB_SC = 77,
     VK_PIPE_TS_DOWN_MB_SC = 78,
-    VK_PIPE_COUNT = 79
+    VK_PIPE_HC_DOWN_INJ_Q4_M2 = 79,
+    VK_PIPE_GDN_FUSED_M2 = 80,
+    VK_PIPE_QSA_FUSED_M2 = 81,
+    VK_PIPE_MOE_COMBINE_WB_NORM_M2 = 82,
+    VK_PIPE_Q4_GEMV_WB_NORM_M2 = 83,
+    VK_PIPE_ROUTER_FUSED_M2 = 84,
+    VK_PIPE_TS_GATE_UP_ROT_SH_M2 = 85,
+    VK_PIPE_TS_DOWN_ROT_SH_M2 = 86,
+    VK_PIPE_ARGMAX_M2 = 87,
+    VK_PIPE_TS_SC_PROJ_ROT_M2 = 88,
+    VK_PIPE_TS_GATE_UP_SC_ROT_SH_M2 = 89,
+    VK_PIPE_TS_DOWN_SC_ROT_SH_M2 = 90,
+    VK_PIPE_COUNT = 91
 };
 
 typedef struct TfVkSpv {
@@ -129,6 +141,7 @@ int tf_vk_l0_submit_static_wait(void *ctx, uint32_t slot);
 void tf_vk_l0_ts_reset(void *ctx, uint32_t count);
 void tf_vk_l0_ts(void *ctx, uint32_t idx);
 int tf_vk_l0_ts_read(void *ctx, uint32_t count, double *out_ms);
+void tf_vk_l0_get_counts(void *ctx, uint64_t *out_dispatches, uint64_t *out_barriers);
 int tf_vk_thermal_status(void);
 void tf_vk_install_sigusr1_noop(void);
 uint32_t tf_vk_sigusr1_count(void);

@@ -709,6 +709,25 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     var stream_dec = think_template.StreamDecoder.init(tokenizer, thinking_enabled);
     defer stream_dec.deinit(a);
     var pacer: perf.Pacer = .{};
+    // CPU-cached staging buffer for TF_VK_LOGITS_SHA: avoids 248k uncached 32-bit reads per step from GPU WC memory.
+    const sha_stage: []u8 = if (do_sha) try a.alloc(u8, eng.VOCAB * 2) else &.{};
+    defer if (do_sha) a.free(sha_stage);
+    const shaUpdateLogits = struct {
+        fn run(h: *std.crypto.hash.sha2.Sha256, stage: []u8, src_u16: []const u16) void {
+            const src = std.mem.sliceAsBytes(src_u16);
+            @memcpy(stage, src);
+            h.update(stage);
+        }
+    }.run;
+    engine_mod.VkQwen4Engine.resetStepBetweenTimer();
+    const counts0 = eng.getDispatchCounts();
+    const bt_on = engine_mod.VkQwen4Engine.isStepTimingOn();
+    var bt_steps: u64 = 0;
+    var bt_dec_ns: u64 = 0;
+    var bt_cb_ns: u64 = 0;
+    var bt_sha_ns: u64 = 0;
+    var bt_mtp_ns: u64 = 0;
+    var bt_stats_ns: u64 = 0;
 
     var t_first: u64 = 0;
     var t_last: u64 = 0;
@@ -907,7 +926,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 const logits_all = eng.b_logits.asU16();
                 if (do_sha) {
                     for (0..k) |ti| {
-                        sha.update(std.mem.sliceAsBytes(logits_all[ti * eng.VOCAB .. (ti + 1) * eng.VOCAB]));
+                        shaUpdateLogits(&sha, sha_stage, logits_all[ti * eng.VOCAB .. (ti + 1) * eng.VOCAB]);
                     }
                 }
 
@@ -1033,15 +1052,21 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             };
 
             try generated.append(a, next_tok);
+            const t_d0 = if (bt_on) nowNs() else 0;
             const text0 = try stream_dec.decode(a, generated.items);
+            const t_d1 = if (bt_on) nowNs() else 0;
+            if (bt_on) bt_dec_ns += t_d1 - t_d0;
             callback(ctx, text0.ptr, text0.len);
             t_last = nowNs();
+            if (bt_on) bt_cb_ns += t_last - t_d1;
             if (t_first == 0) t_first = t_last;
             if (n_tok_ns < tok_ns.len) {
                 tok_ns[n_tok_ns] = t_last;
                 n_tok_ns += 1;
             }
+            const t_ps0 = if (bt_on) nowNs() else 0;
             publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
+            if (bt_on) bt_stats_ns += nowNs() - t_ps0;
             if (generated.items.len >= max_tokens) break;
             if (eng.pos + 2 >= eng.MAX_CTX) break;
 
@@ -1050,26 +1075,40 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 try eng.stepPair(next_tok, draft_tok, null, true)
             else
                 try eng.stepPair(next_tok, next_tok, false, true);
+            if (bt_on) bt_steps += 1;
 
             const logits_all = eng.b_logits.asU16();
-            if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
+            if (do_sha) {
+                const t_sh0 = if (bt_on) nowNs() else 0;
+                shaUpdateLogits(&sha, sha_stage, logits_all[0..eng.VOCAB]);
+                if (bt_on) bt_sha_ns += nowNs() - t_sh0;
+            }
 
             if (pr.accepted) {
                 // draft_tok == pr.id0 (already verified non-EOS and within max_tokens!)
                 try generated.append(a, pr.id0);
+                const t_d2 = if (bt_on) nowNs() else 0;
                 const text1 = try stream_dec.decode(a, generated.items);
+                const t_d3 = if (bt_on) nowNs() else 0;
+                if (bt_on) bt_dec_ns += t_d3 - t_d2;
                 callback(ctx, text1.ptr, text1.len);
                 t_last = nowNs();
+                if (bt_on) bt_cb_ns += t_last - t_d3;
                 if (n_tok_ns < tok_ns.len) {
                     tok_ns[n_tok_ns] = t_last;
                     n_tok_ns += 1;
                 }
-                if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[eng.VOCAB .. 2 * eng.VOCAB]));
+                if (do_sha) {
+                    const t_sh1 = if (bt_on) nowNs() else 0;
+                    shaUpdateLogits(&sha, sha_stage, logits_all[eng.VOCAB .. 2 * eng.VOCAB]);
+                    if (bt_on) bt_sha_ns += nowNs() - t_sh1;
+                }
                 if (chain_probe and has_d2) {
                     chain_d2_tot += 1;
                     if (chain_d2 == pr.id1) chain_d2_hit += 1;
                 }
                 next_tok = pr.id1;
+                const t_m0 = if (bt_on) nowNs() else 0;
                 if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
                     draft_tok = try eng.mtpAbsorbAndDraft(pr.id0, next_tok);
                     has_draft = true;
@@ -1085,13 +1124,17 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     has_draft = false;
                     has_d2 = false;
                 }
+                if (bt_on) bt_mtp_ns += nowNs() - t_m0;
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
                     pacer.paceAfterEmit(2, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
                 }
                 t_last = nowNs();
+                const t_ps1 = if (bt_on) nowNs() else 0;
                 publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
+                if (bt_on) bt_stats_ns += nowNs() - t_ps1;
             } else {
                 next_tok = pr.id0;
+                const t_m0 = if (bt_on) nowNs() else 0;
                 if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
                     draft_tok = try eng.mtpDraft(0, next_tok);
                     has_draft = true;
@@ -1106,11 +1149,14 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     has_draft = false;
                     has_d2 = false;
                 }
+                if (bt_on) bt_mtp_ns += nowNs() - t_m0;
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
                     pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
                 }
                 t_last = nowNs();
+                const t_ps1 = if (bt_on) nowNs() else 0;
                 publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
+                if (bt_on) bt_stats_ns += nowNs() - t_ps1;
             }
         }
         if (chain_probe) {
@@ -1137,7 +1183,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
             if (stopped.load(.acquire)) break;
             next_tok = try eng.step(next_tok, true);
-            if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+            if (do_sha) shaUpdateLogits(&sha, sha_stage, eng.b_logits.asU16()[0..eng.VOCAB]);
         }
     }
     if (generated.items.len > 0 or prefill_toks > 0) {
@@ -1176,8 +1222,26 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             i, think_ms, first_answer_ms, prefill_ms, acc_think, acc_think + rej_think, t_acc - acc_think, (t_acc + t_rej) - (acc_think + rej_think),
         });
     } else std.debug.print("VK_THINK_SPLIT think_tokens=none generated={d}\n", .{gen_n});
-    std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
-        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
+    const counts1 = eng.getDispatchCounts();
+    const dec_disps = counts1.dispatches -| counts0.dispatches;
+    const dec_bars = counts1.barriers -| counts0.barriers;
+    const disp_per_tok: f64 = if (gen_n > 0) @as(f64, @floatFromInt(dec_disps)) / @as(f64, @floatFromInt(gen_n)) else 0.0;
+    const bar_per_tok: f64 = if (gen_n > 0) @as(f64, @floatFromInt(dec_bars)) / @as(f64, @floatFromInt(gen_n)) else 0.0;
+    if (bt_on and bt_steps > 0) {
+        const s_f: f64 = @floatFromInt(bt_steps);
+        std.debug.print("VK_BETWEEN_STEP steps={d} per_step_ms decode={d:.2} callback={d:.2} sha={d:.2} mtp={d:.2} stats={d:.2} total_disps={d} total_bars={d}\n", .{
+            bt_steps,
+            @as(f64, @floatFromInt(bt_dec_ns)) / 1e6 / s_f,
+            @as(f64, @floatFromInt(bt_cb_ns)) / 1e6 / s_f,
+            @as(f64, @floatFromInt(bt_sha_ns)) / 1e6 / s_f,
+            @as(f64, @floatFromInt(bt_mtp_ns)) / 1e6 / s_f,
+            @as(f64, @floatFromInt(bt_stats_ns)) / 1e6 / s_f,
+            dec_disps,
+            dec_bars,
+        });
+    }
+    std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} disp_per_tok={d:.1} bar_per_tok={d:.1} logits_sha={x}\n", .{
+        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, disp_per_tok, bar_per_tok, digest[0..8],
     });
     eng.printCacheAuditSummary();
 }

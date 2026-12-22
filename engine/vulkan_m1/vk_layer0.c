@@ -124,6 +124,8 @@ typedef struct {
     uint32_t n_disp;        /* dispatches recorded into cmd since the last begin */
     uint32_t last_pipe;     /* cached bound compute pipeline id (UINT32_MAX = none) */
     int auto_flush_failed;  /* an automatic mid-buffer flush failed: the next submit reports it */
+    uint64_t total_dispatches;
+    uint64_t total_barriers;
 } VkCtx;
 
 /* Very long command buffers lose the device on Adreno (VK_ERROR_DEVICE_LOST). When one buffer reaches
@@ -278,7 +280,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     CHECK(vkCreateDevice(c->phys, &dci, NULL, &c->device));
     vkGetDeviceQueue(c->device, c->family, 0, &c->queue);
 
-    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MAX_SETS * 8 };
+    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MAX_SETS * 20 };
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = MAX_SETS,
@@ -350,7 +352,8 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     c->pipe_count = pipe_count;
     VkResult pipe_prep_err = VK_SUCCESS;
     for (uint32_t i = 0; i < pipe_count; ++i) {
-        VkDescriptorSetLayoutBinding b[16];
+        if (pipes[i].binding_count > 24) { pipe_prep_err = VK_ERROR_FEATURE_NOT_PRESENT; break; }
+        VkDescriptorSetLayoutBinding b[24];
         for (uint32_t j = 0; j < pipes[i].binding_count; ++j) {
             b[j] = (VkDescriptorSetLayoutBinding){
                 .binding = j,
@@ -599,10 +602,11 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
     vkGetBufferMemoryRequirements(c->device, b.buffer, &mr);
     uint32_t idx = UINT32_MAX;
     const VkMemoryPropertyFlags want = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    /* Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (unified Adreno RAM). */
+    /* Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT (unified Adreno RAM), skipping tiny discrete GPU BARs (< SLAB_BYTES). */
     for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
         if ((mr.memoryTypeBits & (1u << i)) &&
-            ((c->mem_props.memoryTypes[i].propertyFlags & (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) {
+            ((c->mem_props.memoryTypes[i].propertyFlags & (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) == (want | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) &&
+            c->mem_props.memoryHeaps[c->mem_props.memoryTypes[i].heapIndex].size >= SLAB_BYTES) {
             idx = i; break;
         }
     }
@@ -668,7 +672,7 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
 int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,
                                  const uint64_t *offsets, const uint64_t *ranges, uint32_t count) {
     VkCtx *c = (VkCtx *)opaque;
-    if (!c || pipe_id >= c->pipe_count || c->set_count >= MAX_SETS || count != c->pipes[pipe_id].bindings) return -1;
+    if (!c || pipe_id >= c->pipe_count || c->set_count >= MAX_SETS || count != c->pipes[pipe_id].bindings || count > 24) return -1;
     VkDescriptorSetAllocateInfo dsai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = c->desc_pool,
@@ -677,8 +681,8 @@ int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *
     };
     VkDescriptorSet ds = VK_NULL_HANDLE;
     if (vkAllocateDescriptorSets(c->device, &dsai, &ds) != VK_SUCCESS) return -1;
-    VkDescriptorBufferInfo infos[16];
-    VkWriteDescriptorSet writes[16];
+    VkDescriptorBufferInfo infos[24];
+    VkWriteDescriptorSet writes[24];
     for (uint32_t i = 0; i < count; ++i) {
         int32_t bid = buf_ids[i];
         if (bid < 0 || (uint32_t)bid >= c->buf_count) return -1;
@@ -721,10 +725,11 @@ int tf_vk_l0_begin(void *opaque) {
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
     };
     vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+                         VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, NULL, 0, NULL);
     return 0;
 }
 
@@ -782,10 +787,11 @@ int tf_vk_l0_rec_begin(void *opaque, uint32_t slot) {
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
     };
     vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+                         VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         0, 1, &mb, 0, NULL, 0, NULL);
     return 0;
 }
 
@@ -852,6 +858,7 @@ void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
         vkCmdPushConstants(c->cur_cmd, c->pipes[pipe_id].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_bytes, pc);
     }
     vkCmdDispatch(c->cur_cmd, gx, gy, gz);
+    c->total_dispatches++;
 }
 
 void tf_vk_l0_barrier(void *opaque) {
@@ -864,6 +871,7 @@ void tf_vk_l0_barrier(void *opaque) {
     };
     vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb, 0, NULL, 0, NULL);
+    c->total_barriers++;
 }
 
 void tf_vk_l0_barrier_ind(void *opaque) {
@@ -877,6 +885,7 @@ void tf_vk_l0_barrier_ind(void *opaque) {
     vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb, 0, NULL, 0, NULL);
+    c->total_barriers++;
 }
 
 void tf_vk_l0_dispatch_ind_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
@@ -894,6 +903,7 @@ void tf_vk_l0_dispatch_ind_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
         vkCmdPushConstants(c->cur_cmd, c->pipes[pipe_id].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_bytes, pc);
     }
     vkCmdDispatchIndirect(c->cur_cmd, c->bufs[ind_buf_id].buffer, (VkDeviceSize)ind_off);
+    c->total_dispatches++;
 }
 
 void tf_vk_l0_dispatch_ind(void *opaque, uint32_t pipe_id, int32_t set_id,
@@ -1003,6 +1013,12 @@ int tf_vk_l0_ts_read(void *opaque, uint32_t count, double *out_ms) {
         out_ms[i] = (double)(vals[i] - vals[0]) * (double)c->ts_period / 1e6;
     }
     return 0;
+}
+
+void tf_vk_l0_get_counts(void *opaque, uint64_t *out_dispatches, uint64_t *out_barriers) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (out_dispatches) *out_dispatches = c ? c->total_dispatches : 0;
+    if (out_barriers) *out_barriers = c ? c->total_barriers : 0;
 }
 
 int tf_vk_thermal_status(void) {

@@ -1,0 +1,199 @@
+#version 450
+#include "common.glsl"
+
+// Fused M=2 inline H128 rotation + per-expert packed sidecar projection (mode 0 = gate/up BF16, mode 1 = down FP32).
+// Eliminates separate ts_rot_bf16 / ts_rot dispatch & barrier and b_ts_xr / b_ts_hr DRAM round-trips on sidecar layers!
+// 100% bit-identical to ts_rot_bf16 + moe_sc_proj_m2(mode=0) and ts_rot + moe_sc_proj_m2(mode=1).
+// Dispatch:
+//   mode == 0: (max_gu_rank / 32, n_uniq, 1), local_size_x = 64 (k == 2048, rot_in == 128)
+//   mode == 1: (max_dn_rank / 2,  n_uniq, 1), local_size_x = 64 (k == 512,  rot_mid == 128)
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };          // [2 * (k/8)] bf16 (mode 0: b_mixed)
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
+layout(set = 0, binding = 3) readonly buffer WBuf2 { uint W2[]; };
+layout(set = 0, binding = 4) readonly buffer WBuf3 { uint W3[]; };
+layout(set = 0, binding = 5) readonly buffer UnionBuf { uvec4 UNION[]; };
+layout(set = 0, binding = 6) readonly buffer SInfoBuf { uint SINFO[]; };
+layout(set = 0, binding = 7) readonly buffer ScInfoBuf { uvec2 SCINFO[]; };
+layout(set = 0, binding = 8) readonly buffer SignBuf { int8_t SIGNS[]; };   // [128]
+layout(set = 0, binding = 9) readonly buffer HBuf { vec4 H4[]; };           // [2 * topk * (k/4)] f32 (mode 1: b_ts_h)
+layout(set = 0, binding = 10) writeonly buffer ZBuf { float Z[]; };
+
+layout(push_constant) uniform PC {
+    uint u_base;       // starting index in UNION[] (0 for direct, slot*16 for chained)
+    uint topk;
+    uint k;            // mode 0: d_model (2048); mode 1: d_ff (512)
+    uint other_dim;    // mode 0: d_ff (512);     mode 1: d_model (2048)
+    uint mode;         // 0 = gate/up, 1 = down
+    float inv_sqrt_128;
+} pc;
+
+#define TS_LOAD_W(BUF, IDX) ((BUF == 0u) ? W0[IDX] : (BUF == 1u) ? W1[IDX] : (BUF == 2u) ? W2[IDX] : W3[IDX])
+
+shared vec4 sh_x0[128]; // mode 0: [0..31]=half0, [32..63]=half1; mode 1: all 4 blocks (512 f32 = 128 vec4)
+shared vec4 sh_x1[128];
+shared float sh_z0[32];
+shared float sh_z1[32];
+
+vec4 rot128_bf16(uint idx4, uint lane) {
+    uvec4 x8 = X8[idx4 >> 1u];
+    uvec2 p = ((idx4 & 1u) == 0u) ? x8.xy : x8.zw;
+    uint sbase = lane << 2u;
+    precise vec4 v = vec4(
+        uintBitsToFloat((p.x & 0xffffu) << 16u) * float(SIGNS[sbase + 0u]),
+        uintBitsToFloat(p.x & 0xffff0000u)      * float(SIGNS[sbase + 1u]),
+        uintBitsToFloat((p.y & 0xffffu) << 16u) * float(SIGNS[sbase + 2u]),
+        uintBitsToFloat(p.y & 0xffff0000u)      * float(SIGNS[sbase + 3u])
+    );
+    v = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = vec4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+    { float s = ((lane & 1u) == 0u) ? 1.0 : -1.0; v = fma(vec4(s), v, subgroupShuffleXor(v, 1u)); }
+    { float s = ((lane & 2u) == 0u) ? 1.0 : -1.0; v = fma(vec4(s), v, subgroupShuffleXor(v, 2u)); }
+    { float s = ((lane & 4u) == 0u) ? 1.0 : -1.0; v = fma(vec4(s), v, subgroupShuffleXor(v, 4u)); }
+    { float s = ((lane & 8u) == 0u) ? 1.0 : -1.0; v = fma(vec4(s), v, subgroupShuffleXor(v, 8u)); }
+    { float s = ((lane & 16u) == 0u) ? 1.0 : -1.0; v = fma(vec4(s), v, subgroupShuffleXor(v, 16u)); }
+    precise vec4 res = v * pc.inv_sqrt_128;
+    return res;
+}
+
+vec4 rot128_f32(uint idx4, uint lane) {
+    vec4 x = H4[idx4];
+    uint sbase = lane << 2u;
+    precise vec4 v = vec4(
+        x.x * float(SIGNS[sbase + 0u]),
+        x.y * float(SIGNS[sbase + 1u]),
+        x.z * float(SIGNS[sbase + 2u]),
+        x.w * float(SIGNS[sbase + 3u])
+    );
+    v = vec4(v.x + v.y, v.x - v.y, v.z + v.w, v.z - v.w);
+    v = vec4(v.x + v.z, v.y + v.w, v.x - v.z, v.y - v.w);
+    { float s = ((lane & 1u) == 0u) ? 1.0 : -1.0; v = fma(vec4(s), v, subgroupShuffleXor(v, 1u)); }
+    { float s = ((lane & 2u) == 0u) ? 1.0 : -1.0; v = fma(vec4(s), v, subgroupShuffleXor(v, 2u)); }
+    { float s = ((lane & 4u) == 0u) ? 1.0 : -1.0; v = fma(vec4(s), v, subgroupShuffleXor(v, 4u)); }
+    { float s = ((lane & 8u) == 0u) ? 1.0 : -1.0; v = fma(vec4(s), v, subgroupShuffleXor(v, 8u)); }
+    { float s = ((lane & 16u) == 0u) ? 1.0 : -1.0; v = fma(vec4(s), v, subgroupShuffleXor(v, 16u)); }
+    precise vec4 res = v * pc.inv_sqrt_128;
+    return res;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint u = gl_WorkGroupID.y;
+    uvec4 ent = UNION[pc.u_base + u];
+    bool has0 = ent.y != 0xffffffffu;
+    bool has1 = ent.z != 0xffffffffu;
+    if (!has0 && !has1) return;
+    bool two = has0 && has1;
+
+    uint info = SINFO[ent.x];
+    uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
+    uint sc_base = (info & 0x1fffffffu) + SCINFO[ent.x].x;
+    uint ranks = SCINFO[ent.x].y;
+    uint gu_rank = ranks & 0xffffu;
+    uint dn_rank = ranks >> 16u;
+    uint lane = t & 31u;
+    uint half_id = t >> 5u;
+
+    if (pc.mode == 0u) {
+        uint rw = gl_WorkGroupID.x;
+        uint gu_rw = gu_rank >> 5u;
+        if (gu_rank == 0u || rw >= gu_rw) return;
+
+        uint v_base = sc_base + 2u * pc.other_dim * gu_rw;
+        uint a_base = v_base + pc.k * gu_rw;
+        uint nb_half = pc.k >> 8u; // (k / 128) / 2 = 8 blocks per half
+        uint xb4 = pc.k >> 2u;
+        uint xa4 = has0 ? 0u : xb4;
+        uint sh_base = half_id << 5u; // 0 or 32
+
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        for (uint b = 0u; b < nb_half; ++b) {
+            uint blk = half_id * nb_half + b;
+            sh_x0[sh_base + lane] = rot128_bf16(xa4 + (blk << 5u) + lane, lane);
+            if (two) sh_x1[sh_base + lane] = rot128_bf16(xb4 + (blk << 5u) + lane, lane);
+            barrier();
+
+            for (uint j = 0u; j < 32u; ++j) {
+                uint k4 = (blk << 5u) + j;
+                vec4 x0 = sh_x0[sh_base + j];
+                vec4 x1 = two ? sh_x1[sh_base + j] : vec4(0.0);
+                uint vb = v_base + (k4 << 2u) * gu_rw + rw;
+                uint vw0 = TS_LOAD_W(buf_id, vb);
+                uint vw1 = TS_LOAD_W(buf_id, vb + gu_rw);
+                uint vw2 = TS_LOAD_W(buf_id, vb + 2u * gu_rw);
+                uint vw3 = TS_LOAD_W(buf_id, vb + 3u * gu_rw);
+                vec4 sv = vec4(
+                    fma(float((vw0 >> lane) & 1u), 2.0, -1.0),
+                    fma(float((vw1 >> lane) & 1u), 2.0, -1.0),
+                    fma(float((vw2 >> lane) & 1u), 2.0, -1.0),
+                    fma(float((vw3 >> lane) & 1u), 2.0, -1.0)
+                );
+                acc0 += dot(sv, x0);
+                if (two) acc1 += dot(sv, x1);
+            }
+            barrier();
+        }
+
+        if (half_id == 1u) {
+            sh_z0[lane] = acc0;
+            sh_z1[lane] = acc1;
+        }
+        barrier();
+        if (half_id == 0u) {
+            acc0 += sh_z0[lane];
+            if (two) acc1 += sh_z1[lane];
+            uint rk = (rw << 5u) + lane;
+            uint aw = TS_LOAD_W(buf_id, a_base + (rk >> 1u));
+            uint ah = ((rk & 1u) != 0u) ? (aw >> 16u) : (aw & 0xffffu);
+            float a_val = uintBitsToFloat(ah << 16u);
+            if (has0) Z[(u * 2u + 0u) * 128u + rk] = acc0 * a_val;
+            if (has1) Z[(u * 2u + 1u) * 128u + rk] = (two ? acc1 : acc0) * a_val;
+        }
+    } else {
+        // Uniform early exit so both half-warps participate in rotating all 4 blocks (k=512).
+        if (dn_rank == 0u || gl_WorkGroupID.x * 2u >= dn_rank) return;
+
+        uint r0 = ent.y;
+        uint r1 = pc.topk + ent.z;
+        uint xb4 = has1 ? ((r1 * pc.k) >> 2u) : 0u;
+        uint xa4 = has0 ? ((r0 * pc.k) >> 2u) : xb4;
+        uint nb_half = pc.k >> 8u; // (512 / 128) / 2 = 2 blocks per half
+        for (uint b = 0u; b < nb_half; ++b) {
+            uint blk = half_id * nb_half + b;
+            sh_x0[(blk << 5u) + lane] = rot128_f32(xa4 + (blk << 5u) + lane, lane);
+            if (two) sh_x1[(blk << 5u) + lane] = rot128_f32(xb4 + (blk << 5u) + lane, lane);
+        }
+        barrier();
+
+        uint r = gl_WorkGroupID.x * 2u + half_id;
+        if (r >= dn_rank) return;
+
+        uint gu_words = (gu_rank > 0u) ? (2u * pc.k * (gu_rank >> 5u) + pc.other_dim * (gu_rank >> 5u) + (gu_rank >> 1u)) : 0u;
+        uint b_words = pc.other_dim * (dn_rank >> 3u);
+        uint row_w = pc.k >> 3u;
+        uint da_row = sc_base + gu_words + b_words + r * row_w;
+        uint ad_base = sc_base + gu_words + b_words + dn_rank * row_w;
+
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        for (uint kw = lane; kw < row_w; kw += 32u) {
+            uint w = TS_LOAD_W(buf_id, da_row + kw);
+            vec4 a0 = vec4(float(w & 15u), float((w >> 4u) & 15u), float((w >> 8u) & 15u), float((w >> 12u) & 15u)) - vec4(8.0);
+            vec4 a1 = vec4(float((w >> 16u) & 15u), float((w >> 20u) & 15u), float((w >> 24u) & 15u), float((w >> 28u) & 15u)) - vec4(8.0);
+            uint xk = kw << 1u;
+            acc0 += dot(a0, sh_x0[xk]) + dot(a1, sh_x0[xk + 1u]);
+            if (two) acc1 += dot(a0, sh_x1[xk]) + dot(a1, sh_x1[xk + 1u]);
+        }
+
+        acc0 = xor_reduce32(acc0);
+        if (two) acc1 = xor_reduce32(acc1);
+        if (lane == 0u) {
+            float ad_val = uintBitsToFloat(TS_LOAD_W(buf_id, ad_base + r));
+            if (has0) Z[(u * 2u + 0u) * 32u + r] = acc0 * ad_val;
+            if (has1) Z[(u * 2u + 1u) * 32u + r] = (two ? acc1 : acc0) * ad_val;
+        }
+    }
+}
