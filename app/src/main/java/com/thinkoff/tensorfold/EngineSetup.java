@@ -430,6 +430,16 @@ final class EngineSetup {
         return null;
     }
 
+    /** Pre-packed 4-bit codes for the dense body (TF_VK_Q4_PREPACK), used only when present in the model folder. */
+    static final String Q4_PREPACK_FILE = "body_q4_prepack.safetensors";
+
+    static File q4PrepackFile(Context c) {
+        File dir = modelDir(c);
+        if (dir == null) return null;
+        File f = new File(dir, Q4_PREPACK_FILE);
+        return (f.isFile() && f.canRead() && f.length() > 0L) ? f : null;
+    }
+
     static File hereticExpertsPackFile(Context c) {
         return resolveHereticExpertsPack(modelDir(c), new File(HERETIC_EXPERTS_FALLBACK_PATH));
     }
@@ -639,6 +649,9 @@ final class EngineSetup {
                 Os.setenv("TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
                 Os.setenv("TF_VK_PREFILL_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
             }
+            File q4Prepack = q4PrepackFile(c);
+            if (q4Prepack != null) Os.setenv("TF_VK_Q4_PREPACK", q4Prepack.getAbsolutePath(), true);
+            else Os.unsetenv("TF_VK_Q4_PREPACK");
             Os.setenv("TF_VK_MTP", draft ? "1" : "0", true);
 
             if (effectiveTwoBit && packOn(c)) Os.setenv("TF_VK_Q2_PACK", "1", true);
