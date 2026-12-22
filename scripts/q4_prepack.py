@@ -53,7 +53,9 @@ def phone_quantize(w_bf16_u16):
     with np.errstate(divide="ignore"):
         inv = np.where(sc_f > 0, f32(1.0) / sc_f, f32(0)).astype(f32)
     t = ((v - mn_f[..., None]).astype(f32) * inv[..., None]).astype(f32)
-    q = np.sign(t) * np.floor(np.abs(t) + f32(0.5))  # @round: half away from zero
+    # @round: half away from zero. Add the 0.5 in f64: in f32, |t| + 0.5 rounds up for |t| just below x.5.
+    t = t.astype(np.float64)
+    q = np.sign(t) * np.floor(np.abs(t) + 0.5)
     q = np.clip(q, 0, 15).astype(np.uint8)
     return q.reshape(n, k), sc, mn
 
@@ -171,6 +173,14 @@ def cmd_selftest():
     v = bf16_to_f32(mn).repeat(64, 1) + q2.astype(f32) * bf16_to_f32(sc).repeat(64, 1)
     q3, sc3, mn3 = phone_quantize(f32_to_bf16(v))
     assert (q3 == q2).all() and (sc3 == sc).all() and (mn3 == mn).all()
+    # A product just below x.5 rounds down, as Zig's @round does on the f32 product: here min 0,
+    # max BF16 0x3C04 and value 0x398D give (v - min) * (1 / scale) = 0.49999997 in f32, code 0.
+    # Adding 0.5 in f32 rounds that up to code 1, which is the mistake this guards against.
+    g = np.zeros((1, 64), dtype=np.uint16)
+    g[0, 1] = 0x3C04
+    g[0, 2] = 0x398D
+    q5, _, _ = phone_quantize(g)
+    assert q5[0, 1] == 15 and q5[0, 2] == 0, q5[0, :3]
     print("selftest ok")
 
 
