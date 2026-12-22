@@ -23,9 +23,22 @@ mkdir -p "$VK_OUT_DIR"
 # The Zig sources embed shaders/spv/*.spv, so the compiled shaders stay beside the sources (ignored by Git).
 compile_shaders() {
   mkdir -p "$ROOT/vulkan_m1/shaders/spv"
+  glslc_idot="$GLSLC"
+  if ! printf '#version 450\n#extension GL_EXT_integer_dot_product : require\nlayout(local_size_x=1) in; void main(){}\n' \
+       | "$glslc_idot" --target-env=vulkan1.2 -fshader-stage=comp - -o /dev/null 2>/dev/null; then
+    sys_glslc=$(command -v glslc 2>/dev/null || true)
+    if [ -n "$sys_glslc" ] && printf '#version 450\n#extension GL_EXT_integer_dot_product : require\nlayout(local_size_x=1) in; void main(){}\n' \
+       | "$sys_glslc" --target-env=vulkan1.2 -fshader-stage=comp - -o /dev/null 2>/dev/null; then
+      glslc_idot="$sys_glslc"
+    fi
+  fi
   for f in "$ROOT/vulkan_m1/shaders"/*.comp; do
     base=$(basename "$f" .comp)
-    "$GLSLC" --target-env=vulkan1.2 -O "$f" -o "$ROOT/vulkan_m1/shaders/spv/$base.spv"
+    if grep -q 'GL_EXT_integer_dot_product' "$f"; then
+      "$glslc_idot" --target-env=vulkan1.2 -O "$f" -o "$ROOT/vulkan_m1/shaders/spv/$base.spv"
+    else
+      "$GLSLC" --target-env=vulkan1.2 -O "$f" -o "$ROOT/vulkan_m1/shaders/spv/$base.spv"
+    fi
   done
 }
 
