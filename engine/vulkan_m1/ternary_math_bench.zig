@@ -720,6 +720,8 @@ pub fn main() !void {
     const x_sum_host = try alloc.alloc(i32, MAX_M * (MAX_K / 128));
     defer alloc.free(x_sum_host);
 
+    var acc_fails: usize = 0;
+
     // =========================================================================
     // PART 1: PTQ Expert Benchmarks (1-plane & 2-plane: gate_up & down)
     // =========================================================================
@@ -887,7 +889,8 @@ pub fn main() !void {
                         _it: usize,
                         _max_rms: f64,
                         _name: []const u8,
-                    ) !struct { us: f64, err: ErrStats } {
+                        _acc_fails: *usize,
+                    ) !struct { us: f64, err: ErrStats, ok: bool } {
                         var sets: [32]i32 = undefined;
                         var ids: [8]i32 = undefined;
                         for (0.._w_ring.len) |ri| {
@@ -901,12 +904,19 @@ pub fn main() !void {
                         c.mb_l0_dispatch(_vk, _pipe, sets[0], &_pc, @sizeOf(PcExp), _gx, _gy, 1);
                         if (c.mb_l0_submit_wait(_vk) != 0) return error.VkSubmitFailed;
                         const err = checkErrF32(_y_buf.asF32(), _ref, _pc.m_tok * _pc.n);
-                        if (err.rms_rel > _max_rms) {
-                            std.debug.print("ACCURACY FAIL {s} M={} rms_rel={d:.6} > {d:.6}\n", .{ _name, _pc.m_tok, err.rms_rel, _max_rms });
-                            return error.AccuracyCheckFailed;
+                        if (!(err.rms_rel <= _max_rms)) {
+                            _acc_fails.* += 1;
+                            std.debug.print("ACCURACY FAIL {s} M={} max_rel={e:.2} rms_rel={e:.2} > {d:.4} (continuing)\n", .{ _name, _pc.m_tok, err.max_rel, err.rms_rel, _max_rms });
+                            return .{ .us = 0.0, .err = err, .ok = false };
                         }
                         const us = try benchDispatch(_vk, _pipe, sets[0.._w_ring.len], &_pc, @sizeOf(PcExp), _gx, _gy, _wu, _it);
-                        return .{ .us = us, .err = err };
+                        return .{ .us = us, .err = err, .ok = true };
+                    }
+                    fn fmtErr(buf: *[16]u8, v: f64) []const u8 {
+                        if (v >= 0.0 and v < 100.0) {
+                            return std.fmt.bufPrint(buf, "{d:8.5}", .{v}) catch "err";
+                        }
+                        return std.fmt.bufPrint(buf, "{e:8.1}", .{v}) catch "nan";
                     }
                     fn printRow(
                         shape_name: []const u8,
@@ -914,12 +924,23 @@ pub fn main() !void {
                         ring: usize,
                         arm_name: []const u8,
                         us: f64,
+                        ok: bool,
                         bytes_f: f64,
                         roof_gbs: f64,
                         base_us: f64,
                         pr45_us: f64,
                         err: ErrStats,
                     ) void {
+                        var b_max: [16]u8 = undefined;
+                        var b_rms: [16]u8 = undefined;
+                        const s_max = fmtErr(&b_max, err.max_rel);
+                        const s_rms = fmtErr(&b_rms, err.rms_rel);
+                        if (!ok) {
+                            std.debug.print("{s:<14} {d:>4} {d:>5} | {s:<14} | {s:>8} | {s:>7} | {s:>6} | {s:>7} | {s:>7} | {s:>8} | {s:>8}\n", .{
+                                shape_name, m, ring, arm_name, "ACCFAIL", "-", "-", "-", "-", s_max, s_rms,
+                            });
+                            return;
+                        }
                         const gbs = (bytes_f / (us * 1e-6)) / 1e9;
                         var b_roof: [16]u8 = undefined;
                         var b_base: [16]u8 = undefined;
@@ -927,21 +948,25 @@ pub fn main() !void {
                         const s_roof = if (roof_gbs > 0.0) (std.fmt.bufPrint(&b_roof, "{d:5.1}%", .{100.0 * gbs / roof_gbs}) catch "-") else "-";
                         const s_base = if (base_us > 0.0) (std.fmt.bufPrint(&b_base, "{d:6.2}x", .{base_us / us}) catch "-") else "-";
                         const s_pr45 = if (pr45_us > 0.0) (std.fmt.bufPrint(&b_pr45, "{d:6.2}x", .{pr45_us / us}) catch "-") else "-";
-                        std.debug.print("{s:<14} {d:>4} {d:>5} | {s:<14} | {d:8.1} | {d:7.2} | {s:>6} | {s:>7} | {s:>7} | {d:8.5} | {d:8.5}\n", .{
-                            shape_name, m, ring, arm_name, us, gbs, s_roof, s_base, s_pr45, err.max_rel, err.rms_rel,
+                        std.debug.print("{s:<14} {d:>4} {d:>5} | {s:<14} | {d:8.1} | {d:7.2} | {s:>6} | {s:>7} | {s:>7} | {s:>8} | {s:>8}\n", .{
+                            shape_name, m, ring, arm_name, us, gbs, s_roof, s_base, s_pr45, s_max, s_rms,
                         });
                     }
                 };
 
                 // 1. Base FP32
                 var base_us: f64 = 0.0;
+                var base_ok = false;
+                var base_ran = false;
                 var base_err: ErrStats = .{ .max_rel = 0.0, .rms_rel = 0.0 };
                 const base_pipe = if (m_tok <= 2) p_exp_m2 else p_exp_mb;
                 if (base_pipe >= 0) {
                     const base_gx: u32 = if (m_tok <= 2) (ec.n + 3) / 4 else (if (ec.mode == 0) (ec.n + 3) / 4 else (ec.n + 1) / 2);
                     const base_gy: u32 = if (m_tok <= 2) 1 else m_tok / 4;
-                    const base_res = try evalExp.run(vk, base_pipe, &[_]i32{ b_x_f32.id, 0, b_y_f32.id }, 1, w_ring[0..use_ring], pc, base_gx, base_gy, b_y_f32, ref_buf, wu, it, 1e-3, "exp_base");
-                    base_us = base_res.us;
+                    const base_res = try evalExp.run(vk, base_pipe, &[_]i32{ b_x_f32.id, 0, b_y_f32.id }, 1, w_ring[0..use_ring], pc, base_gx, base_gy, b_y_f32, ref_buf, wu, it, 1e-3, "exp_base", &acc_fails);
+                    base_ran = true;
+                    base_ok = base_res.ok;
+                    base_us = if (base_res.ok) base_res.us else 0.0;
                     base_err = base_res.err;
                 }
 
@@ -951,38 +976,38 @@ pub fn main() !void {
                 if (pr45_pipe >= 0) {
                     const pr45_gx: u32 = if (m_tok <= 4) (ec.n + 15) / 16 else (ec.n + 63) / 64;
                     const pr45_gy: u32 = if (m_tok <= 4) 1 else m_tok / 4;
-                    const r = try evalExp.run(vk, pr45_pipe, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, b_y_f32.id }, 2, w_ring[0..use_ring], pc, pr45_gx, pr45_gy, b_y_f32, ref_buf, wu, it, 5e-2, "pr45_idot");
-                    pr45_us = r.us;
-                    if (base_us > 0.0) evalExp.printRow(ec.name, m_tok, use_ring, "base_fp32", base_us, bytes_moved, roof, base_us, pr45_us, base_err);
-                    evalExp.printRow(ec.name, m_tok, use_ring, "pr45_idot", r.us, bytes_moved, roof, base_us, pr45_us, r.err);
-                } else if (base_us > 0.0) {
-                    evalExp.printRow(ec.name, m_tok, use_ring, "base_fp32", base_us, bytes_moved, roof, base_us, 0.0, base_err);
+                    const r = try evalExp.run(vk, pr45_pipe, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, b_y_f32.id }, 2, w_ring[0..use_ring], pc, pr45_gx, pr45_gy, b_y_f32, ref_buf, wu, it, 5e-2, "pr45_idot", &acc_fails);
+                    pr45_us = if (r.ok) r.us else 0.0;
+                    if (base_ran) evalExp.printRow(ec.name, m_tok, use_ring, "base_fp32", base_us, base_ok, bytes_moved, roof, base_us, pr45_us, base_err);
+                    evalExp.printRow(ec.name, m_tok, use_ring, "pr45_idot", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
+                } else if (base_ran) {
+                    evalExp.printRow(ec.name, m_tok, use_ring, "base_fp32", base_us, base_ok, bytes_moved, roof, base_us, 0.0, base_err);
                 }
 
-                // 3. Arm A (f16vec2 0x6400, exact format)
-                const arma_pipe: i32 = if (m_tok == 1) p_exp_arma[0] else if (m_tok == 2) p_exp_arma[1] else if (m_tok == 4) p_exp_arma[2] else p_exp_arma[3];
+                // 3. Arm A (f16vec2 0x6400, exact format; 4-lane 16c/WG, SLM X M_TILE=4 at M>=4)
+                const arma_pipe: i32 = if (m_tok == 1) p_exp_arma[0] else if (m_tok == 2) p_exp_arma[1] else p_exp_arma[2];
                 if (arma_pipe >= 0) {
                     const arma_gx: u32 = (ec.n + 15) / 16;
-                    const arma_gy: u32 = if (m_tok <= 4) 1 else m_tok / 8;
-                    const r = try evalExp.run(vk, arma_pipe, &[_]i32{ b_x_f16.id, 0, b_y_f32.id }, 1, w_ring[0..use_ring], pc, arma_gx, arma_gy, b_y_f32, ref_buf, wu, it, 1e-2, "armA_f16");
-                    evalExp.printRow(ec.name, m_tok, use_ring, "armA_f16", r.us, bytes_moved, roof, base_us, pr45_us, r.err);
+                    const arma_gy: u32 = if (m_tok <= 4) 1 else m_tok / 4;
+                    const r = try evalExp.run(vk, arma_pipe, &[_]i32{ b_x_f16.id, 0, b_y_f32.id }, 1, w_ring[0..use_ring], pc, arma_gx, arma_gy, b_y_f32, ref_buf, wu, it, 1e-2, "armA_f16", &acc_fails);
+                    evalExp.printRow(ec.name, m_tok, use_ring, "armA_f16", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
                 }
 
                 // 4. Arm B (mixed dotPacked4x8AccSatEXT + sum(x))
                 if (m_tok <= 4) {
                     const armb_pipe: i32 = if (m_tok == 1) p_exp_armb[0] else if (m_tok == 2) p_exp_armb[1] else p_exp_armb[2];
                     if (armb_pipe >= 0) {
-                        const r = try evalExp.run(vk, armb_pipe, &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, b_y_f32.id }, 3, w_ring[0..use_ring], pc, (ec.n + 15) / 16, 1, b_y_f32, ref_buf, wu, it, 5e-2, "armB_idot");
-                        evalExp.printRow(ec.name, m_tok, use_ring, "armB_idot", r.us, bytes_moved, roof, base_us, pr45_us, r.err);
+                        const r = try evalExp.run(vk, armb_pipe, &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, b_y_f32.id }, 3, w_ring[0..use_ring], pc, (ec.n + 15) / 16, 1, b_y_f32, ref_buf, wu, it, 5e-2, "armB_idot", &acc_fails);
+                        evalExp.printRow(ec.name, m_tok, use_ring, "armB_idot", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
                     }
                 } else {
                     if (p_exp_armb[3] >= 0) {
-                        const r = try evalExp.run(vk, p_exp_armb[3], &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, b_y_f32.id }, 3, w_ring[0..use_ring], pc, (ec.n + 63) / 64, m_tok / 4, b_y_f32, ref_buf, wu, it, 5e-2, "armB_slm4");
-                        evalExp.printRow(ec.name, m_tok, use_ring, "armB_slm4", r.us, bytes_moved, roof, base_us, pr45_us, r.err);
+                        const r = try evalExp.run(vk, p_exp_armb[3], &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, b_y_f32.id }, 3, w_ring[0..use_ring], pc, (ec.n + 63) / 64, m_tok / 4, b_y_f32, ref_buf, wu, it, 5e-2, "armB_slm4", &acc_fails);
+                        evalExp.printRow(ec.name, m_tok, use_ring, "armB_slm4", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
                     }
                     if (p_exp_armb[4] >= 0 and (m_tok % 8 == 0)) {
-                        const r = try evalExp.run(vk, p_exp_armb[4], &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, b_y_f32.id }, 3, w_ring[0..use_ring], pc, (ec.n + 63) / 64, m_tok / 8, b_y_f32, ref_buf, wu, it, 5e-2, "armB_slm8");
-                        evalExp.printRow(ec.name, m_tok, use_ring, "armB_slm8", r.us, bytes_moved, roof, base_us, pr45_us, r.err);
+                        const r = try evalExp.run(vk, p_exp_armb[4], &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, b_y_f32.id }, 3, w_ring[0..use_ring], pc, (ec.n + 63) / 64, m_tok / 8, b_y_f32, ref_buf, wu, it, 5e-2, "armB_slm8", &acc_fails);
+                        evalExp.printRow(ec.name, m_tok, use_ring, "armB_slm8", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
                     }
                 }
 
@@ -991,8 +1016,8 @@ pub fn main() !void {
                     const p1_pipe: i32 = if (ec.mode == 0) p_exp_p1_down else p_exp_p1_gu;
                     const p1_nt: u32 = if (ec.mode == 0) 32 else 16;
                     if (p1_pipe >= 0) {
-                        const r = try evalExp.run(vk, p1_pipe, &[_]i32{ b_x_f16.id, 0, b_y_f32.id }, 1, w_ring[0..use_ring], pc, (ec.n + p1_nt - 1) / p1_nt, (m_tok + 63) / 64, b_y_f32, ref_buf, wu, it, 1e-2, "P1_coop_f16");
-                        evalExp.printRow(ec.name, m_tok, use_ring, "P1_coop_f16", r.us, bytes_moved, roof, base_us, pr45_us, r.err);
+                        const r = try evalExp.run(vk, p1_pipe, &[_]i32{ b_x_f16.id, 0, b_y_f32.id }, 1, w_ring[0..use_ring], pc, (ec.n + p1_nt - 1) / p1_nt, (m_tok + 63) / 64, b_y_f32, ref_buf, wu, it, 1e-2, "P1_coop_f16", &acc_fails);
+                        evalExp.printRow(ec.name, m_tok, use_ring, "P1_coop_f16", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
                     }
                 }
 
@@ -1001,8 +1026,8 @@ pub fn main() !void {
                     const ac_pipe: i32 = if (ec.mode == 0) p_exp_armc_down else p_exp_armc_gu;
                     const ac_nt: u32 = if (ec.mode == 0) 32 else 16;
                     if (ac_pipe >= 0) {
-                        const r = try evalExp.run(vk, ac_pipe, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, b_y_f32.id }, 2, w_ring[0..use_ring], pc, (ec.n + ac_nt - 1) / ac_nt, (m_tok + 63) / 64, b_y_f32, ref_buf, wu, it, 5e-2, "P2_coop_s8");
-                        evalExp.printRow(ec.name, m_tok, use_ring, "P2_coop_s8", r.us, bytes_moved, roof, base_us, pr45_us, r.err);
+                        const r = try evalExp.run(vk, ac_pipe, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, b_y_f32.id }, 2, w_ring[0..use_ring], pc, (ec.n + ac_nt - 1) / ac_nt, (m_tok + 63) / 64, b_y_f32, ref_buf, wu, it, 5e-2, "P2_coop_s8", &acc_fails);
+                        evalExp.printRow(ec.name, m_tok, use_ring, "P2_coop_s8", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
                     }
                 }
             }
@@ -1157,7 +1182,8 @@ pub fn main() !void {
                         _it: usize,
                         _max_rms: f64,
                         _name: []const u8,
-                    ) !struct { us: f64, err: ErrStats } {
+                        _acc_fails: *usize,
+                    ) !struct { us: f64, err: ErrStats, ok: bool } {
                         var sets: [8]i32 = undefined;
                         var ids: [8]i32 = undefined;
                         for (0.._w_ring.len) |ri| {
@@ -1172,12 +1198,19 @@ pub fn main() !void {
                         c.mb_l0_dispatch(_vk, _pipe, sets[0], _pc_ptr, _pc_bytes, _gx, _gy, 1);
                         if (c.mb_l0_submit_wait(_vk) != 0) return error.VkSubmitFailed;
                         const err = checkErrBf16(_y_buf.asU16(), _ref, _count);
-                        if (err.rms_rel > _max_rms) {
-                            std.debug.print("ACCURACY FAIL {s} rms_rel={d:.6} > {d:.6}\n", .{ _name, err.rms_rel, _max_rms });
-                            return error.AccuracyCheckFailed;
+                        if (!(err.rms_rel <= _max_rms)) {
+                            _acc_fails.* += 1;
+                            std.debug.print("ACCURACY FAIL {s} max_rel={e:.2} rms_rel={e:.2} > {d:.4} (continuing)\n", .{ _name, err.max_rel, err.rms_rel, _max_rms });
+                            return .{ .us = 0.0, .err = err, .ok = false };
                         }
                         const us = try benchDispatch(_vk, _pipe, sets[0.._w_ring.len], _pc_ptr, _pc_bytes, _gx, _gy, _wu, _it);
-                        return .{ .us = us, .err = err };
+                        return .{ .us = us, .err = err, .ok = true };
+                    }
+                    fn fmtErr(buf: *[16]u8, v: f64) []const u8 {
+                        if (v >= 0.0 and v < 100.0) {
+                            return std.fmt.bufPrint(buf, "{d:8.5}", .{v}) catch "err";
+                        }
+                        return std.fmt.bufPrint(buf, "{e:8.1}", .{v}) catch "nan";
                     }
                     fn printRow(
                         shape_name: []const u8,
@@ -1185,18 +1218,29 @@ pub fn main() !void {
                         ring: usize,
                         arm_name: []const u8,
                         us: f64,
+                        ok: bool,
                         bytes_f: f64,
                         roof_gbs: f64,
                         base_us: f64,
                         err: ErrStats,
                     ) void {
+                        var b_max: [16]u8 = undefined;
+                        var b_rms: [16]u8 = undefined;
+                        const s_max = fmtErr(&b_max, err.max_rel);
+                        const s_rms = fmtErr(&b_rms, err.rms_rel);
+                        if (!ok) {
+                            std.debug.print("{s:<14} {d:>4} {d:>5} | {s:<14} | {s:>8} | {s:>7} | {s:>6} | {s:>7} | {s:>8} | {s:>8}\n", .{
+                                shape_name, m, ring, arm_name, "ACCFAIL", "-", "-", "-", s_max, s_rms,
+                            });
+                            return;
+                        }
                         const gbs = (bytes_f / (us * 1e-6)) / 1e9;
                         var b_roof: [16]u8 = undefined;
                         var b_base: [16]u8 = undefined;
                         const s_roof = if (roof_gbs > 0.0) (std.fmt.bufPrint(&b_roof, "{d:5.1}%", .{100.0 * gbs / roof_gbs}) catch "-") else "-";
                         const s_base = if (base_us > 0.0) (std.fmt.bufPrint(&b_base, "{d:6.2}x", .{base_us / us}) catch "-") else "-";
-                        std.debug.print("{s:<14} {d:>4} {d:>5} | {s:<14} | {d:8.1} | {d:7.2} | {s:>6} | {s:>7} | {d:8.5} | {d:8.5}\n", .{
-                            shape_name, m, ring, arm_name, us, gbs, s_roof, s_base, err.max_rel, err.rms_rel,
+                        std.debug.print("{s:<14} {d:>4} {d:>5} | {s:<14} | {d:8.1} | {d:7.2} | {s:>6} | {s:>7} | {s:>8} | {s:>8}\n", .{
+                            shape_name, m, ring, arm_name, us, gbs, s_roof, s_base, s_max, s_rms,
                         });
                     }
                 };
@@ -1205,19 +1249,19 @@ pub fn main() !void {
                 var base_us: f64 = 0.0;
                 if (m_tok == 1 and p_p953_m1 >= 0) {
                     const pc1 = PcP953Gemv{ .n = bc.n, .k = bc.k, .out_offset = 0, .act_mode = 0, .streams = 1 };
-                    const r = try evalBody.run(vk, p_p953_m1, &[_]i32{ b_x_f32.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pc1, @sizeOf(PcP953Gemv), (bc.n + 3) / 4, 1, b_y_bf16, ref_buf, bc.n, wu, it, 1e-2, "p953_base_m1");
-                    base_us = r.us;
-                    evalBody.printRow(bc.name, m_tok, use_ring, "base_5b_4r", r.us, bytes_moved, roof, base_us, r.err);
+                    const r = try evalBody.run(vk, p_p953_m1, &[_]i32{ b_x_f32.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pc1, @sizeOf(PcP953Gemv), (bc.n + 3) / 4, 1, b_y_bf16, ref_buf, bc.n, wu, it, 1e-2, "p953_base_m1", &acc_fails);
+                    base_us = if (r.ok) r.us else 0.0;
+                    evalBody.printRow(bc.name, m_tok, use_ring, "base_5b_4r", r.us, r.ok, bytes_moved, roof, base_us, r.err);
                 } else if (m_tok == 2 and p_p953_m2 >= 0) {
                     const pc2 = PcP953GemvM2{ .n = bc.n, .k = bc.k, .out_offset = 0, .act_mode = 0, .streams = 1, .y_stride = bc.n };
-                    const r = try evalBody.run(vk, p_p953_m2, &[_]i32{ b_x_f32.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pc2, @sizeOf(PcP953GemvM2), (bc.n + 3) / 4, 1, b_y_bf16, ref_buf, 2 * bc.n, wu, it, 1e-2, "p953_base_m2");
-                    base_us = r.us;
-                    evalBody.printRow(bc.name, m_tok, use_ring, "base_5b_4r", r.us, bytes_moved, roof, base_us, r.err);
+                    const r = try evalBody.run(vk, p_p953_m2, &[_]i32{ b_x_f32.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pc2, @sizeOf(PcP953GemvM2), (bc.n + 3) / 4, 1, b_y_bf16, ref_buf, 2 * bc.n, wu, it, 1e-2, "p953_base_m2", &acc_fails);
+                    base_us = if (r.ok) r.us else 0.0;
+                    evalBody.printRow(bc.name, m_tok, use_ring, "base_5b_4r", r.us, r.ok, bytes_moved, roof, base_us, r.err);
                 } else if (m_tok > 2 and p_p953_mb >= 0) {
                     const pcmb = PcP953GemvMb{ .n = bc.n, .k = bc.k, .out_offset = 0, .act_mode = 0, .streams = 1, .y_stride = bc.n, .n_tok = m_tok, .tok_off = 0 };
-                    const r = try evalBody.run(vk, p_p953_mb, &[_]i32{ b_x_f32.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcmb, @sizeOf(PcP953GemvMb), (bc.n + 3) / 4, (m_tok + 3) / 4, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1e-2, "p953_base_mb");
-                    base_us = r.us;
-                    evalBody.printRow(bc.name, m_tok, use_ring, "base_5b_4r", r.us, bytes_moved, roof, base_us, r.err);
+                    const r = try evalBody.run(vk, p_p953_mb, &[_]i32{ b_x_f32.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcmb, @sizeOf(PcP953GemvMb), (bc.n + 3) / 4, (m_tok + 3) / 4, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1e-2, "p953_base_mb", &acc_fails);
+                    base_us = if (r.ok) r.us else 0.0;
+                    evalBody.printRow(bc.name, m_tok, use_ring, "base_5b_4r", r.us, r.ok, bytes_moved, roof, base_us, r.err);
                 }
 
                 const pcn = PcP953New{ .n = bc.n, .k = bc.k, .m_tok = m_tok, ._pad = 0 };
@@ -1226,33 +1270,37 @@ pub fn main() !void {
                 const arma_p: i32 = if (m_tok == 1) p_p953_arma[0] else if (m_tok == 2) p_p953_arma[1] else p_p953_arma[2];
                 if (arma_p >= 0) {
                     const gy: u32 = if (m_tok <= 2) 1 else m_tok / 4;
-                    const r = try evalBody.run(vk, arma_p, &[_]i32{ b_x_f16.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 3) / 4, gy, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1.5e-2, "p953_armA_f16");
-                    evalBody.printRow(bc.name, m_tok, use_ring, "armA_f16", r.us, bytes_moved, roof, base_us, r.err);
+                    const r = try evalBody.run(vk, arma_p, &[_]i32{ b_x_f16.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 3) / 4, gy, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1.5e-2, "p953_armA_f16", &acc_fails);
+                    evalBody.printRow(bc.name, m_tok, use_ring, "armA_f16", r.us, r.ok, bytes_moved, roof, base_us, r.err);
                 }
 
                 // 3. Arm B (dotPacked4x8AccSatEXT + 1-DP4A +-17 fix + sum(x))
                 const armb_p: i32 = if (m_tok == 1) p_p953_armb[0] else if (m_tok == 2) p_p953_armb[1] else p_p953_armb[2];
                 if (armb_p >= 0) {
                     const gy: u32 = if (m_tok <= 2) 1 else m_tok / 4;
-                    const r = try evalBody.run(vk, armb_p, &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, 0, b_y_bf16.id }, 3, 4, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 3) / 4, gy, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, "p953_armB_idot");
-                    evalBody.printRow(bc.name, m_tok, use_ring, "armB_idot", r.us, bytes_moved, roof, base_us, r.err);
+                    const r = try evalBody.run(vk, armb_p, &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, 0, b_y_bf16.id }, 3, 4, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 3) / 4, gy, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, "p953_armB_idot", &acc_fails);
+                    evalBody.printRow(bc.name, m_tok, use_ring, "armB_idot", r.us, r.ok, bytes_moved, roof, base_us, r.err);
                 }
 
                 // 4. P1 (coopMat f16 K16) at M >= 64
                 if (m_tok >= 64 and p_p953_p1 >= 0) {
-                    const r = try evalBody.run(vk, p_p953_p1, &[_]i32{ b_x_f16.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 31) / 32, (m_tok + 63) / 64, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1.5e-2, "p953_P1_cf16");
-                    evalBody.printRow(bc.name, m_tok, use_ring, "P1_coop_f16", r.us, bytes_moved, roof, base_us, r.err);
+                    const r = try evalBody.run(vk, p_p953_p1, &[_]i32{ b_x_f16.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 31) / 32, (m_tok + 63) / 64, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1.5e-2, "p953_P1_cf16", &acc_fails);
+                    evalBody.printRow(bc.name, m_tok, use_ring, "P1_coop_f16", r.us, r.ok, bytes_moved, roof, base_us, r.err);
                 }
 
                 // 5. P2 / Arm C (coopMat s8 K32) at M >= 64
                 if (m_tok >= 64 and p_p953_armc >= 0) {
-                    const r = try evalBody.run(vk, p_p953_armc, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_bf16.id }, 2, 3, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 31) / 32, (m_tok + 63) / 64, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, "p953_P2_cs8");
-                    evalBody.printRow(bc.name, m_tok, use_ring, "P2_coop_s8", r.us, bytes_moved, roof, base_us, r.err);
+                    const r = try evalBody.run(vk, p_p953_armc, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_bf16.id }, 2, 3, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 31) / 32, (m_tok + 63) / 64, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, "p953_P2_cs8", &acc_fails);
+                    evalBody.printRow(bc.name, m_tok, use_ring, "P2_coop_s8", r.us, r.ok, bytes_moved, roof, base_us, r.err);
                 }
             }
         }
     }
     }
 
-    std.debug.print("\nDONE (all accuracy checks passed).\n", .{});
+    if (acc_fails == 0) {
+        std.debug.print("\nDONE (all accuracy checks passed).\n", .{});
+    } else {
+        std.debug.print("\nDONE ({d} accuracy check failure(s) logged above).\n", .{acc_fails});
+    }
 }

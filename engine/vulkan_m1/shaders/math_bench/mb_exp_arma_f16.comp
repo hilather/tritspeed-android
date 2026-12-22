@@ -6,10 +6,11 @@
 // Arm A (exact format, no repack): FP16 packed arithmetic for 1P/2P PTQ expert trits (5 trits/byte).
 // - Uses the 0x64006400 mantissa OR trick (no int->float convert):
 //     we = unpackFloat2x16(te | 0x64006400u) - f16vec2(1025.0hf) -> exact {-1, 0, +1}
-// - 4 lanes per 128-weight block -> 32 weights per lane -> accumulate 32 weights in f16vec2,
-//   then promote to fp32 with scale d every 32 weights! Only 2 XOR shuffles (xor_reduce4).
-// - 64 threads/WG = 16 output rows/WG (plain) or 16 gate+up cols/WG (fused).
-// - Compile with -DM_TILE=1, 2, 4 (or 8 for M=64).
+// - 4 lanes per 128-weight block -> 16 cols/WG (high occupancy at N=512, only 8 trit decodes/lane).
+// - Zero Function-storage arrays (pure SSA scalar registers, no private-memory spilling on Adreno):
+//     * M_TILE <= 2: X loaded straight into registers (no barrier).
+//     * M_TILE >= 4 (4 or 8): X cached once per 128-block in 1-2 KB SLM sh_x[M_TILE][32],
+//       only 12-24 full regs/thread and ~20 KB SPIR-V.
 // Dispatch: ((N + 15) / 16, M / M_TILE, 1).
 #ifndef M_TILE
 #define M_TILE 1
@@ -41,13 +42,6 @@ void step_trit_f16(inout uint e, inout uint o, out f16vec2 we, out f16vec2 wo) {
     wo = unpackFloat2x16(to | 0x64006400u) - f16vec2(float16_t(1025.0));
 }
 
-// One-shot tail trit decode for lane4 in {0..3} (same layout as PR 45's 4-lane mapping):
-//   lane4=0..3 own 8 vec4 groups each:
-//     groups 0..4: word (0..3)[n=0..4] -> indices 0..19 (word lane4, 5 steps -> x[lane4 + 4*n])
-//     group  5:    word 4+(lane4&1)[n=0 or 2] -> indices 20..23 / 24..25
-//     group  6:    word 4+(lane4&1)[n=1 or 3] -> indices 22..23 / 26..27
-//     group  7:    (lane4<2) word 4+(lane4&1)[n=4] -> indices 28..29;
-//                  (lane4>=2) word 6 tail bytes -> indices 30..31!
 void decode_tail_f16(uint w_c, uint lane4, out f16vec2 we, out f16vec2 wo) {
     uint emask = (lane4 < 2u) ? 0x00FF00FFu : 0x000000FFu;
     uint mpk = (lane4 < 2u) ? 81u : ((lane4 == 2u) ? 0x00030001u : 0x001B0009u);
@@ -66,45 +60,59 @@ float xor_reduce4(float v) {
 }
 
 #define FMA_PAIR(WE, WO, X4V, ACC) \
-    ACC = fma(WE, X4V.xz, ACC);    \
-    ACC = fma(WO, X4V.yw, ACC);
+    ACC = fma(WE, (X4V).xz, ACC);  \
+    ACC = fma(WO, (X4V).yw, ACC);
 
-void dot_row_plane(
-    uint b, uint lane4, uint m0,
-    f16vec4 x[M_TILE][8],
-    inout float acc[M_TILE]
-) {
-    uint w_a = W[b + lane4];
-    uint w_b = W[b + 4u + (lane4 & 1u)];
-    uint w_6 = W[b + 6u];
-    float d = unpackHalf2x16(w_6 >> 16u).x;
-    uint w_c = (lane4 < 2u) ? w_b : w_6;
+#if M_TILE <= 2
 
-    uint ea = w_a & 0x00FF00FFu;
-    uint oa = (w_a >> 8u) & 0x00FF00FFu;
-    uint eb = ((w_b & 0x00FF00FFu) * m0) & 0x00FF00FFu;
-    uint ob = (((w_b >> 8u) & 0x00FF00FFu) * m0) & 0x00FF00FFu;
-
-    f16vec2 h[M_TILE];
-    for (uint mt = 0u; mt < M_TILE; ++mt) h[mt] = f16vec2(float16_t(0.0));
-
-    f16vec2 we, wo;
-    step_trit_f16(ea, oa, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][0], h[mt]) }
-    step_trit_f16(ea, oa, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][1], h[mt]) }
-    step_trit_f16(ea, oa, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][2], h[mt]) }
-    step_trit_f16(ea, oa, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][3], h[mt]) }
-    step_trit_f16(ea, oa, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][4], h[mt]) }
-    step_trit_f16(eb, ob, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][5], h[mt]) }
-    eb = (eb + (eb << 1u)) & 0x00FF00FFu;
-    ob = (ob + (ob << 1u)) & 0x00FF00FFu;
-    step_trit_f16(eb, ob, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][6], h[mt]) }
-    decode_tail_f16(w_c, lane4, we, wo); for (uint mt = 0u; mt < M_TILE; ++mt) { FMA_PAIR(we, wo, x[mt][7], h[mt]) }
-
-    // Promote accumulated 32-weight f16vec2 sum to FP32 with block scale d
-    for (uint mt = 0u; mt < M_TILE; ++mt) {
-        acc[mt] = fma(float(h[mt].x) + float(h[mt].y), d, acc[mt]);
-    }
-}
+#if M_TILE == 1
+#define DOT_PLANE_4L(B, ACC0, ACC1) do {                                        \
+    uint w_a = W[(B) + lane4];                                                  \
+    uint w_b = W[(B) + 4u + (lane4 & 1u)];                                      \
+    uint w_6 = W[(B) + 6u];                                                     \
+    float d = unpackHalf2x16(w_6 >> 16u).x;                                     \
+    uint w_c = (lane4 < 2u) ? w_b : w_6;                                        \
+    uint ea = w_a & 0x00FF00FFu, oa = (w_a >> 8u) & 0x00FF00FFu;                \
+    uint eb = ((w_b & 0x00FF00FFu) * m0) & 0x00FF00FFu;                         \
+    uint ob = (((w_b >> 8u) & 0x00FF00FFu) * m0) & 0x00FF00FFu;                 \
+    f16vec2 h0 = f16vec2(float16_t(0.0));                                       \
+    f16vec2 we, wo;                                                             \
+    step_trit_f16(ea, oa, we, wo); FMA_PAIR(we, wo, x0_0, h0)                   \
+    step_trit_f16(ea, oa, we, wo); FMA_PAIR(we, wo, x0_1, h0)                   \
+    step_trit_f16(ea, oa, we, wo); FMA_PAIR(we, wo, x0_2, h0)                   \
+    step_trit_f16(ea, oa, we, wo); FMA_PAIR(we, wo, x0_3, h0)                   \
+    step_trit_f16(ea, oa, we, wo); FMA_PAIR(we, wo, x0_4, h0)                   \
+    step_trit_f16(eb, ob, we, wo); FMA_PAIR(we, wo, x0_5, h0)                   \
+    eb = (eb + (eb << 1u)) & 0x00FF00FFu; ob = (ob + (ob << 1u)) & 0x00FF00FFu; \
+    step_trit_f16(eb, ob, we, wo); FMA_PAIR(we, wo, x0_6, h0)                   \
+    decode_tail_f16(w_c, lane4, we, wo); FMA_PAIR(we, wo, x0_7, h0)             \
+    ACC0 = fma(float(h0.x) + float(h0.y), d, ACC0);                             \
+} while (false)
+#else
+#define DOT_PLANE_4L(B, ACC0, ACC1) do {                                        \
+    uint w_a = W[(B) + lane4];                                                  \
+    uint w_b = W[(B) + 4u + (lane4 & 1u)];                                      \
+    uint w_6 = W[(B) + 6u];                                                     \
+    float d = unpackHalf2x16(w_6 >> 16u).x;                                     \
+    uint w_c = (lane4 < 2u) ? w_b : w_6;                                        \
+    uint ea = w_a & 0x00FF00FFu, oa = (w_a >> 8u) & 0x00FF00FFu;                \
+    uint eb = ((w_b & 0x00FF00FFu) * m0) & 0x00FF00FFu;                         \
+    uint ob = (((w_b >> 8u) & 0x00FF00FFu) * m0) & 0x00FF00FFu;                 \
+    f16vec2 h0 = f16vec2(float16_t(0.0)), h1 = f16vec2(float16_t(0.0));         \
+    f16vec2 we, wo;                                                             \
+    step_trit_f16(ea, oa, we, wo); FMA_PAIR(we, wo, x0_0, h0) FMA_PAIR(we, wo, x1_0, h1) \
+    step_trit_f16(ea, oa, we, wo); FMA_PAIR(we, wo, x0_1, h0) FMA_PAIR(we, wo, x1_1, h1) \
+    step_trit_f16(ea, oa, we, wo); FMA_PAIR(we, wo, x0_2, h0) FMA_PAIR(we, wo, x1_2, h1) \
+    step_trit_f16(ea, oa, we, wo); FMA_PAIR(we, wo, x0_3, h0) FMA_PAIR(we, wo, x1_3, h1) \
+    step_trit_f16(ea, oa, we, wo); FMA_PAIR(we, wo, x0_4, h0) FMA_PAIR(we, wo, x1_4, h1) \
+    step_trit_f16(eb, ob, we, wo); FMA_PAIR(we, wo, x0_5, h0) FMA_PAIR(we, wo, x1_5, h1) \
+    eb = (eb + (eb << 1u)) & 0x00FF00FFu; ob = (ob + (ob << 1u)) & 0x00FF00FFu; \
+    step_trit_f16(eb, ob, we, wo); FMA_PAIR(we, wo, x0_6, h0) FMA_PAIR(we, wo, x1_6, h1) \
+    decode_tail_f16(w_c, lane4, we, wo); FMA_PAIR(we, wo, x0_7, h0) FMA_PAIR(we, wo, x1_7, h1) \
+    ACC0 = fma(float(h0.x) + float(h0.y), d, ACC0);                             \
+    ACC1 = fma(float(h1.x) + float(h1.y), d, ACC1);                             \
+} while (false)
+#endif
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -117,50 +125,214 @@ void main() {
     uint bw = 7u * pc.planes;
     uint rw = nb * bw;
     uint k4 = pc.k >> 2u;
-    // lane4 -> x-index map for the 8 vec4 groups in a 128-weight block (matches PR 45's exact 4-lane mapping):
-    //   0..4: lane4 + 0, 4, 8, 12, 16
-    //   5:    20 + lane4 (l=0:20[w4,n=0], l=1:21[w5,n=0], l=2:22[w4,n=1], l=3:23[w5,n=1])
-    //   6:    24 + lane4 (l=0:24[w4,n=2], l=1:25[w5,n=2], l=2:26[w4,n=3], l=3:27[w5,n=3])
-    //   7:    28 + lane4 (l=0:28[w4,n=4], l=1:29[w5,n=4], l=2:30[w6,n=0..1], l=3:31[w6,n=2..3])
     uint m0 = (lane4 < 2u) ? 1u : 3u;
 
-    float g_acc[M_TILE];
-    float u_acc[M_TILE];
-    for (uint mt = 0u; mt < M_TILE; ++mt) { g_acc[mt] = 0.0; u_acc[mt] = 0.0; }
-
+    float g0 = 0.0, u0 = 0.0;
+#if M_TILE == 2
+    float g1 = 0.0, u1 = 0.0;
+#endif
     uint rg = col * rw;
     uint ru = (pc.n + col) * rw;
 
     for (uint blk = 0u; blk < nb; ++blk) {
         uint xbase = blk * 32u + lane4;
-        f16vec4 x[M_TILE][8];
-        for (uint mt = 0u; mt < M_TILE; ++mt) {
-            uint tb = (tok0 + mt) * k4 + xbase;
-            x[mt][0] = XH4[tb +  0u];
-            x[mt][1] = XH4[tb +  4u];
-            x[mt][2] = XH4[tb +  8u];
-            x[mt][3] = XH4[tb + 12u];
-            x[mt][4] = XH4[tb + 16u];
-            x[mt][5] = XH4[tb + 20u];
-            x[mt][6] = XH4[tb + 24u];
-            x[mt][7] = XH4[tb + 28u];
-        }
+        uint tb0 = tok0 * k4 + xbase;
+        f16vec4 x0_0 = XH4[tb0 +  0u], x0_1 = XH4[tb0 +  4u], x0_2 = XH4[tb0 +  8u], x0_3 = XH4[tb0 + 12u];
+        f16vec4 x0_4 = XH4[tb0 + 16u], x0_5 = XH4[tb0 + 20u], x0_6 = XH4[tb0 + 24u], x0_7 = XH4[tb0 + 28u];
+#if M_TILE == 2
+        uint tb1 = (tok0 + 1u) * k4 + xbase;
+        f16vec4 x1_0 = XH4[tb1 +  0u], x1_1 = XH4[tb1 +  4u], x1_2 = XH4[tb1 +  8u], x1_3 = XH4[tb1 + 12u];
+        f16vec4 x1_4 = XH4[tb1 + 16u], x1_5 = XH4[tb1 + 20u], x1_6 = XH4[tb1 + 24u], x1_7 = XH4[tb1 + 28u];
+#endif
         uint bo = blk * bw;
         for (uint p = 0u; p < pc.planes; ++p) {
-            dot_row_plane(rg + bo + 7u * p, lane4, m0, x, g_acc);
+            DOT_PLANE_4L(rg + bo + 7u * p, g0, g1);
             if (pc.mode != 0u) {
-                dot_row_plane(ru + bo + 7u * p, lane4, m0, x, u_acc);
+                DOT_PLANE_4L(ru + bo + 7u * p, u0, u1);
             }
         }
     }
 
-    for (uint mt = 0u; mt < M_TILE; ++mt) {
-        g_acc[mt] = xor_reduce4(g_acc[mt]);
-        if (pc.mode != 0u) u_acc[mt] = xor_reduce4(u_acc[mt]);
-    }
+    g0 = xor_reduce4(g0);
+    if (pc.mode != 0u) u0 = xor_reduce4(u0);
+#if M_TILE == 2
+    g1 = xor_reduce4(g1);
+    if (pc.mode != 0u) u1 = xor_reduce4(u1);
+#endif
     if (lane4 == 0u) {
-        for (uint mt = 0u; mt < M_TILE; ++mt) {
-            Y[(tok0 + mt) * pc.n + col] = (pc.mode == 0u) ? g_acc[mt] : (tf_silu(g_acc[mt]) * u_acc[mt]);
+        Y[tok0 * pc.n + col] = (pc.mode == 0u) ? g0 : (tf_silu(g0) * u0);
+#if M_TILE == 2
+        Y[(tok0 + 1u) * pc.n + col] = (pc.mode == 0u) ? g1 : (tf_silu(g1) * u1);
+#endif
+    }
+}
+
+#else
+
+// M_TILE = 4 or 8: 4 lanes/col (16 cols/WG) + 1-2 KB SLM sh_x[M_TILE][32] -> only 8 trit decodes/lane,
+// ~20 KB SPIR-V, 12-24 full regs/thread, 0 Function arrays!
+shared f16vec4 sh_x[M_TILE][32];
+
+#if M_TILE == 4
+#define SLM4L_STEP(WE, WO, OFF) do { \
+    uint li_ = lane4 + (OFF); \
+    FMA_PAIR(WE, WO, sh_x[0][li_], h0) \
+    FMA_PAIR(WE, WO, sh_x[1][li_], h1) \
+    FMA_PAIR(WE, WO, sh_x[2][li_], h2) \
+    FMA_PAIR(WE, WO, sh_x[3][li_], h3) \
+} while (false)
+
+#define DOT_PLANE_4L_SLM(B, A0, A1, A2, A3, A4, A5, A6, A7) do { \
+    uint b_ = (B); \
+    uint w_a = W[b_ + lane4]; \
+    uint w_b = W[b_ + 4u + (lane4 & 1u)]; \
+    uint w_6 = W[b_ + 6u]; \
+    float d = unpackHalf2x16(w_6 >> 16u).x; \
+    uint w_c = (lane4 < 2u) ? w_b : w_6; \
+    uint ea = w_a & 0x00FF00FFu, oa = (w_a >> 8u) & 0x00FF00FFu; \
+    uint eb = ((w_b & 0x00FF00FFu) * m0) & 0x00FF00FFu; \
+    uint ob = (((w_b >> 8u) & 0x00FF00FFu) * m0) & 0x00FF00FFu; \
+    f16vec2 h0 = f16vec2(float16_t(0.0)), h1 = f16vec2(float16_t(0.0)); \
+    f16vec2 h2 = f16vec2(float16_t(0.0)), h3 = f16vec2(float16_t(0.0)); \
+    f16vec2 we, wo; \
+    step_trit_f16(ea, oa, we, wo); SLM4L_STEP(we, wo,  0u); \
+    step_trit_f16(ea, oa, we, wo); SLM4L_STEP(we, wo,  4u); \
+    step_trit_f16(ea, oa, we, wo); SLM4L_STEP(we, wo,  8u); \
+    step_trit_f16(ea, oa, we, wo); SLM4L_STEP(we, wo, 12u); \
+    step_trit_f16(ea, oa, we, wo); SLM4L_STEP(we, wo, 16u); \
+    step_trit_f16(eb, ob, we, wo); SLM4L_STEP(we, wo, 20u); \
+    eb = (eb + (eb << 1u)) & 0x00FF00FFu; ob = (ob + (ob << 1u)) & 0x00FF00FFu; \
+    step_trit_f16(eb, ob, we, wo); SLM4L_STEP(we, wo, 24u); \
+    decode_tail_f16(w_c, lane4, we, wo); SLM4L_STEP(we, wo, 28u); \
+    A0 = fma(float(h0.x) + float(h0.y), d, A0); \
+    A1 = fma(float(h1.x) + float(h1.y), d, A1); \
+    A2 = fma(float(h2.x) + float(h2.y), d, A2); \
+    A3 = fma(float(h3.x) + float(h3.y), d, A3); \
+} while (false)
+#else
+#define SLM4L_STEP(WE, WO, OFF) do { \
+    uint li_ = lane4 + (OFF); \
+    FMA_PAIR(WE, WO, sh_x[0][li_], h0) \
+    FMA_PAIR(WE, WO, sh_x[1][li_], h1) \
+    FMA_PAIR(WE, WO, sh_x[2][li_], h2) \
+    FMA_PAIR(WE, WO, sh_x[3][li_], h3) \
+    FMA_PAIR(WE, WO, sh_x[4][li_], h4) \
+    FMA_PAIR(WE, WO, sh_x[5][li_], h5) \
+    FMA_PAIR(WE, WO, sh_x[6][li_], h6) \
+    FMA_PAIR(WE, WO, sh_x[7][li_], h7) \
+} while (false)
+
+#define DOT_PLANE_4L_SLM(B, A0, A1, A2, A3, A4, A5, A6, A7) do { \
+    uint b_ = (B); \
+    uint w_a = W[b_ + lane4]; \
+    uint w_b = W[b_ + 4u + (lane4 & 1u)]; \
+    uint w_6 = W[b_ + 6u]; \
+    float d = unpackHalf2x16(w_6 >> 16u).x; \
+    uint w_c = (lane4 < 2u) ? w_b : w_6; \
+    uint ea = w_a & 0x00FF00FFu, oa = (w_a >> 8u) & 0x00FF00FFu; \
+    uint eb = ((w_b & 0x00FF00FFu) * m0) & 0x00FF00FFu; \
+    uint ob = (((w_b >> 8u) & 0x00FF00FFu) * m0) & 0x00FF00FFu; \
+    f16vec2 h0 = f16vec2(float16_t(0.0)), h1 = f16vec2(float16_t(0.0)); \
+    f16vec2 h2 = f16vec2(float16_t(0.0)), h3 = f16vec2(float16_t(0.0)); \
+    f16vec2 h4 = f16vec2(float16_t(0.0)), h5 = f16vec2(float16_t(0.0)); \
+    f16vec2 h6 = f16vec2(float16_t(0.0)), h7 = f16vec2(float16_t(0.0)); \
+    f16vec2 we, wo; \
+    step_trit_f16(ea, oa, we, wo); SLM4L_STEP(we, wo,  0u); \
+    step_trit_f16(ea, oa, we, wo); SLM4L_STEP(we, wo,  4u); \
+    step_trit_f16(ea, oa, we, wo); SLM4L_STEP(we, wo,  8u); \
+    step_trit_f16(ea, oa, we, wo); SLM4L_STEP(we, wo, 12u); \
+    step_trit_f16(ea, oa, we, wo); SLM4L_STEP(we, wo, 16u); \
+    step_trit_f16(eb, ob, we, wo); SLM4L_STEP(we, wo, 20u); \
+    eb = (eb + (eb << 1u)) & 0x00FF00FFu; ob = (ob + (ob << 1u)) & 0x00FF00FFu; \
+    step_trit_f16(eb, ob, we, wo); SLM4L_STEP(we, wo, 24u); \
+    decode_tail_f16(w_c, lane4, we, wo); SLM4L_STEP(we, wo, 28u); \
+    A0 = fma(float(h0.x) + float(h0.y), d, A0); \
+    A1 = fma(float(h1.x) + float(h1.y), d, A1); \
+    A2 = fma(float(h2.x) + float(h2.y), d, A2); \
+    A3 = fma(float(h3.x) + float(h3.y), d, A3); \
+    A4 = fma(float(h4.x) + float(h4.y), d, A4); \
+    A5 = fma(float(h5.x) + float(h5.y), d, A5); \
+    A6 = fma(float(h6.x) + float(h6.y), d, A6); \
+    A7 = fma(float(h7.x) + float(h7.y), d, A7); \
+} while (false)
+#endif
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint lane4 = t & 3u;
+    uint col = gl_WorkGroupID.x * 16u + (t >> 2u);
+    uint tok0 = gl_WorkGroupID.y * uint(M_TILE);
+    if (tok0 >= pc.m_tok) return;
+
+    uint nb = pc.k >> 7u;
+    uint bw = 7u * pc.planes;
+    uint rw = nb * bw;
+    uint k4 = pc.k >> 2u;
+    uint m0 = (lane4 < 2u) ? 1u : 3u;
+    bool is_active = (col < pc.n);
+
+    float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+    float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
+#if M_TILE == 8
+    float g4 = 0.0, g5 = 0.0, g6 = 0.0, g7 = 0.0;
+    float u4 = 0.0, u5 = 0.0, u6 = 0.0, u7 = 0.0;
+#endif
+    uint rg = col * rw;
+    uint ru = (pc.n + col) * rw;
+
+    for (uint blk = 0u; blk < nb; ++blk) {
+        for (uint i = t; i < uint(M_TILE) * 32u; i += 64u) {
+            uint mt = i >> 5u;
+            uint l = i & 31u;
+            sh_x[mt][l] = XH4[(tok0 + mt) * k4 + blk * 32u + l];
+        }
+        barrier();
+        if (is_active) {
+            uint bo = blk * bw;
+            for (uint p = 0u; p < pc.planes; ++p) {
+                DOT_PLANE_4L_SLM(rg + bo + 7u * p, g0, g1, g2, g3, g4, g5, g6, g7);
+                if (pc.mode != 0u) {
+                    DOT_PLANE_4L_SLM(ru + bo + 7u * p, u0, u1, u2, u3, u4, u5, u6, u7);
+                }
+            }
+        }
+        barrier();
+    }
+
+    g0 = xor_reduce4(g0); g1 = xor_reduce4(g1); g2 = xor_reduce4(g2); g3 = xor_reduce4(g3);
+    if (pc.mode != 0u) {
+        u0 = xor_reduce4(u0); u1 = xor_reduce4(u1); u2 = xor_reduce4(u2); u3 = xor_reduce4(u3);
+    }
+#if M_TILE == 8
+    g4 = xor_reduce4(g4); g5 = xor_reduce4(g5); g6 = xor_reduce4(g6); g7 = xor_reduce4(g7);
+    if (pc.mode != 0u) {
+        u4 = xor_reduce4(u4); u5 = xor_reduce4(u5); u6 = xor_reduce4(u6); u7 = xor_reduce4(u7);
+    }
+#endif
+    if (is_active && lane4 == 0u) {
+        if (pc.mode == 0u) {
+            Y[(tok0 + 0u) * pc.n + col] = g0;
+            Y[(tok0 + 1u) * pc.n + col] = g1;
+            Y[(tok0 + 2u) * pc.n + col] = g2;
+            Y[(tok0 + 3u) * pc.n + col] = g3;
+#if M_TILE == 8
+            Y[(tok0 + 4u) * pc.n + col] = g4;
+            Y[(tok0 + 5u) * pc.n + col] = g5;
+            Y[(tok0 + 6u) * pc.n + col] = g6;
+            Y[(tok0 + 7u) * pc.n + col] = g7;
+#endif
+        } else {
+            Y[(tok0 + 0u) * pc.n + col] = tf_silu(g0) * u0;
+            Y[(tok0 + 1u) * pc.n + col] = tf_silu(g1) * u1;
+            Y[(tok0 + 2u) * pc.n + col] = tf_silu(g2) * u2;
+            Y[(tok0 + 3u) * pc.n + col] = tf_silu(g3) * u3;
+#if M_TILE == 8
+            Y[(tok0 + 4u) * pc.n + col] = tf_silu(g4) * u4;
+            Y[(tok0 + 5u) * pc.n + col] = tf_silu(g5) * u5;
+            Y[(tok0 + 6u) * pc.n + col] = tf_silu(g6) * u6;
+            Y[(tok0 + 7u) * pc.n + col] = tf_silu(g7) * u7;
+#endif
         }
     }
 }
+#endif

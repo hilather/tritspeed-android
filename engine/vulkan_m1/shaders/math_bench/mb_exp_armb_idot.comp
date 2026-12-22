@@ -6,8 +6,10 @@
 //   - Keeps 4 trits unsigned in {0, 1, 2} (u = te | (to << 8)), saving PR 45's per-4-trit signed
 //     conversion (+0x7F7F7F7F ^ 0x80808080), and fuses the accumulate via dotPacked4x8AccSatEXT(u, x_i8, acc)!
 //   - Subtracts XSUM[tok, blk] ONCE per 128-weight block.
+//   - Zero Function-storage arrays (all accumulators are pure SSA scalar registers, preventing both
+//     private-memory spills and Adreno 840's OpSUDotAccSat miscompile on Function-array accumulators!).
 //   - Default: 4 lanes/128-block (16 cols/WG, zero divergence) for M=1,2,4.
-//   - -DUSE_SLM_1LANE: 1 lane/col + SLM X (64 cols/WG, zero shuffles, M_TILE=4 or 8 for M=64).
+//   - -DUSE_SLM_1LANE: 1 lane/col + SLM X (64 cols/WG, zero shuffles, M_TILE=4 or 8 for M=16,64,256).
 #ifndef M_TILE
 #define M_TILE 1
 #endif
@@ -57,129 +59,200 @@ int xor_reduce4_i32(int v) {
     return v;
 }
 
-void armb_row_plane(uint b, uint lane4, uint m0, int x[M_TILE][8], float xsc[M_TILE], int xsum[M_TILE], inout float acc[M_TILE]) {
-    uint w_a = W[b + lane4];
-    uint w_b = W[b + 4u + (lane4 & 1u)];
-    uint w_6 = W[b + 6u];
-    float d = unpackHalf2x16(w_6 >> 16u).x;
-    uint w_c = (lane4 < 2u) ? w_b : w_6;
-    uint ea = w_a & 0x00FF00FFu, oa = (w_a >> 8u) & 0x00FF00FFu;
-    uint eb = ((w_b & 0x00FF00FFu) * m0) & 0x00FF00FFu;
-    uint ob = (((w_b >> 8u) & 0x00FF00FFu) * m0) & 0x00FF00FFu;
+shared int   sh_x4[M_TILE][32];
+shared float sh_sc4[M_TILE];
+shared int   sh_sum4[M_TILE];
 
-    uint t0 = step_u8x4(ea, oa);
-    uint t1 = step_u8x4(ea, oa);
-    uint t2 = step_u8x4(ea, oa);
-    uint t3 = step_u8x4(ea, oa);
-    uint t4 = step_u8x4(ea, oa);
-    uint t5 = step_u8x4(eb, ob);
-    eb = (eb + (eb << 1u)) & 0x00FF00FFu; ob = (ob + (ob << 1u)) & 0x00FF00FFu;
-    uint t6 = step_u8x4(eb, ob);
-    uint t7 = tail_u8x4(w_c, lane4);
+#define ARMB_4L_TOK(MT, ACC) do { \
+    int s_ = 0; \
+    s_ = dotPacked4x8AccSatEXT(t0, sh_x4[(MT)][lane4 +  0u], s_); \
+    s_ = dotPacked4x8AccSatEXT(t1, sh_x4[(MT)][lane4 +  4u], s_); \
+    s_ = dotPacked4x8AccSatEXT(t2, sh_x4[(MT)][lane4 +  8u], s_); \
+    s_ = dotPacked4x8AccSatEXT(t3, sh_x4[(MT)][lane4 + 12u], s_); \
+    s_ = dotPacked4x8AccSatEXT(t4, sh_x4[(MT)][lane4 + 16u], s_); \
+    s_ = dotPacked4x8AccSatEXT(t5, sh_x4[(MT)][lane4 + 20u], s_); \
+    s_ = dotPacked4x8AccSatEXT(t6, sh_x4[(MT)][lane4 + 24u], s_); \
+    s_ = dotPacked4x8AccSatEXT(t7, sh_x4[(MT)][lane4 + 28u], s_); \
+    s_ = xor_reduce4_i32(s_); \
+    if (lane4 == 0u) ACC = fma(float(s_ - sh_sum4[(MT)]), d * sh_sc4[(MT)], ACC); \
+} while (false)
 
-    for (uint mt = 0u; mt < M_TILE; ++mt) {
-        int s = 0;
-        s = dotPacked4x8AccSatEXT(t0, x[mt][0], s);
-        s = dotPacked4x8AccSatEXT(t1, x[mt][1], s);
-        s = dotPacked4x8AccSatEXT(t2, x[mt][2], s);
-        s = dotPacked4x8AccSatEXT(t3, x[mt][3], s);
-        s = dotPacked4x8AccSatEXT(t4, x[mt][4], s);
-        s = dotPacked4x8AccSatEXT(t5, x[mt][5], s);
-        s = dotPacked4x8AccSatEXT(t6, x[mt][6], s);
-        s = dotPacked4x8AccSatEXT(t7, x[mt][7], s);
-        s = xor_reduce4_i32(s);
-        if (lane4 == 0u) acc[mt] = fma(float(s - xsum[mt]), d * xsc[mt], acc[mt]);
-    }
-}
+#if M_TILE == 1
+#define ARMB_4L_TOKS(A0, A1, A2, A3) ARMB_4L_TOK(0, A0);
+#elif M_TILE == 2
+#define ARMB_4L_TOKS(A0, A1, A2, A3) ARMB_4L_TOK(0, A0); ARMB_4L_TOK(1, A1);
+#else
+#define ARMB_4L_TOKS(A0, A1, A2, A3) ARMB_4L_TOK(0, A0); ARMB_4L_TOK(1, A1); ARMB_4L_TOK(2, A2); ARMB_4L_TOK(3, A3);
+#endif
+
+#define ARMB_4L_PLANE(B, A0, A1, A2, A3) do { \
+    uint b_ = (B); \
+    uint w_a = W[b_ + lane4]; \
+    uint w_b = W[b_ + 4u + (lane4 & 1u)]; \
+    uint w_6 = W[b_ + 6u]; \
+    float d = unpackHalf2x16(w_6 >> 16u).x; \
+    uint w_c = (lane4 < 2u) ? w_b : w_6; \
+    uint ea = w_a & 0x00FF00FFu, oa = (w_a >> 8u) & 0x00FF00FFu; \
+    uint eb = ((w_b & 0x00FF00FFu) * m0) & 0x00FF00FFu; \
+    uint ob = (((w_b >> 8u) & 0x00FF00FFu) * m0) & 0x00FF00FFu; \
+    uint t0 = step_u8x4(ea, oa); \
+    uint t1 = step_u8x4(ea, oa); \
+    uint t2 = step_u8x4(ea, oa); \
+    uint t3 = step_u8x4(ea, oa); \
+    uint t4 = step_u8x4(ea, oa); \
+    uint t5 = step_u8x4(eb, ob); \
+    eb = (eb + (eb << 1u)) & 0x00FF00FFu; ob = (ob + (ob << 1u)) & 0x00FF00FFu; \
+    uint t6 = step_u8x4(eb, ob); \
+    uint t7 = tail_u8x4(w_c, lane4); \
+    ARMB_4L_TOKS(A0, A1, A2, A3) \
+} while (false)
 
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint lane4 = t & 3u;
     uint col = gl_WorkGroupID.x * 16u + (t >> 2u);
     uint tok0 = gl_WorkGroupID.y * uint(M_TILE);
-    if (col >= pc.n || tok0 >= pc.m_tok) return;
+    if (tok0 >= pc.m_tok) return;
 
     uint nb = pc.k >> 7u;
     uint bw = 7u * pc.planes;
     uint rw = nb * bw;
     uint k4 = pc.k >> 2u;
     uint m0 = (lane4 < 2u) ? 1u : 3u;
+    bool is_active = (col < pc.n);
 
-    float g_acc[M_TILE], u_acc[M_TILE];
-    for (uint mt = 0u; mt < M_TILE; ++mt) { g_acc[mt] = 0.0; u_acc[mt] = 0.0; }
+    float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+    float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
     uint rg = col * rw, ru = (pc.n + col) * rw;
 
     for (uint blk = 0u; blk < nb; ++blk) {
-        uint xbase = blk * 32u + lane4;
-        int x[M_TILE][8];
-        float xsc[M_TILE];
-        int xsum[M_TILE];
-        for (uint mt = 0u; mt < M_TILE; ++mt) {
-            uint tb = (tok0 + mt) * k4 + xbase;
-            x[mt][0] = XQ4[tb +  0u]; x[mt][1] = XQ4[tb +  4u];
-            x[mt][2] = XQ4[tb +  8u]; x[mt][3] = XQ4[tb + 12u];
-            x[mt][4] = XQ4[tb + 16u]; x[mt][5] = XQ4[tb + 20u];
-            x[mt][6] = XQ4[tb + 24u]; x[mt][7] = XQ4[tb + 28u];
-            uint gi = (tok0 + mt) * nb + blk;
-            xsc[mt] = XSC[gi];
-            xsum[mt] = XSUM[gi];
+        for (uint i = t; i < uint(M_TILE) * 32u; i += 64u) {
+            uint mt = i >> 5u;
+            uint l = i & 31u;
+            sh_x4[mt][l] = XQ4[(tok0 + mt) * k4 + blk * 32u + l];
         }
-        uint bo = blk * bw;
-        for (uint p = 0u; p < pc.planes; ++p) {
-            armb_row_plane(rg + bo + 7u * p, lane4, m0, x, xsc, xsum, g_acc);
-            if (pc.mode != 0u) armb_row_plane(ru + bo + 7u * p, lane4, m0, x, xsc, xsum, u_acc);
+        if (t < uint(M_TILE)) {
+            uint gi = (tok0 + t) * nb + blk;
+            sh_sc4[t] = XSC[gi];
+            sh_sum4[t] = XSUM[gi];
         }
+        barrier();
+        if (is_active) {
+            uint bo = blk * bw;
+            for (uint p = 0u; p < pc.planes; ++p) {
+                ARMB_4L_PLANE(rg + bo + 7u * p, g0, g1, g2, g3);
+                if (pc.mode != 0u) {
+                    ARMB_4L_PLANE(ru + bo + 7u * p, u0, u1, u2, u3);
+                }
+            }
+        }
+        barrier();
     }
-    if (lane4 == 0u) {
-        for (uint mt = 0u; mt < M_TILE; ++mt) {
-            Y[(tok0 + mt) * pc.n + col] = (pc.mode == 0u) ? g_acc[mt] : (tf_silu(g_acc[mt]) * u_acc[mt]);
-        }
+    if (is_active && lane4 == 0u) {
+        Y[(tok0 + 0u) * pc.n + col] = (pc.mode == 0u) ? g0 : (tf_silu(g0) * u0);
+#if M_TILE >= 2
+        Y[(tok0 + 1u) * pc.n + col] = (pc.mode == 0u) ? g1 : (tf_silu(g1) * u1);
+#endif
+#if M_TILE >= 4
+        Y[(tok0 + 2u) * pc.n + col] = (pc.mode == 0u) ? g2 : (tf_silu(g2) * u2);
+        Y[(tok0 + 3u) * pc.n + col] = (pc.mode == 0u) ? g3 : (tf_silu(g3) * u3);
+#endif
     }
 }
 
 #else
 
-shared int sh_x[M_TILE][32];
+shared int   sh_x[M_TILE][32];
 shared float sh_sc[M_TILE];
-shared int sh_sum[M_TILE];
+shared int   sh_sum[M_TILE];
 
-void armb_slm_row_plane(uint b, inout float acc[M_TILE]) {
-    uint w0 = W[b+0u], w1 = W[b+1u], w2 = W[b+2u], w3 = W[b+3u];
-    uint w4 = W[b+4u], w5 = W[b+5u], w6 = W[b+6u];
-    float d = unpackHalf2x16(w6 >> 16u).x;
-    int s[M_TILE];
-    for (uint mt = 0u; mt < M_TILE; ++mt) s[mt] = 0;
+#if M_TILE == 4
+#define SLM_DOT_STEP(TW, LI) do { \
+    uint tw_ = (TW); \
+    s0 = dotPacked4x8AccSatEXT(tw_, sh_x[0][(LI)], s0); \
+    s1 = dotPacked4x8AccSatEXT(tw_, sh_x[1][(LI)], s1); \
+    s2 = dotPacked4x8AccSatEXT(tw_, sh_x[2][(LI)], s2); \
+    s3 = dotPacked4x8AccSatEXT(tw_, sh_x[3][(LI)], s3); \
+} while (false)
 
-    uint wv[4] = uint[4](w0, w1, w2, w3);
-    for (uint wd = 0u; wd < 4u; ++wd) {
-        uint e = wv[wd] & 0x00FF00FFu, o = (wv[wd] >> 8u) & 0x00FF00FFu;
-        for (uint step = 0u; step < 5u; ++step) {
-            uint tw = step_u8x4(e, o);
-            uint li = wd + step * 4u;
-            for (uint mt = 0u; mt < M_TILE; ++mt) s[mt] = dotPacked4x8AccSatEXT(tw, sh_x[mt][li], s[mt]);
-        }
-    }
-    uint wb[2] = uint[2](w4, w5);
-    for (uint wd = 0u; wd < 2u; ++wd) {
-        uint e = wb[wd] & 0x00FF00FFu, o = (wb[wd] >> 8u) & 0x00FF00FFu;
-        for (uint step = 0u; step < 5u; ++step) {
-            uint tw = step_u8x4(e, o);
-            uint li = 20u + wd + step * 2u;
-            for (uint mt = 0u; mt < M_TILE; ++mt) s[mt] = dotPacked4x8AccSatEXT(tw, sh_x[mt][li], s[mt]);
-        }
-    }
-    uint e6 = w6 & 0xFFu, o6 = (w6 >> 8u) & 0xFFu;
-    e6 |= (((e6 + (e6 << 1u)) & 0xFFu) << 16u);
-    o6 |= (((o6 + (o6 << 1u)) & 0xFFu) << 16u);
-    uint t30 = step_u8x4(e6, o6);
-    e6 = (e6 + (e6 << 1u)) & 0x00FF00FFu; o6 = (o6 + (o6 << 1u)) & 0x00FF00FFu;
-    uint t31 = step_u8x4(e6, o6);
-    for (uint mt = 0u; mt < M_TILE; ++mt) {
-        s[mt] = dotPacked4x8AccSatEXT(t30, sh_x[mt][30], s[mt]);
-        s[mt] = dotPacked4x8AccSatEXT(t31, sh_x[mt][31], s[mt]);
-        acc[mt] = fma(float(s[mt] - sh_sum[mt]), d * sh_sc[mt], acc[mt]);
-    }
-}
+#define ARMB_SLM_PLANE(B, A0, A1, A2, A3, A4, A5, A6, A7) do { \
+    uint b_ = (B); \
+    int s0 = 0, s1 = 0, s2 = 0, s3 = 0; \
+    for (uint wd = 0u; wd < 4u; ++wd) { \
+        uint wv = W[b_ + wd]; \
+        uint e = wv & 0x00FF00FFu, o = (wv >> 8u) & 0x00FF00FFu; \
+        for (uint step = 0u; step < 5u; ++step) { \
+            SLM_DOT_STEP(step_u8x4(e, o), wd + step * 4u); \
+        } \
+    } \
+    for (uint wd = 0u; wd < 2u; ++wd) { \
+        uint wv = W[b_ + 4u + wd]; \
+        uint e = wv & 0x00FF00FFu, o = (wv >> 8u) & 0x00FF00FFu; \
+        for (uint step = 0u; step < 5u; ++step) { \
+            SLM_DOT_STEP(step_u8x4(e, o), 20u + wd + step * 2u); \
+        } \
+    } \
+    uint w6 = W[b_ + 6u]; \
+    float d = unpackHalf2x16(w6 >> 16u).x; \
+    uint e6 = w6 & 0xFFu, o6 = (w6 >> 8u) & 0xFFu; \
+    e6 |= (((e6 + (e6 << 1u)) & 0xFFu) << 16u); \
+    o6 |= (((o6 + (o6 << 1u)) & 0xFFu) << 16u); \
+    SLM_DOT_STEP(step_u8x4(e6, o6), 30u); \
+    e6 = (e6 + (e6 << 1u)) & 0x00FF00FFu; o6 = (o6 + (o6 << 1u)) & 0x00FF00FFu; \
+    SLM_DOT_STEP(step_u8x4(e6, o6), 31u); \
+    A0 = fma(float(s0 - sh_sum[0]), d * sh_sc[0], A0); \
+    A1 = fma(float(s1 - sh_sum[1]), d * sh_sc[1], A1); \
+    A2 = fma(float(s2 - sh_sum[2]), d * sh_sc[2], A2); \
+    A3 = fma(float(s3 - sh_sum[3]), d * sh_sc[3], A3); \
+} while (false)
+#else
+#define SLM_DOT_STEP(TW, LI) do { \
+    uint tw_ = (TW); \
+    s0 = dotPacked4x8AccSatEXT(tw_, sh_x[0][(LI)], s0); \
+    s1 = dotPacked4x8AccSatEXT(tw_, sh_x[1][(LI)], s1); \
+    s2 = dotPacked4x8AccSatEXT(tw_, sh_x[2][(LI)], s2); \
+    s3 = dotPacked4x8AccSatEXT(tw_, sh_x[3][(LI)], s3); \
+    s4 = dotPacked4x8AccSatEXT(tw_, sh_x[4][(LI)], s4); \
+    s5 = dotPacked4x8AccSatEXT(tw_, sh_x[5][(LI)], s5); \
+    s6 = dotPacked4x8AccSatEXT(tw_, sh_x[6][(LI)], s6); \
+    s7 = dotPacked4x8AccSatEXT(tw_, sh_x[7][(LI)], s7); \
+} while (false)
+
+#define ARMB_SLM_PLANE(B, A0, A1, A2, A3, A4, A5, A6, A7) do { \
+    uint b_ = (B); \
+    int s0 = 0, s1 = 0, s2 = 0, s3 = 0, s4 = 0, s5 = 0, s6 = 0, s7 = 0; \
+    for (uint wd = 0u; wd < 4u; ++wd) { \
+        uint wv = W[b_ + wd]; \
+        uint e = wv & 0x00FF00FFu, o = (wv >> 8u) & 0x00FF00FFu; \
+        for (uint step = 0u; step < 5u; ++step) { \
+            SLM_DOT_STEP(step_u8x4(e, o), wd + step * 4u); \
+        } \
+    } \
+    for (uint wd = 0u; wd < 2u; ++wd) { \
+        uint wv = W[b_ + 4u + wd]; \
+        uint e = wv & 0x00FF00FFu, o = (wv >> 8u) & 0x00FF00FFu; \
+        for (uint step = 0u; step < 5u; ++step) { \
+            SLM_DOT_STEP(step_u8x4(e, o), 20u + wd + step * 2u); \
+        } \
+    } \
+    uint w6 = W[b_ + 6u]; \
+    float d = unpackHalf2x16(w6 >> 16u).x; \
+    uint e6 = w6 & 0xFFu, o6 = (w6 >> 8u) & 0xFFu; \
+    e6 |= (((e6 + (e6 << 1u)) & 0xFFu) << 16u); \
+    o6 |= (((o6 + (o6 << 1u)) & 0xFFu) << 16u); \
+    SLM_DOT_STEP(step_u8x4(e6, o6), 30u); \
+    e6 = (e6 + (e6 << 1u)) & 0x00FF00FFu; o6 = (o6 + (o6 << 1u)) & 0x00FF00FFu; \
+    SLM_DOT_STEP(step_u8x4(e6, o6), 31u); \
+    A0 = fma(float(s0 - sh_sum[0]), d * sh_sc[0], A0); \
+    A1 = fma(float(s1 - sh_sum[1]), d * sh_sc[1], A1); \
+    A2 = fma(float(s2 - sh_sum[2]), d * sh_sc[2], A2); \
+    A3 = fma(float(s3 - sh_sum[3]), d * sh_sc[3], A3); \
+    A4 = fma(float(s4 - sh_sum[4]), d * sh_sc[4], A4); \
+    A5 = fma(float(s5 - sh_sum[5]), d * sh_sc[5], A5); \
+    A6 = fma(float(s6 - sh_sum[6]), d * sh_sc[6], A6); \
+    A7 = fma(float(s7 - sh_sum[7]), d * sh_sc[7], A7); \
+} while (false)
+#endif
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -193,8 +266,12 @@ void main() {
     uint k4 = pc.k >> 2u;
     bool is_active = (col < pc.n);
 
-    float g_acc[M_TILE], u_acc[M_TILE];
-    for (uint mt = 0u; mt < M_TILE; ++mt) { g_acc[mt] = 0.0; u_acc[mt] = 0.0; }
+    float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0;
+    float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
+#if M_TILE == 8
+    float g4 = 0.0, g5 = 0.0, g6 = 0.0, g7 = 0.0;
+    float u4 = 0.0, u5 = 0.0, u6 = 0.0, u7 = 0.0;
+#endif
     uint rg = col * rw, ru = (pc.n + col) * rw;
 
     for (uint blk = 0u; blk < nb; ++blk) {
@@ -212,15 +289,37 @@ void main() {
         if (is_active) {
             uint bo = blk * bw;
             for (uint p = 0u; p < pc.planes; ++p) {
-                armb_slm_row_plane(rg + bo + 7u * p, g_acc);
-                if (pc.mode != 0u) armb_slm_row_plane(ru + bo + 7u * p, u_acc);
+                ARMB_SLM_PLANE(rg + bo + 7u * p, g0, g1, g2, g3, g4, g5, g6, g7);
+                if (pc.mode != 0u) {
+                    ARMB_SLM_PLANE(ru + bo + 7u * p, u0, u1, u2, u3, u4, u5, u6, u7);
+                }
             }
         }
         barrier();
     }
     if (is_active) {
-        for (uint mt = 0u; mt < M_TILE; ++mt) {
-            Y[(tok0 + mt) * pc.n + col] = (pc.mode == 0u) ? g_acc[mt] : (tf_silu(g_acc[mt]) * u_acc[mt]);
+        if (pc.mode == 0u) {
+            Y[(tok0 + 0u) * pc.n + col] = g0;
+            Y[(tok0 + 1u) * pc.n + col] = g1;
+            Y[(tok0 + 2u) * pc.n + col] = g2;
+            Y[(tok0 + 3u) * pc.n + col] = g3;
+#if M_TILE == 8
+            Y[(tok0 + 4u) * pc.n + col] = g4;
+            Y[(tok0 + 5u) * pc.n + col] = g5;
+            Y[(tok0 + 6u) * pc.n + col] = g6;
+            Y[(tok0 + 7u) * pc.n + col] = g7;
+#endif
+        } else {
+            Y[(tok0 + 0u) * pc.n + col] = tf_silu(g0) * u0;
+            Y[(tok0 + 1u) * pc.n + col] = tf_silu(g1) * u1;
+            Y[(tok0 + 2u) * pc.n + col] = tf_silu(g2) * u2;
+            Y[(tok0 + 3u) * pc.n + col] = tf_silu(g3) * u3;
+#if M_TILE == 8
+            Y[(tok0 + 4u) * pc.n + col] = tf_silu(g4) * u4;
+            Y[(tok0 + 5u) * pc.n + col] = tf_silu(g5) * u5;
+            Y[(tok0 + 6u) * pc.n + col] = tf_silu(g6) * u6;
+            Y[(tok0 + 7u) * pc.n + col] = tf_silu(g7) * u7;
+#endif
         }
     }
 }
