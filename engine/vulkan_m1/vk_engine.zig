@@ -969,6 +969,15 @@ const ExpertCache = struct {
     emb_cache_keys: [EMB_CACHE_SIZE]u32 = @splat(0xffff_ffff),
     emb_cache_vals: []u8 = &.{},
     bg_pf_slots: [8]i32 = @splat(-1),
+    // Opt-in cache race/invariant audit (TF_VK_CACHE_AUDIT=1; zero overhead when off).
+    audit_on: bool = false,
+    slot_pending: []std.atomic.Value(u32) = &.{},
+    audit_checks: u64 = 0,
+    audit_pending_hits: u64 = 0,
+    audit_sinfo_changes: u64 = 0,
+    audit_pool_mismatches: u64 = 0,
+    audit_overlap_hits: u64 = 0,
+    audit_logged: u32 = 0,
 
     fn startWorkers(ec: *ExpertCache, a: std.mem.Allocator, dir: []const u8, r: *reader_mod.Reader) !void {
         ec.r_ptr = r;
@@ -1429,6 +1438,9 @@ const ExpertCache = struct {
     fn loadOneProj(ec: *ExpertCache, r: *reader_mod.Reader, m: MissProj, tid: usize) void {
         const sl = m.pslot;
         if (m.chunk_idx == 253) {
+            defer if (ec.audit_on and !m.is_stage and sl < ec.slot_pending.len) {
+                _ = ec.slot_pending[sl].fetchSub(1, .acq_rel);
+            };
             const e = ec.ts_ents[m.layer * 256 + m.eid];
             const tot: usize = @as(usize, e.gu) + @as(usize, e.dn);
             if (tot == 0) {
@@ -1446,16 +1458,17 @@ const ExpertCache = struct {
             const part_len: usize = (p1 - p0) << 12;
             if (part_len == 0) return;
 
-            const is_p1_pool = (ec.slots_p2 < ec.slots and sl >= ec.slots_p2);
-            const is_w3 = !is_p1_pool and (sl >= ec.p2_w1_end);
-            const is_w1 = !is_p1_pool and !is_w3 and (sl >= ec.p2_w0_end);
-            const local_sl: usize = if (is_p1_pool) sl - ec.slots_p2 else if (is_w3) sl - ec.p2_w1_end else if (is_w1) sl - ec.p2_w0_end else sl;
-            const stride_u: usize = if (is_p1_pool) ec.w_stride_p1 else ec.w_stride;
-            const wbuf = if (is_p1_pool) ec.b_w2 else if (is_w3) ec.b_w3 else if (is_w1) ec.b_w1 else ec.b_w0;
+            const loc = perf_runtime.tsSlotLocation(sl, ec.slots, ec.slots_p2, ec.p2_w0_end, ec.p2_w1_end, ec.w_stride, ec.w_stride_p1);
+            const wbuf = switch (loc.buf_id) {
+                0 => ec.b_w0,
+                1 => ec.b_w1,
+                2 => ec.b_w2,
+                3 => ec.b_w3,
+            };
             const dst: []u8 = if (m.is_stage)
                 ec.stage_w[sl * ec.maxStride() + part_off ..][0..part_len]
             else
-                wbuf.ptr[local_sl * stride_u + part_off ..][0..part_len];
+                wbuf.ptr[loc.local_sl * loc.stride + part_off ..][0..part_len];
 
             // True O_DIRECT flash read: try direct-to-VRAM once; on Android/Adreno KGSL VM_PFNMAP memory
             // O_DIRECT into VkDeviceMemory returns EFAULT, so immediately switch to aligned O_DIRECT into
@@ -1483,12 +1496,7 @@ const ExpertCache = struct {
                 return;
             }
             if (ci == 0 and !m.is_stage) {
-                const words: u32 = @intCast((local_sl * stride_u) / 4);
-                std.debug.assert(words <= 0x1fff_ffff); // bits 29..31 of SINFO hold the buffer and plane flags
-                const flags: u32 = (if (is_p1_pool or is_w3) @as(u32, 1 << 29) else 0) |
-                    (if (e.two) @as(u32, 1 << 30) else 0) |
-                    (if (is_w1 or is_w3) @as(u32, 1 << 31) else 0);
-                ec.b_ts_sinfo.asU32()[sl] = words | flags;
+                ec.b_ts_sinfo.asU32()[sl] = perf_runtime.encodeTsSinfo(loc, e.two);
             }
             return;
         }
@@ -1761,6 +1769,18 @@ const ExpertCache = struct {
         @memset(ple_cache_keys, std.math.maxInt(u64));
         const ple_cache_vals = try a.alloc(u16, PLE_CACHE_SIZE * 128);
         const emb_cache_vals = try a.alloc(u8, EMB_CACHE_SIZE * @as(usize, d) * 2);
+        const audit_on: bool = blk_aud: {
+            if (std.c.getenv("TF_VK_CACHE_AUDIT")) |ea| {
+                const s = std.mem.span(ea);
+                if (s.len > 0 and s[0] != '0') break :blk_aud true;
+            }
+            break :blk_aud false;
+        };
+        const slot_pending: []std.atomic.Value(u32) = if (audit_on) blk_sp: {
+            const sp_arr = try a.alloc(std.atomic.Value(u32), slots);
+            for (sp_arr) |*v| v.* = std.atomic.Value(u32).init(0);
+            break :blk_sp sp_arr;
+        } else &.{};
         return .{
             .slots = slots,
             .half_slots = half_slots,
@@ -1800,11 +1820,23 @@ const ExpertCache = struct {
             .ple_cache_keys = ple_cache_keys,
             .ple_cache_vals = ple_cache_vals,
             .emb_cache_vals = emb_cache_vals,
+            .audit_on = audit_on,
+            .slot_pending = slot_pending,
         };
     }
 
     fn deinit(ec: *ExpertCache, a: std.mem.Allocator) void {
         ec.stopWorkers(a);
+        if (ec.audit_on) {
+            std.debug.print("VK_CACHE_AUDIT summary checks={d} pending={d} sinfo_changed={d} pool_mismatch={d} overlap={d}\n", .{
+                ec.audit_checks,
+                ec.audit_pending_hits,
+                ec.audit_sinfo_changes,
+                ec.audit_pool_mismatches,
+                ec.audit_overlap_hits,
+            });
+        }
+        if (ec.slot_pending.len > 0) a.free(ec.slot_pending);
         if (ec.ple_cache_keys.len > 0) a.free(ec.ple_cache_keys);
         if (ec.ple_cache_vals.len > 0) a.free(ec.ple_cache_vals);
         if (ec.emb_cache_vals.len > 0) a.free(ec.emb_cache_vals);
@@ -1926,6 +1958,9 @@ const ExpertCache = struct {
     inline fn enqueueExpertChunks(ec: *ExpertCache, layer: usize, eid: u32, pslot: usize, is_stage: bool, ts_chunks: u8, n_jobs: *usize) void {
         if (ec.ts_on) {
             const nc: u8 = @max(@as(u8, 1), @min(@as(u8, 4), ts_chunks));
+            if (ec.audit_on and !is_stage and pslot < ec.slot_pending.len) {
+                _ = ec.slot_pending[pslot].fetchAdd(nc, .acq_rel);
+            }
             for (0..nc) |ci| {
                 ec.miss_jobs[n_jobs.*] = .{
                     .layer = layer,
@@ -2604,6 +2639,7 @@ const ExpertCache = struct {
         for (cands[0..nc], 0..) |eid, ci| {
             if (n_sel >= cap_pf or eid >= 256) break;
             const key: usize = next_layer * 256 + eid;
+            if (ec.ts_on and ec.ts_ents[key].absent) continue;
             if (ec.key_to_slot[key] >= 0) continue;
             sel_eids[n_sel] = eid;
             sel_shared[n_sel] = (ci < n_shared);
@@ -2649,16 +2685,11 @@ const ExpertCache = struct {
             if (ec.slot_key[psu] >= 0) {
                 ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
             }
+            // Keep slot unpublished until all pread chunks finish so GPU/chaining can never observe partial data.
+            ec.slot_key[psu] = -1;
             if (use_async) {
-                // Keep slot unpublished until pread finishes so GPU/chaining can never observe partial data.
-                ec.slot_key[psu] = -1;
                 ec.bg_pf_keys[si] = key;
                 ec.bg_pf_slots[si] = pslot;
-            } else {
-                ec.slot_key[psu] = @intCast(key);
-                ec.key_to_slot[key] = pslot;
-                ec.touchLru(pslot);
-                if (ec.evict_lfu) ec.heat[key] +|= (1 << 14);
             }
             ec.enqueueExpertChunks(next_layer, eid, psu, false, ts_chunks, &n_jobs);
             ec.loads += 1;
@@ -2678,7 +2709,153 @@ const ExpertCache = struct {
             ec.gen.store(g, .release);
             futexWakeAll(&ec.gen);
         } else {
-            ec.runJobs(r, n_jobs) catch {};
+            if (ec.runJobs(r, n_jobs)) |_| {
+                for (0..n_enq) |si| {
+                    const eid = plan.pf_eids[si];
+                    const pslot = plan.pf_slots[si];
+                    const key: usize = next_layer * 256 + eid;
+                    const psu: usize = @intCast(pslot);
+                    ec.slot_key[psu] = @intCast(key);
+                    ec.key_to_slot[key] = pslot;
+                    ec.touchLru(pslot);
+                    if (ec.evict_lfu) ec.heat[key] +|= (1 << 14);
+                }
+            } else |_| {}
+        }
+    }
+
+    const AuditSnap = struct {
+        slots: [16]u32 = @splat(0),
+        sinfos: [16]u32 = @splat(0),
+        n: usize = 0,
+    };
+
+    fn auditValidateSlot(ec: *ExpertCache, layer: usize, slot: u32, info: u32, tag: []const u8) void {
+        ec.audit_checks += 1;
+        if (slot >= ec.slots) {
+            ec.audit_pool_mismatches += 1;
+            if (ec.audit_logged < 64) {
+                ec.audit_logged += 1;
+                std.debug.print("VK_CACHE_AUDIT OOB_SLOT tag={s} layer={d} slot={d}/{d}\n", .{ tag, layer, slot, ec.slots });
+            }
+            return;
+        }
+        const pend = if (slot < ec.slot_pending.len) ec.slot_pending[slot].load(.acquire) else 0;
+        if (pend != 0) {
+            ec.audit_pending_hits += 1;
+            if (ec.audit_logged < 64) {
+                ec.audit_logged += 1;
+                std.debug.print("VK_CACHE_AUDIT PENDING_AT_SUBMIT tag={s} layer={d} slot={d} pending={d} sinfo=0x{x}\n", .{ tag, layer, slot, pend, info });
+            }
+        }
+        if (ec.bg_active) {
+            for (0..ec.bg_pf_cnt) |bi| {
+                if (ec.bg_pf_slots[bi] == @as(i32, @intCast(slot))) {
+                    ec.audit_overlap_hits += 1;
+                    if (ec.audit_logged < 64) {
+                        ec.audit_logged += 1;
+                        std.debug.print("VK_CACHE_AUDIT BG_OVERLAP tag={s} layer={d} slot={d} bg_key={d}\n", .{ tag, layer, slot, ec.bg_pf_keys[bi] });
+                    }
+                    break;
+                }
+            }
+        }
+        if (ec.ts_on) {
+            const sk = ec.slot_key[slot];
+            if (sk < 0) {
+                ec.audit_pool_mismatches += 1;
+                if (ec.audit_logged < 64) {
+                    ec.audit_logged += 1;
+                    std.debug.print("VK_CACHE_AUDIT UNPUBLISHED_SLOT tag={s} layer={d} slot={d} sinfo=0x{x}\n", .{ tag, layer, slot, info });
+                }
+                return;
+            }
+            const ku: usize = @intCast(sk);
+            const ent = ec.ts_ents[ku];
+            const loc = perf_runtime.tsSlotLocation(slot, ec.slots, ec.slots_p2, ec.p2_w0_end, ec.p2_w1_end, ec.w_stride, ec.w_stride_p1);
+            const want_info = perf_runtime.encodeTsSinfo(loc, ent.two);
+            const want_main = ec.inMainPool(ent.two);
+            const in_main = (ec.slots_p2 == ec.slots) or (slot < ec.slots_p2);
+            if (ent.absent or info != want_info or want_main != in_main) {
+                ec.audit_pool_mismatches += 1;
+                if (ec.audit_logged < 64) {
+                    ec.audit_logged += 1;
+                    std.debug.print("VK_CACHE_AUDIT SINFO_OR_POOL_MISMATCH tag={s} layer={d} slot={d} key={d} absent={} two={} got=0x{x} want=0x{x}\n", .{
+                        tag, layer, slot, ku, ent.absent, ent.two, info, want_info,
+                    });
+                }
+            }
+        }
+    }
+
+    fn auditSnapshotUnion(ec: *ExpertCache, layer: usize, um: []const u32, n: usize, tag: []const u8) AuditSnap {
+        var snap: AuditSnap = .{ .n = @min(n, 16) };
+        const sinfo_all = ec.b_ts_sinfo.asU32();
+        for (0..snap.n) |i| {
+            const slot = um[i * 4];
+            const info = if (slot < ec.slots) sinfo_all[slot] else 0;
+            snap.slots[i] = slot;
+            snap.sinfos[i] = info;
+            ec.auditValidateSlot(layer, slot, info, tag);
+        }
+        return snap;
+    }
+
+    fn auditCheckDisjoint(ec: *ExpertCache, layer: usize, hit_um: []const u32, n_hit: usize, miss_um: []const u32, n_miss: usize) void {
+        const nh = @min(n_hit, 16);
+        const nm = @min(n_miss, 16);
+        for (0..nh) |hi| {
+            const hs = hit_um[hi * 4];
+            for (0..nm) |mi| {
+                if (hs == miss_um[mi * 4]) {
+                    ec.audit_overlap_hits += 1;
+                    if (ec.audit_logged < 64) {
+                        ec.audit_logged += 1;
+                        std.debug.print("VK_CACHE_AUDIT HIT_MISS_OVERLAP layer={d} slot={d}\n", .{ layer, hs });
+                    }
+                }
+            }
+        }
+    }
+
+    fn auditVerifySnapshot(ec: *ExpertCache, layer: usize, snap: *const AuditSnap, tag: []const u8) void {
+        const sinfo_all = ec.b_ts_sinfo.asU32();
+        for (0..snap.n) |i| {
+            const slot = snap.slots[i];
+            if (slot >= ec.slots) continue;
+            const now_info = sinfo_all[slot];
+            if (now_info != snap.sinfos[i]) {
+                ec.audit_sinfo_changes += 1;
+                if (ec.audit_logged < 64) {
+                    ec.audit_logged += 1;
+                    std.debug.print("VK_CACHE_AUDIT SINFO_CHANGED tag={s} layer={d} slot={d} before=0x{x} after=0x{x}\n", .{
+                        tag, layer, slot, snap.sinfos[i], now_info,
+                    });
+                }
+            }
+            const pend = if (slot < ec.slot_pending.len) ec.slot_pending[slot].load(.acquire) else 0;
+            if (pend != 0) {
+                ec.audit_pending_hits += 1;
+                if (ec.audit_logged < 64) {
+                    ec.audit_logged += 1;
+                    std.debug.print("VK_CACHE_AUDIT PENDING_AFTER_WAIT tag={s} layer={d} slot={d} pending={d}\n", .{ tag, layer, slot, pend });
+                }
+            }
+        }
+    }
+
+    fn auditCheckChained(ec: *ExpertCache, base_layer: usize, n_chained: u32, ind: []const u32, uchain: []const u32) void {
+        const sinfo_all = ec.b_ts_sinfo.asU32();
+        for (0..n_chained) |ci| {
+            const ok_u = ind[ci * 128 + 76];
+            if (ok_u == 0) break;
+            const Lc = base_layer + 1 + ci;
+            const ubase = ci * 16 * 4;
+            for (0..@min(ok_u, 16)) |ui| {
+                const slot = uchain[ubase + ui * 4];
+                const info = if (slot < ec.slots) sinfo_all[slot] else 0;
+                ec.auditValidateSlot(Lc, slot, info, "chain");
+            }
         }
     }
 
@@ -6450,6 +6627,8 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             const fuse_wb = use_hit_overlap and ((L + 1 < eng.mc.layers and !eng.layers[L + 1].has_ple) or (L + 1 == eng.mc.layers and want_logits));
             var check_hit_n: usize = 0;
             var check_miss_n: usize = 0;
+            var audit_hit_snap: ExpertCache.AuditSnap = .{};
+            var audit_miss_snap: ExpertCache.AuditSnap = .{};
             var st_d1: u64 = 0;
 
             if (use_hit_overlap) {
@@ -6464,6 +6643,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         sp = .{ .n_hit = bg_st.n_hit, .n_miss = 0, .n_jobs = 0 };
                     } else if (bg_st.n_hit > 0) {
                         // Submit cmd_aux immediately so GPU runs hits + shared expert while waitBgPrefetch finishes!
+                        if (eng.ec.audit_on) {
+                            audit_hit_snap = eng.ec.auditSnapshotUnion(L, eng.ec.b_union_hit.asU32(), bg_st.n_hit, "aux_bg");
+                        }
                         if (c.tf_vk_l0_begin_aux(eng.vk) != 0) return error.VkBeginFailed;
                         eng.tsRecordUpSet(eng.s_ts_gu_hit, bg_st.n_hit, 2, true);
                         const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
@@ -6493,7 +6675,13 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 check_miss_n = sp.n_miss;
 
                 if (sp.n_miss > 0 and sp.n_hit > 0) {
+                    if (eng.ec.audit_on) {
+                        eng.ec.auditCheckDisjoint(L, eng.ec.b_union_hit.asU32(), sp.n_hit, eng.ec.b_union.asU32(), sp.n_miss);
+                    }
                     if (!aux_submitted) {
+                        if (eng.ec.audit_on) {
+                            audit_hit_snap = eng.ec.auditSnapshotUnion(L, eng.ec.b_union_hit.asU32(), sp.n_hit, "aux");
+                        }
                         // Exact Hit-First Async Overlap: GPU runs hit experts + shared expert on cmd_aux
                         // WHILE CPU threads read the exact miss experts via O_DIRECT into disjoint VRAM slots!
                         if (c.tf_vk_l0_begin_aux(eng.vk) != 0) return error.VkBeginFailed;
@@ -6513,6 +6701,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
 
                     if (sp.n_jobs > 0) try eng.ec.runJobs(&eng.r, sp.n_jobs);
+                    if (eng.ec.audit_on) {
+                        audit_miss_snap = eng.ec.auditSnapshotUnion(L, eng.ec.b_union.asU32(), sp.n_miss, "miss");
+                    }
                     st_d1 = if (st_on) nowNs() else 0;
                     if (st_on) step_timing.demand_ns += st_d1 - st_d0;
 
@@ -6534,6 +6725,13 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     if (gp) c.tf_vk_l0_ts(eng.vk, 2);
                 } else {
                     if (sp.n_miss > 0) try eng.ec.runJobs(&eng.r, sp.n_jobs);
+                    if (eng.ec.audit_on) {
+                        if (sp.n_hit > 0) {
+                            audit_hit_snap = eng.ec.auditSnapshotUnion(L, eng.ec.b_union_hit.asU32(), sp.n_hit, "all_hit");
+                        } else if (sp.n_miss > 0) {
+                            audit_miss_snap = eng.ec.auditSnapshotUnion(L, eng.ec.b_union.asU32(), sp.n_miss, "all_miss");
+                        }
+                    }
                     st_d1 = if (st_on) nowNs() else 0;
                     if (st_on) step_timing.demand_ns += st_d1 - st_d0;
 
@@ -6570,6 +6768,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 if (bg_still_running) eng.ec.waitBgPrefetch(&eng.r);
                 const st_d0: u64 = if (st_on) nowNs() else 0;
                 const n_uniq = try eng.ec.demandUnionM2(&eng.r, L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
+                if (eng.ec.audit_on) {
+                    audit_miss_snap = eng.ec.auditSnapshotUnion(L, eng.ec.b_union.asU32(), n_uniq, "m2");
+                }
                 check_miss_n = n_uniq;
                 st_d1 = if (st_on) nowNs() else 0;
                 if (st_on) step_timing.demand_ns += st_d1 - st_d0;
@@ -6695,6 +6896,13 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         step_timing.gp_router += tms[3] - tms[6];
                     }
                     if (L == 0) step_timing.gp_steps += 1;
+                }
+            }
+            if (eng.ec.audit_on) {
+                if (audit_hit_snap.n > 0) eng.ec.auditVerifySnapshot(L, &audit_hit_snap, "hit");
+                if (audit_miss_snap.n > 0) eng.ec.auditVerifySnapshot(L, &audit_miss_snap, "miss");
+                if (n_chained > 0) {
+                    eng.ec.auditCheckChained(L, n_chained, eng.b_ind_chain.asU32(), eng.b_union_chain.asU32());
                 }
             }
             if (eng.ts_check_left > 0 and (L == 0 or L == 20 or L == 39)) {
@@ -8142,6 +8350,14 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
                     if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     if (nb_tiles > 0) {
+                        if (eng.ec.audit_on and eng.ts_on) {
+                            const sinfo_all = eng.ec.b_ts_sinfo.asU32();
+                            for (0..nb_tiles) |ti| {
+                                const sl = tiles_u32[ti * 4];
+                                const info = if (sl < eng.ec.slots) sinfo_all[sl] else 0;
+                                eng.ec.auditValidateSlot(L, sl, info, "prefill_ov");
+                            }
+                        }
                         if (eng.ts_on) {
                             const pc_gu: PcTsMb = .{ .n_tiles = nb_tiles, .n = eng.MI, .k = eng.D };
                             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_GATE_UP_MB, s_gus, &pc_gu, @sizeOf(PcTsMb), (eng.MI + 1) / 2, nb_tiles, 1);
@@ -8598,9 +8814,15 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
         const pc_sd: PcQ8 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S };
 
+        var audit_hit_snap: ExpertCache.AuditSnap = .{};
+        var audit_miss_snap: ExpertCache.AuditSnap = .{};
         if (eng.ts_on and eng.hit_overlap) {
             const sp = eng.ec.planUnionM2Split(40, eng.b_picks.asU32()[0..eng.TK], &.{});
             if (sp.n_miss > 0 and sp.n_hit > 0) {
+                if (eng.ec.audit_on) {
+                    eng.ec.auditCheckDisjoint(40, eng.ec.b_union_hit.asU32(), sp.n_hit, eng.ec.b_union.asU32(), sp.n_miss);
+                    audit_hit_snap = eng.ec.auditSnapshotUnion(40, eng.ec.b_union_hit.asU32(), sp.n_hit, "mtp_aux");
+                }
                 if (c.tf_vk_l0_begin_aux(vk) != 0) return error.VkBeginFailed;
                 eng.tsRecordUpSet(eng.s_ts_gu_hit, sp.n_hit, 1, true);
                 c.tf_vk_l0_dispatch_nb(vk, eng.p_sh_gua, ms.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
@@ -8610,6 +8832,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 if (c.tf_vk_l0_submit_aux(vk) != 0) return error.VkSubmitFailed;
 
                 try eng.ec.runJobs(&eng.r, sp.n_jobs);
+                if (eng.ec.audit_on) {
+                    audit_miss_snap = eng.ec.auditSnapshotUnion(40, eng.ec.b_union.asU32(), sp.n_miss, "mtp_miss");
+                }
 
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 eng.tsRecordUpSet(eng.s_ts_gu, sp.n_miss, 1, false);
@@ -8618,6 +8843,13 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 c.tf_vk_l0_barrier(vk);
             } else {
                 if (sp.n_miss > 0) try eng.ec.runJobs(&eng.r, sp.n_jobs);
+                if (eng.ec.audit_on) {
+                    if (sp.n_hit > 0) {
+                        audit_hit_snap = eng.ec.auditSnapshotUnion(40, eng.ec.b_union_hit.asU32(), sp.n_hit, "mtp_hit");
+                    } else if (sp.n_miss > 0) {
+                        audit_miss_snap = eng.ec.auditSnapshotUnion(40, eng.ec.b_union.asU32(), sp.n_miss, "mtp_miss");
+                    }
+                }
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 const use_gu = if (sp.n_hit > 0) eng.s_ts_gu_hit else eng.s_ts_gu;
                 const use_dn = if (sp.n_hit > 0) eng.s_ts_dn_hit else eng.s_ts_dn;
@@ -8674,6 +8906,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
         if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+        if (eng.ec.audit_on) {
+            if (audit_hit_snap.n > 0) eng.ec.auditVerifySnapshot(40, &audit_hit_snap, "mtp_hit");
+            if (audit_miss_snap.n > 0) eng.ec.auditVerifySnapshot(40, &audit_miss_snap, "mtp_miss");
+        }
         const am_out = eng.b_am_out.asU32();
         if (am_out[1] != 0) return error.NonfiniteLogit;
         eng.last_draft_margin = @bitCast(am_out[2]);
@@ -8746,6 +8982,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const ind = eng.b_ind_chain.asU32();
         const ok_u = ind[76];
         if (ok_u == 0) return null;
+        if (eng.ec.audit_on) {
+            eng.ec.auditCheckChained(39, 1, ind, eng.b_union_chain.asU32());
+        }
         eng.ec.ageHeat(40);
         for (0..ok_u) |ui| {
             const packed_e = ind[80 + ui];

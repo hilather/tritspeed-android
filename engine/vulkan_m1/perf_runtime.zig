@@ -297,6 +297,57 @@ pub fn splitMostlyOnePlane(total_bytes: usize, per_one: usize, per_two: usize, n
     return .{ .main = @intCast(main), .aux = @intCast(aux) };
 }
 
+pub const TsSlotLoc = struct {
+    buf_id: u2,
+    local_sl: usize,
+    stride: usize,
+    words: u32,
+};
+
+pub const TsSinfoDecoded = struct {
+    words: u32,
+    buf_id: u2,
+    planes: u8,
+};
+
+/// Maps a global ternary cache slot `sl` to its backing SSBO (`0=W0, 1=W1, 2=W2, 3=W3`), local slot index,
+/// byte stride, and 32-bit word offset inside that SSBO. Matches `loadOneProj` and all `moe_ptq_*` shaders.
+pub fn tsSlotLocation(
+    sl: usize,
+    slots: u32,
+    slots_p2: u32,
+    p2_w0_end: u32,
+    p2_w1_end: u32,
+    w_stride: u32,
+    w_stride_p1: u32,
+) TsSlotLoc {
+    const is_p1_pool = (slots_p2 < slots and sl >= slots_p2);
+    const is_w3 = !is_p1_pool and (sl >= p2_w1_end);
+    const is_w1 = !is_p1_pool and !is_w3 and (sl >= p2_w0_end);
+    const local_sl: usize = if (is_p1_pool) sl - slots_p2 else if (is_w3) sl - p2_w1_end else if (is_w1) sl - p2_w0_end else sl;
+    const stride_u: usize = if (is_p1_pool) w_stride_p1 else w_stride;
+    const buf_id: u2 = if (is_p1_pool) 2 else if (is_w3) 3 else if (is_w1) 1 else 0;
+    const words: u32 = @intCast((local_sl * stride_u) / 4);
+    return .{ .buf_id = buf_id, .local_sl = local_sl, .stride = stride_u, .words = words };
+}
+
+/// Encodes `ts_sinfo[slot]`: bits 0..28 word offset | bit 30 two planes | buffer = (bit29 << 1) | bit31.
+pub fn encodeTsSinfo(loc: TsSlotLoc, two_planes: bool) u32 {
+    std.debug.assert(loc.words <= 0x1fff_ffff);
+    const bit29: u32 = if ((loc.buf_id & 2) != 0) @as(u32, 1 << 29) else 0;
+    const bit30: u32 = if (two_planes) @as(u32, 1 << 30) else 0;
+    const bit31: u32 = if ((loc.buf_id & 1) != 0) @as(u32, 1 << 31) else 0;
+    return loc.words | bit29 | bit30 | bit31;
+}
+
+/// Decodes `ts_sinfo[slot]` using the exact bit layout read by `moe_ptq_*_m2.comp` and `moe_ptq_*_mb.comp`.
+pub fn decodeTsSinfo(info: u32) TsSinfoDecoded {
+    const buf_id: u2 = @intCast((((info >> 29) & 1) << 1) | ((info >> 31) & 1));
+    const planes: u8 = @intCast(((info >> 30) & 1) + 1);
+    const words: u32 = info & 0x1fff_ffff;
+    return .{ .words = words, .buf_id = buf_id, .planes = planes };
+}
+
 test "mostly-one-plane packs get slots for every expert when they fit" {
     try std.testing.expect(mostlyOnePlane(7450, 53));
     try std.testing.expect(!mostlyOnePlane(7503, 0));
@@ -307,10 +358,281 @@ test "mostly-one-plane packs get slots for every expert when they fit" {
     const full = splitMostlyOnePlane(5300 * mb, one, two, 7450, 53);
     try std.testing.expectEqual(@as(u32, 7450), full.main);
     try std.testing.expectEqual(@as(u32, 53), full.aux);
+    const full5000 = splitMostlyOnePlane(5000 * mb, one, two, 7450, 53);
+    try std.testing.expectEqual(@as(u32, 7450), full5000.main);
+    try std.testing.expectEqual(@as(u32, 53), full5000.aux);
     const small = splitMostlyOnePlane(3000 * mb, one, two, 7450, 53);
     try std.testing.expectEqual(@as(u32, 53), small.aux);
     try std.testing.expect(small.main < 7450 and small.main > 4000);
     try std.testing.expect(@as(usize, small.main) * one + @as(usize, small.aux) * two <= 3000 * mb);
+}
+
+test "mostly-one-plane expert cache pool isolation, sinfo encoding, absent masking, and pending publish" {
+    const a = std.testing.allocator;
+    const n_layers: usize = 41;
+    const n_exp: usize = 256;
+    const total_keys: usize = n_layers * n_exp;
+    const w_one: u32 = 688128;
+    const w_two: u32 = 1376256;
+    const s_stride: u32 = 256;
+    const mb: usize = 1024 * 1024;
+
+    // Build a synthetic index matching the pruned one-plane pack: 7,450 one-plane, 53 two-plane, 2,993 absent.
+    const Ent = struct { two: bool = false, absent: bool = true };
+    const ents = try a.alloc(Ent, total_keys);
+    defer a.free(ents);
+    @memset(ents, .{});
+
+    var kept_keys: std.ArrayList(usize) = .empty;
+    defer kept_keys.deinit(a);
+    var n_one: u32 = 0;
+    var n_two: u32 = 0;
+    for (0..n_layers) |L| {
+        const keep_l: usize = if (L == 40) 128 else 185;
+        for (0..n_exp) |e| {
+            const key = L * n_exp + e;
+            if (e < keep_l and (n_one + n_two) < 7503) {
+                const make_two = (n_two < 53) and (L >= 13) and (e % 37 == 0);
+                ents[key] = .{ .two = make_two, .absent = false };
+                if (make_two) n_two += 1 else n_one += 1;
+                try kept_keys.append(a, key);
+            }
+        }
+    }
+    // Top up remaining two-plane experts up to 53 if needed.
+    var ti: usize = kept_keys.items.len;
+    while (n_two < 53 and ti > 0) {
+        ti -= 1;
+        const k = kept_keys.items[ti];
+        if (!ents[k].two) {
+            ents[k].two = true;
+            n_two += 1;
+            n_one -= 1;
+        }
+    }
+    try std.testing.expectEqual(@as(u32, 7450), n_one);
+    try std.testing.expectEqual(@as(u32, 53), n_two);
+    try std.testing.expect(mostlyOnePlane(n_one, n_two));
+
+    // Exercise both full-fit (5,000 MB) and evicting (2,500 MB) budgets.
+    const budgets = [_]usize{ 5000, 2500 };
+    for (budgets) |cache_mb| {
+        const per_one: usize = @as(usize, w_one) + s_stride + 12;
+        const per_two: usize = @as(usize, w_two) + s_stride + 12;
+        const max_per_ssbo: u32 = @intCast((@as(usize, 2040) * mb) / w_one);
+        const max_aux: u32 = @intCast((@as(usize, 2040) * mb) / w_two);
+        const split = splitMostlyOnePlane(cache_mb * mb, per_one, per_two, n_one, n_two);
+        const slots_p2: u32 = @min(split.main, max_per_ssbo * 3);
+        const slots_p1: u32 = @min(split.aux, max_aux);
+        const slots: u32 = slots_p2 + slots_p1;
+        var p2_w0_end: u32 = (slots_p2 + 1) / 2;
+        var p2_w1_end: u32 = slots_p2;
+        if (slots_p2 > max_per_ssbo * 2) {
+            const s0: u32 = (slots_p2 + 2) / 3;
+            const s1: u32 = (slots_p2 - s0 + 1) / 2;
+            p2_w0_end = s0;
+            p2_w1_end = s0 + s1;
+        }
+
+        const key_to_slot = try a.alloc(i32, total_keys);
+        defer a.free(key_to_slot);
+        @memset(key_to_slot, -1);
+        const slot_key = try a.alloc(i32, slots);
+        defer a.free(slot_key);
+        @memset(slot_key, -1);
+        const ts_sinfo = try a.alloc(u32, slots);
+        defer a.free(ts_sinfo);
+        @memset(ts_sinfo, 0);
+        const pending = try a.alloc(u32, slots);
+        defer a.free(pending);
+        @memset(pending, 0);
+        var heat: [HEAT_TOTAL_KEYS]u32 = @splat(0);
+
+        var prng = std.Random.DefaultPrng.init(0x20261221 ^ cache_mb);
+        const rnd = prng.random();
+
+        // Simulate 4,000 steps of M=2 hit-overlap + async prefetch (2..4 chunks per load).
+        var bg_slots: [8]usize = undefined;
+        var bg_keys: [8]usize = undefined;
+        var bg_cnt: usize = 0;
+
+        for (0..4000) |step| {
+            const layer = step % n_layers;
+
+            // Complete any pending async prefetch before publishing; verify never published while pending > 0.
+            if (bg_cnt > 0 and (step & 1) == 0) {
+                for (0..bg_cnt) |bi| {
+                    const sl = bg_slots[bi];
+                    const bk = bg_keys[bi];
+                    try std.testing.expectEqual(@as(i32, -1), key_to_slot[bk]);
+                    try std.testing.expect(pending[sl] > 0);
+                    while (pending[sl] > 0) pending[sl] -= 1;
+                    slot_key[sl] = @intCast(bk);
+                    key_to_slot[bk] = @intCast(sl);
+                }
+                bg_cnt = 0;
+            }
+
+            // Pick 12 unique kept experts for this layer (biasing towards two-plane experts so W2 is heavily exercised).
+            var picks: [12]usize = undefined;
+            var n_picks: usize = 0;
+            var prot: [16]i32 = @splat(-1);
+            while (n_picks < picks.len) {
+                const key = if (n_picks == 0) blk: {
+                    // Pick a two-plane expert from any layer to stress the aux pool too.
+                    const idx = rnd.uintLessThan(usize, kept_keys.items.len);
+                    var k = kept_keys.items[idx];
+                    for (0..kept_keys.items.len) |off| {
+                        const cand = kept_keys.items[(idx + off) % kept_keys.items.len];
+                        if (ents[cand].two) {
+                            k = cand;
+                            break;
+                        }
+                    }
+                    break :blk k;
+                } else blk: {
+                    const idx = rnd.uintLessThan(usize, kept_keys.items.len);
+                    break :blk kept_keys.items[idx];
+                };
+                if (ents[key].absent) continue;
+                var dup = false;
+                for (picks[0..n_picks]) |p| if (p == key) {
+                    dup = true;
+                    break;
+                };
+                if (dup) continue;
+                picks[n_picks] = key;
+                if (key_to_slot[key] >= 0) prot[n_picks] = key_to_slot[key];
+                n_picks += 1;
+            }
+
+            // Finish pending bg prefetch before loading misses (mirrors stepPair waitBgPrefetch).
+            if (bg_cnt > 0) {
+                for (0..bg_cnt) |bi| {
+                    const sl = bg_slots[bi];
+                    const bk = bg_keys[bi];
+                    try std.testing.expectEqual(@as(i32, -1), key_to_slot[bk]);
+                    while (pending[sl] > 0) pending[sl] -= 1;
+                    slot_key[sl] = @intCast(bk);
+                    key_to_slot[bk] = @intCast(sl);
+                }
+                bg_cnt = 0;
+            }
+
+            for (picks[0..n_picks], 0..) |key, pi| {
+                try std.testing.expect(!ents[key].absent);
+                var sl_i = key_to_slot[key];
+                if (sl_i < 0) {
+                    const in_main = !ents[key].two; // aux_two == true
+                    const lo: usize = if (in_main) 0 else slots_p2;
+                    const hi: usize = if (in_main) slots_p2 else slots;
+                    sl_i = pickEvictVictimLfuRange(lo, hi, slot_key, &heat, &.{}, &.{}, prot[0..n_picks], layer);
+                    const sl: usize = @intCast(sl_i);
+                    // Must never evict a protected slot or land in the wrong pool.
+                    for (prot[0..n_picks]) |ps| try std.testing.expect(ps != sl_i);
+                    if (ents[key].two) {
+                        try std.testing.expect(sl >= slots_p2 and sl < slots);
+                    } else {
+                        try std.testing.expect(sl < slots_p2);
+                    }
+                    if (slot_key[sl] >= 0) key_to_slot[@intCast(slot_key[sl])] = -1;
+                    // Simulate 2-chunk load completing before GPU submit.
+                    pending[sl] = 2;
+                    const loc = tsSlotLocation(sl, slots, slots_p2, p2_w0_end, p2_w1_end, w_one, w_two);
+                    try std.testing.expect(loc.words <= 0x1fff_ffff);
+                    ts_sinfo[sl] = encodeTsSinfo(loc, ents[key].two);
+                    pending[sl] -= 1; // chunk 0
+                    pending[sl] -= 1; // chunk 1
+                    try std.testing.expectEqual(@as(u32, 0), pending[sl]);
+                    slot_key[sl] = @intCast(key);
+                    key_to_slot[key] = sl_i;
+                    prot[pi] = sl_i;
+                }
+                // Verify GPU-visible sinfo & slot invariants at submit time.
+                const sl: usize = @intCast(sl_i);
+                try std.testing.expectEqual(@as(u32, 0), pending[sl]);
+                try std.testing.expectEqual(@as(i32, @intCast(key)), slot_key[sl]);
+                const dec = decodeTsSinfo(ts_sinfo[sl]);
+                if (ents[key].two) {
+                    try std.testing.expectEqual(@as(u8, 2), dec.planes);
+                    try std.testing.expectEqual(@as(u2, 2), dec.buf_id); // two-plane experts live in W2!
+                    try std.testing.expectEqual(@as(u32, @intCast(((sl - slots_p2) * w_two) / 4)), dec.words);
+                } else {
+                    try std.testing.expectEqual(@as(u8, 1), dec.planes);
+                    try std.testing.expect(dec.buf_id == 0 or dec.buf_id == 1 or dec.buf_id == 3);
+                }
+                heat[key] +|= 1 << 16;
+            }
+
+            // Launch 1-2 async prefetches while protecting current layer's `prot` (deduplicating candidates like planPrefetchNextM2).
+            for (0..2) |_| {
+                const cand = kept_keys.items[rnd.uintLessThan(usize, kept_keys.items.len)];
+                if (ents[cand].absent or key_to_slot[cand] >= 0) continue;
+                var dup_bg = false;
+                for (bg_keys[0..bg_cnt]) |bk| if (bk == cand) {
+                    dup_bg = true;
+                    break;
+                };
+                if (dup_bg) continue;
+                var pf_prot: [24]i32 = @splat(-1);
+                var pc: usize = n_picks;
+                for (0..n_picks) |i| pf_prot[i] = prot[i];
+                for (0..bg_cnt) |i| {
+                    pf_prot[pc] = @intCast(bg_slots[i]);
+                    pc += 1;
+                }
+                const in_main = !ents[cand].two;
+                const lo: usize = if (in_main) 0 else slots_p2;
+                const hi: usize = if (in_main) slots_p2 else slots;
+                const v = pickEvictVictimLfuRange(lo, hi, slot_key, &heat, &.{}, &.{}, pf_prot[0..pc], (layer + 1) % n_layers);
+                const vu: usize = @intCast(v);
+                for (prot[0..n_picks]) |ps| try std.testing.expect(ps != v);
+                if (slot_key[vu] >= 0) key_to_slot[@intCast(slot_key[vu])] = -1;
+                slot_key[vu] = -1; // unpublished while async chunks are pending!
+                pending[vu] = 2;
+                const loc = tsSlotLocation(vu, slots, slots_p2, p2_w0_end, p2_w1_end, w_one, w_two);
+                ts_sinfo[vu] = encodeTsSinfo(loc, ents[cand].two);
+                bg_slots[bg_cnt] = vu;
+                bg_keys[bg_cnt] = cand;
+                bg_cnt += 1;
+            }
+        }
+
+        // Verify no absent expert was ever published.
+        for (0..total_keys) |k| {
+            if (ents[k].absent) try std.testing.expectEqual(@as(i32, -1), key_to_slot[k]);
+        }
+    }
+}
+
+test "ts_sinfo encodes all 4 SSBOs cleanly for both twinplane and mostly-one-plane layouts" {
+    const w_one: u32 = 688128;
+    const w_two: u32 = 1376256;
+    // Mostly-one-plane (7450 one-plane across W0/W1/W3, 53 two-plane in W2):
+    const loc_w0 = tsSlotLocation(0, 7503, 7450, 2484, 4967, w_one, w_two);
+    const loc_w1 = tsSlotLocation(2484, 7503, 7450, 2484, 4967, w_one, w_two);
+    const loc_w3 = tsSlotLocation(4967, 7503, 7450, 2484, 4967, w_one, w_two);
+    const loc_w3_last = tsSlotLocation(7449, 7503, 7450, 2484, 4967, w_one, w_two);
+    const loc_w2 = tsSlotLocation(7450, 7503, 7450, 2484, 4967, w_one, w_two);
+    const loc_w2_last = tsSlotLocation(7502, 7503, 7450, 2484, 4967, w_one, w_two);
+
+    try std.testing.expectEqual(TsSinfoDecoded{ .words = 0, .buf_id = 0, .planes = 1 }, decodeTsSinfo(encodeTsSinfo(loc_w0, false)));
+    try std.testing.expectEqual(TsSinfoDecoded{ .words = 0, .buf_id = 1, .planes = 1 }, decodeTsSinfo(encodeTsSinfo(loc_w1, false)));
+    try std.testing.expectEqual(TsSinfoDecoded{ .words = 0, .buf_id = 3, .planes = 1 }, decodeTsSinfo(encodeTsSinfo(loc_w3, false)));
+    try std.testing.expect(loc_w3_last.words <= 0x1fff_ffff);
+    try std.testing.expectEqual(@as(u2, 3), decodeTsSinfo(encodeTsSinfo(loc_w3_last, false)).buf_id);
+    try std.testing.expectEqual(TsSinfoDecoded{ .words = 0, .buf_id = 2, .planes = 2 }, decodeTsSinfo(encodeTsSinfo(loc_w2, true)));
+    try std.testing.expectEqual(TsSinfoDecoded{ .words = @intCast((52 * @as(usize, w_two)) / 4), .buf_id = 2, .planes = 2 }, decodeTsSinfo(encodeTsSinfo(loc_w2_last, true)));
+
+    // Twinplane (two-plane across W0/W1/W3, one-plane in W2):
+    const tp_w0 = tsSlotLocation(0, 5000, 4000, 1334, 2667, w_two, w_one);
+    const tp_w1 = tsSlotLocation(1334, 5000, 4000, 1334, 2667, w_two, w_one);
+    const tp_w3 = tsSlotLocation(2667, 5000, 4000, 1334, 2667, w_two, w_one);
+    const tp_w2 = tsSlotLocation(4000, 5000, 4000, 1334, 2667, w_two, w_one);
+    try std.testing.expectEqual(TsSinfoDecoded{ .words = 0, .buf_id = 0, .planes = 2 }, decodeTsSinfo(encodeTsSinfo(tp_w0, true)));
+    try std.testing.expectEqual(TsSinfoDecoded{ .words = 0, .buf_id = 1, .planes = 2 }, decodeTsSinfo(encodeTsSinfo(tp_w1, true)));
+    try std.testing.expectEqual(TsSinfoDecoded{ .words = 0, .buf_id = 3, .planes = 2 }, decodeTsSinfo(encodeTsSinfo(tp_w3, true)));
+    try std.testing.expectEqual(TsSinfoDecoded{ .words = 0, .buf_id = 2, .planes = 1 }, decodeTsSinfo(encodeTsSinfo(tp_w2, false)));
 }
 
 /// Shared eviction victim selector used by both ExpertCache and host unit tests.
