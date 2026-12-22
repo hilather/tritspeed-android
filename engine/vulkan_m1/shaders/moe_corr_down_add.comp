@@ -1,0 +1,68 @@
+#version 450
+#include "common.glsl"
+
+// Per-expert FP16 low-rank down_proj correction add-on:
+// Adds `dot(Z_DN[u, tok, :], B_down[cslot, c, :])` in FP32 onto `b_moe_ys` before BF16 store.
+// Non-flagged experts (UNION[u].w == ~0u) exit immediately (0 memory reads/writes).
+// Uses packed 32-bit 2xBF16 read-modify-write (matching `heretic_col_scale.comp`) so adjacent
+// BF16 elements are always updated by the same thread (immune to any 16-bit sub-dword RMW hazards).
+//
+// UNION[u] = (slot, slot0 or ~0, slot1 or ~0, corr_slot or ~0).
+// Dispatch: (ceil((n / 2) / 64), n_uniq, 1) with 64 threads (n = d_model is even).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer UnionBuf { uvec4 UNION[]; };
+layout(set = 0, binding = 1) readonly buffer ZDnBuf { float Z_DN[]; };
+layout(set = 0, binding = 2) readonly buffer BDownBuf { uint16_t BD[]; };
+layout(set = 0, binding = 3) buffer OutBuf { uint YS[]; };
+
+layout(push_constant) uniform PC {
+    uint n_uniq;
+    uint topk;
+    uint n;     // d_model (even)
+    uint rank;  // <= 16
+} pc;
+
+void main() {
+    uint pair = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    uint c0 = pair * 2u;
+    uint u = gl_WorkGroupID.y;
+    if (c0 + 1u >= pc.n || u >= pc.n_uniq) return;
+
+    uvec4 ent = UNION[u];
+    uint cslot = ent.w;
+    if (cslot == 0xffffffffu || pc.rank == 0u) return;
+
+    bool has0 = ent.y != 0xffffffffu;
+    bool has1 = ent.z != 0xffffffffu;
+    uint n_pairs = pc.n >> 1u;
+    uint b0 = (cslot * pc.n + c0) * pc.rank;
+    uint b1 = b0 + pc.rank;
+
+    if (has0) {
+        uint z0 = (u * 2u + 0u) * pc.rank;
+        uint y0_idx = ent.y * n_pairs + pair;
+        uint packed = YS[y0_idx];
+        float acc0 = bf(uint16_t(packed & 0xffffu));
+        float acc1 = bf(uint16_t(packed >> 16u));
+        for (uint r = 0u; r < pc.rank; ++r) {
+            float zv = Z_DN[z0 + r];
+            acc0 = fma(zv, unpackHalf2x16(uint(BD[b0 + r])).x, acc0);
+            acc1 = fma(zv, unpackHalf2x16(uint(BD[b1 + r])).x, acc1);
+        }
+        YS[y0_idx] = uint(to_bf16(acc0)) | (uint(to_bf16(acc1)) << 16u);
+    }
+    if (has1) {
+        uint z1 = (u * 2u + 1u) * pc.rank;
+        uint y1_idx = (pc.topk + ent.z) * n_pairs + pair;
+        uint packed = YS[y1_idx];
+        float acc0 = bf(uint16_t(packed & 0xffffu));
+        float acc1 = bf(uint16_t(packed >> 16u));
+        for (uint r = 0u; r < pc.rank; ++r) {
+            float zv = Z_DN[z1 + r];
+            acc0 = fma(zv, unpackHalf2x16(uint(BD[b0 + r])).x, acc0);
+            acc1 = fma(zv, unpackHalf2x16(uint(BD[b1 + r])).x, acc1);
+        }
+        YS[y1_idx] = uint(to_bf16(acc0)) | (uint(to_bf16(acc1)) << 16u);
+    }
+}

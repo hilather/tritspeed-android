@@ -8,6 +8,7 @@ const ngram = @import("hybrid_ngram");
 const ple_decode = @import("ple_decode.zig");
 const ts_pack = @import("ts_pack.zig");
 const heretic = @import("heretic_edit.zig");
+const expert_corr = @import("expert_corr.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
 
@@ -85,6 +86,9 @@ const c = struct {
     pub const VK_PIPE_HERETIC_COL_SCALE: u32 = 70;
     pub const VK_PIPE_GDN_RECUR_CHUNK16: u32 = 71;
     pub const VK_PIPE_GDN_RECUR_CHUNK32: u32 = 72;
+    pub const VK_PIPE_MOE_CORR_PROJ: u32 = 73;
+    pub const VK_PIPE_TS_GATE_UP_M2_CORR: u32 = 74;
+    pub const VK_PIPE_MOE_CORR_DOWN_ADD: u32 = 75;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -203,6 +207,9 @@ const spv_heretic_moe_combine align(4) = @embedFile("shaders/spv/heretic_moe_com
 const spv_heretic_col_scale align(4) = @embedFile("shaders/spv/heretic_col_scale.spv").*;
 const spv_gdn_recur_chunk16 align(4) = @embedFile("shaders/spv/gdn_recur_chunk16.spv").*;
 const spv_gdn_recur_chunk32 align(4) = @embedFile("shaders/spv/gdn_recur_chunk32.spv").*;
+const spv_moe_corr_proj align(4) = @embedFile("shaders/spv/moe_corr_proj.spv").*;
+const spv_ts_gate_up_m2_corr align(4) = @embedFile("shaders/spv/moe_ptq_gate_up_m2_corr.spv").*;
+const spv_moe_corr_down_add align(4) = @embedFile("shaders/spv/moe_corr_down_add.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -3564,6 +3571,16 @@ const HereticState = struct {
     s_moe_act_col: i32 = -1,
 };
 
+const ExpertCorrState = struct {
+    pack: expert_corr.ExpertCorrPack,
+    s_proj_gu: i32 = -1,
+    s_proj_dn: i32 = -1,
+    s_gu_corr: i32 = -1,
+    s_dn_add: i32 = -1,
+    last_up_active: bool = false,
+    last_up_layer: u32 = std.math.maxInt(u32),
+};
+
 pub fn envCacheMb() ?usize {
     if (std.c.getenv("TF_VK_CACHE_MB")) |env| {
         if (std.fmt.parseInt(usize, std.mem.span(env), 10)) |v| return @max(@as(usize, 256), @min(v, 5500)) else |_| {}
@@ -3804,6 +3821,7 @@ pub const VkQwen4Engine = struct {
     ts_signs_in: []i8 = &.{},
     ts_signs_mid: []i8 = &.{},
     heretic_state: ?HereticState = null,
+    expert_corr_state: ?ExpertCorrState = null,
     s_combine: i32,
     s_wb: i32,
     s_final_norm: i32,
@@ -3937,6 +3955,9 @@ pub const VkQwen4Engine = struct {
             spv(&spv_heretic_col_scale, 3, 20),
             spv(&spv_gdn_recur_chunk16, 7, 36),
             spv(&spv_gdn_recur_chunk32, 7, 36),
+            spv(&spv_moe_corr_proj, 6, 20),
+            spv(&spv_ts_gate_up_m2_corr, 11, 20),
+            spv(&spv_moe_corr_down_add, 4, 16),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -4145,7 +4166,9 @@ pub const VkQwen4Engine = struct {
         var s_ts_dn_chain: [6]i32 = @splat(-1);
         var ts_sin_id: i32 = -1;
         var ts_smid_id: i32 = -1;
+        var b_ts_xr_id: i32 = -1;
         var b_ts_h_id: i32 = -1;
+        var b_ts_hr_id: i32 = -1;
         if (ts_info) |t| {
             ec.ts_on = true;
             ec.ts_fd = t.fd;
@@ -4154,9 +4177,11 @@ pub const VkQwen4Engine = struct {
             ec.ts_part_max = t.part_max;
             ec.ts_source_sig = t.source_sig;
             const b_ts_xr = try VkBuf.alloc(vk, 4 * D * 4);
+            b_ts_xr_id = b_ts_xr.id;
             const b_ts_h = try VkBuf.alloc(vk, 4 * TK * MI * 4);
             b_ts_h_id = b_ts_h.id;
             const b_ts_hr = try VkBuf.alloc(vk, 4 * TK * MI * 4);
+            b_ts_hr_id = b_ts_hr.id;
             const b_ts_sin = try VkBuf.alloc(vk, D);
             const b_ts_smid = try VkBuf.alloc(vk, MI);
             const b_st_hit = try VkBuf.alloc(vk, 32 * 16);
@@ -5197,6 +5222,66 @@ pub const VkQwen4Engine = struct {
                 eng.heretic_state = hs;
             }
         }
+        // Opt-in per-expert FP16 low-rank sink corrections (default OFF: zero overhead on hot path).
+        if (eng.ts_on and b_ts_xr_id >= 0 and b_ts_h_id >= 0 and b_ts_hr_id >= 0) {
+            if (std.c.getenv("TF_VK_EXPERT_CORR")) |ev| {
+                const es = std.mem.span(ev);
+                if (es.len > 0 and es[0] != '0') {
+                    const custom_path: ?[]const u8 = if (std.c.getenv("TF_VK_EXPERT_CORR_PATH")) |cp| blk: {
+                        const cs = std.mem.span(cp);
+                        break :blk if (cs.len > 0) cs else null;
+                    } else null;
+                    const default_path = if (custom_path == null)
+                        try std.fmt.allocPrint(a, "{s}/expert_corr.tfcorr", .{dir})
+                    else
+                        null;
+                    defer if (default_path) |dp| a.free(dp);
+                    const cpath = custom_path orelse default_path.?;
+
+                    var cpack = try expert_corr.loadFile(a, cpath);
+                    errdefer cpack.deinit(a);
+                    if (cpack.hdr.d_model != D or cpack.hdr.d_ff != MI or cpack.hdr.n_experts != NE or (D % 2) != 0) {
+                        return error.ExpertCorrShapeMismatch;
+                    }
+                    if (!cpack.hdr.isRotated()) {
+                        return error.ExpertCorrBasisMismatch;
+                    }
+                    const b_ga = try VkBuf.alloc(vk, @max(cpack.gate_a.len * 2, 16));
+                    if (cpack.gate_a.len > 0) @memcpy(b_ga.asU16()[0..cpack.gate_a.len], cpack.gate_a);
+                    const b_gb = try VkBuf.alloc(vk, @max(cpack.gate_b.len * 2, 16));
+                    if (cpack.gate_b.len > 0) @memcpy(b_gb.asU16()[0..cpack.gate_b.len], cpack.gate_b);
+                    const b_ua = try VkBuf.alloc(vk, @max(cpack.up_a.len * 2, 16));
+                    if (cpack.up_a.len > 0) @memcpy(b_ua.asU16()[0..cpack.up_a.len], cpack.up_a);
+                    const b_ub = try VkBuf.alloc(vk, @max(cpack.up_b.len * 2, 16));
+                    if (cpack.up_b.len > 0) @memcpy(b_ub.asU16()[0..cpack.up_b.len], cpack.up_b);
+                    const b_da = try VkBuf.alloc(vk, @max(cpack.down_a.len * 2, 16));
+                    if (cpack.down_a.len > 0) @memcpy(b_da.asU16()[0..cpack.down_a.len], cpack.down_a);
+                    const b_db = try VkBuf.alloc(vk, @max(cpack.down_b.len * 2, 16));
+                    if (cpack.down_b.len > 0) @memcpy(b_db.asU16()[0..cpack.down_b.len], cpack.down_b);
+                    const b_z_gu = try VkBuf.alloc(vk, 16 * 4 * expert_corr.MAX_RANK * 4);
+                    const b_z_dn = try VkBuf.alloc(vk, 16 * 2 * expert_corr.MAX_RANK * 4);
+
+                    const ecs: ExpertCorrState = .{
+                        .pack = cpack,
+                        .s_proj_gu = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_CORR_PROJ, &[_]i32{ b_ts_xr_id, eng.ec.b_union.id, b_ga.id, b_ua.id, b_da.id, b_z_gu.id }, 6),
+                        .s_proj_dn = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_CORR_PROJ, &[_]i32{ b_ts_hr_id, eng.ec.b_union.id, b_ga.id, b_ua.id, b_da.id, b_z_dn.id }, 6),
+                        .s_gu_corr = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_GATE_UP_M2_CORR, &[_]i32{ b_ts_xr_id, eng.ec.b_w0.id, eng.ec.b_w1.id, eng.ec.b_union.id, eng.ec.b_ts_sinfo.id, b_ts_h_id, eng.ec.b_w2.id, eng.ec.b_w3.id, b_z_gu.id, b_gb.id, b_ub.id }, 11),
+                        .s_dn_add = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_CORR_DOWN_ADD, &[_]i32{ eng.ec.b_union.id, b_z_dn.id, b_db.id, b_moe_ys.id }, 4),
+                    };
+                    if (ecs.s_proj_gu < 0 or ecs.s_proj_dn < 0 or ecs.s_gu_corr < 0 or ecs.s_dn_add < 0) {
+                        return error.VkSetAllocFailed;
+                    }
+                    if (eng.ck) |*k| k.moe_mb_on = false;
+                    std.debug.print("VK_EXPERT_CORR_READY path={s} n_corr={d} rank={d} rotated={d}\n", .{
+                        cpath,
+                        cpack.hdr.n_corr,
+                        cpack.hdr.rank,
+                        @intFromBool(cpack.hdr.isRotated()),
+                    });
+                    eng.expert_corr_state = ecs;
+                }
+            }
+        }
         try eng.ec.startWorkers(a, dir, &eng.r);
         eng.initHeatAndPin(a, dir);
         var rss_mb: usize = 0;
@@ -5245,6 +5330,7 @@ pub const VkQwen4Engine = struct {
             eng.a.free(k.n_uniq);
         }
         if (eng.heretic_state) |*hs| hs.pack.deinit(eng.a);
+        if (eng.expert_corr_state) |*ecs| ecs.pack.deinit(eng.a);
         if (eng.keep_masks) |km| eng.a.free(km);
         if (eng.ts_signs_in.len > 0) eng.a.free(eng.ts_signs_in);
         if (eng.ts_signs_mid.len > 0) eng.a.free(eng.ts_signs_mid);
@@ -5542,9 +5628,21 @@ pub const VkQwen4Engine = struct {
 
     // Routed + shared expert MLP and the hidden writeback for one token (s_moe_* read b_picks/b_slot_map).
     fn recordMoe(eng: *VkQwen4Engine, ls: LayerSets) void {
+        eng.recordMoeImpl(ls, false, false);
+    }
+
+    fn recordMoePreAnnotated(eng: *VkQwen4Engine, ls: LayerSets, pre_has_corr: bool) void {
+        eng.recordMoeImpl(ls, true, pre_has_corr);
+    }
+
+    fn recordMoeImpl(eng: *VkQwen4Engine, ls: LayerSets, pre_annotated: bool, pre_has_corr: bool) void {
         if (eng.ts_on) {
-            eng.tsFillUnionSingle();
-            eng.tsRecordUp(eng.TK, 1);
+            if (!pre_annotated) {
+                eng.tsFillUnionSingle();
+                eng.tsRecordUpLayer(ls.layer_idx, eng.TK, 1);
+            } else {
+                eng.tsRecordUpLayerPreAnnotated(ls.layer_idx, eng.TK, 1, pre_has_corr);
+            }
         } else {
             const pc_gus: PcMoeGus = .{ .slots = eng.TK, .n = eng.MI, .k = eng.D, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .up_w_off = eng.ec.gate_w, .up_s_off = eng.ec.gate_s, .half_slots = eng.ec.half_slots };
             c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_GATE_UP_SILU, eng.s_moe_gus, &pc_gus, @sizeOf(PcMoeGus), (eng.MI + 1) / 2, eng.TK, 1);
@@ -5730,7 +5828,51 @@ pub const VkQwen4Engine = struct {
     // NVFP4 kernels write them. Call tsRecordUp, then the shared-expert work, then tsRecordDown.
     const PcTsRot = extern struct { len: u32, n: u32, inv_sqrt_n: f32 };
     const PcTsM2 = extern struct { n_uniq: u32, topk: u32, n: u32, k: u32 };
-const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
+    const PcTsM2Corr = extern struct { n_uniq: u32, topk: u32, n: u32, k: u32, rank: u32 };
+    const PcCorrProj = extern struct { n_uniq: u32, topk: u32, k: u32, rank: u32, mode: u32 };
+    const PcCorrDownAdd = extern struct { n_uniq: u32, topk: u32, n: u32, rank: u32 };
+    const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
+
+    inline fn hasExpertCorrForLayer(eng: *const VkQwen4Engine, layer_idx: usize) bool {
+        const ecs = &(eng.expert_corr_state orelse return false);
+        return ecs.pack.hasAnyInLayer(layer_idx);
+    }
+
+    fn annotateUnionCorr(eng: *VkQwen4Engine, layer_idx: usize, n_uniq: usize) bool {
+        const ecs = &(eng.expert_corr_state orelse return false);
+        if (!ecs.pack.hasAnyInLayer(layer_idx)) {
+            ecs.last_up_active = false;
+            ecs.last_up_layer = std.math.maxInt(u32);
+            return false;
+        }
+        const um = eng.ec.b_union.asU32();
+        var any_corr = false;
+        for (0..n_uniq) |u| {
+            const pslot = um[u * 4 + 0];
+            var cslot_u32: u32 = 0xffff_ffff;
+            if (pslot < eng.ec.slot_key.len) {
+                const key = eng.ec.slot_key[pslot];
+                if (key >= 0) {
+                    const key_u: usize = @intCast(key);
+                    const kl: usize = key_u / eng.NE;
+                    const ke: usize = key_u % eng.NE;
+                    const is_absent = eng.ec.ts_on and key_u < eng.ec.ts_ents.len and eng.ec.ts_ents[key_u].absent;
+                    if (kl == layer_idx and !is_absent) {
+                        const cs = ecs.pack.slotFor(kl, ke);
+                        if (cs >= 0) {
+                            cslot_u32 = @intCast(cs);
+                            any_corr = true;
+                        }
+                    }
+                }
+            }
+            um[u * 4 + 3] = cslot_u32;
+        }
+        ecs.last_up_active = any_corr;
+        ecs.last_up_layer = if (any_corr) @intCast(layer_idx) else std.math.maxInt(u32);
+        return any_corr;
+    }
+
     fn tsRecordUpSet(eng: *VkQwen4Engine, set_gu: i32, n_uniq: usize, vectors: u32, do_rot: bool) void {
         const vk = eng.vk;
         if (do_rot) {
@@ -5751,11 +5893,63 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_DOWN_M2, set_dn, &pd, @sizeOf(PcTsM2), (eng.D + 7) / 8, @intCast(n_uniq), 1);
     }
     fn tsRecordUp(eng: *VkQwen4Engine, n_uniq: usize, vectors: u32) void {
+        if (eng.expert_corr_state) |*ecs| {
+            ecs.last_up_active = false;
+            ecs.last_up_layer = std.math.maxInt(u32);
+        }
+        eng.tsRecordUpSet(eng.s_ts_gu, n_uniq, vectors, true);
+    }
+    fn tsRecordUpLayerPreAnnotated(eng: *VkQwen4Engine, layer_idx: u32, n_uniq: usize, vectors: u32, active: bool) void {
+        if (eng.expert_corr_state) |*ecs| {
+            if (active and n_uniq > 0) {
+                ecs.last_up_active = true;
+                ecs.last_up_layer = layer_idx;
+                const vk = eng.vk;
+                const pr: PcTsRot = .{ .len = eng.D, .n = eng.ts_rot_in, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_in))) };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pr, @sizeOf(PcTsRot), eng.D / eng.ts_rot_in, vectors, 1);
+                // Step 1: z_g = x_rot * A_g^T, z_u = x_rot * A_u^T (FP32, flagged sink experts only)
+                const pp: PcCorrProj = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .k = eng.D, .rank = ecs.pack.hdr.rank, .mode = 0 };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_MOE_CORR_PROJ, ecs.s_proj_gu, &pp, @sizeOf(PcCorrProj), ecs.pack.hdr.rank, @intCast(n_uniq), 2);
+                // Step 2: ternary gate/up + exact pre-SiLU B*z addition -> silu(gate) * up
+                const pgc: PcTsM2Corr = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.MI, .k = eng.D, .rank = ecs.pack.hdr.rank };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_GATE_UP_M2_CORR, ecs.s_gu_corr, &pgc, @sizeOf(PcTsM2Corr), (eng.MI + 3) / 4, @intCast(n_uniq), 1);
+                return;
+            }
+            ecs.last_up_active = false;
+            ecs.last_up_layer = std.math.maxInt(u32);
+        }
+        eng.tsRecordUpSet(eng.s_ts_gu, n_uniq, vectors, true);
+    }
+    fn tsRecordUpLayer(eng: *VkQwen4Engine, layer_idx: u32, n_uniq: usize, vectors: u32) void {
+        if (eng.expert_corr_state != null) {
+            const active = (n_uniq > 0) and eng.annotateUnionCorr(layer_idx, n_uniq);
+            eng.tsRecordUpLayerPreAnnotated(layer_idx, n_uniq, vectors, active);
+            return;
+        }
         eng.tsRecordUpSet(eng.s_ts_gu, n_uniq, vectors, true);
     }
     fn tsRecordDown(eng: *VkQwen4Engine, layer_idx: u32, n_uniq: usize, vectors: u32) void {
         // Optional Heretic column-norm restoration scales h_e BEFORE rot_mid!
         eng.dispatchHereticMoeCol(layer_idx, vectors, true);
+        if (eng.expert_corr_state) |*ecs| {
+            const active = ecs.last_up_active and ecs.last_up_layer == layer_idx and n_uniq > 0;
+            ecs.last_up_active = false;
+            ecs.last_up_layer = std.math.maxInt(u32);
+            if (active) {
+                const vk = eng.vk;
+                const pr: PcTsRot = .{ .len = eng.MI, .n = eng.ts_rot_mid, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_mid))) };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pr, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, vectors * eng.TK, 1);
+                // Run down ternary matmul and z_d = h_rot * A_d^T concurrently, then add z_d * B_d^T in FP32
+                const pd: PcTsM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.D, .k = eng.MI };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_DOWN_M2, eng.s_ts_dn, &pd, @sizeOf(PcTsM2), (eng.D + 7) / 8, @intCast(n_uniq), 1);
+                const pp: PcCorrProj = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .k = eng.MI, .rank = ecs.pack.hdr.rank, .mode = 1 };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_MOE_CORR_PROJ, ecs.s_proj_dn, &pp, @sizeOf(PcCorrProj), ecs.pack.hdr.rank, @intCast(n_uniq), 1);
+                c.tf_vk_l0_barrier(vk);
+                const pa: PcCorrDownAdd = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.D, .rank = ecs.pack.hdr.rank };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_MOE_CORR_DOWN_ADD, ecs.s_dn_add, &pa, @sizeOf(PcCorrDownAdd), ((eng.D >> 1) + 63) / 64, @intCast(n_uniq), 1);
+                return;
+            }
+        }
         eng.tsRecordDownSet(eng.s_ts_dn, n_uniq, vectors);
     }
     // Single position: the union is the token's own picks (slot from b_slot_map, position slot i), written by the
@@ -5768,7 +5962,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             um[i * 4 + 0] = smap[e];
             um[i * 4 + 1] = @intCast(i);
             um[i * 4 + 2] = 0xffff_ffff;
-            um[i * 4 + 3] = 0;
+            um[i * 4 + 3] = 0xffff_ffff;
         }
     }
 
@@ -5800,6 +5994,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             if (key < 0) continue;
             const eid: usize = @as(usize, @intCast(key)) % 256;
             const e = eng.ec.ts_ents[L * 256 + eid];
+            if (e.absent) continue;
             const ent: ts_pack.Entry = .{ .off = e.off, .gate_up_bytes = e.gu, .down_bytes = e.dn, .gate_up_gear = if (e.two) .ptq2_0 else .ptq1_0, .down_gear = if (e.two) .ptq2_0 else .ptq1_0 };
             if (!preadAll(eng.ec.ts_fd, rec[0 .. e.gu + e.dn], e.off)) return;
             ts_pack.decodeRecord(&h, ent, rec[0 .. e.gu + e.dn], gu, dn);
@@ -5808,12 +6003,47 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 if (sl == 0xffff_ffff) continue;
                 const row: usize = if (p == 0) sl else eng.TK + sl;
                 var hv: [512]f64 = undefined;
+                const corr_pack: ?*const expert_corr.ExpertCorrPack = if (eng.expert_corr_state) |*ecs| &ecs.pack else null;
+                const corr_slot: i16 = if (corr_pack) |pk| pk.slotFor(L, eid) else -1;
+                var zg_chk: [expert_corr.MAX_RANK]f64 = @splat(0.0);
+                var zu_chk: [expert_corr.MAX_RANK]f64 = @splat(0.0);
+                if (corr_pack) |pk| {
+                    if (corr_slot >= 0) {
+                        const csl: usize = @intCast(corr_slot);
+                        const r_k: usize = pk.hdr.rank;
+                        const ga_s = pk.gateASlice(csl);
+                        const ua_s = pk.upASlice(csl);
+                        for (0..r_k) |rk| {
+                            var ag: f64 = 0;
+                            var au: f64 = 0;
+                            for (0..D) |i| {
+                                const xv: f64 = xr[p * D + i];
+                                ag += xv * @as(f64, expert_corr.f16ToF32(ga_s[rk * D + i]));
+                                au += xv * @as(f64, expert_corr.f16ToF32(ua_s[rk * D + i]));
+                            }
+                            zg_chk[rk] = ag;
+                            zu_chk[rk] = au;
+                        }
+                    }
+                }
                 for (0..MI) |cc| {
                     var g: f64 = 0;
                     var v: f64 = 0;
                     for (0..D) |i| {
                         g += @as(f64, gu[cc * D + i]) * xr[p * D + i];
                         v += @as(f64, gu[(MI + cc) * D + i]) * xr[p * D + i];
+                    }
+                    if (corr_pack) |pk| {
+                        if (corr_slot >= 0) {
+                            const csl: usize = @intCast(corr_slot);
+                            const r_k: usize = pk.hdr.rank;
+                            const gb_s = pk.gateBSlice(csl);
+                            const ub_s = pk.upBSlice(csl);
+                            for (0..r_k) |rk| {
+                                g += zg_chk[rk] * @as(f64, expert_corr.f16ToF32(gb_s[cc * r_k + rk]));
+                                v += zu_chk[rk] * @as(f64, expert_corr.f16ToF32(ub_s[cc * r_k + rk]));
+                            }
+                        }
                     }
                     hv[cc] = g / (1.0 + @exp(-g)) * v;
                 }
@@ -5836,11 +6066,32 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
                     for (0..n) |i| hv[b + i] /= @sqrt(@as(f64, @floatFromInt(n)));
                 }
+                var zd_chk: [expert_corr.MAX_RANK]f64 = @splat(0.0);
+                if (corr_pack) |pk| {
+                    if (corr_slot >= 0) {
+                        const csl: usize = @intCast(corr_slot);
+                        const r_k: usize = pk.hdr.rank;
+                        const da_s = pk.downASlice(csl);
+                        for (0..r_k) |rk| {
+                            var ad: f64 = 0;
+                            for (0..MI) |i| ad += hv[i] * @as(f64, expert_corr.f16ToF32(da_s[rk * MI + i]));
+                            zd_chk[rk] = ad;
+                        }
+                    }
+                }
                 var num: f64 = 0;
                 var den: f64 = 0;
                 for (0..D) |cc| {
                     var y: f64 = 0;
                     for (0..MI) |i| y += @as(f64, dn[cc * MI + i]) * hv[i];
+                    if (corr_pack) |pk| {
+                        if (corr_slot >= 0) {
+                            const csl: usize = @intCast(corr_slot);
+                            const r_k: usize = pk.hdr.rank;
+                            const db_s = pk.downBSlice(csl);
+                            for (0..r_k) |rk| y += zd_chk[rk] * @as(f64, expert_corr.f16ToF32(db_s[cc * r_k + rk]));
+                        }
+                    }
                     const got: f64 = bf(ys[row * D + cc]);
                     num += (got - y) * (got - y);
                     den += y * y;
@@ -5855,8 +6106,20 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
     // Same for a token pair (M2 kernels, expert union in ec.b_union).
     fn recordMoeM2(eng: *VkQwen4Engine, ls: LayerSets, n_uniq: usize) void {
+        eng.recordMoeM2Impl(ls, n_uniq, false, false);
+    }
+
+    fn recordMoeM2PreAnnotated(eng: *VkQwen4Engine, ls: LayerSets, n_uniq: usize, pre_has_corr: bool) void {
+        eng.recordMoeM2Impl(ls, n_uniq, true, pre_has_corr);
+    }
+
+    fn recordMoeM2Impl(eng: *VkQwen4Engine, ls: LayerSets, n_uniq: usize, pre_annotated: bool, pre_has_corr: bool) void {
         if (eng.ts_on) {
-            eng.tsRecordUp(n_uniq, 2);
+            if (!pre_annotated) {
+                eng.tsRecordUpLayer(ls.layer_idx, n_uniq, 2);
+            } else {
+                eng.tsRecordUpLayerPreAnnotated(ls.layer_idx, n_uniq, 2, pre_has_corr);
+            }
         } else {
             const pc_gus_m2: PcMoeGusM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.MI, .k = eng.D, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .up_w_off = eng.ec.gate_w, .up_s_off = eng.ec.gate_s, .half_slots = eng.ec.half_slots };
             c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_GATE_UP_SILU_M2, eng.s_moe_gus_m2, &pc_gus_m2, @sizeOf(PcMoeGusM2), (eng.MI + 7) / 8, @intCast(n_uniq), 1);
@@ -6702,7 +6965,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 pred.observeLayerM2(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
             }
             const gp = st_on and gpuProfOn();
-            const use_hit_overlap = eng.ts_on and eng.hit_overlap and !eng.hasHereticMoeCol();
+            const use_hit_overlap = eng.ts_on and eng.hit_overlap and !eng.hasHereticMoeCol() and !eng.hasExpertCorrForLayer(L);
             const fuse_wb = use_hit_overlap and ((L + 1 < eng.mc.layers and !eng.layers[L + 1].has_ple) or (L + 1 == eng.mc.layers and want_logits));
             var check_hit_n: usize = 0;
             var check_miss_n: usize = 0;
@@ -6889,6 +7152,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         const Lc = L + 1 + n_chained;
                         if (Lc < 2 or Lc >= eng.mc.layers) break;
                         if (eng.hasHereticMoeColForLayer(Lc)) break;
+                        if (eng.hasExpertCorrForLayer(Lc)) break;
                         if (Lc + 1 == eng.mc.layers) {
                             if (want_logits and dry_n0 == 0 and dry_n1 == 0 and !eng.layers[Lc].has_ple) {
                                 eng.recordChainFinalM2(n_chained);
@@ -7223,7 +7487,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
     pub fn stepSpecM(eng: *VkQwen4Engine, toks: [4]u32, n_tok: u32, max_accept: u32, eos0: u32, eos1: u32) !SpecResult {
         std.debug.assert(n_tok >= 2 and n_tok <= 4);
         if (eng.pos + n_tok >= eng.MAX_CTX) return error.ContextOverflow;
-        if (!eng.ts_on or !eng.q4_mode or !eng.q4_lm) return error.SpecMUnsupported;
+        if (!eng.ts_on or !eng.q4_mode or !eng.q4_lm or eng.expert_corr_state != null) return error.SpecMUnsupported;
 
         var dry_n: [4]u32 = .{ 0, 0, 0, 0 };
         for (0..n_tok) |t| {
@@ -8573,7 +8837,12 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                             um[i * 4 + 0] = @intCast(sl);
                             um[i * 4 + 1] = us0[i];
                             um[i * 4 + 2] = us1[i];
-                            um[i * 4 + 3] = 0;
+                            um[i * 4 + 3] = if (eng.expert_corr_state) |*ecs| blk_cs: {
+                                const key_u: usize = L * 256 + ue[i];
+                                if (eng.ec.ts_on and key_u < eng.ec.ts_ents.len and eng.ec.ts_ents[key_u].absent) break :blk_cs 0xffff_ffff;
+                                const cs = ecs.pack.slotFor(L, ue[i]);
+                                break :blk_cs if (cs >= 0) @as(u32, @intCast(cs)) else 0xffff_ffff;
+                            } else 0;
                         }
                         ck.n_uniq[u] = @intCast(nu);
                     }
@@ -8584,6 +8853,25 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         const sl = k2s[e];
                         if (sl < 0) return error.ExpertNotResident;
                         smap[e] = @intCast(sl);
+                    }
+                    if (eng.ts_on and eng.expert_corr_state != null) {
+                        const ecs = &(eng.expert_corr_state.?);
+                        for (0..n_units) |u| {
+                            const base = ck.b_snap.ptr[u * ck.snap_stride + ck.off_picks ..];
+                            const p0 = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(base[0 .. tk * 4])));
+                            const um = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(ck.b_umap.ptr[u * 256 ..][0..256])));
+                            for (p0, 0..) |eid, si| {
+                                const sl = k2s[eid];
+                                if (sl < 0) return error.ExpertNotResident;
+                                const key_u: usize = L * 256 + eid;
+                                const is_absent = key_u < eng.ec.ts_ents.len and eng.ec.ts_ents[key_u].absent;
+                                const cs: i16 = if (is_absent) -1 else ecs.pack.slotFor(L, eid);
+                                um[si * 4 + 0] = @intCast(sl);
+                                um[si * 4 + 1] = @intCast(si);
+                                um[si * 4 + 2] = 0xffff_ffff;
+                                um[si * 4 + 3] = if (cs >= 0) @intCast(cs) else 0xffff_ffff;
+                            }
+                        }
                     }
                 }
 
@@ -8671,14 +8959,41 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         eng.copyBytes(ck.s_rest_mixed, sb + ck.off_mixed, 0, ck.sz_mixed);
                         eng.copyBytes(ck.s_rest_wts, sb + ck.off_wts, 0, ck.sz_picks);
                         eng.copyBytes(ck.s_rest_inj, sb + ck.off_inj, 0, ck.sz_inj);
+                        const pre_corr_unit: bool = eng.ts_on and eng.expert_corr_state != null;
+                        var unit_has_corr = false;
                         if (ut == 2) {
                             eng.copyBytes(ck.s_umap_in, u * 256, 0, 256);
                             if (eng.heretic_state != null) eng.copyBytes(ck.s_rest_picks, sb + ck.off_picks, 0, ck.sz_picks);
+                            if (pre_corr_unit and eng.hasExpertCorrForLayer(L)) {
+                                const um_u = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(ck.b_umap.ptr[u * 256 ..][0..256])));
+                                for (0..ck.n_uniq[u]) |ui| {
+                                    if (um_u[ui * 4 + 3] != 0xffff_ffff) {
+                                        unit_has_corr = true;
+                                        break;
+                                    }
+                                }
+                            }
                         } else {
                             eng.copyBytes(ck.s_rest_picks, sb + ck.off_picks, 0, ck.sz_picks);
+                            if (pre_corr_unit) {
+                                eng.copyBytes(ck.s_umap_in, u * 256, 0, 256);
+                                if (eng.hasExpertCorrForLayer(L)) {
+                                    const um_u = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(ck.b_umap.ptr[u * 256 ..][0..256])));
+                                    for (0..eng.TK) |ui| {
+                                        if (um_u[ui * 4 + 3] != 0xffff_ffff) {
+                                            unit_has_corr = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
                         }
                         c.tf_vk_l0_barrier(vk);
-                        if (ut == 2) eng.recordMoeM2(ls, ck.n_uniq[u]) else eng.recordMoe(ls);
+                        if (ut == 2) {
+                            if (pre_corr_unit) eng.recordMoeM2PreAnnotated(ls, ck.n_uniq[u], unit_has_corr) else eng.recordMoeM2(ls, ck.n_uniq[u]);
+                        } else {
+                            if (pre_corr_unit) eng.recordMoePreAnnotated(ls, unit_has_corr) else eng.recordMoe(ls);
+                        }
                         eng.copyBytes(ck.s_h_out, 0, u * ck.h_bytes, ck.h_bytes);
                         c.tf_vk_l0_barrier(vk);
                             // Keep each GPU submit short: very long per-unit command buffers lose the device
@@ -8894,7 +9209,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
         const pc_sd: PcQ8 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S };
 
-        if (eng.ts_on and eng.hit_overlap) {
+        if (eng.ts_on and eng.hit_overlap and !eng.hasExpertCorrForLayer(40)) {
             const sp = eng.ec.planUnionM2Split(40, eng.b_picks.asU32()[0..eng.TK], &.{}, 0);
             if (sp.n_miss > 0 and sp.n_hit > 0) {
                 if (c.tf_vk_l0_begin_aux(vk) != 0) return error.VkBeginFailed;
@@ -8930,7 +9245,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
             if (eng.ts_on) {
                 eng.tsFillUnionSingle();
-                eng.tsRecordUp(eng.TK, 1);
+                eng.tsRecordUpLayer(@intCast(eng.mc.layers), eng.TK, 1);
             } else {
                 const pc_gus: PcMoeGus = .{ .slots = eng.TK, .n = eng.MI, .k = eng.D, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .up_w_off = eng.ec.gate_w, .up_s_off = eng.ec.gate_s, .half_slots = eng.ec.half_slots };
                 c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_MOE_GATE_UP_SILU, eng.s_moe_gus, &pc_gus, @sizeOf(PcMoeGus), (eng.MI + 1) / 2, eng.TK, 1);
@@ -9135,7 +9450,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(eng.mc.layers) };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
 
-        const can_chain_mtp = eng.ts_on and eng.q4_mode and eng.s_chain_plan >= 0;
+        const can_chain_mtp = eng.ts_on and eng.q4_mode and eng.s_chain_plan >= 0 and !eng.hasExpertCorrForLayer(40);
         if (can_chain_mtp) eng.recordChainMtp40(ms, true);
         if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
 
@@ -9198,7 +9513,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(eng.mc.layers) };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
 
-        const can_chain_mtp = eng.ts_on and eng.q4_mode and eng.s_chain_plan >= 0;
+        const can_chain_mtp = eng.ts_on and eng.q4_mode and eng.s_chain_plan >= 0 and !eng.hasExpertCorrForLayer(40);
         if (can_chain_mtp) eng.recordChainMtp40(ms, false);
         if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
 

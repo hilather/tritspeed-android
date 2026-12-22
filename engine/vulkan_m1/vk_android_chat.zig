@@ -771,7 +771,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
 
     if (eng.has_mtp) {
         const spec_m_cfg: u32 = blk_sm: {
-            if (!eng.ts_on or !eng.q4_mode or !eng.q4_lm) break :blk_sm 2;
+            if (!eng.ts_on or !eng.q4_mode or !eng.q4_lm or eng.expert_corr_state != null) break :blk_sm 2;
             if (std.c.getenv("TF_VK_SPEC_M")) |v| {
                 const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 2;
                 break :blk_sm @max(@as(u32, 2), @min(@as(u32, 4), parsed));
