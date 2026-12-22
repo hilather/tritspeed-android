@@ -58,6 +58,8 @@ final class EngineSetup {
     static final int MAX_CACHE_12GB_NPU_MB = 3584;
     static final String TWINPLANE_PACK_NAME = "experts_ts.bin";
     static final String TWINPLANE_FALLBACK_PATH = "/data/local/tmp/experts_ts.bin";
+    static final String TERNARY_BODY_PACK_NAME = "body_ts.bin";
+    static final String TERNARY_BODY_FALLBACK_PATH = "/data/local/tmp/body_ts.bin";
     static final String HERETIC_EXPERTS_PACK_NAME = "heretic_experts.tshe";
     static final String HERETIC_EXPERTS_ALT_NAME = "heretic_qwen4_nocol_experts_only.tshe";
     static final String HERETIC_EXPERTS_FALLBACK_PATH = "/data/local/tmp/heretic_experts.tshe";
@@ -412,6 +414,22 @@ final class EngineSetup {
         return activeModelPackFile(c);
     }
 
+    /** Pure-Java helper: locates an optional ternary dense body file (body_ts.bin) in modelDir first, then fallbackFile. */
+    static File resolveTernaryBodyPack(File modelDir, File fallbackFile) {
+        if (modelDir != null) {
+            File local = new File(modelDir, TERNARY_BODY_PACK_NAME);
+            if (local.isFile() && local.canRead() && local.length() > 0L) return local;
+        }
+        if (fallbackFile != null && fallbackFile.isFile() && fallbackFile.canRead() && fallbackFile.length() > 0L) {
+            return fallbackFile;
+        }
+        return null;
+    }
+
+    static File ternaryBodyPackFile(Context c) {
+        return resolveTernaryBodyPack(modelDir(c), new File(TERNARY_BODY_FALLBACK_PATH));
+    }
+
     /**
      * Pure-Java helper: locates an optional expert-only Heretic `.tshe` runtime edit pack
      * in modelDir first (heretic_experts.tshe or heretic_qwen4_nocol_experts_only.tshe),
@@ -593,7 +611,9 @@ final class EngineSetup {
         boolean effectiveTwoBit = !isOnePlane && twoBitExperts;
         File packFile = effectiveTwoBit ? null : resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
         boolean usePack = (packFile != null);
-        boolean npu = effectiveNpuPrefill(c);
+        File ternaryBodyFile = resolveTernaryBodyPack(activeDir, new File(TERNARY_BODY_FALLBACK_PATH));
+        boolean useTernaryBody = (ternaryBodyFile != null);
+        boolean npu = !useTernaryBody && effectiveNpuPrefill(c);
         File npuDir = npu ? npuLibDir(c) : null;
         if (npuDir == null) npu = false;
         boolean draft = draftingOn(c);
@@ -605,6 +625,11 @@ final class EngineSetup {
             Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(maxTokens), true);
             Os.setenv("TF_VK_EXP_Q2", effectiveTwoBit ? "1" : "0", true);
             Os.setenv("TF_VK_HMX_PREFILL", npu ? "1" : "0", true);
+            if (useTernaryBody) {
+                Os.setenv("TF_VK_TERNARY_BODY", ternaryBodyFile.getAbsolutePath(), true);
+            } else {
+                Os.unsetenv("TF_VK_TERNARY_BODY");
+            }
             if (npu && npuDir != null) {
                 String dspPath = npuDir.getAbsolutePath() + ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
                 Os.setenv("ADSP_LIBRARY_PATH", dspPath, true);
@@ -635,9 +660,9 @@ final class EngineSetup {
                 Os.unsetenv("TF_VK_HERETIC_EXPERTS_ONLY");
                 Os.unsetenv("TF_VK_GDN_CHUNK");
                 Os.unsetenv("TF_VK_PF_AUTO");
-                Os.setenv("TF_VK_PREFILL_CHUNK", npu ? "1024" : "0", true);
-                Os.setenv("TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
-                Os.setenv("TF_VK_PREFILL_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
+                Os.setenv("TF_VK_PREFILL_CHUNK", (npu || useTernaryBody) ? (npu ? "1024" : "512") : "0", true);
+                Os.setenv("TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0", true);
+                Os.setenv("TF_VK_PREFILL_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0", true);
             }
             Os.setenv("TF_VK_MTP", draft ? "1" : "0", true);
 

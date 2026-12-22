@@ -7,6 +7,7 @@ const tensor_bytes = @import("tensor_bytes.zig");
 const ngram = @import("hybrid_ngram");
 const ple_decode = @import("ple_decode.zig");
 const ts_pack = @import("ts_pack.zig");
+const ts_body = @import("ts_body.zig");
 const heretic = @import("heretic_edit.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
@@ -85,6 +86,18 @@ const c = struct {
     pub const VK_PIPE_HERETIC_COL_SCALE: u32 = 70;
     pub const VK_PIPE_GDN_RECUR_CHUNK16: u32 = 71;
     pub const VK_PIPE_GDN_RECUR_CHUNK32: u32 = 72;
+    pub const VK_PIPE_P953_GEMV: u32 = 73;
+    pub const VK_PIPE_P953_GEMV_SN: u32 = 74;
+    pub const VK_PIPE_P953_GEMV_M2: u32 = 75;
+    pub const VK_PIPE_P953_GEMV_SN_M2: u32 = 76;
+    pub const VK_PIPE_P953_GEMV_MB: u32 = 77;
+    pub const VK_PIPE_HC_UP_MIX_P953: u32 = 78;
+    pub const VK_PIPE_HC_UP_MIX_P953_M2: u32 = 79;
+    pub const VK_PIPE_HC_UP_MIX_P953_MB: u32 = 80;
+    pub const VK_PIPE_SHARED_GUA_P953: u32 = 81;
+    pub const VK_PIPE_SHARED_GUA_P953_M2: u32 = 82;
+    pub const VK_PIPE_SHARED_GUA_P953_MB: u32 = 83;
+    pub const VK_PIPE_P2731_ROWS: u32 = 84;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -203,6 +216,18 @@ const spv_heretic_moe_combine align(4) = @embedFile("shaders/spv/heretic_moe_com
 const spv_heretic_col_scale align(4) = @embedFile("shaders/spv/heretic_col_scale.spv").*;
 const spv_gdn_recur_chunk16 align(4) = @embedFile("shaders/spv/gdn_recur_chunk16.spv").*;
 const spv_gdn_recur_chunk32 align(4) = @embedFile("shaders/spv/gdn_recur_chunk32.spv").*;
+const spv_p953_gemv align(4) = @embedFile("shaders/spv/p953_gemv.spv").*;
+const spv_p953_gemv_sn align(4) = @embedFile("shaders/spv/p953_gemv_sn.spv").*;
+const spv_p953_gemv_m2 align(4) = @embedFile("shaders/spv/p953_gemv_m2.spv").*;
+const spv_p953_gemv_sn_m2 align(4) = @embedFile("shaders/spv/p953_gemv_sn_m2.spv").*;
+const spv_p953_gemv_mb align(4) = @embedFile("shaders/spv/p953_gemv_mb.spv").*;
+const spv_hc_up_mix_p953 align(4) = @embedFile("shaders/spv/hc_up_mix_p953.spv").*;
+const spv_hc_up_mix_p953_m2 align(4) = @embedFile("shaders/spv/hc_up_mix_p953_m2.spv").*;
+const spv_hc_up_mix_p953_mb align(4) = @embedFile("shaders/spv/hc_up_mix_p953_mb.spv").*;
+const spv_shared_gua_p953 align(4) = @embedFile("shaders/spv/shared_gate_up_act_p953.spv").*;
+const spv_shared_gua_p953_m2 align(4) = @embedFile("shaders/spv/shared_gate_up_act_p953_m2.spv").*;
+const spv_shared_gua_p953_mb align(4) = @embedFile("shaders/spv/shared_gate_up_act_p953_mb.spv").*;
+const spv_p2731_rows align(4) = @embedFile("shaders/spv/p2731_rows.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -286,7 +311,115 @@ const VkBuf = struct {
     }
 };
 
-const Q8Mat = struct { n: u32, k: u32, w: VkBuf, s: VkBuf, b: VkBuf };
+const Q8Mat = struct {
+    n: u32,
+    k: u32,
+    w: VkBuf,
+    s: VkBuf,
+    b: VkBuf,
+    is_ts: bool = false,
+    rot_block: u32 = 0,
+    rot_sign_idx: u32 = ts_body.no_rot_sign,
+    spec_w: ?VkBuf = null,
+    spec_ids: ?VkBuf = null,
+    spec_count: u32 = 0,
+};
+
+const empty_vk_buf: VkBuf = .{ .id = -1, .ptr = undefined, .len = 0 };
+
+fn loadTernaryMat(vk: *anyopaque, bp: *const ts_body.BodyPack, e: *const ts_body.MatrixEntry, n: u32, k: u32) !Q8Mat {
+    if (e.gear != .p953 or e.rows != n or e.cols != k) return error.TernaryBodyShapeMismatch;
+    const wb = try VkBuf.alloc(vk, @intCast(e.data_bytes));
+    try bp.readRange(e.data_off, wb.ptr[0..@intCast(e.data_bytes)]);
+    var sw: ?VkBuf = null;
+    var sids: ?VkBuf = null;
+    if (e.special_count > 0) {
+        if (e.special_gear != .p2731) return error.TernaryBodyBadGear;
+        const b_sw = try VkBuf.alloc(vk, @intCast(e.special_data_bytes));
+        try bp.readRange(e.special_data_off, b_sw.ptr[0..@intCast(e.special_data_bytes)]);
+        const b_si = try VkBuf.alloc(vk, @as(usize, e.special_count) * 4);
+        try bp.readRange(e.special_ids_off, b_si.ptr[0 .. @as(usize, e.special_count) * 4]);
+        sw = b_sw;
+        sids = b_si;
+    }
+    return .{
+        .n = n,
+        .k = k,
+        .w = wb,
+        .s = empty_vk_buf,
+        .b = empty_vk_buf,
+        .is_ts = true,
+        .rot_block = e.rot_block,
+        .rot_sign_idx = e.rot_sign_idx,
+        .spec_w = sw,
+        .spec_ids = sids,
+        .spec_count = e.special_count,
+    };
+}
+
+fn loadTernaryHcUp(vk: *anyopaque, bp: *const ts_body.BodyPack, e: *const ts_body.MatrixEntry, s_cnt: u32, d_hid: u32, k: u32, scratch: []u8) !Q8Mat {
+    const n: u32 = s_cnt * d_hid;
+    if (e.gear != .p953 or e.rows != n or e.cols != k or e.special_count != 0) return error.TernaryBodyShapeMismatch;
+    const wb = try VkBuf.alloc(vk, @intCast(e.data_bytes));
+    const row_b: usize = ts_body.Gear.p953.rowBytes(k);
+    const max_rows = @max(@as(usize, 1), scratch.len / row_b);
+    var row: usize = 0;
+    while (row < n) {
+        const take = @min(max_rows, n - row);
+        const chunk_b = take * row_b;
+        try bp.readRange(e.data_off + @as(u64, row) * row_b, scratch[0..chunk_b]);
+        for (0..take) |ri| {
+            const src_row = row + ri;
+            const s_idx = src_row / d_hid;
+            const j_idx = src_row % d_hid;
+            const dst_row = j_idx * s_cnt + s_idx;
+            @memcpy(wb.ptr[dst_row * row_b ..][0..row_b], scratch[ri * row_b ..][0..row_b]);
+        }
+        row += take;
+    }
+    return .{
+        .n = n,
+        .k = k,
+        .w = wb,
+        .s = empty_vk_buf,
+        .b = empty_vk_buf,
+        .is_ts = true,
+        .rot_block = e.rot_block,
+        .rot_sign_idx = e.rot_sign_idx,
+    };
+}
+
+fn loadTernaryConcat(vk: *anyopaque, bp: *const ts_body.BodyPack, names: []const []const u8, ns: []const u32, k: u32) !?Q8Mat {
+    var total_n: u32 = 0;
+    var entries: [4]*const ts_body.MatrixEntry = undefined;
+    if (names.len > entries.len) return null;
+    for (names, ns, 0..) |name, n, i| {
+        const e = bp.find(name) orelse return null;
+        if (e.gear != .p953 or e.rows != n or e.cols != k or e.special_count != 0) return error.TernaryBodyShapeMismatch;
+        if (i > 0 and (e.rot_block != entries[0].rot_block or e.rot_sign_idx != entries[0].rot_sign_idx)) return null;
+        entries[i] = e;
+        total_n += n;
+    }
+    const row_b: usize = ts_body.Gear.p953.rowBytes(k);
+    const total_bytes: usize = @as(usize, total_n) * row_b;
+    const wb = try VkBuf.alloc(vk, total_bytes);
+    var dst_off: usize = 0;
+    for (0..names.len) |i| {
+        const len_b: usize = @intCast(entries[i].data_bytes);
+        try bp.readRange(entries[i].data_off, wb.ptr[dst_off..][0..len_b]);
+        dst_off += len_b;
+    }
+    return .{
+        .n = total_n,
+        .k = k,
+        .w = wb,
+        .s = empty_vk_buf,
+        .b = empty_vk_buf,
+        .is_ts = true,
+        .rot_block = entries[0].rot_block,
+        .rot_sign_idx = entries[0].rot_sign_idx,
+    };
+}
 
 fn loadQ8Chunked(vk: *anyopaque, r: *reader_mod.Reader, name: []const u8, n: u32, k: u32, scratch: []u8) !Q8Mat {
     const elems: usize = @as(usize, n) * @as(usize, k);
@@ -370,6 +503,41 @@ fn loadQ4Chunked(vk: *anyopaque, r: *reader_mod.Reader, name: []const u8, n: u32
 fn loadDenseChunked(vk: *anyopaque, r: *reader_mod.Reader, name: []const u8, n: u32, k: u32, scratch: []u8, use_q4: bool) !Q8Mat {
     if (use_q4) return loadQ4Chunked(vk, r, name, n, k, scratch);
     return loadQ8Chunked(vk, r, name, n, k, scratch);
+}
+
+fn loadDenseChunkedOpt(vk: *anyopaque, r: *reader_mod.Reader, tb: ?*const ts_body.BodyPack, name: []const u8, n: u32, k: u32, scratch: []u8, use_q4: bool) !Q8Mat {
+    if (tb) |bp| {
+        if (bp.find(name)) |e| return loadTernaryMat(vk, bp, e, n, k);
+    }
+    return loadDenseChunked(vk, r, name, n, k, scratch, use_q4);
+}
+
+fn loadDenseHcUpOpt(vk: *anyopaque, r: *reader_mod.Reader, tb: ?*const ts_body.BodyPack, name: []const u8, s_cnt: u32, d_hid: u32, k: u32, scratch: []u8, use_q4: bool) !Q8Mat {
+    if (tb) |bp| {
+        if (bp.find(name)) |e| return loadTernaryHcUp(vk, bp, e, s_cnt, d_hid, k, scratch);
+    }
+    return loadDenseHcUp(vk, r, name, s_cnt, d_hid, k, scratch, use_q4);
+}
+
+fn makeDenseSet(vk: *anyopaque, pipe_q: u32, pipe_ts: u32, raw_x_id: i32, rot_x_id: i32, mat: Q8Mat, y_id: i32) i32 {
+    if (mat.is_ts) {
+        return c.tf_vk_l0_make_set(vk, pipe_ts, &[_]i32{ rot_x_id, mat.w.id, y_id }, 3);
+    }
+    return c.tf_vk_l0_make_set(vk, pipe_q, &[_]i32{ raw_x_id, mat.w.id, mat.s.id, mat.b.id, y_id }, 5);
+}
+
+fn makeHcUpSet(vk: *anyopaque, pipe_q: u32, pipe_ts: u32, raw_low_id: i32, rot_low_id: i32, mat: Q8Mat, normed_id: i32, mixed_id: i32) i32 {
+    if (mat.is_ts) {
+        return c.tf_vk_l0_make_set(vk, pipe_ts, &[_]i32{ rot_low_id, mat.w.id, normed_id, mixed_id }, 4);
+    }
+    return c.tf_vk_l0_make_set(vk, pipe_q, &[_]i32{ raw_low_id, mat.w.id, mat.s.id, mat.b.id, normed_id, mixed_id }, 6);
+}
+
+fn makeShGuaSet(vk: *anyopaque, pipe_q: u32, pipe_ts: u32, raw_x_id: i32, rot_x_id: i32, sg: Q8Mat, su: Q8Mat, y_id: i32) i32 {
+    if (sg.is_ts and su.is_ts) {
+        return c.tf_vk_l0_make_set(vk, pipe_ts, &[_]i32{ rot_x_id, sg.w.id, su.w.id, y_id }, 4);
+    }
+    return c.tf_vk_l0_make_set(vk, pipe_q, &[_]i32{ raw_x_id, sg.w.id, sg.s.id, sg.b.id, su.w.id, su.s.id, su.b.id, y_id }, 8);
 }
 
 /// Load hc_up [S*D, K] in stream-interleaved Q4 row order [j*S + s] so all 4 streams for hidden dim j
@@ -3138,6 +3306,58 @@ const LayerSets = struct {
     sd_b_id: i32 = -1,
     s_sh_gua_mb: i32 = -1,
     s_sh_down_mb: i32 = -1,
+    // Per-matrix ternary (P953) flags and batched GPU prefill descriptor sets (when TF_VK_TERNARY_BODY is set).
+    ts_ple_key: bool = false,
+    ts_ple_val: bool = false,
+    ts_attn_down: bool = false,
+    ts_attn_up: bool = false,
+    ts_gdn_proj: bool = false,
+    ts_qkv: bool = false,
+    ts_z: bool = false,
+    ts_b: bool = false,
+    ts_a: bool = false,
+    ts_qsa_qkv: bool = false,
+    ts_q: bool = false,
+    ts_k: bool = false,
+    ts_v: bool = false,
+    ts_wout: bool = false,
+    ts_mlp_down: bool = false,
+    ts_mlp_up: bool = false,
+    ts_sh_gua: bool = false,
+    ts_sh_down: bool = false,
+    // Weight IDs retained for GPU batched prefill (when TF_VK_TERNARY_BODY is set and HMX prefill is off).
+    gdn_proj_w_id: i32 = -1,
+    gdn_proj_s_id: i32 = -1,
+    gdn_proj_b_id: i32 = -1,
+    qkv_w_id: i32 = -1,
+    qkv_s_id: i32 = -1,
+    qkv_b_id: i32 = -1,
+    z_w_id: i32 = -1,
+    z_s_id: i32 = -1,
+    z_b_id: i32 = -1,
+    qsa_qkv_w_id: i32 = -1,
+    qsa_qkv_s_id: i32 = -1,
+    qsa_qkv_b_id: i32 = -1,
+    q_w_id: i32 = -1,
+    q_s_id: i32 = -1,
+    q_b_id: i32 = -1,
+    k_w_id: i32 = -1,
+    k_s_id: i32 = -1,
+    k_b_id: i32 = -1,
+    v_w_id: i32 = -1,
+    v_s_id: i32 = -1,
+    v_b_id: i32 = -1,
+    wout_w_id: i32 = -1,
+    wout_s_id: i32 = -1,
+    wout_b_id: i32 = -1,
+    s_gdn_proj_mb: i32 = -1,
+    s_qkv_mb: i32 = -1,
+    s_z_mb: i32 = -1,
+    s_qsa_qkv_mb: i32 = -1,
+    s_q_mb: i32 = -1,
+    s_k_mb: i32 = -1,
+    s_v_mb: i32 = -1,
+    s_wout_mb: i32 = -1,
 };
 
 const MtpSets = struct {
@@ -3273,7 +3493,11 @@ const PcChainPlanM2 = extern struct {
     qsa_qkv_gx: u32,
     rot_in: u32,
     rot_mid: u32,
+    body_flags: u32 = 0,
+    lm_spec_gx: u32 = 0,
+    attn_rot_gx: u32 = 0,
 };
+const PcP2731 = extern struct { n_spec: u32, k: u32, y_stride: u32, n_tok: u32, max_row: u32 };
 const PcShGuaMb = extern struct { n: u32, k: u32, n_tok: u32 };
 const PcRouterLogitsM2 = extern struct { k: u32, experts: u32, out_stride: u32 };
 const PcWbNormM2 = extern struct { hidden: u32, streams: u32, do_wb: u32, round_hf: u32, eps: f32, inj_stride: u32, tok_off: u32 = 0 };
@@ -3557,6 +3781,15 @@ const ChunkPrefill = struct {
     b_sh_out_mb: VkBuf = undefined,
     s_combine_mb: i32 = -1,
     s_wb_mb: i32 = -1,
+    // Optional batched GPU dense prefill for ternary body (reuses b_hmx_*, b_hc_*, b_sh_* with one shared F32 rot scratch).
+    gpu_body_mb: bool = false,
+    b_body_rot_mb: VkBuf = undefined,
+    s_body_rot_normed_mb: i32 = -1,
+    s_body_rot_low_mb: i32 = -1,
+    s_body_rot_mixed_mb: i32 = -1,
+    s_body_rot_attn_out_mb: i32 = -1,
+    s_body_rot_mlp_mixed_mb: i32 = -1,
+    s_body_rot_sh_act_mb: i32 = -1,
     // Batched MTP absorb staging (64-token L2-hot stripes, KV-only; allocated when q4_mode & mtp != null).
     mtp_abs_on: bool = false,
     mtp_abs_stripe: u32 = 0,
@@ -3818,6 +4051,21 @@ pub const VkQwen4Engine = struct {
     gp_front_armed: bool = false,
     ts_signs_in: []i8 = &.{},
     ts_signs_mid: []i8 = &.{},
+    // Ternary dense body state (TF_VK_TERNARY_BODY=<body_ts.bin>; all off/unused when unset).
+    body_on: bool = false,
+    body_all_ts: bool = false,
+    ts_final_down: bool = false,
+    ts_final_up: bool = false,
+    ts_lm_head: bool = false,
+    lm_spec_count: u32 = 0,
+    s_lm_head_spec: i32 = -1,
+    s_body_rot_ple: i32 = -1,
+    s_body_rot_normed: i32 = -1,
+    s_body_rot_low: i32 = -1,
+    s_body_rot_mixed: i32 = -1,
+    s_body_rot_gdn_out: i32 = -1,
+    s_body_rot_qsa_out: i32 = -1,
+    s_body_rot_sh_act: i32 = -1,
     heretic_state: ?HereticState = null,
     s_combine: i32,
     s_wb: i32,
@@ -3946,12 +4194,24 @@ pub const VkQwen4Engine = struct {
             spv(&spv_gdn_front_spec, 4, 24),
             spv(&spv_gdn_recur_spec, 8, 36),
             spv(&spv_ple_conv_spec, 5, 20),
-            spv(&spv_ts_chain_plan_m2, 4, 68),
+            spv(&spv_ts_chain_plan_m2, 4, 80),
             spv(&spv_heretic_attn_proj, 2, 20),
             spv(&spv_heretic_moe_combine, 6, 32),
             spv(&spv_heretic_col_scale, 3, 20),
             spv(&spv_gdn_recur_chunk16, 7, 36),
             spv(&spv_gdn_recur_chunk32, 7, 36),
+            spv(&spv_p953_gemv, 3, 20),
+            spv(&spv_p953_gemv_sn, 3, 20),
+            spv(&spv_p953_gemv_m2, 3, 24),
+            spv(&spv_p953_gemv_sn_m2, 3, 24),
+            spv(&spv_p953_gemv_mb, 3, 32),
+            spv(&spv_hc_up_mix_p953, 4, 12),
+            spv(&spv_hc_up_mix_p953_m2, 4, 12),
+            spv(&spv_hc_up_mix_p953_mb, 4, 20),
+            spv(&spv_shared_gua_p953, 4, 8),
+            spv(&spv_shared_gua_p953_m2, 4, 8),
+            spv(&spv_shared_gua_p953_mb, 4, 12),
+            spv(&spv_p2731_rows, 4, 20),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -4077,7 +4337,27 @@ pub const VkQwen4Engine = struct {
 
         const ck_tok_pre = envPrefillChunk();
         const req_hmx_prefill: bool = envHmxPrefill();
-        var want_hmx_prefill: bool = (ck_tok_pre > 0 and q4_mode and req_hmx_prefill and c.tf_hmx_init() == 0);
+
+        // Optional full-ternary dense body (TF_VK_TERNARY_BODY=<body_ts.bin>).
+        // Without it, every path stays 100% identical to baseline.
+        // With it, NPU prefill (TF_VK_HMX_PREFILL=1) is refused at engine open because HMX packs 4-bit only.
+        var body_pack_opt: ?ts_body.BodyPack = null;
+        defer if (body_pack_opt) |*bp| bp.close();
+        if (std.c.getenv("TF_VK_TERNARY_BODY")) |tb_env| {
+            const tb_s = std.mem.span(tb_env);
+            if (tb_s.len > 0) {
+                if (req_hmx_prefill) {
+                    std.debug.print("VK_TERNARY_BODY REFUSE: TF_VK_HMX_PREFILL=1 is unsupported with TF_VK_TERNARY_BODY (disable NPU prefill to use GPU batched prefill)\n", .{});
+                    return error.TernaryBodyHmxUnsupported;
+                }
+                body_pack_opt = try ts_body.BodyPack.open(a, tb_env);
+                std.debug.print("VK_TERNARY_BODY loaded: {s} ({d} matrices, {d} sign vectors)\n", .{ tb_s, body_pack_opt.?.hdr.n_matrices, body_pack_opt.?.hdr.n_signs });
+            }
+        }
+        const body_pack_ptr: ?*const ts_body.BodyPack = if (body_pack_opt) |*bp| bp else null;
+        const body_on: bool = (body_pack_ptr != null);
+
+        var want_hmx_prefill: bool = (!body_on and ck_tok_pre > 0 and q4_mode and req_hmx_prefill and c.tf_hmx_init() == 0);
 
         const b_h = try VkBuf.alloc(vk, m4_mult * W * 2);
         const b_normed = try VkBuf.alloc(vk, m4_mult * W * 2);
@@ -4192,6 +4472,72 @@ pub const VkQwen4Engine = struct {
                 s_ts_dn_chain[ci] = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_TS_DOWN_M2, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, &o_c, &r_c, 8);
             }
         }
+
+        // Ternary dense body rotation sign buffers and decode-time F32 rotation scratch buffers (~339 KB total).
+        var body_sign_2048_id: i32 = -1;
+        var body_sign_512_id: i32 = -1;
+        var body_sign_256_id: i32 = -1;
+        var b_body_rot_ple: VkBuf = empty_vk_buf;
+        var b_body_rot_normed: VkBuf = empty_vk_buf;
+        var b_body_rot_low: VkBuf = empty_vk_buf;
+        var b_body_rot_mixed: VkBuf = empty_vk_buf;
+        var b_body_rot_gdn_out: VkBuf = empty_vk_buf;
+        var b_body_rot_qsa_out: VkBuf = empty_vk_buf;
+        var b_body_rot_sh_act: VkBuf = empty_vk_buf;
+        var s_body_rot_ple: i32 = -1;
+        var s_body_rot_normed: i32 = -1;
+        var s_body_rot_low: i32 = -1;
+        var s_body_rot_mixed: i32 = -1;
+        var s_body_rot_gdn_out: i32 = -1;
+        var s_body_rot_qsa_out: i32 = -1;
+        var s_body_rot_sh_act: i32 = -1;
+        if (body_pack_ptr) |bp| {
+            for (bp.signs, 0..) |se, si| {
+                const sb = try VkBuf.alloc(vk, se.block_size);
+                @memcpy(sb.ptr[0..se.block_size], std.mem.sliceAsBytes(bp.sign_data[si]));
+                if (se.block_size == 2048 and body_sign_2048_id < 0) body_sign_2048_id = sb.id;
+                if (se.block_size == 512 and body_sign_512_id < 0) body_sign_512_id = sb.id;
+                if (se.block_size == 256 and body_sign_256_id < 0) body_sign_256_id = sb.id;
+            }
+            if (body_sign_2048_id < 0 or body_sign_512_id < 0 or body_sign_256_id < 0) return error.TernaryBodyMissingSign;
+            b_body_rot_ple = try VkBuf.alloc(vk, m4_mult * mc.ple_dim * 4);
+            b_body_rot_normed = try VkBuf.alloc(vk, m4_mult * W * 4);
+            b_body_rot_low = try VkBuf.alloc(vk, m4_mult * LR * 4);
+            b_body_rot_mixed = try VkBuf.alloc(vk, m4_mult * D * 4);
+            b_body_rot_gdn_out = try VkBuf.alloc(vk, m4_mult * VW * 4);
+            b_body_rot_qsa_out = try VkBuf.alloc(vk, m4_mult * NQ * HD * 4);
+            b_body_rot_sh_act = try VkBuf.alloc(vk, m4_mult * MI * 4);
+            s_body_rot_ple = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_ple_emb.id, body_sign_2048_id, b_body_rot_ple.id }, 3);
+            s_body_rot_normed = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_normed.id, body_sign_2048_id, b_body_rot_normed.id }, 3);
+            s_body_rot_low = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_low.id, body_sign_256_id, b_body_rot_low.id }, 3);
+            s_body_rot_mixed = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mixed.id, body_sign_2048_id, b_body_rot_mixed.id }, 3);
+            s_body_rot_gdn_out = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_gdn_out.id, body_sign_2048_id, b_body_rot_gdn_out.id }, 3);
+            s_body_rot_qsa_out = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_qsa_out.id, body_sign_2048_id, b_body_rot_qsa_out.id }, 3);
+            s_body_rot_sh_act = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_sh_act.id, body_sign_512_id, b_body_rot_sh_act.id }, 3);
+        }
+
+        const want_body_check: bool = blk_bc: {
+            if (!body_on) break :blk_bc false;
+            const ev = std.c.getenv("TS_CHECK") orelse std.c.getenv("TF_VK_TS_BODY_CHECK") orelse break :blk_bc false;
+            const s = std.mem.span(ev);
+            break :blk_bc (s.len > 0 and s[0] != '0');
+        };
+        const BodyCheckRec = struct {
+            cat: u8, // 0=ple, 1=hc_down, 2=hc_up, 3=gdn_in, 4=gdn_out, 5=attn_qkv, 6=attn_o, 7=sh_gua, 8=sh_down, 9=lm_head
+            w_buf: VkBuf,
+            mate_w_buf: VkBuf = empty_vk_buf,
+            spec_w_buf: ?VkBuf = null,
+            spec_ids_buf: ?VkBuf = null,
+            spec_count: u32 = 0,
+            rows: u32,
+            cols: u32,
+            rot_block: u32,
+            rot_sign_idx: u32,
+            act_mode: u32 = 0,
+        };
+        var body_check_recs: std.ArrayList(BodyCheckRec) = .empty;
+        defer body_check_recs.deinit(a);
+        var body_all_ts: bool = body_on;
         const load_scratch = try a.alloc(u8, 34 * 1024 * 1024);
         defer a.free(load_scratch);
 
@@ -4208,14 +4554,18 @@ pub const VkQwen4Engine = struct {
             var ls: LayerSets = .{ .layer_idx = @intCast(L), .is_linear = is_lin, .has_ple = has_ple };
 
             if (has_ple) {
-                const pk = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.ple.key_proj.weight", .{L}), W, @intCast(mc.ple_dim), load_scratch, q4_mode);
-                const pv = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.ple.value_proj.weight", .{L}), D, @intCast(mc.ple_dim), load_scratch, q4_mode);
+                const pk = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.ple.key_proj.weight", .{L}), W, @intCast(mc.ple_dim), load_scratch, q4_mode);
+                const pv = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.ple.value_proj.weight", .{L}), D, @intCast(mc.ple_dim), load_scratch, q4_mode);
                 const pks = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.ple.norm_key.weight", .{L}), W, centered, load_scratch);
                 const pqs = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.ple.norm_query.weight", .{L}), W, centered, load_scratch);
                 const pcs = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.ple.norm_conv.weight", .{L}), W, centered, load_scratch);
                 const pcw = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.ple.conv1d.weight", .{L}), W * mc.ple_conv, false, load_scratch);
-                ls.s_ple_key = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_m2 else p_gemv, &[_]i32{ b_ple_emb.id, pk.w.id, pk.s.id, pk.b.id, b_ple_kv.id }, 5);
-                ls.s_ple_val = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_m2 else p_gemv, &[_]i32{ b_ple_emb.id, pv.w.id, pv.s.id, pv.b.id, b_ple_kv.id }, 5);
+                ls.ts_ple_key = pk.is_ts;
+                ls.ts_ple_val = pv.is_ts;
+                if (want_body_check and pk.is_ts) try body_check_recs.append(a, .{ .cat = 0, .w_buf = pk.w, .rows = pk.n, .cols = pk.k, .rot_block = pk.rot_block, .rot_sign_idx = pk.rot_sign_idx });
+                if (want_body_check and pv.is_ts) try body_check_recs.append(a, .{ .cat = 0, .w_buf = pv.w, .rows = pv.n, .cols = pv.k, .rot_block = pv.rot_block, .rot_sign_idx = pv.rot_sign_idx });
+                ls.s_ple_key = makeDenseSet(vk, if (want_mtp) p_gemv_m2 else p_gemv, if (want_mtp) c.VK_PIPE_P953_GEMV_M2 else c.VK_PIPE_P953_GEMV, b_ple_emb.id, b_body_rot_ple.id, pk, b_ple_kv.id);
+                ls.s_ple_val = makeDenseSet(vk, if (want_mtp) p_gemv_m2 else p_gemv, if (want_mtp) c.VK_PIPE_P953_GEMV_M2 else c.VK_PIPE_P953_GEMV, b_ple_emb.id, b_body_rot_ple.id, pv, b_ple_kv.id);
                 ls.s_ple_gate = c.tf_vk_l0_make_set(vk, c.VK_PIPE_PLE_GATE, &[_]i32{ b_ple_kv.id, b_h.id, pks.id, pqs.id, pcs.id, b_ple_gated.id, b_ple_normed.id }, 7);
                 ls.s_ple_conv = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_PLE_CONV_M2 else c.VK_PIPE_PLE_CONV, &[_]i32{ b_ple_tail.id, b_ple_normed.id, pcw.id, b_ple_gated.id, b_h.id }, 5);
                 if (want_mtp) {
@@ -4230,9 +4580,14 @@ pub const VkQwen4Engine = struct {
             }
 
             const an = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.hc_norm.weight", .{L}), W, centered, load_scratch);
-            const ad = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.input_mix_weight_down.weight", .{L}), LR, W, load_scratch, q4_mode);
-            const au = try loadDenseHcUp(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.input_mix_weight_up.weight", .{L}), S, D, LR, load_scratch, q4_mode);
+            const ad = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.input_mix_weight_down.weight", .{L}), LR, W, load_scratch, q4_mode);
+            const au = try loadDenseHcUpOpt(vk, &r, body_pack_ptr, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.input_mix_weight_up.weight", .{L}), S, D, LR, load_scratch, q4_mode);
             const ai = try loadBf16(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.attn_hyper_connection.block_inject_weight.weight", .{L}), S * W, load_scratch);
+            ls.ts_attn_down = ad.is_ts;
+            ls.ts_attn_up = au.is_ts;
+            if (!ad.is_ts or !au.is_ts) body_all_ts = false;
+            if (want_body_check and ad.is_ts) try body_check_recs.append(a, .{ .cat = 1, .w_buf = ad.w, .rows = ad.n, .cols = ad.k, .rot_block = ad.rot_block, .rot_sign_idx = ad.rot_sign_idx, .act_mode = 1 });
+            if (want_body_check and au.is_ts) try body_check_recs.append(a, .{ .cat = 2, .w_buf = au.w, .rows = au.n, .cols = au.k, .rot_block = au.rot_block, .rot_sign_idx = au.rot_sign_idx });
             an_ids[L] = an.id;
             ad_w_ids[L] = ad.w.id; ad_s_ids[L] = ad.s.id; ad_b_ids[L] = ad.b.id;
             ai_ids[L] = ai.id;
@@ -4240,9 +4595,9 @@ pub const VkQwen4Engine = struct {
             // Bind b_mlp_out on L>=1 (unused when do_wb=0; enables fused MLP writeback+attn_norm when do_wb=1!).
             const an_br_id = if (want_mtp and !has_ple and L > 0) b_mlp_out.id else b_branch.id;
             ls.s_attn_norm = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_HC_WB_NORM_M2 else c.VK_PIPE_HC_WB_NORM, &[_]i32{ b_h.id, an_br_id, b_inj.id, an.id, b_normed.id }, 5);
-            ls.s_attn_down = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, &[_]i32{ b_normed.id, ad.w.id, ad.s.id, ad.b.id, b_low.id }, 5);
+            ls.s_attn_down = makeDenseSet(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, if (want_mtp) c.VK_PIPE_P953_GEMV_SN_M2 else c.VK_PIPE_P953_GEMV_SN, b_normed.id, b_body_rot_normed.id, ad, b_low.id);
             ls.s_attn_inj = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_BF16_GEMV_M2 else c.VK_PIPE_BF16_GEMV, &[_]i32{ b_normed.id, ai.id, b_inj.id }, 3);
-            ls.s_attn_up = c.tf_vk_l0_make_set(vk, if (want_mtp) p_hc_up_m2 else p_hc_up, &[_]i32{ b_low.id, au.w.id, au.s.id, au.b.id, b_normed.id, b_mixed.id }, 6);
+            ls.s_attn_up = makeHcUpSet(vk, if (want_mtp) p_hc_up_m2 else p_hc_up, if (want_mtp) c.VK_PIPE_HC_UP_MIX_P953_M2 else c.VK_PIPE_HC_UP_MIX_P953, b_low.id, b_body_rot_low.id, au, b_normed.id, b_mixed.id);
             if (want_mtp) {
                 const o_an = [_]u64{ W * 2, D * 2, INJ_STRIDE_B, 0, W * 2 };
                 const r_an = [_]u64{ W * 2, D * 2, INJ_STRIDE_B, 0, W * 2 };
@@ -4250,26 +4605,41 @@ pub const VkQwen4Engine = struct {
                 const o_ai = [_]u64{ W * 2, 0, INJ_STRIDE_B };
                 const r_ai = [_]u64{ W * 2, 0, INJ_STRIDE_B };
                 ls.s_attn_inj_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_BF16_GEMV, &[_]i32{ b_normed.id, ai.id, b_inj.id }, &o_ai, &r_ai, 3);
-                const o_au = [_]u64{ LR * 2, 0, 0, 0, W * 2, D * 2 };
-                const r_au = [_]u64{ LR * 2, 0, 0, 0, W * 2, D * 2 };
-                ls.s_attn_up_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_HC_UP_MIX, &[_]i32{ b_low.id, au.w.id, au.s.id, au.b.id, b_normed.id, b_mixed.id }, &o_au, &r_au, 6);
+                if (!au.is_ts) {
+                    const o_au = [_]u64{ LR * 2, 0, 0, 0, W * 2, D * 2 };
+                    const r_au = [_]u64{ LR * 2, 0, 0, 0, W * 2, D * 2 };
+                    ls.s_attn_up_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_HC_UP_MIX, &[_]i32{ b_low.id, au.w.id, au.s.id, au.b.id, b_normed.id, b_mixed.id }, &o_au, &r_au, 6);
+                }
             }
 
             if (is_lin) {
                 const q8p = if (want_mtp) p_gemv_m2 else p_gemv;
-                if (want_mtp) {
-                    var nb0: [200]u8 = undefined;
-                    var nb1: [200]u8 = undefined;
-                    var nb2: [200]u8 = undefined;
-                    var nb3: [200]u8 = undefined;
-                    const names = [_][]const u8{
-                        try std.fmt.bufPrint(&nb0, "model.language_model.layers.{d}.linear_attn.in_proj_qkv.weight", .{L}),
-                        try std.fmt.bufPrint(&nb1, "model.language_model.layers.{d}.linear_attn.in_proj_z.weight", .{L}),
-                        try std.fmt.bufPrint(&nb2, "model.language_model.layers.{d}.linear_attn.in_proj_b.weight", .{L}),
-                        try std.fmt.bufPrint(&nb3, "model.language_model.layers.{d}.linear_attn.in_proj_a.weight", .{L}),
-                    };
-                    const ns = [_]u32{ CH, VW, VH, VH };
+                const p9p = if (want_mtp) c.VK_PIPE_P953_GEMV_M2 else c.VK_PIPE_P953_GEMV;
+                var nb0: [200]u8 = undefined;
+                var nb1: [200]u8 = undefined;
+                var nb2: [200]u8 = undefined;
+                var nb3: [200]u8 = undefined;
+                const names = [_][]const u8{
+                    try std.fmt.bufPrint(&nb0, "model.language_model.layers.{d}.linear_attn.in_proj_qkv.weight", .{L}),
+                    try std.fmt.bufPrint(&nb1, "model.language_model.layers.{d}.linear_attn.in_proj_z.weight", .{L}),
+                    try std.fmt.bufPrint(&nb2, "model.language_model.layers.{d}.linear_attn.in_proj_b.weight", .{L}),
+                    try std.fmt.bufPrint(&nb3, "model.language_model.layers.{d}.linear_attn.in_proj_a.weight", .{L}),
+                };
+                const ns = [_]u32{ CH, VW, VH, VH };
+                const ts_concat_gdn: ?Q8Mat = if (want_mtp and body_pack_ptr != null)
+                    try loadTernaryConcat(vk, body_pack_ptr.?, &names, &ns, D)
+                else
+                    null;
+                if (ts_concat_gdn) |wproj| {
+                    ls.ts_gdn_proj = true;
+                    ls.gdn_proj_w_id = wproj.w.id;
+                    ls.s_gdn_proj = makeDenseSet(vk, q8p, p9p, b_mixed.id, b_body_rot_mixed.id, wproj, b_gdn_in.id);
+                    if (want_body_check) try body_check_recs.append(a, .{ .cat = 3, .w_buf = wproj.w, .rows = wproj.n, .cols = wproj.k, .rot_block = wproj.rot_block, .rot_sign_idx = wproj.rot_sign_idx });
+                } else if (want_mtp and body_pack_ptr == null) {
                     const wproj = try loadDenseConcat(vk, &r, &names, &ns, D, load_scratch, q4_mode);
+                    ls.gdn_proj_w_id = wproj.w.id;
+                    ls.gdn_proj_s_id = wproj.s.id;
+                    ls.gdn_proj_b_id = wproj.b.id;
                     ls.s_gdn_proj = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wproj.w.id, wproj.s.id, wproj.b.id, b_gdn_in.id }, 5);
                     if (want_hmx_prefill) {
                         const row_b: usize = @as(usize, D) / 2;
@@ -4289,26 +4659,37 @@ pub const VkQwen4Engine = struct {
                         ls.s_a = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wa.w.id, wa.s.id, wa.b.id, b_gdn_in.id }, 5);
                     }
                 } else {
-                    const wqkv = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.in_proj_qkv.weight", .{L}), CH, D, load_scratch, q4_mode);
-                    const wz = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.in_proj_z.weight", .{L}), VW, D, load_scratch, q4_mode);
-                    const wb = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.in_proj_b.weight", .{L}), VH, D, load_scratch, q4_mode);
-                    const wa = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.in_proj_a.weight", .{L}), VH, D, load_scratch, q4_mode);
-                    ls.wb_w_id = wb.w.id;
-                    ls.wb_s_id = wb.s.id;
-                    ls.wb_b_id = wb.b.id;
-                    ls.wa_w_id = wa.w.id;
-                    ls.wa_s_id = wa.s.id;
-                    ls.wa_b_id = wa.b.id;
-                    ls.s_qkv = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wqkv.w.id, wqkv.s.id, wqkv.b.id, b_gdn_in.id }, 5);
-                    ls.s_z = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wz.w.id, wz.s.id, wz.b.id, b_gdn_in.id }, 5);
-                    ls.s_b = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wb.w.id, wb.s.id, wb.b.id, b_gdn_in.id }, 5);
-                    ls.s_a = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wa.w.id, wa.s.id, wa.b.id, b_gdn_in.id }, 5);
+                    const wqkv = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, names[0], CH, D, load_scratch, q4_mode);
+                    const wz = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, names[1], VW, D, load_scratch, q4_mode);
+                    const wb = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, names[2], VH, D, load_scratch, q4_mode);
+                    const wa = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, names[3], VH, D, load_scratch, q4_mode);
+                    ls.ts_qkv = wqkv.is_ts;
+                    ls.ts_z = wz.is_ts;
+                    ls.ts_b = wb.is_ts;
+                    ls.ts_a = wa.is_ts;
+                    if (!wqkv.is_ts or !wz.is_ts or !wb.is_ts or !wa.is_ts) body_all_ts = false;
+                    if (want_body_check and wqkv.is_ts) try body_check_recs.append(a, .{ .cat = 3, .w_buf = wqkv.w, .rows = wqkv.n, .cols = wqkv.k, .rot_block = wqkv.rot_block, .rot_sign_idx = wqkv.rot_sign_idx });
+                    if (want_body_check and wz.is_ts) try body_check_recs.append(a, .{ .cat = 3, .w_buf = wz.w, .rows = wz.n, .cols = wz.k, .rot_block = wz.rot_block, .rot_sign_idx = wz.rot_sign_idx });
+                    if (want_body_check and wb.is_ts) try body_check_recs.append(a, .{ .cat = 3, .w_buf = wb.w, .rows = wb.n, .cols = wb.k, .rot_block = wb.rot_block, .rot_sign_idx = wb.rot_sign_idx });
+                    if (want_body_check and wa.is_ts) try body_check_recs.append(a, .{ .cat = 3, .w_buf = wa.w, .rows = wa.n, .cols = wa.k, .rot_block = wa.rot_block, .rot_sign_idx = wa.rot_sign_idx });
+                    ls.qkv_w_id = wqkv.w.id; ls.qkv_s_id = wqkv.s.id; ls.qkv_b_id = wqkv.b.id;
+                    ls.z_w_id = wz.w.id; ls.z_s_id = wz.s.id; ls.z_b_id = wz.b.id;
+                    ls.wb_w_id = wb.w.id; ls.wb_s_id = wb.s.id; ls.wb_b_id = wb.b.id;
+                    ls.wa_w_id = wa.w.id; ls.wa_s_id = wa.s.id; ls.wa_b_id = wa.b.id;
+                    ls.s_qkv = makeDenseSet(vk, q8p, p9p, b_mixed.id, b_body_rot_mixed.id, wqkv, b_gdn_in.id);
+                    ls.s_z = makeDenseSet(vk, q8p, p9p, b_mixed.id, b_body_rot_mixed.id, wz, b_gdn_in.id);
+                    ls.s_b = makeDenseSet(vk, q8p, p9p, b_mixed.id, b_body_rot_mixed.id, wb, b_gdn_in.id);
+                    ls.s_a = makeDenseSet(vk, q8p, p9p, b_mixed.id, b_body_rot_mixed.id, wa, b_gdn_in.id);
                     if (want_hmx_prefill) {
                         ls.hmx_qkv = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr, wqkv.s.asU16().ptr, wqkv.b.asU16().ptr, wqkv.n, wqkv.k);
                         ls.hmx_z = c.tf_hmx_pack_q4_from_vk(wz.w.ptr, wz.s.asU16().ptr, wz.b.asU16().ptr, wz.n, wz.k);
                     }
                 }
-                const wout = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.out_proj.weight", .{L}), D, VW, load_scratch, q4_mode);
+                const wout = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.out_proj.weight", .{L}), D, VW, load_scratch, q4_mode);
+                ls.ts_wout = wout.is_ts;
+                if (!wout.is_ts) body_all_ts = false;
+                if (want_body_check and wout.is_ts) try body_check_recs.append(a, .{ .cat = 4, .w_buf = wout.w, .rows = wout.n, .cols = wout.k, .rot_block = wout.rot_block, .rot_sign_idx = wout.rot_sign_idx });
+                ls.wout_w_id = wout.w.id; ls.wout_s_id = wout.s.id; ls.wout_b_id = wout.b.id;
                 const cw = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.conv1d.weight", .{L}), CH * 4, false, load_scratch);
                 const alog = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.A_log", .{L}), VH, false, load_scratch);
                 const dt = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.dt_bias", .{L}), VH, false, load_scratch);
@@ -4331,26 +4712,40 @@ pub const VkQwen4Engine = struct {
                     c.tf_vk_l0_make_set(vk, c.VK_PIPE_GDN_RECUR_M2, &[_]i32{ b_gdn_in.id, b_gdn_front.id, b_state.id, alog.id, dt.id, gnorm.id, b_gdn_out.id, b_undo.id }, 8)
                 else
                     c.tf_vk_l0_make_set(vk, c.VK_PIPE_GDN_RECUR, &[_]i32{ b_gdn_in.id, b_gdn_front.id, b_state.id, alog.id, dt.id, gnorm.id, b_gdn_out.id }, 7);
-                ls.s_wout = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, &[_]i32{ b_gdn_out.id, wout.w.id, wout.s.id, wout.b.id, b_branch.id }, 5);
+                ls.s_wout = makeDenseSet(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, if (want_mtp) c.VK_PIPE_P953_GEMV_M2 else c.VK_PIPE_P953_GEMV_SN, b_gdn_out.id, b_body_rot_gdn_out.id, wout, b_branch.id);
                 if (want_hmx_prefill) {
                     ls.hmx_wout = c.tf_hmx_pack_q4_from_vk(wout.w.ptr, wout.s.asU16().ptr, wout.b.asU16().ptr, wout.n, wout.k);
                 }
             } else {
                 const q8p = if (want_mtp) p_gemv_m2 else p_gemv;
                 const q8s = if (want_mtp) p_gemv_sn_m2 else p_gemv_sn;
-                if (want_mtp) {
-                    var nb0: [200]u8 = undefined;
-                    var nb1: [200]u8 = undefined;
-                    var nb2: [200]u8 = undefined;
-                    const names = [_][]const u8{
-                        try std.fmt.bufPrint(&nb0, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{L}),
-                        try std.fmt.bufPrint(&nb1, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{L}),
-                        try std.fmt.bufPrint(&nb2, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{L}),
-                    };
-                    const nq2: u32 = NQ * 2 * HD;
-                    const nkv: u32 = NKV * HD;
-                    const ns = [_]u32{ nq2, nkv, nkv };
+                const p9p = if (want_mtp) c.VK_PIPE_P953_GEMV_M2 else c.VK_PIPE_P953_GEMV;
+                const p9s = if (want_mtp) c.VK_PIPE_P953_GEMV_SN_M2 else c.VK_PIPE_P953_GEMV_SN;
+                var nb0: [200]u8 = undefined;
+                var nb1: [200]u8 = undefined;
+                var nb2: [200]u8 = undefined;
+                const names = [_][]const u8{
+                    try std.fmt.bufPrint(&nb0, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{L}),
+                    try std.fmt.bufPrint(&nb1, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{L}),
+                    try std.fmt.bufPrint(&nb2, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{L}),
+                };
+                const nq2: u32 = NQ * 2 * HD;
+                const nkv: u32 = NKV * HD;
+                const ns = [_]u32{ nq2, nkv, nkv };
+                const ts_concat_qsa: ?Q8Mat = if (want_mtp and body_pack_ptr != null)
+                    try loadTernaryConcat(vk, body_pack_ptr.?, &names, &ns, D)
+                else
+                    null;
+                if (ts_concat_qsa) |wqkv| {
+                    ls.ts_qsa_qkv = true;
+                    ls.qsa_qkv_w_id = wqkv.w.id;
+                    ls.s_qsa_qkv = makeDenseSet(vk, q8p, p9p, b_mixed.id, b_body_rot_mixed.id, wqkv, b_qsa_in.id);
+                    if (want_body_check) try body_check_recs.append(a, .{ .cat = 5, .w_buf = wqkv.w, .rows = wqkv.n, .cols = wqkv.k, .rot_block = wqkv.rot_block, .rot_sign_idx = wqkv.rot_sign_idx });
+                } else if (want_mtp and body_pack_ptr == null) {
                     const wqkv = try loadDenseConcat(vk, &r, &names, &ns, D, load_scratch, q4_mode);
+                    ls.qsa_qkv_w_id = wqkv.w.id;
+                    ls.qsa_qkv_s_id = wqkv.s.id;
+                    ls.qsa_qkv_b_id = wqkv.b.id;
                     ls.s_qsa_qkv = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wqkv.w.id, wqkv.s.id, wqkv.b.id, b_qsa_in.id }, 5);
                     if (want_hmx_prefill) {
                         const row_b: usize = @as(usize, D) / 2;
@@ -4360,19 +4755,33 @@ pub const VkQwen4Engine = struct {
                         ls.hmx_v = c.tf_hmx_pack_q4_from_vk(wqkv.w.ptr + @as(usize, nq2 + nkv) * row_b, wqkv.s.asU16().ptr + @as(usize, nq2 + nkv) * gpr, wqkv.b.asU16().ptr + @as(usize, nq2 + nkv) * gpr, nkv, D);
                     }
                 } else {
-                    const wq = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.q_proj.weight", .{L}), NQ * 2 * HD, D, load_scratch, q4_mode);
-                    const wk = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.k_proj.weight", .{L}), NKV * HD, D, load_scratch, q4_mode);
-                    const wv = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.v_proj.weight", .{L}), NKV * HD, D, load_scratch, q4_mode);
-                    ls.s_q = c.tf_vk_l0_make_set(vk, q8p, &[_]i32{ b_mixed.id, wq.w.id, wq.s.id, wq.b.id, b_qsa_in.id }, 5);
-                    ls.s_k = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_mixed.id, wk.w.id, wk.s.id, wk.b.id, b_qsa_in.id }, 5);
-                    ls.s_v = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_mixed.id, wv.w.id, wv.s.id, wv.b.id, b_qsa_in.id }, 5);
+                    const wq = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, names[0], nq2, D, load_scratch, q4_mode);
+                    const wk = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, names[1], nkv, D, load_scratch, q4_mode);
+                    const wv = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, names[2], nkv, D, load_scratch, q4_mode);
+                    ls.ts_q = wq.is_ts;
+                    ls.ts_k = wk.is_ts;
+                    ls.ts_v = wv.is_ts;
+                    if (!wq.is_ts or !wk.is_ts or !wv.is_ts) body_all_ts = false;
+                    if (want_body_check and wq.is_ts) try body_check_recs.append(a, .{ .cat = 5, .w_buf = wq.w, .rows = wq.n, .cols = wq.k, .rot_block = wq.rot_block, .rot_sign_idx = wq.rot_sign_idx });
+                    if (want_body_check and wk.is_ts) try body_check_recs.append(a, .{ .cat = 5, .w_buf = wk.w, .rows = wk.n, .cols = wk.k, .rot_block = wk.rot_block, .rot_sign_idx = wk.rot_sign_idx });
+                    if (want_body_check and wv.is_ts) try body_check_recs.append(a, .{ .cat = 5, .w_buf = wv.w, .rows = wv.n, .cols = wv.k, .rot_block = wv.rot_block, .rot_sign_idx = wv.rot_sign_idx });
+                    ls.q_w_id = wq.w.id; ls.q_s_id = wq.s.id; ls.q_b_id = wq.b.id;
+                    ls.k_w_id = wk.w.id; ls.k_s_id = wk.s.id; ls.k_b_id = wk.b.id;
+                    ls.v_w_id = wv.w.id; ls.v_s_id = wv.s.id; ls.v_b_id = wv.b.id;
+                    ls.s_q = makeDenseSet(vk, q8p, p9p, b_mixed.id, b_body_rot_mixed.id, wq, b_qsa_in.id);
+                    ls.s_k = makeDenseSet(vk, q8s, p9s, b_mixed.id, b_body_rot_mixed.id, wk, b_qsa_in.id);
+                    ls.s_v = makeDenseSet(vk, q8s, p9s, b_mixed.id, b_body_rot_mixed.id, wv, b_qsa_in.id);
                     if (want_hmx_prefill) {
                         ls.hmx_q = c.tf_hmx_pack_q4_from_vk(wq.w.ptr, wq.s.asU16().ptr, wq.b.asU16().ptr, wq.n, wq.k);
                         ls.hmx_k = c.tf_hmx_pack_q4_from_vk(wk.w.ptr, wk.s.asU16().ptr, wk.b.asU16().ptr, wk.n, wk.k);
                         ls.hmx_v = c.tf_hmx_pack_q4_from_vk(wv.w.ptr, wv.s.asU16().ptr, wv.b.asU16().ptr, wv.n, wv.k);
                     }
                 }
-                const wo = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{L}), D, NQ * HD, load_scratch, q4_mode);
+                const wo = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.o_proj.weight", .{L}), D, NQ * HD, load_scratch, q4_mode);
+                ls.ts_wout = wo.is_ts;
+                if (!wo.is_ts) body_all_ts = false;
+                if (want_body_check and wo.is_ts) try body_check_recs.append(a, .{ .cat = 6, .w_buf = wo.w, .rows = wo.n, .cols = wo.k, .rot_block = wo.rot_block, .rot_sign_idx = wo.rot_sign_idx });
+                ls.wout_w_id = wo.w.id; ls.wout_s_id = wo.s.id; ls.wout_b_id = wo.b.id;
                 const qn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.q_norm.weight", .{L}), HD, centered, load_scratch);
                 const kn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.k_norm.weight", .{L}), HD, centered, load_scratch);
                 const b_kc = try VkBuf.alloc(vk, MAX_CTX * NKV * HD * 2);
@@ -4385,7 +4794,7 @@ pub const VkQwen4Engine = struct {
                 ls.b_kn_id = kn.id;
                 ls.s_qsa_prep = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP, &[_]i32{ b_qsa_in.id, qn.id, kn.id, b_qsa_q.id, b_kc.id, b_vc.id }, 6);
                 ls.s_qsa_attn = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_kc.id, b_vc.id, b_qsa_out.id }, 5);
-                ls.s_wout = c.tf_vk_l0_make_set(vk, q8s, &[_]i32{ b_qsa_out.id, wo.w.id, wo.s.id, wo.b.id, b_branch.id }, 5);
+                ls.s_wout = makeDenseSet(vk, q8s, if (want_mtp) c.VK_PIPE_P953_GEMV_M2 else c.VK_PIPE_P953_GEMV_SN, b_qsa_out.id, b_body_rot_qsa_out.id, wo, b_branch.id);
                 if (want_hmx_prefill) {
                     ls.hmx_wout = c.tf_hmx_pack_q4_from_vk(wo.w.ptr, wo.s.asU16().ptr, wo.b.asU16().ptr, wo.n, wo.k);
                 }
@@ -4402,19 +4811,29 @@ pub const VkQwen4Engine = struct {
             }
 
             const mn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.hc_norm.weight", .{L}), W, centered, load_scratch);
-            const md = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.input_mix_weight_down.weight", .{L}), LR, W, load_scratch, q4_mode);
-            const mu = try loadDenseHcUp(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.input_mix_weight_up.weight", .{L}), S, D, LR, load_scratch, q4_mode);
+            const md = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.input_mix_weight_down.weight", .{L}), LR, W, load_scratch, q4_mode);
+            const mu = try loadDenseHcUpOpt(vk, &r, body_pack_ptr, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.input_mix_weight_up.weight", .{L}), S, D, LR, load_scratch, q4_mode);
             const mi = try loadBf16(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.block_inject_weight.weight", .{L}), S * W, load_scratch);
             const wr = try loadBf16(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.gate.weight", .{L}), NE * D, load_scratch);
             const wg = try loadBf16(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert_gate.weight", .{L}), D, load_scratch);
-            const sg = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj.weight", .{L}), MI, D, load_scratch, q4_mode);
-            const su = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert.up_proj.weight", .{L}), MI, D, load_scratch, q4_mode);
-            const sd = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert.down_proj.weight", .{L}), D, MI, load_scratch, q4_mode);
+            const sg = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj.weight", .{L}), MI, D, load_scratch, q4_mode);
+            const su = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert.up_proj.weight", .{L}), MI, D, load_scratch, q4_mode);
+            const sd = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert.down_proj.weight", .{L}), D, MI, load_scratch, q4_mode);
+            if (sg.is_ts != su.is_ts) return error.TernaryBodyMixedSharedGua;
+            ls.ts_mlp_down = md.is_ts;
+            ls.ts_mlp_up = mu.is_ts;
+            ls.ts_sh_gua = sg.is_ts;
+            ls.ts_sh_down = sd.is_ts;
+            if (!md.is_ts or !mu.is_ts or !sg.is_ts or !sd.is_ts) body_all_ts = false;
+            if (want_body_check and md.is_ts) try body_check_recs.append(a, .{ .cat = 1, .w_buf = md.w, .rows = md.n, .cols = md.k, .rot_block = md.rot_block, .rot_sign_idx = md.rot_sign_idx, .act_mode = 1 });
+            if (want_body_check and mu.is_ts) try body_check_recs.append(a, .{ .cat = 2, .w_buf = mu.w, .rows = mu.n, .cols = mu.k, .rot_block = mu.rot_block, .rot_sign_idx = mu.rot_sign_idx });
+            if (want_body_check and sg.is_ts) try body_check_recs.append(a, .{ .cat = 7, .w_buf = sg.w, .mate_w_buf = su.w, .rows = sg.n, .cols = sg.k, .rot_block = sg.rot_block, .rot_sign_idx = sg.rot_sign_idx });
+            if (want_body_check and sd.is_ts) try body_check_recs.append(a, .{ .cat = 8, .w_buf = sd.w, .rows = sd.n, .cols = sd.k, .rot_block = sd.rot_block, .rot_sign_idx = sd.rot_sign_idx });
 
             ls.s_mlp_wbnorm = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_HC_WB_NORM_M2 else c.VK_PIPE_HC_WB_NORM, &[_]i32{ b_h.id, b_branch.id, b_inj.id, mn.id, b_normed.id }, 5);
-            ls.s_mlp_down = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, &[_]i32{ b_normed.id, md.w.id, md.s.id, md.b.id, b_low.id }, 5);
+            ls.s_mlp_down = makeDenseSet(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, if (want_mtp) c.VK_PIPE_P953_GEMV_SN_M2 else c.VK_PIPE_P953_GEMV_SN, b_normed.id, b_body_rot_normed.id, md, b_low.id);
             ls.s_mlp_inj = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_BF16_GEMV_M2 else c.VK_PIPE_BF16_GEMV, &[_]i32{ b_normed.id, mi.id, b_inj.id }, 3);
-            ls.s_mlp_up = c.tf_vk_l0_make_set(vk, if (want_mtp) p_hc_up_m2 else p_hc_up, &[_]i32{ b_low.id, mu.w.id, mu.s.id, mu.b.id, b_normed.id, b_mixed.id }, 6);
+            ls.s_mlp_up = makeHcUpSet(vk, if (want_mtp) p_hc_up_m2 else p_hc_up, if (want_mtp) c.VK_PIPE_HC_UP_MIX_P953_M2 else c.VK_PIPE_HC_UP_MIX_P953, b_low.id, b_body_rot_low.id, mu, b_normed.id, b_mixed.id);
             ls.s_router_logits = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_ROUTER_LOGITS_M2 else c.VK_PIPE_ROUTER_LOGITS, &[_]i32{ b_mixed.id, wr.id, wg.id, b_rlog.id }, 4);
             wr_ids[L] = wr.id;
             wg_ids[L] = wg.id;
@@ -4422,8 +4841,8 @@ pub const VkQwen4Engine = struct {
             md_w_ids[L] = md.w.id; md_s_ids[L] = md.s.id; md_b_ids[L] = md.b.id;
             mi_ids[L] = mi.id;
             mu_w_ids[L] = mu.w.id; mu_s_ids[L] = mu.s.id; mu_b_ids[L] = mu.b.id;
-            ls.s_sh_gua = c.tf_vk_l0_make_set(vk, if (want_mtp) p_sh_gua_m2 else p_sh_gua, &[_]i32{ b_mixed.id, sg.w.id, sg.s.id, sg.b.id, su.w.id, su.s.id, su.b.id, b_sh_act.id }, 8);
-            ls.s_sh_down = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, &[_]i32{ b_sh_act.id, sd.w.id, sd.s.id, sd.b.id, b_mlp_out.id }, 5);
+            ls.s_sh_gua = makeShGuaSet(vk, if (want_mtp) p_sh_gua_m2 else p_sh_gua, if (want_mtp) c.VK_PIPE_SHARED_GUA_P953_M2 else c.VK_PIPE_SHARED_GUA_P953, b_mixed.id, b_body_rot_mixed.id, sg, su, b_sh_act.id);
+            ls.s_sh_down = makeDenseSet(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, if (want_mtp) c.VK_PIPE_P953_GEMV_M2 else c.VK_PIPE_P953_GEMV_SN, b_sh_act.id, b_body_rot_sh_act.id, sd, b_mlp_out.id);
             ls.sg_w_id = sg.w.id;
             ls.sg_s_id = sg.s.id;
             ls.sg_b_id = sg.b.id;
@@ -4440,15 +4859,19 @@ pub const VkQwen4Engine = struct {
                 const o_mi = [_]u64{ W * 2, 0, INJ_STRIDE_B };
                 const r_mi = [_]u64{ W * 2, 0, INJ_STRIDE_B };
                 ls.s_mlp_inj_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_BF16_GEMV, &[_]i32{ b_normed.id, mi.id, b_inj.id }, &o_mi, &r_mi, 3);
-                const o_mu = [_]u64{ LR * 2, 0, 0, 0, W * 2, D * 2 };
-                const r_mu = [_]u64{ LR * 2, 0, 0, 0, W * 2, D * 2 };
-                ls.s_mlp_up_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_HC_UP_MIX, &[_]i32{ b_low.id, mu.w.id, mu.s.id, mu.b.id, b_normed.id, b_mixed.id }, &o_mu, &r_mu, 6);
+                if (!mu.is_ts) {
+                    const o_mu = [_]u64{ LR * 2, 0, 0, 0, W * 2, D * 2 };
+                    const r_mu = [_]u64{ LR * 2, 0, 0, 0, W * 2, D * 2 };
+                    ls.s_mlp_up_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_HC_UP_MIX, &[_]i32{ b_low.id, mu.w.id, mu.s.id, mu.b.id, b_normed.id, b_mixed.id }, &o_mu, &r_mu, 6);
+                }
                 const o_rl = [_]u64{ D * 2, 0, 0, RLOG_STRIDE_B };
                 const r_rl = [_]u64{ D * 2, 0, 0, RLOG_STRIDE_B };
                 ls.s_router_logits_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_ROUTER_LOGITS, &[_]i32{ b_mixed.id, wr.id, wg.id, b_rlog.id }, &o_rl, &r_rl, 4);
-                const o_sg = [_]u64{ D * 2, 0, 0, 0, 0, 0, 0, MI * 2 };
-                const r_sg = [_]u64{ D * 2, 0, 0, 0, 0, 0, 0, MI * 2 };
-                ls.s_sh_gua_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_SHARED_GUA, &[_]i32{ b_mixed.id, sg.w.id, sg.s.id, sg.b.id, su.w.id, su.s.id, su.b.id, b_sh_act.id }, &o_sg, &r_sg, 8);
+                if (!sg.is_ts) {
+                    const o_sg = [_]u64{ D * 2, 0, 0, 0, 0, 0, 0, MI * 2 };
+                    const r_sg = [_]u64{ D * 2, 0, 0, 0, 0, 0, 0, MI * 2 };
+                    ls.s_sh_gua_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_SHARED_GUA, &[_]i32{ b_mixed.id, sg.w.id, sg.s.id, sg.b.id, su.w.id, su.s.id, su.b.id, b_sh_act.id }, &o_sg, &r_sg, 8);
+                }
             }
             layers[L] = ls;
         }
@@ -4490,9 +4913,17 @@ pub const VkQwen4Engine = struct {
         }
 
         const fn_norm = try loadF32Vec(vk, &r, "model.language_model.hyper_connection_mixer.hc_norm.weight", W, centered, load_scratch);
-        const fn_down = try loadDenseChunked(vk, &r, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", LR, W, load_scratch, q4_mode);
-        const fn_up = try loadDenseHcUp(vk, &r, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", S, D, LR, load_scratch, q4_mode);
-        const w_lm = try loadDenseChunked(vk, &r, "lm_head.weight", VOCAB, D, load_scratch, q4_lm);
+        const fn_down = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", LR, W, load_scratch, q4_mode);
+        const fn_up = try loadDenseHcUpOpt(vk, &r, body_pack_ptr, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", S, D, LR, load_scratch, q4_mode);
+        const w_lm = try loadDenseChunkedOpt(vk, &r, body_pack_ptr, "lm_head.weight", VOCAB, D, load_scratch, q4_lm);
+        if (!fn_down.is_ts or !fn_up.is_ts) body_all_ts = false;
+        if (want_body_check and fn_down.is_ts) try body_check_recs.append(a, .{ .cat = 1, .w_buf = fn_down.w, .rows = fn_down.n, .cols = fn_down.k, .rot_block = fn_down.rot_block, .rot_sign_idx = fn_down.rot_sign_idx, .act_mode = 1 });
+        if (want_body_check and fn_up.is_ts) try body_check_recs.append(a, .{ .cat = 2, .w_buf = fn_up.w, .rows = fn_up.n, .cols = fn_up.k, .rot_block = fn_up.rot_block, .rot_sign_idx = fn_up.rot_sign_idx });
+        if (want_body_check and w_lm.is_ts) try body_check_recs.append(a, .{ .cat = 9, .w_buf = w_lm.w, .spec_w_buf = w_lm.spec_w, .spec_ids_buf = w_lm.spec_ids, .spec_count = w_lm.spec_count, .rows = w_lm.n, .cols = w_lm.k, .rot_block = w_lm.rot_block, .rot_sign_idx = w_lm.rot_sign_idx });
+        const s_lm_head_spec: i32 = if (w_lm.is_ts and w_lm.spec_count > 0)
+            c.tf_vk_l0_make_set(vk, c.VK_PIPE_P2731_ROWS, &[_]i32{ b_body_rot_mixed.id, w_lm.spec_w.?.id, w_lm.spec_ids.?.id, b_logits.id }, 4)
+        else
+            -1;
 
         var s_final_norm_t1: i32 = -1;
         var s_final_up_t1: i32 = -1;
@@ -4525,9 +4956,11 @@ pub const VkQwen4Engine = struct {
             const o_fn = [_]u64{ W * 2, D * 2, INJ_STRIDE_B, 0, W * 2 };
             const r_fn = [_]u64{ W * 2, D * 2, INJ_STRIDE_B, 0, W * 2 };
             s_final_norm_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_HC_WB_NORM, &[_]i32{ b_h.id, b_branch.id, b_inj.id, fn_norm.id, b_normed.id }, &o_fn, &r_fn, 5);
-            const o_fu = [_]u64{ LR * 2, 0, 0, 0, W * 2, D * 2 };
-            const r_fu = [_]u64{ LR * 2, 0, 0, 0, W * 2, D * 2 };
-            s_final_up_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_HC_UP_MIX, &[_]i32{ b_low.id, fn_up.w.id, fn_up.s.id, fn_up.b.id, b_normed.id, b_mixed.id }, &o_fu, &r_fu, 6);
+            if (!fn_up.is_ts) {
+                const o_fu = [_]u64{ LR * 2, 0, 0, 0, W * 2, D * 2 };
+                const r_fu = [_]u64{ LR * 2, 0, 0, 0, W * 2, D * 2 };
+                s_final_up_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_HC_UP_MIX, &[_]i32{ b_low.id, fn_up.w.id, fn_up.s.id, fn_up.b.id, b_normed.id, b_mixed.id }, &o_fu, &r_fu, 6);
+            }
             const o_a1 = [_]u64{ VOCAB * 2, 256 * 4, 256 * 4, 256 * 4 };
             const r_a1 = [_]u64{ VOCAB * 2, 256 * 4, 256 * 4, 256 * 4 };
             s_argmax_p1_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_ARGMAX_P1, &[_]i32{ b_logits.id, b_am_pv.id, b_am_pi.id, b_am_pnf.id }, &o_a1, &r_a1, 4);
@@ -4684,7 +5117,7 @@ pub const VkQwen4Engine = struct {
                 .s_final_norm_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_HC_WB_NORM_M2, &[_]i32{ b_mtp_h.id, b_mlp_out.id, b_inj.id, m_fn.id, b_normed.id }, &o_mfn_t1, &r_mfn_t1, 5),
                 .s_final_down = c.tf_vk_l0_make_set(vk, p_gemv_sn, &[_]i32{ b_normed.id, m_fd.w.id, m_fd.s.id, m_fd.b.id, b_low.id }, 5),
                 .s_final_up = c.tf_vk_l0_make_set(vk, p_hc_up, &[_]i32{ b_low.id, m_fu.w.id, m_fu.s.id, m_fu.b.id, b_normed.id, b_mixed.id }, 6),
-                .s_lm_head = c.tf_vk_l0_make_set(vk, p_lm, &[_]i32{ b_mixed.id, w_lm.w.id, w_lm.s.id, w_lm.b.id, b_logits.id }, 5),
+                .s_lm_head = makeDenseSet(vk, p_lm, c.VK_PIPE_P953_GEMV, b_mixed.id, b_body_rot_mixed.id, w_lm, b_logits.id),
                 .ne_w_id = ne_w.id,
                 .nh_w_id = nh_w.id,
                 .fc_emb_w_id = fc_emb.w.id,
@@ -4713,7 +5146,7 @@ pub const VkQwen4Engine = struct {
         var ck: ?ChunkPrefill = null;
         var ck_pinned: []bool = &.{};
         const ck_env = envPrefillChunk();
-        const ck_tok: u32 = if (ck_env > 0) ck_env else if (ts_info != null and std.c.getenv("TF_VK_PREFILL_CHUNK") == null) 512 else 0;
+        const ck_tok: u32 = if (ck_env > 0) ck_env else if ((ts_info != null or body_on) and std.c.getenv("TF_VK_PREFILL_CHUNK") == null) 512 else 0;
         if (ck_tok > 0 and ec.slots < 256 + 64) {
             std.debug.print("VK_PREFILL_CHUNK off: expert cache has {d} slots, needs >= 320\n", .{ec.slots});
         } else if (ck_tok > 0) {
@@ -4775,7 +5208,9 @@ pub const VkQwen4Engine = struct {
                 ck.?.b_mtp_emb_ck = b_mec;
                 ck.?.s_mtp_emb_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_mec.id, ms_ck.b_emb.id }, 2);
             }
-            if (want_hmx_prefill and units * ut <= 1024) {
+            const body_mb_default = body_on and (std.c.getenv("TF_VK_PREFILL_MB") == null);
+            const want_gpu_body_mb = body_on and !want_hmx_prefill and units * ut <= 1024 and (body_mb_default or envPrefillHcMb() or envPrefillGdnMb() or envPrefillQsaMb());
+            if ((want_hmx_prefill or want_gpu_body_mb) and units * ut <= 1024) {
                 const max_t: usize = @as(usize, units) * ut;
                 const gdn_stride: usize = if (want_mtp) PW_STRIDE else PW;
                 const attn_dim: usize = @max(@as(usize, VW), @as(usize, NQ * HD));
@@ -4785,7 +5220,8 @@ pub const VkQwen4Engine = struct {
                 const b_ha = try VkBuf.alloc(vk, max_t * attn_dim * 2);
                 const b_hb = try VkBuf.alloc(vk, max_t * D * 2);
                 const b_hi = try VkBuf.alloc(vk, @as(usize, units) * sz_inj);
-                ck.?.hmx_on = true;
+                ck.?.hmx_on = want_hmx_prefill;
+                ck.?.gpu_body_mb = want_gpu_body_mb;
                 ck.?.b_hmx_mixed = b_hm;
                 ck.?.b_hmx_gdn_in = b_hg;
                 ck.?.b_hmx_qsa_in = b_hq;
@@ -4801,7 +5237,15 @@ pub const VkQwen4Engine = struct {
                 ck.?.s_hmx_branch_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hb.id, b_branch.id }, 2);
                 ck.?.s_hmx_inj_out = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_inj.id, b_hi.id }, 2);
                 ck.?.s_hmx_inj_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_hi.id, b_inj.id }, 2);
-                if (envPrefillQsaMb()) {
+                var b_rot_mb_id: i32 = -1;
+                if (want_gpu_body_mb) {
+                    const b_rmb = try VkBuf.alloc(vk, max_t * W * 4);
+                    b_rot_mb_id = b_rmb.id;
+                    ck.?.b_body_rot_mb = b_rmb;
+                    ck.?.s_body_rot_mixed_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_hm.id, body_sign_2048_id, b_rmb.id }, 3);
+                    ck.?.s_body_rot_attn_out_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_ha.id, body_sign_2048_id, b_rmb.id }, 3);
+                }
+                if (envPrefillQsaMb() or body_mb_default) {
                     const b_qm = try VkBuf.alloc(vk, max_t * NQ * HD * 2);
                     ck.?.qsa_mb_on = true;
                     ck.?.b_qsa_q_mb = b_qm;
@@ -4813,15 +5257,25 @@ pub const VkQwen4Engine = struct {
                     }
                     std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (4-tok KV-reuse + subgroupAdd)\n", .{max_t});
                 }
-                if (q4_mode and envPrefillGdnMb()) {
+                if (q4_mode and (envPrefillGdnMb() or body_mb_default)) {
                     const b_gfm = try VkBuf.alloc(vk, max_t * CH * 4);
                     ck.?.gdn_mb_on = true;
                     ck.?.b_gdn_front_mb = b_gfm;
                     const recur_pipe = gdnRecurPipe();
                     for (&layers) |*ls_g| {
                         if (ls_g.is_linear) {
-                            ls_g.s_b_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_g.wb_w_id, ls_g.wb_s_id, ls_g.wb_b_id, b_hg.id }, 5);
-                            ls_g.s_a_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_g.wa_w_id, ls_g.wa_s_id, ls_g.wa_b_id, b_hg.id }, 5);
+                            if (ls_g.wb_w_id >= 0) {
+                                ls_g.s_b_mb = if (ls_g.ts_b)
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_rot_mb_id, ls_g.wb_w_id, b_hg.id }, 3)
+                                else
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_g.wb_w_id, ls_g.wb_s_id, ls_g.wb_b_id, b_hg.id }, 5);
+                            }
+                            if (ls_g.wa_w_id >= 0) {
+                                ls_g.s_a_mb = if (ls_g.ts_a)
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_rot_mb_id, ls_g.wa_w_id, b_hg.id }, 3)
+                                else
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_g.wa_w_id, ls_g.wa_s_id, ls_g.wa_b_id, b_hg.id }, 5);
+                            }
                             ls_g.s_gdn_front_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_GDN_FRONT_MB, &[_]i32{ b_hg.id, ls_g.b_conv.?.id, ls_g.cw_id, b_gfm.id }, 4);
                             ls_g.s_gdn_recur_mb = c.tf_vk_l0_make_set(vk, recur_pipe, &[_]i32{ b_hg.id, b_gfm.id, ls_g.b_state.?.id, ls_g.alog_id, ls_g.dt_id, ls_g.gnorm_id, b_ha.id }, 7);
                         }
@@ -4835,7 +5289,53 @@ pub const VkQwen4Engine = struct {
                         },
                     });
                 }
-                if (q4_mode and envPrefillHcMb()) {
+                if (want_gpu_body_mb) {
+                    for (&layers) |*ls_d| {
+                        if (ls_d.is_linear) {
+                            if (ls_d.s_gdn_proj >= 0) {
+                                ls_d.s_gdn_proj_mb = if (ls_d.ts_gdn_proj)
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_rot_mb_id, ls_d.gdn_proj_w_id, b_hg.id }, 3)
+                                else
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_d.gdn_proj_w_id, ls_d.gdn_proj_s_id, ls_d.gdn_proj_b_id, b_hg.id }, 5);
+                            } else {
+                                ls_d.s_qkv_mb = if (ls_d.ts_qkv)
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_rot_mb_id, ls_d.qkv_w_id, b_hg.id }, 3)
+                                else
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_d.qkv_w_id, ls_d.qkv_s_id, ls_d.qkv_b_id, b_hg.id }, 5);
+                                ls_d.s_z_mb = if (ls_d.ts_z)
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_rot_mb_id, ls_d.z_w_id, b_hg.id }, 3)
+                                else
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_d.z_w_id, ls_d.z_s_id, ls_d.z_b_id, b_hg.id }, 5);
+                            }
+                        } else {
+                            if (ls_d.s_qsa_qkv >= 0) {
+                                ls_d.s_qsa_qkv_mb = if (ls_d.ts_qsa_qkv)
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_rot_mb_id, ls_d.qsa_qkv_w_id, b_hq.id }, 3)
+                                else
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_d.qsa_qkv_w_id, ls_d.qsa_qkv_s_id, ls_d.qsa_qkv_b_id, b_hq.id }, 5);
+                            } else {
+                                ls_d.s_q_mb = if (ls_d.ts_q)
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_rot_mb_id, ls_d.q_w_id, b_hq.id }, 3)
+                                else
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_d.q_w_id, ls_d.q_s_id, ls_d.q_b_id, b_hq.id }, 5);
+                                ls_d.s_k_mb = if (ls_d.ts_k)
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_rot_mb_id, ls_d.k_w_id, b_hq.id }, 3)
+                                else
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_d.k_w_id, ls_d.k_s_id, ls_d.k_b_id, b_hq.id }, 5);
+                                ls_d.s_v_mb = if (ls_d.ts_v)
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_rot_mb_id, ls_d.v_w_id, b_hq.id }, 3)
+                                else
+                                    c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hm.id, ls_d.v_w_id, ls_d.v_s_id, ls_d.v_b_id, b_hq.id }, 5);
+                            }
+                        }
+                        ls_d.s_wout_mb = if (ls_d.ts_wout)
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_rot_mb_id, ls_d.wout_w_id, b_hb.id }, 3)
+                        else
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_ha.id, ls_d.wout_w_id, ls_d.wout_s_id, ls_d.wout_b_id, b_hb.id }, 5);
+                    }
+                    std.debug.print("VK_PREFILL_BODY_MB on: max_tok={d} (GPU batched P953 prefill, NPU off)\n", .{max_t});
+                }
+                if (q4_mode and (envPrefillHcMb() or body_mb_default)) {
                     const b_hcn = try VkBuf.alloc(vk, max_t * W * 2);
                     const b_hcl = try VkBuf.alloc(vk, max_t * LR * 2);
                     const b_mmx = try VkBuf.alloc(vk, max_t * D * 2);
@@ -4852,15 +5352,32 @@ pub const VkQwen4Engine = struct {
                     ck.?.b_picks_mb = b_mpk;
                     ck.?.b_wts_mb = b_mwt;
                     ck.?.s_route_topk_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTE_TOPK_MB, &[_]i32{ b_mrl.id, b_mpk.id, b_mwt.id }, 3);
+                    if (want_gpu_body_mb) {
+                        ck.?.s_body_rot_normed_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_hcn.id, body_sign_2048_id, b_rot_mb_id }, 3);
+                        ck.?.s_body_rot_low_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_hcl.id, body_sign_256_id, b_rot_mb_id }, 3);
+                        ck.?.s_body_rot_mlp_mixed_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mmx.id, body_sign_2048_id, b_rot_mb_id }, 3);
+                    }
                     for (0..mc.layers) |Li| {
                         layers[Li].s_attn_norm_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_WB_NORM_M2, &[_]i32{ ck_h.id, b_hb.id, b_hi.id, an_ids[Li], b_hcn.id }, 5);
-                        layers[Li].s_attn_down_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hcn.id, ad_w_ids[Li], ad_s_ids[Li], ad_b_ids[Li], b_hcl.id }, 5);
+                        layers[Li].s_attn_down_mb = if (layers[Li].ts_attn_down)
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_rot_mb_id, ad_w_ids[Li], b_hcl.id }, 3)
+                        else
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hcn.id, ad_w_ids[Li], ad_s_ids[Li], ad_b_ids[Li], b_hcl.id }, 5);
                         layers[Li].s_attn_inj_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_BF16_GEMV_MB, &[_]i32{ b_hcn.id, ai_ids[Li], b_hi.id }, 3);
-                        layers[Li].s_attn_up_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, &[_]i32{ b_hcl.id, au_w_ids[Li], au_s_ids[Li], au_b_ids[Li], b_hcn.id, b_hm.id }, 6);
+                        layers[Li].s_attn_up_mb = if (layers[Li].ts_attn_up)
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_P953_MB, &[_]i32{ b_rot_mb_id, au_w_ids[Li], b_hcn.id, b_hm.id }, 4)
+                        else
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, &[_]i32{ b_hcl.id, au_w_ids[Li], au_s_ids[Li], au_b_ids[Li], b_hcn.id, b_hm.id }, 6);
                         layers[Li].s_mlp_wbnorm_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_WB_NORM_M2, &[_]i32{ ck_h.id, b_hb.id, b_hi.id, mn_ids[Li], b_hcn.id }, 5);
-                        layers[Li].s_mlp_down_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hcn.id, md_w_ids[Li], md_s_ids[Li], md_b_ids[Li], b_hcl.id }, 5);
+                        layers[Li].s_mlp_down_mb = if (layers[Li].ts_mlp_down)
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_rot_mb_id, md_w_ids[Li], b_hcl.id }, 3)
+                        else
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_hcn.id, md_w_ids[Li], md_s_ids[Li], md_b_ids[Li], b_hcl.id }, 5);
                         layers[Li].s_mlp_inj_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_BF16_GEMV_MB, &[_]i32{ b_hcn.id, mi_ids[Li], b_minj.id }, 3);
-                        layers[Li].s_mlp_up_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, &[_]i32{ b_hcl.id, mu_w_ids[Li], mu_s_ids[Li], mu_b_ids[Li], b_hcn.id, b_mmx.id }, 6);
+                        layers[Li].s_mlp_up_mb = if (layers[Li].ts_mlp_up)
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_P953_MB, &[_]i32{ b_rot_mb_id, mu_w_ids[Li], b_hcn.id, b_mmx.id }, 4)
+                        else
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, &[_]i32{ b_hcl.id, mu_w_ids[Li], mu_s_ids[Li], mu_b_ids[Li], b_hcn.id, b_mmx.id }, 6);
                         layers[Li].s_router_logits_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTER_LOGITS_MB, &[_]i32{ b_mmx.id, wr_ids[Li], wg_ids[Li], b_mrl.id }, 4);
                     }
                     std.debug.print("VK_PREFILL_HC_MB on: max_tok={d} (batched A1/A5 HC + router)\n", .{max_t});
@@ -4907,9 +5424,18 @@ pub const VkQwen4Engine = struct {
                     ck.?.b_sh_out_mb = b_sout;
                     ck.?.s_combine_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_COMBINE_M2, &[_]i32{ b_my.id, ck.?.b_wts_mb.id, b_sout.id }, 3);
                     ck.?.s_wb_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_WRITEBACK_M2, &[_]i32{ ck_h.id, b_sout.id, ck.?.b_mlp_inj_mb.id }, 3);
+                    if (ck.?.gpu_body_mb) {
+                        ck.?.s_body_rot_sh_act_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_sact.id, body_sign_512_id, ck.?.b_body_rot_mb.id }, 3);
+                    }
                     for (0..mc.layers) |Li| {
-                        layers[Li].s_sh_gua_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, &[_]i32{ ck.?.b_mlp_mixed_mb.id, layers[Li].sg_w_id, layers[Li].sg_s_id, layers[Li].sg_b_id, layers[Li].su_w_id, layers[Li].su_s_id, layers[Li].su_b_id, b_sact.id }, 8);
-                        layers[Li].s_sh_down_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_sact.id, layers[Li].sd_w_id, layers[Li].sd_s_id, layers[Li].sd_b_id, b_sout.id }, 5);
+                        layers[Li].s_sh_gua_mb = if (layers[Li].ts_sh_gua)
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_SHARED_GUA_P953_MB, &[_]i32{ ck.?.b_body_rot_mb.id, layers[Li].sg_w_id, layers[Li].su_w_id, b_sact.id }, 4)
+                        else
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, &[_]i32{ ck.?.b_mlp_mixed_mb.id, layers[Li].sg_w_id, layers[Li].sg_s_id, layers[Li].sg_b_id, layers[Li].su_w_id, layers[Li].su_s_id, layers[Li].su_b_id, b_sact.id }, 8);
+                        layers[Li].s_sh_down_mb = if (layers[Li].ts_sh_down)
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ ck.?.b_body_rot_mb.id, layers[Li].sd_w_id, b_sout.id }, 3)
+                        else
+                            c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_SN_MB, &[_]i32{ b_sact.id, layers[Li].sd_w_id, layers[Li].sd_s_id, layers[Li].sd_b_id, b_sout.id }, 5);
                     }
                 }
                 std.debug.print("VK_PREFILL_MOE_MB on: max_tok={d} (grouped-by-expert {s} BM<=4)\n", .{ max_t, if (ts_info != null) "TS" else "Q2" });
@@ -5034,9 +5560,23 @@ pub const VkQwen4Engine = struct {
             .s_combine = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_COMBINE, &[_]i32{ b_moe_ys.id, b_wts.id, b_mlp_out.id }, 3),
             .s_wb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_WRITEBACK, &[_]i32{ b_h.id, b_mlp_out.id, b_inj.id }, 3),
             .s_final_norm = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_HC_WB_NORM_M2 else c.VK_PIPE_HC_WB_NORM, &[_]i32{ b_h.id, if (want_mtp) b_mlp_out.id else b_branch.id, b_inj.id, fn_norm.id, b_normed.id }, 5),
-            .s_final_down = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_m2 else p_gemv, &[_]i32{ b_normed.id, fn_down.w.id, fn_down.s.id, fn_down.b.id, b_low.id }, 5),
-            .s_final_up = c.tf_vk_l0_make_set(vk, if (want_mtp) p_hc_up_m2 else p_hc_up, &[_]i32{ b_low.id, fn_up.w.id, fn_up.s.id, fn_up.b.id, b_normed.id, b_mixed.id }, 6),
-            .s_lm_head = c.tf_vk_l0_make_set(vk, if (want_mtp) p_lm_m2 else p_lm, &[_]i32{ b_mixed.id, w_lm.w.id, w_lm.s.id, w_lm.b.id, b_logits.id }, 5),
+            .s_final_down = makeDenseSet(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv, if (want_mtp) c.VK_PIPE_P953_GEMV_SN_M2 else c.VK_PIPE_P953_GEMV, b_normed.id, b_body_rot_normed.id, fn_down, b_low.id),
+            .s_final_up = makeHcUpSet(vk, if (want_mtp) p_hc_up_m2 else p_hc_up, if (want_mtp) c.VK_PIPE_HC_UP_MIX_P953_M2 else c.VK_PIPE_HC_UP_MIX_P953, b_low.id, b_body_rot_low.id, fn_up, b_normed.id, b_mixed.id),
+            .s_lm_head = makeDenseSet(vk, if (want_mtp) p_lm_m2 else p_lm, if (want_mtp) c.VK_PIPE_P953_GEMV_M2 else c.VK_PIPE_P953_GEMV, b_mixed.id, b_body_rot_mixed.id, w_lm, b_logits.id),
+            .body_on = body_on,
+            .body_all_ts = body_all_ts,
+            .ts_final_down = fn_down.is_ts,
+            .ts_final_up = fn_up.is_ts,
+            .ts_lm_head = w_lm.is_ts,
+            .lm_spec_count = w_lm.spec_count,
+            .s_lm_head_spec = s_lm_head_spec,
+            .s_body_rot_ple = s_body_rot_ple,
+            .s_body_rot_normed = s_body_rot_normed,
+            .s_body_rot_low = s_body_rot_low,
+            .s_body_rot_mixed = s_body_rot_mixed,
+            .s_body_rot_gdn_out = s_body_rot_gdn_out,
+            .s_body_rot_qsa_out = s_body_rot_qsa_out,
+            .s_body_rot_sh_act = s_body_rot_sh_act,
             .s_argmax_p1 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ARGMAX_P1, &[_]i32{ b_logits.id, b_am_pv.id, b_am_pi.id, b_am_pnf.id }, 4),
             .s_argmax_p2 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ARGMAX_P2, &[_]i32{ b_am_pv.id, b_am_pi.id, b_am_pnf.id, b_am_out.id }, 4),
             .s_dry_p0 = s_dry_p0,
@@ -5151,7 +5691,7 @@ pub const VkQwen4Engine = struct {
                     .s_moe_combine = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_MOE_COMBINE, &[_]i32{ b_moe_ys.id, b_wts.id, b_picks.id, b_hu.id, b_hra.id, b_mlp_out.id }, 6),
                 };
                 if (eng.ck) |k| {
-                    if (k.hmx_on) {
+                    if (k.hmx_on or k.gpu_body_mb) {
                         hs.s_hmx_attn_proj = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_ATTN_PROJ, &[_]i32{ k.b_hmx_branch.id, b_hu.id }, 2);
                     }
                     if (k.s_combine_mb >= 0) {
@@ -5212,7 +5752,131 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
-        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, if (eng.ec.aux_two) eng.ec.slots - eng.ec.slots_p2 else eng.ec.slots_p2, if (eng.ec.aux_two) eng.ec.slots_p2 else eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
+        if (want_body_check and body_pack_ptr != null and body_check_recs.items.len > 0) {
+            const bp = body_pack_ptr.?;
+            const cat_names = [11][]const u8{
+                "ple", "hc_down", "hc_up", "gdn_in", "gdn_out", "attn_qkv", "attn_o", "sh_gua", "sh_down", "lm_head_p953", "lm_head_p2731",
+            };
+            var cat_cnt: [11]u32 = @splat(0);
+            var cat_worst_rel: [11]f64 = @splat(0.0);
+            var cat_max_ulp: [11]u32 = @splat(0);
+            const s_rot_2048 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_normed.id, body_sign_2048_id, b_body_rot_normed.id }, 3);
+            const s_rot_512 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_normed.id, body_sign_512_id, b_body_rot_normed.id }, 3);
+            const s_rot_256 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_normed.id, body_sign_256_id, b_body_rot_normed.id }, 3);
+            var x_f32: [8192]f32 = undefined;
+            var x_rot: [8192]f32 = undefined;
+            var nrm_f32: [8192]f32 = undefined;
+            const x_bf = b_normed.asU16();
+            const nrm_bf = b_h.asU16();
+            const y_bf = b_logits.asU16();
+            for (body_check_recs.items, 0..) |rec, ri| {
+                const cols: usize = rec.cols;
+                const rows: usize = rec.rows;
+                for (0..cols) |i| {
+                    const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37 + ri * 13 + rec.cat * 7) % 23)) - 11)) * 0.05;
+                    const u = roundBf16(v);
+                    x_bf[i] = u;
+                    x_f32[i] = bf(u);
+                }
+                if (rec.cat == 2) {
+                    for (0..W) |i| {
+                        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 19 + ri * 5) % 19)) - 9)) * 0.04;
+                        const u = roundBf16(v);
+                        nrm_bf[i] = u;
+                        nrm_f32[i] = bf(u);
+                    }
+                }
+                const s_rot = if (rec.rot_block == 256) s_rot_256 else if (rec.rot_block == 512) s_rot_512 else s_rot_2048;
+                const pr: PcTsRot = .{ .len = rec.cols, .n = rec.rot_block, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(rec.rot_block))) };
+                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot, &pr, @sizeOf(PcTsRot), rec.cols / rec.rot_block, 1, 1);
+                if (rec.cat == 2) {
+                    const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_P953, &[_]i32{ b_body_rot_normed.id, rec.w_buf.id, b_h.id, b_logits.id }, 4);
+                    const pc_u: PcUpMix = .{ .hidden = D, .streams = S, .k = rec.cols };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_P953, s_chk, &pc_u, @sizeOf(PcUpMix), (D + 1) / 2, 1, 1);
+                } else if (rec.cat == 7) {
+                    const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_SHARED_GUA_P953, &[_]i32{ b_body_rot_normed.id, rec.w_buf.id, rec.mate_w_buf.id, b_logits.id }, 4);
+                    const pc_g: PcShGua = .{ .n = rec.rows, .k = rec.cols };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_P953, s_chk, &pc_g, @sizeOf(PcShGua), (rec.rows + 3) / 4, 1, 1);
+                } else {
+                    const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV, &[_]i32{ b_body_rot_normed.id, rec.w_buf.id, b_logits.id }, 3);
+                    const pc_q: PcQ8 = .{ .n = rec.rows, .k = rec.cols, .out_off = 0, .act = rec.act_mode, .streams = S };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_P953_GEMV, s_chk, &pc_q, @sizeOf(PcQ8), (rec.rows + 7) / 8, 1, 1);
+                    if (rec.cat == 9 and rec.spec_count > 0) {
+                        const s_sp = c.tf_vk_l0_make_set(vk, c.VK_PIPE_P2731_ROWS, &[_]i32{ b_body_rot_normed.id, rec.spec_w_buf.?.id, rec.spec_ids_buf.?.id, b_logits.id }, 4);
+                        const pc_sp: PcP2731 = .{ .n_spec = rec.spec_count, .k = rec.cols, .y_stride = rec.rows, .n_tok = 1, .max_row = rec.rows };
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_P2731_ROWS, s_sp, &pc_sp, @sizeOf(PcP2731), (rec.spec_count + 1) / 2, 1, 1);
+                    }
+                }
+                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+
+                ts_body.fwhtRotateCpu(x_f32[0..cols], bp.sign_data[rec.rot_sign_idx], x_rot[0..cols]);
+                const row_b: usize = (cols / 128) * ts_body.Gear.p953.blockBytes();
+                const out_n: usize = if (rec.cat == 2) D else rows;
+                const check_n: usize = @min(out_n, 32);
+                cat_cnt[rec.cat] += 1;
+                for (0..check_n) |ci| {
+                    const r_idx: usize = if (ci < 16) ci else out_n - (check_n - ci);
+                    if (rec.cat == 9 and rec.spec_count > 0 and r_idx >= out_n - rec.spec_count) continue;
+                    var ref_f32: f32 = 0.0;
+                    if (rec.cat == 2) {
+                        var sum: f32 = 0.0;
+                        for (0..S) |s_i| {
+                            const w_row = r_idx * S + s_i;
+                            const d = ts_body.dotRowCpu(.p953, rec.w_buf.ptr[w_row * row_b ..][0..row_b], x_rot[0..cols]);
+                            const w_act = (1.0 / (1.0 + @exp(-d))) * 2.0;
+                            sum += w_act * nrm_f32[s_i * D + r_idx];
+                        }
+                        ref_f32 = sum;
+                    } else if (rec.cat == 7) {
+                        const g = ts_body.dotRowCpu(.p953, rec.w_buf.ptr[r_idx * row_b ..][0..row_b], x_rot[0..cols]);
+                        const u = ts_body.dotRowCpu(.p953, rec.mate_w_buf.ptr[r_idx * row_b ..][0..row_b], x_rot[0..cols]);
+                        ref_f32 = (g / (1.0 + @exp(-g))) * u;
+                    } else {
+                        var d = ts_body.dotRowCpu(.p953, rec.w_buf.ptr[r_idx * row_b ..][0..row_b], x_rot[0..cols]);
+                        if (rec.act_mode == 1) {
+                            const h = d * 0.25;
+                            d = h / (1.0 + @exp(-h));
+                        }
+                        ref_f32 = d;
+                    }
+                    const ref_u = roundBf16(ref_f32);
+                    const got_u = y_bf[r_idx];
+                    const ulp: u32 = if (got_u >= ref_u) got_u - ref_u else ref_u - got_u;
+                    const diff = @abs(@as(f64, bf(got_u)) - @as(f64, ref_f32));
+                    const rel = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
+                    cat_worst_rel[rec.cat] = @max(cat_worst_rel[rec.cat], rel);
+                    cat_max_ulp[rec.cat] = @max(cat_max_ulp[rec.cat], ulp);
+                }
+                if (rec.cat == 9 and rec.spec_count > 0) {
+                    const row_b4: usize = (cols / 128) * ts_body.Gear.p2731.blockBytes();
+                    const spec_ids = rec.spec_ids_buf.?.asU32()[0..rec.spec_count];
+                    cat_cnt[10] += 1;
+                    for (spec_ids, 0..) |rid, si| {
+                        const ref_f32 = ts_body.dotRowCpu(.p2731, rec.spec_w_buf.?.ptr[si * row_b4 ..][0..row_b4], x_rot[0..cols]);
+                        const ref_u = roundBf16(ref_f32);
+                        const got_u = y_bf[rid];
+                        const ulp: u32 = if (got_u >= ref_u) got_u - ref_u else ref_u - got_u;
+                        const diff = @abs(@as(f64, bf(got_u)) - @as(f64, ref_f32));
+                        const rel = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
+                        cat_worst_rel[10] = @max(cat_worst_rel[10], rel);
+                        cat_max_ulp[10] = @max(cat_max_ulp[10], ulp);
+                    }
+                }
+            }
+            @memset(b_h.asU16(), 0);
+            for (0..11) |ci| {
+                if (cat_cnt[ci] == 0) continue;
+                std.debug.print("VK_TS_BODY_CHECK category={s} matrices={d} worst_rel={e:.3} max_bf16_ulp={d} {s}\n", .{
+                    cat_names[ci],
+                    cat_cnt[ci],
+                    cat_worst_rel[ci],
+                    cat_max_ulp[ci],
+                    if (cat_max_ulp[ci] <= 2) "OK" else "WARN",
+                });
+            }
+        }
+        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d} ternary_body={d}\n", .{ eng.mc.layers, eng.ec.slots, if (eng.ec.aux_two) eng.ec.slots - eng.ec.slots_p2 else eng.ec.slots_p2, if (eng.ec.aux_two) eng.ec.slots_p2 else eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill), @intFromBool(eng.body_on) });
         return eng;
     }
 
@@ -5442,16 +6106,202 @@ pub const VkQwen4Engine = struct {
     }
 
     inline fn lmGrid(eng: *const VkQwen4Engine, n: u32) u32 {
-        return if (eng.q4_lm) (n + 7) / 8 else (n + 15) / 16;
+        return if (eng.ts_lm_head or eng.q4_lm) (n + 7) / 8 else (n + 15) / 16;
+    }
+
+    inline fn bodyRot(eng: *VkQwen4Engine, set_id: i32, len: u32, blk: u32, vectors: u32) void {
+        const pr: PcTsRot = .{ .len = len, .n = blk, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(blk))) };
+        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_TS_ROT_BF16, set_id, &pr, @sizeOf(PcTsRot), len / blk, vectors, 1);
+    }
+
+    inline fn bodyRotNb(eng: *VkQwen4Engine, set_id: i32, len: u32, blk: u32, vectors: u32) void {
+        const pr: PcTsRot = .{ .len = len, .n = blk, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(blk))) };
+        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_TS_ROT_BF16, set_id, &pr, @sizeOf(PcTsRot), len / blk, vectors, 1);
+    }
+
+    inline fn dispatchDenseM1Nb(eng: *VkQwen4Engine, is_ts: bool, is_sn: bool, set_id: i32, n: u32, k: u32, out_off: u32, act: u32) void {
+        const pc: PcQ8 = .{ .n = n, .k = k, .out_off = out_off, .act = act, .streams = eng.S };
+        if (is_ts) {
+            if (is_sn and (k % 256 == 0)) {
+                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV_SN, set_id, &pc, @sizeOf(PcQ8), n, 1, 1);
+            } else {
+                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV, set_id, &pc, @sizeOf(PcQ8), (n + 7) / 8, 1, 1);
+            }
+        } else {
+            if (is_sn) {
+                c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_sn, set_id, &pc, @sizeOf(PcQ8), (n + 3) / 4, 1, 1);
+            } else {
+                c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv, set_id, &pc, @sizeOf(PcQ8), eng.gemvGrid(n), 1, 1);
+            }
+        }
+    }
+
+    inline fn dispatchDenseM1(eng: *VkQwen4Engine, is_ts: bool, is_sn: bool, set_id: i32, n: u32, k: u32, out_off: u32, act: u32) void {
+        eng.dispatchDenseM1Nb(is_ts, is_sn, set_id, n, k, out_off, act);
+        c.tf_vk_l0_barrier(eng.vk);
+    }
+
+    inline fn dispatchDenseM2Nb(eng: *VkQwen4Engine, is_ts: bool, is_sn: bool, set_id: i32, n: u32, k: u32, out_off: u32, act: u32, y_stride: u32) void {
+        const pc: PcQ8M2 = .{ .n = n, .k = k, .out_off = out_off, .act = act, .streams = eng.S, .y_stride = y_stride };
+        if (is_ts) {
+            if (is_sn and (k % 256 == 0)) {
+                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV_SN_M2, set_id, &pc, @sizeOf(PcQ8M2), n, 1, 1);
+            } else {
+                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV_M2, set_id, &pc, @sizeOf(PcQ8M2), (n + 7) / 8, 1, 1);
+            }
+        } else {
+            if (is_sn) {
+                c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_sn_m2, set_id, &pc, @sizeOf(PcQ8M2), eng.snM2Grid(n), 1, 1);
+            } else {
+                c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_m2, set_id, &pc, @sizeOf(PcQ8M2), eng.gemvGrid(n), 1, 1);
+            }
+        }
+    }
+
+    inline fn dispatchDenseM2(eng: *VkQwen4Engine, is_ts: bool, is_sn: bool, set_id: i32, n: u32, k: u32, out_off: u32, act: u32, y_stride: u32) void {
+        eng.dispatchDenseM2Nb(is_ts, is_sn, set_id, n, k, out_off, act, y_stride);
+        c.tf_vk_l0_barrier(eng.vk);
+    }
+
+    inline fn dispatchDenseMbNb(eng: *VkQwen4Engine, is_ts: bool, set_id: i32, n: u32, k: u32, out_off: u32, act: u32, y_stride: u32, n_tok: u32) void {
+        const pc: PcQ4SnMb = .{ .n = n, .k = k, .out_off = out_off, .act = act, .streams = eng.S, .y_stride = y_stride, .n_tok = n_tok };
+        const pipe: u32 = if (is_ts) c.VK_PIPE_P953_GEMV_MB else c.VK_PIPE_Q4_GEMV_SN_MB;
+        c.tf_vk_l0_dispatch_nb(eng.vk, pipe, set_id, &pc, @sizeOf(PcQ4SnMb), (n + 3) / 4, (n_tok + 3) / 4, 1);
+    }
+
+    inline fn dispatchDenseMb(eng: *VkQwen4Engine, is_ts: bool, set_id: i32, n: u32, k: u32, out_off: u32, act: u32, y_stride: u32, n_tok: u32) void {
+        eng.dispatchDenseMbNb(is_ts, set_id, n, k, out_off, act, y_stride, n_tok);
+        c.tf_vk_l0_barrier(eng.vk);
+    }
+
+    inline fn dispatchHcUpM1(eng: *VkQwen4Engine, is_ts: bool, set_id: i32) void {
+        const pc: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
+        if (is_ts) {
+            eng.bodyRot(eng.s_body_rot_low, eng.LR, 256, 1);
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_P953, set_id, &pc, @sizeOf(PcUpMix), (eng.D + 1) / 2, 1, 1);
+        } else {
+            c.tf_vk_l0_dispatch(eng.vk, eng.p_hc_up, set_id, &pc, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+        }
+    }
+
+    inline fn dispatchHcUpM2(eng: *VkQwen4Engine, is_ts: bool, set_id: i32, set_t1: i32) void {
+        const pc: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
+        if (is_ts) {
+            eng.bodyRot(eng.s_body_rot_low, eng.LR, 256, 2);
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_P953_M2, set_id, &pc, @sizeOf(PcUpMix), (eng.D + 1) / 2, 1, 1);
+        } else if (eng.q4_mode) {
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, set_id, &pc, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+        } else {
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_HC_UP_MIX, set_id, &pc, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_HC_UP_MIX, set_t1, &pc, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+            c.tf_vk_l0_barrier(eng.vk);
+        }
+    }
+
+    inline fn dispatchHcUpMb(eng: *VkQwen4Engine, is_ts: bool, rot_set: i32, set_id: i32, n_tok: u32) void {
+        const pc: PcUpMixMb = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR, .n_tok = n_tok };
+        if (is_ts) {
+            eng.bodyRot(rot_set, eng.LR, 256, n_tok);
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_P953_MB, set_id, &pc, @sizeOf(PcUpMixMb), (eng.D + 1) / 2, (n_tok + 3) / 4, 1);
+        } else {
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, set_id, &pc, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, (n_tok + 3) / 4, 1);
+        }
+    }
+
+    inline fn dispatchShGuaM1Nb(eng: *VkQwen4Engine, ls: LayerSets) void {
+        const pc: PcShGua = .{ .n = eng.MI, .k = eng.D };
+        if (ls.ts_sh_gua) {
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_P953, ls.s_sh_gua, &pc, @sizeOf(PcShGua), (eng.MI + 3) / 4, 1, 1);
+        } else {
+            c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_sh_gua, ls.s_sh_gua, &pc, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
+        }
+    }
+
+    inline fn dispatchShGuaM2Nb(eng: *VkQwen4Engine, ls: LayerSets) void {
+        const pc: PcShGua = .{ .n = eng.MI, .k = eng.D };
+        if (ls.ts_sh_gua) {
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_P953_M2, ls.s_sh_gua, &pc, @sizeOf(PcShGua), (eng.MI + 3) / 4, 1, 1);
+        } else if (eng.q4_mode) {
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_M2, ls.s_sh_gua, &pc, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
+        } else {
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua, &pc, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua_t1, &pc, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
+        }
+    }
+
+    inline fn dispatchShGuaMbNb(eng: *VkQwen4Engine, is_ts: bool, set_id: i32, n_tok: u32) void {
+        const pc: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok };
+        if (is_ts) {
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_P953_MB, set_id, &pc, @sizeOf(PcShGuaMb), (eng.MI + 1) / 2, (n_tok + 3) / 4, 1);
+        } else {
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_MB, set_id, &pc, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok + 3) / 4, 1);
+        }
+    }
+
+    inline fn dispatchSharedMlpMb(eng: *VkQwen4Engine, ls: LayerSets, ck: *const ChunkPrefill, n_tok: u32) void {
+        if (ls.ts_sh_gua) {
+            eng.bodyRot(ck.s_body_rot_mlp_mixed_mb, eng.D, 2048, n_tok);
+        }
+        eng.dispatchShGuaMbNb(ls.ts_sh_gua, ls.s_sh_gua_mb, n_tok);
+        c.tf_vk_l0_barrier(eng.vk);
+        if (ls.ts_sh_down) {
+            eng.bodyRot(ck.s_body_rot_sh_act_mb, eng.MI, 512, n_tok);
+        }
+        eng.dispatchDenseMb(ls.ts_sh_down, ls.s_sh_down_mb, eng.D, eng.MI, 0, 0, eng.D, n_tok);
+    }
+
+    inline fn dispatchLmHeadM1(eng: *VkQwen4Engine, set_id: i32, vocab_n: u32) void {
+        if (eng.ts_lm_head) {
+            eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 1);
+            const pc_lm: PcQ8 = .{ .n = vocab_n, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_P953_GEMV, set_id, &pc_lm, @sizeOf(PcQ8), (vocab_n + 7) / 8, 1, 1);
+            if (eng.lm_spec_count > 0 and eng.s_lm_head_spec >= 0) {
+                const pc_sp: PcP2731 = .{ .n_spec = eng.lm_spec_count, .k = eng.D, .y_stride = vocab_n, .n_tok = 1, .max_row = vocab_n };
+                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_P2731_ROWS, eng.s_lm_head_spec, &pc_sp, @sizeOf(PcP2731), (eng.lm_spec_count + 1) / 2, 1, 1);
+            }
+        } else {
+            const pc_lm: PcQ8 = .{ .n = vocab_n, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
+            c.tf_vk_l0_dispatch(eng.vk, eng.p_lm, set_id, &pc_lm, @sizeOf(PcQ8), eng.lmGrid(vocab_n), 1, 1);
+        }
+    }
+
+    inline fn dispatchLmHeadM2(eng: *VkQwen4Engine) void {
+        if (eng.ts_lm_head) {
+            eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
+            const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_P953_GEMV_M2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), (eng.VOCAB + 7) / 8, 1, 1);
+            if (eng.lm_spec_count > 0 and eng.s_lm_head_spec >= 0) {
+                const pc_sp: PcP2731 = .{ .n_spec = eng.lm_spec_count, .k = eng.D, .y_stride = eng.VOCAB, .n_tok = 2, .max_row = eng.VOCAB };
+                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_P2731_ROWS, eng.s_lm_head_spec, &pc_sp, @sizeOf(PcP2731), (eng.lm_spec_count + 1) / 2, 1, 1);
+            }
+        } else {
+            const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
+            c.tf_vk_l0_dispatch(eng.vk, eng.p_lm_m2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), eng.lmGrid(eng.VOCAB), 1, 1);
+        }
+    }
+
+    inline fn dispatchLmHeadMb(eng: *VkQwen4Engine, n_tok: u32) void {
+        if (eng.ts_lm_head) {
+            eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, n_tok);
+            eng.dispatchDenseMb(true, eng.s_lm_head, eng.VOCAB, eng.D, 0, 0, eng.VOCAB, n_tok);
+            if (eng.lm_spec_count > 0 and eng.s_lm_head_spec >= 0) {
+                const pc_sp: PcP2731 = .{ .n_spec = eng.lm_spec_count, .k = eng.D, .y_stride = eng.VOCAB, .n_tok = n_tok, .max_row = eng.VOCAB };
+                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_P2731_ROWS, eng.s_lm_head_spec, &pc_sp, @sizeOf(PcP2731), (eng.lm_spec_count + 1) / 2, 1, 1);
+            }
+        } else {
+            const pc_lm: PcQ4SnMb = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB, .n_tok = n_tok };
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_Q4_GEMV_SN_MB, eng.s_lm_head, &pc_lm, @sizeOf(PcQ4SnMb), (eng.VOCAB + 3) / 4, 1, 1);
+        }
     }
 
     fn recordFront(eng: *VkQwen4Engine, ls: LayerSets, do_spec: bool) void {
         const vk = eng.vk;
         if (ls.has_ple) {
-            const pc_pk: PcQ8 = .{ .n = eng.W, .k = @intCast(eng.mc.ple_dim), .out_off = 0, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_ple_key, &pc_pk, @sizeOf(PcQ8), eng.gemvGrid(eng.W), 1, 1);
-            const pc_pv: PcQ8 = .{ .n = eng.D, .k = @intCast(eng.mc.ple_dim), .out_off = eng.W, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_ple_val, &pc_pv, @sizeOf(PcQ8), eng.gemvGrid(eng.D), 1, 1);
+            if (ls.ts_ple_key or ls.ts_ple_val) {
+                eng.bodyRot(eng.s_body_rot_ple, @intCast(eng.mc.ple_dim), 2048, 1);
+            }
+            eng.dispatchDenseM1Nb(ls.ts_ple_key, false, ls.s_ple_key, eng.W, @intCast(eng.mc.ple_dim), 0, 0);
+            eng.dispatchDenseM1Nb(ls.ts_ple_val, false, ls.s_ple_val, eng.D, @intCast(eng.mc.ple_dim), eng.W, 0);
             c.tf_vk_l0_barrier(vk);
             const pc_pg: PcPleGate = .{ .hidden = eng.D, .streams = eng.S, .eps = eng.mc.eps };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_PLE_GATE, ls.s_ple_gate, &pc_pg, @sizeOf(PcPleGate), eng.S, 1, 1);
@@ -5461,59 +6311,52 @@ pub const VkQwen4Engine = struct {
 
         const pc_an: PcWbNorm = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM, ls.s_attn_norm, &pc_an, @sizeOf(PcWbNorm), 1, 1, 1);
-        const pc_ad: PcQ8 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S };
-        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ls.s_attn_down, &pc_ad, @sizeOf(PcQ8), (eng.LR + 3) / 4, 1, 1);
+        if (ls.ts_attn_down) eng.bodyRot(eng.s_body_rot_normed, eng.W, 2048, 1);
+        eng.dispatchDenseM1Nb(ls.ts_attn_down, true, ls.s_attn_down, eng.LR, eng.W, 0, 1);
         const pc_ai: PcBf16 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV, ls.s_attn_inj, &pc_ai, @sizeOf(PcBf16), eng.S, 1, 1);
         c.tf_vk_l0_barrier(vk);
-        const pc_au: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-        c.tf_vk_l0_dispatch(vk, eng.p_hc_up, ls.s_attn_up, &pc_au, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+        eng.dispatchHcUpM1(ls.ts_attn_up, ls.s_attn_up);
 
         if (ls.is_linear) {
-            const pc_qkv: PcQ8 = .{ .n = eng.CH, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_qkv, &pc_qkv, @sizeOf(PcQ8), eng.gemvGrid(eng.CH), 1, 1);
-            const pc_z: PcQ8 = .{ .n = eng.VW, .k = eng.D, .out_off = eng.CH, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_z, &pc_z, @sizeOf(PcQ8), eng.gemvGrid(eng.VW), 1, 1);
-            const pc_b: PcQ8 = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_b, &pc_b, @sizeOf(PcQ8), eng.gemvGrid(eng.VH), 1, 1);
-            const pc_a: PcQ8 = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW + eng.VH, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_a, &pc_a, @sizeOf(PcQ8), eng.gemvGrid(eng.VH), 1, 1);
+            if (ls.ts_qkv or ls.ts_z or ls.ts_b or ls.ts_a) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 1);
+            eng.dispatchDenseM1Nb(ls.ts_qkv, false, ls.s_qkv, eng.CH, eng.D, 0, 0);
+            eng.dispatchDenseM1Nb(ls.ts_z, false, ls.s_z, eng.VW, eng.D, eng.CH, 0);
+            eng.dispatchDenseM1Nb(ls.ts_b, false, ls.s_b, eng.VH, eng.D, eng.CH + eng.VW, 0);
+            eng.dispatchDenseM1Nb(ls.ts_a, false, ls.s_a, eng.VH, eng.D, eng.CH + eng.VW + eng.VH, 0);
             c.tf_vk_l0_barrier(vk);
             const pc_gf: PcGdnFront = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16) };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT, ls.s_gdn_front, &pc_gf, @sizeOf(PcGdnFront), eng.CH / 128, 1, 1);
             const pc_gr: PcGdnRecur = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR, ls.s_gdn_recur, &pc_gr, @sizeOf(PcGdnRecur), eng.VH, 1, 1);
             eng.dispatchHereticAttnCol(ls, 1);
-            const pc_wo: PcQ8 = .{ .n = eng.D, .k = eng.VW, .out_off = 0, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch(vk, eng.p_gemv_sn, ls.s_wout, &pc_wo, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
+            if (ls.ts_wout) eng.bodyRot(eng.s_body_rot_gdn_out, eng.VW, 2048, 1);
+            eng.dispatchDenseM1(ls.ts_wout, true, ls.s_wout, eng.D, eng.VW, 0, 0);
             eng.dispatchHereticAttnProj(ls, 1, 0, false);
         } else {
-            const pc_q: PcQ8 = .{ .n = eng.NQ * 2 * eng.HD, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv, ls.s_q, &pc_q, @sizeOf(PcQ8), eng.gemvGrid(eng.NQ * 2 * eng.HD), 1, 1);
-            const pc_k: PcQ8 = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ls.s_k, &pc_k, @sizeOf(PcQ8), (eng.NKV * eng.HD + 3) / 4, 1, 1);
-            const pc_v: PcQ8 = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ls.s_v, &pc_v, @sizeOf(PcQ8), (eng.NKV * eng.HD + 3) / 4, 1, 1);
+            if (ls.ts_q or ls.ts_k or ls.ts_v) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 1);
+            eng.dispatchDenseM1Nb(ls.ts_q, false, ls.s_q, eng.NQ * 2 * eng.HD, eng.D, 0, 0);
+            eng.dispatchDenseM1Nb(ls.ts_k, true, ls.s_k, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD, 0);
+            eng.dispatchDenseM1Nb(ls.ts_v, true, ls.s_v, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, 0);
             c.tf_vk_l0_barrier(vk);
             const pc_qp: PcQsaPrep = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos = eng.pos, .eps = eng.mc.eps, .log2base = eng.log2_theta };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP, ls.s_qsa_prep, &pc_qp, @sizeOf(PcQsaPrep), eng.NQ + eng.NKV, 1, 1);
             const pc_qa: PcQsaAttn = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .ntok = eng.pos + 1, .scale = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD))) };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN, ls.s_qsa_attn, &pc_qa, @sizeOf(PcQsaAttn), eng.NQ, 1, 1);
             eng.dispatchHereticAttnCol(ls, 1);
-            const pc_wo: PcQ8 = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S };
-            c.tf_vk_l0_dispatch(vk, eng.p_gemv_sn, ls.s_wout, &pc_wo, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
+            if (ls.ts_wout) eng.bodyRot(eng.s_body_rot_qsa_out, eng.NQ * eng.HD, 2048, 1);
+            eng.dispatchDenseM1(ls.ts_wout, true, ls.s_wout, eng.D, eng.NQ * eng.HD, 0, 0);
             eng.dispatchHereticAttnProj(ls, 1, 0, false);
         }
 
         const pc_mn: PcWbNorm = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM, ls.s_mlp_wbnorm, &pc_mn, @sizeOf(PcWbNorm), 1, 1, 1);
-        const pc_md: PcQ8 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S };
-        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn, ls.s_mlp_down, &pc_md, @sizeOf(PcQ8), (eng.LR + 3) / 4, 1, 1);
+        if (ls.ts_mlp_down) eng.bodyRot(eng.s_body_rot_normed, eng.W, 2048, 1);
+        eng.dispatchDenseM1Nb(ls.ts_mlp_down, true, ls.s_mlp_down, eng.LR, eng.W, 0, 1);
         const pc_mi: PcBf16 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV, ls.s_mlp_inj, &pc_mi, @sizeOf(PcBf16), eng.S, 1, 1);
         c.tf_vk_l0_barrier(vk);
-        const pc_mu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-        c.tf_vk_l0_dispatch(vk, eng.p_hc_up, ls.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
+        eng.dispatchHcUpM1(ls.ts_mlp_up, ls.s_mlp_up);
 
         const pc_rl: PcRouterLogits = .{ .k = eng.D, .experts = eng.NE };
         const r_wg: u32 = (eng.NE + 2) / 2;
@@ -5528,6 +6371,7 @@ pub const VkQwen4Engine = struct {
 
     // Routed + shared expert MLP and the hidden writeback for one token (s_moe_* read b_picks/b_slot_map).
     fn recordMoe(eng: *VkQwen4Engine, ls: LayerSets) void {
+        if (ls.ts_sh_gua) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 1);
         if (eng.ts_on) {
             eng.tsFillUnionSingle();
             eng.tsRecordUp(eng.TK, 1);
@@ -5535,9 +6379,9 @@ pub const VkQwen4Engine = struct {
             const pc_gus: PcMoeGus = .{ .slots = eng.TK, .n = eng.MI, .k = eng.D, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .up_w_off = eng.ec.gate_w, .up_s_off = eng.ec.gate_s, .half_slots = eng.ec.half_slots };
             c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_GATE_UP_SILU, eng.s_moe_gus, &pc_gus, @sizeOf(PcMoeGus), (eng.MI + 1) / 2, eng.TK, 1);
         }
-        const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
-        c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_sh_gua, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
+        eng.dispatchShGuaM1Nb(ls);
         c.tf_vk_l0_barrier(eng.vk);
+        if (ls.ts_sh_down) eng.bodyRot(eng.s_body_rot_sh_act, eng.MI, 512, 1);
         if (eng.ts_on) {
             eng.tsRecordDown(ls.layer_idx, eng.TK, 1);
         } else {
@@ -5545,8 +6389,7 @@ pub const VkQwen4Engine = struct {
             const pc_md2: PcMoe = .{ .slots = eng.TK, .n = eng.D, .k = eng.MI, .repeat = 1, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .w_off = eng.ec.gate_w + eng.ec.up_w, .s_off = eng.ec.gate_s + eng.ec.up_s, .half_slots = eng.ec.half_slots };
             c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_NVFP4, eng.s_moe_down, &pc_md2, @sizeOf(PcMoe), (eng.D + 3) / 4, eng.TK, 1);
         }
-        const pc_sd: PcQ8 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S };
-        c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_sn, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
+        eng.dispatchDenseM1Nb(ls.ts_sh_down, true, ls.s_sh_down, eng.D, eng.MI, 0, 0);
         c.tf_vk_l0_barrier(eng.vk);
         eng.dispatchMoeCombine(ls.layer_idx, 1, false);
         const pc_wb: PcWb = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1 };
@@ -5841,21 +6684,17 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
     // Same for a token pair (M2 kernels, expert union in ec.b_union).
     fn recordMoeM2(eng: *VkQwen4Engine, ls: LayerSets, n_uniq: usize) void {
+        if (ls.ts_sh_gua) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
         if (eng.ts_on) {
             eng.tsRecordUp(n_uniq, 2);
         } else {
             const pc_gus_m2: PcMoeGusM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.MI, .k = eng.D, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .up_w_off = eng.ec.gate_w, .up_s_off = eng.ec.gate_s, .half_slots = eng.ec.half_slots };
             c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_GATE_UP_SILU_M2, eng.s_moe_gus_m2, &pc_gus_m2, @sizeOf(PcMoeGusM2), (eng.MI + 7) / 8, @intCast(n_uniq), 1);
         }
-        const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
-        if (eng.q4_mode) {
-            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_M2, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-        } else {
-            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua_t1, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-        }
+        eng.dispatchShGuaM2Nb(ls);
         c.tf_vk_l0_barrier(eng.vk);
         if (gpuProfOn()) c.tf_vk_l0_ts(eng.vk, 1);
+        if (ls.ts_sh_down) eng.bodyRot(eng.s_body_rot_sh_act, eng.MI, 512, 2);
         if (eng.ts_on) {
             eng.tsRecordDown(ls.layer_idx, n_uniq, 2);
         } else {
@@ -5863,8 +6702,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             const pc_md_m2: PcMoeM2 = .{ .n_uniq = @intCast(n_uniq), .topk = eng.TK, .n = eng.D, .k = eng.MI, .w_stride = eng.ec.w_stride, .s_stride = eng.ec.s_stride, .w_off = eng.ec.gate_w + eng.ec.up_w, .s_off = eng.ec.gate_s + eng.ec.up_s, .half_slots = eng.ec.half_slots };
             c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_MOE_NVFP4_M2, eng.s_moe_down_m2, &pc_md_m2, @sizeOf(PcMoeM2), (eng.D + 15) / 16, @intCast(n_uniq), 1);
         }
-        const pc_sd: PcQ8M2 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-        c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), eng.gemvGrid(eng.D), 1, 1);
+        eng.dispatchDenseM2Nb(ls.ts_sh_down, false, ls.s_sh_down, eng.D, eng.MI, 0, 0, eng.D);
         c.tf_vk_l0_barrier(eng.vk);
         eng.dispatchMoeCombine(ls.layer_idx, 2, false);
         const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
@@ -5873,26 +6711,22 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
     // Shared expert MLP + combine + writeback only (when routed expert outputs are precomputed in b_moe_ys).
     fn recordSharedCombineWb(eng: *VkQwen4Engine, ls: LayerSets) void {
-        const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
-        c.tf_vk_l0_dispatch(eng.vk, eng.p_sh_gua, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-        const pc_sd: PcQ8 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S };
-        c.tf_vk_l0_dispatch(eng.vk, eng.p_gemv_sn, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8), (eng.D + 3) / 4, 1, 1);
+        if (ls.ts_sh_gua) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 1);
+        eng.dispatchShGuaM1Nb(ls);
+        c.tf_vk_l0_barrier(eng.vk);
+        if (ls.ts_sh_down) eng.bodyRot(eng.s_body_rot_sh_act, eng.MI, 512, 1);
+        eng.dispatchDenseM1(ls.ts_sh_down, true, ls.s_sh_down, eng.D, eng.MI, 0, 0);
         eng.dispatchMoeCombine(ls.layer_idx, 1, false);
         const pc_wb: PcWb = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1 };
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK, eng.s_wb, &pc_wb, @sizeOf(PcWb), eng.D / 128, eng.S, 1);
     }
 
     fn recordSharedCombineWbM2(eng: *VkQwen4Engine, ls: LayerSets) void {
-        const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
-        if (eng.q4_mode) {
-            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_M2, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-        } else {
-            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua_t1, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-        }
+        if (ls.ts_sh_gua) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
+        eng.dispatchShGuaM2Nb(ls);
         c.tf_vk_l0_barrier(eng.vk);
-        const pc_sd: PcQ8M2 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-        c.tf_vk_l0_dispatch(eng.vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), eng.gemvGrid(eng.D), 1, 1);
+        if (ls.ts_sh_down) eng.bodyRot(eng.s_body_rot_sh_act, eng.MI, 512, 2);
+        eng.dispatchDenseM2(ls.ts_sh_down, false, ls.s_sh_down, eng.D, eng.MI, 0, 0, eng.D);
         eng.dispatchMoeCombine(ls.layer_idx, 2, false);
         const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
@@ -6162,12 +6996,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             } else if (want_logits) {
                 const pc_fn: PcWbNorm = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps };
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_WB_NORM, eng.s_final_norm, &pc_fn, @sizeOf(PcWbNorm), 1, 1, 1);
-                const pc_fd: PcQ8 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S };
-                c.tf_vk_l0_dispatch(eng.vk, eng.p_gemv, eng.s_final_down, &pc_fd, @sizeOf(PcQ8), eng.gemvGrid(eng.LR), 1, 1);
-                const pc_fu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-                c.tf_vk_l0_dispatch(eng.vk, eng.p_hc_up, eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-                const pc_lm: PcQ8 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
-                c.tf_vk_l0_dispatch(eng.vk, eng.p_lm, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8), eng.lmGrid(eng.VOCAB), 1, 1);
+                if (eng.ts_final_down) eng.bodyRot(eng.s_body_rot_normed, eng.W, 2048, 1);
+                eng.dispatchDenseM1(eng.ts_final_down, false, eng.s_final_down, eng.LR, eng.W, 0, 1);
+                eng.dispatchHcUpM1(eng.ts_final_up, eng.s_final_up);
+                eng.dispatchLmHeadM1(eng.s_lm_head, eng.VOCAB);
                 if (dry_n0 > 0) {
                     const pc_dry: PcDry = .{ .count = dry_n0, .vocab = eng.VOCAB };
                     c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_DRY_PENALTY, eng.s_dry_p0, &pc_dry, @sizeOf(PcDry), (dry_n0 + 63) / 64, 1, 1);
@@ -6204,10 +7036,11 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
     fn recordFrontM2(eng: *VkQwen4Engine, ls: LayerSets, do_wb: u32) void {
         const vk = eng.vk;
         if (ls.has_ple) {
-            const pc_pk: PcQ8M2 = .{ .n = eng.W, .k = @intCast(eng.mc.ple_dim), .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_ple_key, &pc_pk, @sizeOf(PcQ8M2), eng.gemvGrid(eng.W), 1, 1);
-            const pc_pv: PcQ8M2 = .{ .n = eng.D, .k = @intCast(eng.mc.ple_dim), .out_off = eng.W, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
-            c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_ple_val, &pc_pv, @sizeOf(PcQ8M2), eng.gemvGrid(eng.D), 1, 1);
+            if (ls.ts_ple_key or ls.ts_ple_val) {
+                eng.bodyRot(eng.s_body_rot_ple, @intCast(eng.mc.ple_dim), 2048, 2);
+            }
+            eng.dispatchDenseM2Nb(ls.ts_ple_key, false, ls.s_ple_key, eng.W, @intCast(eng.mc.ple_dim), 0, 0, eng.W + eng.D);
+            eng.dispatchDenseM2Nb(ls.ts_ple_val, false, ls.s_ple_val, eng.D, @intCast(eng.mc.ple_dim), eng.W, 0, eng.W + eng.D);
             c.tf_vk_l0_barrier(vk);
             const pc_pg: PcPleGate = .{ .hidden = eng.D, .streams = eng.S, .eps = eng.mc.eps };
             c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_PLE_GATE, ls.s_ple_gate, &pc_pg, @sizeOf(PcPleGate), eng.S, 1, 1);
@@ -6218,19 +7051,12 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         }
         const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = do_wb, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_attn_norm, &pc_an, @sizeOf(PcWbNormM2), eng.S, 2, 1);
-        const pc_ad: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
-        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_attn_down, &pc_ad, @sizeOf(PcQ8M2), eng.snM2Grid(eng.LR), 1, 1);
+        if (ls.ts_attn_down) eng.bodyRot(eng.s_body_rot_normed, eng.W, 2048, 2);
+        eng.dispatchDenseM2Nb(ls.ts_attn_down, true, ls.s_attn_down, eng.LR, eng.W, 0, 1, eng.LR);
         const pc_ai: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_attn_inj, &pc_ai, @sizeOf(PcBf16M2), eng.S, 1, 1);
         c.tf_vk_l0_barrier(vk);
-        const pc_au: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-        if (eng.q4_mode) {
-            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls.s_attn_up, &pc_au, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-        } else {
-            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_HC_UP_MIX, ls.s_attn_up, &pc_au, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_HC_UP_MIX, ls.s_attn_up_t1, &pc_au, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-            c.tf_vk_l0_barrier(vk);
-        }
+        eng.dispatchHcUpM2(ls.ts_attn_up, ls.s_attn_up, ls.s_attn_up_t1);
 
         // Only inside stepPair's per-layer buffers, whose pool was reset in the same buffer (gp_front_armed).
         const gp = eng.gp_front_armed;
@@ -6238,17 +7064,14 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         if (ls.is_linear) {
             if (ls.s_gdn_proj >= 0) {
                 const n_proj = eng.CH + eng.VW + 2 * eng.VH;
-                const pc_proj: PcQ8M2 = .{ .n = n_proj, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
-                c.tf_vk_l0_dispatch(vk, eng.p_gemv_m2, ls.s_gdn_proj, &pc_proj, @sizeOf(PcQ8M2), eng.gemvGrid(n_proj), 1, 1);
+                if (ls.ts_gdn_proj) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
+                eng.dispatchDenseM2(ls.ts_gdn_proj, false, ls.s_gdn_proj, n_proj, eng.D, 0, 0, eng.PW_STRIDE);
             } else {
-                const pc_qkv: PcQ8M2 = .{ .n = eng.CH, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
-                c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_qkv, &pc_qkv, @sizeOf(PcQ8M2), eng.gemvGrid(eng.CH), 1, 1);
-                const pc_z: PcQ8M2 = .{ .n = eng.VW, .k = eng.D, .out_off = eng.CH, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
-                c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_z, &pc_z, @sizeOf(PcQ8M2), eng.gemvGrid(eng.VW), 1, 1);
-                const pc_b: PcQ8M2 = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
-                c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_b, &pc_b, @sizeOf(PcQ8M2), eng.gemvGrid(eng.VH), 1, 1);
-                const pc_a: PcQ8M2 = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW + eng.VH, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
-                c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_a, &pc_a, @sizeOf(PcQ8M2), eng.gemvGrid(eng.VH), 1, 1);
+                if (ls.ts_qkv or ls.ts_z or ls.ts_b or ls.ts_a) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
+                eng.dispatchDenseM2Nb(ls.ts_qkv, false, ls.s_qkv, eng.CH, eng.D, 0, 0, eng.PW_STRIDE);
+                eng.dispatchDenseM2Nb(ls.ts_z, false, ls.s_z, eng.VW, eng.D, eng.CH, 0, eng.PW_STRIDE);
+                eng.dispatchDenseM2Nb(ls.ts_b, false, ls.s_b, eng.VH, eng.D, eng.CH + eng.VW, 0, eng.PW_STRIDE);
+                eng.dispatchDenseM2Nb(ls.ts_a, false, ls.s_a, eng.VH, eng.D, eng.CH + eng.VW + eng.VH, 0, eng.PW_STRIDE);
                 c.tf_vk_l0_barrier(vk);
             }
             const pc_gf: PcGdnFrontM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE };
@@ -6256,20 +7079,18 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             const pc_gr: PcGdnRecurM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE, .has_pending = @intFromBool(eng.gdn_pending) };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR_M2, ls.s_gdn_recur, &pc_gr, @sizeOf(PcGdnRecurM2), eng.VH, 1, 1);
             eng.dispatchHereticAttnCol(ls, 2);
-            const pc_wo: PcQ8M2 = .{ .n = eng.D, .k = eng.VW, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-            c.tf_vk_l0_dispatch(vk, eng.p_gemv_m2, ls.s_wout, &pc_wo, @sizeOf(PcQ8M2), eng.gemvGrid(eng.D), 1, 1);
+            if (ls.ts_wout) eng.bodyRot(eng.s_body_rot_gdn_out, eng.VW, 2048, 2);
+            eng.dispatchDenseM2(ls.ts_wout, false, ls.s_wout, eng.D, eng.VW, 0, 0, eng.D);
             eng.dispatchHereticAttnProj(ls, 2, 0, false);
         } else {
             if (ls.s_qsa_qkv >= 0) {
-                const pc_qkv: PcQ8M2 = .{ .n = eng.QSA_PW, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW };
-                c.tf_vk_l0_dispatch(vk, eng.p_gemv_m2, ls.s_qsa_qkv, &pc_qkv, @sizeOf(PcQ8M2), eng.gemvGrid(eng.QSA_PW), 1, 1);
+                if (ls.ts_qsa_qkv) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
+                eng.dispatchDenseM2(ls.ts_qsa_qkv, false, ls.s_qsa_qkv, eng.QSA_PW, eng.D, 0, 0, eng.QSA_PW);
             } else {
-                const pc_q: PcQ8M2 = .{ .n = eng.NQ * 2 * eng.HD, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW };
-                c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_q, &pc_q, @sizeOf(PcQ8M2), eng.gemvGrid(eng.NQ * 2 * eng.HD), 1, 1);
-                const pc_k: PcQ8M2 = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW };
-                c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_k, &pc_k, @sizeOf(PcQ8M2), eng.snM2Grid(eng.NKV * eng.HD), 1, 1);
-                const pc_v: PcQ8M2 = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW };
-                c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_v, &pc_v, @sizeOf(PcQ8M2), eng.snM2Grid(eng.NKV * eng.HD), 1, 1);
+                if (ls.ts_q or ls.ts_k or ls.ts_v) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
+                eng.dispatchDenseM2Nb(ls.ts_q, false, ls.s_q, eng.NQ * 2 * eng.HD, eng.D, 0, 0, eng.QSA_PW);
+                eng.dispatchDenseM2Nb(ls.ts_k, true, ls.s_k, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD, 0, eng.QSA_PW);
+                eng.dispatchDenseM2Nb(ls.ts_v, true, ls.s_v, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, 0, eng.QSA_PW);
                 c.tf_vk_l0_barrier(vk);
             }
             const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
@@ -6291,27 +7112,20 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 c.tf_vk_l0_barrier(vk);
             }
             eng.dispatchHereticAttnCol(ls, 2);
-            const pc_wo: PcQ8M2 = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-            c.tf_vk_l0_dispatch(vk, eng.p_gemv_m2, ls.s_wout, &pc_wo, @sizeOf(PcQ8M2), eng.gemvGrid(eng.D), 1, 1);
+            if (ls.ts_wout) eng.bodyRot(eng.s_body_rot_qsa_out, eng.NQ * eng.HD, 2048, 2);
+            eng.dispatchDenseM2(ls.ts_wout, false, ls.s_wout, eng.D, eng.NQ * eng.HD, 0, 0, eng.D);
             eng.dispatchHereticAttnProj(ls, 2, 0, false);
         }
 
         if (gp) c.tf_vk_l0_ts(vk, 5);
         const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm, &pc_mn, @sizeOf(PcWbNormM2), eng.S, 2, 1);
-        const pc_md: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
-        c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_sn_m2, ls.s_mlp_down, &pc_md, @sizeOf(PcQ8M2), eng.snM2Grid(eng.LR), 1, 1);
+        if (ls.ts_mlp_down) eng.bodyRot(eng.s_body_rot_normed, eng.W, 2048, 2);
+        eng.dispatchDenseM2Nb(ls.ts_mlp_down, true, ls.s_mlp_down, eng.LR, eng.W, 0, 1, eng.LR);
         const pc_mi: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_mlp_inj, &pc_mi, @sizeOf(PcBf16M2), eng.S, 1, 1);
         c.tf_vk_l0_barrier(vk);
-        const pc_mu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-        if (eng.q4_mode) {
-            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-        } else {
-            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_HC_UP_MIX, ls.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_HC_UP_MIX, ls.s_mlp_up_t1, &pc_mu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-            c.tf_vk_l0_barrier(vk);
-        }
+        eng.dispatchHcUpM2(ls.ts_mlp_up, ls.s_mlp_up, ls.s_mlp_up_t1);
         if (gp) c.tf_vk_l0_ts(vk, 6);
         const pc_rl_m2: PcRouterLogitsM2 = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4 };
         const r_wg: u32 = (eng.NE + 2) / 2;
@@ -6349,6 +7163,12 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const ls_next = eng.layers[Lc + 1];
         const ibuf = eng.b_ind_chain.id;
         const sb: u64 = @as(u64, slot) * 512;
+        const body_ts = eng.body_all_ts;
+        const p_dense_m2: u32 = if (body_ts) c.VK_PIPE_P953_GEMV_M2 else eng.p_gemv_m2;
+        const p_dense_sn_m2: u32 = if (body_ts) c.VK_PIPE_P953_GEMV_SN_M2 else eng.p_gemv_sn_m2;
+        const p_hc_up_m2: u32 = if (body_ts) c.VK_PIPE_HC_UP_MIX_P953_M2 else c.VK_PIPE_HC_UP_MIX_Q4_M2;
+        const p_sh_gua_m2: u32 = if (body_ts) c.VK_PIPE_SHARED_GUA_P953_M2 else c.VK_PIPE_SHARED_GUA_Q4_M2;
+        const attn_out_dim: u32 = if (ls_next.is_linear) eng.VW else eng.NQ * eng.HD;
 
         // Ensure route_topk_m2 of Lc finished writing b_picks before ts_chain_plan_m2 reads it.
         c.tf_vk_l0_barrier(vk);
@@ -6370,71 +7190,116 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             .qsa_qkv_gx = eng.gemvGrid(eng.QSA_PW),
             .rot_in = eng.ts_rot_in,
             .rot_mid = eng.ts_rot_mid,
+            .body_flags = if (body_ts) 1 else 0,
+            .lm_spec_gx = 0,
+            .attn_rot_gx = attn_out_dim / 2048,
         };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_CHAIN_PLAN_M2, eng.s_chain_plan, &pc_cp, @sizeOf(PcChainPlanM2), 1, 1, 1);
         c.tf_vk_l0_barrier_ind(vk);
 
         // MoE of Lc (all indirect; fuses MLP writeback into front[Lc+1]'s hc_wb_norm_m2!)
         const pc_ri: PcTsRot = .{ .len = eng.D, .n = eng.ts_rot_in, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_in))) };
-        c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), ibuf, sb + 0 * 16);
+        c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), ibuf, sb + 0 * 16);
+        if (body_ts) {
+            const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+            c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 24 * 16);
+        }
+        c.tf_vk_l0_barrier(vk);
         const pc_gu: PcTsM2 = .{ .n_uniq = 16, .topk = eng.TK, .n = eng.MI, .k = eng.D };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_GATE_UP_M2, eng.s_ts_gu_chain[slot], &pc_gu, @sizeOf(PcTsM2), ibuf, sb + 1 * 16);
         const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
-        c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_SHARED_GUA_Q4_M2, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), ibuf, sb + 2 * 16);
+        c.tf_vk_l0_dispatch_ind_nb(vk, p_sh_gua_m2, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), ibuf, sb + 2 * 16);
         c.tf_vk_l0_barrier(vk);
         const pc_rm: PcTsRot = .{ .len = eng.MI, .n = eng.ts_rot_mid, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_mid))) };
-        c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, sb + 3 * 16);
+        c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, sb + 3 * 16);
+        if (body_ts) {
+            const pr_s: PcTsRot = .{ .len = eng.MI, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
+            c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_sh_act, &pr_s, @sizeOf(PcTsRot), ibuf, sb + 25 * 16);
+        }
+        c.tf_vk_l0_barrier(vk);
         const pc_dn: PcTsM2 = .{ .n_uniq = 16, .topk = eng.TK, .n = eng.D, .k = eng.MI };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_DOWN_M2, eng.s_ts_dn_chain[slot], &pc_dn, @sizeOf(PcTsM2), ibuf, sb + 4 * 16);
         const pc_sd: PcQ8M2 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-        c.tf_vk_l0_dispatch_ind_nb(vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), ibuf, sb + 5 * 16);
+        c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), ibuf, sb + 5 * 16);
         c.tf_vk_l0_barrier(vk);
         eng.dispatchMoeCombineInd(Lc, ibuf, sb);
 
         // Front of Lc+1 (all indirect, starting with fused writeback+attn_norm do_wb=1!)
         const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_HC_WB_NORM_M2, ls_next.s_attn_norm, &pc_an, @sizeOf(PcWbNormM2), ibuf, sb + 7 * 16);
+        if (body_ts) {
+            const pr_n: PcTsRot = .{ .len = eng.W, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_normed, &pr_n, @sizeOf(PcTsRot), ibuf, sb + 26 * 16);
+        }
         const pc_ad: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
-        c.tf_vk_l0_dispatch_ind_nb(vk, eng.p_gemv_sn_m2, ls_next.s_attn_down, &pc_ad, @sizeOf(PcQ8M2), ibuf, sb + 8 * 16);
+        c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_sn_m2, ls_next.s_attn_down, &pc_ad, @sizeOf(PcQ8M2), ibuf, sb + 8 * 16);
         const pc_ai: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls_next.s_attn_inj, &pc_ai, @sizeOf(PcBf16M2), ibuf, sb + 9 * 16);
         c.tf_vk_l0_barrier(vk);
+        if (body_ts) {
+            const pr_l: PcTsRot = .{ .len = eng.LR, .n = 256, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 256.0)) };
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_low, &pr_l, @sizeOf(PcTsRot), ibuf, sb + 27 * 16);
+        }
         const pc_au: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-        c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls_next.s_attn_up, &pc_au, @sizeOf(PcUpMix), ibuf, sb + 10 * 16);
+        c.tf_vk_l0_dispatch_ind(vk, p_hc_up_m2, ls_next.s_attn_up, &pc_au, @sizeOf(PcUpMix), ibuf, sb + 10 * 16);
 
         if (ls_next.is_linear) {
+            if (body_ts) {
+                const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 24 * 16);
+            }
             const n_proj = eng.CH + eng.VW + 2 * eng.VH;
             const pc_proj: PcQ8M2 = .{ .n = n_proj, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
-            c.tf_vk_l0_dispatch_ind(vk, eng.p_gemv_m2, ls_next.s_gdn_proj, &pc_proj, @sizeOf(PcQ8M2), ibuf, sb + 11 * 16);
+            c.tf_vk_l0_dispatch_ind(vk, p_dense_m2, ls_next.s_gdn_proj, &pc_proj, @sizeOf(PcQ8M2), ibuf, sb + 11 * 16);
             const pc_gf: PcGdnFrontM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE };
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_GDN_FRONT_M2, ls_next.s_gdn_front, &pc_gf, @sizeOf(PcGdnFrontM2), ibuf, sb + 12 * 16);
             const pc_gr: PcGdnRecurM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE, .has_pending = @intFromBool(eng.gdn_pending) };
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_GDN_RECUR_M2, ls_next.s_gdn_recur, &pc_gr, @sizeOf(PcGdnRecurM2), ibuf, sb + 13 * 16);
+            if (body_ts) {
+                const pr_a: PcTsRot = .{ .len = eng.VW, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_gdn_out, &pr_a, @sizeOf(PcTsRot), ibuf, sb + 28 * 16);
+            }
             const pc_wo: PcQ8M2 = .{ .n = eng.D, .k = eng.VW, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-            c.tf_vk_l0_dispatch_ind(vk, eng.p_gemv_m2, ls_next.s_wout, &pc_wo, @sizeOf(PcQ8M2), ibuf, sb + 5 * 16);
+            c.tf_vk_l0_dispatch_ind(vk, p_dense_m2, ls_next.s_wout, &pc_wo, @sizeOf(PcQ8M2), ibuf, sb + 5 * 16);
             eng.dispatchHereticAttnProjInd(ls_next, ibuf, sb + 18 * 16);
         } else {
+            if (body_ts) {
+                const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 24 * 16);
+            }
             const pc_qkv: PcQ8M2 = .{ .n = eng.QSA_PW, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW };
-            c.tf_vk_l0_dispatch_ind(vk, eng.p_gemv_m2, ls_next.s_qsa_qkv, &pc_qkv, @sizeOf(PcQ8M2), ibuf, sb + 14 * 16);
+            c.tf_vk_l0_dispatch_ind(vk, p_dense_m2, ls_next.s_qsa_qkv, &pc_qkv, @sizeOf(PcQ8M2), ibuf, sb + 14 * 16);
             const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
             const pc_qp: PcQsaPrepMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos0 = eng.pos, .n_tok = 2, .qsa_pw = eng.QSA_PW, .eps = eng.mc.eps, .log2base = eng.log2_theta, .tok_off = 0 };
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_QSA_PREP_MB, ls_next.s_qsa_prep_m2, &pc_qp, @sizeOf(PcQsaPrepMb), ibuf, sb + 15 * 16);
             const pc_qa: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = eng.pos, .n_tok = 2, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = 0 };
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_QSA_ATTN_MB, ls_next.s_qsa_attn_m2, &pc_qa, @sizeOf(PcQsaAttnMb), ibuf, sb + 16 * 16);
+            if (body_ts) {
+                const pr_a: PcTsRot = .{ .len = eng.NQ * eng.HD, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_qsa_out, &pr_a, @sizeOf(PcTsRot), ibuf, sb + 28 * 16);
+            }
             const pc_wo: PcQ8M2 = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-            c.tf_vk_l0_dispatch_ind(vk, eng.p_gemv_m2, ls_next.s_wout, &pc_wo, @sizeOf(PcQ8M2), ibuf, sb + 5 * 16);
+            c.tf_vk_l0_dispatch_ind(vk, p_dense_m2, ls_next.s_wout, &pc_wo, @sizeOf(PcQ8M2), ibuf, sb + 5 * 16);
             eng.dispatchHereticAttnProjInd(ls_next, ibuf, sb + 18 * 16);
         }
 
         const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_HC_WB_NORM_M2, ls_next.s_mlp_wbnorm, &pc_mn, @sizeOf(PcWbNormM2), ibuf, sb + 7 * 16);
+        if (body_ts) {
+            const pr_n: PcTsRot = .{ .len = eng.W, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_normed, &pr_n, @sizeOf(PcTsRot), ibuf, sb + 26 * 16);
+        }
         const pc_md: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
-        c.tf_vk_l0_dispatch_ind_nb(vk, eng.p_gemv_sn_m2, ls_next.s_mlp_down, &pc_md, @sizeOf(PcQ8M2), ibuf, sb + 8 * 16);
+        c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_sn_m2, ls_next.s_mlp_down, &pc_md, @sizeOf(PcQ8M2), ibuf, sb + 8 * 16);
         const pc_mi: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls_next.s_mlp_inj, &pc_mi, @sizeOf(PcBf16M2), ibuf, sb + 9 * 16);
         c.tf_vk_l0_barrier(vk);
+        if (body_ts) {
+            const pr_l: PcTsRot = .{ .len = eng.LR, .n = 256, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 256.0)) };
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_low, &pr_l, @sizeOf(PcTsRot), ibuf, sb + 27 * 16);
+        }
         const pc_mu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-        c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, ls_next.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), ibuf, sb + 10 * 16);
+        c.tf_vk_l0_dispatch_ind(vk, p_hc_up_m2, ls_next.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), ibuf, sb + 10 * 16);
 
         const pc_rl_m2: PcRouterLogitsM2 = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4 };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls_next.s_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), ibuf, sb + 17 * 16);
@@ -6458,6 +7323,13 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const ls = eng.layers[eng.mc.layers - 1];
         const ibuf = eng.b_ind_chain.id;
         const sb: u64 = @as(u64, slot) * 512;
+        const body_ts = eng.body_all_ts;
+        const head_ts = eng.ts_lm_head;
+        const p_dense_m2: u32 = if (body_ts) c.VK_PIPE_P953_GEMV_M2 else eng.p_gemv_m2;
+        const p_dense_sn_m2: u32 = if (body_ts) c.VK_PIPE_P953_GEMV_SN_M2 else eng.p_gemv_sn_m2;
+        const p_hc_up_m2: u32 = if (body_ts) c.VK_PIPE_HC_UP_MIX_P953_M2 else c.VK_PIPE_HC_UP_MIX_Q4_M2;
+        const p_sh_gua_m2: u32 = if (body_ts) c.VK_PIPE_SHARED_GUA_P953_M2 else c.VK_PIPE_SHARED_GUA_Q4_M2;
+        const p_lm_m2: u32 = if (head_ts) c.VK_PIPE_P953_GEMV_M2 else eng.p_lm_m2;
 
         c.tf_vk_l0_barrier(vk);
         const pc_cp: PcChainPlanM2 = .{
@@ -6478,35 +7350,64 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             .qsa_qkv_gx = eng.lmGrid(eng.VOCAB),
             .rot_in = eng.ts_rot_in,
             .rot_mid = eng.ts_rot_mid,
+            .body_flags = (if (body_ts) @as(u32, 1) else 0) | (if (head_ts) @as(u32, 2) else 0),
+            .lm_spec_gx = (eng.lm_spec_count + 1) / 2,
+            .attn_rot_gx = 0,
         };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_CHAIN_PLAN_M2, eng.s_chain_plan, &pc_cp, @sizeOf(PcChainPlanM2), 1, 1, 1);
         c.tf_vk_l0_barrier_ind(vk);
 
         const pc_ri: PcTsRot = .{ .len = eng.D, .n = eng.ts_rot_in, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_in))) };
-        c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), ibuf, sb + 0 * 16);
+        c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), ibuf, sb + 0 * 16);
+        if (body_ts) {
+            const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+            c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 24 * 16);
+        }
+        c.tf_vk_l0_barrier(vk);
         const pc_gu: PcTsM2 = .{ .n_uniq = 16, .topk = eng.TK, .n = eng.MI, .k = eng.D };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_GATE_UP_M2, eng.s_ts_gu_chain[slot], &pc_gu, @sizeOf(PcTsM2), ibuf, sb + 1 * 16);
         const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
-        c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_SHARED_GUA_Q4_M2, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), ibuf, sb + 2 * 16);
+        c.tf_vk_l0_dispatch_ind_nb(vk, p_sh_gua_m2, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), ibuf, sb + 2 * 16);
         c.tf_vk_l0_barrier(vk);
         const pc_rm: PcTsRot = .{ .len = eng.MI, .n = eng.ts_rot_mid, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_mid))) };
-        c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, sb + 3 * 16);
+        c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, sb + 3 * 16);
+        if (body_ts) {
+            const pr_s: PcTsRot = .{ .len = eng.MI, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
+            c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_sh_act, &pr_s, @sizeOf(PcTsRot), ibuf, sb + 25 * 16);
+        }
+        c.tf_vk_l0_barrier(vk);
         const pc_dn: PcTsM2 = .{ .n_uniq = 16, .topk = eng.TK, .n = eng.D, .k = eng.MI };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_DOWN_M2, eng.s_ts_dn_chain[slot], &pc_dn, @sizeOf(PcTsM2), ibuf, sb + 4 * 16);
         const pc_sd: PcQ8M2 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-        c.tf_vk_l0_dispatch_ind_nb(vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), ibuf, sb + 5 * 16);
+        c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), ibuf, sb + 5 * 16);
         c.tf_vk_l0_barrier(vk);
         eng.dispatchMoeCombineInd(eng.mc.layers - 1, ibuf, sb);
 
         // Final HC norm (fused writeback do_wb=1) + down + up + lm_head + argmax
         const pc_fn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_HC_WB_NORM_M2, eng.s_final_norm, &pc_fn, @sizeOf(PcWbNormM2), ibuf, sb + 7 * 16);
+        if (body_ts) {
+            const pr_n: PcTsRot = .{ .len = eng.W, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_normed, &pr_n, @sizeOf(PcTsRot), ibuf, sb + 26 * 16);
+        }
         const pc_fd: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
-        c.tf_vk_l0_dispatch_ind(vk, eng.p_gemv_sn_m2, eng.s_final_down, &pc_fd, @sizeOf(PcQ8M2), ibuf, sb + 8 * 16);
+        c.tf_vk_l0_dispatch_ind(vk, p_dense_sn_m2, eng.s_final_down, &pc_fd, @sizeOf(PcQ8M2), ibuf, sb + 8 * 16);
+        if (body_ts) {
+            const pr_l: PcTsRot = .{ .len = eng.LR, .n = 256, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 256.0)) };
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_low, &pr_l, @sizeOf(PcTsRot), ibuf, sb + 27 * 16);
+        }
         const pc_fu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-        c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), ibuf, sb + 10 * 16);
+        c.tf_vk_l0_dispatch_ind(vk, p_hc_up_m2, eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), ibuf, sb + 10 * 16);
+        if (head_ts) {
+            const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 24 * 16);
+        }
         const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
-        c.tf_vk_l0_dispatch_ind(vk, eng.p_lm_m2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), ibuf, sb + 14 * 16);
+        c.tf_vk_l0_dispatch_ind(vk, p_lm_m2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), ibuf, sb + 14 * 16);
+        if (head_ts and eng.lm_spec_count > 0 and eng.s_lm_head_spec >= 0) {
+            const pc_sp: PcP2731 = .{ .n_spec = eng.lm_spec_count, .k = eng.D, .y_stride = eng.VOCAB, .n_tok = 2, .max_row = eng.VOCAB };
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_P2731_ROWS, eng.s_lm_head_spec, &pc_sp, @sizeOf(PcP2731), ibuf, sb + 29 * 16);
+        }
         const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), ibuf, sb + 15 * 16);
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_t1, &pc_am, @sizeOf(PcArgmax), ibuf, sb + 15 * 16);
@@ -6654,18 +7555,13 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                             audit_hit_snap = eng.ec.auditSnapshotUnion(L, eng.ec.b_union_hit.asU32(), bg_st.n_hit, "aux_bg");
                         }
                         if (c.tf_vk_l0_begin_aux(eng.vk) != 0) return error.VkBeginFailed;
+                        if (ls.ts_sh_gua) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
                         eng.tsRecordUpSet(eng.s_ts_gu_hit, bg_st.n_hit, 2, true);
-                        const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
-                        if (eng.q4_mode) {
-                            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_M2, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-                        } else {
-                            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-                            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua_t1, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-                        }
+                        eng.dispatchShGuaM2Nb(ls);
                         c.tf_vk_l0_barrier(eng.vk);
+                        if (ls.ts_sh_down) eng.bodyRot(eng.s_body_rot_sh_act, eng.MI, 512, 2);
                         eng.tsRecordDownSet(eng.s_ts_dn_hit, bg_st.n_hit, 2);
-                        const pc_sd: PcQ8M2 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-                        c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), eng.gemvGrid(eng.D), 1, 1);
+                        eng.dispatchDenseM2Nb(ls.ts_sh_down, false, ls.s_sh_down, eng.D, eng.MI, 0, 0, eng.D);
                         if (c.tf_vk_l0_submit_aux(eng.vk) != 0) return error.VkSubmitFailed;
                         aux_submitted = true;
 
@@ -6692,18 +7588,13 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         // Exact Hit-First Async Overlap: GPU runs hit experts + shared expert on cmd_aux
                         // WHILE CPU threads read the exact miss experts via O_DIRECT into disjoint VRAM slots!
                         if (c.tf_vk_l0_begin_aux(eng.vk) != 0) return error.VkBeginFailed;
+                        if (ls.ts_sh_gua) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
                         eng.tsRecordUpSet(eng.s_ts_gu_hit, sp.n_hit, 2, true);
-                        const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
-                        if (eng.q4_mode) {
-                            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_M2, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-                        } else {
-                            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-                            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua_t1, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-                        }
+                        eng.dispatchShGuaM2Nb(ls);
                         c.tf_vk_l0_barrier(eng.vk);
+                        if (ls.ts_sh_down) eng.bodyRot(eng.s_body_rot_sh_act, eng.MI, 512, 2);
                         eng.tsRecordDownSet(eng.s_ts_dn_hit, sp.n_hit, 2);
-                        const pc_sd: PcQ8M2 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-                        c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), eng.gemvGrid(eng.D), 1, 1);
+                        eng.dispatchDenseM2Nb(ls.ts_sh_down, false, ls.s_sh_down, eng.D, eng.MI, 0, 0, eng.D);
                         if (c.tf_vk_l0_submit_aux(eng.vk) != 0) return error.VkSubmitFailed;
                     }
 
@@ -6750,19 +7641,14 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     const use_set_gu = if (sp.n_hit > 0) eng.s_ts_gu_hit else eng.s_ts_gu;
                     const use_set_dn = if (sp.n_hit > 0) eng.s_ts_dn_hit else eng.s_ts_dn;
                     const use_n = if (sp.n_hit > 0) sp.n_hit else sp.n_miss;
+                    if (ls.ts_sh_gua) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
                     eng.tsRecordUpSet(use_set_gu, use_n, 2, true);
-                    const pc_sg: PcShGua = .{ .n = eng.MI, .k = eng.D };
-                    if (eng.q4_mode) {
-                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_M2, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-                    } else {
-                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA, ls.s_sh_gua_t1, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
-                    }
+                    eng.dispatchShGuaM2Nb(ls);
                     c.tf_vk_l0_barrier(eng.vk);
                     if (gp) c.tf_vk_l0_ts(eng.vk, 1);
+                    if (ls.ts_sh_down) eng.bodyRot(eng.s_body_rot_sh_act, eng.MI, 512, 2);
                     eng.tsRecordDownSet(use_set_dn, use_n, 2);
-                    const pc_sd: PcQ8M2 = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-                    c.tf_vk_l0_dispatch_nb(eng.vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), eng.gemvGrid(eng.D), 1, 1);
+                    eng.dispatchDenseM2Nb(ls.ts_sh_down, false, ls.s_sh_down, eng.D, eng.MI, 0, 0, eng.D);
                     c.tf_vk_l0_barrier(eng.vk);
                     eng.dispatchMoeCombine(@intCast(L), 2, false);
                     if (!fuse_wb) {
@@ -6813,7 +7699,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     @min(eng.chain_layers_max, @as(u32, 1))
                 else
                     @min(eng.chain_layers_max, @as(u32, 2));
-                if (use_hit_overlap and eng.q4_mode and can_chain_pf and !gp and eng.ts_check_left == 0 and max_chain_here > 0 and eng.s_chain_plan >= 0 and eng.s_route_topk_m2 >= 0) {
+                if (use_hit_overlap and eng.q4_mode and (!eng.body_on or eng.body_all_ts) and can_chain_pf and !gp and eng.ts_check_left == 0 and max_chain_here > 0 and eng.s_chain_plan >= 0 and eng.s_route_topk_m2 >= 0) {
                     while (n_chained < max_chain_here) {
                         const Lc = L + 1 + n_chained;
                         if (Lc < 2 or Lc >= eng.mc.layers) break;
@@ -6837,18 +7723,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             } else if (want_logits) {
                 const pc_fn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = if (fuse_wb) 1 else 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_WB_NORM_M2, eng.s_final_norm, &pc_fn, @sizeOf(PcWbNormM2), eng.S, 2, 1);
-                const pc_fd: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
-                c.tf_vk_l0_dispatch(eng.vk, eng.p_gemv_sn_m2, eng.s_final_down, &pc_fd, @sizeOf(PcQ8M2), eng.snM2Grid(eng.LR), 1, 1);
-                const pc_fu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-                if (eng.q4_mode) {
-                    c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-                } else {
-                    c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_HC_UP_MIX, eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-                    c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_HC_UP_MIX, eng.s_final_up_t1, &pc_fu, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
-                    c.tf_vk_l0_barrier(eng.vk);
-                }
-                const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
-                c.tf_vk_l0_dispatch(eng.vk, eng.p_lm_m2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), eng.lmGrid(eng.VOCAB), 1, 1);
+                if (eng.ts_final_down) eng.bodyRot(eng.s_body_rot_normed, eng.W, 2048, 2);
+                eng.dispatchDenseM2(eng.ts_final_down, true, eng.s_final_down, eng.LR, eng.W, 0, 1, eng.LR);
+                eng.dispatchHcUpM2(eng.ts_final_up, eng.s_final_up, eng.s_final_up_t1);
+                eng.dispatchLmHeadM2();
                 if (dry_n0 > 0 or dry_n1 > 0) {
                     if (dry_n0 > 0) {
                         const pc_d0: PcDry = .{ .count = dry_n0, .vocab = eng.VOCAB };
@@ -7004,10 +7882,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const gp = eng.gp_front_armed;
 
         if (ls.has_ple) {
-            const pc_pk: PcQ4SnMb = .{ .n = eng.W, .k = @intCast(eng.mc.ple_dim), .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D, .n_tok = n_tok };
-            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_ple_key, &pc_pk, @sizeOf(PcQ4SnMb), (eng.W + 3) / 4, 1, 1);
-            const pc_pv: PcQ4SnMb = .{ .n = eng.D, .k = @intCast(eng.mc.ple_dim), .out_off = eng.W, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D, .n_tok = n_tok };
-            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_ple_val, &pc_pv, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, 1, 1);
+            if (ls.ts_ple_key or ls.ts_ple_val) eng.bodyRot(eng.s_body_rot_ple, @intCast(eng.mc.ple_dim), 2048, n_tok);
+            eng.dispatchDenseMbNb(ls.ts_ple_key, ls.s_ple_key, eng.W, @intCast(eng.mc.ple_dim), 0, 0, eng.W + eng.D, n_tok);
+            eng.dispatchDenseMbNb(ls.ts_ple_val, ls.s_ple_val, eng.D, @intCast(eng.mc.ple_dim), eng.W, 0, eng.W + eng.D, n_tok);
             c.tf_vk_l0_barrier(vk);
             const pc_pg: PcPleGate = .{ .hidden = eng.D, .streams = eng.S, .eps = eng.mc.eps };
             const pg_sets = [4]i32{ ls.s_ple_gate, ls.s_ple_gate_t1, ls.s_ple_gate_t2, ls.s_ple_gate_t3 };
@@ -7021,33 +7898,29 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
         const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_attn_norm, &pc_an, @sizeOf(PcWbNormM2), eng.S, n_tok, 1);
-        const pc_ad: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = n_tok };
-        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_attn_down, &pc_ad, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, 1, 1);
+        if (ls.ts_attn_down) eng.bodyRot(eng.s_body_rot_normed, eng.W, 2048, n_tok);
+        eng.dispatchDenseMbNb(ls.ts_attn_down, ls.s_attn_down, eng.LR, eng.W, 0, 1, eng.LR, n_tok);
         const pc_ai: PcBf16Mb = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2, .n_tok = n_tok };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_MB, ls.s_attn_inj, &pc_ai, @sizeOf(PcBf16Mb), eng.S, 1, 1);
         c.tf_vk_l0_barrier(vk);
-        const pc_au: PcUpMixMb = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR, .n_tok = n_tok };
-        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, ls.s_attn_up, &pc_au, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, 1, 1);
+        eng.dispatchHcUpMb(ls.ts_attn_up, eng.s_body_rot_low, ls.s_attn_up, n_tok);
         if (gp) c.tf_vk_l0_ts(vk, 4);
 
         if (ls.is_linear) {
-            if (n_tok == 2 and ls.s_gdn_proj >= 0) {
+            if (ls.s_gdn_proj >= 0) {
                 const n_proj = eng.CH + eng.VW + 2 * eng.VH;
-                const pc_proj: PcQ8M2 = .{ .n = n_proj, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
-                c.tf_vk_l0_dispatch(vk, eng.p_gemv_m2, ls.s_gdn_proj, &pc_proj, @sizeOf(PcQ8M2), eng.gemvGrid(n_proj), 1, 1);
-            } else if (ls.s_gdn_proj >= 0) {
-                const n_proj = eng.CH + eng.VW + 2 * eng.VH;
-                const pc_proj: PcQ4SnMb = .{ .n = n_proj, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_gdn_proj, &pc_proj, @sizeOf(PcQ4SnMb), (n_proj + 3) / 4, 1, 1);
+                if (ls.ts_gdn_proj) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, n_tok);
+                if (n_tok == 2) {
+                    eng.dispatchDenseM2(ls.ts_gdn_proj, false, ls.s_gdn_proj, n_proj, eng.D, 0, 0, eng.PW_STRIDE);
+                } else {
+                    eng.dispatchDenseMb(ls.ts_gdn_proj, ls.s_gdn_proj, n_proj, eng.D, 0, 0, eng.PW_STRIDE, n_tok);
+                }
             } else {
-                const pc_qkv: PcQ4SnMb = .{ .n = eng.CH, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_qkv, &pc_qkv, @sizeOf(PcQ4SnMb), (eng.CH + 3) / 4, 1, 1);
-                const pc_z: PcQ4SnMb = .{ .n = eng.VW, .k = eng.D, .out_off = eng.CH, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_z, &pc_z, @sizeOf(PcQ4SnMb), (eng.VW + 3) / 4, 1, 1);
-                const pc_b: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_b, &pc_b, @sizeOf(PcQ4SnMb), (eng.VH + 3) / 4, 1, 1);
-                const pc_a: PcQ4SnMb = .{ .n = eng.VH, .k = eng.D, .out_off = eng.CH + eng.VW + eng.VH, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_a, &pc_a, @sizeOf(PcQ4SnMb), (eng.VH + 3) / 4, 1, 1);
+                if (ls.ts_qkv or ls.ts_z or ls.ts_b or ls.ts_a) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, n_tok);
+                eng.dispatchDenseMbNb(ls.ts_qkv, ls.s_qkv, eng.CH, eng.D, 0, 0, eng.PW_STRIDE, n_tok);
+                eng.dispatchDenseMbNb(ls.ts_z, ls.s_z, eng.VW, eng.D, eng.CH, 0, eng.PW_STRIDE, n_tok);
+                eng.dispatchDenseMbNb(ls.ts_b, ls.s_b, eng.VH, eng.D, eng.CH + eng.VW, 0, eng.PW_STRIDE, n_tok);
+                eng.dispatchDenseMbNb(ls.ts_a, ls.s_a, eng.VH, eng.D, eng.CH + eng.VW + eng.VH, 0, eng.PW_STRIDE, n_tok);
                 c.tf_vk_l0_barrier(vk);
             }
             const pc_gf: PcGdnFrontSpec = .{
@@ -7072,28 +7945,26 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR_SPEC, ls.s_gdn_recur, &pc_gr, @sizeOf(PcGdnRecurSpec), eng.VH, 1, 1);
             eng.dispatchHereticAttnCol(ls, n_tok);
+            if (ls.ts_wout) eng.bodyRot(eng.s_body_rot_gdn_out, eng.VW, 2048, n_tok);
             if (n_tok == 2) {
-                const pc_wo2: PcQ8M2 = .{ .n = eng.D, .k = eng.VW, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-                c.tf_vk_l0_dispatch(vk, eng.p_gemv_sn_m2, ls.s_wout, &pc_wo2, @sizeOf(PcQ8M2), eng.snM2Grid(eng.D), 1, 1);
+                eng.dispatchDenseM2(ls.ts_wout, !ls.ts_wout, ls.s_wout, eng.D, eng.VW, 0, 0, eng.D);
             } else {
-                const pc_wo: PcQ4SnMb = .{ .n = eng.D, .k = eng.VW, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_wout, &pc_wo, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, 1, 1);
+                eng.dispatchDenseMb(ls.ts_wout, ls.s_wout, eng.D, eng.VW, 0, 0, eng.D, n_tok);
             }
             eng.dispatchHereticAttnProj(ls, n_tok, 0, false);
         } else {
-            if (n_tok == 2 and ls.s_qsa_qkv >= 0) {
-                const pc_qkv2: PcQ8M2 = .{ .n = eng.QSA_PW, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW };
-                c.tf_vk_l0_dispatch(vk, eng.p_gemv_m2, ls.s_qsa_qkv, &pc_qkv2, @sizeOf(PcQ8M2), eng.gemvGrid(eng.QSA_PW), 1, 1);
-            } else if (ls.s_qsa_qkv >= 0) {
-                const pc_qkv: PcQ4SnMb = .{ .n = eng.QSA_PW, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_qsa_qkv, &pc_qkv, @sizeOf(PcQ4SnMb), (eng.QSA_PW + 3) / 4, 1, 1);
+            if (ls.s_qsa_qkv >= 0) {
+                if (ls.ts_qsa_qkv) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, n_tok);
+                if (n_tok == 2) {
+                    eng.dispatchDenseM2(ls.ts_qsa_qkv, false, ls.s_qsa_qkv, eng.QSA_PW, eng.D, 0, 0, eng.QSA_PW);
+                } else {
+                    eng.dispatchDenseMb(ls.ts_qsa_qkv, ls.s_qsa_qkv, eng.QSA_PW, eng.D, 0, 0, eng.QSA_PW, n_tok);
+                }
             } else {
-                const pc_q: PcQ4SnMb = .{ .n = eng.NQ * 2 * eng.HD, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_q, &pc_q, @sizeOf(PcQ4SnMb), (eng.NQ * 2 * eng.HD + 3) / 4, 1, 1);
-                const pc_k: PcQ4SnMb = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_k, &pc_k, @sizeOf(PcQ4SnMb), (eng.NKV * eng.HD + 3) / 4, 1, 1);
-                const pc_v: PcQ4SnMb = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_v, &pc_v, @sizeOf(PcQ4SnMb), (eng.NKV * eng.HD + 3) / 4, 1, 1);
+                if (ls.ts_q or ls.ts_k or ls.ts_v) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, n_tok);
+                eng.dispatchDenseMbNb(ls.ts_q, ls.s_q, eng.NQ * 2 * eng.HD, eng.D, 0, 0, eng.QSA_PW, n_tok);
+                eng.dispatchDenseMbNb(ls.ts_k, ls.s_k, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD, 0, eng.QSA_PW, n_tok);
+                eng.dispatchDenseMbNb(ls.ts_v, ls.s_v, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, 0, eng.QSA_PW, n_tok);
                 c.tf_vk_l0_barrier(vk);
             }
             const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
@@ -7102,12 +7973,11 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             const pc_qa: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = eng.pos, .n_tok = n_tok, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = 0 };
             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_m2, &pc_qa, @sizeOf(PcQsaAttnMb), eng.NQ, 1, 1);
             eng.dispatchHereticAttnCol(ls, n_tok);
+            if (ls.ts_wout) eng.bodyRot(eng.s_body_rot_qsa_out, eng.NQ * eng.HD, 2048, n_tok);
             if (n_tok == 2) {
-                const pc_wo2: PcQ8M2 = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-                c.tf_vk_l0_dispatch(vk, eng.p_gemv_sn_m2, ls.s_wout, &pc_wo2, @sizeOf(PcQ8M2), eng.snM2Grid(eng.D), 1, 1);
+                eng.dispatchDenseM2(ls.ts_wout, !ls.ts_wout, ls.s_wout, eng.D, eng.NQ * eng.HD, 0, 0, eng.D);
             } else {
-                const pc_wo: PcQ4SnMb = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_wout, &pc_wo, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, 1, 1);
+                eng.dispatchDenseMb(ls.ts_wout, ls.s_wout, eng.D, eng.NQ * eng.HD, 0, 0, eng.D, n_tok);
             }
             eng.dispatchHereticAttnProj(ls, n_tok, 0, false);
         }
@@ -7115,13 +7985,12 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         if (gp) c.tf_vk_l0_ts(vk, 5);
         const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm, &pc_mn, @sizeOf(PcWbNormM2), eng.S, n_tok, 1);
-        const pc_md: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = n_tok };
-        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_mlp_down, &pc_md, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, 1, 1);
+        if (ls.ts_mlp_down) eng.bodyRot(eng.s_body_rot_normed, eng.W, 2048, n_tok);
+        eng.dispatchDenseMbNb(ls.ts_mlp_down, ls.s_mlp_down, eng.LR, eng.W, 0, 1, eng.LR, n_tok);
         const pc_mi: PcBf16Mb = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2, .n_tok = n_tok };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_MB, ls.s_mlp_inj, &pc_mi, @sizeOf(PcBf16Mb), eng.S, 1, 1);
         c.tf_vk_l0_barrier(vk);
-        const pc_mu: PcUpMixMb = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR, .n_tok = n_tok };
-        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, ls.s_mlp_up, &pc_mu, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, 1, 1);
+        eng.dispatchHcUpMb(ls.ts_mlp_up, eng.s_body_rot_low, ls.s_mlp_up, n_tok);
         if (gp) c.tf_vk_l0_ts(vk, 6);
 
         const pc_rl: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = n_tok };
@@ -7190,8 +8059,6 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const pick_stride_u32: usize = PICKS_STRIDE_B / 4;
         const pc_ri: PcTsRot = .{ .len = eng.D, .n = eng.ts_rot_in, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_in))) };
         const pc_rm: PcTsRot = .{ .len = eng.MI, .n = eng.ts_rot_mid, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_mid))) };
-        const pc_sg: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok };
-        const pc_sd: PcQ4SnMb = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok };
         const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
 
         for (0..eng.mc.layers) |L| {
@@ -7202,15 +8069,19 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
             if (eng.hit_overlap and !eng.hasHereticMoeCol() and sp.n_hit > 0 and sp.n_miss > 0) {
                 if (c.tf_vk_l0_begin_aux(eng.vk) != 0) return error.VkBeginFailed;
-                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), eng.D / eng.ts_rot_in, n_tok, 1);
+                if (ls.ts_sh_gua) eng.bodyRotNb(eng.s_body_rot_mixed, eng.D, 2048, n_tok);
+                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), eng.D / eng.ts_rot_in, n_tok, 1);
+                c.tf_vk_l0_barrier(eng.vk);
                 const pc_gu_h: PcTsMb = .{ .n_tiles = @intCast(sp.n_hit), .n = eng.MI, .k = eng.D };
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_TS_GATE_UP_MB, eng.s_ts_gu_spec_hit, &pc_gu_h, @sizeOf(PcTsMb), (eng.MI + 1) / 2, @intCast(sp.n_hit), 1);
-                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, 1, 1);
+                eng.dispatchShGuaMbNb(ls.ts_sh_gua, ls.s_sh_gua, n_tok);
                 c.tf_vk_l0_barrier(eng.vk);
-                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, n_tok * eng.TK, 1);
+                if (ls.ts_sh_down) eng.bodyRotNb(eng.s_body_rot_sh_act, eng.MI, 512, n_tok);
+                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, n_tok * eng.TK, 1);
+                c.tf_vk_l0_barrier(eng.vk);
                 const pc_dn_h: PcTsMb = .{ .n_tiles = @intCast(sp.n_hit), .n = eng.D, .k = eng.MI };
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_TS_DOWN_MB, eng.s_ts_dn_spec_hit, &pc_dn_h, @sizeOf(PcTsMb), (eng.D + 3) / 4, @intCast(sp.n_hit), 1);
-                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_sh_down, &pc_sd, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, 1, 1);
+                eng.dispatchDenseMbNb(ls.ts_sh_down, ls.s_sh_down, eng.D, eng.MI, 0, 0, eng.D, n_tok);
                 if (c.tf_vk_l0_submit_aux(eng.vk) != 0) return error.VkSubmitFailed;
 
                 try eng.ec.runJobs(&eng.r, sp.n_jobs);
@@ -7244,17 +8115,21 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 const use_gu = if (sp.n_hit > 0) eng.s_ts_gu_spec_hit else eng.s_ts_gu_spec_miss;
                 const use_dn = if (sp.n_hit > 0) eng.s_ts_dn_spec_hit else eng.s_ts_dn_spec_miss;
                 const use_n: u32 = @intCast(if (sp.n_hit > 0) sp.n_hit else sp.n_miss);
-                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), eng.D / eng.ts_rot_in, n_tok, 1);
+                if (ls.ts_sh_gua) eng.bodyRotNb(eng.s_body_rot_mixed, eng.D, 2048, n_tok);
+                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), eng.D / eng.ts_rot_in, n_tok, 1);
+                c.tf_vk_l0_barrier(eng.vk);
                 const pc_gu: PcTsMb = .{ .n_tiles = use_n, .n = eng.MI, .k = eng.D };
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_TS_GATE_UP_MB, use_gu, &pc_gu, @sizeOf(PcTsMb), (eng.MI + 1) / 2, use_n, 1);
-                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, 1, 1);
+                eng.dispatchShGuaMbNb(ls.ts_sh_gua, ls.s_sh_gua, n_tok);
                 c.tf_vk_l0_barrier(eng.vk);
                 if (gp) c.tf_vk_l0_ts(eng.vk, 1);
                 eng.dispatchHereticMoeCol(@intCast(L), n_tok, true);
-                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, n_tok * eng.TK, 1);
+                if (ls.ts_sh_down) eng.bodyRotNb(eng.s_body_rot_sh_act, eng.MI, 512, n_tok);
+                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, n_tok * eng.TK, 1);
+                c.tf_vk_l0_barrier(eng.vk);
                 const pc_dn: PcTsMb = .{ .n_tiles = use_n, .n = eng.D, .k = eng.MI };
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_TS_DOWN_MB, use_dn, &pc_dn, @sizeOf(PcTsMb), (eng.D + 3) / 4, use_n, 1);
-                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_sh_down, &pc_sd, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, 1, 1);
+                eng.dispatchDenseMbNb(ls.ts_sh_down, ls.s_sh_down, eng.D, eng.MI, 0, 0, eng.D, n_tok);
                 c.tf_vk_l0_barrier(eng.vk);
                 eng.dispatchMoeCombine(@intCast(L), n_tok, false);
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok);
@@ -7268,12 +8143,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             } else {
                 const pc_fn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_WB_NORM_M2, eng.s_final_norm, &pc_fn, @sizeOf(PcWbNormM2), eng.S, n_tok, 1);
-                const pc_fd: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_Q4_GEMV_SN_MB, eng.s_final_down, &pc_fd, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, 1, 1);
-                const pc_fu: PcUpMixMb = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, eng.s_final_up, &pc_fu, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, 1, 1);
-                const pc_lm: PcQ4SnMb = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_Q4_GEMV_SN_MB, eng.s_lm_head, &pc_lm, @sizeOf(PcQ4SnMb), (eng.VOCAB + 3) / 4, 1, 1);
+                if (eng.ts_final_down) eng.bodyRot(eng.s_body_rot_normed, eng.W, 2048, n_tok);
+                eng.dispatchDenseMb(eng.ts_final_down, eng.s_final_down, eng.LR, eng.W, 0, 1, eng.LR, n_tok);
+                eng.dispatchHcUpMb(eng.ts_final_up, eng.s_body_rot_low, eng.s_final_up, n_tok);
+                eng.dispatchLmHeadMb(n_tok);
 
                 const dry_sets = [4]i32{ eng.s_dry_p0, eng.s_dry_p1, eng.s_dry_p2, eng.s_dry_p3 };
                 var any_dry = false;
@@ -7796,6 +8669,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             const ls = eng.layers[L];
             const tp0: u64 = if (do_prof) nowNs() else 0;
 
+            const use_gpu_body_mb = !eng.hmx_prefill and ck.gpu_body_mb and !ls.has_ple and ck.hc_mb_on and ut == 2 and n_units >= 8 and
+                ((ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending) or (!ls.is_linear and ck.qsa_mb_on));
+
             // Phase A: attention / GDN half of layer L for every unit, in order (the recurrent state, the
             // KV cache and the conv banks advance unit by unit), then snapshot what the MLP half reads.
             if (eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8) {
@@ -8195,6 +9071,84 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             }
                 if (do_prof) t_a5_ns += nowNs() - tp4;
                 }
+            } else if (use_gpu_body_mb) {
+                // Full GPU batched prefill for ternary dense body (NPU disabled).
+                // Splits A1+A2+A3 and A4+A5 into 2 short submits to keep Adreno command buffers snappy.
+                const n_tok: u32 = @intCast(n_units * 2);
+                const out_k: u32 = if (ls.is_linear) eng.VW else eng.NQ * eng.HD;
+                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 0, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_attn_norm_mb, &pc_an, @sizeOf(PcWbNormM2), eng.S, n_tok, 1);
+                if (ls.ts_attn_down) eng.bodyRot(ck.s_body_rot_normed_mb, eng.W, 2048, n_tok);
+                eng.dispatchDenseMbNb(ls.ts_attn_down, ls.s_attn_down_mb, eng.LR, eng.W, 0, 1, eng.LR, n_tok);
+                const pc_ai: PcBf16Mb = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2, .n_tok = n_tok };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_MB, ls.s_attn_inj_mb, &pc_ai, @sizeOf(PcBf16Mb), eng.S, (n_tok + 3) / 4, 1);
+                c.tf_vk_l0_barrier(vk);
+                eng.dispatchHcUpMb(ls.ts_attn_up, ck.s_body_rot_low_mb, ls.s_attn_up_mb, n_tok);
+
+                if (ls.is_linear) {
+                    if (ls.s_gdn_proj_mb >= 0) {
+                        const n_proj = eng.CH + eng.VW + 2 * eng.VH;
+                        if (ls.ts_gdn_proj) eng.bodyRot(ck.s_body_rot_mixed_mb, eng.D, 2048, n_tok);
+                        eng.dispatchDenseMb(ls.ts_gdn_proj, ls.s_gdn_proj_mb, n_proj, eng.D, 0, 0, eng.PW_STRIDE, n_tok);
+                    } else {
+                        if (ls.ts_qkv or ls.ts_z or ls.ts_b or ls.ts_a) eng.bodyRot(ck.s_body_rot_mixed_mb, eng.D, 2048, n_tok);
+                        eng.dispatchDenseMbNb(ls.ts_qkv, ls.s_qkv_mb, eng.CH, eng.D, 0, 0, eng.PW_STRIDE, n_tok);
+                        eng.dispatchDenseMbNb(ls.ts_z, ls.s_z_mb, eng.VW, eng.D, eng.CH, 0, eng.PW_STRIDE, n_tok);
+                        eng.dispatchDenseMbNb(ls.ts_b, ls.s_b_mb, eng.VH, eng.D, eng.CH + eng.VW, 0, eng.PW_STRIDE, n_tok);
+                        eng.dispatchDenseMbNb(ls.ts_a, ls.s_a_mb, eng.VH, eng.D, eng.CH + eng.VW + eng.VH, 0, eng.PW_STRIDE, n_tok);
+                        c.tf_vk_l0_barrier(vk);
+                    }
+                    const pc_gf_mb: PcGdnFrontMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, (n_tok + 7) / 8, 1);
+                    const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
+                    const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @as(u32, @intFromBool(eng.mc.gate == .sigmoid)) | (if (gdn_4tok) @as(u32, 2) else 0), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, gdnRecurPipe(), ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
+                    eng.pos = @intCast(pos0 + (n_units - 1) * 2);
+                    eng.cur_bank = bank0 ^ @as(u32, @intCast((n_units - 1) & 1));
+                } else {
+                    if (ls.s_qsa_qkv_mb >= 0) {
+                        if (ls.ts_qsa_qkv) eng.bodyRot(ck.s_body_rot_mixed_mb, eng.D, 2048, n_tok);
+                        eng.dispatchDenseMb(ls.ts_qsa_qkv, ls.s_qsa_qkv_mb, eng.QSA_PW, eng.D, 0, 0, eng.QSA_PW, n_tok);
+                    } else {
+                        if (ls.ts_q or ls.ts_k or ls.ts_v) eng.bodyRot(ck.s_body_rot_mixed_mb, eng.D, 2048, n_tok);
+                        eng.dispatchDenseMbNb(ls.ts_q, ls.s_q_mb, eng.NQ * 2 * eng.HD, eng.D, 0, 0, eng.QSA_PW, n_tok);
+                        eng.dispatchDenseMbNb(ls.ts_k, ls.s_k_mb, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD, 0, eng.QSA_PW, n_tok);
+                        eng.dispatchDenseMbNb(ls.ts_v, ls.s_v_mb, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, 0, eng.QSA_PW, n_tok);
+                        c.tf_vk_l0_barrier(vk);
+                    }
+                    const pc_qp_mb: PcQsaPrepMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos0 = pos0, .n_tok = n_tok, .qsa_pw = eng.QSA_PW, .eps = eng.mc.eps, .log2base = eng.log2_theta };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP_MB, ls.s_qsa_prep_mb, &pc_qp_mb, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, n_tok, 1);
+                    const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
+                    const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0, .n_tok = n_tok, .qsa_pw = eng.QSA_PW, .scale = sc };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + 3) / 4, 1);
+                }
+                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                const tp3: u64 = if (do_prof) nowNs() else 0;
+                if (do_prof) t_a3_ns += tp3 - tp0;
+
+                if (eng.hasHereticAttnColForLayer(L)) {
+                    eng.applyHereticHmxAttnColCpu(ls, ck.b_hmx_attn_out.asU16().ptr, n_tok, out_k);
+                }
+                if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                if (ls.ts_wout) eng.bodyRot(ck.s_body_rot_attn_out_mb, out_k, 2048, n_tok);
+                eng.dispatchDenseMb(ls.ts_wout, ls.s_wout_mb, eng.D, out_k, 0, 0, eng.D, n_tok);
+                eng.dispatchHereticAttnProj(ls, n_tok, 0, true);
+                const pc_mn: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2, ls.s_mlp_wbnorm_mb, &pc_mn, @sizeOf(PcWbNormM2), eng.S, n_tok, 1);
+                if (ls.ts_mlp_down) eng.bodyRot(ck.s_body_rot_normed_mb, eng.W, 2048, n_tok);
+                eng.dispatchDenseMbNb(ls.ts_mlp_down, ls.s_mlp_down_mb, eng.LR, eng.W, 0, 1, eng.LR, n_tok);
+                const pc_mi: PcBf16Mb = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2, .n_tok = n_tok };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_MB, ls.s_mlp_inj_mb, &pc_mi, @sizeOf(PcBf16Mb), eng.S, (n_tok + 3) / 4, 1);
+                c.tf_vk_l0_barrier(vk);
+                eng.dispatchHcUpMb(ls.ts_mlp_up, ck.s_body_rot_low_mb, ls.s_mlp_up_mb, n_tok);
+                const pc_rl_mb: PcRouterLogitsMb = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4, .n_tok = n_tok };
+                const r_wg: u32 = (eng.NE + 2) / 2;
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTER_LOGITS_MB, ls.s_router_logits_mb, &pc_rl_mb, @sizeOf(PcRouterLogitsMb), r_wg, (n_tok + 15) / 16, 1);
+                const pc_tk_mb: PcRouteTopkMb = .{ .experts = eng.NE, .topk = eng.TK, .log_stride = RLOG_STRIDE_B / 4, .pick_stride = PICKS_STRIDE_B / 4, .n_tok = n_tok, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(L) };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK_MB, ck.s_route_topk_mb, &pc_tk_mb, @sizeOf(PcRouteTopkMb), n_tok, 1, 1);
+                if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                if (do_prof) t_a5_ns += nowNs() - tp3;
             } else {
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 const saved_pending = eng.gdn_pending;
@@ -8227,7 +9181,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
             // Phase B: union of the chunk's routed experts for layer L, loaded once and pinned.
             const tpb0: u64 = if (do_prof) nowNs() else 0;
-            const fast_a5 = eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8 and !ls.has_ple and ck.hc_mb_on;
+            const fast_a5 = ((eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8 and !ls.has_ple and ck.hc_mb_on) or use_gpu_body_mb);
             var counts: [256]u16 = @splat(0);
             var order: [256]u32 = undefined;
             var n_u: usize = 0;
@@ -8295,10 +9249,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     const pr_in: PcTsRot = .{ .len = eng.D, .n = eng.ts_rot_in, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_in))) };
                     c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_ROT_BF16, ck.s_ts_rot_in_mb, &pr_in, @sizeOf(PcTsRot), eng.D / eng.ts_rot_in, n_tok_c, 1);
                 }
-                const pc_sg_mb: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok_c };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua_mb, &pc_sg_mb, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok_c + 3) / 4, 1);
-                const pc_sd_mb: PcQ4SnMb = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok_c };
-                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_sh_down_mb, &pc_sd_mb, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (n_tok_c + 3) / 4, 1);
+                eng.dispatchSharedMlpMb(ls, ck, n_tok_c);
                 if (c.tf_vk_l0_submit_async(vk) != 0) {
                 return error.VkSubmitFailed;
             }
@@ -8560,12 +9511,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         t_c_routed_ns += nowNs() - tpc0;
                         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     }
-                    if (ck.hc_mb_on and !ls.has_ple and ck.s_combine_mb >= 0 and ut == 2 and eng.hmx_prefill and ck.hmx_on and n_units >= 8) {
+                    if (fast_a5 and ck.s_combine_mb >= 0) {
                         const n_tok_c: u32 = @intCast(n_units * 2);
-                        const pc_sg_mb: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok_c };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_MB, ls.s_sh_gua_mb, &pc_sg_mb, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok_c + 3) / 4, 1);
-                        const pc_sd_mb: PcQ4SnMb = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok_c };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_Q4_GEMV_SN_MB, ls.s_sh_down_mb, &pc_sd_mb, @sizeOf(PcQ4SnMb), (eng.D + 3) / 4, (n_tok_c + 3) / 4, 1);
+                        eng.dispatchSharedMlpMb(ls, ck, n_tok_c);
                         eng.dispatchMoeCombine(ls.layer_idx, n_tok_c, true);
                         const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
                         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
@@ -8907,8 +9855,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             eng.mtp_vocab_cfg
         else
             eng.VOCAB;
-        const pc_lm: PcQ8 = .{ .n = draft_v, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
-        c.tf_vk_l0_dispatch(vk, eng.p_lm, ms.s_lm_head, &pc_lm, @sizeOf(PcQ8), eng.lmGrid(draft_v), 1, 1);
+        eng.dispatchLmHeadM1(ms.s_lm_head, draft_v);
         const pc_am: PcArgmax = .{ .vocab = draft_v };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, 1, 1, 1);
@@ -8934,6 +9881,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             eng.VOCAB;
         const fn_set = if (is_t1) ms.s_final_norm_t1 else ms.s_final_norm;
 
+        const head_ts = eng.ts_lm_head;
         const pc_cp: PcChainPlanM2 = .{
             .layer = 40,
             .slot = 0,
@@ -8952,6 +9900,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             .qsa_qkv_gx = eng.lmGrid(draft_v),
             .rot_in = eng.ts_rot_in,
             .rot_mid = eng.ts_rot_mid,
+            .body_flags = if (head_ts) 2 else 0,
+            .lm_spec_gx = (eng.lm_spec_count + 1) / 2,
+            .attn_rot_gx = 0,
         };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_CHAIN_PLAN_M2, eng.s_chain_plan, &pc_cp, @sizeOf(PcChainPlanM2), 1, 1, 1);
         c.tf_vk_l0_barrier_ind(vk);
@@ -8978,8 +9929,16 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         c.tf_vk_l0_dispatch_ind(vk, eng.p_gemv_sn, ms.s_final_down, &pc_fd, @sizeOf(PcQ8), ibuf, 8 * 16);
         const pc_fu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
         c.tf_vk_l0_dispatch_ind(vk, eng.p_hc_up, ms.s_final_up, &pc_fu, @sizeOf(PcUpMix), ibuf, 9 * 16);
+        if (head_ts) {
+            const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, 24 * 16);
+        }
         const pc_lm: PcQ8 = .{ .n = draft_v, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
-        c.tf_vk_l0_dispatch_ind(vk, eng.p_lm, ms.s_lm_head, &pc_lm, @sizeOf(PcQ8), ibuf, 10 * 16);
+        c.tf_vk_l0_dispatch_ind(vk, if (head_ts) c.VK_PIPE_P953_GEMV else eng.p_lm, ms.s_lm_head, &pc_lm, @sizeOf(PcQ8), ibuf, 10 * 16);
+        if (head_ts and eng.lm_spec_count > 0 and eng.s_lm_head_spec >= 0) {
+            const pc_sp: PcP2731 = .{ .n_spec = eng.lm_spec_count, .k = eng.D, .y_stride = draft_v, .n_tok = 1, .max_row = draft_v };
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_P2731_ROWS, eng.s_lm_head_spec, &pc_sp, @sizeOf(PcP2731), ibuf, 29 * 16);
+        }
         const pc_am: PcArgmax = .{ .vocab = draft_v };
         c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), ibuf, 11 * 16);
         c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2, &pc_am, 0, ibuf, 12 * 16);
