@@ -17,12 +17,31 @@ fi
 : "${ZIG:?Set ZIG to a Zig 0.17.0 executable}"
 export ZIG
 
-if [ "${HOST:-0}" = "1" ]; then
-  GLSLC=$(command -v glslc)
+compile_bench_shaders() {
+  _glslc="$1"
   mkdir -p "$SCRIPT_DIR/shaders/spv"
   for s in q4_gemv q4_gemv_m2 p953_gemv p953_gemv_m2; do
-    "$GLSLC" --target-env=vulkan1.2 -O "$SCRIPT_DIR/shaders/$s.comp" -o "$SCRIPT_DIR/shaders/spv/$s.spv"
+    "$_glslc" --target-env=vulkan1.2 -O "$SCRIPT_DIR/shaders/$s.comp" -o "$SCRIPT_DIR/shaders/spv/$s.spv"
   done
+  # Tuned 4+1 candidate (16w/lane uvec2, 8r/WG, pure ALU)
+  "$_glslc" --target-env=vulkan1.2 -O "$SCRIPT_DIR/shaders/bench/p953_4p1_u2.comp"    -o "$SCRIPT_DIR/shaders/spv/bench_4p1_u2_alu.spv"
+  "$_glslc" --target-env=vulkan1.2 -O "$SCRIPT_DIR/shaders/bench/p953_4p1_u2_m2.comp" -o "$SCRIPT_DIR/shaders/spv/bench_4p1_u2_alu_m2.spv"
+  # Tuned 5-bit packed candidates (32w/lane uvec4+uint, 4r/WG & 8r/WG, ALU / SLUT / CLUT)
+  "$_glslc" --target-env=vulkan1.2 -O -DROWS_PER_HW=2 "$SCRIPT_DIR/shaders/bench/p953_5b_u4.comp"    -o "$SCRIPT_DIR/shaders/spv/bench_5b_u4_4r_alu.spv"
+  "$_glslc" --target-env=vulkan1.2 -O -DROWS_PER_HW=2 "$SCRIPT_DIR/shaders/bench/p953_5b_u4_m2.comp" -o "$SCRIPT_DIR/shaders/spv/bench_5b_u4_4r_alu_m2.spv"
+  "$_glslc" --target-env=vulkan1.2 -O -DROWS_PER_HW=2 -DMODE_SLUT "$SCRIPT_DIR/shaders/bench/p953_5b_u4.comp"    -o "$SCRIPT_DIR/shaders/spv/bench_5b_u4_4r_slut.spv"
+  "$_glslc" --target-env=vulkan1.2 -O -DROWS_PER_HW=2 -DMODE_SLUT "$SCRIPT_DIR/shaders/bench/p953_5b_u4_m2.comp" -o "$SCRIPT_DIR/shaders/spv/bench_5b_u4_4r_slut_m2.spv"
+  "$_glslc" --target-env=vulkan1.2 -O -DROWS_PER_HW=4 "$SCRIPT_DIR/shaders/bench/p953_5b_u4.comp"    -o "$SCRIPT_DIR/shaders/spv/bench_5b_u4_8r_alu.spv"
+  "$_glslc" --target-env=vulkan1.2 -O -DROWS_PER_HW=4 "$SCRIPT_DIR/shaders/bench/p953_5b_u4_m2.comp" -o "$SCRIPT_DIR/shaders/spv/bench_5b_u4_8r_alu_m2.spv"
+  "$_glslc" --target-env=vulkan1.2 -O -DROWS_PER_HW=4 -DMODE_SLUT "$SCRIPT_DIR/shaders/bench/p953_5b_u4.comp"    -o "$SCRIPT_DIR/shaders/spv/bench_5b_u4_8r_slut.spv"
+  "$_glslc" --target-env=vulkan1.2 -O -DROWS_PER_HW=4 -DMODE_SLUT "$SCRIPT_DIR/shaders/bench/p953_5b_u4_m2.comp" -o "$SCRIPT_DIR/shaders/spv/bench_5b_u4_8r_slut_m2.spv"
+  "$_glslc" --target-env=vulkan1.2 -O -DROWS_PER_HW=4 -DMODE_CLUT "$SCRIPT_DIR/shaders/bench/p953_5b_u4.comp"    -o "$SCRIPT_DIR/shaders/spv/bench_5b_u4_8r_clut.spv"
+  "$_glslc" --target-env=vulkan1.2 -O -DROWS_PER_HW=4 -DMODE_CLUT "$SCRIPT_DIR/shaders/bench/p953_5b_u4_m2.comp" -o "$SCRIPT_DIR/shaders/spv/bench_5b_u4_8r_clut_m2.spv"
+}
+
+if [ "${HOST:-0}" = "1" ]; then
+  GLSLC=$(command -v glslc)
+  compile_bench_shaders "$GLSLC"
   OUT_DIR="${VK_OUT_DIR:-$REPO_ROOT/.native-host}"
   mkdir -p "$OUT_DIR"
   VK_INC_FLAG=""
@@ -68,4 +87,5 @@ export ANDROID_NDK_HOME
 export VK_OUT_DIR="${VK_OUT_DIR:-$REPO_ROOT/.native}"
 
 . "$SCRIPT_DIR/toolchain.sh"
+compile_bench_shaders "$GLSLC"
 build_harness p953_bench.zig p953-bench
