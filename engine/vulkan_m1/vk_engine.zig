@@ -10,6 +10,7 @@ const ts_pack = @import("ts_pack.zig");
 const heretic = @import("heretic_edit.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
+pub const cache_routing = @import("cache_routing.zig");
 
 const c = struct {
     pub const VK_PIPE_HC_WB_NORM: u32 = 0;
@@ -890,6 +891,8 @@ const ExpertCache = struct {
     last_protected_m2_cnt: usize = 0,
     key_to_slot: []i32,
     heat: [41 * 256]u32 = @splat(0),
+    last_use: [41 * 256]u32 = @splat(0),
+    use_clock: u32 = 0,
     heat_here: usize = 0,
     evict_lfu: bool = true,
     mtp_sidecar_fd: std.c.fd_t = -1,
@@ -916,6 +919,9 @@ const ExpertCache = struct {
     misses: u64 = 0,
     // Experts read from flash by any path (demand, union, prefetch, staging, chunk).
     loads: u64 = 0,
+    flash_bytes: u64 = 0,
+    // Cumulative waitBgPrefetch() wall time (tracked strictly apart from demand flash_wait_ns).
+    bg_wait_ns: u64 = 0,
     stage_w: []u8 = &.{},
     stage_s: []u8 = &.{},
     stage_gs: [max_stage_slots][3]f32 = @splat(.{ 0, 0, 0 }),
@@ -1857,7 +1863,14 @@ const ExpertCache = struct {
     }
 
     fn ageHeat(ec: *ExpertCache, layer: usize) void {
-        if (!ec.evict_lfu) return;
+        if (layer < ec.heat_here) {
+            ec.use_clock +%= 1;
+            if (ec.use_clock == 0) ec.use_clock = 1;
+        }
+        if (!ec.evict_lfu) {
+            ec.heat_here = layer;
+            return;
+        }
         if (layer < ec.heat_here) {
             // Keep MTP layer 40 (~150-256 experts, <5.5% of cache) resident on large caches so
             // single-submit GPU-chained MTP hits ~99%+ without flash stalls or second submits.
@@ -1878,6 +1891,7 @@ const ExpertCache = struct {
     }
 
     inline fn bumpHeat(ec: *ExpertCache, layer: usize, key: usize) void {
+        ec.last_use[key] = if (ec.use_clock == 0) 1 else ec.use_clock;
         if (!ec.evict_lfu) return;
         if (layer == 40) {
             if (ec.slots >= 1024) {
@@ -1933,7 +1947,21 @@ const ExpertCache = struct {
         return ec.evictVictim(eff_prot);
     }
 
+    inline fn expertFlashBytes(ec: *const ExpertCache, layer: usize, eid: u32) u64 {
+        if (ec.ts_on) {
+            const e = ec.ts_ents[layer * 256 + eid];
+            if (e.absent) return 0;
+            return @as(u64, e.gu) + @as(u64, e.dn);
+        }
+        if (ec.q2_pack_buf_fd >= 0 and layer < ec.q2_pack_layers) {
+            return ec.q2_pack_rec_stride;
+        }
+        const w_src: u64 = (@as(u64, ec.w_stride) * 4) / @max(@as(u64, 1), @as(u64, ec.exp_bits));
+        return w_src + @as(u64, ec.s_stride) + 12;
+    }
+
     inline fn enqueueExpertChunks(ec: *ExpertCache, layer: usize, eid: u32, pslot: usize, is_stage: bool, ts_chunks: u8, n_jobs: *usize) void {
+        ec.flash_bytes += ec.expertFlashBytes(layer, eid);
         if (ec.ts_on) {
             const nc: u8 = @max(@as(u8, 1), @min(@as(u8, 4), ts_chunks));
             for (0..nc) |ci| {
@@ -2277,6 +2305,7 @@ const ExpertCache = struct {
                 u_hit[st.n_hit * 4 + 3] = 0;
                 st.n_hit += 1;
                 if (ec.evict_lfu) ec.heat[key] +|= (if (layer == 40) @as(u32, 4 << 16) else @as(u32, 1 << 16));
+                ec.last_use[key] = if (ec.use_clock == 0) 1 else ec.use_clock;
                 ec.heat_total[key] +|= 1;
             } else {
                 if (ec.pf_tracker.isInFlight(key)) {
@@ -2472,6 +2501,7 @@ const ExpertCache = struct {
                 m_pairs += cnt;
             }
             if (ec.evict_lfu) ec.heat[key] +|= @as(u32, @intCast(cnt)) << 16;
+            ec.last_use[key] = if (ec.use_clock == 0) 1 else ec.use_clock;
             ec.heat_total[key] +|= cnt;
         }
         ec.last_protected_m2_cnt = 0;
@@ -2564,6 +2594,7 @@ const ExpertCache = struct {
 
     fn waitBgPrefetch(ec: *ExpertCache, r: *reader_mod.Reader) void {
         if (!ec.bg_active) return;
+        const t0 = nowNs();
         const g = ec.bg_gen;
         const nj32: u32 = @intCast(ec.bg_n_jobs);
         while (true) {
@@ -2580,6 +2611,7 @@ const ExpertCache = struct {
             std.atomic.spinLoopHint();
         }
         ec.finishBgPrefetch();
+        ec.bg_wait_ns += nowNs() - t0;
     }
 
     fn pollBgPrefetch(ec: *ExpertCache) bool {
@@ -3750,6 +3782,7 @@ pub const VkQwen4Engine = struct {
 
     b_h: VkBuf,
     b_picks: VkBuf,
+    b_wts: VkBuf,
     b_rlog: VkBuf,
     b_ple_emb: VkBuf,
     b_ple_tail: VkBuf,
@@ -3821,6 +3854,8 @@ pub const VkQwen4Engine = struct {
     dry_breakers: [16]u32 = @splat(0),
     dry_n_breakers: usize = 0,
     dry_scratch: ?*dry.Scratch = null,
+    cache_route_cfg: cache_routing.Config = .{},
+    cache_route_stats: cache_routing.CacheRouteStats = .{},
 
     s_route_topk_t1: i32 = -1,
     s_moe_gus_t1: i32 = -1,
@@ -5018,6 +5053,7 @@ pub const VkQwen4Engine = struct {
             .ck = ck,
             .b_h = b_h,
             .b_picks = b_picks,
+            .b_wts = b_wts,
             .b_rlog = b_rlog,
             .b_ple_emb = b_ple_emb,
             .b_ple_tail = b_ple_tail,
@@ -5224,11 +5260,96 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
-        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} pf_cpu={d} chain_max={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, if (eng.ec.aux_two) eng.ec.slots - eng.ec.slots_p2 else eng.ec.slots_p2, if (eng.ec.aux_two) eng.ec.slots_p2 else eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.pf_cpu), eng.chain_layers_max, @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
+        eng.cache_route_cfg = cache_routing.Config.fromEnv();
+        if (eng.cache_route_cfg.shouldTrack()) {
+            std.debug.print("VK_CACHE_ROUTE_INIT mode={s} pf_drain_sync={d} margin={d:.2} bonus={d:.2} recency={d} drop_rank={d} stats={d}\n", .{
+                eng.cache_route_cfg.mode.name(),
+                @intFromBool(eng.cache_route_cfg.pf_drain_sync),
+                eng.cache_route_cfg.margin,
+                eng.cache_route_cfg.bonus,
+                @intFromBool(eng.cache_route_cfg.use_recency),
+                eng.cache_route_cfg.drop_rank,
+                @intFromBool(eng.cache_route_cfg.stats_on),
+            });
+        }
+        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} pf_cpu={d} pf_drain_sync={d} chain_max={d} cr_mode={s} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, if (eng.ec.aux_two) eng.ec.slots - eng.ec.slots_p2 else eng.ec.slots_p2, if (eng.ec.aux_two) eng.ec.slots_p2 else eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.pf_cpu), @intFromBool(eng.cache_route_cfg.pf_drain_sync), eng.chain_layers_max, eng.cache_route_cfg.mode.name(), @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
         return eng;
     }
 
+    pub fn refreshCacheRouteFromEnv(eng: *VkQwen4Engine) void {
+        if (eng.cache_route_cfg.shouldTrack()) {
+            _ = eng.cache_route_stats.flushAndReset(eng.cache_route_cfg);
+        } else {
+            eng.cache_route_stats.reset();
+        }
+        eng.cache_route_cfg = cache_routing.Config.fromEnv();
+    }
+
+    pub fn reportCacheRouteStats(eng: *VkQwen4Engine) void {
+        if (eng.cache_route_cfg.shouldTrack()) {
+            _ = eng.cache_route_stats.flush(eng.cache_route_cfg);
+        }
+    }
+
+    pub fn flushCacheRouteStats(eng: *VkQwen4Engine) void {
+        if (eng.cache_route_cfg.shouldTrack()) {
+            _ = eng.cache_route_stats.flushAndReset(eng.cache_route_cfg);
+        }
+    }
+
+    fn applyCacheRoutingLayer(
+        eng: *VkQwen4Engine,
+        layer: usize,
+        n_tok: usize,
+        rlog_buf: VkBuf,
+        picks_buf: VkBuf,
+        wts_buf: VkBuf,
+        rlog_stride_f32: usize,
+        picks_stride_u32: usize,
+        hits: *u32,
+        misses: *u32,
+        swaps: *u32,
+        drops: *u32,
+        eff_k_sum: *u32,
+        calls: *u32,
+    ) void {
+        if (layer >= cache_routing.MTP_LAYER_START) return;
+        const rlog_all = rlog_buf.asF32();
+        const picks_all = picks_buf.asU32();
+        const wts_all = wts_buf.asF32();
+        const layer_k2s = eng.ec.key_to_slot[layer * 256 ..][0..256];
+        const layer_heat = eng.ec.heat[layer * 256 ..][0..256];
+        const layer_last_use = eng.ec.last_use[layer * 256 ..][0..256];
+        const keep_mask = eng.keepOf(layer);
+        const now_clk = if (eng.ec.use_clock == 0) @as(u32, 1) else eng.ec.use_clock;
+        for (0..n_tok) |t| {
+            const r_off = t * rlog_stride_f32;
+            const p_off = t * picks_stride_u32;
+            const out = cache_routing.rerouteToken(
+                eng.cache_route_cfg,
+                layer,
+                eng.NE,
+                eng.TK,
+                keep_mask,
+                rlog_all[r_off .. r_off + eng.NE],
+                picks_all[p_off .. p_off + eng.TK],
+                wts_all[p_off .. p_off + eng.TK],
+                layer_k2s,
+                layer_heat,
+                layer_last_use,
+                now_clk,
+            );
+            hits.* += out.hits;
+            misses.* += out.misses;
+            swaps.* += out.swaps;
+            drops.* += out.drops;
+            eff_k_sum.* += out.eff_k;
+            calls.* += 1;
+        }
+    }
+
     pub fn deinit(eng: *VkQwen4Engine) void {
+        eng.reportCacheRouteStats();
         if (eng.hmx_prefill) {
             for (eng.layers) |ls| {
                 c.tf_hmx_free_weight(ls.hmx_qkv);
@@ -5423,6 +5544,7 @@ pub const VkQwen4Engine = struct {
     }
 
     pub fn reset(eng: *VkQwen4Engine) void {
+        eng.flushCacheRouteStats();
         for (0..eng.mc.layers) |L| {
             if (eng.layers[L].b_conv) |b| @memset(b.asU16(), 0);
             if (eng.layers[L].b_state) |b| @memset(b.asF32(), 0);
@@ -6128,10 +6250,35 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 return error.VkSubmitFailed;
             }
 
+        const cr_drain = eng.cache_route_cfg.pf_drain_sync;
+        const cr_track = eng.cache_route_cfg.shouldTrack();
+        const cr_fb0: u64 = if (cr_track) eng.ec.flash_bytes else 0;
+        const cr_bw0: u64 = if (cr_track) eng.ec.bg_wait_ns else 0;
+        var cr_flash_wait_ns: u64 = 0;
+        var cr_hits: u32 = 0;
+        var cr_misses: u32 = 0;
+        var cr_swaps: u32 = 0;
+        var cr_drops: u32 = 0;
+        var cr_eff_k: u32 = 0;
+        var cr_calls: u32 = 0;
+
         for (0..eng.mc.layers) |L| {
             const ls = eng.layers[L];
             traceRoute(eng.pos, L, eng.b_rlog.ptr[0 .. (eng.NE + 1) * 4]);
+            if (cr_drain and eng.ec.bg_active) {
+                eng.ec.waitBgPrefetch(&eng.r);
+            }
+            if (cr_track) {
+                eng.applyCacheRoutingLayer(L, 1, eng.b_rlog, eng.b_picks, eng.b_wts, 0, 0, &cr_hits, &cr_misses, &cr_swaps, &cr_drops, &cr_eff_k, &cr_calls);
+            }
+            const cr_bw_d0: u64 = if (cr_track) eng.ec.bg_wait_ns else 0;
+            const cr_d0: u64 = if (cr_track) nowNs() else 0;
             try eng.ec.demand8(&eng.r, L, eng.b_picks.asU32()[0..eng.TK]);
+            if (cr_track) {
+                const d_el = nowNs() - cr_d0;
+                const d_bw = eng.ec.bg_wait_ns -| cr_bw_d0;
+                cr_flash_wait_ns += d_el -| d_bw;
+            }
 
             var spec_ids: [12]u32 = undefined;
             var spec_n: usize = 0;
@@ -6196,6 +6343,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             if (c.tf_vk_l0_wait(eng.vk) != 0) {
                 return error.VkSubmitFailed;
             }
+        }
+        if (cr_track) {
+            eng.cache_route_stats.recordStep(1, cr_hits, cr_misses, cr_swaps, cr_drops, cr_eff_k, cr_calls, eng.ec.flash_bytes -| cr_fb0, cr_flash_wait_ns, eng.ec.bg_wait_ns -| cr_bw0);
         }
         if (eng.pos < eng.stepped_ids.len) {
             eng.stepped_ids[eng.pos] = tok;
@@ -6682,12 +6832,35 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         var saved_pf1: [16]u32 = undefined;
         var saved_pf_w0: [16]f32 = @splat(0.0);
         var saved_pf_w1: [16]f32 = @splat(0.0);
+        const cr_on = eng.cache_route_cfg.isEnabled();
+        const cr_drain = eng.cache_route_cfg.pf_drain_sync;
+        const cr_track = eng.cache_route_cfg.shouldTrack();
+        const cr_fb0: u64 = if (cr_track) eng.ec.flash_bytes else 0;
+        const cr_bw0: u64 = if (cr_track) eng.ec.bg_wait_ns else 0;
+        var cr_flash_wait_ns: u64 = 0;
+        var cr_hits: u32 = 0;
+        var cr_misses: u32 = 0;
+        var cr_swaps: u32 = 0;
+        var cr_drops: u32 = 0;
+        var cr_eff_k: u32 = 0;
+        var cr_calls: u32 = 0;
         var L: usize = 0;
         while (L < eng.mc.layers) {
             const ls = eng.layers[L];
             var bg_still_running = false;
             if (eng.ec.bg_active) {
-                bg_still_running = eng.ec.pollBgPrefetch();
+                if (cr_drain) {
+                    // Explicit or auto-enabled synchronous prefetch drain: commits in-flight async
+                    // prefetch before cache-aware routing inspects residency (also usable in baseline
+                    // mode=off via TF_VK_PF_DRAIN_SYNC=1 for apples-to-apples speed pairs).
+                    // Duration is recorded in eng.ec.bg_wait_ns (drain_wait_ms), separate from flash_wait_ms.
+                    eng.ec.waitBgPrefetch(&eng.r);
+                } else {
+                    bg_still_running = eng.ec.pollBgPrefetch();
+                }
+            }
+            if (cr_track) {
+                eng.applyCacheRoutingLayer(L, 2, eng.b_rlog, eng.b_picks, eng.b_wts, RLOG_STRIDE_B / 4, PICKS_STRIDE_B / 4, &cr_hits, &cr_misses, &cr_swaps, &cr_drops, &cr_eff_k, &cr_calls);
             }
             const has_pf_cand = (eng.pfActive() and L + 1 < eng.mc.layers);
             if (has_pf_cand) {
@@ -6712,7 +6885,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             var early_pf_launched = false;
 
             if (use_hit_overlap) {
-                const st_d0: u64 = if (st_on) nowNs() else 0;
+                const need_d_time = st_on or cr_track;
+                const cr_bw_d0: u64 = if (cr_track) eng.ec.bg_wait_ns else 0;
+                const st_d0: u64 = if (need_d_time) nowNs() else 0;
                 var sp: ExpertCache.SplitPlan = undefined;
                 var aux_submitted = false;
                 if (bg_still_running) {
@@ -6772,8 +6947,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
 
                     if (sp.n_jobs > 0) try eng.ec.runJobs(&eng.r, sp.n_jobs);
-                    const st_d1: u64 = if (st_on) nowNs() else 0;
+                    const st_d1: u64 = if (need_d_time) nowNs() else 0;
                     if (st_on) step_timing.demand_ns += st_d1 - st_d0;
+                    if (cr_track) cr_flash_wait_ns += (st_d1 - st_d0) -| (eng.ec.bg_wait_ns -| cr_bw_d0);
 
                     pf_plan = eng.maybeLaunchEarlyPrefetchCpu(L, has_pf_cand, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], saved_pf_w0[0..eng.TK], saved_pf_w1[0..eng.TK], pf_logs_f32[0..eng.NE], pf_logs1_f32[0..eng.NE], st_on, &early_pf_checked);
                     early_pf_launched = (pf_plan.n_enq > 0);
@@ -6797,8 +6973,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     if (gp) c.tf_vk_l0_ts(eng.vk, 2);
                 } else {
                     if (sp.n_miss > 0) try eng.ec.runJobs(&eng.r, sp.n_jobs);
-                    const st_d1: u64 = if (st_on) nowNs() else 0;
+                    const st_d1: u64 = if (need_d_time) nowNs() else 0;
                     if (st_on) step_timing.demand_ns += st_d1 - st_d0;
+                    if (cr_track and sp.n_miss > 0) cr_flash_wait_ns += (st_d1 - st_d0) -| (eng.ec.bg_wait_ns -| cr_bw_d0);
 
                     pf_plan = eng.maybeLaunchEarlyPrefetchCpu(L, has_pf_cand, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], saved_pf_w0[0..eng.TK], saved_pf_w1[0..eng.TK], pf_logs_f32[0..eng.NE], pf_logs1_f32[0..eng.NE], st_on, &early_pf_checked);
                     early_pf_launched = (pf_plan.n_enq > 0);
@@ -6834,11 +7011,14 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     if (gp) c.tf_vk_l0_ts(eng.vk, 2);
                 }
             } else {
-                const st_d0: u64 = if (st_on) nowNs() else 0;
+                const need_d_time = st_on or cr_track;
+                const cr_bw_d0: u64 = if (cr_track) eng.ec.bg_wait_ns else 0;
+                const st_d0: u64 = if (need_d_time) nowNs() else 0;
                 const n_uniq = try eng.ec.demandUnionM2(&eng.r, L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
                 check_miss_n = n_uniq;
-                const st_d1: u64 = if (st_on) nowNs() else 0;
+                const st_d1: u64 = if (need_d_time) nowNs() else 0;
                 if (st_on) step_timing.demand_ns += st_d1 - st_d0;
+                if (cr_track) cr_flash_wait_ns += (st_d1 - st_d0) -| (eng.ec.bg_wait_ns -| cr_bw_d0);
 
                 pf_plan = eng.maybeLaunchEarlyPrefetchCpu(L, has_pf_cand, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], saved_pf_w0[0..eng.TK], saved_pf_w1[0..eng.TK], pf_logs_f32[0..eng.NE], pf_logs1_f32[0..eng.NE], st_on, &early_pf_checked);
                 early_pf_launched = (pf_plan.n_enq > 0);
@@ -6884,7 +7064,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     @min(eng.chain_layers_max, @as(u32, 1))
                 else
                     @min(eng.chain_layers_max, @as(u32, 2));
-                if (use_hit_overlap and eng.q4_mode and can_chain_pf and !gp and eng.ts_check_left == 0 and max_chain_here > 0 and eng.s_chain_plan >= 0 and eng.s_route_topk_m2 >= 0) {
+                if (!cr_on and use_hit_overlap and eng.q4_mode and can_chain_pf and !gp and eng.ts_check_left == 0 and max_chain_here > 0 and eng.s_chain_plan >= 0 and eng.s_route_topk_m2 >= 0) {
                     while (n_chained < max_chain_here) {
                         const Lc = L + 1 + n_chained;
                         if (Lc < 2 or Lc >= eng.mc.layers) break;
@@ -7013,6 +7193,11 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     if (eng.pf_cpu_pred) |pred| {
                         pred.observeLayerUniq(Lc, chain_eids[0..n_ch], chain_shared_mask);
                     }
+                    if (cr_track) {
+                        cr_hits += 2 * eng.TK;
+                        cr_eff_k += 2 * eng.TK;
+                        cr_calls += 2;
+                    }
                     advance += 1;
                 }
             }
@@ -7020,6 +7205,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         }
         if (eng.ec.bg_active) eng.ec.waitBgPrefetch(&eng.r);
         eng.ec.pf_tracker.finishLayer(eng.mc.layers);
+        if (cr_track) {
+            eng.cache_route_stats.recordStep(2, cr_hits, cr_misses, cr_swaps, cr_drops, cr_eff_k, cr_calls, eng.ec.flash_bytes -| cr_fb0, cr_flash_wait_ns, eng.ec.bg_wait_ns -| cr_bw0);
+        }
 
         const am_out0 = eng.b_am_out.asU32();
         const am_out1 = am_out0[256 / 4 ..];
@@ -7275,9 +7463,29 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const pc_sd: PcQ4SnMb = .{ .n = eng.D, .k = eng.MI, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D, .n_tok = n_tok };
         const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
 
+        const cr_drain = eng.cache_route_cfg.pf_drain_sync;
+        const cr_track = eng.cache_route_cfg.shouldTrack();
+        const cr_fb0: u64 = if (cr_track) eng.ec.flash_bytes else 0;
+        const cr_bw0: u64 = if (cr_track) eng.ec.bg_wait_ns else 0;
+        var cr_flash_wait_ns: u64 = 0;
+        var cr_hits: u32 = 0;
+        var cr_misses: u32 = 0;
+        var cr_swaps: u32 = 0;
+        var cr_drops: u32 = 0;
+        var cr_eff_k: u32 = 0;
+        var cr_calls: u32 = 0;
+
         for (0..eng.mc.layers) |L| {
             const ls = eng.layers[L];
-            const st_d0: u64 = if (st_on) nowNs() else 0;
+            if (cr_drain and eng.ec.bg_active) {
+                eng.ec.waitBgPrefetch(&eng.r);
+            }
+            if (cr_track) {
+                eng.applyCacheRoutingLayer(L, n_tok, eng.b_rlog, eng.b_picks, eng.b_wts, RLOG_STRIDE_B / 4, pick_stride_u32, &cr_hits, &cr_misses, &cr_swaps, &cr_drops, &cr_eff_k, &cr_calls);
+            }
+            const need_d_time = st_on or cr_track;
+            const cr_bw_d0: u64 = if (cr_track) eng.ec.bg_wait_ns else 0;
+            const st_d0: u64 = if (need_d_time) nowNs() else 0;
             const sp = eng.ec.planUnionMbSplit(L, picks_all, n_tok, eng.TK, pick_stride_u32, eng.b_spec_tiles_hit, eng.b_spec_pairs_hit, eng.b_spec_tiles_miss, eng.b_spec_pairs_miss);
             var st_d1: u64 = 0;
 
@@ -7295,8 +7503,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 if (c.tf_vk_l0_submit_aux(eng.vk) != 0) return error.VkSubmitFailed;
 
                 try eng.ec.runJobs(&eng.r, sp.n_jobs);
-                st_d1 = if (st_on) nowNs() else 0;
+                st_d1 = if (need_d_time) nowNs() else 0;
                 if (st_on) step_timing.demand_ns += st_d1 - st_d0;
+                if (cr_track) cr_flash_wait_ns += (st_d1 - st_d0) -| (eng.ec.bg_wait_ns -| cr_bw_d0);
 
                 if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
                 if (gp) {
@@ -7314,8 +7523,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 if (gp) c.tf_vk_l0_ts(eng.vk, 2);
             } else {
                 if (sp.n_miss > 0) try eng.ec.runJobs(&eng.r, sp.n_jobs);
-                st_d1 = if (st_on) nowNs() else 0;
+                st_d1 = if (need_d_time) nowNs() else 0;
                 if (st_on) step_timing.demand_ns += st_d1 - st_d0;
+                if (cr_track and sp.n_miss > 0) cr_flash_wait_ns += (st_d1 - st_d0) -| (eng.ec.bg_wait_ns -| cr_bw_d0);
 
                 if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
                 if (gp) {
@@ -7403,6 +7613,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     if (L == 0) step_timing.gp_steps += 1;
                 }
             }
+        }
+        if (cr_track) {
+            eng.cache_route_stats.recordStep(n_tok, cr_hits, cr_misses, cr_swaps, cr_drops, cr_eff_k, cr_calls, eng.ec.flash_bytes -| cr_fb0, cr_flash_wait_ns, eng.ec.bg_wait_ns -| cr_bw0);
         }
 
         const am_all = eng.b_am_out.asU32();
@@ -8309,6 +8522,16 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             // Phase B: union of the chunk's routed experts for layer L, loaded once and pinned.
             const tpb0: u64 = if (do_prof) nowNs() else 0;
             const fast_a5 = eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8 and !ls.has_ple and ck.hc_mb_on;
+            if (eng.cache_route_cfg.isEnabled() and fast_a5) {
+                if (eng.cache_route_cfg.pf_drain_sync and eng.ec.bg_active) eng.ec.waitBgPrefetch(&eng.r);
+                var pf_h: u32 = 0;
+                var pf_m: u32 = 0;
+                var pf_s: u32 = 0;
+                var pf_d: u32 = 0;
+                var pf_ek: u32 = 0;
+                var pf_c: u32 = 0;
+                eng.applyCacheRoutingLayer(L, n_units * ut, ck.b_rlog_mb, ck.b_picks_mb, ck.b_wts_mb, RLOG_STRIDE_B / 4, PICKS_STRIDE_B / 4, &pf_h, &pf_m, &pf_s, &pf_d, &pf_ek, &pf_c);
+            }
             var counts: [256]u16 = @splat(0);
             var order: [256]u32 = undefined;
             var n_u: usize = 0;
