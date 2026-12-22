@@ -167,8 +167,8 @@ final class ModelCatalog {
     static List<ModelEntry> defaultEntries() {
         ModelEntry twinplane = new ModelEntry(
                 ID_TWINPLANE,
-                "Qwen4 Twinplane",
-                "Twinplane",
+                "Qwen4 Twinplane (strong)",
+                "Twinplane (strong)",
                 "Best quality (~13 GB experts). Streams experts from storage through the default expert cache.",
                 FOLDER_TWINPLANE,
                 PackKind.TWINPLANE,

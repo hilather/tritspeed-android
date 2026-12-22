@@ -272,7 +272,7 @@ final class PerfStats {
         final int generatedTokens;
         final double decodeTps;
         final Float peakTempC;
-        /** Active model short label (e.g. "Twinplane", "One-Plane"), or "" when omitted. */
+        /** Active model short label (e.g. "Twinplane (strong)", "Sinkguard (fast)"), or "" when omitted. */
         final String modelName;
 
         ReplyStats(int prefillTokens, int prefillMs, boolean prefillNpu,
