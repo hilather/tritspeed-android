@@ -5,15 +5,9 @@
 #extension GL_EXT_shader_16bit_storage : require
 #include "../common.glsl"
 
-// P1 (near-exact, M=64/256): M-reusing VK_KHR_cooperative_matrix f16x16->f16 for 5-bit P953 body!
+// P1 (near-exact, M=64/256): Zero-spill M-reusing VK_KHR_cooperative_matrix f16x16->f16 for 5-bit P953 body!
 // - Direct StorageBuffer coopMatLoad(mA, XH, ...) -> ZERO shA copy, ZERO shA barriers!
-// - Decodes each 5-bit weight tile ONCE into RowMajor shB and reuses register-resident mB across
-//   ALL M_TILES (up to 4 x 64 = 256 tokens per WG)!
-// - Variants:
-//     * -DN_TILE=32 -DM_TILES=1 (M=64 wide shapes):  K_STEP=64  (2 chunks/row), 16.1 KB SLM
-//     * -DN_TILE=16 -DM_TILES=1 (M=64 N<=512):       K_STEP=128 (4 chunks/row, all 64 lanes active!), 10.1 KB SLM
-//     * -DN_TILE=16 -DM_TILES=4 (M=256 all shapes):  K_STEP=128 (4x weight reuse, all 64 lanes active!), 22.1 KB SLM
-// Dispatch: ((N + N_TILE - 1) / N_TILE, (M + 64*M_TILES - 1) / (64*M_TILES), 1) with 64 threads/WG.
+// - Zero-spill fix: loops `mt = 0..M_TILES-1` with ONLY ONE live `mC` accumulator (prevents Adreno spill/hang!).
 #ifndef N_TILE
 #define N_TILE 32
 #endif
@@ -77,16 +71,6 @@ void unpack6_to_shB(uint w, uint k0, uint rloc) {
     store_f16x2_shB(k0 + 4u, rloc, dec2_5b_f16(p2));
 }
 
-#define ACCUM_SHC_MT(MT, MC_VAR) { \
-    coopMatStore((MC_VAR), shC, 0, uint(N_TILE), gl_CooperativeMatrixLayoutRowMajor); \
-    barrier(); \
-    for (uint i = t; i < 64u * uint(N_TILE); i += 64u) { \
-        uint rl = i % uint(N_TILE); \
-        shAcc[(MT)][i] = fma(float(shC[i]), shWsc[rl], shAcc[(MT)][i]); \
-    } \
-    barrier(); \
-}
-
 void main() {
     uint t = gl_LocalInvocationID.x;
     uint row0 = gl_WorkGroupID.x * uint(N_TILE);
@@ -105,10 +89,10 @@ void main() {
 
 #if N_TILE == 16
     uint rloc = t >> 2u;   // 0..15
-    uint csub = t & 3u;    // 0..3 (4 chunks = 128 weights/row, 100% active!)
+    uint csub = t & 3u;    // 0..3
 #else
     uint rloc = t >> 1u;   // 0..31
-    uint csub = t & 1u;    // 0..1 (2 chunks = 64 weights/row, 100% active!)
+    uint csub = t & 1u;    // 0..1
 #endif
     uint rglob = min(row0 + rloc, pc.n - 1u);
     uint wa_row = (rglob * rb) >> 4u;
@@ -140,53 +124,33 @@ void main() {
             store_f16x2_shB(kb0 + 30u, rloc, dec2_5b_f16((hi10 & 0x0000001Fu) | ((hi10 & 0x000003E0u) << 11u)));
             barrier();
 
-            coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator> mC0 =
-                coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator>(float16_t(0.0));
-#if M_TILES >= 2
-            coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator> mC1 =
-                coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator>(float16_t(0.0));
-#endif
-#if M_TILES >= 4
-            coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator> mC2 =
-                coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator>(float16_t(0.0));
-            coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator> mC3 =
-                coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator>(float16_t(0.0));
-#endif
-
             uint k_base = g * 256u + st * uint(K_STEP);
-            for (uint sub = 0u; sub < uint(N_SUBS); ++sub) {
-                coopmat<float16_t, gl_ScopeSubgroup, 16, N_TILE, gl_MatrixUseB> mB;
-                coopMatLoad(mB, shB, sub * 16u * uint(N_TILE), uint(N_TILE), gl_CooperativeMatrixLayoutRowMajor);
-                uint k_off = k_base + sub * 16u;
-
-                coopmat<float16_t, gl_ScopeSubgroup, 64, 16, gl_MatrixUseA> mA;
-                coopMatLoad(mA, XH, (tok0 + 0u) * pc.k + k_off, pc.k, gl_CooperativeMatrixLayoutRowMajor);
-                mC0 = coopMatMulAdd(mA, mB, mC0);
-#if M_TILES >= 2
-                coopMatLoad(mA, XH, (tok0 + 64u) * pc.k + k_off, pc.k, gl_CooperativeMatrixLayoutRowMajor);
-                mC1 = coopMatMulAdd(mA, mB, mC1);
-#endif
-#if M_TILES >= 4
-                coopMatLoad(mA, XH, (tok0 + 128u) * pc.k + k_off, pc.k, gl_CooperativeMatrixLayoutRowMajor);
-                mC2 = coopMatMulAdd(mA, mB, mC2);
-                coopMatLoad(mA, XH, (tok0 + 192u) * pc.k + k_off, pc.k, gl_CooperativeMatrixLayoutRowMajor);
-                mC3 = coopMatMulAdd(mA, mB, mC3);
-#endif
+            for (uint mt = 0u; mt < uint(M_TILES); ++mt) {
+                uint tm0 = tok0 + mt * 64u;
+                if (tm0 >= pc.m_tok) break;
+                coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator> mC =
+                    coopmat<float16_t, gl_ScopeSubgroup, 64, N_TILE, gl_MatrixUseAccumulator>(float16_t(0.0));
+                for (uint sub = 0u; sub < uint(N_SUBS); ++sub) {
+                    coopmat<float16_t, gl_ScopeSubgroup, 16, N_TILE, gl_MatrixUseB> mB;
+                    coopMatLoad(mB, shB, sub * 16u * uint(N_TILE), uint(N_TILE), gl_CooperativeMatrixLayoutRowMajor);
+                    coopmat<float16_t, gl_ScopeSubgroup, 64, 16, gl_MatrixUseA> mA;
+                    coopMatLoad(mA, XH, tm0 * pc.k + k_base + sub * 16u, pc.k, gl_CooperativeMatrixLayoutRowMajor);
+                    mC = coopMatMulAdd(mA, mB, mC);
+                }
+                coopMatStore(mC, shC, 0, uint(N_TILE), gl_CooperativeMatrixLayoutRowMajor);
+                barrier();
+                for (uint i = t; i < 64u * uint(N_TILE); i += 64u) {
+                    uint rl = i % uint(N_TILE);
+                    shAcc[mt][i] = fma(float(shC[i]), shWsc[rl], shAcc[mt][i]);
+                }
+                barrier();
             }
-
-            ACCUM_SHC_MT(0, mC0)
-#if M_TILES >= 2
-            ACCUM_SHC_MT(1, mC1)
-#endif
-#if M_TILES >= 4
-            ACCUM_SHC_MT(2, mC2)
-            ACCUM_SHC_MT(3, mC3)
-#endif
         }
     }
 
     for (uint mt = 0u; mt < uint(M_TILES); ++mt) {
         uint tm0 = tok0 + mt * 64u;
+        if (tm0 >= pc.m_tok) break;
         for (uint i = t; i < 64u * uint(N_TILE); i += 64u) {
             uint m = i / uint(N_TILE);
             uint rl = i - m * uint(N_TILE);

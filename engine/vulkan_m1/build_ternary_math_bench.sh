@@ -96,25 +96,17 @@ compile_mb_shaders() {
     "$_glslc" --target-env=vulkan1.3 -O -DM_TILE=$m "$_sh/mb_exp_k64_idot.comp" -o "$_out/mb_exp_k64_idot_m$m.spv"
   done
   "$_glslc" --target-env=vulkan1.3 -O -DUSE_SLM_1LANE -DM_TILE=4 "$_sh/mb_exp_pr45_idot.comp" -o "$_out/mb_exp_pr45_slm_m4.spv"
-  "$_glslc" --target-env=vulkan1.3 -O -DUSE_SLM_1LANE -DM_TILE=4 "$_sh/mb_exp_armb_idot.comp" -o "$_out/mb_exp_armb_slm_m4.spv"
-  "$_glslc" --target-env=vulkan1.3 -O -DUSE_SLM_1LANE -DM_TILE=8 "$_sh/mb_exp_armb_idot.comp" -o "$_out/mb_exp_armb_slm_m8.spv"
   "$_glslc" --target-env=vulkan1.3 -O -DM_TILE=4 "$_sh/mb_exp_k64_idot_slm.comp" -o "$_out/mb_exp_k64_slm_m4.spv"
   "$_glslc" --target-env=vulkan1.3 -O -DM_TILE=8 "$_sh/mb_exp_k64_idot_slm.comp" -o "$_out/mb_exp_k64_slm_m8.spv"
 
-  compile_coop_shader "$_glslc" "$_out/mb_exp_armc_down.spv" -DN_TILE=32 -DFUSED_GU=0 -DM_TILES=1 "$_sh/mb_exp_armc_coop_s8.comp"
-  compile_coop_shader "$_glslc" "$_out/mb_exp_armc_down_m4.spv" -DN_TILE=16 -DFUSED_GU=0 -DM_TILES=4 "$_sh/mb_exp_armc_coop_s8.comp"
-  compile_coop_shader "$_glslc" "$_out/mb_exp_armc_gu.spv" -DN_TILE=16 -DFUSED_GU=1 -DM_TILES=1 "$_sh/mb_exp_armc_coop_s8.comp"
-  compile_coop_shader "$_glslc" "$_out/mb_exp_armc_gu_m2.spv" -DN_TILE=16 -DFUSED_GU=1 -DM_TILES=2 "$_sh/mb_exp_armc_coop_s8.comp"
   compile_coop_shader "$_glslc" "$_out/mb_p953_armc.spv" -DN_TILE=32 -DM_TILES=1 "$_sh/mb_p953_armc_coop_s8.comp"
   compile_coop_shader "$_glslc" "$_out/mb_p953_armc_n16.spv" -DN_TILE=16 -DM_TILES=1 "$_sh/mb_p953_armc_coop_s8.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_p953_armc_m2.spv" -DN_TILE=16 -DM_TILES=2 "$_sh/mb_p953_armc_coop_s8.comp"
   compile_coop_shader "$_glslc" "$_out/mb_p953_armc_m4.spv" -DN_TILE=16 -DM_TILES=4 "$_sh/mb_p953_armc_coop_s8.comp"
 
-  compile_coop_shader "$_glslc" "$_out/mb_exp_p1_down.spv" -DN_TILE=32 -DFUSED_GU=0 -DM_TILES=1 "$_sh/mb_exp_p1_coop_f16.comp"
-  compile_coop_shader "$_glslc" "$_out/mb_exp_p1_down_m4.spv" -DN_TILE=16 -DFUSED_GU=0 -DM_TILES=4 "$_sh/mb_exp_p1_coop_f16.comp"
-  compile_coop_shader "$_glslc" "$_out/mb_exp_p1_gu.spv" -DN_TILE=16 -DFUSED_GU=1 -DM_TILES=1 "$_sh/mb_exp_p1_coop_f16.comp"
-  compile_coop_shader "$_glslc" "$_out/mb_exp_p1_gu_m2.spv" -DN_TILE=16 -DFUSED_GU=1 -DM_TILES=2 "$_sh/mb_exp_p1_coop_f16.comp"
   compile_coop_shader "$_glslc" "$_out/mb_p953_p1.spv" -DN_TILE=32 -DM_TILES=1 "$_sh/mb_p953_p1_coop_f16.comp"
   compile_coop_shader "$_glslc" "$_out/mb_p953_p1_n16.spv" -DN_TILE=16 -DM_TILES=1 "$_sh/mb_p953_p1_coop_f16.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_p953_p1_m2.spv" -DN_TILE=16 -DM_TILES=2 "$_sh/mb_p953_p1_coop_f16.comp"
   compile_coop_shader "$_glslc" "$_out/mb_p953_p1_m4.spv" -DN_TILE=16 -DM_TILES=4 "$_sh/mb_p953_p1_coop_f16.comp"
 
   if command -v spirv-val >/dev/null 2>&1; then

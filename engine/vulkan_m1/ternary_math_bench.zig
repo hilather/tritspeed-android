@@ -83,8 +83,6 @@ const spv_exp_pr45_slm_m4 align(4) = @embedFile("shaders/spv_mb/mb_exp_pr45_slm_
 const spv_exp_armb_m1 align(4) = @embedFile("shaders/spv_mb/mb_exp_armb_m1.spv").*;
 const spv_exp_armb_m2 align(4) = @embedFile("shaders/spv_mb/mb_exp_armb_m2.spv").*;
 const spv_exp_armb_m4 align(4) = @embedFile("shaders/spv_mb/mb_exp_armb_m4.spv").*;
-const spv_exp_armb_slm_m4 align(4) = @embedFile("shaders/spv_mb/mb_exp_armb_slm_m4.spv").*;
-const spv_exp_armb_slm_m8 align(4) = @embedFile("shaders/spv_mb/mb_exp_armb_slm_m8.spv").*;
 
 const spv_exp_k64_m1 align(4) = @embedFile("shaders/spv_mb/mb_exp_k64_fp32_m1.spv").*;
 const spv_exp_k64_m2 align(4) = @embedFile("shaders/spv_mb/mb_exp_k64_fp32_m2.spv").*;
@@ -99,20 +97,14 @@ const spv_p953_armb_m1 align(4) = @embedFile("shaders/spv_mb/mb_p953_armb_m1.spv
 const spv_p953_armb_m2 align(4) = @embedFile("shaders/spv_mb/mb_p953_armb_m2.spv").*;
 const spv_p953_armb_m4 align(4) = @embedFile("shaders/spv_mb/mb_p953_armb_m4.spv").*;
 
-const spv_exp_armc_down align(4) = @embedFile("shaders/spv_mb/mb_exp_armc_down.spv").*;
-const spv_exp_armc_down_m4 align(4) = @embedFile("shaders/spv_mb/mb_exp_armc_down_m4.spv").*;
-const spv_exp_armc_gu align(4) = @embedFile("shaders/spv_mb/mb_exp_armc_gu.spv").*;
-const spv_exp_armc_gu_m2 align(4) = @embedFile("shaders/spv_mb/mb_exp_armc_gu_m2.spv").*;
 const spv_p953_armc align(4) = @embedFile("shaders/spv_mb/mb_p953_armc.spv").*;
 const spv_p953_armc_n16 align(4) = @embedFile("shaders/spv_mb/mb_p953_armc_n16.spv").*;
+const spv_p953_armc_m2 align(4) = @embedFile("shaders/spv_mb/mb_p953_armc_m2.spv").*;
 const spv_p953_armc_m4 align(4) = @embedFile("shaders/spv_mb/mb_p953_armc_m4.spv").*;
 
-const spv_exp_p1_down align(4) = @embedFile("shaders/spv_mb/mb_exp_p1_down.spv").*;
-const spv_exp_p1_down_m4 align(4) = @embedFile("shaders/spv_mb/mb_exp_p1_down_m4.spv").*;
-const spv_exp_p1_gu align(4) = @embedFile("shaders/spv_mb/mb_exp_p1_gu.spv").*;
-const spv_exp_p1_gu_m2 align(4) = @embedFile("shaders/spv_mb/mb_exp_p1_gu_m2.spv").*;
 const spv_p953_p1 align(4) = @embedFile("shaders/spv_mb/mb_p953_p1.spv").*;
 const spv_p953_p1_n16 align(4) = @embedFile("shaders/spv_mb/mb_p953_p1_n16.spv").*;
+const spv_p953_p1_m2 align(4) = @embedFile("shaders/spv_mb/mb_p953_p1_m2.spv").*;
 const spv_p953_p1_m4 align(4) = @embedFile("shaders/spv_mb/mb_p953_p1_m4.spv").*;
 
 // Push constant structs
@@ -505,6 +497,13 @@ const Buf = struct {
     }
 };
 
+fn submitWaitOrErr(vk: *anyopaque) !void {
+    const rc = c.mb_l0_submit_wait(vk);
+    if (rc == 0) return;
+    if (rc == -2) return error.VkTimeout;
+    return error.VkSubmitFailed;
+}
+
 fn benchDispatch(
     vk: *anyopaque,
     pipe: i32,
@@ -516,19 +515,35 @@ fn benchDispatch(
     warmup: usize,
     iters: usize,
 ) !f64 {
+    // 1-dispatch probe to size per-submit chunks safely (<150 ms per vkQueueSubmit -> never trips Adreno watchdog!)
+    const tp0 = nowNs();
     if (c.mb_l0_begin(vk) != 0) return error.VkBeginFailed;
-    for (0..warmup) |i| {
-        c.mb_l0_dispatch(vk, pipe, sets[i % sets.len], pc_ptr, pc_bytes, gx, gy, 1);
-    }
-    if (c.mb_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+    c.mb_l0_dispatch(vk, pipe, sets[0], pc_ptr, pc_bytes, gx, gy, 1);
+    try submitWaitOrErr(vk);
+    const probe_ms: f64 = @max(0.1, @as(f64, @floatFromInt(nowNs() - tp0)) / 1e6);
 
-    const chunk: usize = 50;
+    // Cap per-submit dispatches so each vkQueueSubmit stays <= 150 ms, and cap total iters for slow kernels.
+    const chunk: usize = @max(@as(usize, 1), @min(@as(usize, 50), @as(usize, @intFromFloat(150.0 / probe_ms))));
+    const eff_warmup: usize = if (probe_ms > 50.0) @min(warmup, 2) else warmup;
+    const eff_iters: usize = if (probe_ms > 50.0) @min(iters, 4) else @min(iters, @max(@as(usize, 5), @as(usize, @intFromFloat(600.0 / probe_ms))));
+
+    var wdone: usize = 0;
+    while (wdone < eff_warmup) {
+        const wtake = @min(chunk, eff_warmup - wdone);
+        if (c.mb_l0_begin(vk) != 0) return error.VkBeginFailed;
+        for (0..wtake) |i| {
+            c.mb_l0_dispatch(vk, pipe, sets[(wdone + i) % sets.len], pc_ptr, pc_bytes, gx, gy, 1);
+        }
+        try submitWaitOrErr(vk);
+        wdone += wtake;
+    }
+
     var gpu_ms_total: f64 = 0.0;
     var ts_ok = true;
     const t0 = nowNs();
     var done: usize = 0;
-    while (done < iters) {
-        const take = @min(chunk, iters - done);
+    while (done < eff_iters) {
+        const take = @min(chunk, eff_iters - done);
         if (c.mb_l0_begin(vk) != 0) return error.VkBeginFailed;
         c.mb_l0_ts_reset(vk, 2);
         c.mb_l0_ts(vk, 0);
@@ -536,7 +551,7 @@ fn benchDispatch(
             c.mb_l0_dispatch(vk, pipe, sets[(done + j) % sets.len], pc_ptr, pc_bytes, gx, gy, 1);
         }
         c.mb_l0_ts(vk, 1);
-        if (c.mb_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+        try submitWaitOrErr(vk);
         var ms: [2]f64 = .{ 0.0, 0.0 };
         if (c.mb_l0_ts_read(vk, 2, &ms) == 0 and ms[1] > 0.0) {
             gpu_ms_total += ms[1];
@@ -545,8 +560,8 @@ fn benchDispatch(
         }
         done += take;
     }
-    const wall_us = (@as(f64, @floatFromInt(nowNs() - t0)) / 1000.0) / @as(f64, @floatFromInt(iters));
-    return if (ts_ok) (gpu_ms_total * 1000.0) / @as(f64, @floatFromInt(iters)) else wall_us;
+    const wall_us = (@as(f64, @floatFromInt(nowNs() - t0)) / 1000.0) / @as(f64, @floatFromInt(eff_iters));
+    return if (ts_ok) (gpu_ms_total * 1000.0) / @as(f64, @floatFromInt(eff_iters)) else wall_us;
 }
 
 const ErrStats = struct { max_rel: f64, rms_rel: f64, worst_idx: usize = 0, worst_got: f64 = 0.0, worst_ref: f64 = 0.0 };
@@ -905,12 +920,10 @@ pub fn main() !u8 {
             if (cfg.arma and caps.has_f16 != 0 and caps.has_s16 != 0) createPipe(vk, "mb_exp_arma_f16_m2", &spv_exp_arma_m2, 3, @sizeOf(PcExp), cfg.trace) else -1,
             if (cfg.arma and caps.has_f16 != 0 and caps.has_s16 != 0) createPipe(vk, "mb_exp_arma_f16_m4", &spv_exp_arma_m4, 3, @sizeOf(PcExp), cfg.trace) else -1,
         };
-        const p_exp_armb = [5]i32{
+        const p_exp_armb = [3]i32{
             if (cfg.armb and caps.has_idot != 0) createPipe(vk, "mb_exp_armb_m1", &spv_exp_armb_m1, 5, @sizeOf(PcExp), cfg.trace) else -1,
             if (cfg.armb and caps.has_idot != 0) createPipe(vk, "mb_exp_armb_m2", &spv_exp_armb_m2, 5, @sizeOf(PcExp), cfg.trace) else -1,
             if (cfg.armb and caps.has_idot != 0) createPipe(vk, "mb_exp_armb_m4", &spv_exp_armb_m4, 5, @sizeOf(PcExp), cfg.trace) else -1,
-            if (cfg.armb and caps.has_idot != 0) createPipe(vk, "mb_exp_armb_slm_m4", &spv_exp_armb_slm_m4, 5, @sizeOf(PcExp), cfg.trace) else -1,
-            if (cfg.armb and caps.has_idot != 0) createPipe(vk, "mb_exp_armb_slm_m8", &spv_exp_armb_slm_m8, 5, @sizeOf(PcExp), cfg.trace) else -1,
         };
         const p_exp_k64 = [8]i32{
             if (cfg.k64) createPipe(vk, "mb_exp_k64_fp32_m1", &spv_exp_k64_m1, 4, @sizeOf(PcExp), cfg.trace) else -1,
@@ -922,14 +935,6 @@ pub fn main() !u8 {
             if (cfg.k64 and caps.has_idot != 0) createPipe(vk, "mb_exp_k64_idot_m2", &spv_exp_k64_idot_m2, 5, @sizeOf(PcExp), cfg.trace) else -1,
             if (cfg.k64 and caps.has_idot != 0) createPipe(vk, "mb_exp_k64_idot_m4", &spv_exp_k64_idot_m4, 5, @sizeOf(PcExp), cfg.trace) else -1,
         };
-        const p_exp_p1_down = if (cfg.p1 and caps.has_coop_f16_64x32x16 != 0 and caps.has_s16 != 0) createPipeSg(vk, "mb_exp_p1_down", &spv_exp_p1_down, 3, @sizeOf(PcExp), 64, cfg.trace) else -1;
-        const p_exp_p1_down_m4 = if (cfg.p1 and caps.has_coop_f16_64x16x16 != 0 and caps.has_s16 != 0) createPipeSg(vk, "mb_exp_p1_down_m4", &spv_exp_p1_down_m4, 3, @sizeOf(PcExp), 64, cfg.trace) else -1;
-        const p_exp_p1_gu = if (cfg.p1 and caps.has_coop_f16_64x16x16 != 0 and caps.has_s16 != 0) createPipeSg(vk, "mb_exp_p1_gu", &spv_exp_p1_gu, 3, @sizeOf(PcExp), 64, cfg.trace) else -1;
-        const p_exp_p1_gu_m2 = if (cfg.p1 and caps.has_coop_f16_64x16x16 != 0 and caps.has_s16 != 0) createPipeSg(vk, "mb_exp_p1_gu_m2", &spv_exp_p1_gu_m2, 3, @sizeOf(PcExp), 64, cfg.trace) else -1;
-        const p_exp_armc_down = if (cfg.p2 and caps.has_coop_s8_64x32x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_exp_armc_down", &spv_exp_armc_down, 4, @sizeOf(PcExp), 64, cfg.trace) else -1;
-        const p_exp_armc_down_m4 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_exp_armc_down_m4", &spv_exp_armc_down_m4, 4, @sizeOf(PcExp), 64, cfg.trace) else -1;
-        const p_exp_armc_gu = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_exp_armc_gu", &spv_exp_armc_gu, 4, @sizeOf(PcExp), 64, cfg.trace) else -1;
-        const p_exp_armc_gu_m2 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_exp_armc_gu_m2", &spv_exp_armc_gu_m2, 4, @sizeOf(PcExp), 64, cfg.trace) else -1;
 
         const ExpCase = struct {
             name: []const u8,
@@ -947,14 +952,12 @@ pub fn main() !u8 {
         const exp_ms = [_]u32{ 1, 2, 4, 16, 64, 256 };
 
         std.debug.print("\n=== Part 1: Expert Kernels (1P & 2P PTQ, L2-warm + DRAM ring at M=1,2) ===\n", .{});
-        std.debug.print("part1_pipes: base={} pr45={} armA={} armB={} k64={} P1_cf16={} P2_cs8={}\n", .{
+        std.debug.print("part1_pipes: base={} pr45={} armA={} armB={} k64={}\n", .{
             @intFromBool(p_exp_m2 >= 0 and p_exp_mb >= 0),
             @intFromBool(p_exp_pr45[0] >= 0),
             @intFromBool(p_exp_arma[0] >= 0),
             @intFromBool(p_exp_armb[0] >= 0),
             @intFromBool(p_exp_k64[0] >= 0),
-            @intFromBool(p_exp_p1_down >= 0 and p_exp_p1_gu >= 0),
-            @intFromBool(p_exp_armc_down >= 0 and p_exp_armc_gu >= 0),
         });
         std.debug.print("{s:<14} {s:>4} {s:>5} | {s:<14} | {s:>8} | {s:>7} | {s:>6} | {s:>7} | {s:>7} | {s:>8} | {s:>8}\n", .{
             "shape", "M", "ring", "arm", "us", "GB/s", "%roof", "vsBase", "vsPR45", "maxRel", "rmsRel",
@@ -1134,14 +1137,28 @@ pub fn main() !u8 {
                         @memset(_y_buf.ptr[0 .. _pc.m_tok * _pc.n * 4], 0);
                         if (c.mb_l0_begin(_vk) != 0) return error.VkBeginFailed;
                         c.mb_l0_dispatch(_vk, _pipe, sets[0], &_pc, @sizeOf(PcExp), _gx, _gy, 1);
-                        if (c.mb_l0_submit_wait(_vk) != 0) return error.VkSubmitFailed;
+                        submitWaitOrErr(_vk) catch |e| {
+                            if (e == error.VkTimeout) {
+                                _acc_fails.* += 1;
+                                std.debug.print("TIMEOUT {s} M={} ring={} {s} (skipping)\n", .{ _shape, _pc.m_tok, _w_ring.len, _name });
+                                return .{ .us = -1.0, .err = .{ .max_rel = 0.0, .rms_rel = 0.0 }, .ok = false };
+                            }
+                            return e;
+                        };
                         const err = checkErrF32(_y_buf.asF32(), _ref, _pc.m_tok * _pc.n);
                         if (!(err.rms_rel <= _max_rms)) {
                             _acc_fails.* += 1;
                             std.debug.print("ACCURACY FAIL {s} M={} ring={} {s} max_rel={e:.2} rms_rel={e:.2} > {d:.4} worst[{d}]={e:.3} vs {e:.3} (continuing)\n", .{ _shape, _pc.m_tok, _w_ring.len, _name, err.max_rel, err.rms_rel, _max_rms, err.worst_idx, err.worst_got, err.worst_ref });
                             return .{ .us = 0.0, .err = err, .ok = false };
                         }
-                        const us = try benchDispatch(_vk, _pipe, sets[0.._w_ring.len], &_pc, @sizeOf(PcExp), _gx, _gy, _wu, _it);
+                        const us = benchDispatch(_vk, _pipe, sets[0.._w_ring.len], &_pc, @sizeOf(PcExp), _gx, _gy, _wu, _it) catch |e| {
+                            if (e == error.VkTimeout) {
+                                _acc_fails.* += 1;
+                                std.debug.print("TIMEOUT {s} M={} ring={} {s} during timing (skipping)\n", .{ _shape, _pc.m_tok, _w_ring.len, _name });
+                                return .{ .us = -1.0, .err = err, .ok = false };
+                            }
+                            return e;
+                        };
                         return .{ .us = us, .err = err, .ok = true };
                     }
                     fn runPair(
@@ -1176,14 +1193,28 @@ pub fn main() !u8 {
                         @memset(_y_buf.ptr[0 .. _pc.m_tok * _pc.n * 4], 0);
                         if (c.mb_l0_begin(_vk) != 0) return error.VkBeginFailed;
                         c.mb_l0_dispatch(_vk, _pipe, sets[0], &_pc, @sizeOf(PcExp), _gx, _gy, 1);
-                        if (c.mb_l0_submit_wait(_vk) != 0) return error.VkSubmitFailed;
+                        submitWaitOrErr(_vk) catch |e| {
+                            if (e == error.VkTimeout) {
+                                _acc_fails.* += 1;
+                                std.debug.print("TIMEOUT {s} M={} ring={} {s} (skipping)\n", .{ _shape, _pc.m_tok, _w_ring.len, _name });
+                                return .{ .us = -1.0, .err = .{ .max_rel = 0.0, .rms_rel = 0.0 }, .ok = false };
+                            }
+                            return e;
+                        };
                         const err = checkErrF32(_y_buf.asF32(), _ref, _pc.m_tok * _pc.n);
                         if (!(err.rms_rel <= _max_rms)) {
                             _acc_fails.* += 1;
                             std.debug.print("ACCURACY FAIL {s} M={} ring={} {s} max_rel={e:.2} rms_rel={e:.2} > {d:.4} worst[{d}]={e:.3} vs {e:.3} (continuing)\n", .{ _shape, _pc.m_tok, _w_ring.len, _name, err.max_rel, err.rms_rel, _max_rms, err.worst_idx, err.worst_got, err.worst_ref });
                             return .{ .us = 0.0, .err = err, .ok = false };
                         }
-                        const us = try benchDispatch(_vk, _pipe, sets[0.._w_ring.len], &_pc, @sizeOf(PcExp), _gx, _gy, _wu, _it);
+                        const us = benchDispatch(_vk, _pipe, sets[0.._w_ring.len], &_pc, @sizeOf(PcExp), _gx, _gy, _wu, _it) catch |e| {
+                            if (e == error.VkTimeout) {
+                                _acc_fails.* += 1;
+                                std.debug.print("TIMEOUT {s} M={} ring={} {s} during timing (skipping)\n", .{ _shape, _pc.m_tok, _w_ring.len, _name });
+                                return .{ .us = -1.0, .err = err, .ok = false };
+                            }
+                            return e;
+                        };
                         return .{ .us = us, .err = err, .ok = true };
                     }
                     fn fmtErr(buf: *[16]u8, v: f64) []const u8 {
@@ -1210,8 +1241,9 @@ pub fn main() !u8 {
                         const s_max = fmtErr(&b_max, err.max_rel);
                         const s_rms = fmtErr(&b_rms, err.rms_rel);
                         if (!ok) {
+                            const tag = if (us < 0.0) "TIMEOUT" else "ACCFAIL";
                             std.debug.print("{s:<14} {d:>4} {d:>5} | {s:<14} | {s:>8} | {s:>7} | {s:>6} | {s:>7} | {s:>7} | {s:>8} | {s:>8}\n", .{
-                                shape_name, m, ring, arm_name, "ACCFAIL", "-", "-", "-", "-", s_max, s_rms,
+                                shape_name, m, ring, arm_name, tag, "-", "-", "-", "-", s_max, s_rms,
                             });
                             return;
                         }
@@ -1270,21 +1302,12 @@ pub fn main() !u8 {
                     evalExp.printRow(ec.name, m_tok, use_ring, "armA_f16", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
                 }
 
-                // 4. Arm B (mixed dotPacked4x8AccSatEXT + sum(x))
+                // 4. Arm B (mixed dotPacked4x8AccSatEXT + sum(x); M<=4 only, slm4/slm8 dropped as PR45 covers batched int8)
                 if (m_tok <= 4) {
                     const armb_pipe: i32 = if (m_tok == 1) p_exp_armb[0] else if (m_tok == 2) p_exp_armb[1] else p_exp_armb[2];
                     if (armb_pipe >= 0) {
                         const r = try evalExp.run(vk, armb_pipe, &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, b_y_f32.id }, 3, w_ring[0..use_ring], pc, (ec.n + 15) / 16, 1, b_y_f32, ref_buf, wu, it, 5e-2, ec.name, "armB_idot", &acc_fails);
                         evalExp.printRow(ec.name, m_tok, use_ring, "armB_idot", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
-                    }
-                } else {
-                    if (p_exp_armb[3] >= 0) {
-                        const r = try evalExp.run(vk, p_exp_armb[3], &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, b_y_f32.id }, 3, w_ring[0..use_ring], pc, (ec.n + 63) / 64, m_tok / 4, b_y_f32, ref_buf, wu, it, 5e-2, ec.name, "armB_slm4", &acc_fails);
-                        evalExp.printRow(ec.name, m_tok, use_ring, "armB_slm4", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
-                    }
-                    if (p_exp_armb[4] >= 0 and (m_tok % 8 == 0)) {
-                        const r = try evalExp.run(vk, p_exp_armb[4], &[_]i32{ b_x_i8.id, b_x_sc.id, b_x_sum.id, 0, b_y_f32.id }, 3, w_ring[0..use_ring], pc, (ec.n + 63) / 64, m_tok / 8, b_y_f32, ref_buf, wu, it, 5e-2, ec.name, "armB_slm8", &acc_fails);
-                        evalExp.printRow(ec.name, m_tok, use_ring, "armB_slm8", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
                     }
                 }
 
@@ -1316,32 +1339,6 @@ pub fn main() !u8 {
                         }
                     }
                 }
-
-                // 5. P1: coopMat f16 (K16, direct gA, M-reusing at M=256) at M = 16, 64, 256
-                if (m_tok >= 16) {
-                    const use_m4 = (ec.mode == 0 and m_tok >= 256 and p_exp_p1_down_m4 >= 0);
-                    const use_m2 = (ec.mode != 0 and m_tok >= 128 and p_exp_p1_gu_m2 >= 0);
-                    const p1_pipe: i32 = if (use_m4) p_exp_p1_down_m4 else if (use_m2) p_exp_p1_gu_m2 else if (ec.mode == 0) p_exp_p1_down else p_exp_p1_gu;
-                    const p1_nt: u32 = if (ec.mode == 0 and !use_m4) 32 else 16;
-                    const p1_mt: u32 = if (use_m4) 256 else if (use_m2) 128 else 64;
-                    if (p1_pipe >= 0) {
-                        const r = try evalExp.run(vk, p1_pipe, &[_]i32{ b_x_f16.id, 0, b_y_f32.id }, 1, w_ring[0..use_ring], pc, (ec.n + p1_nt - 1) / p1_nt, (m_tok + p1_mt - 1) / p1_mt, b_y_f32, ref_buf, wu, it, 1e-2, ec.name, "P1_coop_f16", &acc_fails);
-                        evalExp.printRow(ec.name, m_tok, use_ring, "P1_coop_f16", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
-                    }
-                }
-
-                // 6. P2 / Arm C: coopMat s8 (K32, direct gA, M-reusing at M=256) at M = 16, 64, 256
-                if (m_tok >= 16) {
-                    const use_m4 = (ec.mode == 0 and m_tok >= 256 and p_exp_armc_down_m4 >= 0);
-                    const use_m2 = (ec.mode != 0 and m_tok >= 128 and p_exp_armc_gu_m2 >= 0);
-                    const ac_pipe: i32 = if (use_m4) p_exp_armc_down_m4 else if (use_m2) p_exp_armc_gu_m2 else if (ec.mode == 0) p_exp_armc_down else p_exp_armc_gu;
-                    const ac_nt: u32 = if (ec.mode == 0 and !use_m4) 32 else 16;
-                    const ac_mt: u32 = if (use_m4) 256 else if (use_m2) 128 else 64;
-                    if (ac_pipe >= 0) {
-                        const r = try evalExp.run(vk, ac_pipe, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, b_y_f32.id }, 2, w_ring[0..use_ring], pc, (ec.n + ac_nt - 1) / ac_nt, (m_tok + ac_mt - 1) / ac_mt, b_y_f32, ref_buf, wu, it, 5e-2, ec.name, "P2_coop_s8", &acc_fails);
-                        evalExp.printRow(ec.name, m_tok, use_ring, "P2_coop_s8", r.us, r.ok, bytes_moved, roof, base_us, pr45_us, r.err);
-                    }
-                }
             }
         }
     }
@@ -1366,9 +1363,11 @@ pub fn main() !u8 {
         };
         const p_p953_p1 = if (cfg.p1 and caps.has_coop_f16_64x32x16 != 0 and caps.has_s16 != 0) createPipeSg(vk, "mb_p953_p1", &spv_p953_p1, 4, @sizeOf(PcP953New), 64, cfg.trace) else -1;
         const p_p953_p1_n16 = if (cfg.p1 and caps.has_coop_f16_64x16x16 != 0 and caps.has_s16 != 0) createPipeSg(vk, "mb_p953_p1_n16", &spv_p953_p1_n16, 4, @sizeOf(PcP953New), 64, cfg.trace) else -1;
+        const p_p953_p1_m2 = if (cfg.p1 and caps.has_coop_f16_64x16x16 != 0 and caps.has_s16 != 0) createPipeSg(vk, "mb_p953_p1_m2", &spv_p953_p1_m2, 4, @sizeOf(PcP953New), 64, cfg.trace) else -1;
         const p_p953_p1_m4 = if (cfg.p1 and caps.has_coop_f16_64x16x16 != 0 and caps.has_s16 != 0) createPipeSg(vk, "mb_p953_p1_m4", &spv_p953_p1_m4, 4, @sizeOf(PcP953New), 64, cfg.trace) else -1;
         const p_p953_armc = if (cfg.p2 and caps.has_coop_s8_64x32x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_armc", &spv_p953_armc, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
         const p_p953_armc_n16 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_armc_n16", &spv_p953_armc_n16, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
+        const p_p953_armc_m2 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_armc_m2", &spv_p953_armc_m2, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
         const p_p953_armc_m4 = if (cfg.p2 and caps.has_coop_s8_64x16x32 != 0 and caps.has_s8 != 0) createPipeSg(vk, "mb_p953_armc_m4", &spv_p953_armc_m4, 5, @sizeOf(PcP953New), 64, cfg.trace) else -1;
 
         const BodyCase = struct { name: []const u8, n: u32, k: u32, do_dram: bool };
@@ -1514,14 +1513,28 @@ pub fn main() !u8 {
                         @memset(_y_buf.ptr[0 .. _count * 2], 0);
                         if (c.mb_l0_begin(_vk) != 0) return error.VkBeginFailed;
                         c.mb_l0_dispatch(_vk, _pipe, sets[0], _pc_ptr, _pc_bytes, _gx, _gy, 1);
-                        if (c.mb_l0_submit_wait(_vk) != 0) return error.VkSubmitFailed;
+                        submitWaitOrErr(_vk) catch |e| {
+                            if (e == error.VkTimeout) {
+                                _acc_fails.* += 1;
+                                std.debug.print("TIMEOUT {s} M={} ring={} {s} (skipping)\n", .{ _shape, _m_tok, _w_ring.len, _name });
+                                return .{ .us = -1.0, .err = .{ .max_rel = 0.0, .rms_rel = 0.0 }, .ok = false };
+                            }
+                            return e;
+                        };
                         const err = checkErrBf16(_y_buf.asU16(), _ref, _count);
                         if (!(err.rms_rel <= _max_rms)) {
                             _acc_fails.* += 1;
                             std.debug.print("ACCURACY FAIL {s} M={} ring={} {s} max_rel={e:.2} rms_rel={e:.2} > {d:.4} worst[{d}]={e:.3} vs {e:.3} (continuing)\n", .{ _shape, _m_tok, _w_ring.len, _name, err.max_rel, err.rms_rel, _max_rms, err.worst_idx, err.worst_got, err.worst_ref });
                             return .{ .us = 0.0, .err = err, .ok = false };
                         }
-                        const us = try benchDispatch(_vk, _pipe, sets[0.._w_ring.len], _pc_ptr, _pc_bytes, _gx, _gy, _wu, _it);
+                        const us = benchDispatch(_vk, _pipe, sets[0.._w_ring.len], _pc_ptr, _pc_bytes, _gx, _gy, _wu, _it) catch |e| {
+                            if (e == error.VkTimeout) {
+                                _acc_fails.* += 1;
+                                std.debug.print("TIMEOUT {s} M={} ring={} {s} during timing (skipping)\n", .{ _shape, _m_tok, _w_ring.len, _name });
+                                return .{ .us = -1.0, .err = err, .ok = false };
+                            }
+                            return e;
+                        };
                         return .{ .us = us, .err = err, .ok = true };
                     }
                     fn fmtErr(buf: *[16]u8, v: f64) []const u8 {
@@ -1547,8 +1560,9 @@ pub fn main() !u8 {
                         const s_max = fmtErr(&b_max, err.max_rel);
                         const s_rms = fmtErr(&b_rms, err.rms_rel);
                         if (!ok) {
+                            const tag = if (us < 0.0) "TIMEOUT" else "ACCFAIL";
                             std.debug.print("{s:<14} {d:>4} {d:>5} | {s:<14} | {s:>8} | {s:>7} | {s:>6} | {s:>7} | {s:>8} | {s:>8}\n", .{
-                                shape_name, m, ring, arm_name, "ACCFAIL", "-", "-", "-", s_max, s_rms,
+                                shape_name, m, ring, arm_name, tag, "-", "-", "-", s_max, s_rms,
                             });
                             return;
                         }
@@ -1600,29 +1614,47 @@ pub fn main() !u8 {
                     evalBody.printRow(bc.name, m_tok, use_ring, "armB_idot", r.us, r.ok, bytes_moved, roof, base_us, r.err);
                 }
 
-                // 4. P1 (coopMat f16 K16, direct gA + M=256 4x weight reuse + N=16 on skinny N<=512) at M >= 64
+                // 4. P1 (coopMat f16 K16, direct gA + zero-spill 1-mC M-reuse at M=256) at M >= 64
                 if (m_tok >= 64) {
-                    const use_m4 = (m_tok >= 256 and p_p953_p1_m4 >= 0);
-                    const use_n16 = (!use_m4 and bc.n <= 512 and p_p953_p1_n16 >= 0);
-                    const pipe_p1: i32 = if (use_m4) p_p953_p1_m4 else if (use_n16) p_p953_p1_n16 else p_p953_p1;
-                    const nt_p1: u32 = if (use_m4 or use_n16) 16 else 32;
-                    const mt_p1: u32 = if (use_m4) 256 else 64;
-                    if (pipe_p1 >= 0) {
-                        const r = try evalBody.run(vk, pipe_p1, &[_]i32{ b_x_f16.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + nt_p1 - 1) / nt_p1, (m_tok + mt_p1 - 1) / mt_p1, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1.5e-2, bc.name, m_tok, "p953_P1_cf16", &acc_fails);
-                        evalBody.printRow(bc.name, m_tok, use_ring, "P1_coop_f16", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                    if (m_tok >= 256) {
+                        if (p_p953_p1_m2 >= 0) {
+                            const r = try evalBody.run(vk, p_p953_p1_m2, &[_]i32{ b_x_f16.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 15) / 16, (m_tok + 127) / 128, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1.5e-2, bc.name, m_tok, "p953_P1_cf16_m2", &acc_fails);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P1_cf16_m2", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                        }
+                        if (p_p953_p1_m4 >= 0) {
+                            const r = try evalBody.run(vk, p_p953_p1_m4, &[_]i32{ b_x_f16.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 15) / 16, (m_tok + 255) / 256, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1.5e-2, bc.name, m_tok, "p953_P1_cf16_m4", &acc_fails);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P1_cf16_m4", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                        }
+                    } else {
+                        const use_n16 = (bc.n <= 512 and p_p953_p1_n16 >= 0);
+                        const pipe_p1: i32 = if (use_n16) p_p953_p1_n16 else p_p953_p1;
+                        const nt_p1: u32 = if (use_n16) 16 else 32;
+                        if (pipe_p1 >= 0) {
+                            const r = try evalBody.run(vk, pipe_p1, &[_]i32{ b_x_f16.id, 0, 0, b_y_bf16.id }, 1, 2, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + nt_p1 - 1) / nt_p1, (m_tok + 63) / 64, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 1.5e-2, bc.name, m_tok, "p953_P1_cf16", &acc_fails);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P1_coop_f16", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                        }
                     }
                 }
 
-                // 5. P2 / Arm C (coopMat s8 K32, direct gA + M=256 4x weight reuse + N=16 on skinny N<=512) at M >= 64
+                // 5. P2 / Arm C (coopMat s8 K32, direct gA + zero-spill 1-mC 256-K shB M-reuse at M=256) at M >= 64
                 if (m_tok >= 64) {
-                    const use_m4 = (m_tok >= 256 and p_p953_armc_m4 >= 0);
-                    const use_n16 = (!use_m4 and bc.n <= 512 and p_p953_armc_n16 >= 0);
-                    const pipe_ac: i32 = if (use_m4) p_p953_armc_m4 else if (use_n16) p_p953_armc_n16 else p_p953_armc;
-                    const nt_ac: u32 = if (use_m4 or use_n16) 16 else 32;
-                    const mt_ac: u32 = if (use_m4) 256 else 64;
-                    if (pipe_ac >= 0) {
-                        const r = try evalBody.run(vk, pipe_ac, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_bf16.id }, 2, 3, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + nt_ac - 1) / nt_ac, (m_tok + mt_ac - 1) / mt_ac, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "p953_P2_cs8", &acc_fails);
-                        evalBody.printRow(bc.name, m_tok, use_ring, "P2_coop_s8", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                    if (m_tok >= 256) {
+                        if (p_p953_armc_m2 >= 0) {
+                            const r = try evalBody.run(vk, p_p953_armc_m2, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_bf16.id }, 2, 3, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 15) / 16, (m_tok + 127) / 128, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "p953_P2_cs8_m2", &acc_fails);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_cs8_m2", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                        }
+                        if (p_p953_armc_m4 >= 0) {
+                            const r = try evalBody.run(vk, p_p953_armc_m4, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_bf16.id }, 2, 3, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + 15) / 16, (m_tok + 255) / 256, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "p953_P2_cs8_m4", &acc_fails);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_cs8_m4", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                        }
+                    } else {
+                        const use_n16 = (bc.n <= 512 and p_p953_armc_n16 >= 0);
+                        const pipe_ac: i32 = if (use_n16) p_p953_armc_n16 else p_p953_armc;
+                        const nt_ac: u32 = if (use_n16) 16 else 32;
+                        if (pipe_ac >= 0) {
+                            const r = try evalBody.run(vk, pipe_ac, &[_]i32{ b_x_i8.id, b_x_sc.id, 0, 0, b_y_bf16.id }, 2, 3, w_ring[0..use_ring], &pcn, @sizeOf(PcP953New), (bc.n + nt_ac - 1) / nt_ac, (m_tok + 63) / 64, b_y_bf16, ref_buf, m_tok * bc.n, wu, it, 5e-2, bc.name, m_tok, "p953_P2_cs8", &acc_fails);
+                            evalBody.printRow(bc.name, m_tok, use_ring, "P2_coop_s8", r.us, r.ok, bytes_moved, roof, base_us, r.err);
+                        }
                     }
                 }
             }

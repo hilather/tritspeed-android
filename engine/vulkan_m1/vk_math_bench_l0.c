@@ -717,7 +717,22 @@ int mb_l0_submit_wait(void *opaque) {
         .pCommandBuffers = &c->cmd,
     };
     if (vkQueueSubmit(c->queue, 1, &si, c->fence) != VK_SUCCESS) return -1;
-    return vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS ? 0 : -1;
+    uint64_t timeout_ms = 5000;
+    const char *env_to = getenv("MB_TIMEOUT_MS");
+    if (env_to && env_to[0]) {
+        unsigned long long v = strtoull(env_to, NULL, 10);
+        if (v >= 100) timeout_ms = (uint64_t)v;
+    }
+    VkResult wr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, timeout_ms * 1000000ULL);
+    if (wr == VK_SUCCESS) return 0;
+    if (wr == VK_TIMEOUT) {
+        fprintf(stderr, "[MB_L0] TIMEOUT: GPU fence did not complete within %llu ms\n", (unsigned long long)timeout_ms);
+        fflush(stderr);
+        return -2;
+    }
+    fprintf(stderr, "[MB_L0] vkWaitForFences failed: %d\n", (int)wr);
+    fflush(stderr);
+    return -1;
 }
 
 void mb_l0_ts_reset(void *opaque, uint32_t count) {
