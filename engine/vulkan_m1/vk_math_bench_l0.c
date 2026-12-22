@@ -151,11 +151,17 @@ void *mb_l0_open(MbCaps *caps_out) {
 
     const int has_idot_ext = has_ext(c->phys, VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME);
     const int has_coop_ext = has_ext(c->phys, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME);
+    const char *no_coop_env = getenv("MB_NO_COOP_EXT");
+    const int allow_coop_ext = !(no_coop_env && no_coop_env[0] == '1');
 
     VkPhysicalDeviceSubgroupProperties sg = { .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES };
+    VkPhysicalDeviceCooperativeMatrixPropertiesKHR coop_p = {
+        .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_PROPERTIES_KHR,
+        .pNext = &sg,
+    };
     VkPhysicalDeviceShaderIntegerDotProductProperties idot_p = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_PROPERTIES,
-        .pNext = &sg,
+        .pNext = has_coop_ext ? (void *)&coop_p : (void *)&sg,
     };
     VkPhysicalDeviceProperties2 props2 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2,
@@ -204,6 +210,8 @@ void *mb_l0_open(MbCaps *caps_out) {
     caps.has_idot_signed = idot_p.integerDotProduct4x8BitPackedSignedAccelerated;
     caps.has_idot_mixed = idot_p.integerDotProduct4x8BitPackedMixedSignednessAccelerated;
     caps.has_idot_scalar8 = idot_p.integerDotProduct8BitSignedAccelerated;
+    caps.has_vk_mem_model = f12.vulkanMemoryModel;
+    caps.coop_stages = has_coop_ext ? (uint32_t)coop_p.cooperativeMatrixSupportedStages : 0u;
 
     printf("=== Step 0: Device Features & Capabilities ===\n");
     printf("device=\"%s\" api=%u.%u.%u driver=0x%x subgroup=%u max_shm=%u max_wg=%u ts_period_ns=%.3f\n",
@@ -218,6 +226,9 @@ void *mb_l0_open(MbCaps *caps_out) {
     printf("int_dot:  shaderIntegerDotProduct=%u dot4x8_signed_acc=%u dot4x8_mixed_acc=%u dot8_scalar_acc=%u\n",
            caps.has_idot, caps.has_idot_signed, caps.has_idot_mixed, caps.has_idot_scalar8);
 
+    const int enable_coop = has_coop_ext && allow_coop_ext && coop_f.cooperativeMatrix &&
+                            ((caps.coop_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) &&
+                            caps.has_vk_mem_model;
     if (has_coop_ext && coop_f.cooperativeMatrix) {
         PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR fn_coop =
             (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
@@ -225,7 +236,8 @@ void *mb_l0_open(MbCaps *caps_out) {
         if (fn_coop) {
             uint32_t nc = 0;
             fn_coop(c->phys, &nc, NULL);
-            printf("coop_mat: VK_KHR_cooperative_matrix=1 shapes=%u\n", nc);
+            printf("coop_mat: VK_KHR_cooperative_matrix=1 enabled=%d stages=0x%x shapes=%u\n",
+                   enable_coop, caps.coop_stages, nc);
             if (nc > 0) {
                 VkCooperativeMatrixPropertiesKHR *cp = (VkCooperativeMatrixPropertiesKHR *)calloc(nc, sizeof(*cp));
                 for (uint32_t i = 0; i < nc; ++i) cp[i].sType = VK_STRUCTURE_TYPE_COOPERATIVE_MATRIX_PROPERTIES_KHR;
@@ -236,6 +248,7 @@ void *mb_l0_open(MbCaps *caps_out) {
                                comp_type_str(cp[i].AType), comp_type_str(cp[i].BType),
                                comp_type_str(cp[i].CType), comp_type_str(cp[i].ResultType),
                                cp[i].saturatingAccumulation, (uint32_t)cp[i].scope);
+                        if (!enable_coop || sg.subgroupSize != 64 || cp[i].saturatingAccumulation != VK_FALSE) continue;
                         if (cp[i].scope == VK_SCOPE_SUBGROUP_KHR &&
                             cp[i].AType == VK_COMPONENT_TYPE_SINT8_KHR &&
                             cp[i].BType == VK_COMPONENT_TYPE_SINT8_KHR &&
@@ -279,31 +292,35 @@ void *mb_l0_open(MbCaps *caps_out) {
     const char *exts[8];
     uint32_t ext_n = 0;
     if (!is_vk13 && has_idot_ext) exts[ext_n++] = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
-    if (has_coop_ext && coop_f.cooperativeMatrix) exts[ext_n++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+    if (enable_coop) exts[ext_n++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
 
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_coop = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
-        .cooperativeMatrix = (has_coop_ext && coop_f.cooperativeMatrix) ? VK_TRUE : VK_FALSE,
+        .cooperativeMatrix = enable_coop ? VK_TRUE : VK_FALSE,
     };
     VkPhysicalDeviceVulkan13Features en13 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-        .pNext = (has_coop_ext && coop_f.cooperativeMatrix) ? (void *)&en_coop : NULL,
+        .pNext = enable_coop ? (void *)&en_coop : NULL,
+        .subgroupSizeControl = f13.subgroupSizeControl,
+        .computeFullSubgroups = f13.computeFullSubgroups,
         .shaderIntegerDotProduct = f13.shaderIntegerDotProduct,
+        .maintenance4 = f13.maintenance4,
     };
     VkPhysicalDeviceShaderIntegerDotProductFeatures en_idot = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES,
-        .pNext = (has_coop_ext && coop_f.cooperativeMatrix) ? (void *)&en_coop : NULL,
+        .pNext = enable_coop ? (void *)&en_coop : NULL,
         .shaderIntegerDotProduct = idot_f.shaderIntegerDotProduct,
     };
     VkPhysicalDeviceVulkan12Features en12 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES,
-        .pNext = is_vk13 ? (void *)&en13 : (has_idot_ext ? (void *)&en_idot : ((has_coop_ext && coop_f.cooperativeMatrix) ? (void *)&en_coop : NULL)),
+        .pNext = is_vk13 ? (void *)&en13 : (has_idot_ext ? (void *)&en_idot : (enable_coop ? (void *)&en_coop : NULL)),
         .storageBuffer8BitAccess = f12.storageBuffer8BitAccess,
         .uniformAndStorageBuffer8BitAccess = f12.uniformAndStorageBuffer8BitAccess,
         .shaderInt8 = f12.shaderInt8,
         .shaderFloat16 = f12.shaderFloat16,
         .vulkanMemoryModel = f12.vulkanMemoryModel,
         .vulkanMemoryModelDeviceScope = f12.vulkanMemoryModelDeviceScope,
+        .shaderSubgroupExtendedTypes = f12.shaderSubgroupExtendedTypes,
     };
     VkPhysicalDeviceVulkan11Features en11 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES,

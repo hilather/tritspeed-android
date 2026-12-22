@@ -4,7 +4,10 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 
 // Step 0 Arithmetic Ceiling: pure VK_KHR_cooperative_matrix s8x8->s32 (M64 x N32 x K32) throughput.
-// 4 independent accumulators x iters per subgroup -> 4 * 2 * 64 * 32 * 32 = 524,288 int8 ops/iter/subgroup.
+// 2 independent accumulators x iters per subgroup -> 2 * 2 * 64 * 32 * 32 = 262,144 int8 ops/iter/subgroup.
+// Uses 16-byte/4-byte aligned shared uvec4/uint buffers (matching the real GEMM kernels) and avoids
+// OpIAdd on coopmat and 4-accumulator register bloat. Compiled with -O0 (no --ssa-rewrite) to avoid
+// Qualcomm Adreno 840 SPVCodegen.cpp OpPhi SIGSEGV (llama.cpp#29952).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) writeonly buffer OutBuf { int SINK[]; };
@@ -13,35 +16,43 @@ layout(push_constant) uniform PC {
     uint iters;
 } pc;
 
-shared int8_t shA[64 * 32];
-shared int8_t shB[32 * 32];
-shared int shC[64 * 32];
+shared uvec4 shA[64 * 2];  // 2 KB (stride = 2 uvec4s = 32 int8s)
+shared uint  shB[32 * 8];  // 1 KB (stride = 8 uints = 32 int8s)
+shared int   shC[64 * 32]; // 8 KB
 
 void main() {
     uint t = gl_LocalInvocationID.x;
-    for (uint i = t; i < 64u * 32u; i += 64u) shA[i] = int8_t(int((i + gl_WorkGroupID.x) & 7u) - 3);
-    for (uint i = t; i < 32u * 32u; i += 64u) shB[i] = int8_t(int(i % 3u) - 1);
+    uint wg = gl_WorkGroupID.x;
+    uint patA = ((wg & 3u) + 1u) * 0x01010101u;
+    shA[t * 2u + 0u] = uvec4(patA, patA ^ 0x02020202u, patA, patA ^ 0x01010101u);
+    shA[t * 2u + 1u] = uvec4(patA ^ 0x03030303u, patA, patA ^ 0x02020202u, patA);
+    for (uint i = t; i < 32u * 8u; i += 64u) {
+        shB[i] = ((i & 1u) == 0u) ? 0x01FF0001u : 0xFF0101FFu; // signed {-1, 0, +1} bytes
+    }
     barrier();
 
     coopmat<int8_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseA> mA;
     coopmat<int8_t, gl_ScopeSubgroup, 32, 32, gl_MatrixUseB> mB;
-    coopMatLoad(mA, shA, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
-    coopMatLoad(mB, shB, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mA, shA, 0, 2, gl_CooperativeMatrixLayoutRowMajor);
+    coopMatLoad(mB, shB, 0, 8, gl_CooperativeMatrixLayoutRowMajor);
 
-    coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c0 = coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(0);
-    coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c1 = coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(1);
-    coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c2 = coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(2);
-    coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c3 = coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(3);
+    coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c0 =
+        coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(0);
+    coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> c1 =
+        coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(0);
 
     for (uint i = 0u; i < pc.iters; ++i) {
         c0 = coopMatMulAdd(mA, mB, c0);
         c1 = coopMatMulAdd(mA, mB, c1);
-        c2 = coopMatMulAdd(mA, mB, c2);
-        c3 = coopMatMulAdd(mA, mB, c3);
     }
-    coopMatStore(c0 + c1 + c2 + c3, shC, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
+
+    coopMatStore(c0, shC, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+    int s0 = shC[0] + shC[1023];
+    barrier();
+    coopMatStore(c1, shC, 0, 32, gl_CooperativeMatrixLayoutRowMajor);
     barrier();
     if (t == 0u) {
-        SINK[gl_WorkGroupID.x] = shC[0] + shC[1023];
+        SINK[wg] = s0 + shC[0] + shC[1023];
     }
 }

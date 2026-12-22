@@ -34,6 +34,30 @@ pick_glslc() {
   echo ""
 }
 
+# Compile VK_KHR_cooperative_matrix shaders with -O0 (no --ssa-rewrite!) to avoid the
+# Qualcomm Adreno 840 libllvm-qgl.so SPVCodegen.cpp SIGSEGV when an OpPhi of a cooperative
+# matrix feeds OpCooperativeMatrixMulAddKHR (see ggml-org/llama.cpp#29952).
+# If spirv-opt is available, inline helper functions and remove dead functions without SSA rewrite.
+compile_coop_shader() {
+  _glslc="$1"
+  _out_spv="$2"
+  shift 2
+  "$_glslc" --target-env=vulkan1.3 -O0 "$@" -o "$_out_spv"
+  if command -v spirv-opt >/dev/null 2>&1; then
+    spirv-opt --inline-entry-points-exhaustive --eliminate-dead-functions "$_out_spv" -o "${_out_spv}.tmp"
+    mv "${_out_spv}.tmp" "$_out_spv"
+  fi
+  if command -v spirv-dis >/dev/null 2>&1; then
+    _coop_ids=$(spirv-dis "$_out_spv" | awk '/OpTypeCooperativeMatrixKHR/ { gsub(/^ +/, ""); print $1 }')
+    for _cid in $_coop_ids; do
+      if spirv-dis "$_out_spv" | grep -qE "OpPhi ${_cid}( |$)"; then
+        echo "ERROR: $_out_spv contains OpPhi of cooperative matrix type $_cid (crashes Adreno 840)!" >&2
+        exit 1
+      fi
+    done
+  fi
+}
+
 compile_mb_shaders() {
   _glslc="$1"
   _sh="$SCRIPT_DIR/shaders/math_bench"
@@ -45,8 +69,8 @@ compile_mb_shaders() {
   "$_glslc" --target-env=vulkan1.3 -O "$_sh/mb_arith_f32.comp" -o "$_out/mb_arith_f32.spv"
   "$_glslc" --target-env=vulkan1.3 -O "$_sh/mb_arith_f16.comp" -o "$_out/mb_arith_f16.spv"
   "$_glslc" --target-env=vulkan1.3 -O "$_sh/mb_arith_idot.comp" -o "$_out/mb_arith_idot.spv"
-  "$_glslc" --target-env=vulkan1.3 -O "$_sh/mb_arith_coop_s8.comp" -o "$_out/mb_arith_coop_s8.spv"
-  "$_glslc" --target-env=vulkan1.3 -O "$_sh/mb_arith_coop_f16.comp" -o "$_out/mb_arith_coop_f16.spv"
+  compile_coop_shader "$_glslc" "$_out/mb_arith_coop_s8.spv" "$_sh/mb_arith_coop_s8.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_arith_coop_f16.spv" "$_sh/mb_arith_coop_f16.comp"
 
   "$_glslc" --target-env=vulkan1.3 -O "$SCRIPT_DIR/shaders/p953_gemv.comp" -o "$_out/p953_gemv.spv"
   "$_glslc" --target-env=vulkan1.3 -O "$SCRIPT_DIR/shaders/p953_gemv_m2.comp" -o "$_out/p953_gemv_m2.spv"
@@ -68,13 +92,13 @@ compile_mb_shaders() {
   "$_glslc" --target-env=vulkan1.3 -O -DUSE_SLM_1LANE -DM_TILE=4 "$_sh/mb_exp_armb_idot.comp" -o "$_out/mb_exp_armb_slm_m4.spv"
   "$_glslc" --target-env=vulkan1.3 -O -DUSE_SLM_1LANE -DM_TILE=8 "$_sh/mb_exp_armb_idot.comp" -o "$_out/mb_exp_armb_slm_m8.spv"
 
-  "$_glslc" --target-env=vulkan1.3 -O -DN_TILE=32 -DFUSED_GU=0 "$_sh/mb_exp_armc_coop_s8.comp" -o "$_out/mb_exp_armc_down.spv"
-  "$_glslc" --target-env=vulkan1.3 -O -DN_TILE=16 -DFUSED_GU=1 "$_sh/mb_exp_armc_coop_s8.comp" -o "$_out/mb_exp_armc_gu.spv"
-  "$_glslc" --target-env=vulkan1.3 -O "$_sh/mb_p953_armc_coop_s8.comp" -o "$_out/mb_p953_armc.spv"
+  compile_coop_shader "$_glslc" "$_out/mb_exp_armc_down.spv" -DN_TILE=32 -DFUSED_GU=0 "$_sh/mb_exp_armc_coop_s8.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_exp_armc_gu.spv" -DN_TILE=16 -DFUSED_GU=1 "$_sh/mb_exp_armc_coop_s8.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_p953_armc.spv" "$_sh/mb_p953_armc_coop_s8.comp"
 
-  "$_glslc" --target-env=vulkan1.3 -O -DN_TILE=32 -DFUSED_GU=0 "$_sh/mb_exp_p1_coop_f16.comp" -o "$_out/mb_exp_p1_down.spv"
-  "$_glslc" --target-env=vulkan1.3 -O -DN_TILE=16 -DFUSED_GU=1 "$_sh/mb_exp_p1_coop_f16.comp" -o "$_out/mb_exp_p1_gu.spv"
-  "$_glslc" --target-env=vulkan1.3 -O "$_sh/mb_p953_p1_coop_f16.comp" -o "$_out/mb_p953_p1.spv"
+  compile_coop_shader "$_glslc" "$_out/mb_exp_p1_down.spv" -DN_TILE=32 -DFUSED_GU=0 "$_sh/mb_exp_p1_coop_f16.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_exp_p1_gu.spv" -DN_TILE=16 -DFUSED_GU=1 "$_sh/mb_exp_p1_coop_f16.comp"
+  compile_coop_shader "$_glslc" "$_out/mb_p953_p1.spv" "$_sh/mb_p953_p1_coop_f16.comp"
 }
 
 GLSLC_USE=$(pick_glslc)

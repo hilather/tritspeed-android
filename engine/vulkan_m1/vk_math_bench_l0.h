@@ -16,6 +16,8 @@ typedef struct {
     uint32_t has_idot_signed;
     uint32_t has_idot_mixed;
     uint32_t has_idot_scalar8;
+    uint32_t has_vk_mem_model;
+    uint32_t coop_stages;
     uint32_t has_coop_s8_64x16x32;
     uint32_t has_coop_s8_64x32x32;
     uint32_t has_coop_s8_64x64x32;
