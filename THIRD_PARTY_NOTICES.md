@@ -28,6 +28,12 @@ depends on [TomRoush/PdfBox-Android](https://github.com/TomRoush/PdfBox-Android)
 (`com.tom-roush:pdfbox-android:2.0.27.0`), a port of Apache PDFBox licensed under the
 Apache License, Version 2.0 (`engine/LICENSE`).
 
+## KaTeX (`katex@0.16.11`)
+
+Offline LaTeX math typesetting (`app/src/main/assets/katex/`) bundles [KaTeX](https://katex.org/)
+0.16.11 (`katex.min.js`, `katex.min.css`, and WOFF2 fonts), Copyright (c) 2013-2020 Khan Academy and
+other contributors, licensed under the MIT License (`app/src/main/assets/katex/LICENSE`).
+
 ## Qwen Flash Next n-gram ID Helpers
 
 `engine/zig/src/families/flashnext/ngram_geometry.zig` and related Flash Next geometry

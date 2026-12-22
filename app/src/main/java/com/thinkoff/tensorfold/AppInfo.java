@@ -27,6 +27,7 @@ final class AppInfo {
         sb.append("• App UI & tools: AGPL-3.0-only (modified fork; see LICENSE and NOTICE)\n");
         sb.append("• TensorFold engine: Apache License 2.0\n");
         sb.append("• PDF text extraction (PDFBox-Android): Apache License 2.0\n");
+        sb.append("• Math typesetting (KaTeX): MIT License\n");
         sb.append("• NPU prefill kernels & Connect examples: MIT License\n");
         if (mf != null) {
             sb.append("• Model (").append(mf.name).append("): ").append(mf.licenseName).append("\n");

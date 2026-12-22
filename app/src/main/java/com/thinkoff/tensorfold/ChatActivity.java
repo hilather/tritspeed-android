@@ -133,6 +133,7 @@ public final class ChatActivity extends Activity {
 
     private SpeechLoop voice;
     private ModelDownloader downloader;
+    private AnswerRenderer answerRenderer;
     private static final int NOTIFICATION_REQUEST = 7341;
     private static final int PICK_DOCUMENT_REQUEST = 7342;
     private static final int PICK_IMAGE_REQUEST = 7343;
@@ -917,7 +918,15 @@ public final class ChatActivity extends Activity {
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
         layoutSplit();
 
-        // Setup voice loop
+        // Setup rendered answers & voice loop
+        answerRenderer = new AnswerRenderer(this, new AnswerRenderer.LinkOpener() {
+            @Override public void openVerifiedUrl(String url) {
+                ChatActivity.this.openVerifiedUrl(url);
+            }
+            @Override public void openSource(WebSecurity.Source source) {
+                if (source != null) ChatActivity.this.openVerifiedUrl(source.url);
+            }
+        });
         voice = new SpeechLoop(this, new SpeechLoop.Host() {
             public void transcript(String text) {
                 input.setText(text);
@@ -2152,92 +2161,9 @@ public final class ChatActivity extends Activity {
         }
     }
 
-    /**
-     * Styles reply text and turns ONLY [n] markers matching a verified source into clickable links.
-     * Any [n] without a matching verified source stays plain text; raw URLs typed by the model are never linked.
-     */
-    private CharSequence styledWithSources(String text, java.util.List<WebSecurity.Source> sources) {
-        CharSequence base = styled(text);
-        if (sources == null || sources.isEmpty()) return base;
-        java.util.Map<Integer, WebSecurity.Source> byNum = new java.util.HashMap<>();
-        for (WebSecurity.Source s : sources) byNum.put(s.number, s);
-        android.text.SpannableStringBuilder sb = (base instanceof android.text.SpannableStringBuilder)
-                ? (android.text.SpannableStringBuilder) base
-                : new android.text.SpannableStringBuilder(base);
-        Matcher m = INLINE_CITE.matcher(sb.toString());
-        while (m.find()) {
-            // Never turn array indices like arr[1] inside code blocks or inline code into hyperlinks.
-            if (sb.getSpans(m.start(), m.end(), android.text.style.TypefaceSpan.class).length > 0) continue;
-            int n;
-            try { n = Integer.parseInt(m.group(1)); } catch (NumberFormatException e) { continue; }
-            final WebSecurity.Source src = byNum.get(n);
-            if (src == null) continue;
-            sb.setSpan(new android.text.style.ClickableSpan() {
-                @Override
-                public void onClick(View widget) {
-                    openVerifiedUrl(src.url);
-                }
-
-                @Override
-                public void updateDrawState(android.text.TextPaint ds) {
-                    ds.setColor(HOTPINK);
-                    ds.setUnderlineText(true);
-                }
-            }, m.start(), m.end(), android.text.Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
-        }
-        return sb;
-    }
-
-    /**
-     * Allows tapping {@link android.text.style.ClickableSpan} citations while preserving
-     * standard Android long-press text selection inside {@link TextView}.
-     */
-    private static final class SelectableLinkMovementMethod extends android.text.method.ArrowKeyMovementMethod {
-        private android.text.style.ClickableSpan downSpan;
-
-        @Override
-        public boolean onTouchEvent(TextView widget, android.text.Spannable buffer, android.view.MotionEvent event) {
-            int action = event.getAction();
-            if (action == android.view.MotionEvent.ACTION_CANCEL) {
-                downSpan = null;
-                return super.onTouchEvent(widget, buffer, event);
-            }
-            if (action == android.view.MotionEvent.ACTION_UP || action == android.view.MotionEvent.ACTION_DOWN) {
-                android.text.style.ClickableSpan hit = findSpan(widget, buffer, event);
-                if (action == android.view.MotionEvent.ACTION_DOWN) {
-                    downSpan = hit;
-                    // Let ArrowKeyMovementMethod also process DOWN so long-press text selection still starts.
-                    super.onTouchEvent(widget, buffer, event);
-                    return true;
-                }
-                android.text.style.ClickableSpan pressed = downSpan;
-                downSpan = null;
-                boolean isLongPress = (event.getEventTime() - event.getDownTime())
-                        >= android.view.ViewConfiguration.getLongPressTimeout();
-                if (pressed != null && pressed == hit && !isLongPress && !widget.hasSelection()) {
-                    pressed.onClick(widget);
-                    return true;
-                }
-            }
-            return super.onTouchEvent(widget, buffer, event);
-        }
-
-        private static android.text.style.ClickableSpan findSpan(TextView widget, android.text.Spannable buffer,
-                                                                 android.view.MotionEvent event) {
-            int x = (int) event.getX() - widget.getTotalPaddingLeft() + widget.getScrollX();
-            int y = (int) event.getY() - widget.getTotalPaddingTop() + widget.getScrollY();
-            android.text.Layout layout = widget.getLayout();
-            if (layout == null || y < 0 || y > layout.getHeight()) return null;
-            int line = layout.getLineForVertical(y);
-            if (x < layout.getLineLeft(line) || x > layout.getLineRight(line)) return null;
-            int off = layout.getOffsetForHorizontal(line, x);
-            android.text.style.ClickableSpan[] links = buffer.getSpans(off, off, android.text.style.ClickableSpan.class);
-            return (links != null && links.length > 0) ? links[0] : null;
-        }
-    }
-
     private static final class AssistantBubble {
         final TextView body;
+        final LinearLayout richBody;
         final ProgressBar spinner;
         final LinearLayout thinkBox;
         final TextView thinkHeader;
@@ -2246,15 +2172,27 @@ public final class ChatActivity extends Activity {
         final LinearLayout sourcesBox;
         boolean thinkExpanded;
 
-        AssistantBubble(TextView body, ProgressBar spinner, LinearLayout thinkBox,
+        AssistantBubble(TextView body, LinearLayout richBody, ProgressBar spinner, LinearLayout thinkBox,
                         TextView thinkHeader, TextView thinkBody, LinearLayout stepsBox, LinearLayout sourcesBox) {
             this.body = body;
+            this.richBody = richBody;
             this.spinner = spinner;
             this.thinkBox = thinkBox;
             this.thinkHeader = thinkHeader;
             this.thinkBody = thinkBody;
             this.stepsBox = stepsBox;
             this.sourcesBox = sourcesBox;
+        }
+
+        void showPlainBody() {
+            AnswerRenderer.clear(richBody);
+            richBody.setVisibility(View.GONE);
+            body.setVisibility(View.VISIBLE);
+        }
+
+        void showRichBody() {
+            body.setVisibility(View.GONE);
+            richBody.setVisibility(View.VISIBLE);
         }
 
         void setThinking(String thinking, int tokens) {
@@ -2346,7 +2284,7 @@ public final class ChatActivity extends Activity {
         stepsLp.topMargin = dp(6);
         card.addView(stepsBox, stepsLp);
 
-        // Body
+        // Body (placeholder / status text) + rich rendered block container
         TextView body = new TextView(this);
         body.setText(modelLoadedOnce ? "Thinking…" : "Loading model & thinking…");
         body.setTextSize(15.5f);
@@ -2354,11 +2292,19 @@ public final class ChatActivity extends Activity {
         body.setTextColor(TEXT_MUTED);
         body.setTypeface(null, Typeface.ITALIC);
         body.setTextIsSelectable(true);
-        body.setMovementMethod(new SelectableLinkMovementMethod());
+        body.setMovementMethod(new AnswerRenderer.SelectableLinkMovementMethod());
         LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         bodyLp.topMargin = dp(6);
         card.addView(body, bodyLp);
+
+        LinearLayout richBody = new LinearLayout(this);
+        richBody.setOrientation(LinearLayout.VERTICAL);
+        richBody.setVisibility(View.GONE);
+        LinearLayout.LayoutParams richLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        richLp.topMargin = dp(6);
+        card.addView(richBody, richLp);
 
         // Verified tappable Sources footer (built strictly from tool-returned URLs)
         LinearLayout sourcesBox = new LinearLayout(this);
@@ -2370,7 +2316,7 @@ public final class ChatActivity extends Activity {
         card.addView(sourcesBox, sbLp);
 
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         cardLp.rightMargin = dp(24);
         row.addView(card, cardLp);
 
@@ -2380,7 +2326,7 @@ public final class ChatActivity extends Activity {
         messages.addView(row, rowLp);
         scrollToBottom(true);
 
-        AssistantBubble bubble = new AssistantBubble(body, spinner, thinkBox, thinkHeader, thinkBody, stepsBox, sourcesBox);
+        AssistantBubble bubble = new AssistantBubble(body, richBody, spinner, thinkBox, thinkHeader, thinkBody, stepsBox, sourcesBox);
         thinkHeader.setOnClickListener(v -> {
             bubble.thinkExpanded = !bubble.thinkExpanded;
             thinkBody.setVisibility(bubble.thinkExpanded ? View.VISIBLE : View.GONE);
@@ -2485,7 +2431,20 @@ public final class ChatActivity extends Activity {
         }
     }
 
-    /** A finished reply drawn the way generate() leaves it: no spinner, normal text, thinking box, steps & verified sources. */
+    /** Renders an assistant bubble's markdown body incrementally (streaming or final). */
+    private void renderAssistantAnswer(AssistantBubble reply, String text,
+                                       java.util.List<WebSecurity.Source> sources, boolean finished) {
+        if (text == null || text.trim().isEmpty()) {
+            reply.showPlainBody();
+            reply.body.setTextColor(TEXT_MUTED);
+            reply.body.setText("…");
+            return;
+        }
+        reply.showRichBody();
+        answerRenderer.render(reply.richBody, text, sources, finished);
+    }
+
+    /** A finished reply drawn the way generate() leaves it: no spinner, rendered answer, thinking box, steps & verified sources. */
     private void addFinishedAssistantBubble(String text, String thinking, int thinkTokens,
                                             java.util.List<AgentTools.Step> steps,
                                             java.util.List<WebSecurity.Source> sources) {
@@ -2494,12 +2453,10 @@ public final class ChatActivity extends Activity {
         reply.setThinking(thinking, thinkTokens);
         renderSteps(reply, steps);
         if (text == null || text.isEmpty()) {
+            reply.showPlainBody();
             reply.body.setVisibility(View.GONE);
         } else {
-            reply.body.setVisibility(View.VISIBLE);
-            reply.body.setTextColor(TEXT_SOFT);
-            reply.body.setTypeface(null, Typeface.NORMAL);
-            reply.body.setText(styledWithSources(text, sources));
+            renderAssistantAnswer(reply, text, sources, true);
         }
         renderSources(reply, sources);
     }
@@ -2759,6 +2716,7 @@ public final class ChatActivity extends Activity {
         canvasWebView.loadUrl("about:blank");
         canvasEmptyHint.setText(CANVAS_HINT);
         canvasEmptyHint.setVisibility(View.VISIBLE);
+        destroyMessageWebViews();
         messages.removeAllViews();
         welcomeContainer.setVisibility(View.VISIBLE);
         EngineBridge.reset();
@@ -3734,11 +3692,17 @@ public final class ChatActivity extends Activity {
                             reply.setThinking(ts.thinking, ts.thinkTokens);
                         }
                         if (ts.inThink) {
+                            reply.showPlainBody();
                             reply.body.setText("…");
                             setStatus("Thinking… " + ts.thinkTokens + " tokens", MAGENTA, true);
                         } else {
                             String shown = tools ? AgentTools.visible(ts.answer) : ts.answer;
-                            reply.body.setText(shown.isEmpty() && tools ? "…" : styled(shown));
+                            if (shown.isEmpty() && tools) {
+                                reply.showPlainBody();
+                                reply.body.setText("…");
+                            } else {
+                                renderAssistantAnswer(reply, shown, null, false);
+                            }
                             voice.generationText(shown);
                             double secs = (System.nanoTime() - firstTokenNano) / 1e9;
                             double tps = secs > 0.05 ? Math.max(0, count[0] - 1) / secs : 0;
@@ -3761,6 +3725,7 @@ public final class ChatActivity extends Activity {
                 success[0] = true;
             } catch (Throwable e) {
                 onUi(() -> {
+                    reply.showPlainBody();
                     reply.body.setTextColor(DOT_ERROR);
                     reply.body.setTypeface(null, Typeface.NORMAL);
                     reply.body.setText("Engine error: " + e.getMessage());
@@ -3794,7 +3759,7 @@ public final class ChatActivity extends Activity {
                     renderSteps(reply, thinkSteps);
                     java.util.List<WebSecurity.Source> thinkSrcs = turnGuard.finalSources(fallbackReply);
                     renderSources(reply, thinkSrcs);
-                    reply.body.setVisibility(View.VISIBLE);
+                    reply.showPlainBody();
                     reply.body.setTextColor(TEXT_MUTED);
                     reply.body.setTypeface(null, Typeface.ITALIC);
                     reply.body.setText(fallbackReply);
@@ -3880,7 +3845,7 @@ public final class ChatActivity extends Activity {
                     if (reuseBubbleForFollowUp) {
                         renderSteps(reply, pendingTurnSteps);
                         reply.spinner.setVisibility(View.VISIBLE);
-                        reply.body.setVisibility(View.VISIBLE);
+                        reply.showPlainBody();
                         reply.body.setTextColor(TEXT_MUTED);
                         reply.body.setTypeface(null, Typeface.ITALIC);
                         reply.body.setText("Reading results…");
@@ -3895,12 +3860,10 @@ public final class ChatActivity extends Activity {
                             : turnGuard.finalSources(display);
                     renderSteps(reply, bubbleSteps);
                     if (display.isEmpty()) {
+                        reply.showPlainBody();
                         reply.body.setVisibility(View.GONE);
                     } else {
-                        reply.body.setVisibility(View.VISIBLE);
-                        reply.body.setTextColor(TEXT_SOFT);
-                        reply.body.setTypeface(null, Typeface.NORMAL);
-                        reply.body.setText(styledWithSources(display, stepSources));
+                        renderAssistantAnswer(reply, display, stepSources, true);
                     }
                     if (!stepSources.isEmpty()) renderSources(reply, stepSources);
                     try {
@@ -3960,10 +3923,7 @@ public final class ChatActivity extends Activity {
                 renderSteps(reply, finalSteps);
                 java.util.List<WebSecurity.Source> finalSrcs = nudgeFollowUp ? java.util.Collections.emptyList()
                         : turnGuard.finalSources(display);
-                reply.body.setVisibility(View.VISIBLE);
-                reply.body.setTextColor(TEXT_SOFT);
-                reply.body.setTypeface(null, Typeface.NORMAL);
-                reply.body.setText(styledWithSources(display, finalSrcs));
+                renderAssistantAnswer(reply, display, finalSrcs, true);
                 renderSources(reply, finalSrcs);
 
                 if (canvasMode && !turnGuard.isTainted()) {
@@ -5051,6 +5011,13 @@ public final class ChatActivity extends Activity {
         }
     }
 
+    private void destroyMessageWebViews() {
+        if (messages == null) return;
+        for (int i = 0; i < messages.getChildCount(); i++) {
+            AnswerRenderer.destroyWebViewsIn(messages.getChildAt(i));
+        }
+    }
+
     @Override
     public void onTrimMemory(int level) {
         super.onTrimMemory(level);
@@ -5066,6 +5033,7 @@ public final class ChatActivity extends Activity {
     @Override
     public void onDestroy() {
         destroyed = true;
+        destroyMessageWebViews();
         uiHandler.removeCallbacks(elapsedTicker);
         uiHandler.removeCallbacks(speedTicker);
         Pace.Monitor pm = activePaceMonitor;
