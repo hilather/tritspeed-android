@@ -161,6 +161,7 @@ enum {
     P_GDN_FRONT_MB,
     P_GDN_RECUR_M2,
     P_GDN_RECUR_MB,
+    P_GDN_RECUR_NORM_MB,
     P_QSA_PREP,
     P_QSA_PREP_MB,
     P_QSA_ATTN,
@@ -272,13 +273,15 @@ static int test_gdn_ex(void *vk, uint32_t n_tok, uint32_t tok_off, uint32_t bank
     int32_t s_fmb = tf_vk_l0_make_set(vk, P_GDN_FRONT_MB, (int32_t[]){ bx_mb, bconv_mb, bcw, bfr_mb }, 4);
     int32_t s_fm2 = tf_vk_l0_make_set(vk, P_GDN_FRONT_M2, (int32_t[]){ bx_m2, bconv_m2, bcw, bfr_m2 }, 4);
     int32_t s_rmb = tf_vk_l0_make_set(vk, P_GDN_RECUR_MB, (int32_t[]){ bx_mb, bfr_mb, bst_mb, balog, bdt, bnorm, bout_mb }, 7);
+    int32_t s_rmb_norm = tf_vk_l0_make_set(vk, P_GDN_RECUR_NORM_MB, (int32_t[]){ bx_mb, bnorm, bout_mb }, 3);
     int32_t s_rm2 = tf_vk_l0_make_set(vk, P_GDN_RECUR_M2, (int32_t[]){ bx_m2, bfr_m2, bst_m2, balog, bdt, bnorm, bout_m2, bundo }, 8);
 
     PcGdnFrontMb pc_fmb = { keys, values, 1, bank0, x_stride, n_tok, tok_off };
     PcGdnRecurMb pc_rmb = { keys, values, gate_sig, norm_mid, 1e-6f, bank0, x_stride, n_tok, tok_off };
     tf_vk_l0_begin(vk);
     tf_vk_l0_dispatch(vk, P_GDN_FRONT_MB, s_fmb, &pc_fmb, sizeof(pc_fmb), ch / 128, (n_tok + 7) / 8, 1);
-    tf_vk_l0_dispatch(vk, P_GDN_RECUR_MB, s_rmb, &pc_rmb, sizeof(pc_rmb), values, 1, 1);
+    tf_vk_l0_dispatch(vk, P_GDN_RECUR_MB, s_rmb, &pc_rmb, sizeof(pc_rmb), values, 2, 1);
+    tf_vk_l0_dispatch(vk, P_GDN_RECUR_NORM_MB, s_rmb_norm, &pc_rmb, sizeof(pc_rmb), values, n_units, 1);
     tf_vk_l0_submit_wait(vk);
 
     float *ref_fr = (float *)malloc((size_t)n_tok * ch * 4);
@@ -373,6 +376,7 @@ static int test_gdn_chain(void *vk, uint32_t n1, uint32_t n2, uint32_t bank0, co
     int32_t s_fmb = tf_vk_l0_make_set(vk, P_GDN_FRONT_MB, (int32_t[]){ bx_mb, bconv_mb, bcw, bfr_mb }, 4);
     int32_t s_fm2 = tf_vk_l0_make_set(vk, P_GDN_FRONT_M2, (int32_t[]){ bx_m2, bconv_m2, bcw, bfr_m2 }, 4);
     int32_t s_rmb = tf_vk_l0_make_set(vk, P_GDN_RECUR_MB, (int32_t[]){ bx_mb, bfr_mb, bst_mb, balog, bdt, bnorm, bout_mb }, 7);
+    int32_t s_rmb_norm = tf_vk_l0_make_set(vk, P_GDN_RECUR_NORM_MB, (int32_t[]){ bx_mb, bnorm, bout_mb }, 3);
     int32_t s_rm2 = tf_vk_l0_make_set(vk, P_GDN_RECUR_M2, (int32_t[]){ bx_m2, bfr_m2, bst_m2, balog, bdt, bnorm, bout_m2, bundo }, 8);
 
     const uint32_t chunks[2] = { n1, n2 };
@@ -386,7 +390,8 @@ static int test_gdn_chain(void *vk, uint32_t n1, uint32_t n2, uint32_t bank0, co
         PcGdnRecurMb pc_rmb = { keys, values, 0, 1, 1e-6f, cur_bank, x_stride, nt, 0 };
         tf_vk_l0_begin(vk);
         tf_vk_l0_dispatch(vk, P_GDN_FRONT_MB, s_fmb, &pc_fmb, sizeof(pc_fmb), ch / 128, (nt + 7) / 8, 1);
-        tf_vk_l0_dispatch(vk, P_GDN_RECUR_MB, s_rmb, &pc_rmb, sizeof(pc_rmb), values, 1, 1);
+        tf_vk_l0_dispatch(vk, P_GDN_RECUR_MB, s_rmb, &pc_rmb, sizeof(pc_rmb), values, 2, 1);
+        tf_vk_l0_dispatch(vk, P_GDN_RECUR_NORM_MB, s_rmb_norm, &pc_rmb, sizeof(pc_rmb), values, nu, 1);
         tf_vk_l0_submit_wait(vk);
 
         uint16_t *ref_out = (uint16_t *)malloc((size_t)nt * out_stride * 2);
@@ -845,9 +850,10 @@ int main(void) {
         [P_Q4_SN64_MB]   = { "q4_gemv_sn64_mb.spv",          5, sizeof(PcQ4Mb) },
         [P_GDN_FRONT_M2] = { "gdn_front_m2.spv",             4, sizeof(PcGdnFrontM2) },
         [P_GDN_FRONT_MB] = { "gdn_front_mb.spv",             4, sizeof(PcGdnFrontMb) },
-        [P_GDN_RECUR_M2] = { "gdn_recur_m2.spv",             8, sizeof(PcGdnRecurM2) },
-        [P_GDN_RECUR_MB] = { "gdn_recur_mb.spv",             7, sizeof(PcGdnRecurMb) },
-        [P_QSA_PREP]     = { "qsa_prep.spv",                 6, sizeof(PcQsaPrep) },
+        [P_GDN_RECUR_M2]      = { "gdn_recur_m2.spv",             8, sizeof(PcGdnRecurM2) },
+        [P_GDN_RECUR_MB]      = { "gdn_recur_mb.spv",             7, sizeof(PcGdnRecurMb) },
+        [P_GDN_RECUR_NORM_MB] = { "gdn_recur_norm_mb.spv",        3, sizeof(PcGdnRecurMb) },
+        [P_QSA_PREP]          = { "qsa_prep.spv",                 6, sizeof(PcQsaPrep) },
         [P_QSA_PREP_MB]  = { "qsa_prep_mb.spv",              6, sizeof(PcQsaPrepMb) },
         [P_QSA_ATTN]     = { "qsa_attn.spv",                 5, sizeof(PcQsaAttn) },
         [P_QSA_ATTN_MB]  = { "qsa_attn_mb.spv",              5, sizeof(PcQsaAttnMb) },

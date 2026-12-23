@@ -2,20 +2,24 @@
 #include "common.glsl"
 #include "gdn_recur_pair.glsl"
 
-// Batched multi-token (n_tok = 2 * n_units, n_units >= 1) GDN Part 2 (Recurrent Delta Rule).
-// Runs all n_units pairs in ONE dispatch, keeping the 2-bank 4 MB STATE hot in L2 cache,
-// while executing the exact same per-pair GLSL source (gdn_recur_pair.glsl), uniform scalar
-// evaluation, shared memory layout, alternating-bank STATE updates, and xor_reduce32 tree as
-// gdn_recur_m2.comp so register pressure, control flow, and FP lowering match by construction.
-// Dispatch: (values, 1, 1) = (32, 1, 1) with 128 threads/group.
-layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+// Batched multi-token (n_tok = 2 * n_units, n_units >= 1) GDN Part 2a (Recurrent Delta Rule).
+// Keeps the entire 128x64 half-head STATE tile on-chip across all n_units pairs in ONE dispatch:
+//   - rows 0..103  in shared memory sh_state[104 * 64] = 26,624 B (+ 2,048 B q/k = 28.0 KB < 32 KB)
+//   - rows 104..127 in 6 vec4 scalar registers (24 FP32 regs, zero local arrays, zero private spills)
+// Eliminates 100% of per-pair global STATE traffic (reads STATE once before the loop, writes
+// STATE[last_bank] and STATE[alt_bank] once at the end -> bit-exact 2-bank state matching gdn_recur_m2).
+// Every pair executes the exact same shared-source macros from gdn_recur_pair.glsl (uniform scalars,
+// identical 4x-unrolled Pass 1 -> correction -> Pass 2 FP32 order). Writes raw BF16-rounded y0/y1 to
+// OUT[]; gdn_recur_norm_mb.comp then applies the exact GDN_RECUR_PAIR_NORM_OUT_YF epilogue in-place.
+// Dispatch: (values, 2, 1) = (32, 2, 1) with 64 threads/group (1 full Adreno 840 wave, 64 waves total).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };        // [n_tok * x_stride]
 layout(set = 0, binding = 1) readonly buffer FrontBuf { float FRONT[]; };  // [n_tok * ch]
 layout(set = 0, binding = 2) buffer StateBuf { float STATE[]; };           // [2 * values * 128 * 128]
 layout(set = 0, binding = 3) readonly buffer AlogBuf { float ALOG[]; };    // [values]
 layout(set = 0, binding = 4) readonly buffer DtBuf { float DT[]; };        // [values]
-layout(set = 0, binding = 5) readonly buffer NormBuf { float NORM[]; };    // [128]
+layout(set = 0, binding = 5) readonly buffer NormBuf { float NORM[]; };    // [128] (kept for 7-binding layout compat)
 layout(set = 0, binding = 6) writeonly buffer OutBuf { uint16_t OUT[]; };  // [n_tok * values * 128]
 
 layout(push_constant) uniform PC {
@@ -34,21 +38,52 @@ shared float sh_q0[128];
 shared float sh_k0[128];
 shared float sh_q1[128];
 shared float sh_k1[128];
-shared float sh_ys0[4];
-shared float sh_ys1[4];
+shared float sh_state[104u * 64u];
 
 void main() {
     if (pc.n_tok < 2u) return;
-    uint d = gl_LocalInvocationID.x; // 0..127
-    uint head = gl_WorkGroupID.x;    // 0..31
+    uint tid = gl_LocalInvocationID.x;            // 0..63
+    uint head = gl_WorkGroupID.x;                 // 0..values-1
+    uint tile = gl_WorkGroupID.y;                 // 0..1 (half-head column tile)
+    uint d = tile * 64u + tid;                    // 0..127
     uint ch = pc.keys * 256u + pc.values * 128u;
     uint kh = head / (pc.values / pc.keys);
     uint bank_elems = pc.values * 128u * 128u;
+    uint out_stride = pc.values * 128u;
     uint n_units = pc.n_tok >> 1u;
 
     float alog = exp(ALOG[head]);
     float dt = DT[head];
-    float norm_d_cached = NORM[d];
+
+    uint init_base = pc.cur_bank * bank_elems + head * 128u * 128u;
+    uint last_bank = pc.cur_bank ^ ((n_units - 1u) & 1u);
+    uint alt_bank = 1u - last_bank;
+    uint last_base = last_bank * bank_elems + head * 128u * 128u;
+    uint alt_base = alt_bank * bank_elems + head * 128u * 128u;
+
+    // Load initial STATE[cur_bank] ONCE into on-chip sh_state[0..103] + registers sr0..sr5 (104..127).
+    for (uint j = 0u; j < 104u; j += 4u) {
+        sh_state[(j + 0u) * 64u + tid] = STATE[init_base + (j + 0u) * 128u + d];
+        sh_state[(j + 1u) * 64u + tid] = STATE[init_base + (j + 1u) * 128u + d];
+        sh_state[(j + 2u) * 64u + tid] = STATE[init_base + (j + 2u) * 128u + d];
+        sh_state[(j + 3u) * 64u + tid] = STATE[init_base + (j + 3u) * 128u + d];
+    }
+    vec4 sr0 = vec4(STATE[init_base + 104u * 128u + d], STATE[init_base + 105u * 128u + d],
+                    STATE[init_base + 106u * 128u + d], STATE[init_base + 107u * 128u + d]);
+    vec4 sr1 = vec4(STATE[init_base + 108u * 128u + d], STATE[init_base + 109u * 128u + d],
+                    STATE[init_base + 110u * 128u + d], STATE[init_base + 111u * 128u + d]);
+    vec4 sr2 = vec4(STATE[init_base + 112u * 128u + d], STATE[init_base + 113u * 128u + d],
+                    STATE[init_base + 114u * 128u + d], STATE[init_base + 115u * 128u + d]);
+    vec4 sr3 = vec4(STATE[init_base + 116u * 128u + d], STATE[init_base + 117u * 128u + d],
+                    STATE[init_base + 118u * 128u + d], STATE[init_base + 119u * 128u + d]);
+    vec4 sr4 = vec4(STATE[init_base + 120u * 128u + d], STATE[init_base + 121u * 128u + d],
+                    STATE[init_base + 122u * 128u + d], STATE[init_base + 123u * 128u + d]);
+    vec4 sr5 = vec4(STATE[init_base + 124u * 128u + d], STATE[init_base + 125u * 128u + d],
+                    STATE[init_base + 126u * 128u + d], STATE[init_base + 127u * 128u + d]);
+
+    uint q_head = kh * 128u;
+    uint k_head = pc.keys * 128u + kh * 128u;
+    uint v_off = 2u * pc.keys * 128u + head * 128u + d;
 
     for (uint u = 0u; u < n_units; ++u) {
         uint t0 = pc.tok_off + (u << 1u);
@@ -57,23 +92,24 @@ void main() {
         uint f1 = t1 * ch;
         uint x0 = t0 * pc.x_stride;
         uint x1 = t1 * pc.x_stride;
-        uint cur_b = pc.cur_bank ^ (u & 1u);
-        uint cur_base = cur_b * bank_elems + head * 128u * 128u;
-        uint alt_base = (1u - cur_b) * bank_elems + head * 128u * 128u;
 
-        sh_q0[d] = FRONT[f0 + kh * 128u + d];
-        sh_k0[d] = FRONT[f0 + pc.keys * 128u + kh * 128u + d];
-        sh_q1[d] = FRONT[f1 + kh * 128u + d];
-        sh_k1[d] = FRONT[f1 + pc.keys * 128u + kh * 128u + d];
+        sh_q0[tid]       = FRONT[f0 + q_head + tid];
+        sh_q0[tid + 64u] = FRONT[f0 + q_head + tid + 64u];
+        sh_k0[tid]       = FRONT[f0 + k_head + tid];
+        sh_k0[tid + 64u] = FRONT[f0 + k_head + tid + 64u];
+        sh_q1[tid]       = FRONT[f1 + q_head + tid];
+        sh_q1[tid + 64u] = FRONT[f1 + q_head + tid + 64u];
+        sh_k1[tid]       = FRONT[f1 + k_head + tid];
+        sh_k1[tid + 64u] = FRONT[f1 + k_head + tid + 64u];
         barrier();
 
         GDN_RECUR_PAIR_SCALARS(
             x0 + ch + pc.values * 129u + head,
             x0 + ch + pc.values * 128u + head,
-            f0 + 2u * pc.keys * 128u + head * 128u + d,
+            f0 + v_off,
             x1 + ch + pc.values * 129u + head,
             x1 + ch + pc.values * 128u + head,
-            f1 + 2u * pc.keys * 128u + head * 128u + d
+            f1 + v_off
         )
 
         float dot_k0_k1 = 0.0;
@@ -83,14 +119,86 @@ void main() {
         float y1 = 0.0;
         float correction0, correction1;
 
-        GDN_RECUR_PAIR_PASS1_PASS2(cur_base, alt_base)
+        for (uint j = 0u; j < 104u; j += 4u) {
+            float s0 = sh_state[(j + 0u) * 64u + tid];
+            float s1 = sh_state[(j + 1u) * 64u + tid];
+            float s2 = sh_state[(j + 2u) * 64u + tid];
+            float s3 = sh_state[(j + 3u) * 64u + tid];
+            GDN_RECUR_PAIR_PASS1_STEP4(j, s0, s1, s2, s3)
+        }
+        GDN_RECUR_PAIR_PASS1_STEP4(104u, sr0.x, sr0.y, sr0.z, sr0.w)
+        GDN_RECUR_PAIR_PASS1_STEP4(108u, sr1.x, sr1.y, sr1.z, sr1.w)
+        GDN_RECUR_PAIR_PASS1_STEP4(112u, sr2.x, sr2.y, sr2.z, sr2.w)
+        GDN_RECUR_PAIR_PASS1_STEP4(116u, sr3.x, sr3.y, sr3.z, sr3.w)
+        GDN_RECUR_PAIR_PASS1_STEP4(120u, sr4.x, sr4.y, sr4.z, sr4.w)
+        GDN_RECUR_PAIR_PASS1_STEP4(124u, sr5.x, sr5.y, sr5.z, sr5.w)
 
-        GDN_RECUR_PAIR_NORM_OUT(
-            x0 + ch + head * 128u + d,
-            x1 + ch + head * 128u + d,
-            t0 * out_stride + head * 128u + d,
-            t1 * out_stride + head * 128u + d,
-            norm_d_cached
-        )
+        GDN_RECUR_PAIR_COMPUTE_CORR()
+
+        // Preserve inactive bank STATE[last_base] = S_{n-2} (when n_units == 1, init_base == last_base already holds S_0).
+        if (u + 1u == n_units && n_units > 1u) {
+            for (uint j = 0u; j < 104u; j += 4u) {
+                STATE[last_base + (j + 0u) * 128u + d] = sh_state[(j + 0u) * 64u + tid];
+                STATE[last_base + (j + 1u) * 128u + d] = sh_state[(j + 1u) * 64u + tid];
+                STATE[last_base + (j + 2u) * 128u + d] = sh_state[(j + 2u) * 64u + tid];
+                STATE[last_base + (j + 3u) * 128u + d] = sh_state[(j + 3u) * 64u + tid];
+            }
+            STATE[last_base + 104u * 128u + d] = sr0.x; STATE[last_base + 105u * 128u + d] = sr0.y;
+            STATE[last_base + 106u * 128u + d] = sr0.z; STATE[last_base + 107u * 128u + d] = sr0.w;
+            STATE[last_base + 108u * 128u + d] = sr1.x; STATE[last_base + 109u * 128u + d] = sr1.y;
+            STATE[last_base + 110u * 128u + d] = sr1.z; STATE[last_base + 111u * 128u + d] = sr1.w;
+            STATE[last_base + 112u * 128u + d] = sr2.x; STATE[last_base + 113u * 128u + d] = sr2.y;
+            STATE[last_base + 114u * 128u + d] = sr2.z; STATE[last_base + 115u * 128u + d] = sr2.w;
+            STATE[last_base + 116u * 128u + d] = sr3.x; STATE[last_base + 117u * 128u + d] = sr3.y;
+            STATE[last_base + 118u * 128u + d] = sr3.z; STATE[last_base + 119u * 128u + d] = sr3.w;
+            STATE[last_base + 120u * 128u + d] = sr4.x; STATE[last_base + 121u * 128u + d] = sr4.y;
+            STATE[last_base + 122u * 128u + d] = sr4.z; STATE[last_base + 123u * 128u + d] = sr4.w;
+            STATE[last_base + 124u * 128u + d] = sr5.x; STATE[last_base + 125u * 128u + d] = sr5.y;
+            STATE[last_base + 126u * 128u + d] = sr5.z; STATE[last_base + 127u * 128u + d] = sr5.w;
+        }
+
+        for (uint j = 0u; j < 104u; j += 4u) {
+            uint s0_i = (j + 0u) * 64u + tid;
+            uint s1_i = (j + 1u) * 64u + tid;
+            uint s2_i = (j + 2u) * 64u + tid;
+            uint s3_i = (j + 3u) * 64u + tid;
+            float r0 = sh_state[s0_i];
+            float r1 = sh_state[s1_i];
+            float r2 = sh_state[s2_i];
+            float r3 = sh_state[s3_i];
+            GDN_RECUR_PAIR_PASS2_STEP4(j, r0, r1, r2, r3, sh_state[s0_i], sh_state[s1_i], sh_state[s2_i], sh_state[s3_i])
+        }
+        GDN_RECUR_PAIR_PASS2_STEP4(104u, sr0.x, sr0.y, sr0.z, sr0.w, sr0.x, sr0.y, sr0.z, sr0.w)
+        GDN_RECUR_PAIR_PASS2_STEP4(108u, sr1.x, sr1.y, sr1.z, sr1.w, sr1.x, sr1.y, sr1.z, sr1.w)
+        GDN_RECUR_PAIR_PASS2_STEP4(112u, sr2.x, sr2.y, sr2.z, sr2.w, sr2.x, sr2.y, sr2.z, sr2.w)
+        GDN_RECUR_PAIR_PASS2_STEP4(116u, sr3.x, sr3.y, sr3.z, sr3.w, sr3.x, sr3.y, sr3.z, sr3.w)
+        GDN_RECUR_PAIR_PASS2_STEP4(120u, sr4.x, sr4.y, sr4.z, sr4.w, sr4.x, sr4.y, sr4.z, sr4.w)
+        GDN_RECUR_PAIR_PASS2_STEP4(124u, sr5.x, sr5.y, sr5.z, sr5.w, sr5.x, sr5.y, sr5.z, sr5.w)
+
+        // Stage exact BF16-rounded y0/y1 in OUT[] for gdn_recur_norm_mb.comp (matches yf0 = bf(to_bf16(y0))).
+        OUT[t0 * out_stride + head * 128u + d] = to_bf16(y0);
+        OUT[t1 * out_stride + head * 128u + d] = to_bf16(y1);
+
+        if (u + 1u < n_units) barrier();
     }
+
+    // Write final live STATE[alt_bank] = S_n ONCE.
+    for (uint j = 0u; j < 104u; j += 4u) {
+        STATE[alt_base + (j + 0u) * 128u + d] = sh_state[(j + 0u) * 64u + tid];
+        STATE[alt_base + (j + 1u) * 128u + d] = sh_state[(j + 1u) * 64u + tid];
+        STATE[alt_base + (j + 2u) * 128u + d] = sh_state[(j + 2u) * 64u + tid];
+        STATE[alt_base + (j + 3u) * 128u + d] = sh_state[(j + 3u) * 64u + tid];
+    }
+    STATE[alt_base + 104u * 128u + d] = sr0.x; STATE[alt_base + 105u * 128u + d] = sr0.y;
+    STATE[alt_base + 106u * 128u + d] = sr0.z; STATE[alt_base + 107u * 128u + d] = sr0.w;
+    STATE[alt_base + 108u * 128u + d] = sr1.x; STATE[alt_base + 109u * 128u + d] = sr1.y;
+    STATE[alt_base + 110u * 128u + d] = sr1.z; STATE[alt_base + 111u * 128u + d] = sr1.w;
+    STATE[alt_base + 112u * 128u + d] = sr2.x; STATE[alt_base + 113u * 128u + d] = sr2.y;
+    STATE[alt_base + 114u * 128u + d] = sr2.z; STATE[alt_base + 115u * 128u + d] = sr2.w;
+    STATE[alt_base + 116u * 128u + d] = sr3.x; STATE[alt_base + 117u * 128u + d] = sr3.y;
+    STATE[alt_base + 118u * 128u + d] = sr3.z; STATE[alt_base + 119u * 128u + d] = sr3.w;
+    STATE[alt_base + 120u * 128u + d] = sr4.x; STATE[alt_base + 121u * 128u + d] = sr4.y;
+    STATE[alt_base + 122u * 128u + d] = sr4.z; STATE[alt_base + 123u * 128u + d] = sr4.w;
+    STATE[alt_base + 124u * 128u + d] = sr5.x; STATE[alt_base + 125u * 128u + d] = sr5.y;
+    STATE[alt_base + 126u * 128u + d] = sr5.z; STATE[alt_base + 127u * 128u + d] = sr5.w;
 }

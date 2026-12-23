@@ -112,7 +112,8 @@ enum {
     VK_PIPE_Q4_GEMV_M2_LORA = 106,
     VK_PIPE_HC_WB_NORM_M2_LORA = 107,
     VK_PIPE_GDN_RECUR_M2_LORA = 108,
-    VK_PIPE_COUNT = 109
+    VK_PIPE_GDN_RECUR_NORM_MB = 109,
+    VK_PIPE_COUNT = 110
 };
 
 typedef struct TfVkSpv {

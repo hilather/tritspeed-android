@@ -1,0 +1,56 @@
+#version 450
+#include "common.glsl"
+#include "gdn_recur_pair.glsl"
+
+// Batched multi-token (n_tok = 2 * n_units, n_units >= 1) GDN Part 2b: RMSNorm + gate epilogue.
+// Reads BF16-rounded raw recurrence outputs y0/y1 staged by gdn_recur_mb.comp in OUT[] and
+// overwrites OUT[] in-place using the exact GDN_RECUR_PAIR_NORM_OUT_YF macro from gdn_recur_pair.glsl.
+// Dispatch: (values, n_tok / 2, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };    // [n_tok * x_stride]
+layout(set = 0, binding = 1) readonly buffer NormBuf { float NORM[]; }; // [128]
+layout(set = 0, binding = 2) buffer OutBuf { uint16_t OUT[]; };         // [n_tok * values * 128] (in-place)
+
+layout(push_constant) uniform PC {
+    uint keys;          // 16
+    uint values;        // 32
+    uint gate_sigmoid;  // 1 = sigmoid, 0 = silu
+    uint norm_mid_bf16; // 1 = true
+    float eps;
+    uint cur_bank;      // unused (matches PcGdnRecurMb layout for direct reuse)
+    uint x_stride;      // element stride between tokens in X (PW_STRIDE)
+    uint n_tok;         // even, >= 2
+    uint tok_off;       // starting token offset in X, OUT
+} pc;
+
+shared float sh_ys0[4];
+shared float sh_ys1[4];
+
+void main() {
+    uint u = gl_WorkGroupID.y;
+    uint n_units = pc.n_tok >> 1u;
+    if (u >= n_units) return;
+    uint d = gl_LocalInvocationID.x; // 0..127
+    uint head = gl_WorkGroupID.x;    // 0..values-1
+    uint ch = pc.keys * 256u + pc.values * 128u;
+    uint stride = pc.values * 128u;
+
+    uint t0 = pc.tok_off + (u << 1u);
+    uint t1 = t0 + 1u;
+    uint x0 = t0 * pc.x_stride;
+    uint x1 = t1 * pc.x_stride;
+    uint o0 = t0 * stride + head * 128u + d;
+    uint o1 = t1 * stride + head * 128u + d;
+
+    float yf0 = bf(OUT[o0]);
+    float yf1 = bf(OUT[o1]);
+
+    GDN_RECUR_PAIR_NORM_OUT_YF(
+        x0 + ch + head * 128u + d,
+        x1 + ch + head * 128u + d,
+        o0,
+        o1,
+        NORM[d]
+    )
+}

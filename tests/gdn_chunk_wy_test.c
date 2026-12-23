@@ -107,18 +107,20 @@ int main(void) {
     const uint32_t BANK_ELEMS = VALUES * 128u * 128u; /* 524288 */
     const uint32_t MAX_TOK = 516;                    /* 512 + tok_off=4 */
 
-    size_t len_ref = 0, len_c16 = 0, len_c32 = 0;
+    size_t len_ref = 0, len_ref_norm = 0, len_c16 = 0, len_c32 = 0;
     uint32_t *spv_ref = load_spv("engine/vulkan_m1/shaders/spv/gdn_recur_mb.spv", &len_ref);
+    uint32_t *spv_ref_norm = load_spv("engine/vulkan_m1/shaders/spv/gdn_recur_norm_mb.spv", &len_ref_norm);
     uint32_t *spv_c16 = load_spv("engine/vulkan_m1/shaders/spv/gdn_recur_chunk16.spv", &len_c16);
     uint32_t *spv_c32 = load_spv("engine/vulkan_m1/shaders/spv/gdn_recur_chunk32.spv", &len_c32);
-    if (!spv_ref || !spv_c16 || !spv_c32) return 1;
+    if (!spv_ref || !spv_ref_norm || !spv_c16 || !spv_c32) return 1;
 
-    TfVkSpv pipes[3] = {
+    TfVkSpv pipes[4] = {
         { spv_ref, len_ref, 7, sizeof(PcGdnRecurMb) },
         { spv_c16, len_c16, 7, sizeof(PcGdnRecurMb) },
         { spv_c32, len_c32, 7, sizeof(PcGdnRecurMb) },
+        { spv_ref_norm, len_ref_norm, 3, sizeof(PcGdnRecurMb) },
     };
-    void *vk = tf_vk_l0_open(pipes, 3);
+    void *vk = tf_vk_l0_open(pipes, 4);
     if (!vk) {
         fprintf(stderr, "tf_vk_l0_open failed\n");
         return 1;
@@ -152,9 +154,11 @@ int main(void) {
     }
 
     int ids_ref[7] = { b_x, b_f, b_sr, b_a, b_dt, b_n, b_or };
+    int ids_ref_norm[3] = { b_x, b_n, b_or };
     int ids_c16[7] = { b_x, b_f, b_s16, b_a, b_dt, b_n, b_o16 };
     int ids_c32[7] = { b_x, b_f, b_s32, b_a, b_dt, b_n, b_o32 };
     int s_ref = tf_vk_l0_make_set(vk, 0, ids_ref, 7);
+    int s_ref_norm = tf_vk_l0_make_set(vk, 3, ids_ref_norm, 3);
     int s_c16 = tf_vk_l0_make_set(vk, 1, ids_c16, 7);
     int s_c32 = tf_vk_l0_make_set(vk, 2, ids_c32, 7);
 
@@ -263,7 +267,8 @@ int main(void) {
         };
 
         if (tf_vk_l0_begin(vk) != 0) { fprintf(stderr, "begin failed\n"); return 1; }
-        tf_vk_l0_dispatch(vk, 0, s_ref, &pc, sizeof(pc), VALUES, 1, 1);
+        tf_vk_l0_dispatch(vk, 0, s_ref, &pc, sizeof(pc), VALUES, 2, 1);
+        tf_vk_l0_dispatch(vk, 3, s_ref_norm, &pc, sizeof(pc), VALUES, tc.n_tok >> 1u, 1);
         tf_vk_l0_dispatch(vk, 1, s_c16, &pc, sizeof(pc), VALUES, 1, 1);
         tf_vk_l0_dispatch(vk, 2, s_c32, &pc, sizeof(pc), VALUES, 1, 1);
         if (tf_vk_l0_submit_wait(vk) != 0) { fprintf(stderr, "submit failed\n"); return 1; }
@@ -372,6 +377,7 @@ int main(void) {
     free(init_state);
     tf_vk_l0_close(vk);
     free(spv_ref);
+    free(spv_ref_norm);
     free(spv_c16);
     free(spv_c32);
     if (!failed) printf("PASS: chunk16 and chunk32 WY DeltaNet recurrence match sequential reference within FP32 reassociation.\n");

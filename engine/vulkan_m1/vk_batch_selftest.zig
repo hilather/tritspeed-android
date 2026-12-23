@@ -13,6 +13,7 @@ const std = @import("std");
 pub const VK_PIPE_GDN_RECUR_M2: u32 = 25;
 pub const VK_PIPE_GDN_RECUR_MB: u32 = 55;
 pub const VK_PIPE_GDN_RECUR_M2_DYN: u32 = 103;
+pub const VK_PIPE_GDN_RECUR_NORM_MB: u32 = 109;
 
 pub const TfVkSpv = extern struct {
     words: ?[*]const u32,
@@ -66,7 +67,7 @@ fn nowNs() u64 {
 }
 
 pub const GdnRecurMode = enum {
-    /// Single-dispatch batched `gdn_recur_mb` (fastest; used whenever verified 0-bit-diff vs m2).
+    /// Shmem-resident batched `gdn_recur_mb` + `gdn_recur_norm_mb` (fastest; used whenever verified 0-bit-diff vs m2).
     mb,
     /// Per-pair `gdn_recur_m2.spv` with dynamic SSBO offsets (zero copy_u32, 1 descriptor set/layer).
     m2_dyn,
@@ -316,6 +317,7 @@ const GdnHarness = struct {
     // Descriptor sets
     s_rm2: i32,
     s_rmb: i32,
+    s_rmb_norm: i32,
     s_rm2_dyn: i32,
     has_dyn: bool,
 
@@ -329,10 +331,11 @@ const GdnHarness = struct {
     }
 
     fn init(all_pipes: []const TfVkSpv, keys: u32, values: u32, x_stride: u32, max_tot_tok: u32, want_dyn: bool) ?GdnHarness {
-        if (all_pipes.len <= VK_PIPE_GDN_RECUR_M2_DYN) return null;
+        if (all_pipes.len <= VK_PIPE_GDN_RECUR_NORM_MB) return null;
         var subset: [128]TfVkSpv = @splat(.{ .words = null, .byte_len = 0, .binding_count = 0, .pc_bytes = 0 });
         subset[VK_PIPE_GDN_RECUR_M2] = all_pipes[VK_PIPE_GDN_RECUR_M2];
         subset[VK_PIPE_GDN_RECUR_MB] = all_pipes[VK_PIPE_GDN_RECUR_MB];
+        subset[VK_PIPE_GDN_RECUR_NORM_MB] = all_pipes[VK_PIPE_GDN_RECUR_NORM_MB];
         if (want_dyn) {
             subset[VK_PIPE_GDN_RECUR_M2_DYN] = all_pipes[VK_PIPE_GDN_RECUR_M2_DYN];
         }
@@ -371,9 +374,11 @@ const GdnHarness = struct {
 
         const bufs_m2 = [_]i32{ bx_m2, bfr_m2, bst_m2, balog, bdt, bnorm, bout_m2, bundo };
         const bufs_mb = [_]i32{ bx_mb, bfr_mb, bst_mb, balog, bdt, bnorm, bout_mb };
+        const bufs_mb_norm = [_]i32{ bx_mb, bnorm, bout_mb };
         const s_rm2 = c.tf_vk_l0_make_set(vk, VK_PIPE_GDN_RECUR_M2, &bufs_m2, 8);
         const s_rmb = c.tf_vk_l0_make_set(vk, VK_PIPE_GDN_RECUR_MB, &bufs_mb, 7);
-        if (s_rm2 < 0 or s_rmb < 0) {
+        const s_rmb_norm = c.tf_vk_l0_make_set(vk, VK_PIPE_GDN_RECUR_NORM_MB, &bufs_mb_norm, 3);
+        if (s_rm2 < 0 or s_rmb < 0 or s_rmb_norm < 0) {
             c.tf_vk_l0_close(vk);
             return null;
         }
@@ -419,6 +424,7 @@ const GdnHarness = struct {
             .undo = undo,
             .s_rm2 = s_rm2,
             .s_rmb = s_rmb,
+            .s_rmb_norm = s_rmb_norm,
             .s_rm2_dyn = s_rm2_dyn,
             .has_dyn = has_dyn,
         };
@@ -505,7 +511,8 @@ const GdnHarness = struct {
                 .n_tok = tc.n_tok,
                 .tok_off = tc.tok_off,
             };
-            c.tf_vk_l0_dispatch(self.vk, VK_PIPE_GDN_RECUR_MB, self.s_rmb, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, 1, 1);
+            c.tf_vk_l0_dispatch(self.vk, VK_PIPE_GDN_RECUR_MB, self.s_rmb, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, 2, 1);
+            c.tf_vk_l0_dispatch(self.vk, VK_PIPE_GDN_RECUR_NORM_MB, self.s_rmb_norm, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, n_units, 1);
         } else {
             const x_tok_b: u64 = @as(u64, tc.x_stride) * 2;
             const fr_tok_b: u64 = @as(u64, self.ch) * 4;
@@ -556,6 +563,39 @@ const GdnHarness = struct {
             .oob_write = oob,
             .cand_ms = cand_ms,
             .ref_ms = 0.0,
+        };
+    }
+
+    const MbSplitTiming = struct {
+        recur_ms: f64,
+        norm_ms: f64,
+    };
+
+    fn timeMbSplit(self: *GdnHarness, tc: GdnCase) ?MbSplitTiming {
+        const n_units: u32 = tc.n_tok >> 1;
+        const pc_mb: PcGdnRecurMb = .{
+            .keys = tc.keys,
+            .values = tc.values,
+            .gate_sig = tc.gate_sig,
+            .norm_mid = tc.norm_mid,
+            .eps = tc.eps,
+            .cur_bank = tc.bank0,
+            .x_stride = tc.x_stride,
+            .n_tok = tc.n_tok,
+            .tok_off = tc.tok_off,
+        };
+        const t0 = nowNs();
+        if (c.tf_vk_l0_begin(self.vk) != 0) return null;
+        c.tf_vk_l0_dispatch(self.vk, VK_PIPE_GDN_RECUR_MB, self.s_rmb, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, 2, 1);
+        if (c.tf_vk_l0_submit_wait(self.vk) != 0) return null;
+        const t1 = nowNs();
+        if (c.tf_vk_l0_begin(self.vk) != 0) return null;
+        c.tf_vk_l0_dispatch(self.vk, VK_PIPE_GDN_RECUR_NORM_MB, self.s_rmb_norm, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, n_units, 1);
+        if (c.tf_vk_l0_submit_wait(self.vk) != 0) return null;
+        const t2 = nowNs();
+        return .{
+            .recur_ms = @as(f64, @floatFromInt(t1 - t0)) / 1e6,
+            .norm_ms = @as(f64, @floatFromInt(t2 - t1)) / 1e6,
         };
     }
 };
@@ -643,7 +683,16 @@ pub fn runGdnRecurSelftest(a: std.mem.Allocator, all_pipes: []const TfVkSpv) Pai
             );
         }
 
-        // Also benchmark and check zero-copy dynamic-offset gdn_recur_m2 on the full 512-tok tok_off=4 case.
+        // Also report recur vs norm split timing and zero-copy dynamic-offset gdn_recur_m2 on full 512-tok tok_off=4.
+        if (tc.n_tok == 512 and tc.tok_off == 4) {
+            @memcpy(h.st_mb, saved_st);
+            if (h.timeMbSplit(tc)) |sp| {
+                std.debug.print(
+                    "VK_SELFTEST gdn_recur_mb_split case={s} recur_ms={d:.2} norm_ms={d:.2} sum_ms={d:.2} single_submit_ms={d:.2}\n",
+                    .{ tc.name, sp.recur_ms, sp.norm_ms, sp.recur_ms + sp.norm_ms, res.cand_ms },
+                );
+            }
+        }
         if (h.has_dyn and tc.n_tok == 512 and tc.tok_off == 4) {
             @memcpy(h.st_mb, saved_st);
             const tot_tok: usize = @as(usize, tc.tok_off) + tc.n_tok;
@@ -708,6 +757,7 @@ pub const LiveProbeCtx = struct {
     // Existing descriptor sets on `vk`
     s_rm2: i32,
     s_rmb: i32,
+    s_rmb_norm: i32,
     // Buffer IDs needed only if `mb` fails and we test lazy `VK_PIPE_GDN_RECUR_M2_DYN`
     bx_mb_id: i32,
     bfr_mb_id: i32,
@@ -734,7 +784,7 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
         return .m2_copy;
     }
 
-    if (ctx.max_tok < 2 or ctx.s_rm2 < 0 or ctx.s_rmb < 0) return .m2_copy;
+    if (ctx.max_tok < 2 or ctx.s_rm2 < 0 or ctx.s_rmb < 0 or ctx.s_rmb_norm < 0) return .m2_copy;
     const t0 = nowNs();
     const ch: u32 = ctx.keys * 256 + ctx.values * 128;
     const out_stride: u32 = ctx.values * 128;
@@ -849,7 +899,8 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
             .tok_off = tc.tok_off,
         };
         if (c.tf_vk_l0_begin(ctx.vk) != 0) return .m2_copy;
-        c.tf_vk_l0_dispatch(ctx.vk, VK_PIPE_GDN_RECUR_MB, ctx.s_rmb, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, 1, 1);
+        c.tf_vk_l0_dispatch(ctx.vk, VK_PIPE_GDN_RECUR_MB, ctx.s_rmb, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, 2, 1);
+        c.tf_vk_l0_dispatch(ctx.vk, VK_PIPE_GDN_RECUR_NORM_MB, ctx.s_rmb_norm, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, n_units, 1);
         if (c.tf_vk_l0_submit_wait(ctx.vk) != 0) return .m2_copy;
 
         const out_d = compareBf16(ctx.out_mb[@as(usize, tc.tok_off) * out_stride ..][0 .. @as(usize, tc.n_tok) * out_stride], ref_slice);
