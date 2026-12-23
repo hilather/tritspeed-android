@@ -278,13 +278,22 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
                 fi
             done
         fi
+        vk_env=""
+        if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
+            vk_env="VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json"
+        fi
         echo "c test tests/ts_prefill_idot_mb_test.c"
         "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc tests/ts_prefill_idot_mb_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_prefill_idot_mb_test"
-        "$out/ts_prefill_idot_mb_test"
+        env $vk_env "$out/ts_prefill_idot_mb_test"
         if [ -f engine/vulkan_m1/shaders/spv/qsa_attn_coop_f16.spv ]; then
             echo "c test tests/qsa_attn_coop_test.c"
             "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc tests/qsa_attn_coop_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/qsa_attn_coop_test"
-            "$out/qsa_attn_coop_test"
+            env $vk_env "$out/qsa_attn_coop_test"
+        fi
+        if [ -f engine/vulkan_m1/shaders/spv/q4_gemv_sn_mb.spv ] && [ -f tests/batch_bitexact_test.c ]; then
+            echo "c test tests/batch_bitexact_test.c"
+            "$ZIG" cc -O2 -DSLAB_BYTES='(128ull*1024ull*1024ull)' $vk_inc tests/batch_bitexact_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/batch_bitexact_test"
+            env $vk_env "$out/batch_bitexact_test"
         fi
     fi
 else
