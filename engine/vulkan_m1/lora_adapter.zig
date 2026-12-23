@@ -160,6 +160,18 @@ pub const LoraAdapter = struct {
         return self.total_floats * @sizeOf(f32);
     }
 
+    pub fn residentBytesFor(self: *const LoraAdapter, bf16: bool) usize {
+        return self.total_floats * (if (bf16) @as(usize, @sizeOf(u16)) else @sizeOf(f32));
+    }
+
+    /// Quantize packed F32 adapter weights into BF16 (used only when TF_VK_LORA_BF16=1, off by default).
+    pub fn copyWeightsAsBf16(self: *const LoraAdapter, dst: []u16) void {
+        std.debug.assert(dst.len >= self.total_floats);
+        for (self.weights, 0..) |v, i| {
+            dst[i] = f32ToBf16(v);
+        }
+    }
+
     pub fn layer(self: *const LoraAdapter, L: usize) *const LayerModules {
         return &self.layers[L];
     }
@@ -523,12 +535,14 @@ pub fn loadFile(a: std.mem.Allocator, path: [:0]const u8, spec: ModelSpec, vhead
             const out_dim = tb.s0;
             const a_elems: usize = @as(usize, r) * @as(usize, in_dim);
             const b_elems: usize = @as(usize, out_dim) * @as(usize, r);
-            if (total_floats + a_elems + b_elems > std.math.maxInt(u32)) return Error.BadShape;
+            const a_pad: usize = (a_elems + 7) & ~@as(usize, 7);
+            const b_pad: usize = (b_elems + 7) & ~@as(usize, 7);
+            if (total_floats + a_pad + b_pad > std.math.maxInt(u32)) return Error.BadShape;
 
             const a_off: u32 = @intCast(total_floats);
-            total_floats += a_elems;
+            total_floats += a_pad;
             const b_off: u32 = @intCast(total_floats);
-            total_floats += b_elems;
+            total_floats += b_pad;
 
             layers[L].mods[ki] = .{
                 .present = true,
@@ -557,6 +571,7 @@ pub fn loadFile(a: std.mem.Allocator, path: [:0]const u8, spec: ModelSpec, vhead
 
     const weights = a.alloc(f32, total_floats) catch return Error.OutOfMemory;
     errdefer a.free(weights);
+    @memset(weights, 0.0);
     const raw_scratch = a.alloc(u8, max_tensor_elems * 4) catch return Error.OutOfMemory;
     defer a.free(raw_scratch);
     const tmp_f32 = a.alloc(f32, max_tensor_elems) catch return Error.OutOfMemory;

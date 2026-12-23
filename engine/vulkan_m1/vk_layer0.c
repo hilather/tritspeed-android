@@ -92,7 +92,8 @@ static int l0_pipe_is_lazy(uint32_t pipe_id) {
            pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB_SG64 ||
            (pipe_id >= VK_PIPE_QSA_PACK_Q_F16 && pipe_id <= VK_PIPE_QSA_ATTN_COOP_F16) ||
            (pipe_id >= VK_PIPE_LORA_A && pipe_id <= VK_PIPE_SHARED_GUA_LORA) ||
-           pipe_id == VK_PIPE_GDN_RECUR_M2_DYN;
+           pipe_id == VK_PIPE_GDN_RECUR_M2_DYN ||
+           (pipe_id >= VK_PIPE_LORA_A_PAIR && pipe_id <= VK_PIPE_GDN_RECUR_M2_LORA);
 }
 
 static void *l0_pipe_worker(void *arg) {
@@ -1035,7 +1036,7 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
     VkQueryPoolCreateInfo qpci = {
         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
         .queryType = VK_QUERY_TYPE_TIMESTAMP,
-        .queryCount = 16,
+        .queryCount = 32,
     };
     vkCreateQueryPool(c->device, &qpci, NULL, &c->qpool);
     return c;
@@ -1491,8 +1492,8 @@ void tf_vk_l0_ts(void *opaque, uint32_t idx) {
 
 int tf_vk_l0_ts_read(void *opaque, uint32_t count, double *out_ms) {
     VkCtx *c = (VkCtx *)opaque;
-    if (!c || !c->qpool || count > 16) return -1;
-    uint64_t vals[16] = {0};
+    if (!c || !c->qpool || count > 32) return -1;
+    uint64_t vals[32] = {0};
     if (vkGetQueryPoolResults(c->device, c->qpool, 0, count, sizeof(uint64_t) * count, vals,
                               sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS)
         return -1;

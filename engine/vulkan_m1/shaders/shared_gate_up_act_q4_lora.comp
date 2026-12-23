@@ -7,6 +7,8 @@
 // Dispatch: ((N + 3) / 4, (n_tok + 3) / 4, 1) with 64 threads/group (4 sub-warps x 16 lanes).
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint LORA_BF16 = 0u;
+
 layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
 layout(set = 0, binding = 1) readonly buffer WgBuf { uint WG8[]; };
 layout(set = 0, binding = 2) readonly buffer SgBuf { uint16_t SG[]; };
@@ -15,7 +17,7 @@ layout(set = 0, binding = 4) readonly buffer WuBuf { uint WU8[]; };
 layout(set = 0, binding = 5) readonly buffer SuBuf { uint16_t SU[]; };
 layout(set = 0, binding = 6) readonly buffer BuBuf { uint16_t BU[]; };
 layout(set = 0, binding = 7) writeonly buffer YBuf { uint16_t Y[]; };
-layout(set = 0, binding = 8) readonly buffer LoraWBuf { float LORA_W[]; };
+layout(set = 0, binding = 8) readonly buffer LoraWBuf { uint LORA_W[]; };
 layout(set = 0, binding = 9) readonly buffer LoraHBuf { float LORA_H[]; };
 
 layout(push_constant) uniform PC {
@@ -28,6 +30,14 @@ layout(push_constant) uniform PC {
     uint hg_off;  // float offset of H_gate [n_tok, rank_g] in LORA_H
     uint hu_off;  // float offset of H_up   [n_tok, rank_u] in LORA_H
 } pc;
+
+float load_lw(uint idx) {
+    if (LORA_BF16 != 0u) {
+        uint w = LORA_W[idx >> 1u];
+        return uintBitsToFloat(((idx & 1u) == 0u) ? ((w & 0xffffu) << 16u) : (w & 0xffff0000u));
+    }
+    return uintBitsToFloat(LORA_W[idx]);
+}
 
 float xor_reduce16(float v) {
     v += subgroupShuffleXor(v, 8u);
@@ -128,7 +138,7 @@ void main() {
     if (pc.bg_off != 0xffffffffu) {
         uint brow = pc.bg_off + c0 * rank_g;
         for (uint r = lane; r < rank_g; r += 16u) {
-            float bv = LORA_W[brow + r];
+            float bv = load_lw(brow + r);
             tg0 = fma(bv, LORA_H[pc.hg_off + (tok0 + 0u) * rank_g + r], tg0);
             if (cnt > 1u) tg1 = fma(bv, LORA_H[pc.hg_off + (tok0 + 1u) * rank_g + r], tg1);
             if (cnt > 2u) tg2 = fma(bv, LORA_H[pc.hg_off + (tok0 + 2u) * rank_g + r], tg2);
@@ -138,7 +148,7 @@ void main() {
     if (pc.bu_off != 0xffffffffu) {
         uint brow = pc.bu_off + c0 * rank_u;
         for (uint r = lane; r < rank_u; r += 16u) {
-            float bv = LORA_W[brow + r];
+            float bv = load_lw(brow + r);
             tu0 = fma(bv, LORA_H[pc.hu_off + (tok0 + 0u) * rank_u + r], tu0);
             if (cnt > 1u) tu1 = fma(bv, LORA_H[pc.hu_off + (tok0 + 1u) * rank_u + r], tu1);
             if (cnt > 2u) tu2 = fma(bv, LORA_H[pc.hu_off + (tok0 + 2u) * rank_u + r], tu2);

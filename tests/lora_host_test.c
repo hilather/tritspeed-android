@@ -43,6 +43,11 @@ typedef struct {
 } PcLoraA;
 
 typedef struct {
+    uint32_t k, rank0, rank1, a_off0, a_off1, h_off0, h_off1, x_stride, n_tok, tok_off;
+    float scale;
+} PcLoraAPair;
+
+typedef struct {
     uint32_t out_dim, rank, b_off, h_off, y_off, y_stride, n_tok, tok_off;
 } PcLoraBAdd;
 
@@ -55,10 +60,39 @@ typedef struct {
 } PcShGuaMb;
 
 typedef struct {
+    uint32_t n, k, out_off, act, streams, y_stride;
+} PcQ4M2;
+
+typedef struct {
+    uint32_t n, k, out_off, act, streams, y_stride;
+    uint32_t rank, b_off, h_off, lora_y0, lora_y1;
+} PcQ4M2Lora;
+
+typedef struct {
+    uint32_t hidden, streams, do_wb, round_hf;
+    float eps;
+    uint32_t inj_stride, tok_off;
+} PcWbNormM2;
+
+typedef struct {
+    uint32_t hidden, streams, do_wb, round_hf;
+    float eps;
+    uint32_t inj_stride, tok_off;
+    uint32_t rank, b_off, h_off;
+} PcWbNormM2Lora;
+
+typedef struct {
     uint32_t keys, values, gate_sig, norm_mid;
     float eps;
     uint32_t cur_bank, x_stride, has_pending;
 } PcGdnRecurM2;
+
+typedef struct {
+    uint32_t keys, values, gate_sig, norm_mid;
+    float eps;
+    uint32_t cur_bank, x_stride, has_pending;
+    uint32_t lora_rank, lora_b_off, lora_h_off;
+} PcGdnRecurM2Lora;
 
 typedef struct {
     uint32_t layer, slot, topk, pick_stride;
@@ -752,34 +786,521 @@ static int test_chain_indirect_lora(void *vk) {
     return fail;
 }
 
+static size_t count_f32_bit_diffs(const float *a, const float *b, size_t n) {
+    size_t d = 0;
+    for (size_t i = 0; i < n; ++i) {
+        uint32_t ua, ub;
+        memcpy(&ua, &a[i], 4);
+        memcpy(&ub, &b[i], 4);
+        if (ua != ub) d++;
+    }
+    return d;
+}
+
+static int test_lora_a_pair_bitexact(void *vk, uint32_t n_tok, uint32_t r0, uint32_t r1) {
+    const uint32_t K = D_DIM;
+    void *p_x = NULL, *p_w = NULL, *p_h_sep = NULL, *p_h_pair = NULL;
+    size_t a0_elems = (size_t)r0 * K;
+    size_t a1_elems = (size_t)r1 * K;
+    uint32_t h_half = n_tok * (r0 > r1 ? r0 : r1);
+    int32_t bx = tf_vk_l0_alloc(vk, (size_t)n_tok * K * 2, &p_x);
+    int32_t bw = tf_vk_l0_alloc(vk, (a0_elems + a1_elems) * 4, &p_w);
+    int32_t bh_sep = tf_vk_l0_alloc(vk, 2u * (size_t)h_half * 4, &p_h_sep);
+    int32_t bh_pair = tf_vk_l0_alloc(vk, 2u * (size_t)h_half * 4, &p_h_pair);
+    if (bx < 0 || bw < 0 || bh_sep < 0 || bh_pair < 0) return 1;
+
+    fill_bf16((uint16_t *)p_x, (size_t)n_tok * K, -0.5f, 0.5f);
+    fill_f32((float *)p_w, a0_elems + a1_elems, -0.02f, 0.02f);
+    memset(p_h_sep, 0, 2u * (size_t)h_half * 4);
+    memset(p_h_pair, 0, 2u * (size_t)h_half * 4);
+
+    int32_t sa = tf_vk_l0_make_set(vk, VK_PIPE_LORA_A, (int32_t[]){ bx, bw, bh_sep }, 3);
+    int32_t sp = tf_vk_l0_make_set(vk, VK_PIPE_LORA_A_PAIR, (int32_t[]){ bx, bw, bh_pair }, 3);
+    uint32_t gy = (n_tok + 3u) / 4u;
+    uint32_t rmax = r0 > r1 ? r0 : r1;
+    PcLoraA pa0 = { K, r0, 0u, 0u, K, n_tok, 0u, LORA_SCALE };
+    PcLoraA pa1 = { K, r1, (uint32_t)a0_elems, h_half, K, n_tok, 0u, LORA_SCALE };
+    PcLoraAPair pp = { K, r0, r1, 0u, (uint32_t)a0_elems, 0u, h_half, K, n_tok, 0u, LORA_SCALE };
+
+    if (tf_vk_l0_begin(vk) != 0) return 1;
+    tf_vk_l0_dispatch_nb(vk, VK_PIPE_LORA_A, sa, &pa0, sizeof(pa0), r0, gy, 1);
+    tf_vk_l0_dispatch_nb(vk, VK_PIPE_LORA_A, sa, &pa1, sizeof(pa1), r1, gy, 1);
+    tf_vk_l0_dispatch_nb(vk, VK_PIPE_LORA_A_PAIR, sp, &pp, sizeof(pp), rmax, gy, 2);
+    if (tf_vk_l0_submit_wait(vk) != 0) return 1;
+
+    size_t diffs = count_f32_bit_diffs((const float *)p_h_sep, (const float *)p_h_pair, 2u * (size_t)h_half);
+    int fail = (diffs != 0);
+    printf("  %-34s n_tok=%2u r=(%u,%u) bit_diffs=%zu %s\n",
+           "lora_a_pair vs 2x lora_a", n_tok, r0, r1, diffs, fail ? "FAIL" : "OK");
+    return fail;
+}
+
+static int test_fused_m2_kernels_bitexact(void *vk, int bf16_mode) {
+    const uint32_t N_TOK = 2u, R = LORA_RANK, S = 4u, D = D_DIM, MI = MI_DIM;
+    const char *tag = bf16_mode ? "BF16" : "F32";
+    int fails = 0;
+
+    /* (A) shared_gate_up_act_q4_m2_lora vs shared_gate_up_act_q4_lora (0-bit diff) */
+    {
+        const uint32_t G = D / 64u;
+        void *p_x = NULL, *p_wg = NULL, *p_sg = NULL, *p_bg = NULL;
+        void *p_wu = NULL, *p_su = NULL, *p_bu = NULL;
+        void *p_y0 = NULL, *p_y1 = NULL, *p_lw = NULL, *p_lh = NULL;
+        size_t ag_off = 0, bg_off = (size_t)R * D;
+        size_t au_off = bg_off + (size_t)MI * R, bu_off = au_off + (size_t)R * D;
+        size_t tot_w = bu_off + (size_t)MI * R;
+        uint32_t h_half = N_TOK * R;
+        int32_t bx = tf_vk_l0_alloc(vk, N_TOK * D * 2, &p_x);
+        int32_t bwg = tf_vk_l0_alloc(vk, (size_t)MI * D / 2, &p_wg);
+        int32_t bsg = tf_vk_l0_alloc(vk, (size_t)MI * G * 2, &p_sg);
+        int32_t bbg = tf_vk_l0_alloc(vk, (size_t)MI * G * 2, &p_bg);
+        int32_t bwu = tf_vk_l0_alloc(vk, (size_t)MI * D / 2, &p_wu);
+        int32_t bsu = tf_vk_l0_alloc(vk, (size_t)MI * G * 2, &p_su);
+        int32_t bbu = tf_vk_l0_alloc(vk, (size_t)MI * G * 2, &p_bu);
+        int32_t by0 = tf_vk_l0_alloc(vk, N_TOK * MI * 2, &p_y0);
+        int32_t by1 = tf_vk_l0_alloc(vk, N_TOK * MI * 2, &p_y1);
+        int32_t blw = tf_vk_l0_alloc(vk, tot_w * (bf16_mode ? 2u : 4u), &p_lw);
+        int32_t blh = tf_vk_l0_alloc(vk, 2u * h_half * 4, &p_lh);
+        if (bx < 0 || by0 < 0 || by1 < 0 || blw < 0) return 1;
+
+        fill_bf16((uint16_t *)p_x, N_TOK * D, -0.5f, 0.5f);
+        for (size_t i = 0; i < (size_t)MI * (D / 8u); ++i) {
+            ((uint32_t *)p_wg)[i] = xorshift32();
+            ((uint32_t *)p_wu)[i] = xorshift32();
+        }
+        fill_bf16((uint16_t *)p_sg, (size_t)MI * G, 0.001f, 0.02f);
+        fill_bf16((uint16_t *)p_bg, (size_t)MI * G, -0.15f, 0.05f);
+        fill_bf16((uint16_t *)p_su, (size_t)MI * G, 0.001f, 0.02f);
+        fill_bf16((uint16_t *)p_bu, (size_t)MI * G, -0.15f, 0.05f);
+        float *w_f32 = (float *)malloc(tot_w * 4);
+        fill_f32(w_f32, tot_w, -0.02f, 0.02f);
+        if (bf16_mode) {
+            uint16_t *dst = (uint16_t *)p_lw;
+            for (size_t i = 0; i < tot_w; ++i) dst[i] = f32_to_bf16(w_f32[i]);
+        } else {
+            memcpy(p_lw, w_f32, tot_w * 4);
+        }
+
+        int32_t sp = tf_vk_l0_make_set(vk, VK_PIPE_LORA_A_PAIR, (int32_t[]){ bx, blw, blh }, 3);
+        int32_t s0 = tf_vk_l0_make_set(vk, VK_PIPE_SHARED_GUA_Q4_LORA,
+            (int32_t[]){ bx, bwg, bsg, bbg, bwu, bsu, bbu, by0, blw, blh }, 10);
+        int32_t s1 = tf_vk_l0_make_set(vk, VK_PIPE_SHARED_GUA_Q4_M2_LORA,
+            (int32_t[]){ bx, bwg, bsg, bbg, bwu, bsu, bbu, by1, blw, blh }, 10);
+
+        PcLoraAPair pp = { D, R, R, (uint32_t)ag_off, (uint32_t)au_off, 0u, h_half, D, N_TOK, 0u, LORA_SCALE };
+        PcShGuaLora pl = { MI, D, N_TOK, R | (R << 16), (uint32_t)bg_off, (uint32_t)bu_off, 0u, h_half };
+        if (tf_vk_l0_begin(vk) != 0) return 1;
+        tf_vk_l0_dispatch(vk, VK_PIPE_LORA_A_PAIR, sp, &pp, sizeof(pp), R, 1, 2);
+        tf_vk_l0_dispatch_nb(vk, VK_PIPE_SHARED_GUA_Q4_LORA, s0, &pl, sizeof(pl), (MI + 3u) / 4u, 1, 1);
+        tf_vk_l0_dispatch_nb(vk, VK_PIPE_SHARED_GUA_Q4_M2_LORA, s1, &pl, sizeof(pl), (MI + 7u) / 8u, 1, 1);
+        if (tf_vk_l0_submit_wait(vk) != 0) return 1;
+
+        size_t diffs = count_u16_diffs((const uint16_t *)p_y0, (const uint16_t *)p_y1, N_TOK * MI);
+        int fail = (diffs != 0);
+        if (bf16_mode) {
+            /* Also measure BF16 rel_l2 vs exact F32 FP64 CPU reference */
+            uint16_t *Y_ref = (uint16_t *)malloc(N_TOK * MI * 2);
+            double hg[64], hu[64];
+            const uint16_t *X = (const uint16_t *)p_x;
+            const uint32_t *WG8 = (const uint32_t *)p_wg, *WU8 = (const uint32_t *)p_wu;
+            const uint16_t *SG = (const uint16_t *)p_sg, *BG = (const uint16_t *)p_bg;
+            const uint16_t *SU = (const uint16_t *)p_su, *BU = (const uint16_t *)p_bu;
+            for (uint32_t t = 0; t < N_TOK; ++t) {
+                for (uint32_t r = 0; r < R; ++r) {
+                    double ag = 0.0, au = 0.0;
+                    for (uint32_t k = 0; k < D; ++k) {
+                        double xv = (double)bf16_to_f32(X[t * D + k]);
+                        ag += (double)w_f32[ag_off + (size_t)r * D + k] * xv;
+                        au += (double)w_f32[au_off + (size_t)r * D + k] * xv;
+                    }
+                    hg[r] = ag * (double)LORA_SCALE;
+                    hu[r] = au * (double)LORA_SCALE;
+                }
+                for (uint32_t c = 0; c < MI; ++c) {
+                    double tg = 0.0, tu = 0.0;
+                    for (uint32_t g = 0; g < G; ++g) {
+                        double scg = bf16_to_f32(SG[c * G + g]), big = bf16_to_f32(BG[c * G + g]);
+                        double scu = bf16_to_f32(SU[c * G + g]), biu = bf16_to_f32(BU[c * G + g]);
+                        double sg_a = 0.0, su_a = 0.0, asum = 0.0;
+                        for (uint32_t w = 0; w < 8u; ++w) {
+                            uint32_t wgw = WG8[(size_t)c * (D / 8u) + g * 8u + w];
+                            uint32_t wuw = WU8[(size_t)c * (D / 8u) + g * 8u + w];
+                            for (uint32_t nb = 0; nb < 8u; ++nb) {
+                                double xv = (double)bf16_to_f32(X[t * D + g * 64u + w * 8u + nb]);
+                                asum += xv;
+                                sg_a += (double)((wgw >> (nb * 4u)) & 15u) * xv;
+                                su_a += (double)((wuw >> (nb * 4u)) & 15u) * xv;
+                            }
+                        }
+                        tg += sg_a * scg + big * asum;
+                        tu += su_a * scu + biu * asum;
+                    }
+                    for (uint32_t r = 0; r < R; ++r) {
+                        tg += (double)w_f32[bg_off + (size_t)c * R + r] * hg[r];
+                        tu += (double)w_f32[bu_off + (size_t)c * R + r] * hu[r];
+                    }
+                    Y_ref[t * MI + c] = f32_to_bf16(cut_bf16(tf_silu_f(cut_bf16((float)tg))) * cut_bf16((float)tu));
+                }
+            }
+            float ma = 0.0f;
+            double rel = rel_l2_bf16((const uint16_t *)p_y1, Y_ref, N_TOK * MI, &ma);
+            if (rel > 5e-3) fail = 1;
+            printf("  [%4s] %-27s bit_diffs=%zu rel_l2_vs_f32ref=%.2e %s\n",
+                   tag, "sh_gua_q4_m2_lora", diffs, rel, fail ? "FAIL" : "OK");
+            free(Y_ref);
+        } else {
+            printf("  [%4s] %-27s bit_diffs=%zu %s\n", tag, "sh_gua_q4_m2_lora", diffs, fail ? "FAIL" : "OK");
+        }
+        free(w_f32);
+        fails += fail;
+    }
+
+    /* (B) q4_gemv_m2_lora vs q4_gemv_m2 + lora_b_add (sh_down K=512, N=2048 -> 0-bit diff) */
+    {
+        const uint32_t K = MI, N = D, G = K / 64u;
+        void *p_x = NULL, *p_w = NULL, *p_s = NULL, *p_b = NULL;
+        void *p_y0 = NULL, *p_y1 = NULL, *p_lw = NULL, *p_lh = NULL;
+        size_t a_elems = (size_t)R * K, b_elems = (size_t)N * R;
+        int32_t bx = tf_vk_l0_alloc(vk, N_TOK * K * 2, &p_x);
+        int32_t bw = tf_vk_l0_alloc(vk, (size_t)N * K / 2, &p_w);
+        int32_t bs = tf_vk_l0_alloc(vk, (size_t)N * G * 2, &p_s);
+        int32_t bb = tf_vk_l0_alloc(vk, (size_t)N * G * 2, &p_b);
+        int32_t by0 = tf_vk_l0_alloc(vk, N_TOK * N * 2, &p_y0);
+        int32_t by1 = tf_vk_l0_alloc(vk, N_TOK * N * 2, &p_y1);
+        int32_t blw = tf_vk_l0_alloc(vk, (a_elems + b_elems) * (bf16_mode ? 2u : 4u), &p_lw);
+        int32_t blh = tf_vk_l0_alloc(vk, N_TOK * R * 4, &p_lh);
+        if (bx < 0 || by0 < 0 || by1 < 0 || blw < 0) return 1;
+
+        fill_bf16((uint16_t *)p_x, N_TOK * K, -0.5f, 0.5f);
+        for (size_t i = 0; i < (size_t)N * (K / 8u); ++i) ((uint32_t *)p_w)[i] = xorshift32();
+        fill_bf16((uint16_t *)p_s, (size_t)N * G, 0.001f, 0.02f);
+        fill_bf16((uint16_t *)p_b, (size_t)N * G, -0.15f, 0.05f);
+        float *w_f32 = (float *)malloc((a_elems + b_elems) * 4);
+        fill_f32(w_f32, a_elems + b_elems, -0.02f, 0.02f);
+        if (bf16_mode) {
+            uint16_t *dst = (uint16_t *)p_lw;
+            for (size_t i = 0; i < a_elems + b_elems; ++i) dst[i] = f32_to_bf16(w_f32[i]);
+        } else {
+            memcpy(p_lw, w_f32, (a_elems + b_elems) * 4);
+        }
+
+        int32_t sa = tf_vk_l0_make_set(vk, VK_PIPE_LORA_A, (int32_t[]){ bx, blw, blh }, 3);
+        int32_t sb = tf_vk_l0_make_set(vk, VK_PIPE_LORA_B_ADD, (int32_t[]){ blh, blw, by0 }, 3);
+        int32_t s_base = tf_vk_l0_make_set(vk, VK_PIPE_Q4_GEMV_M2, (int32_t[]){ bx, bw, bs, bb, by0 }, 5);
+        int32_t s_fuse = tf_vk_l0_make_set(vk, VK_PIPE_Q4_GEMV_M2_LORA, (int32_t[]){ bx, bw, bs, bb, by1, blw, blh }, 7);
+
+        PcLoraA pca = { K, R, 0u, 0u, K, N_TOK, 0u, LORA_SCALE };
+        PcQ4M2 pc_g = { N, K, 0u, 0u, S, N };
+        PcLoraBAdd pcb = { N, R, (uint32_t)a_elems, 0u, 0u, N, N_TOK, 0u };
+        PcQ4M2Lora pc_fl = { N, K, 0u, 0u, S, N, R, (uint32_t)a_elems, 0u, 0u, N };
+        if (tf_vk_l0_begin(vk) != 0) return 1;
+        tf_vk_l0_dispatch(vk, VK_PIPE_LORA_A, sa, &pca, sizeof(pca), R, 1, 1);
+        tf_vk_l0_dispatch(vk, VK_PIPE_Q4_GEMV_M2, s_base, &pc_g, sizeof(pc_g), (N + 7u) / 8u, 1, 1);
+        tf_vk_l0_dispatch(vk, VK_PIPE_LORA_B_ADD, sb, &pcb, sizeof(pcb), (N + 63u) / 64u, 1, 1);
+        tf_vk_l0_dispatch(vk, VK_PIPE_Q4_GEMV_M2_LORA, s_fuse, &pc_fl, sizeof(pc_fl), (N + 7u) / 8u, 1, 1);
+        if (tf_vk_l0_submit_wait(vk) != 0) return 1;
+
+        size_t diffs = count_u16_diffs((const uint16_t *)p_y0, (const uint16_t *)p_y1, N_TOK * N);
+        int fail = (diffs != 0);
+        if (bf16_mode) {
+            /* Compare BF16 sh_down LoRA delta against F32 FP64 ref */
+            uint16_t *Y_ref = (uint16_t *)malloc(N_TOK * N * 2);
+            /* Re-run base GEMV only to get exact base Y, then apply FP64 F32 LoRA ref */
+            if (tf_vk_l0_begin(vk) != 0) return 1;
+            tf_vk_l0_dispatch(vk, VK_PIPE_Q4_GEMV_M2, s_base, &pc_g, sizeof(pc_g), (N + 7u) / 8u, 1, 1);
+            if (tf_vk_l0_submit_wait(vk) != 0) return 1;
+            memcpy(Y_ref, p_y0, N_TOK * N * 2);
+            float *B_row = (float *)malloc(b_elems * 4);
+            for (uint32_t j = 0; j < N; ++j)
+                for (uint32_t r = 0; r < R; ++r)
+                    B_row[(size_t)j * R + r] = w_f32[a_elems + (size_t)r * N + j];
+            cpu_linear_lora_ref((const uint16_t *)p_x, w_f32, B_row, Y_ref, K, N, R, K, 0u, N, N_TOK, 0u, LORA_SCALE, NULL);
+            float ma = 0.0f;
+            double rel = rel_l2_bf16((const uint16_t *)p_y1, Y_ref, N_TOK * N, &ma);
+            if (rel > 5e-3) fail = 1;
+            printf("  [%4s] %-27s bit_diffs=%zu rel_l2_vs_f32ref=%.2e %s\n",
+                   tag, "q4_gemv_m2_lora (sh_down)", diffs, rel, fail ? "FAIL" : "OK");
+            free(B_row);
+            free(Y_ref);
+        } else {
+            printf("  [%4s] %-27s bit_diffs=%zu %s\n", tag, "q4_gemv_m2_lora (sh_down)", diffs, fail ? "FAIL" : "OK");
+        }
+        free(w_f32);
+        fails += fail;
+    }
+
+    /* (C) hc_wb_norm_m2_lora vs lora_b_add + hc_wb_norm_m2 (D=2048 fast path -> 0-bit diff on H & OUT) */
+    {
+        void *p_h0 = NULL, *p_h1 = NULL, *p_br0 = NULL, *p_br1 = NULL;
+        void *p_inj = NULL, *p_nw = NULL, *p_o0 = NULL, *p_o1 = NULL;
+        void *p_lw = NULL, *p_lh = NULL;
+        size_t b_elems = (size_t)R * D;
+        int32_t bh0 = tf_vk_l0_alloc(vk, N_TOK * S * D * 2, &p_h0);
+        int32_t bh1 = tf_vk_l0_alloc(vk, N_TOK * S * D * 2, &p_h1);
+        int32_t bbr0 = tf_vk_l0_alloc(vk, N_TOK * D * 2, &p_br0);
+        int32_t bbr1 = tf_vk_l0_alloc(vk, N_TOK * D * 2, &p_br1);
+        int32_t binj = tf_vk_l0_alloc(vk, N_TOK * 128u * 2, &p_inj);
+        int32_t bnw = tf_vk_l0_alloc(vk, S * D * 4, &p_nw);
+        int32_t bo0 = tf_vk_l0_alloc(vk, N_TOK * S * D * 2, &p_o0);
+        int32_t bo1 = tf_vk_l0_alloc(vk, N_TOK * S * D * 2, &p_o1);
+        int32_t blw = tf_vk_l0_alloc(vk, b_elems * (bf16_mode ? 2u : 4u), &p_lw);
+        int32_t blh = tf_vk_l0_alloc(vk, N_TOK * R * 4, &p_lh);
+        if (bh0 < 0 || bh1 < 0 || bo0 < 0 || bo1 < 0 || blw < 0) return 1;
+
+        fill_bf16((uint16_t *)p_h0, N_TOK * S * D, -0.5f, 0.5f);
+        memcpy(p_h1, p_h0, N_TOK * S * D * 2);
+        fill_bf16((uint16_t *)p_br0, N_TOK * D, -0.5f, 0.5f);
+        memcpy(p_br1, p_br0, N_TOK * D * 2);
+        fill_bf16((uint16_t *)p_inj, N_TOK * 128u, -0.5f, 0.5f);
+        fill_f32((float *)p_nw, S * D, 0.5f, 1.5f);
+        fill_f32((float *)p_lh, N_TOK * R, -0.5f, 0.5f);
+        float *b_f32 = (float *)malloc(b_elems * 4);
+        fill_f32(b_f32, b_elems, -0.02f, 0.02f);
+        if (bf16_mode) {
+            uint16_t *dst = (uint16_t *)p_lw;
+            for (size_t i = 0; i < b_elems; ++i) dst[i] = f32_to_bf16(b_f32[i]);
+        } else {
+            memcpy(p_lw, b_f32, b_elems * 4);
+        }
+        free(b_f32);
+
+        int32_t sb = tf_vk_l0_make_set(vk, VK_PIPE_LORA_B_ADD, (int32_t[]){ blh, blw, bbr0 }, 3);
+        int32_t sw0 = tf_vk_l0_make_set(vk, VK_PIPE_HC_WB_NORM_M2, (int32_t[]){ bh0, bbr0, binj, bnw, bo0 }, 5);
+        int32_t sw1 = tf_vk_l0_make_set(vk, VK_PIPE_HC_WB_NORM_M2_LORA, (int32_t[]){ bh1, bbr1, binj, bnw, bo1, blw, blh }, 7);
+
+        PcLoraBAdd pcb = { D, R, 0u, 0u, 0u, D, N_TOK, 0u };
+        PcWbNormM2 pw0 = { D, S, 1u, 1u, 1e-6f, 128u, 0u };
+        PcWbNormM2Lora pw1 = { D, S, 1u, 1u, 1e-6f, 128u, 0u, R, 0u, 0u };
+        if (tf_vk_l0_begin(vk) != 0) return 1;
+        tf_vk_l0_dispatch(vk, VK_PIPE_LORA_B_ADD, sb, &pcb, sizeof(pcb), (D + 63u) / 64u, 1, 1);
+        tf_vk_l0_dispatch(vk, VK_PIPE_HC_WB_NORM_M2, sw0, &pw0, sizeof(pw0), S, N_TOK, 1);
+        tf_vk_l0_dispatch(vk, VK_PIPE_HC_WB_NORM_M2_LORA, sw1, &pw1, sizeof(pw1), S, N_TOK, 1);
+        if (tf_vk_l0_submit_wait(vk) != 0) return 1;
+
+        size_t h_diffs = count_u16_diffs((const uint16_t *)p_h0, (const uint16_t *)p_h1, N_TOK * S * D);
+        size_t o_diffs = count_u16_diffs((const uint16_t *)p_o0, (const uint16_t *)p_o1, N_TOK * S * D);
+        int fail = (h_diffs != 0) || (o_diffs != 0);
+        printf("  [%4s] %-27s H_diffs=%zu OUT_diffs=%zu %s\n",
+               tag, "hc_wb_norm_m2_lora", h_diffs, o_diffs, fail ? "FAIL" : "OK");
+        fails += fail;
+    }
+
+    /* (D) gdn_recur_m2_lora vs lora_b_add + gdn_recur_m2 (has_pending=0 and has_pending=1 -> 0-bit diff) */
+    for (uint32_t hp = 0u; hp <= 1u; ++hp) {
+        void *p_gin0 = NULL, *p_gin1 = NULL, *p_fr = NULL, *p_st0 = NULL, *p_st1 = NULL;
+        void *p_al = NULL, *p_dt = NULL, *p_nm = NULL, *p_o0 = NULL, *p_o1 = NULL;
+        void *p_un0 = NULL, *p_un1 = NULL, *p_lw = NULL, *p_lh = NULL;
+        size_t st_elems = 2u * VH_DIM * 128u * 128u;
+        size_t b_elems = (size_t)R * VW_DIM;
+        int32_t bgin0 = tf_vk_l0_alloc(vk, N_TOK * PW_STRIDE * 2, &p_gin0);
+        int32_t bgin1 = tf_vk_l0_alloc(vk, N_TOK * PW_STRIDE * 2, &p_gin1);
+        int32_t bfr = tf_vk_l0_alloc(vk, N_TOK * CH_DIM * 4, &p_fr);
+        int32_t bst0 = tf_vk_l0_alloc(vk, st_elems * 4, &p_st0);
+        int32_t bst1 = tf_vk_l0_alloc(vk, st_elems * 4, &p_st1);
+        int32_t bal = tf_vk_l0_alloc(vk, VH_DIM * 4, &p_al);
+        int32_t bdt = tf_vk_l0_alloc(vk, VH_DIM * 4, &p_dt);
+        int32_t bnm = tf_vk_l0_alloc(vk, 128u * 4, &p_nm);
+        int32_t bo0 = tf_vk_l0_alloc(vk, N_TOK * VW_DIM * 2, &p_o0);
+        int32_t bo1 = tf_vk_l0_alloc(vk, N_TOK * VW_DIM * 2, &p_o1);
+        int32_t bun0 = tf_vk_l0_alloc(vk, VH_DIM * 260u * 4, &p_un0);
+        int32_t bun1 = tf_vk_l0_alloc(vk, VH_DIM * 260u * 4, &p_un1);
+        int32_t blw = tf_vk_l0_alloc(vk, b_elems * (bf16_mode ? 2u : 4u), &p_lw);
+        int32_t blh = tf_vk_l0_alloc(vk, N_TOK * R * 4, &p_lh);
+        if (bgin0 < 0 || bst0 < 0 || bo0 < 0 || bo1 < 0 || blw < 0) return 1;
+
+        fill_bf16((uint16_t *)p_gin0, N_TOK * PW_STRIDE, -1.5f, 1.5f);
+        memcpy(p_gin1, p_gin0, N_TOK * PW_STRIDE * 2);
+        fill_f32((float *)p_fr, N_TOK * CH_DIM, -0.25f, 0.25f);
+        fill_f32((float *)p_st0, st_elems, -0.25f, 0.25f);
+        memcpy(p_st1, p_st0, st_elems * 4);
+        fill_f32((float *)p_al, VH_DIM, -3.0f, 0.5f);
+        fill_f32((float *)p_dt, VH_DIM, -1.0f, 1.0f);
+        fill_f32((float *)p_nm, 128u, 0.5f, 1.5f);
+        fill_f32((float *)p_un0, VH_DIM * 260u, -0.2f, 0.2f);
+        memcpy(p_un1, p_un0, VH_DIM * 260u * 4);
+        fill_f32((float *)p_lh, N_TOK * R, -0.5f, 0.5f);
+        float *b_f32 = (float *)malloc(b_elems * 4);
+        fill_f32(b_f32, b_elems, -0.02f, 0.02f);
+        if (bf16_mode) {
+            uint16_t *dst = (uint16_t *)p_lw;
+            for (size_t i = 0; i < b_elems; ++i) dst[i] = f32_to_bf16(b_f32[i]);
+        } else {
+            memcpy(p_lw, b_f32, b_elems * 4);
+        }
+        free(b_f32);
+
+        int32_t sb = tf_vk_l0_make_set(vk, VK_PIPE_LORA_B_ADD, (int32_t[]){ blh, blw, bgin0 }, 3);
+        int32_t sg0 = tf_vk_l0_make_set(vk, VK_PIPE_GDN_RECUR_M2,
+            (int32_t[]){ bgin0, bfr, bst0, bal, bdt, bnm, bo0, bun0 }, 8);
+        int32_t sg1 = tf_vk_l0_make_set(vk, VK_PIPE_GDN_RECUR_M2_LORA,
+            (int32_t[]){ bgin1, bfr, bst1, bal, bdt, bnm, bo1, bun1, blw, blh }, 10);
+
+        PcLoraBAdd pcb = { VW_DIM, R, 0u, 0u, CH_DIM, PW_STRIDE, N_TOK, 0u };
+        PcGdnRecurM2 pg0 = { KH_DIM, VH_DIM, 1u, 1u, 1e-6f, 0u, PW_STRIDE, hp };
+        PcGdnRecurM2Lora pg1 = { KH_DIM, VH_DIM, 1u, 1u, 1e-6f, 0u, PW_STRIDE, hp, R, 0u, 0u };
+        if (tf_vk_l0_begin(vk) != 0) return 1;
+        tf_vk_l0_dispatch(vk, VK_PIPE_LORA_B_ADD, sb, &pcb, sizeof(pcb), (VW_DIM + 63u) / 64u, 1, 1);
+        tf_vk_l0_dispatch(vk, VK_PIPE_GDN_RECUR_M2, sg0, &pg0, sizeof(pg0), VH_DIM, 1, 1);
+        tf_vk_l0_dispatch(vk, VK_PIPE_GDN_RECUR_M2_LORA, sg1, &pg1, sizeof(pg1), VH_DIM, 1, 1);
+        if (tf_vk_l0_submit_wait(vk) != 0) return 1;
+
+        size_t o_diffs = count_u16_diffs((const uint16_t *)p_o0, (const uint16_t *)p_o1, N_TOK * VW_DIM);
+        size_t s_diffs = count_f32_bit_diffs((const float *)p_st0, (const float *)p_st1, st_elems);
+        size_t u_diffs = count_f32_bit_diffs((const float *)p_un0, (const float *)p_un1, VH_DIM * 260u);
+        int fail = (o_diffs != 0) || (s_diffs != 0) || (u_diffs != 0);
+        printf("  [%4s] gdn_recur_m2_lora (pend=%u)   OUT=%zu ST=%zu UNDO=%zu %s\n",
+               tag, hp, o_diffs, s_diffs, u_diffs, fail ? "FAIL" : "OK");
+        fails += fail;
+    }
+
+    return fails;
+}
+
+static int test_chain_indirect_fused_slots(void *vk) {
+    /* Verifies new ts_chain_plan_m2 slot 30 (lora_a_pair) + slot 27 (shared_gate_up_act_q4_m2_lora, (MI+7)/8)
+     * on both hit (0-bit diff vs direct) and miss/abort (0-bit diff, 0 WGs executed). */
+    const uint32_t R = LORA_RANK, N = MI_DIM, K = D_DIM, G = K / 64u;
+    void *p_picks = NULL, *p_k2s = NULL, *p_union = NULL, *p_ind = NULL;
+    void *p_x = NULL, *p_wg = NULL, *p_sg = NULL, *p_bg = NULL;
+    void *p_wu = NULL, *p_su = NULL, *p_bu = NULL;
+    void *p_y_dir = NULL, *p_y_ind = NULL, *p_lw = NULL, *p_lh = NULL;
+
+    int32_t b_picks = tf_vk_l0_alloc(vk, 256, &p_picks);
+    int32_t b_k2s = tf_vk_l0_alloc(vk, 40u * 256u * 4, &p_k2s);
+    int32_t b_union = tf_vk_l0_alloc(vk, 6u * 256u, &p_union);
+    int32_t b_ind = tf_vk_l0_alloc(vk, 6u * 512u, &p_ind);
+
+    size_t ag_off = 0, bg_off = (size_t)R * K;
+    size_t au_off = bg_off + (size_t)N * R, bu_off = au_off + (size_t)R * K;
+    size_t tot_w = bu_off + (size_t)N * R;
+    uint32_t h_half = 2u * R;
+    int32_t bx = tf_vk_l0_alloc(vk, 2u * K * 2, &p_x);
+    int32_t bwg = tf_vk_l0_alloc(vk, (size_t)N * K / 2, &p_wg);
+    int32_t bsg = tf_vk_l0_alloc(vk, (size_t)N * G * 2, &p_sg);
+    int32_t bbg = tf_vk_l0_alloc(vk, (size_t)N * G * 2, &p_bg);
+    int32_t bwu = tf_vk_l0_alloc(vk, (size_t)N * K / 2, &p_wu);
+    int32_t bsu = tf_vk_l0_alloc(vk, (size_t)N * G * 2, &p_su);
+    int32_t bbu = tf_vk_l0_alloc(vk, (size_t)N * G * 2, &p_bu);
+    int32_t by_dir = tf_vk_l0_alloc(vk, 2u * N * 2, &p_y_dir);
+    int32_t by_ind = tf_vk_l0_alloc(vk, 2u * N * 2, &p_y_ind);
+    int32_t blw = tf_vk_l0_alloc(vk, tot_w * 4, &p_lw);
+    int32_t blh = tf_vk_l0_alloc(vk, 2u * h_half * 4, &p_lh);
+    if (b_picks < 0 || b_ind < 0 || by_dir < 0 || by_ind < 0 || blw < 0) return 1;
+
+    uint32_t *PICKS = (uint32_t *)p_picks;
+    int32_t *K2S = (int32_t *)p_k2s;
+    for (uint32_t i = 0; i < 40u * 256u; ++i) K2S[i] = -1;
+    for (uint32_t i = 0; i < 8u; ++i) {
+        PICKS[i] = i;
+        PICKS[16u + i] = i + 4u;
+        K2S[2u * 256u + i] = (int32_t)i;
+        K2S[2u * 256u + i + 4u] = (int32_t)(i + 4u);
+    }
+    fill_bf16((uint16_t *)p_x, 2u * K, -0.5f, 0.5f);
+    for (size_t i = 0; i < (size_t)N * (K / 8u); ++i) {
+        ((uint32_t *)p_wg)[i] = xorshift32();
+        ((uint32_t *)p_wu)[i] = xorshift32();
+    }
+    fill_bf16((uint16_t *)p_sg, (size_t)N * G, 0.001f, 0.02f);
+    fill_bf16((uint16_t *)p_bg, (size_t)N * G, -0.15f, 0.05f);
+    fill_bf16((uint16_t *)p_su, (size_t)N * G, 0.001f, 0.02f);
+    fill_bf16((uint16_t *)p_bu, (size_t)N * G, -0.15f, 0.05f);
+    fill_f32((float *)p_lw, tot_w, -0.02f, 0.02f);
+
+    int32_t s_plan = tf_vk_l0_make_set(vk, VK_PIPE_TS_CHAIN_PLAN_M2, (int32_t[]){ b_picks, b_k2s, b_union, b_ind }, 4);
+    int32_t s_pair = tf_vk_l0_make_set(vk, VK_PIPE_LORA_A_PAIR, (int32_t[]){ bx, blw, blh }, 3);
+    int32_t s_dir = tf_vk_l0_make_set(vk, VK_PIPE_SHARED_GUA_Q4_M2_LORA,
+        (int32_t[]){ bx, bwg, bsg, bbg, bwu, bsu, bbu, by_dir, blw, blh }, 10);
+    int32_t s_ind = tf_vk_l0_make_set(vk, VK_PIPE_SHARED_GUA_Q4_M2_LORA,
+        (int32_t[]){ bx, bwg, bsg, bbg, bwu, bsu, bbu, by_ind, blw, blh }, 10);
+
+    PcChainPlanM2 pcp = {
+        .layer = 2u, .slot = 0u, .topk = 8u, .pick_stride = 16u,
+        .D = D_DIM, .MI = MI_DIM, .S = 4u, .LR = 256u, .CH = CH_DIM, .VH = VH_DIM,
+        .NQ = 16u, .NKV = 2u, .NE = 256u, .gdn_proj_gx = (PW_STRIDE + 7u) / 8u,
+        .qsa_qkv_gx = (9216u + 7u) / 8u, .rot_in = 128u, .rot_mid = 128u,
+        .sc_gu_gx = 0u, .sc_dn_gx = 0u, .lora_rank = R
+    };
+    PcLoraAPair pp = { K, R, R, (uint32_t)ag_off, (uint32_t)au_off, 0u, h_half, K, 2u, 0u, LORA_SCALE };
+    PcShGuaLora pl = { N, K, 2u, R | (R << 16), (uint32_t)bg_off, (uint32_t)bu_off, 0u, h_half };
+
+    if (tf_vk_l0_begin(vk) != 0) return 1;
+    tf_vk_l0_dispatch_nb(vk, VK_PIPE_TS_CHAIN_PLAN_M2, s_plan, &pcp, sizeof(pcp), 1, 1, 1);
+    tf_vk_l0_barrier_ind(vk);
+    tf_vk_l0_dispatch_ind(vk, VK_PIPE_LORA_A_PAIR, s_pair, &pp, sizeof(pp), b_ind, 30u * 16u);
+    tf_vk_l0_dispatch_ind(vk, VK_PIPE_SHARED_GUA_Q4_M2_LORA, s_ind, &pl, sizeof(pl), b_ind, 27u * 16u);
+    tf_vk_l0_dispatch(vk, VK_PIPE_LORA_A_PAIR, s_pair, &pp, sizeof(pp), R, 1, 2);
+    tf_vk_l0_dispatch(vk, VK_PIPE_SHARED_GUA_Q4_M2_LORA, s_dir, &pl, sizeof(pl), (N + 7u) / 8u, 1, 1);
+    if (tf_vk_l0_submit_wait(vk) != 0) return 1;
+    size_t hit_diffs = count_u16_diffs((const uint16_t *)p_y_dir, (const uint16_t *)p_y_ind, 2u * N);
+
+    K2S[2u * 256u + 3u] = -1;
+    memset(p_y_ind, 0x5A, 2u * N * 2);
+    uint16_t *snap = (uint16_t *)malloc(2u * N * 2);
+    memcpy(snap, p_y_ind, 2u * N * 2);
+    if (tf_vk_l0_begin(vk) != 0) return 1;
+    tf_vk_l0_dispatch_nb(vk, VK_PIPE_TS_CHAIN_PLAN_M2, s_plan, &pcp, sizeof(pcp), 1, 1, 1);
+    tf_vk_l0_barrier_ind(vk);
+    tf_vk_l0_dispatch_ind(vk, VK_PIPE_LORA_A_PAIR, s_pair, &pp, sizeof(pp), b_ind, 30u * 16u);
+    tf_vk_l0_dispatch_ind(vk, VK_PIPE_SHARED_GUA_Q4_M2_LORA, s_ind, &pl, sizeof(pl), b_ind, 27u * 16u);
+    if (tf_vk_l0_submit_wait(vk) != 0) return 1;
+    size_t abort_diffs = count_u16_diffs(snap, (const uint16_t *)p_y_ind, 2u * N);
+    free(snap);
+
+    int fail = (hit_diffs != 0) || (abort_diffs != 0);
+    printf("  %-34s hit_diffs=%zu abort_diffs=%zu %s\n",
+           "chained M2 slots 27 & 30 (fused)", hit_diffs, abort_diffs, fail ? "FAIL" : "OK");
+    return fail;
+}
+
 int main(void) {
     const char *spv_dir = "engine/vulkan_m1/shaders/spv";
     size_t sz_copy = 0, sz_la = 0, sz_lb = 0, sz_sgq4 = 0, sz_sgq8 = 0, sz_sgmb = 0, sz_gdn = 0, sz_cp = 0;
-    uint32_t *w_copy = load_spv(spv_dir, "copy_u32.spv", &sz_copy);
-    uint32_t *w_la   = load_spv(spv_dir, "lora_a.spv", &sz_la);
-    uint32_t *w_lb   = load_spv(spv_dir, "lora_b_add.spv", &sz_lb);
-    uint32_t *w_sgq4 = load_spv(spv_dir, "shared_gate_up_act_q4_lora.spv", &sz_sgq4);
-    uint32_t *w_sgq8 = load_spv(spv_dir, "shared_gate_up_act_lora.spv", &sz_sgq8);
-    uint32_t *w_sgmb = load_spv(spv_dir, "shared_gate_up_act_q4_mb.spv", &sz_sgmb);
-    uint32_t *w_gdn  = load_spv(spv_dir, "gdn_recur_m2.spv", &sz_gdn);
-    uint32_t *w_cp   = load_spv(spv_dir, "ts_chain_plan_m2.spv", &sz_cp);
+    size_t sz_lap = 0, sz_sgm2l = 0, sz_q4m2 = 0, sz_q4m2l = 0, sz_wbn = 0, sz_wbnl = 0, sz_gdnl = 0;
+    uint32_t *w_copy  = load_spv(spv_dir, "copy_u32.spv", &sz_copy);
+    uint32_t *w_la    = load_spv(spv_dir, "lora_a.spv", &sz_la);
+    uint32_t *w_lb    = load_spv(spv_dir, "lora_b_add.spv", &sz_lb);
+    uint32_t *w_sgq4  = load_spv(spv_dir, "shared_gate_up_act_q4_lora.spv", &sz_sgq4);
+    uint32_t *w_sgq8  = load_spv(spv_dir, "shared_gate_up_act_lora.spv", &sz_sgq8);
+    uint32_t *w_sgmb  = load_spv(spv_dir, "shared_gate_up_act_q4_mb.spv", &sz_sgmb);
+    uint32_t *w_gdn   = load_spv(spv_dir, "gdn_recur_m2.spv", &sz_gdn);
+    uint32_t *w_cp    = load_spv(spv_dir, "ts_chain_plan_m2.spv", &sz_cp);
+    uint32_t *w_lap   = load_spv(spv_dir, "lora_a_pair.spv", &sz_lap);
+    uint32_t *w_sgm2l = load_spv(spv_dir, "shared_gate_up_act_q4_m2_lora.spv", &sz_sgm2l);
+    uint32_t *w_q4m2  = load_spv(spv_dir, "q4_gemv_m2.spv", &sz_q4m2);
+    uint32_t *w_q4m2l = load_spv(spv_dir, "q4_gemv_m2_lora.spv", &sz_q4m2l);
+    uint32_t *w_wbn   = load_spv(spv_dir, "hc_wb_norm_m2.spv", &sz_wbn);
+    uint32_t *w_wbnl  = load_spv(spv_dir, "hc_wb_norm_m2_lora.spv", &sz_wbnl);
+    uint32_t *w_gdnl  = load_spv(spv_dir, "gdn_recur_m2_lora.spv", &sz_gdnl);
 
     TfVkSpv pipes[VK_PIPE_COUNT];
     for (uint32_t i = 0; i < VK_PIPE_COUNT; ++i) pipes[i] = (TfVkSpv){ w_copy, sz_copy, 2, 12 };
-    pipes[VK_PIPE_GDN_RECUR_M2]       = (TfVkSpv){ w_gdn,  sz_gdn,  8, 32 };
-    pipes[VK_PIPE_SHARED_GUA_Q4_MB]   = (TfVkSpv){ w_sgmb, sz_sgmb, 8, 12 };
-    pipes[VK_PIPE_TS_CHAIN_PLAN_M2]   = (TfVkSpv){ w_cp,   sz_cp,   4, 80 };
-    pipes[VK_PIPE_LORA_A]             = (TfVkSpv){ w_la,   sz_la,   3, 32 };
-    pipes[VK_PIPE_LORA_B_ADD]         = (TfVkSpv){ w_lb,   sz_lb,   3, 32 };
-    pipes[VK_PIPE_SHARED_GUA_Q4_LORA] = (TfVkSpv){ w_sgq4, sz_sgq4, 10, 32 };
-    pipes[VK_PIPE_SHARED_GUA_LORA]    = (TfVkSpv){ w_sgq8, sz_sgq8, 10, 32 };
+    pipes[VK_PIPE_GDN_RECUR_M2]          = (TfVkSpv){ w_gdn,   sz_gdn,   8, 32 };
+    pipes[VK_PIPE_Q4_GEMV_M2]            = (TfVkSpv){ w_q4m2,  sz_q4m2,  5, 24 };
+    pipes[VK_PIPE_HC_WB_NORM_M2]         = (TfVkSpv){ w_wbn,   sz_wbn,   5, 28 };
+    pipes[VK_PIPE_SHARED_GUA_Q4_MB]      = (TfVkSpv){ w_sgmb,  sz_sgmb,  8, 12 };
+    pipes[VK_PIPE_TS_CHAIN_PLAN_M2]      = (TfVkSpv){ w_cp,    sz_cp,    4, 80 };
+    pipes[VK_PIPE_LORA_A]                = (TfVkSpv){ w_la,    sz_la,    3, 32 };
+    pipes[VK_PIPE_LORA_B_ADD]            = (TfVkSpv){ w_lb,    sz_lb,    3, 32 };
+    pipes[VK_PIPE_SHARED_GUA_Q4_LORA]    = (TfVkSpv){ w_sgq4,  sz_sgq4,  10, 32 };
+    pipes[VK_PIPE_SHARED_GUA_LORA]       = (TfVkSpv){ w_sgq8,  sz_sgq8,  10, 32 };
+    pipes[VK_PIPE_LORA_A_PAIR]           = (TfVkSpv){ w_lap,   sz_lap,   3, 44 };
+    pipes[VK_PIPE_SHARED_GUA_Q4_M2_LORA] = (TfVkSpv){ w_sgm2l, sz_sgm2l, 10, 32 };
+    pipes[VK_PIPE_Q4_GEMV_M2_LORA]       = (TfVkSpv){ w_q4m2l, sz_q4m2l, 7, 44 };
+    pipes[VK_PIPE_HC_WB_NORM_M2_LORA]    = (TfVkSpv){ w_wbnl,  sz_wbnl,  7, 40 };
+    pipes[VK_PIPE_GDN_RECUR_M2_LORA]     = (TfVkSpv){ w_gdnl,  sz_gdnl,  10, 44 };
 
     void *vk = tf_vk_l0_open(pipes, VK_PIPE_COUNT);
     if (!vk) { fprintf(stderr, "tf_vk_l0_open failed\n"); return 1; }
     if (tf_vk_l0_compile_pipe(vk, VK_PIPE_LORA_A) != 0 ||
         tf_vk_l0_compile_pipe(vk, VK_PIPE_LORA_B_ADD) != 0 ||
         tf_vk_l0_compile_pipe(vk, VK_PIPE_SHARED_GUA_Q4_LORA) != 0 ||
-        tf_vk_l0_compile_pipe(vk, VK_PIPE_SHARED_GUA_LORA) != 0) {
+        tf_vk_l0_compile_pipe(vk, VK_PIPE_SHARED_GUA_LORA) != 0 ||
+        tf_vk_l0_compile_pipe(vk, VK_PIPE_LORA_A_PAIR) != 0 ||
+        tf_vk_l0_compile_pipe(vk, VK_PIPE_SHARED_GUA_Q4_M2_LORA) != 0 ||
+        tf_vk_l0_compile_pipe(vk, VK_PIPE_Q4_GEMV_M2_LORA) != 0 ||
+        tf_vk_l0_compile_pipe(vk, VK_PIPE_HC_WB_NORM_M2_LORA) != 0 ||
+        tf_vk_l0_compile_pipe(vk, VK_PIPE_GDN_RECUR_M2_LORA) != 0) {
         fprintf(stderr, "lazy LoRA pipe compile failed\n");
         tf_vk_l0_close(vk);
         return 1;
@@ -813,11 +1334,52 @@ int main(void) {
     /* 3. V-head layout end-to-end alignment through gdn_recur_m2 */
     fails += test_vhead_alignment_e2e(vk);
 
-    /* 4. Chained M=2 indirect dispatch hit + miss/abort */
+    /* 4. Chained M=2 indirect dispatch hit + miss/abort (legacy + new fused slots 27 & 30) */
     fails += test_chain_indirect_lora(vk);
+    fails += test_chain_indirect_fused_slots(vk);
+
+    /* 5. Batched lora_a_pair + all 4 fused M=2 LoRA shaders (0-bit diff in F32) */
+    fails += test_lora_a_pair_bitexact(vk, 1u, 32u, 32u);
+    fails += test_lora_a_pair_bitexact(vk, 2u, 32u, 32u);
+    fails += test_lora_a_pair_bitexact(vk, 3u, 32u, 16u);
+    fails += test_lora_a_pair_bitexact(vk, 18u, 32u, 32u);
+    fails += test_fused_m2_kernels_bitexact(vk, 0);
+
+    /* 5b. Verify expanded 32-slot GPU timestamp query pool (17 contiguous slots used by VK_LORA_GPU_MS) */
+    {
+        double tms[17];
+        if (tf_vk_l0_begin(vk) != 0) return 1;
+        tf_vk_l0_ts_reset(vk, 17u);
+        for (uint32_t q = 0u; q < 17u; ++q) tf_vk_l0_ts(vk, q);
+        if (tf_vk_l0_submit_wait(vk) != 0) return 1;
+        int rc = tf_vk_l0_ts_read(vk, 17u, tms);
+        int ts_fail = (rc != 0) || !(tms[16] >= 0.0);
+        printf("  %-34s rc=%d span_ms=%.4f %s\n", "gpu timestamp pool (17 slots)", rc, rc == 0 ? tms[16] : -1.0, ts_fail ? "FAIL" : "OK");
+        fails += ts_fail;
+    }
 
     tf_vk_l0_close(vk);
+
+    /* 6. Optional BF16 LoRA storage (LORA_BF16=1): 0-bit diff fused vs separate + rel_l2 vs F32 FP64 ref */
+    void *vk_bf = tf_vk_l0_open_ephemeral(pipes, VK_PIPE_COUNT);
+    if (!vk_bf) { fprintf(stderr, "tf_vk_l0_open_ephemeral(bf16) failed\n"); return 1; }
+    if (tf_vk_l0_compile_pipe_spec_u32(vk_bf, VK_PIPE_LORA_A, 1u) != 0 ||
+        tf_vk_l0_compile_pipe_spec_u32(vk_bf, VK_PIPE_LORA_B_ADD, 1u) != 0 ||
+        tf_vk_l0_compile_pipe_spec_u32(vk_bf, VK_PIPE_LORA_A_PAIR, 1u) != 0 ||
+        tf_vk_l0_compile_pipe_spec_u32(vk_bf, VK_PIPE_SHARED_GUA_Q4_LORA, 1u) != 0 ||
+        tf_vk_l0_compile_pipe_spec_u32(vk_bf, VK_PIPE_SHARED_GUA_Q4_M2_LORA, 1u) != 0 ||
+        tf_vk_l0_compile_pipe_spec_u32(vk_bf, VK_PIPE_Q4_GEMV_M2_LORA, 1u) != 0 ||
+        tf_vk_l0_compile_pipe_spec_u32(vk_bf, VK_PIPE_HC_WB_NORM_M2_LORA, 1u) != 0 ||
+        tf_vk_l0_compile_pipe_spec_u32(vk_bf, VK_PIPE_GDN_RECUR_M2_LORA, 1u) != 0) {
+        fprintf(stderr, "lazy BF16 LoRA pipe compile failed\n");
+        tf_vk_l0_close(vk_bf);
+        return 1;
+    }
+    fails += test_fused_m2_kernels_bitexact(vk_bf, 1);
+    tf_vk_l0_close(vk_bf);
+
     free(w_copy); free(w_la); free(w_lb); free(w_sgq4); free(w_sgq8); free(w_sgmb); free(w_gdn); free(w_cp);
+    free(w_lap); free(w_sgm2l); free(w_q4m2); free(w_q4m2l); free(w_wbn); free(w_wbnl); free(w_gdnl);
 
     printf("lora_host_test: %s (fails=%d)\n", fails == 0 ? "ALL OK" : "FAILED", fails);
     return fails == 0 ? 0 : 1;

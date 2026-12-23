@@ -123,6 +123,7 @@ void main() {
             set_ind(base, 27u, 0u,                       0u,              0u);
             set_ind(base, 28u, 0u,                       0u,              0u);
             set_ind(base, 29u, 0u,                       0u,              0u);
+            set_ind(base, 30u, 0u,                       0u,              0u);
         } else {
             set_ind(base,  0u, pc.D / pc.rot_in,         2u,              1u); // ts_rot_in
             set_ind(base,  1u, (pc.MI + 3u) / 4u,        n_uniq,          1u); // ts_gu_m2
@@ -151,9 +152,10 @@ void main() {
             set_ind(base, 24u, pc.sc_gu_gx,              n_uniq,          1u); // ts_sc_proj_m2 (mode 0)
             set_ind(base, 25u, pc.sc_dn_gx,              n_uniq,          1u); // ts_sc_proj_m2 (mode 1)
             set_ind(base, 26u, pc.lora_rank,             1u,              1u); // lora_a (M=2)
-            set_ind(base, 27u, (pc.MI + 3u) / 4u,        1u,              1u); // shared_gate_up_act_q4_lora (M=2)
+            set_ind(base, 27u, (pc.MI + 7u) / 8u,        1u,              1u); // shared_gate_up_act_q4_m2_lora (M=2)
             set_ind(base, 28u, (pc.D + 63u) / 64u,       1u,              1u); // lora_b_add out_dim=D (M=2)
             set_ind(base, 29u, (pc.VH * 128u + 63u) / 64u, 1u,            1u); // lora_b_add out_dim=VW (M=2)
+            set_ind(base, 30u, pc.lora_rank,             1u,              2u); // lora_a_pair (sh_gate + sh_up, M=2)
         }
         IND[base + 76u] = n_uniq;
     } else {
@@ -164,6 +166,7 @@ void main() {
         set_ind(base, 27u, 0u, 0u, 0u);
         set_ind(base, 28u, 0u, 0u, 0u);
         set_ind(base, 29u, 0u, 0u, 0u);
+        set_ind(base, 30u, 0u, 0u, 0u);
         IND[base + 76u] = 0u;
     }
 }

@@ -3,27 +3,44 @@
 
 // LoRA first stage (down-projection to rank R in FP32):
 //   H[h_off + (loc0 + m) * rank + r] = scale * sum_{i=0..k-1} A[a_off + r * k + i] * bf(X[(tok_off + loc0 + m) * x_stride + i])
+// Vectorized uvec4 loads on A (128-bit coalesced) and uvec2 loads on X (64-bit coalesced), plus
+// 1-barrier + subgroup xor_reduce32 reduction (0-bit diff vs original scalar tree reduction).
 // Processes up to BM=4 tokens per workgroup so A[r, :] is read once per 4 tokens.
-// 100% subgroup-size independent (64-thread workgroup with shared-memory tree reduction).
 // Dispatch: (rank, (n_tok + 3) / 4, 1) with 64 threads/group.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };
-layout(set = 0, binding = 1) readonly buffer ABuf { float A[]; };
+layout(constant_id = 0) const uint LORA_BF16 = 0u;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec2 X4[]; }; // packed 4x bf16 (64-bit)
+layout(set = 0, binding = 1) readonly buffer ABuf { uvec4 A4[]; }; // packed 4x f32 or 8x bf16 (128-bit)
 layout(set = 0, binding = 2) writeonly buffer HBuf { float H[]; };
 
 layout(push_constant) uniform PC {
-    uint k;         // input dimension (e.g. 512, 2048, 4096)
+    uint k;         // input dimension (multiple of 4; e.g. 512, 2048, 4096)
     uint rank;      // LoRA rank (e.g. 32; <= 64)
-    uint a_off;     // float offset of A [rank, k] in A[]
+    uint a_off;     // element offset of A [rank, k] in A[] (multiple of 8)
     uint h_off;     // float offset of output H [n_tok, rank] in H[]
-    uint x_stride;  // element stride between tokens in X[]
+    uint x_stride;  // element stride between tokens in X[] (multiple of 4)
     uint n_tok;     // number of tokens to process
     uint tok_off;   // starting token index in X[]
     float scale;    // effective_scale (applied once here so B stage just dots)
 } pc;
 
-shared float sh[256]; // 4 tokens * 64 threads
+shared float sh[128]; // 4 tokens * 32 upper-half lanes
+
+vec4 load_a4(uint elem_idx) {
+    if (LORA_BF16 != 0u) {
+        uvec4 pk = A4[elem_idx >> 3u];
+        uvec2 h2 = ((elem_idx & 4u) == 0u) ? pk.xy : pk.zw;
+        return vec4(
+            uintBitsToFloat((h2.x & 0xffffu) << 16u),
+            uintBitsToFloat(h2.x & 0xffff0000u),
+            uintBitsToFloat((h2.y & 0xffffu) << 16u),
+            uintBitsToFloat(h2.y & 0xffff0000u)
+        );
+    }
+    return uintBitsToFloat(A4[elem_idx >> 2u]);
+}
 
 void main() {
     uint r = gl_WorkGroupID.x;
@@ -40,77 +57,108 @@ void main() {
     float s2 = 0.0;
     float s3 = 0.0;
 
-    uint xb0 = (tok0 + 0u) * pc.x_stride;
-    uint xb1 = (tok0 + 1u) * pc.x_stride;
-    uint xb2 = (tok0 + 2u) * pc.x_stride;
-    uint xb3 = (tok0 + 3u) * pc.x_stride;
+    uint xs4 = pc.x_stride >> 2u;
+    uint xb0 = (tok0 + 0u) * xs4;
+    uint xb1 = (tok0 + 1u) * xs4;
+    uint xb2 = (tok0 + 2u) * xs4;
+    uint xb3 = (tok0 + 3u) * xs4;
 
-    uint k4 = pc.k & ~3u;
+    uint k4 = pc.k >> 2u;
     if (cnt == 4u) {
-        for (uint i = tid * 4u; i < k4; i += 256u) {
-            float w0 = A[a_row + i + 0u];
-            float w1 = A[a_row + i + 1u];
-            float w2 = A[a_row + i + 2u];
-            float w3 = A[a_row + i + 3u];
+        for (uint i4 = tid; i4 < k4; i4 += 64u) {
+            vec4 w = load_a4(a_row + (i4 << 2u));
 
-            s0 = fma(w3, bf(X[xb0 + i + 3u]), fma(w2, bf(X[xb0 + i + 2u]), fma(w1, bf(X[xb0 + i + 1u]), fma(w0, bf(X[xb0 + i + 0u]), s0))));
-            s1 = fma(w3, bf(X[xb1 + i + 3u]), fma(w2, bf(X[xb1 + i + 2u]), fma(w1, bf(X[xb1 + i + 1u]), fma(w0, bf(X[xb1 + i + 0u]), s1))));
-            s2 = fma(w3, bf(X[xb2 + i + 3u]), fma(w2, bf(X[xb2 + i + 2u]), fma(w1, bf(X[xb2 + i + 1u]), fma(w0, bf(X[xb2 + i + 0u]), s2))));
-            s3 = fma(w3, bf(X[xb3 + i + 3u]), fma(w2, bf(X[xb3 + i + 2u]), fma(w1, bf(X[xb3 + i + 1u]), fma(w0, bf(X[xb3 + i + 0u]), s3))));
+            uvec2 x0 = X4[xb0 + i4];
+            s0 = fma(w.w, uintBitsToFloat(x0.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x0.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x0.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x0.x & 0xffffu) << 16u), s0))));
+
+            uvec2 x1 = X4[xb1 + i4];
+            s1 = fma(w.w, uintBitsToFloat(x1.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x1.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x1.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x1.x & 0xffffu) << 16u), s1))));
+
+            uvec2 x2 = X4[xb2 + i4];
+            s2 = fma(w.w, uintBitsToFloat(x2.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x2.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x2.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x2.x & 0xffffu) << 16u), s2))));
+
+            uvec2 x3 = X4[xb3 + i4];
+            s3 = fma(w.w, uintBitsToFloat(x3.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x3.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x3.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x3.x & 0xffffu) << 16u), s3))));
         }
     } else if (cnt == 2u) {
-        for (uint i = tid * 4u; i < k4; i += 256u) {
-            float w0 = A[a_row + i + 0u];
-            float w1 = A[a_row + i + 1u];
-            float w2 = A[a_row + i + 2u];
-            float w3 = A[a_row + i + 3u];
+        for (uint i4 = tid; i4 < k4; i4 += 64u) {
+            vec4 w = load_a4(a_row + (i4 << 2u));
 
-            s0 = fma(w3, bf(X[xb0 + i + 3u]), fma(w2, bf(X[xb0 + i + 2u]), fma(w1, bf(X[xb0 + i + 1u]), fma(w0, bf(X[xb0 + i + 0u]), s0))));
-            s1 = fma(w3, bf(X[xb1 + i + 3u]), fma(w2, bf(X[xb1 + i + 2u]), fma(w1, bf(X[xb1 + i + 1u]), fma(w0, bf(X[xb1 + i + 0u]), s1))));
+            uvec2 x0 = X4[xb0 + i4];
+            s0 = fma(w.w, uintBitsToFloat(x0.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x0.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x0.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x0.x & 0xffffu) << 16u), s0))));
+
+            uvec2 x1 = X4[xb1 + i4];
+            s1 = fma(w.w, uintBitsToFloat(x1.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x1.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x1.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x1.x & 0xffffu) << 16u), s1))));
         }
     } else {
-        for (uint i = tid * 4u; i < k4; i += 256u) {
-            float w0 = A[a_row + i + 0u];
-            float w1 = A[a_row + i + 1u];
-            float w2 = A[a_row + i + 2u];
-            float w3 = A[a_row + i + 3u];
+        for (uint i4 = tid; i4 < k4; i4 += 64u) {
+            vec4 w = load_a4(a_row + (i4 << 2u));
 
-            s0 = fma(w3, bf(X[xb0 + i + 3u]), fma(w2, bf(X[xb0 + i + 2u]), fma(w1, bf(X[xb0 + i + 1u]), fma(w0, bf(X[xb0 + i + 0u]), s0))));
+            uvec2 x0 = X4[xb0 + i4];
+            s0 = fma(w.w, uintBitsToFloat(x0.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x0.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x0.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x0.x & 0xffffu) << 16u), s0))));
+
             if (cnt >= 3u) {
-                s1 = fma(w3, bf(X[xb1 + i + 3u]), fma(w2, bf(X[xb1 + i + 2u]), fma(w1, bf(X[xb1 + i + 1u]), fma(w0, bf(X[xb1 + i + 0u]), s1))));
-                s2 = fma(w3, bf(X[xb2 + i + 3u]), fma(w2, bf(X[xb2 + i + 2u]), fma(w1, bf(X[xb2 + i + 1u]), fma(w0, bf(X[xb2 + i + 0u]), s2))));
+                uvec2 x1 = X4[xb1 + i4];
+                s1 = fma(w.w, uintBitsToFloat(x1.y & 0xffff0000u),
+                     fma(w.z, uintBitsToFloat((x1.y & 0xffffu) << 16u),
+                     fma(w.y, uintBitsToFloat(x1.x & 0xffff0000u),
+                     fma(w.x, uintBitsToFloat((x1.x & 0xffffu) << 16u), s1))));
+
+                uvec2 x2 = X4[xb2 + i4];
+                s2 = fma(w.w, uintBitsToFloat(x2.y & 0xffff0000u),
+                     fma(w.z, uintBitsToFloat((x2.y & 0xffffu) << 16u),
+                     fma(w.y, uintBitsToFloat(x2.x & 0xffff0000u),
+                     fma(w.x, uintBitsToFloat((x2.x & 0xffffu) << 16u), s2))));
             }
         }
     }
-    // Tail elements if k is not a multiple of 4.
-    for (uint i = k4 + tid; i < pc.k; i += 64u) {
-        float w = A[a_row + i];
-        s0 = fma(w, bf(X[xb0 + i]), s0);
-        if (cnt > 1u) s1 = fma(w, bf(X[xb1 + i]), s1);
-        if (cnt > 2u) s2 = fma(w, bf(X[xb2 + i]), s2);
-        if (cnt > 3u) s3 = fma(w, bf(X[xb3 + i]), s3);
-    }
 
-    sh[0u * 64u + tid] = s0;
-    if (cnt > 1u) sh[1u * 64u + tid] = s1;
-    if (cnt > 2u) sh[2u * 64u + tid] = s2;
-    if (cnt > 3u) sh[3u * 64u + tid] = s3;
+    // Exact binary-tree reduction matching stride = 32, 16, 8, 4, 2, 1:
+    // 1 barrier folds tid+32 into tid (0..31), then uniform xor_reduce32 completes the exact tree!
+    if (tid >= 32u) {
+        sh[0u * 32u + (tid - 32u)] = s0;
+        if (cnt > 1u) sh[1u * 32u + (tid - 32u)] = s1;
+        if (cnt > 2u) sh[2u * 32u + (tid - 32u)] = s2;
+        if (cnt > 3u) sh[3u * 32u + (tid - 32u)] = s3;
+    }
     barrier();
 
-    for (uint stride = 32u; stride > 0u; stride >>= 1u) {
-        if (tid < stride) {
-            sh[0u * 64u + tid] += sh[0u * 64u + tid + stride];
-            if (cnt > 1u) sh[1u * 64u + tid] += sh[1u * 64u + tid + stride];
-            if (cnt > 2u) sh[2u * 64u + tid] += sh[2u * 64u + tid + stride];
-            if (cnt > 3u) sh[3u * 64u + tid] += sh[3u * 64u + tid + stride];
-        }
-        barrier();
+    if (tid < 32u) {
+        s0 += sh[0u * 32u + tid];
+        if (cnt > 1u) s1 += sh[1u * 32u + tid];
+        if (cnt > 2u) s2 += sh[2u * 32u + tid];
+        if (cnt > 3u) s3 += sh[3u * 32u + tid];
     }
+    s0 = xor_reduce32(s0);
+    if (cnt > 1u) s1 = xor_reduce32(s1);
+    if (cnt > 2u) s2 = xor_reduce32(s2);
+    if (cnt > 3u) s3 = xor_reduce32(s3);
 
     if (tid == 0u) {
-        H[pc.h_off + (loc0 + 0u) * pc.rank + r] = sh[0u * 64u] * pc.scale;
-        if (cnt > 1u) H[pc.h_off + (loc0 + 1u) * pc.rank + r] = sh[1u * 64u] * pc.scale;
-        if (cnt > 2u) H[pc.h_off + (loc0 + 2u) * pc.rank + r] = sh[2u * 64u] * pc.scale;
-        if (cnt > 3u) H[pc.h_off + (loc0 + 3u) * pc.rank + r] = sh[3u * 64u] * pc.scale;
+        H[pc.h_off + (loc0 + 0u) * pc.rank + r] = s0 * pc.scale;
+        if (cnt > 1u) H[pc.h_off + (loc0 + 1u) * pc.rank + r] = s1 * pc.scale;
+        if (cnt > 2u) H[pc.h_off + (loc0 + 2u) * pc.rank + r] = s2 * pc.scale;
+        if (cnt > 3u) H[pc.h_off + (loc0 + 3u) * pc.rank + r] = s3 * pc.scale;
     }
 }

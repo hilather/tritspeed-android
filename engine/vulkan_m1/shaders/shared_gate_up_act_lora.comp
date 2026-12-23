@@ -5,6 +5,8 @@
 // Dispatch: ((N + 7) / 8, n_tok, 1) with 64 threads/group.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint LORA_BF16 = 0u;
+
 layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };
 layout(set = 0, binding = 1) readonly buffer WgBuf { uint8_t WG[]; };
 layout(set = 0, binding = 2) readonly buffer SgBuf { uint16_t SG[]; };
@@ -13,7 +15,7 @@ layout(set = 0, binding = 4) readonly buffer WuBuf { uint8_t WU[]; };
 layout(set = 0, binding = 5) readonly buffer SuBuf { uint16_t SU[]; };
 layout(set = 0, binding = 6) readonly buffer BuBuf { uint16_t BU[]; };
 layout(set = 0, binding = 7) writeonly buffer YBuf { uint16_t Y[]; };
-layout(set = 0, binding = 8) readonly buffer LoraWBuf { float LORA_W[]; };
+layout(set = 0, binding = 8) readonly buffer LoraWBuf { uint LORA_W[]; };
 layout(set = 0, binding = 9) readonly buffer LoraHBuf { float LORA_H[]; };
 
 layout(push_constant) uniform PC {
@@ -26,6 +28,14 @@ layout(push_constant) uniform PC {
     uint hg_off;  // float offset of H_gate [n_tok, rank_g]
     uint hu_off;  // float offset of H_up   [n_tok, rank_u]
 } pc;
+
+float load_lw(uint idx) {
+    if (LORA_BF16 != 0u) {
+        uint w = LORA_W[idx >> 1u];
+        return uintBitsToFloat(((idx & 1u) == 0u) ? ((w & 0xffffu) << 16u) : (w & 0xffff0000u));
+    }
+    return uintBitsToFloat(LORA_W[idx]);
+}
 
 void main() {
     uint tok = gl_WorkGroupID.y;
@@ -63,7 +73,7 @@ void main() {
             float hv = LORA_H[hbase + r];
             for (uint j = 0u; j < 4u; ++j) {
                 uint c = min(col0 + j, pc.n - 1u);
-                tg[j] = fma(LORA_W[pc.bg_off + c * rank_g + r], hv, tg[j]);
+                tg[j] = fma(load_lw(pc.bg_off + c * rank_g + r), hv, tg[j]);
             }
         }
     }
@@ -73,7 +83,7 @@ void main() {
             float hv = LORA_H[hbase + r];
             for (uint j = 0u; j < 4u; ++j) {
                 uint c = min(col0 + j, pc.n - 1u);
-                tu[j] = fma(LORA_W[pc.bu_off + c * rank_u + r], hv, tu[j]);
+                tu[j] = fma(load_lw(pc.bu_off + c * rank_u + r), hv, tu[j]);
             }
         }
     }

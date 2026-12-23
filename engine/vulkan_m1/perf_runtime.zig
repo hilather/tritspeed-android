@@ -885,6 +885,7 @@ pub const LoadSigInput = struct {
     pin_pct: u32 = 0,
     heat_file: ?[]const u8 = null,
     lora_path: ?[]const u8 = null,
+    lora_bf16: ?[]const u8 = null,
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -944,6 +945,7 @@ pub fn computeLoadSig(in: LoadSigInput) u64 {
     if (nonEmpty(in.lora_path)) |lp| {
         h.update(&[_]u8{0xfe});
         h.update(lp);
+        if (truthyEnv(in.lora_bf16)) h.update(&[_]u8{0xfd});
         h.update(&[_]u8{0xff});
     }
 
@@ -1007,11 +1009,14 @@ test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
     try std.testing.expect(computeLoadSig(.{ .exp_bits = 2, .q2_pack = "1" }) != computeLoadSig(.{ .exp_bits = 2, .q2_pack = "0" }));
     try std.testing.expect(computeLoadSig(.{ .pin_pct = 20, .heat_file = "/a" }) != computeLoadSig(.{ .pin_pct = 20, .heat_file = "/b" }));
 
-    // Empty lora_path equals unset; active lora_path changes signature
-    try std.testing.expectEqual(base, computeLoadSig(.{ .lora_path = "" }));
+    // Empty lora_path equals unset; active lora_path changes signature; lora_bf16 only matters with active lora_path
+    try std.testing.expectEqual(base, computeLoadSig(.{ .lora_path = "", .lora_bf16 = "1" }));
     const l_a = computeLoadSig(.{ .lora_path = "/m/lora_a.safetensors" });
+    const l_a0 = computeLoadSig(.{ .lora_path = "/m/lora_a.safetensors", .lora_bf16 = "0" });
+    const l_a1 = computeLoadSig(.{ .lora_path = "/m/lora_a.safetensors", .lora_bf16 = "1" });
     const l_b = computeLoadSig(.{ .lora_path = "/m/lora_b.safetensors" });
-    try std.testing.expect(l_a != base and l_b != base and l_a != l_b);
+    try std.testing.expectEqual(l_a, l_a0);
+    try std.testing.expect(l_a != base and l_b != base and l_a != l_b and l_a1 != l_a);
 }
 
 test "resolveTopK normalizes defaults and redundant norm_k" {
