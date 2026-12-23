@@ -363,6 +363,60 @@ inline fn roundBf16(x: f32) u16 {
     return @truncate((bits +% 0x7fff +% ((bits >> 16) & 1)) >> 16);
 }
 
+inline fn cutBf16(x: f32) f32 {
+    return bf(roundBf16(x));
+}
+
+inline fn tfSigmoid(x: f32) f32 {
+    const e = @exp(-@abs(x));
+    return (if (x < 0.0) e else @as(f32, 1.0)) / (1.0 + e);
+}
+
+inline fn tfSilu(x: f32) f32 {
+    const e = @exp(-@abs(x));
+    return (if (x < 0.0) x * e else x) / (1.0 + e);
+}
+
+inline fn tsBodyCheckRef(
+    cat: u8,
+    act_mode: u32,
+    w_ptr: [*]const u8,
+    mate_w_ptr: [*]const u8,
+    row_b: usize,
+    x_rot: []const f32,
+    nrm_f32: []const f32,
+    r_idx: usize,
+    s_cnt: usize,
+    d_hid: usize,
+) f32 {
+    if (cat == 2) {
+        // Matches cpu_ops.hcMix and hc_up_mix{_q4,_p953}*.comp:
+        // sum_s cut(cut(sigmoid(cut(dot(w[j*S+s], x)))) * normed[s*D+j]) / S
+        var sum: f32 = 0.0;
+        for (0..s_cnt) |s_i| {
+            const w_row = r_idx * s_cnt + s_i;
+            const d = ts_body.dotRowCpu(.p953, w_ptr[w_row * row_b ..][0..row_b], x_rot);
+            const gate = cutBf16(tfSigmoid(cutBf16(d)));
+            sum += cutBf16(gate * nrm_f32[s_i * d_hid + r_idx]);
+        }
+        return sum / @as(f32, @floatFromInt(s_cnt));
+    } else if (cat == 7) {
+        // Matches shared_gate_up_act_{q4,p953}*.comp: cut(silu(cut(g))) * cut(u)
+        const g = ts_body.dotRowCpu(.p953, w_ptr[r_idx * row_b ..][0..row_b], x_rot);
+        const u = ts_body.dotRowCpu(.p953, mate_w_ptr[r_idx * row_b ..][0..row_b], x_rot);
+        return cutBf16(tfSilu(cutBf16(g))) * cutBf16(u);
+    } else {
+        // Matches cpu_ops.hcActivate and {q4,p953}_gemv*.comp:
+        // act_mode == 1 -> silu(cut(cut(dot) / S))
+        var d = ts_body.dotRowCpu(.p953, w_ptr[r_idx * row_b ..][0..row_b], x_rot);
+        if (act_mode == 1) {
+            const h = cutBf16(cutBf16(d) / @as(f32, @floatFromInt(s_cnt)));
+            d = tfSilu(h);
+        }
+        return d;
+    }
+}
+
 inline fn bf16UlpDiff(a_u16: u16, b_u16: u16) u32 {
     const a: i32 = if ((a_u16 & 0x8000) != 0) -@as(i32, a_u16 & 0x7fff) else @as(i32, a_u16 & 0x7fff);
     const b: i32 = if ((b_u16 & 0x8000) != 0) -@as(i32, b_u16 & 0x7fff) else @as(i32, b_u16 & 0x7fff);
@@ -7376,9 +7430,11 @@ pub const VkQwen4Engine = struct {
                 } else {
                     const pr: PcTsRot = .{ .len = rec.cols, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_2048, &pr, @sizeOf(PcTsRot), rec.cols / 2048, 1, 1);
-                    const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV, &[_]i32{ b_body_rot_normed.id, rec.w_buf.id, rec.w_buf.id, b_logits.id }, 4);
+                    const p_m1: u32 = if (rec.cat == 1) c.VK_PIPE_P953_GEMV_SN else c.VK_PIPE_P953_GEMV;
+                    const gx_m1: u32 = if (rec.cat == 1) rec.rows else (rec.rows + 3) / 4;
+                    const s_chk = c.tf_vk_l0_make_set(vk, p_m1, &[_]i32{ b_body_rot_normed.id, rec.w_buf.id, rec.w_buf.id, b_logits.id }, 4);
                     const pc_q: PcQ8 = .{ .n = rec.rows, .k = rec.cols, .out_off = 0, .act = rec.act_mode, .streams = S };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_P953_GEMV, s_chk, &pc_q, @sizeOf(PcQ8), (rec.rows + 3) / 4, 1, 1);
+                    c.tf_vk_l0_dispatch(vk, p_m1, s_chk, &pc_q, @sizeOf(PcQ8), gx_m1, 1, 1);
                     if (rec.cat == 9 and rec.spec_count > 0) {
                         const s_sp = c.tf_vk_l0_make_set(vk, c.VK_PIPE_P2731_ROWS, &[_]i32{ b_body_rot_normed.id, rec.spec_w_buf.?.id, rec.spec_ids_buf.?.id, b_logits.id }, 4);
                         const pc_sp: PcP2731 = .{ .n_spec = rec.spec_count, .k = rec.cols, .y_stride = rec.rows, .n_tok = 1, .max_row = rec.rows };
@@ -7395,28 +7451,7 @@ pub const VkQwen4Engine = struct {
                 for (0..check_n) |ci| {
                     const r_idx: usize = if (ci < 16) ci else out_n - (check_n - ci);
                     if (rec.cat == 9 and rec.spec_count > 0 and r_idx >= out_n - rec.spec_count) continue;
-                    var ref_f32: f32 = 0.0;
-                    if (rec.cat == 2) {
-                        var sum: f32 = 0.0;
-                        for (0..S) |s_i| {
-                            const w_row = r_idx * S + s_i;
-                            const d = ts_body.dotRowCpu(.p953, rec.w_buf.ptr[w_row * row_b ..][0..row_b], x_rot[0..cols]);
-                            const w_act = (1.0 / (1.0 + @exp(-d))) * 2.0;
-                            sum += w_act * nrm_f32[s_i * D + r_idx];
-                        }
-                        ref_f32 = sum;
-                    } else if (rec.cat == 7) {
-                        const g = ts_body.dotRowCpu(.p953, rec.w_buf.ptr[r_idx * row_b ..][0..row_b], x_rot[0..cols]);
-                        const u = ts_body.dotRowCpu(.p953, rec.mate_w_buf.ptr[r_idx * row_b ..][0..row_b], x_rot[0..cols]);
-                        ref_f32 = (g / (1.0 + @exp(-g))) * u;
-                    } else {
-                        var d = ts_body.dotRowCpu(.p953, rec.w_buf.ptr[r_idx * row_b ..][0..row_b], x_rot[0..cols]);
-                        if (rec.act_mode == 1) {
-                            const h = d * 0.25;
-                            d = h / (1.0 + @exp(-h));
-                        }
-                        ref_f32 = d;
-                    }
+                    const ref_f32 = tsBodyCheckRef(rec.cat, rec.act_mode, rec.w_buf.ptr, rec.mate_w_buf.ptr, row_b, x_rot[0..cols], nrm_f32[0..W], r_idx, S, D);
                     const ref_u = roundBf16(ref_f32);
                     const got_u = y_bf[r_idx];
                     const ulp: u32 = bf16UlpDiff(got_u, ref_u);
@@ -7479,7 +7514,7 @@ pub const VkQwen4Engine = struct {
                     if (mb_done[rec.cat]) continue;
                     // Skip lm_head in 5-tok scratch buffer (248k rows checked with n_tok=2 in b_logits below).
                     const is_lm = (rec.cat == 9);
-                    const nt: usize = if (is_lm) 2 else MB_T;
+                    const nt: usize = if (is_lm) (if (want_mtp) 2 else 1) else MB_T;
                     const out_n: usize = if (rec.cat == 2) D else rec.rows;
                     if (!is_lm and out_n > 16384) continue;
                     mb_done[rec.cat] = true;
@@ -7544,28 +7579,7 @@ pub const VkQwen4Engine = struct {
                         for (0..check_n) |ci| {
                             const r_idx: usize = if (ci < 8) ci else out_n - (check_n - ci);
                             if (is_lm and rec.spec_count > 0 and r_idx >= out_n - rec.spec_count) continue;
-                            var ref_f32: f32 = 0.0;
-                            if (rec.cat == 2) {
-                                var sum: f32 = 0.0;
-                                for (0..S) |s_i| {
-                                    const w_row = r_idx * S + s_i;
-                                    const d = ts_body.dotRowCpu(.p953, rec.w_buf.ptr[w_row * row_b ..][0..row_b], mb_x_rot[t][0..cols]);
-                                    const w_act = (1.0 / (1.0 + @exp(-d))) * 2.0;
-                                    sum += w_act * mb_nrm_f32[t][s_i * D + r_idx];
-                                }
-                                ref_f32 = sum;
-                            } else if (rec.cat == 7) {
-                                const g = ts_body.dotRowCpu(.p953, rec.w_buf.ptr[r_idx * row_b ..][0..row_b], mb_x_rot[t][0..cols]);
-                                const u = ts_body.dotRowCpu(.p953, rec.mate_w_buf.ptr[r_idx * row_b ..][0..row_b], mb_x_rot[t][0..cols]);
-                                ref_f32 = (g / (1.0 + @exp(-g))) * u;
-                            } else {
-                                var d = ts_body.dotRowCpu(.p953, rec.w_buf.ptr[r_idx * row_b ..][0..row_b], mb_x_rot[t][0..cols]);
-                                if (rec.act_mode == 1) {
-                                    const h = d * 0.25;
-                                    d = h / (1.0 + @exp(-h));
-                                }
-                                ref_f32 = d;
-                            }
+                            const ref_f32 = tsBodyCheckRef(rec.cat, rec.act_mode, rec.w_buf.ptr, rec.mate_w_buf.ptr, row_b, mb_x_rot[t][0..cols], mb_nrm_f32[t][0..W], r_idx, S, D);
                             const ref_u = roundBf16(ref_f32);
                             const got_u = y_dst_bf[t * out_n + r_idx];
                             const ulp: u32 = bf16UlpDiff(got_u, ref_u);
@@ -7689,6 +7703,118 @@ pub const VkQwen4Engine = struct {
                         mb_max_ulp[ci],
                         if (mb_max_ulp[ci] <= 1) "OK" else "FAIL",
                     });
+                }
+
+                // Live M=2 decode kernel bit-check (hc_up_mix_p953_m2, p953_gemv_sn_m2, p953_gemv_m2,
+                // shared_gua_p953_m2, p953_gemv_m2_lora no-LoRA sh_down, p2731_rows) reusing scratch bufs.
+                if (want_mtp) {
+                    var m2_done: [11]bool = @splat(false);
+                    var m2_worst_rel: [11]f64 = @splat(0.0);
+                    var m2_max_ulp: [11]u32 = @splat(0);
+                    for (body_check_recs.items, 0..) |rec, ri| {
+                        if (m2_done[rec.cat]) continue;
+                        const is_lm = (rec.cat == 9);
+                        const out_n: usize = if (rec.cat == 2) D else rec.rows;
+                        if (!is_lm and out_n > 16384) continue;
+                        m2_done[rec.cat] = true;
+
+                        const cols: usize = rec.cols;
+                        for (0..2) |t| {
+                            for (0..cols) |i| {
+                                const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 43 + t * 59 + ri * 19 + rec.cat * 11) % 23)) - 11)) * 0.05;
+                                const u = roundBf16(v);
+                                mb_x_bf[t * cols + i] = u;
+                                mb_x_f32[t][i] = bf(u);
+                            }
+                            if (rec.cat == 2) {
+                                for (0..W) |i| {
+                                    const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 31 + t * 37 + ri * 7) % 19)) - 9)) * 0.04;
+                                    const u = roundBf16(v);
+                                    mb_nrm_bf[t * W + i] = u;
+                                    mb_nrm_f32[t][i] = bf(u);
+                                }
+                            }
+                        }
+
+                        const y_dst_id: i32 = if (is_lm) b_logits.id else b_mb_y.id;
+                        const y_dst_bf: []u16 = if (is_lm) y_bf else mb_y_bf;
+                        if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                        if (rec.cat == 2) {
+                            const pr: PcTsRot = .{ .len = rec.cols, .n = 256, .inv_sqrt_n = 1.0 / 16.0 };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_mb_256, &pr, @sizeOf(PcTsRot), rec.cols / 256, 2, 1);
+                            const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_P953_M2, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, b_mb_nrm.id, y_dst_id }, 5);
+                            const pc_u: PcUpMix = .{ .hidden = D, .streams = S, .k = rec.cols };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_P953_M2, s_chk, &pc_u, @sizeOf(PcUpMix), (D + 7) / 8, 1, 1);
+                        } else if (rec.cat == 7) {
+                            const pr: PcTsRot = .{ .len = rec.cols, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_mb, &pr, @sizeOf(PcTsRot), rec.cols / 2048, 2, 1);
+                            const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_SHARED_GUA_P953_M2, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, rec.mate_w_buf.id, rec.mate_w_buf.id, y_dst_id }, 6);
+                            const pc_g: PcShGua = .{ .n = rec.rows, .k = rec.cols };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_P953_M2, s_chk, &pc_g, @sizeOf(PcShGua), (rec.rows + 3) / 4, 1, 1);
+                        } else if (rec.cat == 8) {
+                            const pr: PcTsRot = .{ .len = rec.cols, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_mb_512, &pr, @sizeOf(PcTsRot), rec.cols / 512, 2, 1);
+                            const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_M2_LORA, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, y_dst_id, rec.w_buf.id, b_mb_rot.id }, 6);
+                            const pc_sd: PcQ4M2Lora = .{ .n = rec.rows, .k = rec.cols, .out_off = 0, .act = 0, .streams = S, .y_stride = rec.rows, .rank = 0, .b_off = lora.ABSENT_OFF, .h_off = 0, .lora_y0 = 0, .lora_y1 = 0 };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_P953_GEMV_M2_LORA, s_chk, &pc_sd, @sizeOf(PcQ4M2Lora), (rec.rows + 3) / 4, 1, 1);
+                        } else {
+                            const pr: PcTsRot = .{ .len = rec.cols, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_mb, &pr, @sizeOf(PcTsRot), rec.cols / 2048, 2, 1);
+                            const p_m2: u32 = if (rec.cat == 1) c.VK_PIPE_P953_GEMV_SN_M2 else c.VK_PIPE_P953_GEMV_M2;
+                            const gx_m2: u32 = if (rec.cat == 1) rec.rows else (rec.rows + 3) / 4;
+                            const s_chk = c.tf_vk_l0_make_set(vk, p_m2, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, y_dst_id }, 4);
+                            const pc_q: PcQ8M2 = .{ .n = rec.rows, .k = rec.cols, .out_off = 0, .act = rec.act_mode, .streams = S, .y_stride = rec.rows };
+                            c.tf_vk_l0_dispatch(vk, p_m2, s_chk, &pc_q, @sizeOf(PcQ8M2), gx_m2, 1, 1);
+                            if (is_lm and rec.spec_count > 0) {
+                                const s_sp = c.tf_vk_l0_make_set(vk, c.VK_PIPE_P2731_ROWS, &[_]i32{ b_mb_rot.id, rec.spec_w_buf.?.id, rec.spec_ids_buf.?.id, y_dst_id }, 4);
+                                const pc_sp: PcP2731 = .{ .n_spec = rec.spec_count, .k = rec.cols, .y_stride = rec.rows, .n_tok = 2, .max_row = rec.rows };
+                                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_P2731_ROWS, s_sp, &pc_sp, @sizeOf(PcP2731), (rec.spec_count + 1) / 2, 1, 1);
+                            }
+                        }
+                        if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+
+                        const row_b: usize = ts_body.Gear.p953.rowBytes(rec.cols);
+                        const check_n: usize = @min(out_n, 16);
+                        for (0..2) |t| {
+                            ts_body.fwhtRotateCpu(mb_x_f32[t][0..cols], bp.sign_data[rec.rot_sign_idx], mb_x_rot[t][0..cols]);
+                            for (0..check_n) |ci| {
+                                const r_idx: usize = if (ci < 8) ci else out_n - (check_n - ci);
+                                if (is_lm and rec.spec_count > 0 and r_idx >= out_n - rec.spec_count) continue;
+                                const ref_f32 = tsBodyCheckRef(rec.cat, rec.act_mode, rec.w_buf.ptr, rec.mate_w_buf.ptr, row_b, mb_x_rot[t][0..cols], mb_nrm_f32[t][0..W], r_idx, S, D);
+                                const ref_u = roundBf16(ref_f32);
+                                const got_u = y_dst_bf[t * out_n + r_idx];
+                                const ulp: u32 = bf16UlpDiff(got_u, ref_u);
+                                const diff = @abs(@as(f64, bf(got_u)) - @as(f64, ref_f32));
+                                const rel = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
+                                m2_worst_rel[rec.cat] = @max(m2_worst_rel[rec.cat], rel);
+                                m2_max_ulp[rec.cat] = @max(m2_max_ulp[rec.cat], ulp);
+                            }
+                            if (is_lm and rec.spec_count > 0) {
+                                m2_done[10] = true;
+                                const row_b4: usize = ts_body.Gear.p2731.rowBytes(rec.cols);
+                                const spec_ids = rec.spec_ids_buf.?.asU32()[0..rec.spec_count];
+                                for (spec_ids, 0..) |rid, si| {
+                                    const ref_f32 = ts_body.dotRowCpu(.p2731, rec.spec_w_buf.?.ptr[si * row_b4 ..][0..row_b4], mb_x_rot[t][0..cols]);
+                                    const ref_u = roundBf16(ref_f32);
+                                    const got_u = y_dst_bf[t * out_n + rid];
+                                    const ulp: u32 = bf16UlpDiff(got_u, ref_u);
+                                    const diff = @abs(@as(f64, bf(got_u)) - @as(f64, ref_f32));
+                                    const rel = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
+                                    m2_worst_rel[10] = @max(m2_worst_rel[10], rel);
+                                    m2_max_ulp[10] = @max(m2_max_ulp[10], ulp);
+                                }
+                            }
+                        }
+                    }
+                    for (0..11) |ci| {
+                        if (!m2_done[ci]) continue;
+                        std.debug.print("VK_TS_BODY_M2_CHECK category={s} worst_rel={e:.3} max_bf16_ulp={d} {s}\n", .{
+                            cat_names[ci],
+                            m2_worst_rel[ci],
+                            m2_max_ulp[ci],
+                            if (m2_max_ulp[ci] <= 1) "OK" else "FAIL",
+                        });
+                    }
                 }
             }
         }
