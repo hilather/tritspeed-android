@@ -1114,6 +1114,7 @@ int main(int argc, char **argv) {
 
         int32_t s_pg_f = tf_vk_l0_make_set(vk, P_SC_PROJ_ROT, (int32_t[]){ b_x, b_w[0], b_w[1], b_w[2], b_w[3], b_union, b_sinfo, b_scinfo, b_sin, b_h_f, b_z_f }, 11);
         int32_t s_gu_f = tf_vk_l0_make_set(vk, P_TS_GU_SC_RS, (int32_t[]){ b_x, b_w[0], b_w[1], b_w[2], b_w[3], b_union, b_sinfo, b_sin, b_h_f, b_sguw, b_sgus, b_sgub, b_sha_f, b_scinfo, b_z_f }, 15);
+        int32_t s_gu_f2 = tf_vk_l0_make_set(vk, P_TS_GU_SC, (int32_t[]){ b_xr, b_w[0], b_w[1], b_union, b_sinfo, b_h_f, b_w[2], b_w[3], b_scinfo, b_z_f }, 10);
 
         int32_t s_rm = tf_vk_l0_make_set(vk, P_ROT_F32, (int32_t[]){ b_h_r, b_smid, b_hr }, 3);
         int32_t s_pd_r = tf_vk_l0_make_set(vk, P_SC_PROJ, (int32_t[]){ b_hr, b_w[0], b_w[1], b_w[2], b_w[3], b_union, b_sinfo, b_scinfo, b_z_r }, 9);
@@ -1122,6 +1123,7 @@ int main(int argc, char **argv) {
 
         int32_t s_pd_f = tf_vk_l0_make_set(vk, P_SC_PROJ_ROT, (int32_t[]){ b_x, b_w[0], b_w[1], b_w[2], b_w[3], b_union, b_sinfo, b_scinfo, b_smid, b_h_f, b_z_f }, 11);
         int32_t s_dn_f = tf_vk_l0_make_set(vk, P_TS_DN_SC_RS, (int32_t[]){ b_h_f, b_w[0], b_w[1], b_w[2], b_w[3], b_union, b_sinfo, b_smid, b_ys_f, b_sha_f, b_sdw, b_sds, b_sdb, b_sho_f, b_scinfo, b_z_f }, 16);
+        int32_t s_dn_f2 = tf_vk_l0_make_set(vk, P_TS_DN_SC, (int32_t[]){ b_hr, b_w[0], b_w[1], b_union, b_sinfo, b_ys_f, b_w[2], b_w[3], b_scinfo, b_z_f }, 10);
 
         const float inv_s128 = 1.0f / sqrtf(128.0f);
         for (int tc = 0; tc < 3; ++tc) {
@@ -1214,6 +1216,22 @@ int main(int argc, char **argv) {
                     tf_vk_l0_dispatch(vk, P_SC_PROJ_ROT, s_pg_f, &pc_pgf, sizeof(pc_pgf), MAX_GU_R >> 5, N_UNIQ, 1);
                     tf_vk_l0_dispatch(vk, P_TS_GU_SC_RS, s_gu_f, &pc_guf, sizeof(pc_guf), (MI + 3) / 4, N_UNIQ + 1, 1);
                 });
+            BENCH_PAIR("11b. FUSE=2 gu (rot||sc||sh)", 40, 3,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_ROT_BF16, s_ri, &pc_ri, sizeof(pc_ri), D / 128, 2, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_SC_PROJ, s_pg_r, &pc_pgr, sizeof(pc_pgr), MAX_GU_R >> 5, N_UNIQ, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_SH_GUA, s_shg, &pc_sg, sizeof(pc_sg), (MI + 7) / 8, 1, 1);
+                    tf_vk_l0_barrier(vk);
+                    tf_vk_l0_dispatch(vk, P_TS_GU_SC, s_gu_r, &pc_gu, sizeof(pc_gu), (MI + 3) / 4, N_UNIQ, 1);
+                },
+                {
+                    tf_vk_l0_dispatch_nb(vk, P_ROT_BF16, s_ri, &pc_ri, sizeof(pc_ri), D / 128, 2, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_SC_PROJ_ROT, s_pg_f, &pc_pgf, sizeof(pc_pgf), MAX_GU_R >> 5, N_UNIQ, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_SH_GUA, s_shg, &pc_sg, sizeof(pc_sg), (MI + 7) / 8, 1, 1);
+                    tf_vk_l0_barrier(vk);
+                    tf_vk_l0_dispatch(vk, P_TS_GU_SC, s_gu_f2, &pc_gu, sizeof(pc_gu), (MI + 3) / 4, N_UNIQ, 1);
+                });
             PcTsRot pc_rm = { MI, 128, inv_s128 };
             PcScProjM2 pc_pdr = { N_UNIQ, TK, MI, D, 1 };
             PcTsM2 pc_dn = { N_UNIQ, TK, D, MI };
@@ -1241,6 +1259,22 @@ int main(int argc, char **argv) {
                 {
                     tf_vk_l0_dispatch(vk, P_SC_PROJ_ROT, s_pd_f, &pc_pdf, sizeof(pc_pdf), MAX_DN_R >> 1, N_UNIQ, 1);
                     tf_vk_l0_dispatch(vk, P_TS_DN_SC_RS, s_dn_f, &pc_dnf, sizeof(pc_dnf), (D + 7) / 8, N_UNIQ + 1, 1);
+                });
+            BENCH_PAIR("12b. FUSE=2 dn (rot||sc||sh)", 40, 3,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_ROT_F32, s_rm, &pc_rm, sizeof(pc_rm), MI / 128, 2 * TK, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_SC_PROJ, s_pd_r, &pc_pdr, sizeof(pc_pdr), MAX_DN_R >> 1, N_UNIQ, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_Q4_M2, s_shd, &pc_sd, sizeof(pc_sd), (D + 7) / 8, 1, 1);
+                    tf_vk_l0_barrier(vk);
+                    tf_vk_l0_dispatch(vk, P_TS_DN_SC, s_dn_r, &pc_dn, sizeof(pc_dn), (D + 7) / 8, N_UNIQ, 1);
+                },
+                {
+                    tf_vk_l0_dispatch_nb(vk, P_ROT_F32, s_rm, &pc_rm, sizeof(pc_rm), MI / 128, 2 * TK, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_SC_PROJ_ROT, s_pd_f, &pc_pdf, sizeof(pc_pdf), MAX_DN_R >> 1, N_UNIQ, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_Q4_M2, s_shd, &pc_sd, sizeof(pc_sd), (D + 7) / 8, 1, 1);
+                    tf_vk_l0_barrier(vk);
+                    tf_vk_l0_dispatch(vk, P_TS_DN_SC, s_dn_f2, &pc_dn, sizeof(pc_dn), (D + 7) / 8, N_UNIQ, 1);
                 });
         }
     }
