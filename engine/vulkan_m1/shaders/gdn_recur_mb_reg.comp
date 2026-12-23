@@ -1,0 +1,5 @@
+#version 450
+// Register-resident (128/128 rows in 32 vec4 regs, 0 sh_state, 5.0 KB LM) fused-pass bit-exact GDN recurrence.
+#define GDN_MB_REG_ROWS 128
+#define GDN_MB_TAIL_SHMEM 0
+#include "gdn_recur_mb_fused_body.glsl"

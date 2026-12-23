@@ -14,6 +14,9 @@ pub const VK_PIPE_GDN_RECUR_M2: u32 = 25;
 pub const VK_PIPE_GDN_RECUR_MB: u32 = 55;
 pub const VK_PIPE_GDN_RECUR_M2_DYN: u32 = 103;
 pub const VK_PIPE_GDN_RECUR_NORM_MB: u32 = 109;
+pub const VK_PIPE_GDN_RECUR_MB_REG: u32 = 110;
+pub const VK_PIPE_GDN_RECUR_MB_HYB: u32 = 111;
+pub const VK_PIPE_GDN_RECUR_MB_L2R: u32 = 112;
 
 pub const TfVkSpv = extern struct {
     words: ?[*]const u32,
@@ -67,7 +70,13 @@ fn nowNs() u64 {
 }
 
 pub const GdnRecurMode = enum {
-    /// Shmem-resident batched `gdn_recur_mb` + `gdn_recur_norm_mb` (fastest; used whenever verified 0-bit-diff vs m2).
+    /// 100% register-resident fused-pass `gdn_recur_mb_reg` (R=128, 5 KB LM) + `gdn_recur_norm_mb`.
+    mb_reg,
+    /// 3-wave hybrid fused-pass `gdn_recur_mb_hyb` (R=108 + 20 shmem, 10 KB LM) + `gdn_recur_norm_mb`.
+    mb_hyb,
+    /// Spill-proof max-occupancy fused-pass `gdn_recur_mb_l2r` (R=80 + 48 L2, 5 KB LM) + `gdn_recur_norm_mb`.
+    mb_l2r,
+    /// Shmem-resident batched `gdn_recur_mb` (28 KB LM, 015e2431 baseline) + `gdn_recur_norm_mb`.
     mb,
     /// Per-pair `gdn_recur_m2.spv` with dynamic SSBO offsets (zero copy_u32, 1 descriptor set/layer).
     m2_dyn,
@@ -76,23 +85,64 @@ pub const GdnRecurMode = enum {
 
     pub fn name(self: GdnRecurMode) []const u8 {
         return switch (self) {
+            .mb_reg => "mb_reg",
+            .mb_hyb => "mb_hyb",
+            .mb_l2r => "mb_l2r",
             .mb => "mb",
             .m2_dyn => "m2_dyn",
             .m2_copy => "m2_copy",
         };
     }
+
+    pub fn isBatchedMb(self: GdnRecurMode) bool {
+        return switch (self) {
+            .mb_reg, .mb_hyb, .mb_l2r, .mb => true,
+            .m2_dyn, .m2_copy => false,
+        };
+    }
+
+    pub fn batchedPipeId(self: GdnRecurMode) u32 {
+        return switch (self) {
+            .mb_reg => VK_PIPE_GDN_RECUR_MB_REG,
+            .mb_hyb => VK_PIPE_GDN_RECUR_MB_HYB,
+            .mb_l2r => VK_PIPE_GDN_RECUR_MB_L2R,
+            .mb => VK_PIPE_GDN_RECUR_MB,
+            .m2_dyn => VK_PIPE_GDN_RECUR_M2_DYN,
+            .m2_copy => VK_PIPE_GDN_RECUR_M2,
+        };
+    }
 };
+
+pub const BATCHED_MB_MODES = [_]GdnRecurMode{ .mb_reg, .mb_hyb, .mb_l2r, .mb };
 
 pub const ModeOverride = enum {
     auto,
+    mb_reg,
+    mb_hyb,
+    mb_l2r,
     mb,
     m2_dyn,
     m2_copy,
+
+    pub fn toMode(self: ModeOverride) ?GdnRecurMode {
+        return switch (self) {
+            .auto => null,
+            .mb_reg => .mb_reg,
+            .mb_hyb => .mb_hyb,
+            .mb_l2r => .mb_l2r,
+            .mb => .mb,
+            .m2_dyn => .m2_dyn,
+            .m2_copy => .m2_copy,
+        };
+    }
 };
 
 pub fn parseModeOverride(raw: ?[]const u8) ModeOverride {
     const s = std.mem.trim(u8, raw orelse return .auto, " \t\r\n");
     if (s.len == 0 or std.mem.eql(u8, s, "auto")) return .auto;
+    if (std.mem.eql(u8, s, "mb_reg") or std.mem.eql(u8, s, "reg")) return .mb_reg;
+    if (std.mem.eql(u8, s, "mb_hyb") or std.mem.eql(u8, s, "hyb")) return .mb_hyb;
+    if (std.mem.eql(u8, s, "mb_l2r") or std.mem.eql(u8, s, "l2r")) return .mb_l2r;
     if (std.mem.eql(u8, s, "mb")) return .mb;
     if (std.mem.eql(u8, s, "m2_dyn") or std.mem.eql(u8, s, "dyn")) return .m2_dyn;
     if (std.mem.eql(u8, s, "m2_copy") or std.mem.eql(u8, s, "m2")) return .m2_copy;
@@ -317,9 +367,22 @@ const GdnHarness = struct {
     // Descriptor sets
     s_rm2: i32,
     s_rmb: i32,
+    s_rmb_reg: i32,
+    s_rmb_hyb: i32,
+    s_rmb_l2r: i32,
     s_rmb_norm: i32,
     s_rm2_dyn: i32,
     has_dyn: bool,
+
+    fn setForBatched(self: *const GdnHarness, mode: GdnRecurMode) i32 {
+        return switch (mode) {
+            .mb => self.s_rmb,
+            .mb_reg => self.s_rmb_reg,
+            .mb_hyb => self.s_rmb_hyb,
+            .mb_l2r => self.s_rmb_l2r,
+            .m2_dyn, .m2_copy => -1,
+        };
+    }
 
     fn allocSlice(comptime T: type, vk: *anyopaque, count: usize, out_id: *i32) ?[]T {
         var raw: ?*anyopaque = null;
@@ -336,6 +399,12 @@ const GdnHarness = struct {
         subset[VK_PIPE_GDN_RECUR_M2] = all_pipes[VK_PIPE_GDN_RECUR_M2];
         subset[VK_PIPE_GDN_RECUR_MB] = all_pipes[VK_PIPE_GDN_RECUR_MB];
         subset[VK_PIPE_GDN_RECUR_NORM_MB] = all_pipes[VK_PIPE_GDN_RECUR_NORM_MB];
+        const has_fused_pipes = all_pipes.len > VK_PIPE_GDN_RECUR_MB_L2R;
+        if (has_fused_pipes) {
+            subset[VK_PIPE_GDN_RECUR_MB_REG] = all_pipes[VK_PIPE_GDN_RECUR_MB_REG];
+            subset[VK_PIPE_GDN_RECUR_MB_HYB] = all_pipes[VK_PIPE_GDN_RECUR_MB_HYB];
+            subset[VK_PIPE_GDN_RECUR_MB_L2R] = all_pipes[VK_PIPE_GDN_RECUR_MB_L2R];
+        }
         if (want_dyn) {
             subset[VK_PIPE_GDN_RECUR_M2_DYN] = all_pipes[VK_PIPE_GDN_RECUR_M2_DYN];
         }
@@ -383,6 +452,21 @@ const GdnHarness = struct {
             return null;
         }
 
+        var s_rmb_reg: i32 = -1;
+        var s_rmb_hyb: i32 = -1;
+        var s_rmb_l2r: i32 = -1;
+        if (has_fused_pipes) {
+            if (c.tf_vk_l0_compile_pipe(vk, VK_PIPE_GDN_RECUR_MB_REG) == 0) {
+                s_rmb_reg = c.tf_vk_l0_make_set(vk, VK_PIPE_GDN_RECUR_MB_REG, &bufs_mb, 7);
+            }
+            if (c.tf_vk_l0_compile_pipe(vk, VK_PIPE_GDN_RECUR_MB_HYB) == 0) {
+                s_rmb_hyb = c.tf_vk_l0_make_set(vk, VK_PIPE_GDN_RECUR_MB_HYB, &bufs_mb, 7);
+            }
+            if (c.tf_vk_l0_compile_pipe(vk, VK_PIPE_GDN_RECUR_MB_L2R) == 0) {
+                s_rmb_l2r = c.tf_vk_l0_make_set(vk, VK_PIPE_GDN_RECUR_MB_L2R, &bufs_mb, 7);
+            }
+        }
+
         var s_rm2_dyn: i32 = -1;
         var has_dyn = false;
         if (want_dyn and c.tf_vk_l0_has_dyn_ssbo(vk) != 0) {
@@ -424,6 +508,9 @@ const GdnHarness = struct {
             .undo = undo,
             .s_rm2 = s_rm2,
             .s_rmb = s_rmb,
+            .s_rmb_reg = s_rmb_reg,
+            .s_rmb_hyb = s_rmb_hyb,
+            .s_rmb_l2r = s_rmb_l2r,
             .s_rmb_norm = s_rmb_norm,
             .s_rm2_dyn = s_rm2_dyn,
             .has_dyn = has_dyn,
@@ -494,12 +581,13 @@ const GdnHarness = struct {
         return @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
     }
 
-    fn runCandidate(self: *GdnHarness, tc: GdnCase, use_dyn: bool, ref_out: []const u16) ?CaseResult {
+    fn runCandidateMode(self: *GdnHarness, tc: GdnCase, mode: GdnRecurMode, ref_out: []const u16) ?CaseResult {
         const n_units: u32 = tc.n_tok >> 1;
-        const alt_bank: usize = tc.bank0 ^ (n_units & 1);
         const t0 = nowNs();
         if (c.tf_vk_l0_begin(self.vk) != 0) return null;
-        if (!use_dyn) {
+        if (mode.isBatchedMb()) {
+            const set_id = self.setForBatched(mode);
+            if (set_id < 0) return null;
             const pc_mb: PcGdnRecurMb = .{
                 .keys = tc.keys,
                 .values = tc.values,
@@ -511,7 +599,7 @@ const GdnHarness = struct {
                 .n_tok = tc.n_tok,
                 .tok_off = tc.tok_off,
             };
-            c.tf_vk_l0_dispatch(self.vk, VK_PIPE_GDN_RECUR_MB, self.s_rmb, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, 2, 1);
+            c.tf_vk_l0_dispatch(self.vk, mode.batchedPipeId(), set_id, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, 2, 1);
             c.tf_vk_l0_dispatch(self.vk, VK_PIPE_GDN_RECUR_NORM_MB, self.s_rmb_norm, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, n_units, 1);
         } else {
             const x_tok_b: u64 = @as(u64, tc.x_stride) * 2;
@@ -552,10 +640,8 @@ const GdnHarness = struct {
         }
         const cand_out = self.out_mb[@as(usize, tc.tok_off) * self.out_stride ..][0 .. @as(usize, tc.n_tok) * self.out_stride];
         const out_diff = compareBf16(cand_out, ref_out);
-        const state_diff = compareF32(
-            self.st_mb[alt_bank * self.bank_elems ..][0..self.bank_elems],
-            self.st_m2[alt_bank * self.bank_elems ..][0..self.bank_elems],
-        );
+        // Compare both state banks (live alt_bank + preserved inactive last_bank).
+        const state_diff = compareF32(self.st_mb[0..self.state_n], self.st_m2[0..self.state_n]);
         return .{
             .ok = (!oob) and out_diff.bit_diffs == 0 and state_diff.bit_diffs == 0,
             .out_diff = out_diff,
@@ -569,9 +655,13 @@ const GdnHarness = struct {
     const MbSplitTiming = struct {
         recur_ms: f64,
         norm_ms: f64,
+        single_submit_ms: f64,
     };
 
-    fn timeMbSplit(self: *GdnHarness, tc: GdnCase) ?MbSplitTiming {
+    fn timeMbSplitMode(self: *GdnHarness, tc: GdnCase, mode: GdnRecurMode) ?MbSplitTiming {
+        const set_id = self.setForBatched(mode);
+        if (set_id < 0) return null;
+        const pipe_id = mode.batchedPipeId();
         const n_units: u32 = tc.n_tok >> 1;
         const pc_mb: PcGdnRecurMb = .{
             .keys = tc.keys,
@@ -586,16 +676,22 @@ const GdnHarness = struct {
         };
         const t0 = nowNs();
         if (c.tf_vk_l0_begin(self.vk) != 0) return null;
-        c.tf_vk_l0_dispatch(self.vk, VK_PIPE_GDN_RECUR_MB, self.s_rmb, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, 2, 1);
+        c.tf_vk_l0_dispatch(self.vk, pipe_id, set_id, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, 2, 1);
         if (c.tf_vk_l0_submit_wait(self.vk) != 0) return null;
         const t1 = nowNs();
         if (c.tf_vk_l0_begin(self.vk) != 0) return null;
         c.tf_vk_l0_dispatch(self.vk, VK_PIPE_GDN_RECUR_NORM_MB, self.s_rmb_norm, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, n_units, 1);
         if (c.tf_vk_l0_submit_wait(self.vk) != 0) return null;
         const t2 = nowNs();
+        if (c.tf_vk_l0_begin(self.vk) != 0) return null;
+        c.tf_vk_l0_dispatch(self.vk, pipe_id, set_id, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, 2, 1);
+        c.tf_vk_l0_dispatch(self.vk, VK_PIPE_GDN_RECUR_NORM_MB, self.s_rmb_norm, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, n_units, 1);
+        if (c.tf_vk_l0_submit_wait(self.vk) != 0) return null;
+        const t3 = nowNs();
         return .{
             .recur_ms = @as(f64, @floatFromInt(t1 - t0)) / 1e6,
             .norm_ms = @as(f64, @floatFromInt(t2 - t1)) / 1e6,
+            .single_submit_ms = @as(f64, @floatFromInt(t3 - t2)) / 1e6,
         };
     }
 };
@@ -623,7 +719,7 @@ pub fn runGdnRecurSelftest(a: std.mem.Allocator, all_pipes: []const TfVkSpv) Pai
     };
     defer a.free(saved_st);
 
-    std.debug.print("VK_SELFTEST gdn_recur START (keys={d} values={d} ch={d} x_stride={d} cases={d} dyn_ssbo={d})\n", .{
+    std.debug.print("VK_SELFTEST gdn_recur START (keys={d} values={d} ch={d} x_stride={d} cases={d} dyn_ssbo={d} variants=mb,mb_reg,mb_hyb,mb_l2r)\n", .{
         keys, values, h.ch, x_stride, GDN_SELFTEST_CASES.len, @intFromBool(h.has_dyn),
     });
 
@@ -631,73 +727,85 @@ pub fn runGdnRecurSelftest(a: std.mem.Allocator, all_pipes: []const TfVkSpv) Pai
     for (GDN_SELFTEST_CASES) |tc| {
         h.populateInputs(&rng, tc);
         @memcpy(saved_st, h.st_mb);
+        const tot_tok: usize = @as(usize, tc.tok_off) + tc.n_tok;
         const ref_slice = ref_out[0 .. @as(usize, tc.n_tok) * h.out_stride];
         const ref_ms = h.runBaselineM2(tc, ref_slice) orelse {
             std.debug.print("VK_SELFTEST gdn_recur case={s} ERROR: baseline gdn_recur_m2 failed\n", .{tc.name});
             summary.cases_run += 1;
             continue;
         };
-        const res = h.runCandidate(tc, false, ref_slice) orelse {
-            std.debug.print("VK_SELFTEST gdn_recur case={s} ERROR: gdn_recur_mb failed\n", .{tc.name});
-            summary.cases_run += 1;
-            continue;
-        };
-        summary.cases_run += 1;
-        summary.total_out_diffs += res.out_diff.bit_diffs;
-        summary.total_state_diffs += res.state_diff.bit_diffs;
-        if (res.ok) summary.cases_passed += 1;
 
-        std.debug.print(
-            "VK_SELFTEST gdn_recur case={s} n_tok={d} tok_off={d} init={s} bank0={d} sig={d} nbf={d} " ++
-                "out_diffs={d}/{d} out_max_abs={e:.3} state_diffs={d}/{d} state_max_abs={e:.3} oob={d} mb_ms={d:.2} m2_ms={d:.2} {s}\n",
-            .{
-                tc.name,
-                tc.n_tok,
-                tc.tok_off,
-                if (tc.zero_init_state) "zero" else "nonzero",
-                tc.bank0,
-                tc.gate_sig,
-                tc.norm_mid,
-                res.out_diff.bit_diffs,
-                res.out_diff.total,
-                res.out_diff.max_abs_diff,
-                res.state_diff.bit_diffs,
-                res.state_diff.total,
-                res.state_diff.max_abs_diff,
-                @intFromBool(res.oob_write),
-                res.cand_ms,
-                ref_ms,
-                if (res.ok) "PASS" else "FAIL",
-            },
-        );
-        if (res.out_diff.bit_diffs > 0) {
-            std.debug.print(
-                "VK_SELFTEST gdn_recur   first_out idx={d} mb=0x{x:0>4}({e:.6}) m2=0x{x:0>4}({e:.6}) max_ulp={d}\n",
-                .{ res.out_diff.first_idx, res.out_diff.first_a_bits, res.out_diff.first_a, res.out_diff.first_b_bits, res.out_diff.first_b, res.out_diff.max_ulp },
-            );
-        }
-        if (res.state_diff.bit_diffs > 0) {
-            std.debug.print(
-                "VK_SELFTEST gdn_recur   first_state idx={d} mb=0x{x:0>8}({e:.7}) m2=0x{x:0>8}({e:.7}) max_ulp={d}\n",
-                .{ res.state_diff.first_idx, res.state_diff.first_a_bits, res.state_diff.first_a, res.state_diff.first_b_bits, res.state_diff.first_b, res.state_diff.max_ulp },
-            );
-        }
-
-        // Also report recur vs norm split timing and zero-copy dynamic-offset gdn_recur_m2 on full 512-tok tok_off=4.
-        if (tc.n_tok == 512 and tc.tok_off == 4) {
+        // Test baseline `mb` first (preserves original log format), then every fused exact variant.
+        const test_modes = [_]GdnRecurMode{ .mb, .mb_reg, .mb_hyb, .mb_l2r };
+        for (test_modes) |mode| {
+            if (h.setForBatched(mode) < 0) continue;
             @memcpy(h.st_mb, saved_st);
-            if (h.timeMbSplit(tc)) |sp| {
+            @memset(h.out_mb[0 .. tot_tok * h.out_stride], 0xA5A5);
+            const res = h.runCandidateMode(tc, mode, ref_slice) orelse {
+                std.debug.print("VK_SELFTEST gdn_recur var={s} case={s} ERROR: dispatch failed\n", .{ mode.name(), tc.name });
+                summary.cases_run += 1;
+                continue;
+            };
+            summary.cases_run += 1;
+            summary.total_out_diffs += res.out_diff.bit_diffs;
+            summary.total_state_diffs += res.state_diff.bit_diffs;
+            if (res.ok) summary.cases_passed += 1;
+
+            std.debug.print(
+                "VK_SELFTEST gdn_recur var={s} case={s} n_tok={d} tok_off={d} init={s} bank0={d} sig={d} nbf={d} " ++
+                    "out_diffs={d}/{d} out_max_abs={e:.3} state_diffs={d}/{d} state_max_abs={e:.3} oob={d} var_ms={d:.2} m2_ms={d:.2} {s}\n",
+                .{
+                    mode.name(),
+                    tc.name,
+                    tc.n_tok,
+                    tc.tok_off,
+                    if (tc.zero_init_state) "zero" else "nonzero",
+                    tc.bank0,
+                    tc.gate_sig,
+                    tc.norm_mid,
+                    res.out_diff.bit_diffs,
+                    res.out_diff.total,
+                    res.out_diff.max_abs_diff,
+                    res.state_diff.bit_diffs,
+                    res.state_diff.total,
+                    res.state_diff.max_abs_diff,
+                    @intFromBool(res.oob_write),
+                    res.cand_ms,
+                    ref_ms,
+                    if (res.ok) "PASS" else "FAIL",
+                },
+            );
+            if (res.out_diff.bit_diffs > 0) {
                 std.debug.print(
-                    "VK_SELFTEST gdn_recur_mb_split case={s} recur_ms={d:.2} norm_ms={d:.2} sum_ms={d:.2} single_submit_ms={d:.2}\n",
-                    .{ tc.name, sp.recur_ms, sp.norm_ms, sp.recur_ms + sp.norm_ms, res.cand_ms },
+                    "VK_SELFTEST gdn_recur   first_out var={s} idx={d} cand=0x{x:0>4}({e:.6}) m2=0x{x:0>4}({e:.6}) max_ulp={d}\n",
+                    .{ mode.name(), res.out_diff.first_idx, res.out_diff.first_a_bits, res.out_diff.first_a, res.out_diff.first_b_bits, res.out_diff.first_b, res.out_diff.max_ulp },
                 );
+            }
+            if (res.state_diff.bit_diffs > 0) {
+                std.debug.print(
+                    "VK_SELFTEST gdn_recur   first_state var={s} idx={d} cand=0x{x:0>8}({e:.7}) m2=0x{x:0>8}({e:.7}) max_ulp={d}\n",
+                    .{ mode.name(), res.state_diff.first_idx, res.state_diff.first_a_bits, res.state_diff.first_a, res.state_diff.first_b_bits, res.state_diff.first_b, res.state_diff.max_ulp },
+                );
+            }
+        }
+
+        // Report recur vs norm split timing per variant and zero-copy dynamic-offset gdn_recur_m2 on full 512-tok tok_off=4.
+        if (tc.n_tok == 512 and tc.tok_off == 4) {
+            for (test_modes) |mode| {
+                if (h.setForBatched(mode) < 0) continue;
+                @memcpy(h.st_mb, saved_st);
+                if (h.timeMbSplitMode(tc, mode)) |sp| {
+                    std.debug.print(
+                        "VK_SELFTEST gdn_recur_mb_split var={s} case={s} recur_ms={d:.2} norm_ms={d:.2} sum_ms={d:.2} single_submit_ms={d:.2}\n",
+                        .{ mode.name(), tc.name, sp.recur_ms, sp.norm_ms, sp.recur_ms + sp.norm_ms, sp.single_submit_ms },
+                    );
+                }
             }
         }
         if (h.has_dyn and tc.n_tok == 512 and tc.tok_off == 4) {
             @memcpy(h.st_mb, saved_st);
-            const tot_tok: usize = @as(usize, tc.tok_off) + tc.n_tok;
             @memset(h.out_mb[0 .. tot_tok * h.out_stride], 0xA5A5);
-            if (h.runCandidate(tc, true, ref_slice)) |dres| {
+            if (h.runCandidateMode(tc, .m2_dyn, ref_slice)) |dres| {
                 std.debug.print(
                     "VK_SELFTEST gdn_recur_m2_dyn case={s} out_diffs={d}/{d} out_max_abs={e:.3} state_diffs={d}/{d} state_max_abs={e:.3} oob={d} dyn_ms={d:.2} {s}\n",
                     .{
@@ -770,18 +878,9 @@ pub const LiveProbeCtx = struct {
 };
 
 pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
-    const ov = envModeOverride();
-    if (ov == .mb) {
-        std.debug.print("VK_GDN_RECUR_PROBE: mode=mb (forced via TF_VK_GDN_RECUR_MODE)\n", .{});
-        return .mb;
-    }
-    if (ov == .m2_dyn) {
-        std.debug.print("VK_GDN_RECUR_PROBE: mode=m2_dyn (forced via TF_VK_GDN_RECUR_MODE)\n", .{});
-        return .m2_dyn;
-    }
-    if (ov == .m2_copy) {
-        std.debug.print("VK_GDN_RECUR_PROBE: mode=m2_copy (forced via TF_VK_GDN_RECUR_MODE)\n", .{});
-        return .m2_copy;
+    if (envModeOverride().toMode()) |forced| {
+        std.debug.print("VK_GDN_RECUR_PROBE: mode={s} (forced via TF_VK_GDN_RECUR_MODE)\n", .{forced.name()});
+        return forced;
     }
 
     if (ctx.max_tok < 2 or ctx.s_rm2 < 0 or ctx.s_rmb < 0 or ctx.s_rmb_norm < 0) return .m2_copy;
@@ -837,15 +936,30 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
     const ref_out = a.alloc(u16, max_n * @as(usize, out_stride)) catch return .m2_copy;
     defer a.free(ref_out);
 
+    // Prepare candidate batched modes [mb_reg, mb_hyb, mb_l2r, mb] (compile lazy variants on demand).
+    const bufs_mb = [_]i32{ ctx.bx_mb_id, ctx.bfr_mb_id, ctx.bst_id, ctx.balog_id, ctx.bdt_id, ctx.bnorm_id, ctx.bout_mb_id };
+    var cand_sets: [BATCHED_MB_MODES.len]i32 = .{ -1, -1, -1, -1 };
+    var cand_ok: [BATCHED_MB_MODES.len]bool = .{ false, false, false, false };
+    for (BATCHED_MB_MODES, 0..) |mode, ci| {
+        if (mode == .mb) {
+            cand_sets[ci] = ctx.s_rmb;
+            cand_ok[ci] = ctx.s_rmb >= 0;
+        } else if (c.tf_vk_l0_compile_pipe(ctx.vk, mode.batchedPipeId()) == 0) {
+            const sid = c.tf_vk_l0_make_set(ctx.vk, mode.batchedPipeId(), &bufs_mb, 7);
+            if (sid >= 0) {
+                cand_sets[ci] = sid;
+                cand_ok[ci] = true;
+            }
+        }
+    }
+
     var rng: Rng = .{ .state = 0x51A7F00D };
-    var mb_ok = true;
     var mb_out_diffs: usize = 0;
     var mb_state_diffs: usize = 0;
 
     for (probe_cases) |tc| {
         const tot_tok: usize = @as(usize, tc.tok_off) + tc.n_tok;
         const n_units: u32 = tc.n_tok >> 1;
-        const alt_bank: usize = tc.bank0 ^ (n_units & 1);
         rng.fillBf16(ctx.x_mb[0 .. tot_tok * ctx.x_stride], -2.5, 2.5);
         var t: u32 = tc.tok_off;
         while (t < tc.tok_off + tc.n_tok) : (t += 7) {
@@ -858,7 +972,7 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
             rng.fillF32(init_st, -0.25, 0.25);
         }
 
-        // 1. Run baseline gdn_recur_m2 per pair
+        // 1. Run baseline gdn_recur_m2 ONCE per probe case.
         @memcpy(ctx.state[0..state_n], init_st);
         @memset(ctx.undo, 0.0);
         const ref_slice = ref_out[0 .. @as(usize, tc.n_tok) * out_stride];
@@ -884,9 +998,7 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
         }
         @memcpy(ref_st, ctx.state[0..state_n]);
 
-        // 2. Run candidate gdn_recur_mb
-        @memcpy(ctx.state[0..state_n], init_st);
-        @memset(ctx.out_mb[0 .. tot_tok * out_stride], 0xA5A5);
+        // 2. Verify every eligible batched candidate for 0-bit-diff (OUT + both STATE banks + OOB).
         const pc_mb: PcGdnRecurMb = .{
             .keys = tc.keys,
             .values = tc.values,
@@ -898,25 +1010,101 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
             .n_tok = tc.n_tok,
             .tok_off = tc.tok_off,
         };
-        if (c.tf_vk_l0_begin(ctx.vk) != 0) return .m2_copy;
-        c.tf_vk_l0_dispatch(ctx.vk, VK_PIPE_GDN_RECUR_MB, ctx.s_rmb, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, 2, 1);
-        c.tf_vk_l0_dispatch(ctx.vk, VK_PIPE_GDN_RECUR_NORM_MB, ctx.s_rmb_norm, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, n_units, 1);
-        if (c.tf_vk_l0_submit_wait(ctx.vk) != 0) return .m2_copy;
+        for (BATCHED_MB_MODES, 0..) |mode, ci| {
+            if (!cand_ok[ci]) continue;
+            @memcpy(ctx.state[0..state_n], init_st);
+            @memset(ctx.out_mb[0 .. tot_tok * out_stride], 0xA5A5);
+            if (c.tf_vk_l0_begin(ctx.vk) != 0) { cand_ok[ci] = false; continue; }
+            c.tf_vk_l0_dispatch(ctx.vk, mode.batchedPipeId(), cand_sets[ci], &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, 2, 1);
+            c.tf_vk_l0_dispatch(ctx.vk, VK_PIPE_GDN_RECUR_NORM_MB, ctx.s_rmb_norm, &pc_mb, @sizeOf(PcGdnRecurMb), tc.values, n_units, 1);
+            if (c.tf_vk_l0_submit_wait(ctx.vk) != 0) { cand_ok[ci] = false; continue; }
 
-        const out_d = compareBf16(ctx.out_mb[@as(usize, tc.tok_off) * out_stride ..][0 .. @as(usize, tc.n_tok) * out_stride], ref_slice);
-        const st_d = compareF32(ctx.state[alt_bank * bank_elems ..][0..bank_elems], ref_st[alt_bank * bank_elems ..][0..bank_elems]);
-        mb_out_diffs += out_d.bit_diffs;
-        mb_state_diffs += st_d.bit_diffs;
-        if (out_d.bit_diffs != 0 or st_d.bit_diffs != 0) mb_ok = false;
+            var oob = false;
+            if (tc.tok_off > 0) {
+                for (ctx.out_mb[0 .. @as(usize, tc.tok_off) * out_stride]) |v| {
+                    if (v != 0xA5A5) { oob = true; break; }
+                }
+            }
+            const out_d = compareBf16(ctx.out_mb[@as(usize, tc.tok_off) * out_stride ..][0 .. @as(usize, tc.n_tok) * out_stride], ref_slice);
+            const st_d = compareF32(ctx.state[0..state_n], ref_st[0..state_n]);
+            if (mode == .mb) {
+                mb_out_diffs += out_d.bit_diffs;
+                mb_state_diffs += st_d.bit_diffs;
+            }
+            if (oob or out_d.bit_diffs != 0 or st_d.bit_diffs != 0) {
+                cand_ok[ci] = false;
+            }
+        }
     }
 
-    if (mb_ok) {
+    var n_exact: usize = 0;
+    var first_exact: ?GdnRecurMode = null;
+    for (BATCHED_MB_MODES, 0..) |mode, ci| {
+        if (cand_ok[ci]) {
+            n_exact += 1;
+            if (first_exact == null) first_exact = mode;
+        }
+    }
+
+    if (first_exact) |default_mode| {
+        var chosen: GdnRecurMode = default_mode;
+        var cand_ms: [BATCHED_MB_MODES.len]f64 = .{ -1.0, -1.0, -1.0, -1.0 };
+        const bench_tok: u32 = (@min(@as(u32, 256), ctx.max_tok) / 2) * 2;
+        if (n_exact > 1 and bench_tok >= 64) {
+            const bench_units: u32 = bench_tok >> 1;
+            const pc_bench: PcGdnRecurMb = .{
+                .keys = ctx.keys,
+                .values = ctx.values,
+                .gate_sig = ctx.gate_sig,
+                .norm_mid = ctx.norm_mid,
+                .eps = ctx.eps,
+                .cur_bank = 0,
+                .x_stride = ctx.x_stride,
+                .n_tok = bench_tok,
+                .tok_off = 0,
+            };
+            // Populate finite inputs for bench_tok so timing is never distorted by NaNs/denorms.
+            @memset(ctx.state[0..state_n], 0.0);
+            rng.fillBf16(ctx.x_mb[0 .. @as(usize, bench_tok) * ctx.x_stride], -1.5, 1.5);
+            rng.fillF32(ctx.fr_mb[0 .. @as(usize, bench_tok) * ch], -0.1, 0.1);
+            var best_ms: f64 = std.math.inf(f64);
+            for (BATCHED_MB_MODES, 0..) |mode, ci| {
+                if (!cand_ok[ci]) continue;
+                @memset(ctx.state[0..state_n], 0.0);
+                // 1 warmup + 2 timed runs (recur + norm in single submit), take min.
+                var min_ms: f64 = std.math.inf(f64);
+                var run_ok = true;
+                for (0..3) |it| {
+                    const tb0 = nowNs();
+                    if (c.tf_vk_l0_begin(ctx.vk) != 0) { run_ok = false; break; }
+                    c.tf_vk_l0_dispatch(ctx.vk, mode.batchedPipeId(), cand_sets[ci], &pc_bench, @sizeOf(PcGdnRecurMb), ctx.values, 2, 1);
+                    c.tf_vk_l0_dispatch(ctx.vk, VK_PIPE_GDN_RECUR_NORM_MB, ctx.s_rmb_norm, &pc_bench, @sizeOf(PcGdnRecurMb), ctx.values, bench_units, 1);
+                    if (c.tf_vk_l0_submit_wait(ctx.vk) != 0) { run_ok = false; break; }
+                    const dt_ms = @as(f64, @floatFromInt(nowNs() - tb0)) / 1e6;
+                    if (it > 0 and dt_ms < min_ms) min_ms = dt_ms;
+                }
+                if (run_ok and min_ms < std.math.inf(f64)) {
+                    cand_ms[ci] = min_ms;
+                    if (min_ms < best_ms) {
+                        best_ms = min_ms;
+                        chosen = mode;
+                    }
+                }
+            }
+        }
         const elapsed_ms = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
-        std.debug.print("VK_GDN_RECUR_PROBE: mode=mb (0 bit diffs vs m2, probe_ms={d:.2})\n", .{elapsed_ms});
-        return .mb;
+        if (n_exact > 1 and bench_tok >= 64) {
+            std.debug.print(
+                "VK_GDN_RECUR_PROBE: mode={s} (0 bit diffs vs m2; n{d}_ms: mb_reg={d:.2} mb_hyb={d:.2} mb_l2r={d:.2} mb={d:.2}, probe_ms={d:.2})\n",
+                .{ chosen.name(), bench_tok, cand_ms[0], cand_ms[1], cand_ms[2], cand_ms[3], elapsed_ms },
+            );
+        } else {
+            std.debug.print("VK_GDN_RECUR_PROBE: mode={s} (0 bit diffs vs m2, probe_ms={d:.2})\n", .{ chosen.name(), elapsed_ms });
+        }
+        return chosen;
     }
 
-    // mb differed on this driver: verify zero-copy dynamic-offset gdn_recur_m2 on `ctx.vk`.
+    // All batched candidates differed on this driver: verify zero-copy dynamic-offset gdn_recur_m2 on `ctx.vk`.
     var dyn_ok = false;
     const align_b = c.tf_vk_l0_min_ssbo_align(ctx.vk);
     const x_pair_b: u64 = 2 * @as(u64, ctx.x_stride) * 2;
@@ -1005,18 +1193,9 @@ pub fn probeGdnRecurMode(
     norm_mid: u32,
     eps: f32,
 ) GdnRecurMode {
-    const ov = envModeOverride();
-    if (ov == .mb) {
-        std.debug.print("VK_GDN_RECUR_PROBE: mode=mb (forced via TF_VK_GDN_RECUR_MODE)\n", .{});
-        return .mb;
-    }
-    if (ov == .m2_dyn) {
-        std.debug.print("VK_GDN_RECUR_PROBE: mode=m2_dyn (forced via TF_VK_GDN_RECUR_MODE)\n", .{});
-        return .m2_dyn;
-    }
-    if (ov == .m2_copy) {
-        std.debug.print("VK_GDN_RECUR_PROBE: mode=m2_copy (forced via TF_VK_GDN_RECUR_MODE)\n", .{});
-        return .m2_copy;
+    if (envModeOverride().toMode()) |forced| {
+        std.debug.print("VK_GDN_RECUR_PROBE: mode={s} (forced via TF_VK_GDN_RECUR_MODE)\n", .{forced.name()});
+        return forced;
     }
 
     const t0 = nowNs();
@@ -1057,32 +1236,48 @@ pub fn probeGdnRecurMode(
 
     const ref_out = a.alloc(u16, 16 * @as(usize, h.out_stride)) catch return .m2_copy;
     defer a.free(ref_out);
+    const saved_st = a.alloc(f32, h.state_n) catch return .m2_copy;
+    defer a.free(saved_st);
 
     var rng: Rng = .{ .state = 0x51A7F00D };
-    var mb_ok = true;
+    var cand_ok: [BATCHED_MB_MODES.len]bool = undefined;
+    for (BATCHED_MB_MODES, 0..) |mode, ci| {
+        cand_ok[ci] = h.setForBatched(mode) >= 0;
+    }
     var mb_out_diffs: usize = 0;
     var mb_state_diffs: usize = 0;
 
     for (probe_cases) |tc| {
         h.populateInputs(&rng, tc);
+        @memcpy(saved_st, h.st_mb);
+        const tot_tok: usize = @as(usize, tc.tok_off) + tc.n_tok;
         const ref_slice = ref_out[0 .. @as(usize, tc.n_tok) * h.out_stride];
         if (h.runBaselineM2(tc, ref_slice) == null) return .m2_copy;
-        if (h.runCandidate(tc, false, ref_slice)) |res| {
-            mb_out_diffs += res.out_diff.bit_diffs;
-            mb_state_diffs += res.state_diff.bit_diffs;
-            if (!res.ok) mb_ok = false;
-        } else {
-            mb_ok = false;
+        for (BATCHED_MB_MODES, 0..) |mode, ci| {
+            if (!cand_ok[ci]) continue;
+            @memcpy(h.st_mb, saved_st);
+            @memset(h.out_mb[0 .. tot_tok * h.out_stride], 0xA5A5);
+            if (h.runCandidateMode(tc, mode, ref_slice)) |res| {
+                if (mode == .mb) {
+                    mb_out_diffs += res.out_diff.bit_diffs;
+                    mb_state_diffs += res.state_diff.bit_diffs;
+                }
+                if (!res.ok) cand_ok[ci] = false;
+            } else {
+                cand_ok[ci] = false;
+            }
         }
     }
 
-    if (mb_ok) {
-        const elapsed_ms = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
-        std.debug.print("VK_GDN_RECUR_PROBE: mode=mb (0 bit diffs vs m2, probe_ms={d:.2})\n", .{elapsed_ms});
-        return .mb;
+    for (BATCHED_MB_MODES, 0..) |mode, ci| {
+        if (cand_ok[ci]) {
+            const elapsed_ms = @as(f64, @floatFromInt(nowNs() - t0)) / 1e6;
+            std.debug.print("VK_GDN_RECUR_PROBE: mode={s} (0 bit diffs vs m2, probe_ms={d:.2})\n", .{ mode.name(), elapsed_ms });
+            return mode;
+        }
     }
 
-    // mb differed on this driver: verify zero-copy dynamic-offset gdn_recur_m2 across all probe cases.
+    // All batched modes differed on this driver: verify zero-copy dynamic-offset gdn_recur_m2 across all probe cases.
     var dyn_ok = false;
     if (GdnHarness.init(all_pipes, keys, values, x_stride, 20, true)) |hd_val| {
         var hd = hd_val;
@@ -1097,7 +1292,7 @@ pub fn probeGdnRecurMode(
                     dyn_ok = false;
                     break;
                 }
-                if (hd.runCandidate(tc, true, ref_slice)) |dres| {
+                if (hd.runCandidateMode(tc, .m2_dyn, ref_slice)) |dres| {
                     if (!dres.ok) {
                         dyn_ok = false;
                         break;
@@ -1135,11 +1330,27 @@ test "mode override parsing" {
     try std.testing.expectEqual(ModeOverride.auto, parseModeOverride(null));
     try std.testing.expectEqual(ModeOverride.auto, parseModeOverride(""));
     try std.testing.expectEqual(ModeOverride.auto, parseModeOverride("auto"));
+    try std.testing.expectEqual(ModeOverride.mb_reg, parseModeOverride("mb_reg"));
+    try std.testing.expectEqual(ModeOverride.mb_reg, parseModeOverride("reg"));
+    try std.testing.expectEqual(ModeOverride.mb_hyb, parseModeOverride("mb_hyb"));
+    try std.testing.expectEqual(ModeOverride.mb_hyb, parseModeOverride("hyb"));
+    try std.testing.expectEqual(ModeOverride.mb_l2r, parseModeOverride("mb_l2r"));
+    try std.testing.expectEqual(ModeOverride.mb_l2r, parseModeOverride("l2r"));
     try std.testing.expectEqual(ModeOverride.mb, parseModeOverride("mb"));
     try std.testing.expectEqual(ModeOverride.m2_dyn, parseModeOverride("m2_dyn"));
     try std.testing.expectEqual(ModeOverride.m2_dyn, parseModeOverride("dyn"));
     try std.testing.expectEqual(ModeOverride.m2_copy, parseModeOverride("m2_copy"));
     try std.testing.expectEqual(ModeOverride.m2_copy, parseModeOverride("m2"));
+    try std.testing.expectEqual(VK_PIPE_GDN_RECUR_MB_REG, GdnRecurMode.mb_reg.batchedPipeId());
+    try std.testing.expectEqual(VK_PIPE_GDN_RECUR_MB_HYB, GdnRecurMode.mb_hyb.batchedPipeId());
+    try std.testing.expectEqual(VK_PIPE_GDN_RECUR_MB_L2R, GdnRecurMode.mb_l2r.batchedPipeId());
+    try std.testing.expectEqual(VK_PIPE_GDN_RECUR_MB, GdnRecurMode.mb.batchedPipeId());
+    try std.testing.expect(GdnRecurMode.mb_reg.isBatchedMb());
+    try std.testing.expect(GdnRecurMode.mb_hyb.isBatchedMb());
+    try std.testing.expect(GdnRecurMode.mb_l2r.isBatchedMb());
+    try std.testing.expect(GdnRecurMode.mb.isBatchedMb());
+    try std.testing.expect(!GdnRecurMode.m2_dyn.isBatchedMb());
+    try std.testing.expect(!GdnRecurMode.m2_copy.isBatchedMb());
 }
 
 test "compareBf16 and compareF32 report exact bit diffs and max abs diff" {

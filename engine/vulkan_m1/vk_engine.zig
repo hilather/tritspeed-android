@@ -126,6 +126,9 @@ const c = struct {
     pub const VK_PIPE_HC_WB_NORM_M2_LORA: u32 = 107;
     pub const VK_PIPE_GDN_RECUR_M2_LORA: u32 = 108;
     pub const VK_PIPE_GDN_RECUR_NORM_MB: u32 = 109;
+    pub const VK_PIPE_GDN_RECUR_MB_REG: u32 = 110;
+    pub const VK_PIPE_GDN_RECUR_MB_HYB: u32 = 111;
+    pub const VK_PIPE_GDN_RECUR_MB_L2R: u32 = 112;
 
     pub const TfVkSpv = batch_selftest.TfVkSpv;
 
@@ -285,6 +288,9 @@ const spv_q4_gemv_m2_lora align(4) = @embedFile("shaders/spv/q4_gemv_m2_lora.spv
 const spv_hc_wb_norm_m2_lora align(4) = @embedFile("shaders/spv/hc_wb_norm_m2_lora.spv").*;
 const spv_gdn_recur_m2_lora align(4) = @embedFile("shaders/spv/gdn_recur_m2_lora.spv").*;
 const spv_gdn_recur_norm_mb align(4) = @embedFile("shaders/spv/gdn_recur_norm_mb.spv").*;
+const spv_gdn_recur_mb_reg align(4) = @embedFile("shaders/spv/gdn_recur_mb_reg.spv").*;
+const spv_gdn_recur_mb_hyb align(4) = @embedFile("shaders/spv/gdn_recur_mb_hyb.spv").*;
+const spv_gdn_recur_mb_l2r align(4) = @embedFile("shaders/spv/gdn_recur_mb_l2r.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -4623,6 +4629,9 @@ pub const VkQwen4Engine = struct {
             spv(&spv_hc_wb_norm_m2_lora, 7, 40),
             spv(&spv_gdn_recur_m2_lora, 10, 44),
             spv(&spv_gdn_recur_norm_mb, 3, 36),
+            spv(&spv_gdn_recur_mb_reg, 7, 36),
+            spv(&spv_gdn_recur_mb_hyb, 7, 36),
+            spv(&spv_gdn_recur_mb_l2r, 7, 36),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -5735,7 +5744,39 @@ pub const VkQwen4Engine = struct {
                                 .bundo_id = fl.b_undo.?.id,
                             });
                         }
-                        if (gdn_mode == .m2_dyn) {
+                        if (gdn_mode == .mb_reg or gdn_mode == .mb_hyb or gdn_mode == .mb_l2r) {
+                            const sel_pipe = gdn_mode.batchedPipeId();
+                            if (c.tf_vk_l0_compile_pipe(vk, sel_pipe) == 0) {
+                                const new_sets = a.alloc(i32, layers.len) catch null;
+                                defer if (new_sets) |ns| a.free(ns);
+                                if (new_sets) |ns| {
+                                    @memset(ns, -1);
+                                    var all_sel_ok = true;
+                                    for (layers, 0..) |ls_g, li| {
+                                        if (ls_g.is_linear) {
+                                            const sid = c.tf_vk_l0_make_set(vk, sel_pipe, &[_]i32{ b_hg.id, b_gfm.id, ls_g.b_state.?.id, ls_g.alog_id, ls_g.dt_id, ls_g.gnorm_id, b_ha.id }, 7);
+                                            if (sid >= 0) {
+                                                ns[li] = sid;
+                                            } else {
+                                                all_sel_ok = false;
+                                                break;
+                                            }
+                                        }
+                                    }
+                                    if (all_sel_ok) {
+                                        for (&layers, 0..) |*ls_g, li| {
+                                            if (ls_g.is_linear) ls_g.s_gdn_recur_mb = ns[li];
+                                        }
+                                    } else {
+                                        gdn_mode = .mb;
+                                    }
+                                } else {
+                                    gdn_mode = .mb;
+                                }
+                            } else {
+                                gdn_mode = .mb;
+                            }
+                        } else if (gdn_mode == .m2_dyn) {
                             const align_b = c.tf_vk_l0_min_ssbo_align(vk);
                             const x_pair_b: u64 = 2 * @as(u64, PW_STRIDE) * 2;
                             const fr_pair_b: u64 = 2 * @as(u64, CH) * 4;
@@ -10079,9 +10120,9 @@ pub const VkQwen4Engine = struct {
         const n_units: usize = n_tok / 2;
         out_has_norm.* = false;
         switch (ck.gdn_recur_mode) {
-            .mb => {
+            .mb_reg, .mb_hyb, .mb_l2r, .mb => {
                 const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                c.tf_vk_l0_dispatch(vk, gdnRecurPipeFor(true), ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 2, 1);
+                c.tf_vk_l0_dispatch(vk, ck.gdn_recur_mode.batchedPipeId(), ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 2, 1);
                 if (do_prof) {
                     if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
                     const now_r = nowNs();

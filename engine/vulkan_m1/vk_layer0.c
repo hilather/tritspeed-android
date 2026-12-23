@@ -93,7 +93,8 @@ static int l0_pipe_is_lazy(uint32_t pipe_id) {
            (pipe_id >= VK_PIPE_QSA_PACK_Q_F16 && pipe_id <= VK_PIPE_QSA_ATTN_COOP_F16) ||
            (pipe_id >= VK_PIPE_LORA_A && pipe_id <= VK_PIPE_SHARED_GUA_LORA) ||
            pipe_id == VK_PIPE_GDN_RECUR_M2_DYN ||
-           (pipe_id >= VK_PIPE_LORA_A_PAIR && pipe_id <= VK_PIPE_GDN_RECUR_M2_LORA);
+           (pipe_id >= VK_PIPE_LORA_A_PAIR && pipe_id <= VK_PIPE_GDN_RECUR_M2_LORA) ||
+           (pipe_id >= VK_PIPE_GDN_RECUR_MB_REG && pipe_id <= VK_PIPE_GDN_RECUR_MB_L2R);
 }
 
 static void *l0_pipe_worker(void *arg) {
@@ -342,7 +343,8 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
     const int want_sg64 = l0_pipe_requires_coop_s8(pipe_id) ||
                           l0_pipe_requires_coop_f16(pipe_id) ||
                           pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB ||
-                          pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB_SG64;
+                          pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB_SG64 ||
+                          (pipe_id >= VK_PIPE_GDN_RECUR_MB_REG && pipe_id <= VK_PIPE_GDN_RECUR_MB_L2R);
     const int need_sg64 = want_sg64 &&
                           c->sg_ctrl_enabled &&
                           ((c->sg_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) &&

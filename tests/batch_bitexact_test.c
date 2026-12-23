@@ -161,6 +161,9 @@ enum {
     P_GDN_FRONT_MB,
     P_GDN_RECUR_M2,
     P_GDN_RECUR_MB,
+    P_GDN_RECUR_MB_REG,
+    P_GDN_RECUR_MB_HYB,
+    P_GDN_RECUR_MB_L2R,
     P_GDN_RECUR_NORM_MB,
     P_QSA_PREP,
     P_QSA_PREP_MB,
@@ -222,8 +225,8 @@ static int test_q4_gemv(void *vk, uint32_t N, uint32_t K, uint32_t y_stride, uin
     return diffs == 0 ? 0 : 1;
 }
 
-static int test_gdn_ex(void *vk, uint32_t n_tok, uint32_t tok_off, uint32_t bank0,
-                       uint32_t gate_sig, uint32_t norm_mid, int zero_init_state, const char *label) {
+static int test_gdn_pipe_ex(void *vk, uint32_t recur_pipe, uint32_t n_tok, uint32_t tok_off, uint32_t bank0,
+                            uint32_t gate_sig, uint32_t norm_mid, int zero_init_state, const char *label) {
     const uint32_t keys = 16, values = 32, ch = 8192, x_stride = 12352, out_stride = values * 128;
     const uint32_t tot_tok = tok_off + n_tok;
     const size_t conv_n = (size_t)2 * 3 * ch;
@@ -272,7 +275,7 @@ static int test_gdn_ex(void *vk, uint32_t n_tok, uint32_t tok_off, uint32_t bank
 
     int32_t s_fmb = tf_vk_l0_make_set(vk, P_GDN_FRONT_MB, (int32_t[]){ bx_mb, bconv_mb, bcw, bfr_mb }, 4);
     int32_t s_fm2 = tf_vk_l0_make_set(vk, P_GDN_FRONT_M2, (int32_t[]){ bx_m2, bconv_m2, bcw, bfr_m2 }, 4);
-    int32_t s_rmb = tf_vk_l0_make_set(vk, P_GDN_RECUR_MB, (int32_t[]){ bx_mb, bfr_mb, bst_mb, balog, bdt, bnorm, bout_mb }, 7);
+    int32_t s_rmb = tf_vk_l0_make_set(vk, recur_pipe, (int32_t[]){ bx_mb, bfr_mb, bst_mb, balog, bdt, bnorm, bout_mb }, 7);
     int32_t s_rmb_norm = tf_vk_l0_make_set(vk, P_GDN_RECUR_NORM_MB, (int32_t[]){ bx_mb, bnorm, bout_mb }, 3);
     int32_t s_rm2 = tf_vk_l0_make_set(vk, P_GDN_RECUR_M2, (int32_t[]){ bx_m2, bfr_m2, bst_m2, balog, bdt, bnorm, bout_m2, bundo }, 8);
 
@@ -280,7 +283,7 @@ static int test_gdn_ex(void *vk, uint32_t n_tok, uint32_t tok_off, uint32_t bank
     PcGdnRecurMb pc_rmb = { keys, values, gate_sig, norm_mid, 1e-6f, bank0, x_stride, n_tok, tok_off };
     tf_vk_l0_begin(vk);
     tf_vk_l0_dispatch(vk, P_GDN_FRONT_MB, s_fmb, &pc_fmb, sizeof(pc_fmb), ch / 128, (n_tok + 7) / 8, 1);
-    tf_vk_l0_dispatch(vk, P_GDN_RECUR_MB, s_rmb, &pc_rmb, sizeof(pc_rmb), values, 2, 1);
+    tf_vk_l0_dispatch(vk, recur_pipe, s_rmb, &pc_rmb, sizeof(pc_rmb), values, 2, 1);
     tf_vk_l0_dispatch(vk, P_GDN_RECUR_NORM_MB, s_rmb_norm, &pc_rmb, sizeof(pc_rmb), values, n_units, 1);
     tf_vk_l0_submit_wait(vk);
 
@@ -333,12 +336,17 @@ static int test_gdn_ex(void *vk, uint32_t n_tok, uint32_t tok_off, uint32_t bank
     return fails;
 }
 
+static int test_gdn_ex(void *vk, uint32_t n_tok, uint32_t tok_off, uint32_t bank0,
+                       uint32_t gate_sig, uint32_t norm_mid, int zero_init_state, const char *label) {
+    return test_gdn_pipe_ex(vk, P_GDN_RECUR_MB, n_tok, tok_off, bank0, gate_sig, norm_mid, zero_init_state, label);
+}
+
 static int test_gdn(void *vk, uint32_t n_tok, uint32_t bank0, uint32_t gate_sig, const char *label) {
     return test_gdn_ex(vk, n_tok, 0, bank0, gate_sig, 1, 0, label);
 }
 
 /* Multi-chunk / two-turn GDN chaining at real Sinkguard shape (512 + 18 tokens, 0 bit diffs). */
-static int test_gdn_chain(void *vk, uint32_t n1, uint32_t n2, uint32_t bank0, const char *label) {
+static int test_gdn_pipe_chain(void *vk, uint32_t recur_pipe, uint32_t n1, uint32_t n2, uint32_t bank0, const char *label) {
     const uint32_t keys = 16, values = 32, ch = 8192, x_stride = 12352, out_stride = values * 128;
     const uint32_t max_n = n1 > n2 ? n1 : n2;
     const size_t conv_n = (size_t)2 * 3 * ch;
@@ -375,7 +383,7 @@ static int test_gdn_chain(void *vk, uint32_t n1, uint32_t n2, uint32_t bank0, co
 
     int32_t s_fmb = tf_vk_l0_make_set(vk, P_GDN_FRONT_MB, (int32_t[]){ bx_mb, bconv_mb, bcw, bfr_mb }, 4);
     int32_t s_fm2 = tf_vk_l0_make_set(vk, P_GDN_FRONT_M2, (int32_t[]){ bx_m2, bconv_m2, bcw, bfr_m2 }, 4);
-    int32_t s_rmb = tf_vk_l0_make_set(vk, P_GDN_RECUR_MB, (int32_t[]){ bx_mb, bfr_mb, bst_mb, balog, bdt, bnorm, bout_mb }, 7);
+    int32_t s_rmb = tf_vk_l0_make_set(vk, recur_pipe, (int32_t[]){ bx_mb, bfr_mb, bst_mb, balog, bdt, bnorm, bout_mb }, 7);
     int32_t s_rmb_norm = tf_vk_l0_make_set(vk, P_GDN_RECUR_NORM_MB, (int32_t[]){ bx_mb, bnorm, bout_mb }, 3);
     int32_t s_rm2 = tf_vk_l0_make_set(vk, P_GDN_RECUR_M2, (int32_t[]){ bx_m2, bfr_m2, bst_m2, balog, bdt, bnorm, bout_m2, bundo }, 8);
 
@@ -390,7 +398,7 @@ static int test_gdn_chain(void *vk, uint32_t n1, uint32_t n2, uint32_t bank0, co
         PcGdnRecurMb pc_rmb = { keys, values, 0, 1, 1e-6f, cur_bank, x_stride, nt, 0 };
         tf_vk_l0_begin(vk);
         tf_vk_l0_dispatch(vk, P_GDN_FRONT_MB, s_fmb, &pc_fmb, sizeof(pc_fmb), ch / 128, (nt + 7) / 8, 1);
-        tf_vk_l0_dispatch(vk, P_GDN_RECUR_MB, s_rmb, &pc_rmb, sizeof(pc_rmb), values, 2, 1);
+        tf_vk_l0_dispatch(vk, recur_pipe, s_rmb, &pc_rmb, sizeof(pc_rmb), values, 2, 1);
         tf_vk_l0_dispatch(vk, P_GDN_RECUR_NORM_MB, s_rmb_norm, &pc_rmb, sizeof(pc_rmb), values, nu, 1);
         tf_vk_l0_submit_wait(vk);
 
@@ -852,6 +860,9 @@ int main(void) {
         [P_GDN_FRONT_MB] = { "gdn_front_mb.spv",             4, sizeof(PcGdnFrontMb) },
         [P_GDN_RECUR_M2]      = { "gdn_recur_m2.spv",             8, sizeof(PcGdnRecurM2) },
         [P_GDN_RECUR_MB]      = { "gdn_recur_mb.spv",             7, sizeof(PcGdnRecurMb) },
+        [P_GDN_RECUR_MB_REG]  = { "gdn_recur_mb_reg.spv",         7, sizeof(PcGdnRecurMb) },
+        [P_GDN_RECUR_MB_HYB]  = { "gdn_recur_mb_hyb.spv",         7, sizeof(PcGdnRecurMb) },
+        [P_GDN_RECUR_MB_L2R]  = { "gdn_recur_mb_l2r.spv",         7, sizeof(PcGdnRecurMb) },
         [P_GDN_RECUR_NORM_MB] = { "gdn_recur_norm_mb.spv",        3, sizeof(PcGdnRecurMb) },
         [P_QSA_PREP]          = { "qsa_prep.spv",                 6, sizeof(PcQsaPrep) },
         [P_QSA_PREP_MB]  = { "qsa_prep_mb.spv",              6, sizeof(PcQsaPrepMb) },
@@ -908,8 +919,37 @@ int main(void) {
     tf_vk_l0_close(vk);
 
     vk = tf_vk_l0_open(pipes, P_COUNT);
-    fails += test_gdn_chain(vk, 512, 18, 0, "gdn_mb chain 512+18");
+    fails += test_gdn_pipe_chain(vk, P_GDN_RECUR_MB, 512, 18, 0, "gdn_mb chain 512+18");
     tf_vk_l0_close(vk);
+
+    const struct { uint32_t pipe; const char *tag; } fast_vars[3] = {
+        { P_GDN_RECUR_MB_REG, "gdn_mb_reg" },
+        { P_GDN_RECUR_MB_HYB, "gdn_mb_hyb" },
+        { P_GDN_RECUR_MB_L2R, "gdn_mb_l2r" },
+    };
+    for (int vi = 0; vi < 3; ++vi) {
+        char lbl[64];
+        vk = tf_vk_l0_open(pipes, P_COUNT);
+        snprintf(lbl, sizeof(lbl), "%s n2 b0 silu", fast_vars[vi].tag);
+        fails += test_gdn_pipe_ex(vk, fast_vars[vi].pipe, 2, 0, 0, 0, 1, 0, lbl);
+        snprintf(lbl, sizeof(lbl), "%s n4 b1 sig nbf0 z1", fast_vars[vi].tag);
+        fails += test_gdn_pipe_ex(vk, fast_vars[vi].pipe, 4, 0, 1, 1, 0, 1, lbl);
+        snprintf(lbl, sizeof(lbl), "%s n16 off4 b1 sig", fast_vars[vi].tag);
+        fails += test_gdn_pipe_ex(vk, fast_vars[vi].pipe, 16, 4, 1, 1, 1, 0, lbl);
+        snprintf(lbl, sizeof(lbl), "%s n18 b1 silu", fast_vars[vi].tag);
+        fails += test_gdn_pipe_ex(vk, fast_vars[vi].pipe, 18, 0, 1, 0, 1, 0, lbl);
+        tf_vk_l0_close(vk);
+
+        vk = tf_vk_l0_open(pipes, P_COUNT);
+        snprintf(lbl, sizeof(lbl), "%s n512 off4 b1 sig", fast_vars[vi].tag);
+        fails += test_gdn_pipe_ex(vk, fast_vars[vi].pipe, 512, 4, 1, 1, 0, 0, lbl);
+        tf_vk_l0_close(vk);
+
+        vk = tf_vk_l0_open(pipes, P_COUNT);
+        snprintf(lbl, sizeof(lbl), "%s chain 512+18", fast_vars[vi].tag);
+        fails += test_gdn_pipe_chain(vk, fast_vars[vi].pipe, 512, 18, 0, lbl);
+        tf_vk_l0_close(vk);
+    }
 
     fails += test_gdn_recur_dyn_ephemeral(&pipes[P_GDN_RECUR_M2], &pipes[P_GDN_RECUR_MB]);
 

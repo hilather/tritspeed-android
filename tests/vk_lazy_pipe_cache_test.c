@@ -68,6 +68,9 @@ static int compile_active_lazy_pipes(void *vk, uint32_t grain) {
     CHECK(tf_vk_l0_compile_pipe(vk, VK_PIPE_Q4_QUANT_BF16_I8) == 0, "compile Q4_QUANT_BF16_I8");
     CHECK(tf_vk_l0_compile_pipe(vk, VK_PIPE_Q4_DECODE_S8) == 0, "compile Q4_DECODE_S8");
     CHECK(tf_vk_l0_compile_pipe(vk, VK_PIPE_QSA_ATTN_CHUNK_MB) == 0, "compile QSA_ATTN_CHUNK_MB");
+    CHECK(tf_vk_l0_compile_pipe(vk, VK_PIPE_GDN_RECUR_MB_REG) == 0, "compile GDN_RECUR_MB_REG");
+    CHECK(tf_vk_l0_compile_pipe(vk, VK_PIPE_GDN_RECUR_MB_HYB) == 0, "compile GDN_RECUR_MB_HYB");
+    CHECK(tf_vk_l0_compile_pipe(vk, VK_PIPE_GDN_RECUR_MB_L2R) == 0, "compile GDN_RECUR_MB_L2R");
     if (tf_vk_l0_has_sg64(vk)) {
         CHECK(tf_vk_l0_compile_pipe(vk, VK_PIPE_QSA_ATTN_CHUNK_MB_SG64) == 0, "compile QSA_ATTN_CHUNK_MB_SG64");
     }
@@ -94,6 +97,7 @@ int main(void) {
     size_t sz_gu_id = 0, sz_dn_id = 0, sz_gu_idsc = 0, sz_dn_idsc = 0;
     size_t sz_qsa_ck = 0, sz_qsa_sg64 = 0, sz_q4_q = 0, sz_q4_d = 0, sz_q4_c = 0;
     size_t sz_pq = 0, sz_pkv = 0, sz_ac = 0;
+    size_t sz_gdn_reg = 0, sz_gdn_hyb = 0, sz_gdn_l2r = 0;
 
     snprintf(path_buf, sizeof(path_buf), "%s/copy_u32.spv", spv_dir);
     uint32_t *w_copy = load_spv(path_buf, &sz_copy);
@@ -133,6 +137,12 @@ int main(void) {
     uint32_t *w_pkv = load_spv(path_buf, &sz_pkv);
     snprintf(path_buf, sizeof(path_buf), "%s/qsa_attn_coop_f16.spv", spv_dir);
     uint32_t *w_ac = load_spv(path_buf, &sz_ac);
+    snprintf(path_buf, sizeof(path_buf), "%s/gdn_recur_mb_reg.spv", spv_dir);
+    uint32_t *w_gdn_reg = load_spv(path_buf, &sz_gdn_reg);
+    snprintf(path_buf, sizeof(path_buf), "%s/gdn_recur_mb_hyb.spv", spv_dir);
+    uint32_t *w_gdn_hyb = load_spv(path_buf, &sz_gdn_hyb);
+    snprintf(path_buf, sizeof(path_buf), "%s/gdn_recur_mb_l2r.spv", spv_dir);
+    uint32_t *w_gdn_l2r = load_spv(path_buf, &sz_gdn_l2r);
 
     TfVkSpv pipes[VK_PIPE_COUNT];
     for (uint32_t i = 0; i < VK_PIPE_COUNT; ++i) {
@@ -156,6 +166,9 @@ int main(void) {
     pipes[VK_PIPE_QSA_PACK_Q_F16] = (TfVkSpv){ w_pq, sz_pq, 2, 32 };
     pipes[VK_PIPE_QSA_PACK_KV_F16] = (TfVkSpv){ w_pkv, sz_pkv, 4, 16 };
     pipes[VK_PIPE_QSA_ATTN_COOP_F16] = (TfVkSpv){ w_ac, sz_ac, 5, 36 };
+    pipes[VK_PIPE_GDN_RECUR_MB_REG] = (TfVkSpv){ w_gdn_reg, sz_gdn_reg, 7, 36 };
+    pipes[VK_PIPE_GDN_RECUR_MB_HYB] = (TfVkSpv){ w_gdn_hyb, sz_gdn_hyb, 7, 36 };
+    pipes[VK_PIPE_GDN_RECUR_MB_L2R] = (TfVkSpv){ w_gdn_l2r, sz_gdn_l2r, 7, 36 };
 
     const char *tmp_base = getenv("TMPDIR");
     if (!tmp_base || !tmp_base[0]) tmp_base = "/tmp";
@@ -238,6 +251,7 @@ int main(void) {
     free(w_rot_p); free(w_rot_pf); free(w_gu_id); free(w_dn_id); free(w_gu_idsc);
     free(w_dn_idsc); free(w_qsa_ck); free(w_qsa_sg64); free(w_q4_q); free(w_q4_d);
     free(w_q4_c); free(w_pq); free(w_pkv); free(w_ac);
+    free(w_gdn_reg); free(w_gdn_hyb); free(w_gdn_l2r);
 
     printf("vk_lazy_pipe_cache_test: OK (eager_kb=%.1f lazy_kb=%.1f spec2_kb=%.1f)\n",
            (double)sz1_eager / 1024.0, (double)sz1_lazy / 1024.0, (double)sz3 / 1024.0);

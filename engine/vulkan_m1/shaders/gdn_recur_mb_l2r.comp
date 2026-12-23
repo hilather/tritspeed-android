@@ -1,0 +1,5 @@
+#version 450
+// Spill-proof max-occupancy hybrid (80 rows in 20 vec4 regs + 48 rows in L2 STATE, 0 sh_state, 5.0 KB LM -> ~96 VGPRs, 5+ waves/SP on Adreno 840) fused-pass bit-exact GDN recurrence.
+#define GDN_MB_REG_ROWS 80
+#define GDN_MB_TAIL_SHMEM 0
+#include "gdn_recur_mb_fused_body.glsl"

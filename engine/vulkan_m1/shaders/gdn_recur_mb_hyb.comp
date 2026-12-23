@@ -1,0 +1,5 @@
+#version 450
+// 3-wave hybrid (108 rows in 27 vec4 regs + 20 rows in 5 KB sh_state = 10.0 KB total LM -> 3 WGs/SP on Adreno 840) fused-pass bit-exact GDN recurrence.
+#define GDN_MB_REG_ROWS 108
+#define GDN_MB_TAIL_SHMEM 1
+#include "gdn_recur_mb_fused_body.glsl"
