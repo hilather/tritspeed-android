@@ -1,14 +1,12 @@
 #version 450
 #include "common.glsl"
+#include "gdn_recur_pair.glsl"
 
 // Batched multi-token (n_tok = 2 * n_units, n_units >= 1) GDN Part 2 (Recurrent Delta Rule).
-// Runs all n_units pairs in ONE dispatch, keeping the 2 MB working STATE hot in L2 cache
-// (updating cur_bank in-place without redundant alt_bank writes until the final pair),
-// and fuses Pass 2 of pair u with Pass 1 of pair u+1 so STATE is read once and written once
-// per pair (1R+1W instead of 2R+1W: -33% STATE traffic, 50% fewer STATE reads, 2 barriers/pair).
-//
-// Bit-exact with gdn_recur_m2.comp: identical per-element FP32 operation order, fma/contraction
-// structure, xor_reduce32 RMSNorm reduction tree, and 4x unrolled Pass 1 & Pass 2.
+// Runs all n_units pairs in ONE dispatch, keeping the 2-bank 4 MB STATE hot in L2 cache,
+// while executing the exact same per-pair GLSL source (gdn_recur_pair.glsl), uniform scalar
+// evaluation, shared memory layout, alternating-bank STATE updates, and xor_reduce32 tree as
+// gdn_recur_m2.comp so register pressure, control flow, and FP lowering match by construction.
 // Dispatch: (values, 1, 1) = (32, 1, 1) with 128 threads/group.
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
@@ -23,7 +21,7 @@ layout(set = 0, binding = 6) writeonly buffer OutBuf { uint16_t OUT[]; };  // [n
 layout(push_constant) uniform PC {
     uint keys;          // 16
     uint values;        // 32
-    uint gate_sigmoid;  // bit 0: 1 = sigmoid, 0 = silu
+    uint gate_sigmoid;  // 1 = sigmoid, 0 = silu
     uint norm_mid_bf16; // 1 = true
     float eps;
     uint cur_bank;      // 0 or 1 (starting bank)
@@ -33,12 +31,9 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared float sh_q0[128];
+shared float sh_k0[128];
 shared float sh_q1[128];
-// Ping-pong buffers (slot 0: [0..127], slot 1: [128..255]) for k0, k1 and per-pair decay/beta.
-shared float sh_k0[256];
-shared float sh_k1[256];
-shared float sh_decay[4];
-shared float sh_beta[4];
+shared float sh_k1[128];
 shared float sh_ys0[4];
 shared float sh_ys1[4];
 
@@ -48,79 +43,12 @@ void main() {
     uint head = gl_WorkGroupID.x;    // 0..31
     uint ch = pc.keys * 256u + pc.values * 128u;
     uint kh = head / (pc.values / pc.keys);
-    uint out_stride = pc.values * 128u;
-    uint lane = d & 31u;
-    uint warp = d >> 5u;
-
-    // Only lanes 0..1 evaluate per-head decay/beta scalars (broadcast via shared memory).
-    float alog = 0.0;
-    float dt = 0.0;
-    if (d < 2u) {
-        alog = exp(ALOG[head]);
-        dt = DT[head];
-    }
-    float norm_d = NORM[d];
-
     uint bank_elems = pc.values * 128u * 128u;
-    uint work_base = pc.cur_bank * bank_elems + head * 128u * 128u;
-
     uint n_units = pc.n_tok >> 1u;
-    uint last_bank = pc.cur_bank ^ ((n_units - 1u) & 1u);
-    uint alt_bank = 1u - last_bank;
-    uint last_base = last_bank * bank_elems + head * 128u * 128u;
-    uint alt_base = alt_bank * bank_elems + head * 128u * 128u;
 
-    bool use_sig = (pc.gate_sigmoid & 1u) != 0u;
-    uint q_off = kh * 128u + d;
-    uint k_off = pc.keys * 128u + kh * 128u + d;
-    uint v_off = 2u * pc.keys * 128u + head * 128u + d;
-
-    // Prologue: load pair 0's k0/k1 and decay/beta into slot 0, then run Pass 1 on STATE[work_base].
-    uint cur_slot = 0u;
-    {
-        uint t0 = pc.tok_off;
-        uint t1 = t0 + 1u;
-        sh_k0[d] = FRONT[t0 * ch + k_off];
-        sh_k1[d] = FRONT[t1 * ch + k_off];
-        if (d < 2u) {
-            uint xt = (t0 + d) * pc.x_stride;
-            float ap = bf(X[xt + ch + pc.values * 129u + head]) + dt;
-            float sp = ap > 20.0 ? ap : log(1.0 + exp(ap));
-            sh_decay[d] = exp(-alog * sp);
-            sh_beta[d] = cut(tf_sigmoid(bf(X[xt + ch + pc.values * 128u + head])));
-        }
-    }
-    barrier();
-
-    float decay0 = sh_decay[0];
-    float beta0 = sh_beta[0];
-    float decay1 = sh_decay[1];
-    float beta1 = sh_beta[1];
-    float vd0 = cut(FRONT[pc.tok_off * ch + v_off]);
-    float vd1 = cut(FRONT[(pc.tok_off + 1u) * ch + v_off]);
-
-    // Pass 1 for pair 0 (4x unrolled, bit-exact with gdn_recur_m2.comp)
-    float dot_k0_k1 = 0.0;
-    float p0_raw = 0.0;
-    float p1_s0 = 0.0;
-    for (uint j = 0u; j < 128u; j += 4u) {
-        float s0 = STATE[work_base + (j + 0u) * 128u + d];
-        float s1 = STATE[work_base + (j + 1u) * 128u + d];
-        float s2 = STATE[work_base + (j + 2u) * 128u + d];
-        float s3 = STATE[work_base + (j + 3u) * 128u + d];
-        float k00 = sh_k0[j + 0u], k10 = sh_k1[j + 0u];
-        float k01 = sh_k0[j + 1u], k11 = sh_k1[j + 1u];
-        float k02 = sh_k0[j + 2u], k12 = sh_k1[j + 2u];
-        float k03 = sh_k0[j + 3u], k13 = sh_k1[j + 3u];
-        dot_k0_k1 = fma(k00, k10, dot_k0_k1); p0_raw = fma(s0, k00, p0_raw); p1_s0 = fma(s0, k10, p1_s0);
-        dot_k0_k1 = fma(k01, k11, dot_k0_k1); p0_raw = fma(s1, k01, p0_raw); p1_s0 = fma(s1, k11, p1_s0);
-        dot_k0_k1 = fma(k02, k12, dot_k0_k1); p0_raw = fma(s2, k02, p0_raw); p1_s0 = fma(s2, k12, p1_s0);
-        dot_k0_k1 = fma(k03, k13, dot_k0_k1); p0_raw = fma(s3, k03, p0_raw); p1_s0 = fma(s3, k13, p1_s0);
-    }
-    float predicted0 = p0_raw * decay0;
-    float correction0 = (vd0 - predicted0) * beta0;
-    float predicted1 = fma(p1_s0 * decay0, decay1, (dot_k0_k1 * correction0) * decay1);
-    float correction1 = (vd1 - predicted1) * beta1;
+    float alog = exp(ALOG[head]);
+    float dt = DT[head];
+    float norm_d_cached = NORM[d];
 
     for (uint u = 0u; u < n_units; ++u) {
         uint t0 = pc.tok_off + (u << 1u);
@@ -129,168 +57,40 @@ void main() {
         uint f1 = t1 * ch;
         uint x0 = t0 * pc.x_stride;
         uint x1 = t1 * pc.x_stride;
+        uint cur_b = pc.cur_bank ^ (u & 1u);
+        uint cur_base = cur_b * bank_elems + head * 128u * 128u;
+        uint alt_base = (1u - cur_b) * bank_elems + head * 128u * 128u;
 
-        uint cur_kbase = cur_slot << 7u;
-        uint next_slot = 1u - cur_slot;
-        uint next_kbase = next_slot << 7u;
-        uint next_sbase = next_slot << 1u;
-        bool has_next = (u + 1u < n_units);
-
-        // Stage q0/q1 for pair u, and prefetch k0/k1 + decay/beta for pair u+1 into next_slot.
-        sh_q0[d] = FRONT[f0 + q_off];
-        sh_q1[d] = FRONT[f1 + q_off];
-        if (has_next) {
-            uint nt0 = t0 + 2u;
-            uint nt1 = nt0 + 1u;
-            sh_k0[next_kbase + d] = FRONT[nt0 * ch + k_off];
-            sh_k1[next_kbase + d] = FRONT[nt1 * ch + k_off];
-            if (d < 2u) {
-                uint nxt = (nt0 + d) * pc.x_stride;
-                float ap = bf(X[nxt + ch + pc.values * 129u + head]) + dt;
-                float sp = ap > 20.0 ? ap : log(1.0 + exp(ap));
-                sh_decay[next_sbase + d] = exp(-alog * sp);
-                sh_beta[next_sbase + d] = cut(tf_sigmoid(bf(X[nxt + ch + pc.values * 128u + head])));
-            }
-        }
+        sh_q0[d] = FRONT[f0 + kh * 128u + d];
+        sh_k0[d] = FRONT[f0 + pc.keys * 128u + kh * 128u + d];
+        sh_q1[d] = FRONT[f1 + kh * 128u + d];
+        sh_k1[d] = FRONT[f1 + pc.keys * 128u + kh * 128u + d];
         barrier();
 
+        GDN_RECUR_PAIR_SCALARS(
+            x0 + ch + pc.values * 129u + head,
+            x0 + ch + pc.values * 128u + head,
+            f0 + 2u * pc.keys * 128u + head * 128u + d,
+            x1 + ch + pc.values * 129u + head,
+            x1 + ch + pc.values * 128u + head,
+            f1 + 2u * pc.keys * 128u + head * 128u + d
+        )
+
+        float dot_k0_k1 = 0.0;
+        float p0_raw = 0.0;
+        float p1_s0 = 0.0;
         float y0 = 0.0;
         float y1 = 0.0;
-        if (has_next) {
-            // Fused Pass 2 (pair u) + Pass 1 (pair u+1): 1 STATE read + 1 STATE write per pair.
-            float next_dot_k0_k1 = 0.0;
-            float next_p0_raw = 0.0;
-            float next_p1_s0 = 0.0;
-            for (uint j = 0u; j < 128u; j += 4u) {
-                uint o0 = (j + 0u) * 128u + d;
-                uint o1 = (j + 1u) * 128u + d;
-                uint o2 = (j + 2u) * 128u + d;
-                uint o3 = (j + 3u) * 128u + d;
-                float r0 = STATE[work_base + o0];
-                float r1 = STATE[work_base + o1];
-                float r2 = STATE[work_base + o2];
-                float r3 = STATE[work_base + o3];
+        float correction0, correction1;
 
-                float st1_0 = fma(r0, decay0, sh_k0[cur_kbase + j + 0u] * correction0);
-                float st1_1 = fma(r1, decay0, sh_k0[cur_kbase + j + 1u] * correction0);
-                float st1_2 = fma(r2, decay0, sh_k0[cur_kbase + j + 2u] * correction0);
-                float st1_3 = fma(r3, decay0, sh_k0[cur_kbase + j + 3u] * correction0);
+        GDN_RECUR_PAIR_PASS1_PASS2(cur_base, alt_base)
 
-                y0 = fma(st1_0, sh_q0[j + 0u], y0);
-                y0 = fma(st1_1, sh_q0[j + 1u], y0);
-                y0 = fma(st1_2, sh_q0[j + 2u], y0);
-                y0 = fma(st1_3, sh_q0[j + 3u], y0);
-
-                float st2_0 = fma(st1_0, decay1, sh_k1[cur_kbase + j + 0u] * correction1);
-                float st2_1 = fma(st1_1, decay1, sh_k1[cur_kbase + j + 1u] * correction1);
-                float st2_2 = fma(st1_2, decay1, sh_k1[cur_kbase + j + 2u] * correction1);
-                float st2_3 = fma(st1_3, decay1, sh_k1[cur_kbase + j + 3u] * correction1);
-
-                STATE[work_base + o0] = st2_0;
-                STATE[work_base + o1] = st2_1;
-                STATE[work_base + o2] = st2_2;
-                STATE[work_base + o3] = st2_3;
-
-                y1 = fma(st2_0, sh_q1[j + 0u], y1);
-                y1 = fma(st2_1, sh_q1[j + 1u], y1);
-                y1 = fma(st2_2, sh_q1[j + 2u], y1);
-                y1 = fma(st2_3, sh_q1[j + 3u], y1);
-
-                float nk00 = sh_k0[next_kbase + j + 0u], nk10 = sh_k1[next_kbase + j + 0u];
-                float nk01 = sh_k0[next_kbase + j + 1u], nk11 = sh_k1[next_kbase + j + 1u];
-                float nk02 = sh_k0[next_kbase + j + 2u], nk12 = sh_k1[next_kbase + j + 2u];
-                float nk03 = sh_k0[next_kbase + j + 3u], nk13 = sh_k1[next_kbase + j + 3u];
-                next_dot_k0_k1 = fma(nk00, nk10, next_dot_k0_k1); next_p0_raw = fma(st2_0, nk00, next_p0_raw); next_p1_s0 = fma(st2_0, nk10, next_p1_s0);
-                next_dot_k0_k1 = fma(nk01, nk11, next_dot_k0_k1); next_p0_raw = fma(st2_1, nk01, next_p0_raw); next_p1_s0 = fma(st2_1, nk11, next_p1_s0);
-                next_dot_k0_k1 = fma(nk02, nk12, next_dot_k0_k1); next_p0_raw = fma(st2_2, nk02, next_p0_raw); next_p1_s0 = fma(st2_2, nk12, next_p1_s0);
-                next_dot_k0_k1 = fma(nk03, nk13, next_dot_k0_k1); next_p0_raw = fma(st2_3, nk03, next_p0_raw); next_p1_s0 = fma(st2_3, nk13, next_p1_s0);
-            }
-
-            uint nt0 = t0 + 2u;
-            uint nt1 = nt0 + 1u;
-            decay0 = sh_decay[next_sbase + 0u];
-            float n_beta0 = sh_beta[next_sbase + 0u];
-            decay1 = sh_decay[next_sbase + 1u];
-            float n_beta1 = sh_beta[next_sbase + 1u];
-            float n_vd0 = cut(FRONT[nt0 * ch + v_off]);
-            float n_vd1 = cut(FRONT[nt1 * ch + v_off]);
-
-            float n_predicted0 = next_p0_raw * decay0;
-            correction0 = (n_vd0 - n_predicted0) * n_beta0;
-            float n_predicted1 = fma(next_p1_s0 * decay0, decay1, (next_dot_k0_k1 * correction0) * decay1);
-            correction1 = (n_vd1 - n_predicted1) * n_beta1;
-            cur_slot = next_slot;
-        } else {
-            // Final pair: update STATE (last_base = S_{n-1}, alt_base = live S_n) and compute y0, y1.
-            for (uint j = 0u; j < 128u; j += 4u) {
-                uint o0 = (j + 0u) * 128u + d;
-                uint o1 = (j + 1u) * 128u + d;
-                uint o2 = (j + 2u) * 128u + d;
-                uint o3 = (j + 3u) * 128u + d;
-                float r0 = STATE[work_base + o0];
-                float r1 = STATE[work_base + o1];
-                float r2 = STATE[work_base + o2];
-                float r3 = STATE[work_base + o3];
-
-                float st1_0 = fma(r0, decay0, sh_k0[cur_kbase + j + 0u] * correction0);
-                float st1_1 = fma(r1, decay0, sh_k0[cur_kbase + j + 1u] * correction0);
-                float st1_2 = fma(r2, decay0, sh_k0[cur_kbase + j + 2u] * correction0);
-                float st1_3 = fma(r3, decay0, sh_k0[cur_kbase + j + 3u] * correction0);
-
-                STATE[last_base + o0] = st1_0;
-                STATE[last_base + o1] = st1_1;
-                STATE[last_base + o2] = st1_2;
-                STATE[last_base + o3] = st1_3;
-
-                y0 = fma(st1_0, sh_q0[j + 0u], y0);
-                y0 = fma(st1_1, sh_q0[j + 1u], y0);
-                y0 = fma(st1_2, sh_q0[j + 2u], y0);
-                y0 = fma(st1_3, sh_q0[j + 3u], y0);
-
-                float st2_0 = fma(st1_0, decay1, sh_k1[cur_kbase + j + 0u] * correction1);
-                float st2_1 = fma(st1_1, decay1, sh_k1[cur_kbase + j + 1u] * correction1);
-                float st2_2 = fma(st1_2, decay1, sh_k1[cur_kbase + j + 2u] * correction1);
-                float st2_3 = fma(st1_3, decay1, sh_k1[cur_kbase + j + 3u] * correction1);
-
-                STATE[alt_base + o0] = st2_0;
-                STATE[alt_base + o1] = st2_1;
-                STATE[alt_base + o2] = st2_2;
-                STATE[alt_base + o3] = st2_3;
-
-                y1 = fma(st2_0, sh_q1[j + 0u], y1);
-                y1 = fma(st2_1, sh_q1[j + 1u], y1);
-                y1 = fma(st2_2, sh_q1[j + 2u], y1);
-                y1 = fma(st2_3, sh_q1[j + 3u], y1);
-            }
-        }
-
-        float yf0 = bf(to_bf16(y0));
-        float yf1 = bf(to_bf16(y1));
-        float r_s0 = xor_reduce32(yf0 * yf0);
-        float r_s1 = xor_reduce32(yf1 * yf1);
-        if (lane == 0u) {
-            sh_ys0[warp] = r_s0;
-            sh_ys1[warp] = r_s1;
-        }
-        barrier();
-
-        float ss0 = (sh_ys0[0] + sh_ys0[1]) + (sh_ys0[2] + sh_ys0[3]);
-        float ss1 = (sh_ys1[0] + sh_ys1[1]) + (sh_ys1[2] + sh_ys1[3]);
-        float inv0 = 1.0 / sqrt(ss0 / 128.0 + pc.eps);
-        float inv1 = 1.0 / sqrt(ss1 / 128.0 + pc.eps);
-
-        float w0 = cut(yf0 * inv0) * norm_d;
-        float w1 = cut(yf1 * inv1) * norm_d;
-        if (pc.norm_mid_bf16 != 0u) {
-            w0 = cut(w0);
-            w1 = cut(w1);
-        }
-        float z0 = bf(X[x0 + ch + head * 128u + d]);
-        float z1 = bf(X[x1 + ch + head * 128u + d]);
-        float g0 = use_sig ? tf_sigmoid(z0) : tf_silu(z0);
-        float g1 = use_sig ? tf_sigmoid(z1) : tf_silu(z1);
-
-        OUT[t0 * out_stride + head * 128u + d] = to_bf16(w0 * g0);
-        OUT[t1 * out_stride + head * 128u + d] = to_bf16(w1 * g1);
+        GDN_RECUR_PAIR_NORM_OUT(
+            x0 + ch + head * 128u + d,
+            x1 + ch + head * 128u + d,
+            t0 * out_stride + head * 128u + d,
+            t1 * out_stride + head * 128u + d,
+            norm_d_cached
+        )
     }
 }

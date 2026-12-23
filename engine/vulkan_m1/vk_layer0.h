@@ -106,7 +106,8 @@ enum {
     VK_PIPE_LORA_B_ADD = 100,
     VK_PIPE_SHARED_GUA_Q4_LORA = 101,
     VK_PIPE_SHARED_GUA_LORA = 102,
-    VK_PIPE_COUNT = 103
+    VK_PIPE_GDN_RECUR_M2_DYN = 103,
+    VK_PIPE_COUNT = 104
 };
 
 typedef struct TfVkSpv {
@@ -117,11 +118,16 @@ typedef struct TfVkSpv {
 } TfVkSpv;
 
 void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count);
+/* Open an ephemeral Vulkan context for self-tests / probes: skips NULL-word pipe slots,
+ * skips persistent pipeline cache I/O, and uses smaller 16 MB slabs. */
+void *tf_vk_l0_open_ephemeral(const TfVkSpv *pipes, uint32_t pipe_count);
 void tf_vk_l0_close(void *ctx);
 int tf_vk_l0_has_idot4x8(void *ctx);
 int tf_vk_l0_has_coop_s8_body(void *ctx);
 int tf_vk_l0_has_sg64(void *ctx);
 int tf_vk_l0_has_coop_f16_attn(void *ctx);
+int tf_vk_l0_has_dyn_ssbo(void *ctx);
+uint64_t tf_vk_l0_min_ssbo_align(void *ctx);
 /* Compile a lazy compute pipeline without specialization constants. Returns 0 on success. */
 int tf_vk_l0_compile_pipe(void *ctx, uint32_t pipe_id);
 /* Compile (or recompile) a lazy compute pipeline with specialization constant_id=0 set to spec_u32. */
@@ -147,6 +153,14 @@ void tf_vk_l0_dispatch(void *ctx, uint32_t pipe_id, int32_t set_id,
 void tf_vk_l0_dispatch_nb(void *ctx, uint32_t pipe_id, int32_t set_id,
                           const void *pc, uint32_t pc_bytes,
                           uint32_t gx, uint32_t gy, uint32_t gz);
+void tf_vk_l0_dispatch_dyn(void *ctx, uint32_t pipe_id, int32_t set_id,
+                           const uint32_t *dyn_offsets, uint32_t dyn_count,
+                           const void *pc, uint32_t pc_bytes,
+                           uint32_t gx, uint32_t gy, uint32_t gz);
+void tf_vk_l0_dispatch_dyn_nb(void *ctx, uint32_t pipe_id, int32_t set_id,
+                              const uint32_t *dyn_offsets, uint32_t dyn_count,
+                              const void *pc, uint32_t pc_bytes,
+                              uint32_t gx, uint32_t gy, uint32_t gz);
 void tf_vk_l0_dispatch_ind_nb(void *ctx, uint32_t pipe_id, int32_t set_id,
                               const void *pc, uint32_t pc_bytes,
                               int32_t ind_buf_id, uint64_t ind_off);

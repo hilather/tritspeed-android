@@ -319,6 +319,9 @@ static int test_gdn_ex(void *vk, uint32_t n_tok, uint32_t tok_off, uint32_t bank
     size_t bank_elems = (size_t)values * 128 * 128;
     fails += cmp_f32(tname, (const float *)pst_mb + alt_bank * bank_elems,
                      (const float *)pst_m2 + alt_bank * bank_elems, bank_elems) != 0;
+    snprintf(tname, sizeof(tname), "%s STATE[alt_bank]", label);
+    fails += cmp_f32(tname, (const float *)pst_mb + (1u - alt_bank) * bank_elems,
+                     (const float *)pst_m2 + (1u - alt_bank) * bank_elems, bank_elems) != 0;
 
     free(ref_fr);
     free(ref_out);
@@ -739,6 +742,100 @@ static int test_hc_and_router_and_shgua(void *vk, uint32_t n_tok) {
     return fails;
 }
 
+/* Verify ephemeral open + zero-copy dynamic-offset VK_PIPE_GDN_RECUR_M2_DYN vs baseline M2. */
+static int test_gdn_recur_dyn_ephemeral(const TfVkSpv *spv_m2, const TfVkSpv *spv_mb) {
+    const uint32_t keys = 16, values = 32, ch = 8192, x_stride = 12352, out_stride = values * 128;
+    const uint32_t n_tok = 512, tok_off = 4, bank0 = 1, tot_tok = tok_off + n_tok;
+    const uint32_t n_units = n_tok / 2;
+    const size_t bank_elems = (size_t)values * 128 * 128;
+    const size_t state_n = 2 * bank_elems;
+
+    TfVkSpv subset[VK_PIPE_COUNT];
+    memset(subset, 0, sizeof(subset));
+    subset[VK_PIPE_GDN_RECUR_M2] = *spv_m2;
+    subset[VK_PIPE_GDN_RECUR_MB] = *spv_mb;
+    subset[VK_PIPE_GDN_RECUR_M2_DYN] = *spv_m2;
+
+    void *vk = tf_vk_l0_open_ephemeral(subset, VK_PIPE_COUNT);
+    if (!vk) { fprintf(stderr, "  FAIL gdn_recur_m2_dyn: tf_vk_l0_open_ephemeral failed\n"); return 1; }
+    if (!tf_vk_l0_has_dyn_ssbo(vk) || tf_vk_l0_compile_pipe(vk, VK_PIPE_GDN_RECUR_M2_DYN) != 0) {
+        fprintf(stderr, "  FAIL gdn_recur_m2_dyn: dynamic SSBO or pipe compile unavailable\n");
+        tf_vk_l0_close(vk);
+        return 1;
+    }
+
+    void *px_mb, *px_m2, *pfr_mb, *pfr_m2, *pst_dyn, *pst_m2, *palog, *pdt, *pnorm, *pout_dyn, *pout_m2, *pundo;
+    int32_t bx_mb    = tf_vk_l0_alloc(vk, (size_t)tot_tok * x_stride * 2, &px_mb);
+    int32_t bx_m2    = tf_vk_l0_alloc(vk, (size_t)2 * x_stride * 2, &px_m2);
+    int32_t bfr_mb   = tf_vk_l0_alloc(vk, (size_t)tot_tok * ch * 4, &pfr_mb);
+    int32_t bfr_m2   = tf_vk_l0_alloc(vk, (size_t)2 * ch * 4, &pfr_m2);
+    int32_t bst_dyn  = tf_vk_l0_alloc(vk, state_n * 4, &pst_dyn);
+    int32_t bst_m2   = tf_vk_l0_alloc(vk, state_n * 4, &pst_m2);
+    int32_t balog    = tf_vk_l0_alloc(vk, (size_t)values * 4, &palog);
+    int32_t bdt      = tf_vk_l0_alloc(vk, (size_t)values * 4, &pdt);
+    int32_t bnorm    = tf_vk_l0_alloc(vk, 128 * 4, &pnorm);
+    int32_t bout_dyn = tf_vk_l0_alloc(vk, (size_t)tot_tok * out_stride * 2, &pout_dyn);
+    int32_t bout_m2  = tf_vk_l0_alloc(vk, (size_t)2 * out_stride * 2, &pout_m2);
+    int32_t bundo    = tf_vk_l0_alloc(vk, (size_t)values * 260 * 4, &pundo);
+
+    fill_bf16((uint16_t *)px_mb, (size_t)tot_tok * x_stride, -2.5f, 2.5f);
+    fill_f32((float *)pfr_mb, (size_t)tot_tok * ch, -0.25f, 0.25f);
+    fill_f32((float *)pst_dyn, state_n, -0.25f, 0.25f);
+    memcpy(pst_m2, pst_dyn, state_n * 4);
+    fill_f32((float *)palog, values, -3.0f, 0.5f);
+    fill_f32((float *)pdt, values, -1.0f, 1.0f);
+    fill_f32((float *)pnorm, 128, 0.5f, 1.5f);
+    memset(pundo, 0, (size_t)values * 260 * 4);
+    memset(pout_dyn, 0xA5, (size_t)tot_tok * out_stride * 2);
+
+    const uint64_t x_pair_b = (uint64_t)2 * x_stride * 2;
+    const uint64_t fr_pair_b = (uint64_t)2 * ch * 4;
+    const uint64_t out_pair_b = (uint64_t)2 * out_stride * 2;
+    const uint64_t offs[8] = { 0, 0, 0, 0, 0, 0, 0, 0 };
+    const uint64_t rngs[8] = { x_pair_b, fr_pair_b, 0, 0, 0, 0, out_pair_b, 0 };
+    int32_t s_dyn = tf_vk_l0_make_set_ranged(vk, VK_PIPE_GDN_RECUR_M2_DYN,
+        (int32_t[]){ bx_mb, bfr_mb, bst_dyn, balog, bdt, bnorm, bout_dyn, bundo }, offs, rngs, 8);
+    int32_t s_m2 = tf_vk_l0_make_set(vk, VK_PIPE_GDN_RECUR_M2,
+        (int32_t[]){ bx_m2, bfr_m2, bst_m2, balog, bdt, bnorm, bout_m2, bundo }, 8);
+
+    tf_vk_l0_begin(vk);
+    for (uint32_t u = 0; u < n_units; ++u) {
+        uint64_t tok0 = (uint64_t)tok_off + 2u * u;
+        uint32_t dyn_offs[3] = {
+            (uint32_t)(tok0 * (uint64_t)x_stride * 2u),
+            (uint32_t)(tok0 * (uint64_t)ch * 4u),
+            (uint32_t)(tok0 * (uint64_t)out_stride * 2u),
+        };
+        PcGdnRecurM2 pc = { keys, values, 1, 1, 1e-6f, bank0 ^ (u & 1u), x_stride, 0 };
+        tf_vk_l0_dispatch_dyn(vk, VK_PIPE_GDN_RECUR_M2_DYN, s_dyn, dyn_offs, 3, &pc, sizeof(pc), values, 1, 1);
+    }
+    tf_vk_l0_submit_wait(vk);
+
+    uint16_t *ref_out = (uint16_t *)malloc((size_t)n_tok * out_stride * 2);
+    for (uint32_t u = 0; u < n_units; ++u) {
+        uint32_t tok0 = tok_off + 2u * u;
+        memcpy(px_m2, (const uint16_t *)px_mb + (size_t)tok0 * x_stride, (size_t)x_pair_b);
+        memcpy(pfr_m2, (const float *)pfr_mb + (size_t)tok0 * ch, (size_t)fr_pair_b);
+        PcGdnRecurM2 pc = { keys, values, 1, 1, 1e-6f, bank0 ^ (u & 1u), x_stride, 0 };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, VK_PIPE_GDN_RECUR_M2, s_m2, &pc, sizeof(pc), values, 1, 1);
+        tf_vk_l0_submit_wait(vk);
+        memcpy(ref_out + (size_t)(2u * u) * out_stride, pout_m2, (size_t)out_pair_b);
+    }
+
+    int fails = 0;
+    const uint16_t *od = (const uint16_t *)pout_dyn;
+    for (size_t i = 0; i < (size_t)tok_off * out_stride; ++i) {
+        if (od[i] != 0xA5A5u) { fprintf(stderr, "  FAIL gdn_recur_m2_dyn OOB before tok_off\n"); fails++; break; }
+    }
+    fails += cmp_u16("gdn_recur_m2_dyn OUT", od + (size_t)tok_off * out_stride, ref_out, (size_t)n_tok * out_stride) != 0;
+    fails += cmp_f32("gdn_recur_m2_dyn STATE(2 banks)", (const float *)pst_dyn, (const float *)pst_m2, state_n) != 0;
+    free(ref_out);
+    tf_vk_l0_close(vk);
+    if (fails == 0) printf("  PASS %-36s (n_tok=%u off=%u b=%u): 0 bit diffs (OUT+2 banks)\n", "gdn_recur_m2_dyn vs m2", n_tok, tok_off, bank0);
+    return fails;
+}
+
 int main(void) {
     const char *dir = "engine/vulkan_m1/shaders/spv";
     const struct { const char *file; uint32_t bind; uint32_t pc; } specs[P_COUNT] = {
@@ -807,6 +904,8 @@ int main(void) {
     vk = tf_vk_l0_open(pipes, P_COUNT);
     fails += test_gdn_chain(vk, 512, 18, 0, "gdn_mb chain 512+18");
     tf_vk_l0_close(vk);
+
+    fails += test_gdn_recur_dyn_ephemeral(&pipes[P_GDN_RECUR_M2], &pipes[P_GDN_RECUR_MB]);
 
     vk = tf_vk_l0_open(pipes, P_COUNT);
     fails += test_qsa(vk, 0,   18, "qsa_mb pos0=0");

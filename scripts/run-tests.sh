@@ -251,6 +251,7 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         engine/vulkan_m1/router_override.zig \
         engine/vulkan_m1/ts_pack.zig \
         engine/vulkan_m1/ts_sidecar.zig \
+        engine/vulkan_m1/vk_batch_selftest.zig \
         engine/zig/src/families/flashnext/ngram_geometry.zig; do
         echo "zig test $tf"
         "$ZIG" test -lc "$tf"

@@ -75,6 +75,14 @@ static int l0_pipe_requires_coop_f16(uint32_t pipe_id) {
     return pipe_id == VK_PIPE_QSA_ATTN_COOP_F16;
 }
 
+static uint32_t l0_pipe_dyn_mask(uint32_t pipe_id) {
+    if (pipe_id == VK_PIPE_GDN_RECUR_M2_DYN) {
+        /* Dynamic offsets on X (binding 0), FRONT (binding 1), OUT (binding 6). */
+        return (1u << 0) | (1u << 1) | (1u << 6);
+    }
+    return 0u;
+}
+
 static int l0_pipe_is_lazy(uint32_t pipe_id) {
     return (pipe_id >= VK_PIPE_TS_QUANT_I8 && pipe_id <= VK_PIPE_TS_DOWN_IDOT_V2_MB_SC) ||
            (pipe_id >= VK_PIPE_Q4_QUANT_BF16_I8 && pipe_id <= VK_PIPE_Q4_COOP_S8_GEMM) ||
@@ -83,7 +91,8 @@ static int l0_pipe_is_lazy(uint32_t pipe_id) {
            pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB ||
            pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB_SG64 ||
            (pipe_id >= VK_PIPE_QSA_PACK_Q_F16 && pipe_id <= VK_PIPE_QSA_ATTN_COOP_F16) ||
-           (pipe_id >= VK_PIPE_LORA_A && pipe_id <= VK_PIPE_SHARED_GUA_LORA);
+           (pipe_id >= VK_PIPE_LORA_A && pipe_id <= VK_PIPE_SHARED_GUA_LORA) ||
+           pipe_id == VK_PIPE_GDN_RECUR_M2_DYN;
 }
 
 static void *l0_pipe_worker(void *arg) {
@@ -172,6 +181,10 @@ typedef struct {
     uint32_t sg_stages;
     uint32_t sg_ctrl_enabled;
     uint32_t sg_full_enabled;
+    int has_dyn_ssbo;
+    uint64_t min_ssbo_align;
+    VkDeviceSize slab_bytes;
+    int ephemeral;
     /* Persistent pipeline cache metadata (shared by eager and lazy pipeline compiles). */
     char pipe_cache_dir[1024];
     char pipe_cache_path[1024];
@@ -212,6 +225,16 @@ int tf_vk_l0_has_sg64(void *opaque) {
 int tf_vk_l0_has_coop_f16_attn(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     return c ? c->has_coop_f16_attn : 0;
+}
+
+int tf_vk_l0_has_dyn_ssbo(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->has_dyn_ssbo : 0;
+}
+
+uint64_t tf_vk_l0_min_ssbo_align(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->min_ssbo_align : 256ull;
 }
 
 static int l0_save_pipe_cache(VkCtx *c, size_t *out_saved_size) {
@@ -435,7 +458,7 @@ void tf_vk_l0_close(void *opaque) {
     if (!c) return;
     if (c->device) {
         vkDeviceWaitIdle(c->device);
-        if (c->pipe_cache_dirty || c->lazy_pipe_count > 0) {
+        if (!c->ephemeral && (c->pipe_cache_dirty || c->lazy_pipe_count > 0)) {
             tf_vk_l0_flush_pipe_cache(c);
         }
         for (uint32_t i = 0; i < c->buf_count; ++i) drop_buf(c, &c->bufs[i]);
@@ -462,10 +485,12 @@ void tf_vk_l0_close(void *opaque) {
 #define CHECK(expr) do { VkResult _r = (expr); if (_r != VK_SUCCESS) { \
     fprintf(stderr, "VK_L0_ERR line=%d res=%d\n", __LINE__, (int)_r); goto fail; } } while (0)
 
-void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
+static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int ephemeral) {
     if (!pipes || pipe_count == 0 || pipe_count > MAX_PIPES) return NULL;
     VkCtx *c = (VkCtx *)calloc(1, sizeof(VkCtx));
     if (!c) return NULL;
+    c->ephemeral = ephemeral;
+    c->slab_bytes = ephemeral ? (16ull * 1024ull * 1024ull) : (VkDeviceSize)SLAB_BYTES;
 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -602,22 +627,27 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     const int any_coop = (c->has_coop_s8_body || c->has_coop_f16_attn) ? 1 : 0;
 
     c->ts_period = props2.properties.limits.timestampPeriod;
-    fprintf(stderr, "VK_CAPS device=\"%s\" api=%u.%u.%u subgroup=%u sg_ops=0x%x "
-            "s8=%u s16=%u f16=%u i8=%u idot4x8=%d coop_s8=%d coop_f16=%d bda=%u timeline=%u max_ssbo=%u max_shm=%u\n",
-            props2.properties.deviceName,
-            VK_VERSION_MAJOR(props2.properties.apiVersion),
-            VK_VERSION_MINOR(props2.properties.apiVersion),
-            VK_VERSION_PATCH(props2.properties.apiVersion),
-            sg.subgroupSize, sg.supportedOperations,
-            f12.storageBuffer8BitAccess, f11.storageBuffer16BitAccess,
-            f12.shaderFloat16, f12.shaderInt8, c->has_idot4x8, c->has_coop_s8_body, c->has_coop_f16_attn,
-            f12.bufferDeviceAddress, f12.timelineSemaphore,
-            props2.properties.limits.maxStorageBufferRange,
-            props2.properties.limits.maxComputeSharedMemorySize);
-    for (uint32_t i = 0; i < c->mem_props.memoryHeapCount; ++i) {
-        fprintf(stderr, "VK_HEAP idx=%u mb=%.1f flags=0x%x\n",
-                i, (double)c->mem_props.memoryHeaps[i].size / (1024.0 * 1024.0),
-                c->mem_props.memoryHeaps[i].flags);
+    c->min_ssbo_align = props2.properties.limits.minStorageBufferOffsetAlignment;
+    if (c->min_ssbo_align == 0) c->min_ssbo_align = 256ull;
+    c->has_dyn_ssbo = (props2.properties.limits.maxDescriptorSetStorageBuffersDynamic >= 3u) ? 1 : 0;
+    if (!ephemeral) {
+        fprintf(stderr, "VK_CAPS device=\"%s\" api=%u.%u.%u subgroup=%u sg_ops=0x%x "
+                "s8=%u s16=%u f16=%u i8=%u idot4x8=%d coop_s8=%d coop_f16=%d bda=%u timeline=%u max_ssbo=%u max_shm=%u\n",
+                props2.properties.deviceName,
+                VK_VERSION_MAJOR(props2.properties.apiVersion),
+                VK_VERSION_MINOR(props2.properties.apiVersion),
+                VK_VERSION_PATCH(props2.properties.apiVersion),
+                sg.subgroupSize, sg.supportedOperations,
+                f12.storageBuffer8BitAccess, f11.storageBuffer16BitAccess,
+                f12.shaderFloat16, f12.shaderInt8, c->has_idot4x8, c->has_coop_s8_body, c->has_coop_f16_attn,
+                f12.bufferDeviceAddress, f12.timelineSemaphore,
+                props2.properties.limits.maxStorageBufferRange,
+                props2.properties.limits.maxComputeSharedMemorySize);
+        for (uint32_t i = 0; i < c->mem_props.memoryHeapCount; ++i) {
+            fprintf(stderr, "VK_HEAP idx=%u mb=%.1f flags=0x%x\n",
+                    i, (double)c->mem_props.memoryHeaps[i].size / (1024.0 * 1024.0),
+                    c->mem_props.memoryHeaps[i].flags);
+        }
     }
 
     uint32_t nq = 0;
@@ -690,18 +720,21 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     CHECK(vkCreateDevice(c->phys, &dci, NULL, &c->device));
     vkGetDeviceQueue(c->device, c->family, 0, &c->queue);
 
-    VkDescriptorPoolSize dps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MAX_SETS * 12 };
+    VkDescriptorPoolSize dps[2] = {
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MAX_SETS * 12 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 256 * 3 },
+    };
     VkDescriptorPoolCreateInfo dpci = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
         .maxSets = MAX_SETS,
-        .poolSizeCount = 1,
-        .pPoolSizes = &dps,
+        .poolSizeCount = 2,
+        .pPoolSizes = dps,
     };
     CHECK(vkCreateDescriptorPool(c->device, &dpci, NULL, &c->desc_pool));
 
     /* Pipeline creation: timed, feedback-instrumented, persisted via VkPipelineCache, and parallelized on cold launch. */
     const uint64_t t_pipe0 = l0_now_ns();
-    const char *cache_dir = getenv("TF_VK_PIPELINE_CACHE_DIR");
+    const char *cache_dir = ephemeral ? NULL : getenv("TF_VK_PIPELINE_CACHE_DIR");
     const char *cache_toggle = getenv("TF_VK_PIPELINE_CACHE");
     const int cache_persist = (cache_dir && cache_dir[0] != '\0') && !(cache_toggle && cache_toggle[0] == '0');
     c->has_fb_ext = has_fb_ext;
@@ -775,11 +808,15 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     c->pipe_count = pipe_count;
     VkResult pipe_prep_err = VK_SUCCESS;
     for (uint32_t i = 0; i < pipe_count; ++i) {
+        if (ephemeral && (!pipes[i].words || pipes[i].byte_len == 0)) continue;
+        const uint32_t dyn_mask = l0_pipe_dyn_mask(i);
         VkDescriptorSetLayoutBinding b[16];
         for (uint32_t j = 0; j < pipes[i].binding_count; ++j) {
             b[j] = (VkDescriptorSetLayoutBinding){
                 .binding = j,
-                .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                .descriptorType = ((dyn_mask >> j) & 1u)
+                    ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+                    : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 .descriptorCount = 1,
                 .stageFlags = VK_SHADER_STAGE_COMPUTE_BIT,
             };
@@ -846,7 +883,9 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     uint32_t use_threads = 1;
     if (pipe_prep_err == VK_SUCCESS) {
         const char *th_env = getenv("TF_VK_PIPE_THREADS");
-        if (th_env && th_env[0] != '\0') {
+        if (ephemeral) {
+            use_threads = 1;
+        } else if (th_env && th_env[0] != '\0') {
             int req = atoi(th_env);
             if (req < 1) req = 1;
             if (req > 8) req = 8;
@@ -953,17 +992,19 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         }
     }
     const uint64_t t_pipe2 = l0_now_ns();
-    fprintf(stderr, "VK_PIPE_TIMING pipes=%u wall_ms=%.1f drv_ms=%.1f save_ms=%.1f cache_loaded=%d load_kb=%.1f save_kb=%.1f fb_valid=%u fb_hits=%u threads=%u\n",
-            pipe_count,
-            (double)(t_pipe1 - t_pipe0) / 1e6,
-            (double)drv_ns / 1e6,
-            (double)(t_pipe2 - t_pipe1) / 1e6,
-            cache_loaded,
-            (double)loaded_size / 1024.0,
-            (double)saved_size / 1024.0,
-            fb_valid,
-            fb_hits,
-            use_threads);
+    if (!ephemeral) {
+        fprintf(stderr, "VK_PIPE_TIMING pipes=%u wall_ms=%.1f drv_ms=%.1f save_ms=%.1f cache_loaded=%d load_kb=%.1f save_kb=%.1f fb_valid=%u fb_hits=%u threads=%u\n",
+                pipe_count,
+                (double)(t_pipe1 - t_pipe0) / 1e6,
+                (double)drv_ns / 1e6,
+                (double)(t_pipe2 - t_pipe1) / 1e6,
+                cache_loaded,
+                (double)loaded_size / 1024.0,
+                (double)saved_size / 1024.0,
+                fb_valid,
+                fb_hits,
+                use_threads);
+    }
 
     VkCommandPoolCreateInfo cci = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
@@ -1004,6 +1045,14 @@ fail:
     return NULL;
 }
 
+void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
+    return l0_open_internal(pipes, pipe_count, 0);
+}
+
+void *tf_vk_l0_open_ephemeral(const TfVkSpv *pipes, uint32_t pipe_count) {
+    return l0_open_internal(pipes, pipe_count, 1);
+}
+
 int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c || c->buf_count >= MAX_BUFS || bytes == 0) return -1;
@@ -1034,7 +1083,7 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         }
     }
     if (idx == UINT32_MAX) { drop_buf(c, &b); return -1; }
-    if (mr.size < SLAB_BYTES) {
+    if (mr.size < c->slab_bytes) {
         VkDeviceSize align = mr.alignment < 256 ? 256 : mr.alignment;
         int32_t sidx = -1;
         for (uint32_t s = 0; s < c->slab_count; ++s) {
@@ -1045,7 +1094,7 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         if (sidx < 0) {
             if (c->slab_count >= MAX_SLABS) { drop_buf(c, &b); return -1; }
             VkSlab sl = {0};
-            sl.size = SLAB_BYTES;
+            sl.size = c->slab_bytes;
             sl.mem_type = idx;
             VkMemoryAllocateInfo mai = {
                 .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
@@ -1098,6 +1147,7 @@ int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *
     if (vkAllocateDescriptorSets(c->device, &dsai, &ds) != VK_SUCCESS) return -1;
     VkDescriptorBufferInfo infos[16];
     VkWriteDescriptorSet writes[16];
+    const uint32_t dyn_mask = l0_pipe_dyn_mask(pipe_id);
     for (uint32_t i = 0; i < count; ++i) {
         int32_t bid = buf_ids[i];
         if (bid < 0 || (uint32_t)bid >= c->buf_count) return -1;
@@ -1109,7 +1159,9 @@ int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *
             .dstSet = ds,
             .dstBinding = i,
             .descriptorCount = 1,
-            .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+            .descriptorType = ((dyn_mask >> i) & 1u)
+                ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC
+                : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
             .pBufferInfo = &infos[i],
         };
     }
@@ -1239,11 +1291,11 @@ int tf_vk_l0_submit_static_wait(void *opaque, uint32_t slot) {
     return 0;
 }
 
-void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
-                          const void *pc, uint32_t pc_bytes,
-                          uint32_t gx, uint32_t gy, uint32_t gz) {
+void tf_vk_l0_dispatch_dyn_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
+                              const uint32_t *dyn_offsets, uint32_t dyn_count,
+                              const void *pc, uint32_t pc_bytes,
+                              uint32_t gx, uint32_t gy, uint32_t gz) {
     VkCtx *c = (VkCtx *)opaque;
-    // After a failed auto flush the command buffer is not recording: record nothing until the next begin.
     if (!c || c->auto_flush_failed) return;
     uint32_t lim = auto_flush_limit();
     if (lim && c->cur_cmd == c->cmd && ++c->n_disp > lim) {
@@ -1272,11 +1324,25 @@ void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
         c->last_pipe = pipe_id;
     }
     vkCmdBindDescriptorSets(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pl,
-                            0, 1, &c->sets[set_id], 0, NULL);
+                            0, 1, &c->sets[set_id], dyn_count, dyn_offsets);
     if (pc && pc_bytes > 0) {
         vkCmdPushConstants(c->cur_cmd, c->pipes[pipe_id].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_bytes, pc);
     }
     vkCmdDispatch(c->cur_cmd, gx, gy, gz);
+}
+
+void tf_vk_l0_dispatch_dyn(void *opaque, uint32_t pipe_id, int32_t set_id,
+                           const uint32_t *dyn_offsets, uint32_t dyn_count,
+                           const void *pc, uint32_t pc_bytes,
+                           uint32_t gx, uint32_t gy, uint32_t gz) {
+    tf_vk_l0_dispatch_dyn_nb(opaque, pipe_id, set_id, dyn_offsets, dyn_count, pc, pc_bytes, gx, gy, gz);
+    tf_vk_l0_barrier(opaque);
+}
+
+void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
+                          const void *pc, uint32_t pc_bytes,
+                          uint32_t gx, uint32_t gy, uint32_t gz) {
+    tf_vk_l0_dispatch_dyn_nb(opaque, pipe_id, set_id, NULL, 0, pc, pc_bytes, gx, gy, gz);
 }
 
 void tf_vk_l0_barrier(void *opaque) {
