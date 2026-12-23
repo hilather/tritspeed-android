@@ -67,6 +67,11 @@ vec4 lane_trits_swar(uint wv, LaneMap m) {
 
 #define TS_LOAD_W(BUF, IDX) ((BUF == 0u) ? W0[IDX] : (BUF == 1u) ? W1[IDX] : (BUF == 2u) ? W2[IDX] : W3[IDX])
 
+#ifdef TS_BITCOS_1P
+#define TS_BITCOS_MB 1
+#include "ts_bitcos_common.glsl"
+#endif
+
 #define TS_MB_DN_BODY(PL, CNT, BUF)                                                                                 \
     uint bw = 7u * PL;                                                                                              \
     for (uint blk = 0u; blk < nb; ++blk) {                                                                          \
@@ -142,7 +147,9 @@ void run_mb_dn(uint r0, uint r1, uint nb, uint planes, uint buf_id, uint cnt, La
         } else {
             if (buf_id == 0u) { TS_MB_DN_BODY(2u, 1u, 0u) } else if (buf_id == 1u) { TS_MB_DN_BODY(2u, 1u, 1u) } else if (buf_id == 3u) { TS_MB_DN_BODY(2u, 1u, 3u) } else { TS_MB_DN_BODY(2u, 1u, 2u) }
         }
-    } else {
+    }
+#ifndef TS_BITCOS_1P
+    else {
         if (cnt == 4u) {
             if (buf_id == 2u) { TS_MB_DN_BODY(1u, 4u, 2u) } else if (buf_id == 0u) { TS_MB_DN_BODY(1u, 4u, 0u) } else if (buf_id == 3u) { TS_MB_DN_BODY(1u, 4u, 3u) } else { TS_MB_DN_BODY(1u, 4u, 1u) }
         } else if (cnt == 3u) {
@@ -153,6 +160,7 @@ void run_mb_dn(uint r0, uint r1, uint nb, uint planes, uint buf_id, uint cnt, La
             if (buf_id == 2u) { TS_MB_DN_BODY(1u, 1u, 2u) } else if (buf_id == 0u) { TS_MB_DN_BODY(1u, 1u, 0u) } else if (buf_id == 3u) { TS_MB_DN_BODY(1u, 1u, 3u) } else { TS_MB_DN_BODY(1u, 1u, 1u) }
         }
     }
+#endif
 }
 
 void main() {
@@ -176,10 +184,6 @@ void main() {
     uint planes = ((info >> 30u) & 1u) + 1u;
     uint nb = pc.k >> 7u;
     uint rec_base = info & 0x1fffffffu;
-    uint base = rec_base + 2u * pc.k * (pc.n >> 7u) * 7u * planes;
-    uint row_words = nb * 7u * planes;
-    uint r0 = base + c0 * row_words;
-    uint r1 = base + c1 * row_words;
 
     uint x_stride4 = pc.k >> 2u;
     uvec2 pr0 = PAIRS[pair_off];
@@ -187,11 +191,33 @@ void main() {
     uvec2 pr2 = (cnt >= 3u) ? PAIRS[pair_off + 2u] : pr0;
     uvec2 pr3 = (cnt >= 4u) ? PAIRS[pair_off + 3u] : pr0;
 
-    LaneMap m = lane_map(lane);
     float a0, a1, a2, a3, b0, b1, b2, b3;
+#ifdef TS_BITCOS_1P
+    if (planes == 1u) {
+        uint base = rec_base + TS_LOAD_W(buf_id, rec_base);
+        run_mb_bc_2rows(base, pc.n, c0, c1, nb, buf_id, cnt, lane,
+                        pr0.y * x_stride4, pr1.y * x_stride4, pr2.y * x_stride4, pr3.y * x_stride4,
+                        a0, a1, a2, a3, b0, b1, b2, b3);
+    } else {
+        uint base = rec_base + 2u * pc.k * (pc.n >> 7u) * 7u * planes;
+        uint row_words = nb * 7u * planes;
+        uint r0 = base + c0 * row_words;
+        uint r1 = base + c1 * row_words;
+        LaneMap m = lane_map(lane);
+        run_mb_dn(r0, r1, nb, planes, buf_id, cnt, m, lane,
+                  pr0.y * x_stride4, pr1.y * x_stride4, pr2.y * x_stride4, pr3.y * x_stride4,
+                  a0, a1, a2, a3, b0, b1, b2, b3);
+    }
+#else
+    uint base = rec_base + 2u * pc.k * (pc.n >> 7u) * 7u * planes;
+    uint row_words = nb * 7u * planes;
+    uint r0 = base + c0 * row_words;
+    uint r1 = base + c1 * row_words;
+    LaneMap m = lane_map(lane);
     run_mb_dn(r0, r1, nb, planes, buf_id, cnt, m, lane,
               pr0.y * x_stride4, pr1.y * x_stride4, pr2.y * x_stride4, pr3.y * x_stride4,
               a0, a1, a2, a3, b0, b1, b2, b3);
+#endif
 
     uvec2 sc = SCINFO[pslot];
     uint dn_rank = sc.y >> 16u;

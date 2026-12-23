@@ -23,6 +23,9 @@ compile_bench_shaders() {
   for s in q4_gemv q4_gemv_m2 p953_gemv p953_gemv_m2; do
     "$_glslc" --target-env=vulkan1.2 -O "$SCRIPT_DIR/shaders/$s.comp" -o "$SCRIPT_DIR/shaders/spv/$s.spv"
   done
+  for s in p953_gguf_b256 p953_gguf_b256_m2 p953_5b_m2_fast p953_5b_m2_stream; do
+    "$_glslc" --target-env=vulkan1.2 -O "$SCRIPT_DIR/shaders/bench/$s.comp" -o "$SCRIPT_DIR/shaders/spv/$s.spv"
+  done
 }
 
 if [ "${HOST:-0}" = "1" ]; then
@@ -50,6 +53,9 @@ if [ "${HOST:-0}" = "1" ]; then
     -Mroot="$SCRIPT_DIR/p953_bench.zig" \
     -femit-bin="$OUT_DIR/p953-bench"
   ls -lh "$OUT_DIR/p953-bench"
+  if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
+    export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json
+  fi
   exec "$OUT_DIR/p953-bench"
 fi
 

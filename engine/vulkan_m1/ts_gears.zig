@@ -6,6 +6,7 @@
 //! |------------|--------------|-----|-------|-----------------|-----------------------------------------------|
 //! | `ptq1_0`   | 203          | 128 | 28    | 1.75            | one ternary plane, one scale per 128          |
 //! | `ptq2_0`   | 204          | 128 | 56    | 3.5             | two ternary planes, t1*d1 + t2*d2             |
+//! | `bitcos1_0`| 205          | 128 | var   | 2-z + 0.125+hdr | lossless BITCOS 1-plane (nz bitmap + signs)   |
 //! | `tq1_0`    | 34 (stock)   | 256 | 54    | 1.6875          | one ternary plane, one scale per 256          |
 //! | `ts_lm9`   | 200          | 256 | 106   | 3.3125          | 9-entry codebook (not ternary)                |
 //! | `ts_lm16`  | 201          | 256 | 130   | 4.0625          | 16-entry codebook (not ternary)               |
@@ -25,16 +26,17 @@ pub const Gear = enum(u8) {
     lm16 = 2,
     ptq1_0 = 3,
     ptq2_0 = 4,
+    bitcos1_0 = 5,
 
     /// Weights in one block.
     pub fn qk(g: Gear) usize {
         return switch (g) {
             .tq1_0, .lm9, .lm16 => 256,
-            .ptq1_0, .ptq2_0 => 128,
+            .ptq1_0, .ptq2_0, .bitcos1_0 => 128,
         };
     }
 
-    /// Bytes of one block.
+    /// Bytes of one fixed-size block (0 for variable-length matrix gears like `bitcos1_0`).
     pub fn blockBytes(g: Gear) usize {
         return switch (g) {
             .tq1_0 => 54,
@@ -42,7 +44,13 @@ pub const Gear = enum(u8) {
             .lm16 => 130,
             .ptq1_0 => 28,
             .ptq2_0 => 56,
+            .bitcos1_0 => 0,
         };
+    }
+
+    /// True when the gear packs a whole matrix with variable byte length instead of fixed-size blocks.
+    pub fn isVariableLength(g: Gear) bool {
+        return g == .bitcos1_0;
     }
 
     /// The ggml type id the GGUF stores this gear's tensors as.
@@ -53,6 +61,7 @@ pub const Gear = enum(u8) {
             .lm16 => 201,
             .ptq1_0 => 203,
             .ptq2_0 => 204,
+            .bitcos1_0 => 205,
         };
     }
 
@@ -63,6 +72,7 @@ pub const Gear = enum(u8) {
             201 => .lm16,
             203 => .ptq1_0,
             204 => .ptq2_0,
+            205 => .bitcos1_0,
             else => null,
         };
     }
@@ -70,13 +80,14 @@ pub const Gear = enum(u8) {
     /// True for the gears made only of {-1, 0, +1} planes and scales.
     pub fn isTernary(g: Gear) bool {
         return switch (g) {
-            .tq1_0, .ptq1_0, .ptq2_0 => true,
+            .tq1_0, .ptq1_0, .ptq2_0, .bitcos1_0 => true,
             .lm9, .lm16 => false,
         };
     }
 
-    /// Bytes of a row of `n` weights (n a multiple of the gear's block).
+    /// Bytes of a row of `n` weights (n a multiple of the gear's block). Only for fixed-block gears.
     pub fn rowBytes(g: Gear, n: usize) usize {
+        std.debug.assert(!g.isVariableLength());
         std.debug.assert(n % g.qk() == 0);
         return (n / g.qk()) * g.blockBytes();
     }
@@ -228,11 +239,13 @@ pub fn decodeBlock(g: Gear, blk: []const u8, cbs: *const Codebooks, out: []f32) 
         .lm16 => decodeLm16(blk, &cbs.lm16, out[0..256]),
         .ptq1_0 => decodePtq1_0(blk, out[0..128]),
         .ptq2_0 => decodePtq2_0(blk, out[0..128]),
+        .bitcos1_0 => unreachable, // variable-length matrix format; use decodeBitcos1_0Matrix
     }
 }
 
 /// Decode a row of `out.len` weights (a multiple of the gear's block) stored as consecutive blocks of gear `g`.
 pub fn decodeRow(g: Gear, row: []const u8, cbs: *const Codebooks, out: []f32) void {
+    std.debug.assert(!g.isVariableLength());
     const qk = g.qk();
     std.debug.assert(out.len % qk == 0);
     const nb = out.len / qk;
@@ -240,6 +253,233 @@ pub fn decodeRow(g: Gear, row: []const u8, cbs: *const Codebooks, out: []f32) vo
     for (0..nb) |b| {
         decodeBlock(g, row[b * g.blockBytes() ..][0..g.blockBytes()], cbs, out[b * qk ..][0..qk]);
     }
+}
+
+// ---------------------------------------------------------------- BITCOS 1-plane matrix format
+//
+// Lossless bit-compacted one-plane ternary matrix (`rows` x `cols`, `cols % 128 == 0`, `nb = cols / 128`).
+// Stored as a contiguous sequence of little-endian u32 words:
+//   word[0]                    : proj_words (u32) = total u32 words in this matrix (byte_len / 4)
+//   word[1 .. 1 + rows]        : row_sign_bit[0..rows] (u32) = starting bit index in `signs` for row r
+//   word[nz_base .. sc_base]   : nonzero bitmaps, rows * nb * 4 u32 words (128 bits/block, bit (i&31) of word (i>>5))
+//   word[sc_base .. sign_base] : packed fp16 scales, (rows * nb + 1) / 2 u32 words (row-major; lo=even idx, hi=odd idx)
+//   word[sign_base .. end]     : compacted sign bitstream, (total_nnz >> 5) + 2 u32 words (1 => +1, 0 => -1;
+//                                +2 trailing zero sentinel words so unbranched sw_idx+1 shader reads stay in-bounds).
+
+/// Number of u32 words before the compacted sign bitstream for a `rows x cols` BITCOS matrix.
+pub fn bitcosFixedWords(rows: u64, cols: u64) ?u64 {
+    if (rows == 0 or cols == 0 or cols % 128 != 0) return null;
+    const nb = cols / 128;
+    const total_blks = std.math.mul(u64, rows, nb) catch return null;
+    const nz_words = std.math.mul(u64, total_blks, 4) catch return null;
+    const sc_words = (std.math.add(u64, total_blks, 1) catch return null) / 2;
+    const hdr_words = std.math.add(u64, 1, rows) catch return null;
+    const a = std.math.add(u64, hdr_words, nz_words) catch return null;
+    return std.math.add(u64, a, sc_words) catch return null;
+}
+
+/// Minimum valid byte size of a `rows x cols` BITCOS matrix (all weights zero: 2 sentinel sign words).
+pub fn minBitcosBytes(rows: u64, cols: u64) ?u64 {
+    const fixed = bitcosFixedWords(rows, cols) orelse return null;
+    const words = std.math.add(u64, fixed, 2) catch return null;
+    return std.math.mul(u64, words, 4) catch return null;
+}
+
+/// Maximum valid byte size of a `rows x cols` BITCOS matrix (all weights nonzero: (rows*cols >> 5) + 2 sign words).
+pub fn maxBitcosBytes(rows: u64, cols: u64) ?u64 {
+    const fixed = bitcosFixedWords(rows, cols) orelse return null;
+    const max_nnz = std.math.mul(u64, rows, cols) catch return null;
+    const max_sign_words = std.math.add(u64, max_nnz >> 5, 2) catch return null;
+    const words = std.math.add(u64, fixed, max_sign_words) catch return null;
+    return std.math.mul(u64, words, 4) catch return null;
+}
+
+inline fn readU32Le(data: []const u8, word_idx: usize) u32 {
+    return std.mem.readInt(u32, data[word_idx * 4 ..][0..4], .little);
+}
+
+inline fn writeU32Le(data: []u8, word_idx: usize, v: u32) void {
+    std.mem.writeInt(u32, data[word_idx * 4 ..][0..4], v, .little);
+}
+
+/// Structural integrity check for a `rows x cols` BITCOS matrix buffer.
+pub fn validateBitcos1_0Matrix(data: []const u8, rows: usize, cols: usize) bool {
+    if (data.len % 4 != 0) return false;
+    const min_b = minBitcosBytes(rows, cols) orelse return false;
+    const max_b = maxBitcosBytes(rows, cols) orelse return false;
+    if (data.len < min_b or data.len > max_b) return false;
+    const total_words = data.len / 4;
+    if (readU32Le(data, 0) != total_words) return false;
+
+    const nb = cols / 128;
+    const nz_base: usize = 1 + rows;
+    const sc_base: usize = nz_base + rows * nb * 4;
+    const sign_base: usize = sc_base + (rows * nb + 1) / 2;
+    const sign_words = total_words - sign_base;
+
+    var acc_nnz: u64 = 0;
+    for (0..rows) |r| {
+        const want_off = readU32Le(data, 1 + r);
+        if (want_off != acc_nnz) return false;
+        const nz_row = nz_base + r * nb * 4;
+        for (0..nb * 4) |wi| {
+            acc_nnz += @popCount(readU32Le(data, nz_row + wi));
+        }
+    }
+    const want_sign_words: u64 = (acc_nnz >> 5) + 2;
+    if (sign_words != want_sign_words) return false;
+    // Last sentinel word must be zero; bits above acc_nnz in the partial word must be zero.
+    if (readU32Le(data, total_words - 1) != 0) return false;
+    const tail_bits: u5 = @intCast(acc_nnz & 31);
+    const tail_word = readU32Le(data, sign_base + @as(usize, @intCast(acc_nnz >> 5)));
+    if (tail_bits == 0) {
+        if (tail_word != 0) return false;
+    } else {
+        if ((tail_word >> tail_bits) != 0) return false;
+    }
+    return true;
+}
+
+/// Decode a `rows x cols` BITCOS one-plane matrix into row-major `out[0 .. rows * cols]`.
+/// Bit-exact with `decodePtq1_0` on the same ternary weights and fp16 block scales.
+pub fn decodeBitcos1_0Matrix(data: []const u8, rows: usize, cols: usize, out: []f32) void {
+    std.debug.assert(cols % 128 == 0);
+    std.debug.assert(out.len == rows * cols);
+    std.debug.assert(validateBitcos1_0Matrix(data, rows, cols));
+
+    const nb = cols / 128;
+    const nz_base: usize = 1 + rows;
+    const sc_base: usize = nz_base + rows * nb * 4;
+    const sign_base: usize = sc_base + (rows * nb + 1) / 2;
+
+    for (0..rows) |r| {
+        var sbit: usize = readU32Le(data, 1 + r);
+        const nz_row = nz_base + r * nb * 4;
+        const out_row = out[r * cols ..][0..cols];
+        for (0..nb) |blk| {
+            const sc_idx = r * nb + blk;
+            const sc_w = readU32Le(data, sc_base + (sc_idx >> 1));
+            const sc_u16: u16 = if ((sc_idx & 1) == 0) @truncate(sc_w) else @truncate(sc_w >> 16);
+            const d: f32 = @floatCast(@as(f16, @bitCast(sc_u16)));
+            const blk_out = out_row[blk * 128 ..][0..128];
+            for (0..4) |wi| {
+                const nz = readU32Le(data, nz_row + blk * 4 + wi);
+                for (0..32) |bi| {
+                    const out_i = wi * 32 + bi;
+                    if (((nz >> @intCast(bi)) & 1) == 0) {
+                        blk_out[out_i] = 0.0 * d;
+                    } else {
+                        const sw = readU32Le(data, sign_base + (sbit >> 5));
+                        const sb = (sw >> @intCast(sbit & 31)) & 1;
+                        const t: f32 = if (sb != 0) 1.0 else -1.0;
+                        blk_out[out_i] = t * d;
+                        sbit += 1;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Extract the 128 raw trits `{-1, 0, +1}` (as `i8`) and raw `u16` fp16 scale bits from one 28-byte `ptq1_0` block.
+pub fn unpackPtq1_0Trits(blk: []const u8, trits_out: *[128]i8) u16 {
+    std.debug.assert(blk.len >= 28);
+    const pow3 = [5]u8{ 1, 3, 9, 27, 81 };
+    const Part = struct { first: usize, bytes: usize, digits: usize, base: usize };
+    const parts = [3]Part{
+        .{ .first = 0, .bytes = 16, .digits = 5, .base = 0 },
+        .{ .first = 16, .bytes = 8, .digits = 5, .base = 80 },
+        .{ .first = 24, .bytes = 2, .digits = 4, .base = 120 },
+    };
+    for (parts) |p| {
+        for (0..p.digits) |n| {
+            for (0..p.bytes) |m| {
+                const shifted: u8 = blk[p.first + m] *% pow3[n];
+                const xi: i8 = @intCast((@as(u16, shifted) * 3) >> 8);
+                trits_out[p.base + n * p.bytes + m] = xi - 1;
+            }
+        }
+    }
+    return std.mem.readInt(u16, blk[26..28], .little);
+}
+
+/// Losslessly transcode a `rows x cols` `ptq1_0` matrix into a BITCOS `bitcos1_0` matrix.
+pub fn encodeBitcos1_0FromPtq1(a: std.mem.Allocator, ptq1: []const u8, rows: usize, cols: usize) ![]u8 {
+    std.debug.assert(rows > 0 and cols > 0 and cols % 128 == 0);
+    const nb = cols / 128;
+    std.debug.assert(ptq1.len == rows * nb * 28);
+
+    const row_offs = try a.alloc(u32, rows);
+    defer a.free(row_offs);
+    const nz_words = try a.alloc(u32, rows * nb * 4);
+    defer a.free(nz_words);
+    const sc_words = try a.alloc(u32, (rows * nb + 1) / 2);
+    defer a.free(sc_words);
+    @memset(sc_words, 0);
+
+    var sign_words_list: std.ArrayList(u32) = .empty;
+    defer sign_words_list.deinit(a);
+    var cur_word: u32 = 0;
+    var cur_bit: u5 = 0;
+    var total_nnz: u32 = 0;
+
+    var trits: [128]i8 = undefined;
+    for (0..rows) |r| {
+        row_offs[r] = total_nnz;
+        for (0..nb) |blk| {
+            const b_off = (r * nb + blk) * 28;
+            const sc_u16 = unpackPtq1_0Trits(ptq1[b_off..][0..28], &trits);
+            const sc_idx = r * nb + blk;
+            if ((sc_idx & 1) == 0) {
+                sc_words[sc_idx >> 1] |= @as(u32, sc_u16);
+            } else {
+                sc_words[sc_idx >> 1] |= (@as(u32, sc_u16) << 16);
+            }
+            for (0..4) |wi| {
+                var nz: u32 = 0;
+                for (0..32) |bi| {
+                    const t = trits[wi * 32 + bi];
+                    if (t != 0) {
+                        nz |= (@as(u32, 1) << @intCast(bi));
+                        if (t > 0) cur_word |= (@as(u32, 1) << cur_bit);
+                        total_nnz += 1;
+                        if (cur_bit == 31) {
+                            try sign_words_list.append(a, cur_word);
+                            cur_word = 0;
+                            cur_bit = 0;
+                        } else {
+                            cur_bit += 1;
+                        }
+                    }
+                }
+                nz_words[(r * nb + blk) * 4 + wi] = nz;
+            }
+        }
+    }
+    // Always append the partial/zero word plus one extra zero sentinel word => (total_nnz >> 5) + 2 words.
+    try sign_words_list.append(a, cur_word);
+    try sign_words_list.append(a, 0);
+
+    const fixed_words: usize = 1 + rows + nz_words.len + sc_words.len;
+    const total_words: usize = fixed_words + sign_words_list.items.len;
+    const out = try a.alloc(u8, total_words * 4);
+    writeU32Le(out, 0, @intCast(total_words));
+    for (row_offs, 0..) |ro, r| writeU32Le(out, 1 + r, ro);
+    var pos: usize = 1 + rows;
+    for (nz_words) |w| {
+        writeU32Le(out, pos, w);
+        pos += 1;
+    }
+    for (sc_words) |w| {
+        writeU32Le(out, pos, w);
+        pos += 1;
+    }
+    for (sign_words_list.items) |w| {
+        writeU32Le(out, pos, w);
+        pos += 1;
+    }
+    std.debug.assert(pos == total_words);
+    return out;
 }
 
 // ---------------------------------------------------------------- tests (no files needed)
@@ -250,9 +490,107 @@ test "block sizes match the C structs" {
     try std.testing.expectEqual(@as(usize, 130), Gear.lm16.blockBytes());
     try std.testing.expectEqual(@as(usize, 28), Gear.ptq1_0.blockBytes());
     try std.testing.expectEqual(@as(usize, 56), Gear.ptq2_0.blockBytes());
-    try std.testing.expect(Gear.ptq2_0.isTernary() and !Gear.lm9.isTernary());
+    try std.testing.expectEqual(@as(usize, 0), Gear.bitcos1_0.blockBytes());
+    try std.testing.expect(Gear.bitcos1_0.isVariableLength() and !Gear.ptq1_0.isVariableLength());
+    try std.testing.expect(Gear.ptq2_0.isTernary() and Gear.bitcos1_0.isTernary() and !Gear.lm9.isTernary());
     try std.testing.expectEqual(Gear.lm9, Gear.fromGgmlType(200).?);
+    try std.testing.expectEqual(Gear.bitcos1_0, Gear.fromGgmlType(205).?);
     try std.testing.expect(Gear.fromGgmlType(1) == null);
+}
+
+fn packPtq1Block(trits: [128]i8, scale: f16) [28]u8 {
+    var blk: [28]u8 = @splat(0);
+    const Part = struct { first: usize, bytes: usize, digits: usize, base: usize };
+    const parts = [3]Part{
+        .{ .first = 0, .bytes = 16, .digits = 5, .base = 0 },
+        .{ .first = 16, .bytes = 8, .digits = 5, .base = 80 },
+        .{ .first = 24, .bytes = 2, .digits = 4, .base = 120 },
+    };
+    for (parts) |p| {
+        for (0..p.bytes) |m| {
+            var q: u16 = 0;
+            for (0..p.digits) |n| {
+                const d: u8 = @intCast(trits[p.base + n * p.bytes + m] + 1);
+                q = q * 3 + d;
+            }
+            if (p.digits == 4) q *= 3;
+            blk[p.first + m] = @intCast((q * 256 + 242) / 243);
+        }
+    }
+    std.mem.writeInt(u16, blk[26..28], @bitCast(scale), .little);
+    return blk;
+}
+
+test "bitcos1_0 round-trip is bit-exact against ptq1_0 across edge cases" {
+    const a = std.testing.allocator;
+    const rows: usize = 17;
+    const cols: usize = 512;
+    const nb = cols / 128;
+    const ptq1 = try a.alloc(u8, rows * nb * 28);
+    defer a.free(ptq1);
+
+    var prng = std.Random.DefaultPrng.init(0xB17C05_2026);
+    const rnd = prng.random();
+    for (0..rows) |r| {
+        for (0..nb) |b| {
+            var trits: [128]i8 = undefined;
+            if (r == 0) {
+                @memset(&trits, 0); // all-zero row
+            } else if (r == 1) {
+                for (&trits, 0..) |*t, i| t.* = if ((i & 1) == 0) 1 else -1; // all-nonzero row
+            } else if (r == 2) {
+                // Force sign-bit word boundary wraps at bit offsets 29, 30, 31
+                @memset(&trits, 0);
+                for (0..31) |i| trits[i] = if ((i % 3) == 0) 1 else -1;
+                trits[31] = 1;
+                trits[32] = -1;
+                trits[33] = 1;
+                trits[34] = -1;
+            } else if (r == rows - 1) {
+                @memset(&trits, 0); // trailing all-zero row tests sentinel words at end
+            } else {
+                // ~50.7% zeros (Sinkguard distribution)
+                for (&trits) |*t| {
+                    const u = rnd.uintLessThan(u32, 1000);
+                    t.* = if (u < 507) 0 else if (u < 753) 1 else -1;
+                }
+            }
+            const sc: f16 = @floatCast(0.01 * @as(f32, @floatFromInt(@as(i32, @intCast(r * nb + b)) - 30)));
+            const blk = packPtq1Block(trits, sc);
+            @memcpy(ptq1[(r * nb + b) * 28 ..][0..28], &blk);
+        }
+    }
+
+    const bc = try encodeBitcos1_0FromPtq1(a, ptq1, rows, cols);
+    defer a.free(bc);
+    try std.testing.expect(validateBitcos1_0Matrix(bc, rows, cols));
+    try std.testing.expect(bc.len >= minBitcosBytes(rows, cols).? and bc.len <= maxBitcosBytes(rows, cols).?);
+
+    const out_ptq = try a.alloc(f32, rows * cols);
+    defer a.free(out_ptq);
+    const out_bc = try a.alloc(f32, rows * cols);
+    defer a.free(out_bc);
+    const cbs = Codebooks{};
+    for (0..rows) |r| {
+        decodeRow(.ptq1_0, ptq1[r * nb * 28 ..][0 .. nb * 28], &cbs, out_ptq[r * cols ..][0..cols]);
+    }
+    decodeBitcos1_0Matrix(bc, rows, cols, out_bc);
+    // Bit-for-bit identical IEEE-754 floats (including signed zero on negative scales).
+    for (out_ptq, out_bc) |want, got| {
+        try std.testing.expectEqual(@as(u32, @bitCast(want)), @as(u32, @bitCast(got)));
+    }
+
+    // Corrupting header word, row offset, or sentinel must fail validation.
+    const bad = try a.dupe(u8, bc);
+    defer a.free(bad);
+    writeU32Le(bad, 0, readU32Le(bad, 0) + 1);
+    try std.testing.expect(!validateBitcos1_0Matrix(bad, rows, cols));
+    @memcpy(bad, bc);
+    writeU32Le(bad, 2, readU32Le(bad, 2) + 1);
+    try std.testing.expect(!validateBitcos1_0Matrix(bad, rows, cols));
+    @memcpy(bad, bc);
+    writeU32Le(bad, bad.len / 4 - 1, 1);
+    try std.testing.expect(!validateBitcos1_0Matrix(bad, rows, cols));
 }
 
 /// The packing llama.cpp's quantize_row_tq1_0_ref uses: 5 trits a byte as ceil(sum(t_k * 3^(4-k)) * 256 / 243).

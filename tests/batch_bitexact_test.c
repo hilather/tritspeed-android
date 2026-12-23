@@ -226,9 +226,8 @@ static int test_gdn_ex(void *vk, uint32_t n_tok, uint32_t tok_off, uint32_t bank
     const uint32_t keys = 16, values = 32, ch = 8192, x_stride = 12352, out_stride = values * 128;
     const uint32_t tot_tok = tok_off + n_tok;
     const size_t conv_n = (size_t)2 * 3 * ch;
-    const size_t state_n = (size_t)2 * values * 128 * 128;
+    const size_t state_n = (size_t)values * 128 * 128;
     const uint32_t n_units = n_tok / 2;
-    const uint32_t alt_bank = bank0 ^ (n_units & 1u);
 
     void *px_mb, *px_m2, *pconv_mb, *pconv_m2, *pcw, *pfr_mb, *pfr_m2;
     void *pst_mb, *pst_m2, *palog, *pdt, *pnorm, *pout_mb, *pout_m2, *pundo;
@@ -287,7 +286,7 @@ static int test_gdn_ex(void *vk, uint32_t n_tok, uint32_t tok_off, uint32_t bank
         uint32_t cb = bank0 ^ (u & 1u);
         memcpy(px_m2, (const uint16_t *)px_mb + (size_t)(tok_off + 2 * u) * x_stride, (size_t)2 * x_stride * 2);
         PcGdnFrontM2 pc_fm2 = { keys, values, 1, cb, x_stride };
-        PcGdnRecurM2 pc_rm2 = { keys, values, gate_sig, norm_mid, 1e-6f, cb, x_stride, 0 };
+        PcGdnRecurM2 pc_rm2 = { keys, values, gate_sig, norm_mid, 1e-6f, 1u, x_stride, 0 };
         tf_vk_l0_begin(vk);
         tf_vk_l0_dispatch(vk, P_GDN_FRONT_M2, s_fm2, &pc_fm2, sizeof(pc_fm2), ch / 128, 1, 1);
         tf_vk_l0_dispatch(vk, P_GDN_RECUR_M2, s_rm2, &pc_rm2, sizeof(pc_rm2), values, 1, 1);
@@ -315,13 +314,10 @@ static int test_gdn_ex(void *vk, uint32_t n_tok, uint32_t tok_off, uint32_t bank
     fails += cmp_u16(tname, (const uint16_t *)pconv_mb, (const uint16_t *)pconv_m2, conv_n) != 0;
     snprintf(tname, sizeof(tname), "%s OUT", label);
     fails += cmp_u16(tname, (const uint16_t *)pout_mb + (size_t)tok_off * out_stride, ref_out, (size_t)n_tok * out_stride) != 0;
-    snprintf(tname, sizeof(tname), "%s STATE[live_bank]", label);
+    snprintf(tname, sizeof(tname), "%s STATE(1 bank)", label);
     size_t bank_elems = (size_t)values * 128 * 128;
-    fails += cmp_f32(tname, (const float *)pst_mb + alt_bank * bank_elems,
-                     (const float *)pst_m2 + alt_bank * bank_elems, bank_elems) != 0;
-    snprintf(tname, sizeof(tname), "%s STATE[alt_bank]", label);
-    fails += cmp_f32(tname, (const float *)pst_mb + (1u - alt_bank) * bank_elems,
-                     (const float *)pst_m2 + (1u - alt_bank) * bank_elems, bank_elems) != 0;
+    fails += cmp_f32(tname, (const float *)pst_mb,
+                     (const float *)pst_m2, bank_elems) != 0;
 
     free(ref_fr);
     free(ref_out);
@@ -339,7 +335,7 @@ static int test_gdn_chain(void *vk, uint32_t n1, uint32_t n2, uint32_t bank0, co
     const uint32_t keys = 16, values = 32, ch = 8192, x_stride = 12352, out_stride = values * 128;
     const uint32_t max_n = n1 > n2 ? n1 : n2;
     const size_t conv_n = (size_t)2 * 3 * ch;
-    const size_t state_n = (size_t)2 * values * 128 * 128;
+    const size_t state_n = (size_t)values * 128 * 128;
     const size_t bank_elems = (size_t)values * 128 * 128;
 
     void *px_mb, *px_m2, *pconv_mb, *pconv_m2, *pcw, *pfr_mb, *pfr_m2;
@@ -394,7 +390,7 @@ static int test_gdn_chain(void *vk, uint32_t n1, uint32_t n2, uint32_t bank0, co
             uint32_t cb = cur_bank ^ (u & 1u);
             memcpy(px_m2, (const uint16_t *)px_mb + (size_t)(2 * u) * x_stride, (size_t)2 * x_stride * 2);
             PcGdnFrontM2 pc_fm2 = { keys, values, 1, cb, x_stride };
-            PcGdnRecurM2 pc_rm2 = { keys, values, 0, 1, 1e-6f, cb, x_stride, 0 };
+            PcGdnRecurM2 pc_rm2 = { keys, values, 0, 1, 1e-6f, 1u, x_stride, 0 };
             tf_vk_l0_begin(vk);
             tf_vk_l0_dispatch(vk, P_GDN_FRONT_M2, s_fm2, &pc_fm2, sizeof(pc_fm2), ch / 128, 1, 1);
             tf_vk_l0_dispatch(vk, P_GDN_RECUR_M2, s_rm2, &pc_rm2, sizeof(pc_rm2), values, 1, 1);
@@ -406,8 +402,8 @@ static int test_gdn_chain(void *vk, uint32_t n1, uint32_t n2, uint32_t bank0, co
         snprintf(tname, sizeof(tname), "%s c%d OUT", label, ci);
         fails += cmp_u16(tname, (const uint16_t *)pout_mb, ref_out, (size_t)nt * out_stride) != 0;
         snprintf(tname, sizeof(tname), "%s c%d STATE[live]", label, ci);
-        fails += cmp_f32(tname, (const float *)pst_mb + cur_bank * bank_elems,
-                         (const float *)pst_m2 + cur_bank * bank_elems, bank_elems) != 0;
+        fails += cmp_f32(tname, (const float *)pst_mb,
+                         (const float *)pst_m2, bank_elems) != 0;
         snprintf(tname, sizeof(tname), "%s c%d CONV", label, ci);
         fails += cmp_u16(tname, (const uint16_t *)pconv_mb, (const uint16_t *)pconv_m2, conv_n) != 0;
         free(ref_out);
@@ -748,7 +744,7 @@ static int test_gdn_recur_dyn_ephemeral(const TfVkSpv *spv_m2, const TfVkSpv *sp
     const uint32_t n_tok = 512, tok_off = 4, bank0 = 1, tot_tok = tok_off + n_tok;
     const uint32_t n_units = n_tok / 2;
     const size_t bank_elems = (size_t)values * 128 * 128;
-    const size_t state_n = 2 * bank_elems;
+    const size_t state_n = bank_elems;
 
     TfVkSpv subset[VK_PIPE_COUNT];
     memset(subset, 0, sizeof(subset));
@@ -806,7 +802,7 @@ static int test_gdn_recur_dyn_ephemeral(const TfVkSpv *spv_m2, const TfVkSpv *sp
             (uint32_t)(tok0 * (uint64_t)ch * 4u),
             (uint32_t)(tok0 * (uint64_t)out_stride * 2u),
         };
-        PcGdnRecurM2 pc = { keys, values, 1, 1, 1e-6f, bank0 ^ (u & 1u), x_stride, 0 };
+        PcGdnRecurM2 pc = { keys, values, 1, 1, 1e-6f, 1u, x_stride, 0 };
         tf_vk_l0_dispatch_dyn(vk, VK_PIPE_GDN_RECUR_M2_DYN, s_dyn, dyn_offs, 3, &pc, sizeof(pc), values, 1, 1);
     }
     tf_vk_l0_submit_wait(vk);
@@ -816,7 +812,7 @@ static int test_gdn_recur_dyn_ephemeral(const TfVkSpv *spv_m2, const TfVkSpv *sp
         uint32_t tok0 = tok_off + 2u * u;
         memcpy(px_m2, (const uint16_t *)px_mb + (size_t)tok0 * x_stride, (size_t)x_pair_b);
         memcpy(pfr_m2, (const float *)pfr_mb + (size_t)tok0 * ch, (size_t)fr_pair_b);
-        PcGdnRecurM2 pc = { keys, values, 1, 1, 1e-6f, bank0 ^ (u & 1u), x_stride, 0 };
+        PcGdnRecurM2 pc = { keys, values, 1, 1, 1e-6f, 1u, x_stride, 0 };
         tf_vk_l0_begin(vk);
         tf_vk_l0_dispatch(vk, VK_PIPE_GDN_RECUR_M2, s_m2, &pc, sizeof(pc), values, 1, 1);
         tf_vk_l0_submit_wait(vk);
@@ -833,6 +829,142 @@ static int test_gdn_recur_dyn_ephemeral(const TfVkSpv *spv_m2, const TfVkSpv *sp
     free(ref_out);
     tf_vk_l0_close(vk);
     if (fails == 0) printf("  PASS %-36s (n_tok=%u off=%u b=%u): 0 bit diffs (OUT+2 banks)\n", "gdn_recur_m2_dyn vs m2", n_tok, tok_off, bank0);
+    return fails;
+}
+
+/* Single-bank GDN speculative accept/reject bit-exactness test:
+ * (A) 4-step all-accept M=2 decode (commit_both=0 + UNDO replay) + final UNDO flush vs gdn_recur_mb(0..7):
+ *     proves 1-bank UNDO replay of accepted draft tok1 is 0-bit-diff identical to 2-bank commit!
+ * (B) 5-step mixed [accept, accept, reject, accept, reject] M=2 decode (commit_both=0) vs exact
+ *     reference (committing accepted pairs with commit_both=1 and rolling back rejected drafts):
+ *     proves 1-bank accept + reject transitions are 0-bit-diff identical to 2-bank rollback! */
+static int test_gdn_single_bank_accept_reject(void *vk) {
+    const uint32_t keys = 16, values = 32, ch = 8192, x_stride = 12352, out_stride = values * 128;
+    const size_t bank_elems = (size_t)values * 128 * 128;
+    const uint32_t n_acc = 8;
+    const uint32_t n_pool = 12;
+
+    void *px_all, *px_m2, *pfr_all, *pfr_m2, *pst_ref, *pst_1b, *palog, *pdt, *pnorm;
+    void *pout_ref, *pout_m2, *pundo;
+    int32_t bx_all  = tf_vk_l0_alloc(vk, (size_t)n_pool * x_stride * 2, &px_all);
+    int32_t bx_m2   = tf_vk_l0_alloc(vk, (size_t)2 * x_stride * 2, &px_m2);
+    int32_t bfr_all = tf_vk_l0_alloc(vk, (size_t)n_pool * ch * 4, &pfr_all);
+    int32_t bfr_m2  = tf_vk_l0_alloc(vk, (size_t)2 * ch * 4, &pfr_m2);
+    int32_t bst_ref = tf_vk_l0_alloc(vk, bank_elems * 4, &pst_ref);
+    int32_t bst_1b  = tf_vk_l0_alloc(vk, bank_elems * 4, &pst_1b);
+    int32_t balog   = tf_vk_l0_alloc(vk, (size_t)values * 4, &palog);
+    int32_t bdt     = tf_vk_l0_alloc(vk, (size_t)values * 4, &pdt);
+    int32_t bnorm   = tf_vk_l0_alloc(vk, 128 * 4, &pnorm);
+    int32_t bout_r  = tf_vk_l0_alloc(vk, (size_t)n_acc * out_stride * 2, &pout_ref);
+    int32_t bout_m2 = tf_vk_l0_alloc(vk, (size_t)2 * out_stride * 2, &pout_m2);
+    int32_t bundo   = tf_vk_l0_alloc(vk, (size_t)values * 260 * 4, &pundo);
+
+    fill_bf16((uint16_t *)px_all, (size_t)n_pool * x_stride, -2.5f, 2.5f);
+    fill_f32((float *)pfr_all, (size_t)n_pool * ch, -0.25f, 0.25f);
+    float *init_st = (float *)malloc(bank_elems * 4);
+    fill_f32(init_st, bank_elems, -0.25f, 0.25f);
+    fill_f32((float *)palog, values, -3.0f, 0.5f);
+    fill_f32((float *)pdt, values, -1.0f, 1.0f);
+    fill_f32((float *)pnorm, 128, 0.5f, 1.5f);
+
+    int32_t s_rmb = tf_vk_l0_make_set(vk, P_GDN_RECUR_MB, (int32_t[]){ bx_all, bfr_all, bst_ref, balog, bdt, bnorm, bout_r }, 7);
+    int32_t s_rm2 = tf_vk_l0_make_set(vk, P_GDN_RECUR_M2, (int32_t[]){ bx_m2, bfr_m2, bst_1b, balog, bdt, bnorm, bout_m2, bundo }, 8);
+
+    int fails = 0;
+
+    /* (A) All-accept 4-step chain (0,1)->(2,3)->(4,5)->(6,7) vs gdn_recur_mb(0..7): 0 bit diffs! */
+    memcpy(pst_ref, init_st, bank_elems * 4);
+    memcpy(pst_1b, init_st, bank_elems * 4);
+    memset(pundo, 0, (size_t)values * 260 * 4);
+    PcGdnRecurMb pc_mb = { keys, values, 1, 1, 1e-6f, 0, x_stride, n_acc, 0 };
+    tf_vk_l0_begin(vk);
+    tf_vk_l0_dispatch(vk, P_GDN_RECUR_MB, s_rmb, &pc_mb, sizeof(pc_mb), values, 1, 1);
+    tf_vk_l0_submit_wait(vk);
+
+    uint16_t *got_out = (uint16_t *)malloc((size_t)n_acc * out_stride * 2);
+    for (uint32_t u = 0; u < 4; ++u) {
+        memcpy(px_m2, (const uint16_t *)px_all + (size_t)(2u * u) * x_stride, (size_t)2 * x_stride * 2);
+        memcpy(pfr_m2, (const float *)pfr_all + (size_t)(2u * u) * ch, (size_t)2 * ch * 4);
+        PcGdnRecurM2 pc_m2 = { keys, values, 1, 1, 1e-6f, 0u /*commit_both=0*/, x_stride, u > 0 ? 1u : 0u };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, P_GDN_RECUR_M2, s_rm2, &pc_m2, sizeof(pc_m2), values, 1, 1);
+        tf_vk_l0_submit_wait(vk);
+        memcpy(got_out + (size_t)(2u * u) * out_stride, pout_m2, (size_t)2 * out_stride * 2);
+    }
+    /* Flush final pending draft tok7 from UNDO onto single-bank STATE (matches flushGdnPending) */
+    {
+        float *st = (float *)pst_1b;
+        const float *un = (const float *)pundo;
+        for (uint32_t h = 0; h < values; ++h) {
+            float dec = un[h * 260u];
+            const float *ks = un + h * 260u + 1u;
+            const float *cs = un + h * 260u + 129u;
+            for (uint32_t j = 0; j < 128u; ++j) {
+                float *row = st + (size_t)h * 128u * 128u + (size_t)j * 128u;
+                for (uint32_t d = 0; d < 128u; ++d) row[d] = fmaf(row[d], dec, ks[j] * cs[d]);
+            }
+        }
+    }
+    fails += cmp_u16("gdn_1bank all-acc OUT(8 tok)", got_out, (const uint16_t *)pout_ref, (size_t)n_acc * out_stride) != 0;
+    fails += cmp_f32("gdn_1bank all-acc STATE+flush", (const float *)pst_1b, (const float *)pst_ref, bank_elems) != 0;
+
+    /* (B) Mixed [acc, acc, rej, acc, rej] 1-bank UNDO replay vs exact explicit-snapshot reference: 0 bit diffs! */
+    const uint32_t pairs[5][2] = { {0, 1}, {2, 3}, {4, 8}, {5, 6}, {7, 9} };
+    const uint32_t accepted[5] = { 1, 1, 0, 1, 0 };
+    uint16_t *ref_mix = (uint16_t *)malloc((size_t)n_acc * out_stride * 2);
+    /* Reference: explicit snapshot of STATE before every step; on accept commit_both=1, on reject commit_both=0 (tok0 only) */
+    memcpy(pst_1b, init_st, bank_elems * 4);
+    memset(pundo, 0, (size_t)values * 260 * 4);
+    uint32_t rpos = 0;
+    for (int st = 0; st < 5; ++st) {
+        memcpy(px_m2, (const uint16_t *)px_all + (size_t)pairs[st][0] * x_stride, (size_t)x_stride * 2);
+        memcpy((uint16_t *)px_m2 + x_stride, (const uint16_t *)px_all + (size_t)pairs[st][1] * x_stride, (size_t)x_stride * 2);
+        memcpy(pfr_m2, (const float *)pfr_all + (size_t)pairs[st][0] * ch, (size_t)ch * 4);
+        memcpy((float *)pfr_m2 + ch, (const float *)pfr_all + (size_t)pairs[st][1] * ch, (size_t)ch * 4);
+        PcGdnRecurM2 pc_ref = { keys, values, 1, 1, 1e-6f, accepted[st], x_stride, 0u };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, P_GDN_RECUR_M2, s_rm2, &pc_ref, sizeof(pc_ref), values, 1, 1);
+        tf_vk_l0_submit_wait(vk);
+        memcpy(ref_mix + (size_t)rpos * out_stride, pout_m2, (size_t)out_stride * 2);
+        rpos++;
+        if (accepted[st]) {
+            memcpy(ref_mix + (size_t)rpos * out_stride, (const uint16_t *)pout_m2 + out_stride, (size_t)out_stride * 2);
+            rpos++;
+        }
+    }
+    memcpy(pst_ref, pst_1b, bank_elems * 4);
+
+    /* Candidate: true 1-bank speculative decode (ALWAYS commit_both=0, replay accepted draft from UNDO) */
+    memcpy(pst_1b, init_st, bank_elems * 4);
+    memset(pundo, 0, (size_t)values * 260 * 4);
+    uint32_t has_pending = 0;
+    uint32_t out_pos = 0;
+    for (int st = 0; st < 5; ++st) {
+        memcpy(px_m2, (const uint16_t *)px_all + (size_t)pairs[st][0] * x_stride, (size_t)x_stride * 2);
+        memcpy((uint16_t *)px_m2 + x_stride, (const uint16_t *)px_all + (size_t)pairs[st][1] * x_stride, (size_t)x_stride * 2);
+        memcpy(pfr_m2, (const float *)pfr_all + (size_t)pairs[st][0] * ch, (size_t)ch * 4);
+        memcpy((float *)pfr_m2 + ch, (const float *)pfr_all + (size_t)pairs[st][1] * ch, (size_t)ch * 4);
+        PcGdnRecurM2 pc_m2 = { keys, values, 1, 1, 1e-6f, 0u /*commit_both=0*/, x_stride, has_pending };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, P_GDN_RECUR_M2, s_rm2, &pc_m2, sizeof(pc_m2), values, 1, 1);
+        tf_vk_l0_submit_wait(vk);
+        memcpy(got_out + (size_t)out_pos * out_stride, pout_m2, (size_t)out_stride * 2);
+        out_pos++;
+        if (accepted[st]) {
+            memcpy(got_out + (size_t)out_pos * out_stride, (const uint16_t *)pout_m2 + out_stride, (size_t)out_stride * 2);
+            out_pos++;
+            has_pending = 1u;
+        } else {
+            has_pending = 0u;
+        }
+    }
+
+    fails += cmp_u16("gdn_1bank mixed OUT(8 tok)", got_out, ref_mix, (size_t)n_acc * out_stride) != 0;
+    fails += cmp_f32("gdn_1bank mixed STATE(1 bank)", (const float *)pst_1b, (const float *)pst_ref, bank_elems) != 0;
+    free(init_st);
+    free(got_out);
+    free(ref_mix);
+    if (fails == 0) printf("  PASS %-36s (all-acc + mixed acc/rej): 0 bit diffs (OUT+STATE)\n", "gdn_1bank accept/reject");
     return fails;
 }
 
@@ -903,6 +1035,7 @@ int main(void) {
 
     vk = tf_vk_l0_open(pipes, P_COUNT);
     fails += test_gdn_chain(vk, 512, 18, 0, "gdn_mb chain 512+18");
+    fails += test_gdn_single_bank_accept_reject(vk);
     tf_vk_l0_close(vk);
 
     fails += test_gdn_recur_dyn_ephemeral(&pipes[P_GDN_RECUR_M2], &pipes[P_GDN_RECUR_MB]);

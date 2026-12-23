@@ -43,7 +43,7 @@ void main() {
     uint head = gl_WorkGroupID.x;    // 0..31
     uint ch = pc.keys * 256u + pc.values * 128u;
     uint kh = head / (pc.values / pc.keys);
-    uint bank_elems = pc.values * 128u * 128u;
+    uint head_base = head * 128u * 128u;
     uint n_units = pc.n_tok >> 1u;
 
     float alog = exp(ALOG[head]);
@@ -57,9 +57,6 @@ void main() {
         uint f1 = t1 * ch;
         uint x0 = t0 * pc.x_stride;
         uint x1 = t1 * pc.x_stride;
-        uint cur_b = pc.cur_bank ^ (u & 1u);
-        uint cur_base = cur_b * bank_elems + head * 128u * 128u;
-        uint alt_base = (1u - cur_b) * bank_elems + head * 128u * 128u;
 
         sh_q0[d] = FRONT[f0 + kh * 128u + d];
         sh_k0[d] = FRONT[f0 + pc.keys * 128u + kh * 128u + d];
@@ -83,7 +80,7 @@ void main() {
         float y1 = 0.0;
         float correction0, correction1;
 
-        GDN_RECUR_PAIR_PASS1_PASS2(cur_base, alt_base)
+        GDN_RECUR_PAIR_PASS1_PASS2(head_base, true)
 
         GDN_RECUR_PAIR_NORM_OUT(
             x0 + ch + head * 128u + d,

@@ -14,7 +14,7 @@ layout(constant_id = 0) const uint LORA_BF16 = 0u;
 
 layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };       // [2 * x_stride]
 layout(set = 0, binding = 1) readonly buffer FrontBuf { float FRONT[]; }; // [2 * ch]
-layout(set = 0, binding = 2) buffer StateBuf { float STATE[]; };          // [2 * values * 128 * 128]
+layout(set = 0, binding = 2) buffer StateBuf { float STATE[]; };          // [values * 128 * 128] (single bank!)
 layout(set = 0, binding = 3) readonly buffer AlogBuf { float ALOG[]; };   // [values]
 layout(set = 0, binding = 4) readonly buffer DtBuf { float DT[]; };       // [values]
 layout(set = 0, binding = 5) readonly buffer NormBuf { float NORM[]; };   // [128]
@@ -29,9 +29,9 @@ layout(push_constant) uniform PC {
     uint gate_sigmoid;  // 1 = sigmoid, 0 = silu
     uint norm_mid_bf16; // 1 = true
     float eps;
-    uint cur_bank;      // 0 or 1
+    uint commit_both;   // 0 = decode (commit tok0 in place, save tok1 in UNDO), 1 = prefill
     uint x_stride;      // element stride between token 0 and token 1 in X
-    uint has_pending;   // 1 if previous step was rejected and UNDO holds S_prev -> S_0
+    uint has_pending;   // 1 if previous draft step was accepted and UNDO holds S_1 -> S_2
     uint lora_rank;     // LoRA rank (<= 64)
     uint lora_b_off;    // element offset of B_T [rank, values*128] (0xFFFFFFFFu = no LoRA)
     uint lora_h_off;    // float offset of H [2, rank]
@@ -91,9 +91,8 @@ void main() {
         ch + 2u * pc.keys * 128u + head * 128u + d
     )
 
-    uint bank_elems = pc.values * 128u * 128u;
-    uint cur_base = pc.cur_bank * bank_elems + head * 128u * 128u;
-    uint alt_base = (1u - pc.cur_bank) * bank_elems + head * 128u * 128u;
+    uint head_base = head * 128u * 128u;
+    bool commit_both = (pc.commit_both != 0u);
 
     float dot_k0_k1 = 0.0;
     float p0_raw = 0.0;
@@ -103,12 +102,11 @@ void main() {
     float correction0, correction1;
 
     if (pc.has_pending == 0u) {
-        GDN_RECUR_PAIR_PASS1_PASS2(cur_base, alt_base)
+        GDN_RECUR_PAIR_PASS1_PASS2(head_base, commit_both)
     } else {
         for (uint j = 0u; j < 128u; ++j) {
             uint off = j * 128u + d;
-            float s0 = fma(STATE[cur_base + off], p_decay, sh_pk[j] * p_corr);
-            STATE[cur_base + off] = s0;
+            float s0 = fma(STATE[head_base + off], p_decay, sh_pk[j] * p_corr);
             float k0j = sh_k0[j];
             float k1j = sh_k1[j];
             dot_k0_k1 = fma(k0j, k1j, dot_k0_k1);
@@ -122,17 +120,20 @@ void main() {
 
         for (uint j = 0u; j < 128u; ++j) {
             uint off = j * 128u + d;
-            float s1 = fma(STATE[cur_base + off], decay0, sh_k0[j] * correction0);
+            float s0 = fma(STATE[head_base + off], p_decay, sh_pk[j] * p_corr);
+            float s1 = fma(s0, decay0, sh_k0[j] * correction0);
             y0 = fma(s1, sh_q0[j], y0);
             float s2 = fma(s1, decay1, sh_k1[j] * correction1);
-            STATE[alt_base + off] = s2;
+            STATE[head_base + off] = commit_both ? s2 : s1;
             y1 = fma(s2, sh_q1[j], y1);
         }
     }
 
-    if (d == 0u) UNDO[undo_base] = decay0;
-    UNDO[undo_base + 1u + d] = sh_k0[d];
-    UNDO[undo_base + 129u + d] = correction0;
+    if (!commit_both) {
+        if (d == 0u) UNDO[undo_base] = decay1;
+        UNDO[undo_base + 1u + d] = sh_k1[d];
+        UNDO[undo_base + 129u + d] = correction1;
+    }
 
     float yf0 = bf(to_bf16(y0));
     float yf1 = bf(to_bf16(y1));

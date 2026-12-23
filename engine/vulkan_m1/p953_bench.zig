@@ -1,8 +1,12 @@
-//! Piece 0 microbenchmark: production P953 5-bit packed GEMV (4r/WG pure-ALU, g=256 fp16 scale)
-//! vs Q4 GEMV (M=1 and M=2) on a 2048x4096 matrix.
+//! Piece 0 + Memory/Speed microbenchmark:
+//!   - q4_gemv (4.50 bpw baseline, M=1 and M=2)
+//!   - p953_5b (production 5b_u4_4r_alu, 5.0625 bpw, M=1 and M=2)
+//!   - p953_5b_m2_fast (low-VGPR 2r/WG streamed-X int17 M=2)
+//!   - p953_5b_m2_stream (low-VGPR 4r/WG streamed-X int17 M=2)
+//!   - p953_gguf_b256 (base-3 3x52B+2B=158B/256w, 4.9375 bpw, -46.6 MB, M=1 and M=2)
 //!
 //! Checks GPU output against an fp64 CPU reference, then benchmarks 1,000 calls both L2-warm
-//! (single matrix) and DRAM-streaming (ring=8).
+//! (single matrix) and DRAM-streaming (ring=8) on 2048x4096.
 
 const std = @import("std");
 const c = struct {
@@ -28,6 +32,10 @@ const spv_q4_gemv align(4) = @embedFile("shaders/spv/q4_gemv.spv").*;
 const spv_q4_gemv_m2 align(4) = @embedFile("shaders/spv/q4_gemv_m2.spv").*;
 const spv_p953_gemv align(4) = @embedFile("shaders/spv/p953_gemv.spv").*;
 const spv_p953_gemv_m2 align(4) = @embedFile("shaders/spv/p953_gemv_m2.spv").*;
+const spv_p953_5b_m2_fast align(4) = @embedFile("shaders/spv/p953_5b_m2_fast.spv").*;
+const spv_p953_5b_m2_stream align(4) = @embedFile("shaders/spv/p953_5b_m2_stream.spv").*;
+const spv_p953_gguf_b256 align(4) = @embedFile("shaders/spv/p953_gguf_b256.spv").*;
+const spv_p953_gguf_b256_m2 align(4) = @embedFile("shaders/spv/p953_gguf_b256_m2.spv").*;
 
 const PcGemv = extern struct { n: u32, k: u32, out_offset: u32, act_mode: u32, streams: u32 };
 const PcGemvM2 = extern struct { n: u32, k: u32, out_offset: u32, act_mode: u32, streams: u32, y_stride: u32 };
@@ -59,6 +67,61 @@ fn encode5bCode(v: i8) u32 {
 
 fn p953RowBytes(k: usize) usize {
     return (k / 2 + k / 8 + k / 128 + 15) & ~@as(usize, 15);
+}
+
+fn ggufB256RowBytes(k: usize) usize {
+    return ((k / 256) * 158 + 15) & ~@as(usize, 15);
+}
+
+fn packTrits5(t: [5]u8) u8 {
+    var q: u16 = 0;
+    for (t) |x| q = q * 3 + x;
+    return @intCast((q * 256 + 242) / 243);
+}
+
+fn packTrits4(t: [4]u8) u8 {
+    var q: u16 = 0;
+    for (t) |x| q = q * 3 + x;
+    q *= 3;
+    return @intCast((q * 256 + 242) / 243);
+}
+
+fn encodePlane256(trits_u8: *const [256]u8, out52: *[52]u8) void {
+    // Half 0 (0..119) -> bytes 0..23; Half 1 (128..247) -> bytes 24..47; Tails -> bytes 48..51.
+    for (0..2) |half| {
+        const src = trits_u8[half * 128 ..][0..128];
+        const dst_off = half * 24;
+        for (0..16) |m| {
+            var t: [5]u8 = undefined;
+            for (0..5) |n| t[n] = src[n * 16 + m];
+            out52[dst_off + m] = packTrits5(t);
+        }
+        for (0..8) |m| {
+            var t: [5]u8 = undefined;
+            for (0..5) |n| t[n] = src[80 + n * 8 + m];
+            out52[dst_off + 16 + m] = packTrits5(t);
+        }
+        for (0..2) |m| {
+            var t: [4]u8 = undefined;
+            for (0..4) |n| t[n] = src[120 + n * 2 + m];
+            out52[48 + half * 2 + m] = packTrits4(t);
+        }
+    }
+}
+
+fn packGgufB256Row(t0: []const u8, t1: []const u8, t2: []const u8, scales_f16: []const u16, row_out: []u8) void {
+    const nb = t0.len / 256;
+    for (0..nb) |blk| {
+        const dst = row_out[blk * 156 ..][0..156];
+        encodePlane256(t0[blk * 256 ..][0..256], dst[0..52]);
+        encodePlane256(t1[blk * 256 ..][0..256], dst[52..104]);
+        encodePlane256(t2[blk * 256 ..][0..256], dst[104..156]);
+    }
+    const sc_off = nb * 156;
+    for (scales_f16, 0..) |sb, g| {
+        row_out[sc_off + 2 * g] = @truncate(sb);
+        row_out[sc_off + 2 * g + 1] = @truncate(sb >> 8);
+    }
 }
 
 fn pack5bRow(vals: []const i8, scales_f16: []const u16, row_out: []u8) void {
@@ -198,10 +261,14 @@ pub fn main() !void {
     const ITERS: usize = 1000;
 
     const pipes = [_]c.TfVkSpv{
-        makeSpv(&spv_q4_gemv, 5, @sizeOf(PcGemv)),
-        makeSpv(&spv_q4_gemv_m2, 5, @sizeOf(PcGemvM2)),
-        makeSpv(&spv_p953_gemv, 4, @sizeOf(PcGemv)),
-        makeSpv(&spv_p953_gemv_m2, 4, @sizeOf(PcGemvM2)),
+        makeSpv(&spv_q4_gemv, 5, @sizeOf(PcGemv)),               // 0
+        makeSpv(&spv_q4_gemv_m2, 5, @sizeOf(PcGemvM2)),          // 1
+        makeSpv(&spv_p953_gemv, 4, @sizeOf(PcGemv)),             // 2
+        makeSpv(&spv_p953_gemv_m2, 4, @sizeOf(PcGemvM2)),        // 3
+        makeSpv(&spv_p953_5b_m2_fast, 4, @sizeOf(PcGemvM2)),     // 4 (2r/WG streamed)
+        makeSpv(&spv_p953_5b_m2_stream, 4, @sizeOf(PcGemvM2)),   // 5 (4r/WG streamed)
+        makeSpv(&spv_p953_gguf_b256, 3, @sizeOf(PcGemv)),        // 6 (base-3 M=1)
+        makeSpv(&spv_p953_gguf_b256_m2, 3, @sizeOf(PcGemvM2)),   // 7 (base-3 M=2)
     };
     const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
     defer c.tf_vk_l0_close(vk);
@@ -212,6 +279,8 @@ pub fn main() !void {
     const q4_total_bytes: usize = q4_w_bytes + 2 * q4_sb_bytes;
     const p953_row_b: usize = p953RowBytes(K);
     const p953_bytes: usize = @as(usize, N) * p953_row_b;
+    const gguf_row_b: usize = ggufB256RowBytes(K);
+    const gguf_bytes: usize = @as(usize, N) * gguf_row_b;
 
     const b_x_bf16 = try Buf.alloc(vk, 2 * K * 2);
     const b_x_f32 = try Buf.alloc(vk, 2 * K * 4);
@@ -236,7 +305,9 @@ pub fn main() !void {
     for (b_q4_b0.asU16()) |*b| b.* = f32ToBf16(-0.15 + rng.float(f32) * 0.30);
 
     const b_p953_w0 = try Buf.alloc(vk, p953_bytes);
+    const b_gguf_w0 = try Buf.alloc(vk, gguf_bytes);
     @memset(b_p953_w0.ptr[0..p953_bytes], 0);
+    @memset(b_gguf_w0.ptr[0..gguf_bytes], 0);
 
     const ref_m1 = try a.alloc(u16, N);
     defer a.free(ref_m1);
@@ -244,6 +315,9 @@ pub fn main() !void {
     defer a.free(ref_m2);
 
     var row_vals: [K]i8 = undefined;
+    var row_t0: [K]u8 = undefined;
+    var row_t1: [K]u8 = undefined;
+    var row_t2: [K]u8 = undefined;
     var row_scales: [NG]u16 = undefined;
     for (0..N) |row| {
         var acc0: f64 = 0.0;
@@ -253,18 +327,25 @@ pub fn main() !void {
             row_scales[g] = @bitCast(sf_f16);
             const sf: f64 = @floatCast(sf_f16);
             for (0..256) |i| {
-                const t0: i32 = @as(i32, @intCast(rng.uintLessThan(u8, 3))) - 1;
-                const t1: i32 = @as(i32, @intCast(rng.uintLessThan(u8, 3))) - 1;
-                const t2: i32 = @as(i32, @intCast(rng.uintLessThan(u8, 3))) - 1;
+                const tr0: u8 = rng.uintLessThan(u8, 3);
+                const tr1: u8 = rng.uintLessThan(u8, 3);
+                const tr2: u8 = rng.uintLessThan(u8, 3);
+                const t0: i32 = @as(i32, tr0) - 1;
+                const t1: i32 = @as(i32, tr1) - 1;
+                const t2: i32 = @as(i32, tr2) - 1;
                 const v: i32 = 9 * t0 + 5 * t1 + 3 * t2;
                 const col = g * 256 + i;
                 row_vals[col] = @intCast(v);
+                row_t0[col] = tr0;
+                row_t1[col] = tr1;
+                row_t2[col] = tr2;
                 const w: f64 = @as(f64, @floatFromInt(v)) * sf;
                 acc0 += w * @as(f64, x_f32[col]);
                 acc1 += w * @as(f64, x_f32[K + col]);
             }
         }
         pack5bRow(&row_vals, &row_scales, b_p953_w0.ptr[row * p953_row_b ..][0..p953_row_b]);
+        packGgufB256Row(&row_t0, &row_t1, &row_t2, &row_scales, b_gguf_w0.ptr[row * gguf_row_b ..][0..gguf_row_b]);
         ref_m1[row] = f32ToBf16(@floatCast(acc0));
         ref_m2[row] = f32ToBf16(@floatCast(acc0));
         ref_m2[N + row] = f32ToBf16(@floatCast(acc1));
@@ -277,75 +358,118 @@ pub fn main() !void {
     const s_q4_m2 = c.tf_vk_l0_make_set(vk, 1, &[_]i32{ b_x_bf16.id, b_q4_w0.id, b_q4_s0.id, b_q4_b0.id, b_y.id }, 5);
     const s_p9_m1 = c.tf_vk_l0_make_set(vk, 2, &[_]i32{ b_x_f32.id, b_p953_w0.id, b_p953_w0.id, b_y.id }, 4);
     const s_p9_m2 = c.tf_vk_l0_make_set(vk, 3, &[_]i32{ b_x_f32.id, b_p953_w0.id, b_p953_w0.id, b_y.id }, 4);
+    const s_p9_m2f = c.tf_vk_l0_make_set(vk, 4, &[_]i32{ b_x_f32.id, b_p953_w0.id, b_p953_w0.id, b_y.id }, 4);
+    const s_p9_m2s = c.tf_vk_l0_make_set(vk, 5, &[_]i32{ b_x_f32.id, b_p953_w0.id, b_p953_w0.id, b_y.id }, 4);
+    const s_gg_m1 = c.tf_vk_l0_make_set(vk, 6, &[_]i32{ b_x_f32.id, b_gguf_w0.id, b_y.id }, 3);
+    const s_gg_m2 = c.tf_vk_l0_make_set(vk, 7, &[_]i32{ b_x_f32.id, b_gguf_w0.id, b_y.id }, 3);
 
-    const chk1 = try checkOne(vk, 2, s_p9_m1, &pc1, @sizeOf(PcGemv), N / 4, b_y, ref_m1, N);
-    const chk2 = try checkOne(vk, 3, s_p9_m2, &pc2, @sizeOf(PcGemvM2), N / 4, b_y, ref_m2, 2 * N);
+    const chk_p1 = try checkOne(vk, 2, s_p9_m1, &pc1, @sizeOf(PcGemv), N / 4, b_y, ref_m1, N);
+    const chk_p2 = try checkOne(vk, 3, s_p9_m2, &pc2, @sizeOf(PcGemvM2), N / 4, b_y, ref_m2, 2 * N);
+    const chk_p2f = try checkOne(vk, 4, s_p9_m2f, &pc2, @sizeOf(PcGemvM2), N / 2, b_y, ref_m2, 2 * N);
+    const chk_p2s = try checkOne(vk, 5, s_p9_m2s, &pc2, @sizeOf(PcGemvM2), N / 4, b_y, ref_m2, 2 * N);
+    const chk_g1 = try checkOne(vk, 6, s_gg_m1, &pc1, @sizeOf(PcGemv), N / 8, b_y, ref_m1, N);
+    const chk_g2 = try checkOne(vk, 7, s_gg_m2, &pc2, @sizeOf(PcGemvM2), N / 8, b_y, ref_m2, 2 * N);
+
     std.debug.print(
-        \\=== P953 5-bit Production Microbenchmark (N={d}, K={d}, {d} iters) ===
-        \\Weights: q4={d} B ({d:.2} bpw), p953_5b={d} B ({d:.4} bpw, {d:.3}x bytes)
-        \\CPU Check M=1: diffs={d}/{d} max_bf16_ulp={d} ({s})
-        \\CPU Check M=2: diffs={d}/{d} max_bf16_ulp={d} ({s})
+        \\=== P953 5-bit vs Base-3 gguf_block256 vs Q4 Microbenchmark (N={d}, K={d}, {d} iters) ===
+        \\Weights: q4={d} B ({d:.4} bpw), p953_5b={d} B ({d:.4} bpw, {d:.3}x q4), gguf_b256={d} B ({d:.4} bpw, {d:.3}x q4)
+        \\CPU Checks (vs fp64 ref):
+        \\  p953_5b    M=1: diffs={d}/{d} max_ulp={d} | M=2: diffs={d}/{d} max_ulp={d}
+        \\  p953_5b_m2 fast(2r): diffs={d}/{d} max_ulp={d} | stream(4r): diffs={d}/{d} max_ulp={d}
+        \\  gguf_b256  M=1: diffs={d}/{d} max_ulp={d} | M=2: diffs={d}/{d} max_ulp={d}
         \\
     , .{
         N, K, ITERS,
         q4_total_bytes, @as(f64, @floatFromInt(q4_total_bytes * 8)) / @as(f64, @floatFromInt(N * K)),
         p953_bytes, @as(f64, @floatFromInt(p953_bytes * 8)) / @as(f64, @floatFromInt(N * K)),
         @as(f64, @floatFromInt(p953_bytes)) / @as(f64, @floatFromInt(q4_total_bytes)),
-        chk1.diffs, N, chk1.max_ulp, if (chk1.max_ulp <= 1) "PASS" else "FAIL",
-        chk2.diffs, 2 * N, chk2.max_ulp, if (chk2.max_ulp <= 1) "PASS" else "FAIL",
+        gguf_bytes, @as(f64, @floatFromInt(gguf_bytes * 8)) / @as(f64, @floatFromInt(N * K)),
+        @as(f64, @floatFromInt(gguf_bytes)) / @as(f64, @floatFromInt(q4_total_bytes)),
+        chk_p1.diffs, N, chk_p1.max_ulp, chk_p2.diffs, 2 * N, chk_p2.max_ulp,
+        chk_p2f.diffs, 2 * N, chk_p2f.max_ulp, chk_p2s.diffs, 2 * N, chk_p2s.max_ulp,
+        chk_g1.diffs, N, chk_g1.max_ulp, chk_g2.diffs, 2 * N, chk_g2.max_ulp,
     });
-    if (chk1.max_ulp > 1 or chk2.max_ulp > 1) return error.CpuCheckFailed;
+    if (chk_p1.max_ulp > 1 or chk_p2.max_ulp > 1 or chk_p2f.max_ulp > 1 or chk_p2s.max_ulp > 1 or chk_g1.max_ulp > 1 or chk_g2.max_ulp > 1)
+        return error.CpuCheckFailed;
 
     const r_q4_m1 = try runBench(vk, 0, &.{s_q4_m1}, &pc1, @sizeOf(PcGemv), N / 8, WARMUP, ITERS);
     const r_q4_m2 = try runBench(vk, 1, &.{s_q4_m2}, &pc2, @sizeOf(PcGemvM2), N / 8, WARMUP, ITERS);
     const r_p9_m1 = try runBench(vk, 2, &.{s_p9_m1}, &pc1, @sizeOf(PcGemv), N / 4, WARMUP, ITERS);
     const r_p9_m2 = try runBench(vk, 3, &.{s_p9_m2}, &pc2, @sizeOf(PcGemvM2), N / 4, WARMUP, ITERS);
+    const r_p9_m2f = try runBench(vk, 4, &.{s_p9_m2f}, &pc2, @sizeOf(PcGemvM2), N / 2, WARMUP, ITERS);
+    const r_p9_m2s = try runBench(vk, 5, &.{s_p9_m2s}, &pc2, @sizeOf(PcGemvM2), N / 4, WARMUP, ITERS);
+    const r_gg_m1 = try runBench(vk, 6, &.{s_gg_m1}, &pc1, @sizeOf(PcGemv), N / 8, WARMUP, ITERS);
+    const r_gg_m2 = try runBench(vk, 7, &.{s_gg_m2}, &pc2, @sizeOf(PcGemvM2), N / 8, WARMUP, ITERS);
 
     std.debug.print(
         \\[L2-warm, 1 matrix]
-        \\  q4_gemv      M=1: gpu={d:6.1} us  ({d:5.1} GB/s)   M=2: gpu={d:6.1} us  ({d:5.1} GB/s)
-        \\  p953_gemv    M=1: gpu={d:6.1} us  ({d:5.1} GB/s, {d:.2}x q4)   M=2: gpu={d:6.1} us  ({d:5.1} GB/s, {d:.2}x q4)
+        \\  q4_gemv          M=1: {d:6.1} us ({d:5.1} GB/s)            | M=2: {d:6.1} us ({d:5.1} GB/s)
+        \\  p953_5b (prod)   M=1: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4) | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
+        \\  p953_5b_m2_fast  (2r/WG stream+i17)                       | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
+        \\  p953_5b_m2_strm  (4r/WG stream+i17)                       | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
+        \\  p953_gguf_b256   M=1: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4) | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
         \\
     , .{
         r_q4_m1.gpu_us, @as(f64, @floatFromInt(q4_total_bytes)) / (r_q4_m1.gpu_us * 1e3),
         r_q4_m2.gpu_us, @as(f64, @floatFromInt(q4_total_bytes)) / (r_q4_m2.gpu_us * 1e3),
         r_p9_m1.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (r_p9_m1.gpu_us * 1e3), r_p9_m1.gpu_us / r_q4_m1.gpu_us,
         r_p9_m2.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (r_p9_m2.gpu_us * 1e3), r_p9_m2.gpu_us / r_q4_m2.gpu_us,
+        r_p9_m2f.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (r_p9_m2f.gpu_us * 1e3), r_p9_m2f.gpu_us / r_q4_m2.gpu_us,
+        r_p9_m2s.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (r_p9_m2s.gpu_us * 1e3), r_p9_m2s.gpu_us / r_q4_m2.gpu_us,
+        r_gg_m1.gpu_us, @as(f64, @floatFromInt(gguf_bytes)) / (r_gg_m1.gpu_us * 1e3), r_gg_m1.gpu_us / r_q4_m1.gpu_us,
+        r_gg_m2.gpu_us, @as(f64, @floatFromInt(gguf_bytes)) / (r_gg_m2.gpu_us * 1e3), r_gg_m2.gpu_us / r_q4_m2.gpu_us,
     });
 
-    // Ring=8 DRAM streaming benchmark (falls back to smaller ring if VRAM slab is tight).
     var q4_sets_m1: [MAX_RING]i32 = undefined;
     var q4_sets_m2: [MAX_RING]i32 = undefined;
     var p9_sets_m1: [MAX_RING]i32 = undefined;
     var p9_sets_m2: [MAX_RING]i32 = undefined;
-    q4_sets_m1[0] = s_q4_m1;
-    q4_sets_m2[0] = s_q4_m2;
-    p9_sets_m1[0] = s_p9_m1;
-    p9_sets_m2[0] = s_p9_m2;
+    var p9_sets_m2f: [MAX_RING]i32 = undefined;
+    var p9_sets_m2s: [MAX_RING]i32 = undefined;
+    var gg_sets_m1: [MAX_RING]i32 = undefined;
+    var gg_sets_m2: [MAX_RING]i32 = undefined;
+    q4_sets_m1[0] = s_q4_m1; q4_sets_m2[0] = s_q4_m2;
+    p9_sets_m1[0] = s_p9_m1; p9_sets_m2[0] = s_p9_m2;
+    p9_sets_m2f[0] = s_p9_m2f; p9_sets_m2s[0] = s_p9_m2s;
+    gg_sets_m1[0] = s_gg_m1; gg_sets_m2[0] = s_gg_m2;
+
     var ring: usize = 1;
     while (ring < MAX_RING) : (ring += 1) {
         const qw = Buf.alloc(vk, q4_w_bytes) catch break;
         const qs = Buf.alloc(vk, q4_sb_bytes) catch break;
         const qb = Buf.alloc(vk, q4_sb_bytes) catch break;
         const pw = Buf.alloc(vk, p953_bytes) catch break;
+        const gw = Buf.alloc(vk, gguf_bytes) catch break;
         @memcpy(qw.ptr[0..q4_w_bytes], b_q4_w0.ptr[0..q4_w_bytes]);
         @memcpy(qs.ptr[0..q4_sb_bytes], b_q4_s0.ptr[0..q4_sb_bytes]);
         @memcpy(qb.ptr[0..q4_sb_bytes], b_q4_b0.ptr[0..q4_sb_bytes]);
         @memcpy(pw.ptr[0..p953_bytes], b_p953_w0.ptr[0..p953_bytes]);
+        @memcpy(gw.ptr[0..gguf_bytes], b_gguf_w0.ptr[0..gguf_bytes]);
         q4_sets_m1[ring] = c.tf_vk_l0_make_set(vk, 0, &[_]i32{ b_x_bf16.id, qw.id, qs.id, qb.id, b_y.id }, 5);
         q4_sets_m2[ring] = c.tf_vk_l0_make_set(vk, 1, &[_]i32{ b_x_bf16.id, qw.id, qs.id, qb.id, b_y.id }, 5);
         p9_sets_m1[ring] = c.tf_vk_l0_make_set(vk, 2, &[_]i32{ b_x_f32.id, pw.id, pw.id, b_y.id }, 4);
         p9_sets_m2[ring] = c.tf_vk_l0_make_set(vk, 3, &[_]i32{ b_x_f32.id, pw.id, pw.id, b_y.id }, 4);
+        p9_sets_m2f[ring] = c.tf_vk_l0_make_set(vk, 4, &[_]i32{ b_x_f32.id, pw.id, pw.id, b_y.id }, 4);
+        p9_sets_m2s[ring] = c.tf_vk_l0_make_set(vk, 5, &[_]i32{ b_x_f32.id, pw.id, pw.id, b_y.id }, 4);
+        gg_sets_m1[ring] = c.tf_vk_l0_make_set(vk, 6, &[_]i32{ b_x_f32.id, gw.id, b_y.id }, 3);
+        gg_sets_m2[ring] = c.tf_vk_l0_make_set(vk, 7, &[_]i32{ b_x_f32.id, gw.id, b_y.id }, 3);
     }
     if (ring > 1) {
         const d_q4_m1 = try runBench(vk, 0, q4_sets_m1[0..ring], &pc1, @sizeOf(PcGemv), N / 8, WARMUP, ITERS);
         const d_q4_m2 = try runBench(vk, 1, q4_sets_m2[0..ring], &pc2, @sizeOf(PcGemvM2), N / 8, WARMUP, ITERS);
         const d_p9_m1 = try runBench(vk, 2, p9_sets_m1[0..ring], &pc1, @sizeOf(PcGemv), N / 4, WARMUP, ITERS);
         const d_p9_m2 = try runBench(vk, 3, p9_sets_m2[0..ring], &pc2, @sizeOf(PcGemvM2), N / 4, WARMUP, ITERS);
+        const d_p9_m2f = try runBench(vk, 4, p9_sets_m2f[0..ring], &pc2, @sizeOf(PcGemvM2), N / 2, WARMUP, ITERS);
+        const d_p9_m2s = try runBench(vk, 5, p9_sets_m2s[0..ring], &pc2, @sizeOf(PcGemvM2), N / 4, WARMUP, ITERS);
+        const d_gg_m1 = try runBench(vk, 6, gg_sets_m1[0..ring], &pc1, @sizeOf(PcGemv), N / 8, WARMUP, ITERS);
+        const d_gg_m2 = try runBench(vk, 7, gg_sets_m2[0..ring], &pc2, @sizeOf(PcGemvM2), N / 8, WARMUP, ITERS);
         std.debug.print(
             \\[DRAM-streaming, ring={d}]
-            \\  q4_gemv      M=1: gpu={d:6.1} us  ({d:5.1} GB/s)   M=2: gpu={d:6.1} us  ({d:5.1} GB/s)
-            \\  p953_gemv    M=1: gpu={d:6.1} us  ({d:5.1} GB/s, {d:.2}x q4)   M=2: gpu={d:6.1} us  ({d:5.1} GB/s, {d:.2}x q4)
+            \\  q4_gemv          M=1: {d:6.1} us ({d:5.1} GB/s)            | M=2: {d:6.1} us ({d:5.1} GB/s)
+            \\  p953_5b (prod)   M=1: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4) | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
+            \\  p953_5b_m2_fast  (2r/WG stream+i17)                       | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
+            \\  p953_5b_m2_strm  (4r/WG stream+i17)                       | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
+            \\  p953_gguf_b256   M=1: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4) | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
             \\
         , .{
             ring,
@@ -353,6 +477,10 @@ pub fn main() !void {
             d_q4_m2.gpu_us, @as(f64, @floatFromInt(q4_total_bytes)) / (d_q4_m2.gpu_us * 1e3),
             d_p9_m1.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (d_p9_m1.gpu_us * 1e3), d_p9_m1.gpu_us / d_q4_m1.gpu_us,
             d_p9_m2.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (d_p9_m2.gpu_us * 1e3), d_p9_m2.gpu_us / d_q4_m2.gpu_us,
+            d_p9_m2f.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (d_p9_m2f.gpu_us * 1e3), d_p9_m2f.gpu_us / d_q4_m2.gpu_us,
+            d_p9_m2s.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (d_p9_m2s.gpu_us * 1e3), d_p9_m2s.gpu_us / d_q4_m2.gpu_us,
+            d_gg_m1.gpu_us, @as(f64, @floatFromInt(gguf_bytes)) / (d_gg_m1.gpu_us * 1e3), d_gg_m1.gpu_us / d_q4_m1.gpu_us,
+            d_gg_m2.gpu_us, @as(f64, @floatFromInt(gguf_bytes)) / (d_gg_m2.gpu_us * 1e3), d_gg_m2.gpu_us / d_q4_m2.gpu_us,
         });
     }
 }

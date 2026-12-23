@@ -1091,7 +1091,7 @@ static int test_fused_m2_kernels_bitexact(void *vk, int bf16_mode) {
         void *p_gin0 = NULL, *p_gin1 = NULL, *p_fr = NULL, *p_st0 = NULL, *p_st1 = NULL;
         void *p_al = NULL, *p_dt = NULL, *p_nm = NULL, *p_o0 = NULL, *p_o1 = NULL;
         void *p_un0 = NULL, *p_un1 = NULL, *p_lw = NULL, *p_lh = NULL;
-        size_t st_elems = 2u * VH_DIM * 128u * 128u;
+        size_t st_elems = (size_t)VH_DIM * 128u * 128u;
         size_t b_elems = (size_t)R * VW_DIM;
         int32_t bgin0 = tf_vk_l0_alloc(vk, N_TOK * PW_STRIDE * 2, &p_gin0);
         int32_t bgin1 = tf_vk_l0_alloc(vk, N_TOK * PW_STRIDE * 2, &p_gin1);

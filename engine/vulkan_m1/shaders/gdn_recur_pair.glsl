@@ -14,12 +14,12 @@
     float beta1 = cut(tf_sigmoid(bf(X[X_B1]))); \
     float vd1 = cut(FRONT[F_V1]);
 
-#define GDN_RECUR_PAIR_PASS1_PASS2(CUR_BASE, ALT_BASE) \
+#define GDN_RECUR_PAIR_PASS1_PASS2(HEAD_BASE, COMMIT_BOTH) \
     for (uint j = 0u; j < 128u; j += 4u) { \
-        float s0 = STATE[(CUR_BASE) + (j + 0u) * 128u + d]; \
-        float s1 = STATE[(CUR_BASE) + (j + 1u) * 128u + d]; \
-        float s2 = STATE[(CUR_BASE) + (j + 2u) * 128u + d]; \
-        float s3 = STATE[(CUR_BASE) + (j + 3u) * 128u + d]; \
+        float s0 = STATE[(HEAD_BASE) + (j + 0u) * 128u + d]; \
+        float s1 = STATE[(HEAD_BASE) + (j + 1u) * 128u + d]; \
+        float s2 = STATE[(HEAD_BASE) + (j + 2u) * 128u + d]; \
+        float s3 = STATE[(HEAD_BASE) + (j + 3u) * 128u + d]; \
         float k00 = sh_k0[j + 0u], k10 = sh_k1[j + 0u]; \
         float k01 = sh_k0[j + 1u], k11 = sh_k1[j + 1u]; \
         float k02 = sh_k0[j + 2u], k12 = sh_k1[j + 2u]; \
@@ -38,10 +38,10 @@
         uint o1 = (j + 1u) * 128u + d; \
         uint o2 = (j + 2u) * 128u + d; \
         uint o3 = (j + 3u) * 128u + d; \
-        float r0 = STATE[(CUR_BASE) + o0]; \
-        float r1 = STATE[(CUR_BASE) + o1]; \
-        float r2 = STATE[(CUR_BASE) + o2]; \
-        float r3 = STATE[(CUR_BASE) + o3]; \
+        float r0 = STATE[(HEAD_BASE) + o0]; \
+        float r1 = STATE[(HEAD_BASE) + o1]; \
+        float r2 = STATE[(HEAD_BASE) + o2]; \
+        float r3 = STATE[(HEAD_BASE) + o3]; \
         float st1_0 = fma(r0, decay0, sh_k0[j + 0u] * correction0); \
         float st1_1 = fma(r1, decay0, sh_k0[j + 1u] * correction0); \
         float st1_2 = fma(r2, decay0, sh_k0[j + 2u] * correction0); \
@@ -54,10 +54,17 @@
         float st2_1 = fma(st1_1, decay1, sh_k1[j + 1u] * correction1); \
         float st2_2 = fma(st1_2, decay1, sh_k1[j + 2u] * correction1); \
         float st2_3 = fma(st1_3, decay1, sh_k1[j + 3u] * correction1); \
-        STATE[(ALT_BASE) + o0] = st2_0; \
-        STATE[(ALT_BASE) + o1] = st2_1; \
-        STATE[(ALT_BASE) + o2] = st2_2; \
-        STATE[(ALT_BASE) + o3] = st2_3; \
+        if (COMMIT_BOTH) { \
+            STATE[(HEAD_BASE) + o0] = st2_0; \
+            STATE[(HEAD_BASE) + o1] = st2_1; \
+            STATE[(HEAD_BASE) + o2] = st2_2; \
+            STATE[(HEAD_BASE) + o3] = st2_3; \
+        } else { \
+            STATE[(HEAD_BASE) + o0] = st1_0; \
+            STATE[(HEAD_BASE) + o1] = st1_1; \
+            STATE[(HEAD_BASE) + o2] = st1_2; \
+            STATE[(HEAD_BASE) + o3] = st1_3; \
+        } \
         y1 = fma(st2_0, sh_q1[j + 0u], y1); \
         y1 = fma(st2_1, sh_q1[j + 1u], y1); \
         y1 = fma(st2_2, sh_q1[j + 2u], y1); \
