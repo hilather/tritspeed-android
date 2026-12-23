@@ -35,6 +35,7 @@ final class ChatListFormat {
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
 
     enum DateGroup {
+        PINNED("Pinned"),
         TODAY("Today"),
         YESTERDAY("Yesterday"),
         EARLIER_THIS_WEEK("Earlier this week"),
@@ -117,21 +118,21 @@ final class ChatListFormat {
 
         static final Palette DARK = new Palette(
                 true,
-                0xFF101018, // popupBg
-                0xFF1B1B28, // cardBg (distinct from popupBg)
-                0x24FFFFFF, // cardBorder
-                0xFF281930, // activeCardBg (magenta-tinted)
-                0xA6FF69B4, // activeCardBorder
-                0xFFFF69B4, // activeAccentBar
-                0xFFF5F4FA, // titleColor
-                0xFFA4A0B8, // previewColor
-                0xFF8C87A3, // timeColor
-                0xFF9894AD, // headerColor
-                0xFF252538, // badgeBg
-                0x29FFFFFF, // badgeBorder
-                0xFFD4CEF0, // badgeText
-                0xFFB8B3CC, // actionTint
-                0x28FF69B4  // rippleColor
+                0xFF10121A, // popupBg (Phosphor smoked-glass sheet)
+                0xFF181B28, // cardBg (distinct from popupBg)
+                0x17FFFFFF, // cardBorder
+                0xFF1A1D36, // activeCardBg (Phosphor electric indigo tint)
+                0x736366F1, // activeCardBorder
+                0xFF6366F1, // activeAccentBar (electric indigo)
+                0xFFFFFFFF, // titleColor
+                0xFF9DA4C4, // previewColor
+                0xFF7E85A3, // timeColor
+                0xFF7E85A3, // headerColor
+                0x1A6366F1, // badgeBg
+                0x47818CF8, // badgeBorder
+                0xFFC7D2FE, // badgeText
+                0xFF9DA4C4, // actionTint
+                0x286366F1  // rippleColor
         );
 
         static final Palette LIGHT = new Palette(
@@ -139,9 +140,9 @@ final class ChatListFormat {
                 0xFFF2F2F7, // popupBg (soft light grouped background)
                 0xFFFFFFFF, // cardBg (crisp white card distinct from popupBg)
                 0x1A000000, // cardBorder
-                0xFFFDF0F7, // activeCardBg (soft rose tint)
-                0xB8C71585, // activeCardBorder
-                0xFFC71585, // activeAccentBar
+                0xFFEEF2FF, // activeCardBg (soft indigo tint)
+                0xB84F46E5, // activeCardBorder
+                0xFF4F46E5, // activeAccentBar
                 0xFF14141F, // titleColor
                 0xFF5A576B, // previewColor
                 0xFF6E6A80, // timeColor
@@ -150,7 +151,7 @@ final class ChatListFormat {
                 0x1A000000, // badgeBorder
                 0xFF3E3856, // badgeText
                 0xFF5A576B, // actionTint
-                0x1FC71585  // rippleColor
+                0x1F4F46E5  // rippleColor
         );
 
         /** App is currently always dark; kept as a single switch for future light-theme support. */
@@ -303,7 +304,7 @@ final class ChatListFormat {
     }
 
     /**
-     * Groups newest-first chat summaries under date section headers (Today, Yesterday,
+     * Groups newest-first chat summaries under section headers (Pinned, Today, Yesterday,
      * Earlier this week, Older), emitting only non-empty sections.
      */
     static List<Row> buildRows(List<ChatStore.Summary> chats, long nowMs, ZoneId zone) {
@@ -312,7 +313,7 @@ final class ChatListFormat {
         DateGroup current = null;
         for (ChatStore.Summary c : chats) {
             if (c == null) continue;
-            DateGroup g = dateGroup(c.updated, nowMs, zone);
+            DateGroup g = c.pinned ? DateGroup.PINNED : dateGroup(c.updated, nowMs, zone);
             if (g != current) {
                 rows.add(Row.header(g));
                 current = g;
@@ -320,6 +321,21 @@ final class ChatListFormat {
             rows.add(Row.chat(c));
         }
         return rows;
+    }
+
+    /** Instant case-insensitive local search across title and preview. */
+    static List<ChatStore.Summary> filter(List<ChatStore.Summary> chats, String query) {
+        if (chats == null || chats.isEmpty()) return new ArrayList<>();
+        String q = normalizeOneLine(query).toLowerCase(Locale.ROOT);
+        if (q.isEmpty()) return new ArrayList<>(chats);
+        List<ChatStore.Summary> out = new ArrayList<>();
+        for (ChatStore.Summary c : chats) {
+            if (c == null) continue;
+            String title = c.title != null ? c.title.toLowerCase(Locale.ROOT) : "";
+            String prev = c.preview != null ? c.preview.toLowerCase(Locale.ROOT) : "";
+            if (title.contains(q) || prev.contains(q)) out.add(c);
+        }
+        return out;
     }
 
     static String normalizeOneLine(String raw) {

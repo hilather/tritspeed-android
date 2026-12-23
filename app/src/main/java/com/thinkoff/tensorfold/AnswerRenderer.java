@@ -1,6 +1,6 @@
 package com.thinkoff.tensorfold;
 
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -62,15 +62,15 @@ final class AnswerRenderer {
         void openSource(WebSecurity.Source source);
     }
 
-    private static final int SURFACE_RAISED = 0xFF1E1E2B;
-    private static final int CODE_BG = 0xFF0C0C13;
-    private static final int TABLE_HEADER_BG = 0xFF222233;
-    private static final int TABLE_ALT_BG = 0xFF191926;
-    private static final int BORDER = 0x26FFFFFF;
-    private static final int HOTPINK = 0xFFFF69B4;
-    private static final int LAVENDER = 0xFFE6B8FF;
-    private static final int TEXT_SOFT = 0xFFD2D0DC;
-    private static final int TEXT_MUTED = 0xFF9894A8;
+    private static final int SURFACE_RAISED = 0xFF161926;
+    private static final int CODE_BG = 0xFF0A0C14;
+    private static final int TABLE_HEADER_BG = 0xFF171A29;
+    private static final int TABLE_ALT_BG = 0xFF101320;
+    private static final int BORDER = PhosphorTheme.BORDER_HAIRLINE;
+    private static final int HOTPINK = PhosphorTheme.INDIGO_SOFT;
+    private static final int LAVENDER = PhosphorTheme.INDIGO_TINT;
+    private static final int TEXT_SOFT = PhosphorTheme.TEXT_BODY;
+    private static final int TEXT_MUTED = PhosphorTheme.TEXT_SECONDARY;
 
     /** WebView budget: caps both per-bubble and total live WebViews across the whole chat (math + SVG). */
     private static final int MAX_WEBVIEWS_PER_BUBBLE = 16;
@@ -618,16 +618,17 @@ final class AnswerRenderer {
             s.setDisplayZoomControls(false);
             s.setSupportZoom(true);
             wv.loadDataWithBaseURL("https://svg.local/", buildSvgHtml(cleanSvg, true), "text/html", "UTF-8", null);
-            wv.setLayoutParams(new ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
-            AlertDialog dlg = new AlertDialog.Builder(ctx, android.R.style.Theme_Material_Dialog_Alert)
-                    .setTitle("Diagram")
-                    .setView(wv)
-                    .setNeutralButton("Copy SVG", (d, w) -> copyToClipboard("SVG", rawSvg, "SVG copied"))
-                    .setPositiveButton("Close", null)
-                    .create();
+            wv.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(400)));
+            Dialog dlg = PhosphorTheme.showMessageSheet(
+                    ctx,
+                    "Diagram",
+                    null,
+                    wv,
+                    true,
+                    PhosphorTheme.SheetAction.ghost("Copy SVG", () -> copyToClipboard("SVG", rawSvg, "SVG copied")),
+                    PhosphorTheme.SheetAction.primary("Close", null));
             dlg.setOnDismissListener(d -> destroyWebViewsIn(wv));
-            dlg.show();
         } catch (Throwable e) {
             Toast.makeText(ctx, "Could not open diagram viewer", Toast.LENGTH_SHORT).show();
         }
@@ -775,9 +776,9 @@ final class AnswerRenderer {
                 + "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline' https://katex.local; font-src https://katex.local; script-src 'unsafe-inline' https://katex.local;\">"
                 + "<link rel='stylesheet' href='https://katex.local/katex.min.css'>"
                 + "<script src='https://katex.local/katex.min.js'></script>"
-                + "<style>html,body{margin:0;padding:2px 0;background:transparent;color:#D2D0DC;font-family:sans-serif;font-size:15.5px;line-height:1.45;}"
-                + "code{font-family:monospace;background:rgba(255,255,255,0.14);color:#FFB3E6;padding:1px 4px;border-radius:4px;}"
-                + "b{color:#FFFFFF;}a{color:#FF69B4;text-decoration:underline;}</style></head><body><div>" + body + "</div>"
+                + "<style>html,body{margin:0;padding:2px 0;background:transparent;color:#F0F2FF;font-family:sans-serif;font-size:15.5px;line-height:1.45;}"
+                + "code{font-family:monospace;background:rgba(99,102,241,0.18);color:#C7D2FE;padding:1px 4px;border-radius:4px;}"
+                + "b{color:#FFFFFF;}a{color:#818CF8;text-decoration:underline;}</style></head><body><div>" + body + "</div>"
                 + "<script>try{if(window.katex){document.querySelectorAll('.k-tex').forEach(function(el){"
                 + "katex.render(el.textContent,el,{displayMode:false,throwOnError:false,strict:false,trust:false,maxSize:10});});}}catch(e){}</script>"
                 + "</body></html>";
@@ -850,8 +851,8 @@ final class AnswerRenderer {
                     break;
                 case CODE_INLINE:
                     sb.setSpan(new TypefaceSpan("monospace"), run.start, run.end, flags);
-                    sb.setSpan(new BackgroundColorSpan(0x26FFFFFF), run.start, run.end, flags);
-                    sb.setSpan(new ForegroundColorSpan(0xFFFFB3E6), run.start, run.end, flags);
+                    sb.setSpan(new BackgroundColorSpan(0x286366F1), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(PhosphorTheme.INDIGO_TINT), run.start, run.end, flags);
                     break;
                 case MATH_INLINE:
                     sb.setSpan(new TypefaceSpan("monospace"), run.start, run.end, flags);
@@ -911,25 +912,25 @@ final class AnswerRenderer {
             switch (run.kind) {
                 case COMMENT:
                     sb.setSpan(new StyleSpan(Typeface.ITALIC), run.start, run.end, flags);
-                    sb.setSpan(new ForegroundColorSpan(0xFF8C8C8C), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFF7E85A3), run.start, run.end, flags);
                     break;
                 case KEYWORD:
-                    sb.setSpan(new ForegroundColorSpan(0xFFE040FB), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFFA5B4FC), run.start, run.end, flags);
                     break;
                 case STRING:
-                    sb.setSpan(new ForegroundColorSpan(0xFFB2FF59), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFF34D399), run.start, run.end, flags);
                     break;
                 case NUMBER:
-                    sb.setSpan(new ForegroundColorSpan(0xFFFF9800), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFFFBBF24), run.start, run.end, flags);
                     break;
                 case TAG:
-                    sb.setSpan(new ForegroundColorSpan(0xFFFF4F9A), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFF818CF8), run.start, run.end, flags);
                     break;
                 case ATTRIBUTE:
-                    sb.setSpan(new ForegroundColorSpan(0xFFFFD740), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFFC7D2FE), run.start, run.end, flags);
                     break;
                 case FUNCTION:
-                    sb.setSpan(new ForegroundColorSpan(0xFFFF80AB), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFF67E8F9), run.start, run.end, flags);
                     break;
                 default:
                     break;
@@ -939,10 +940,7 @@ final class AnswerRenderer {
     }
 
     private void showCopyAction(String title, String actionLabel, Runnable action) {
-        new AlertDialog.Builder(ctx, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle(title)
-                .setItems(new String[]{actionLabel}, (d, which) -> action.run())
-                .show();
+        PhosphorTheme.showOptionSheet(ctx, title, new String[]{actionLabel}, null, -1, which -> action.run());
     }
 
     private void copyToClipboard(String label, String text, String toast) {

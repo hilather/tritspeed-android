@@ -1,9 +1,9 @@
 package com.thinkoff.tensorfold;
 
-import android.app.AlertDialog;
+import android.app.ActivityManager;
+import android.app.Dialog;
 import android.content.Context;
 import android.content.res.ColorStateList;
-import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Handler;
@@ -12,8 +12,10 @@ import android.os.StatFs;
 import android.text.InputType;
 import android.view.Gravity;
 import android.view.View;
-import android.widget.CheckBox;
+import android.view.ViewGroup;
 import android.widget.EditText;
+import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.ScrollView;
@@ -21,15 +23,17 @@ import android.widget.TextView;
 import android.widget.Toast;
 
 import java.io.File;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.ExecutorService;
 
 /**
- * Settings > Models manager dialog and chat-header quick model switcher.
- * Renders one card per visible model from {@link ModelCatalog}, supports LAN HTTP and HTTPS
- * manifest/base URLs (no default host baked in), local folder import + adb push rescan,
- * resumable foreground downloads with pause/cancel, per-model delete, and model switching.
+ * Full-screen true-black Phosphor OLED Model Manager and smoked-glass quick model switcher.
+ * Renders one card per visible model from {@link ModelCatalog}, shows live storage headroom
+ * and RAM headroom bar with Free RAM, supports LAN HTTP and HTTPS manifest/base URLs
+ * (no default host baked in), local folder import + adb push rescan, resumable foreground
+ * downloads with pause/cancel, per-model delete, verify, and model switching.
  */
 final class ModelManagerDialog {
     interface Host {
@@ -44,26 +48,13 @@ final class ModelManagerDialog {
         void onImportFolder(ModelCatalog.ModelEntry target);
         void onVerifyModel(ModelCatalog.ModelEntry target);
         void onCatalogChanged();
+        default int activeWindow() { return 4096; }
+        default void onFreeRam() {}
     }
-
-    private static final int POPUP_BG = 0xFF101018;
-    private static final int CARD_BG = 0xFF1B1B28;
-    private static final int ACTIVE_BG = 0xFF281930;
-    private static final int BORDER = 0x24FFFFFF;
-    private static final int ACTIVE_BORDER = 0xA6FF69B4;
-    private static final int HOTPINK = 0xFFFF69B4;
-    private static final int LAVENDER = 0xFFE6B8FF;
-    private static final int TEXT_MAIN = 0xFFF5F4FA;
-    private static final int TEXT_SOFT = 0xFFD2D0DC;
-    private static final int TEXT_MUTED = 0xFF9894A8;
-    private static final int TEXT_DIM = 0xFF6B6680;
-    private static final int BADGE_BG = 0xFF252538;
-    private static final int DOT_READY = 0xFF4CD985;
-    private static final int DOT_ERROR = 0xFFFF5252;
 
     private ModelManagerDialog() {}
 
-    /** Compact quick-switcher opened from the chat header model title. */
+    /** Compact Phosphor OLED smoked-glass quick-switcher opened from the chat header model pill. */
     static void showQuickSwitcher(Context ctx, Host host) {
         if (host.isBusy()) {
             Toast.makeText(ctx, "Wait for the current reply to finish before switching models.", Toast.LENGTH_SHORT).show();
@@ -74,141 +65,353 @@ final class ModelManagerDialog {
         ModelCatalog.ModelEntry active = ModelCatalog.activeModel(ctx, caps);
         File ext = ctx.getExternalFilesDir(null);
 
-        final List<ModelCatalog.ModelEntry> installed = new java.util.ArrayList<>();
+        final List<ModelCatalog.ModelEntry> installed = new ArrayList<>();
         for (ModelCatalog.ModelEntry e : visible) {
             if (ModelCatalog.isInstalled(ext, e)) installed.add(e);
         }
 
-        String[] rows = new String[installed.size() + 1];
+        if (installed.isEmpty()) {
+            show(ctx, host);
+            return;
+        }
+
+        String[] labels = new String[installed.size()];
+        String[] subs = new String[installed.size()];
+        int selectedIdx = -1;
         for (int i = 0; i < installed.size(); i++) {
             ModelCatalog.ModelEntry e = installed.get(i);
             boolean cur = active != null && e.id.equals(active.id);
-            rows[i] = (cur ? "● " : "   ") + e.name + " (" + e.packKind.label + ")";
+            if (cur) selectedIdx = i;
+            labels[i] = e.name;
+            String cacheNote = e.recommendedCacheMb > 0
+                    ? ("cache " + e.recommendedCacheMb + " MB")
+                    : "auto cache";
+            long diskBytes = ModelCatalog.installedSizeBytes(ModelCatalog.modelDir(ext, e));
+            String sz = diskBytes > 0 ? ModelDownloader.formatBytes(diskBytes) : e.packKind.label;
+            subs[i] = e.packKind.label + " · " + sz + " · " + cacheNote;
         }
-        rows[installed.size()] = "Manage models (download, import, settings)…";
 
-        new AlertDialog.Builder(ctx, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Switch model")
-                .setItems(rows, (d, which) -> {
-                    if (which < installed.size()) {
+        PhosphorTheme.showOptionSheet(
+                ctx,
+                "Switch model",
+                "Installed on this phone",
+                labels,
+                subs,
+                selectedIdx,
+                which -> {
+                    if (which >= 0 && which < installed.size()) {
                         ModelCatalog.ModelEntry picked = installed.get(which);
                         if (active == null || !picked.id.equals(active.id)) {
                             host.onSwitchModel(picked);
                         }
-                    } else {
-                        show(ctx, host);
                     }
-                })
-                .setNegativeButton("Close", null)
-                .show();
+                },
+                PhosphorTheme.SheetAction.ghost("Manage models (download, import, source)…", () -> show(ctx, host))
+        );
     }
 
-    /** Full Settings > Models manager dialog with manifest/base URLs, local import, and per-model cards. */
+    /** Full-screen true-black Phosphor OLED Model Manager. */
     static void show(Context ctx, Host host) {
-        final float density = ctx.getResources().getDisplayMetrics().density;
         final Handler ui = new Handler(Looper.getMainLooper());
         final boolean[] dismissed = {false};
+        final Dialog[] dialogRef = new Dialog[1];
+
+        LinearLayout screen = new LinearLayout(ctx);
+        screen.setOrientation(LinearLayout.VERTICAL);
+        screen.setBackgroundColor(PhosphorTheme.BG_CANVAS);
+
+        File extInit = ctx.getExternalFilesDir(null);
+        TextView diskFreePill = PhosphorTheme.pillEmerald(ctx, formatFreeDisk(extInit));
+        screen.addView(PhosphorTheme.buildScreenTopBar(ctx, "Models", () -> {
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+        }, diskFreePill));
+        screen.addView(PhosphorTheme.divider(ctx));
 
         ScrollView scroller = new ScrollView(ctx);
-        scroller.setBackgroundColor(POPUP_BG);
-        LinearLayout root = new LinearLayout(ctx);
-        root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(density, 14), dp(density, 12), dp(density, 14), dp(density, 14));
-        scroller.addView(root, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        scroller.setVerticalScrollBarEnabled(false);
+        scroller.setBackgroundColor(PhosphorTheme.BG_CANVAS);
 
-        // --- Source & URLs section (no default host baked in) ---
+        LinearLayout body = new LinearLayout(ctx);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(PhosphorTheme.dp(ctx, 16), PhosphorTheme.dp(ctx, 14),
+                PhosphorTheme.dp(ctx, 16), PhosphorTheme.dp(ctx, 22));
+        scroller.addView(body, new FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        screen.addView(scroller, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
+
+        // --- 1. Live RAM Headroom Card ---
+        LinearLayout ramCard = new LinearLayout(ctx);
+        ramCard.setOrientation(LinearLayout.VERTICAL);
+        ramCard.setBackground(PhosphorTheme.glassCard(ctx, 18));
+        ramCard.setPadding(PhosphorTheme.dp(ctx, 14), PhosphorTheme.dp(ctx, 12),
+                PhosphorTheme.dp(ctx, 14), PhosphorTheme.dp(ctx, 12));
+
+        LinearLayout ramTop = new LinearLayout(ctx);
+        ramTop.setOrientation(LinearLayout.HORIZONTAL);
+        ramTop.setGravity(Gravity.CENTER_VERTICAL);
+
+        LinearLayout ramInfo = new LinearLayout(ctx);
+        ramInfo.setOrientation(LinearLayout.VERTICAL);
+
+        TextView ramTitle = new TextView(ctx);
+        ramTitle.setTextSize(13f);
+        ramTitle.setTypeface(null, Typeface.BOLD);
+        ramTitle.setTextColor(PhosphorTheme.AMBER);
+        ramInfo.addView(ramTitle);
+
+        TextView ramSub = new TextView(ctx);
+        ramSub.setTextSize(11f);
+        ramSub.setTextColor(PhosphorTheme.TEXT_MUTED);
+        LinearLayout.LayoutParams rslp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rslp.topMargin = PhosphorTheme.dp(ctx, 2);
+        ramInfo.addView(ramSub, rslp);
+        ramTop.addView(ramInfo, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView freeRamBtn = new TextView(ctx);
+        freeRamBtn.setText("Free RAM");
+        freeRamBtn.setTextSize(11.5f);
+        freeRamBtn.setTypeface(null, Typeface.BOLD);
+        freeRamBtn.setTextColor(PhosphorTheme.INDIGO_TINT);
+        freeRamBtn.setPadding(PhosphorTheme.dp(ctx, 11), PhosphorTheme.dp(ctx, 6),
+                PhosphorTheme.dp(ctx, 11), PhosphorTheme.dp(ctx, 6));
+        freeRamBtn.setBackground(PhosphorTheme.rounded(ctx, 0x246366F1, 99, PhosphorTheme.INDIGO_BORDER, 1));
+        LinearLayout.LayoutParams frLp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        frLp.setMarginStart(PhosphorTheme.dp(ctx, 8));
+        ramTop.addView(freeRamBtn, frLp);
+        ramCard.addView(ramTop);
+
+        FrameLayout ramTrack = new FrameLayout(ctx);
+        ramTrack.setBackground(PhosphorTheme.rounded(ctx, 0x14FFFFFF, 99, 0, 0));
+        View ramFill = new View(ctx);
+        GradientDrawable barGrad = new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT,
+                new int[]{PhosphorTheme.EMERALD, PhosphorTheme.AMBER});
+        barGrad.setCornerRadius(PhosphorTheme.dp(ctx, 99));
+        ramFill.setBackground(barGrad);
+        ramTrack.addView(ramFill, new FrameLayout.LayoutParams(0, ViewGroup.LayoutParams.MATCH_PARENT));
+        LinearLayout.LayoutParams rtlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, PhosphorTheme.dp(ctx, 5));
+        rtlp.topMargin = PhosphorTheme.dp(ctx, 9);
+        ramCard.addView(ramTrack, rtlp);
+
+        LinearLayout.LayoutParams rclp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        rclp.bottomMargin = PhosphorTheme.dp(ctx, 14);
+        body.addView(ramCard, rclp);
+
+        Runnable refreshRam = () -> {
+            if (dismissed[0]) return;
+            File ext = ctx.getExternalFilesDir(null);
+            diskFreePill.setText(formatFreeDisk(ext));
+            ActivityManager am = (ActivityManager) ctx.getSystemService(Context.ACTIVITY_SERVICE);
+            if (am == null) return;
+            ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
+            am.getMemoryInfo(mi);
+            double availGb = mi.availMem / (1024.0 * 1024.0 * 1024.0);
+            double totalGb = Math.max(1.0, mi.totalMem / (1024.0 * 1024.0 * 1024.0));
+            EngineCaps curCaps = host.caps();
+            double idealGb = EngineSetup.memWantMb(host.activeWindow(),
+                    curCaps != null ? curCaps.kvBytesPerToken : 0) / 1024.0;
+            boolean plenty = availGb >= idealGb;
+            ramTitle.setTextColor(plenty ? PhosphorTheme.EMERALD
+                    : (availGb >= 4.0 ? PhosphorTheme.AMBER : PhosphorTheme.DANGER_TEXT));
+            ramTitle.setText(String.format(Locale.US, "RAM %.1f / %.1f GB free", availGb, totalGb));
+            ramSub.setText(String.format(Locale.US, "Window %,d · %.1f GB ideal for full cache",
+                    host.activeWindow(), idealGb));
+            final float frac = (float) Math.max(0.06, Math.min(1.0, availGb / totalGb));
+            ramTrack.post(() -> {
+                int w = ramTrack.getWidth();
+                if (w > 0) {
+                    ViewGroup.LayoutParams lp = ramFill.getLayoutParams();
+                    lp.width = Math.round(w * frac);
+                    ramFill.setLayoutParams(lp);
+                }
+            });
+        };
+
+        freeRamBtn.setOnClickListener(v -> {
+            host.onFreeRam();
+            ui.postDelayed(refreshRam, 600);
+        });
+
+        // --- 2. Installed & Available Model Cards ---
+        TextView modelsKicker = PhosphorTheme.sectionKicker(ctx, "Installed & Available");
+        LinearLayout.LayoutParams mklp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mklp.bottomMargin = PhosphorTheme.dp(ctx, 8);
+        body.addView(modelsKicker, mklp);
+
+        LinearLayout cardsBox = new LinearLayout(ctx);
+        cardsBox.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams cblp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        cblp.bottomMargin = PhosphorTheme.dp(ctx, 14);
+        body.addView(cardsBox, cblp);
+
+        // --- 3. Inline Model Source Card (LAN HTTP or Hugging Face HTTPS) ---
+        TextView srcKicker = PhosphorTheme.sectionKicker(ctx, "Model Source (LAN or Hugging Face)");
+        LinearLayout.LayoutParams sklp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        sklp.bottomMargin = PhosphorTheme.dp(ctx, 8);
+        body.addView(srcKicker, sklp);
+
         LinearLayout srcCard = new LinearLayout(ctx);
         srcCard.setOrientation(LinearLayout.VERTICAL);
-        srcCard.setBackground(rounded(CARD_BG, BORDER, dp(density, 14), dp(density, 1)));
-        srcCard.setPadding(dp(density, 12), dp(density, 10), dp(density, 12), dp(density, 10));
-
-        TextView srcTitle = new TextView(ctx);
-        srcTitle.setText("Model source (LAN HTTP or HTTPS)");
-        srcTitle.setTextSize(14f);
-        srcTitle.setTypeface(null, Typeface.BOLD);
-        srcTitle.setTextColor(TEXT_MAIN);
-        srcCard.addView(srcTitle);
+        srcCard.setBackground(PhosphorTheme.glassCard(ctx, 18));
+        srcCard.setPadding(PhosphorTheme.dp(ctx, 14), PhosphorTheme.dp(ctx, 13),
+                PhosphorTheme.dp(ctx, 14), PhosphorTheme.dp(ctx, 13));
 
         TextView srcHint = new TextView(ctx);
-        srcHint.setText("No default download host is baked in. Point at a JSON manifest on your local Wi-Fi (http://192.168.x.x:8000/models.json) or an https:// host, or import a local folder below.");
+        srcHint.setText("No default download host is baked in. Point at a LAN models.json (http://192.168.x.x:8000/models.json) or an https:// host, or import a local folder.");
         srcHint.setTextSize(11.5f);
-        srcHint.setTextColor(TEXT_MUTED);
-        srcHint.setPadding(0, dp(density, 3), 0, dp(density, 8));
+        srcHint.setTextColor(PhosphorTheme.TEXT_MUTED);
+        srcHint.setLineSpacing(PhosphorTheme.dp(ctx, 2), 1f);
+        srcHint.setPadding(0, 0, 0, PhosphorTheme.dp(ctx, 10));
         srcCard.addView(srcHint);
 
-        TextView mfLbl = label(ctx, "Manifest URL", TEXT_SOFT, 12f);
-        srcCard.addView(mfLbl);
-        EditText mfEdit = urlField(ctx, "http://192.168.1.50:8000/models.json", ModelCatalog.manifestUrl(ctx), density);
-        srcCard.addView(mfEdit);
+        srcCard.addView(fieldLabel(ctx, "Manifest URL"));
+        EditText mfEdit = urlField(ctx, "http://192.168.1.50:8000/models.json", ModelCatalog.manifestUrl(ctx));
+        LinearLayout.LayoutParams mflp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        mflp.topMargin = PhosphorTheme.dp(ctx, 4);
+        mflp.bottomMargin = PhosphorTheme.dp(ctx, 10);
+        srcCard.addView(mfEdit, mflp);
 
-        TextView baseLbl = label(ctx, "File base URL (optional; defaults to Manifest URL folder; supports Hugging Face resolve layout)", TEXT_SOFT, 12f);
-        baseLbl.setPadding(0, dp(density, 8), 0, dp(density, 2));
-        srcCard.addView(baseLbl);
-        EditText baseEdit = urlField(ctx, "Blank = manifest folder, or https://huggingface.co", ModelCatalog.fileBaseUrl(ctx), density);
-        srcCard.addView(baseEdit);
+        srcCard.addView(fieldLabel(ctx, "File base URL (optional; blank = manifest folder, or https://huggingface.co)"));
+        EditText baseEdit = urlField(ctx, "Blank = manifest folder, or https://huggingface.co", ModelCatalog.fileBaseUrl(ctx));
+        LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        blp.topMargin = PhosphorTheme.dp(ctx, 4);
+        blp.bottomMargin = PhosphorTheme.dp(ctx, 12);
+        srcCard.addView(baseEdit, blp);
 
-        CheckBox wifiOnlyBox = new CheckBox(ctx);
-        wifiOnlyBox.setText("Wi-Fi only (default on)");
-        wifiOnlyBox.setTextSize(12.5f);
-        wifiOnlyBox.setTextColor(TEXT_SOFT);
-        wifiOnlyBox.setButtonTintList(ColorStateList.valueOf(HOTPINK));
-        wifiOnlyBox.setChecked(!ModelDownloader.mobileDataAllowed(ctx));
-        wifiOnlyBox.setOnCheckedChangeListener((cb, wifiOnly) -> ModelDownloader.setMobileDataAllowed(ctx, !wifiOnly));
-        LinearLayout.LayoutParams wLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        wLp.topMargin = dp(density, 6);
-        srcCard.addView(wifiOnlyBox, wLp);
+        // Wi-Fi only switch row
+        LinearLayout wifiRow = new LinearLayout(ctx);
+        wifiRow.setOrientation(LinearLayout.HORIZONTAL);
+        wifiRow.setGravity(Gravity.CENTER_VERTICAL);
+        LinearLayout wifiText = new LinearLayout(ctx);
+        wifiText.setOrientation(LinearLayout.VERTICAL);
+        TextView wifiTitle = new TextView(ctx);
+        wifiTitle.setText("Wi-Fi only downloads");
+        wifiTitle.setTextSize(13f);
+        wifiTitle.setTypeface(null, Typeface.BOLD);
+        wifiTitle.setTextColor(PhosphorTheme.TEXT_BODY);
+        wifiText.addView(wifiTitle);
+        TextView wifiSub = new TextView(ctx);
+        wifiSub.setText("Pause large model downloads on cellular data");
+        wifiSub.setTextSize(11f);
+        wifiSub.setTextColor(PhosphorTheme.TEXT_MUTED);
+        wifiText.addView(wifiSub);
+        wifiRow.addView(wifiText, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
+        PhosphorTheme.PhosphorSwitch wifiSw = new PhosphorTheme.PhosphorSwitch(
+                ctx, !ModelDownloader.mobileDataAllowed(ctx), true);
+        wifiSw.setOnToggleListener(wifiOnly -> ModelDownloader.setMobileDataAllowed(ctx, !wifiOnly));
+        wifiRow.addView(wifiSw);
+        LinearLayout.LayoutParams wrlp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        wrlp.bottomMargin = PhosphorTheme.dp(ctx, 12);
+        srcCard.addView(wifiRow, wrlp);
+
+        // Fetch manifest + Rescan disk buttons
         LinearLayout srcBtnRow = new LinearLayout(ctx);
         srcBtnRow.setOrientation(LinearLayout.HORIZONTAL);
         srcBtnRow.setGravity(Gravity.CENTER_VERTICAL);
-        LinearLayout.LayoutParams sbrLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        sbrLp.topMargin = dp(density, 8);
 
-        TextView fetchBtn = chipButton(ctx, "Save & fetch manifest", HOTPINK, 0xFF2D142C, density);
-        srcBtnRow.addView(fetchBtn);
+        TextView fetchBtn = PhosphorTheme.primaryButton(ctx, "Fetch manifest");
+        fetchBtn.setTextSize(12f);
+        fetchBtn.setPadding(PhosphorTheme.dp(ctx, 14), PhosphorTheme.dp(ctx, 9),
+                PhosphorTheme.dp(ctx, 14), PhosphorTheme.dp(ctx, 9));
+        srcBtnRow.addView(fetchBtn, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.2f));
 
-        TextView rescanBtn = chipButton(ctx, "Rescan disk", LAVENDER, BADGE_BG, density);
-        LinearLayout.LayoutParams rsLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rsLp.setMarginStart(dp(density, 8));
+        TextView rescanBtn = PhosphorTheme.ghostButton(ctx, "Rescan disk");
+        rescanBtn.setTextSize(12f);
+        rescanBtn.setPadding(PhosphorTheme.dp(ctx, 12), PhosphorTheme.dp(ctx, 9),
+                PhosphorTheme.dp(ctx, 12), PhosphorTheme.dp(ctx, 9));
+        LinearLayout.LayoutParams rsLp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        rsLp.setMarginStart(PhosphorTheme.dp(ctx, 8));
         srcBtnRow.addView(rescanBtn, rsLp);
-        srcCard.addView(srcBtnRow, sbrLp);
+        srcCard.addView(srcBtnRow);
 
         TextView srcStatus = new TextView(ctx);
-        srcStatus.setTextSize(11.5f);
-        srcStatus.setTextColor(TEXT_MUTED);
-        srcStatus.setPadding(0, dp(density, 6), 0, 0);
-        File extDir = ctx.getExternalFilesDir(null);
-        srcStatus.setText("Free storage: " + ModelDownloader.formatBytes(availableStorageBytes(extDir)));
+        srcStatus.setTextSize(11f);
+        srcStatus.setTypeface(Typeface.MONOSPACE);
+        srcStatus.setTextColor(PhosphorTheme.TEXT_DIM);
+        srcStatus.setPadding(0, PhosphorTheme.dp(ctx, 9), 0, 0);
         srcCard.addView(srcStatus);
 
-        LinearLayout.LayoutParams scLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        scLp.bottomMargin = dp(density, 12);
-        root.addView(srcCard, scLp);
+        body.addView(srcCard);
 
-        // --- Dynamic model cards container ---
-        LinearLayout cardsBox = new LinearLayout(ctx);
-        cardsBox.setOrientation(LinearLayout.VERTICAL);
-        root.addView(cardsBox, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        final AlertDialog[] dialogRef = new AlertDialog[1];
         final Runnable[] rebuildCardsRef = new Runnable[1];
+        final ProgressBar[] activeProgBar = {null};
+        final TextView[] activeProgText = {null};
+        final ModelDownloader.Listener liveListener = new ModelDownloader.Listener() {
+            @Override
+            public void onProgress(long d, long tot, int idx, int cnt, String file, double mbps, String phase) {
+                ui.post(() -> {
+                    if (dismissed[0]) return;
+                    if (activeProgBar[0] != null) {
+                        activeProgBar[0].setVisibility(View.VISIBLE);
+                        int p = tot > 0 ? (int) ((d * 1000L) / tot) : 0;
+                        activeProgBar[0].setProgress(p);
+                    }
+                    if (activeProgText[0] != null) {
+                        activeProgText[0].setVisibility(View.VISIBLE);
+                        activeProgText[0].setTextColor(PhosphorTheme.INDIGO_LIGHT);
+                        double pct = tot > 0 ? (100.0 * d / tot) : 0.0;
+                        String spd = mbps > 0.05 ? String.format(Locale.US, " · %.1f MB/s", mbps) : "";
+                        activeProgText[0].setText(String.format(Locale.US, "%s (%d/%d): %s · %.1f%%%s",
+                                phase, idx, cnt, file, pct, spd));
+                    }
+                });
+            }
+
+            @Override
+            public void onComplete() {
+                ui.post(() -> {
+                    host.onCatalogChanged();
+                    if (!dismissed[0]) rebuildCardsRef[0].run();
+                });
+            }
+
+            @Override
+            public void onPaused(long d, long tot) {
+                ui.post(() -> {
+                    if (!dismissed[0]) rebuildCardsRef[0].run();
+                });
+            }
+
+            @Override
+            public void onError(String message) {
+                ui.post(() -> {
+                    if (dismissed[0]) return;
+                    if (activeProgText[0] != null) {
+                        activeProgText[0].setVisibility(View.VISIBLE);
+                        activeProgText[0].setTextColor(PhosphorTheme.DANGER_TEXT);
+                        activeProgText[0].setText("Error: " + message);
+                    }
+                });
+            }
+        };
 
         rebuildCardsRef[0] = () -> {
             if (dismissed[0]) return;
+            refreshRam.run();
             cardsBox.removeAllViews();
+            activeProgBar[0] = null;
+            activeProgText[0] = null;
             EngineCaps caps = host.caps();
             List<ModelCatalog.ModelEntry> visible = ModelCatalog.visibleEntries(ctx, caps);
             ModelCatalog.ModelEntry active = ModelCatalog.activeModel(ctx, caps);
             File ext = ctx.getExternalFilesDir(null);
             long freeBytes = availableStorageBytes(ext);
-            srcStatus.setText("Free storage: " + ModelDownloader.formatBytes(freeBytes)
-                    + (ext != null ? "\nadb push root: " + ext.getAbsolutePath() : ""));
+            if (srcStatus.getText() == null || srcStatus.getText().length() == 0) {
+                srcStatus.setText("Storage: " + ModelDownloader.formatBytes(freeBytes) + " free"
+                        + (ext != null ? "\nadb push root: " + ext.getAbsolutePath() : ""));
+            }
 
             for (ModelCatalog.ModelEntry entry : visible) {
                 boolean installed = ModelCatalog.isInstalled(ext, entry);
@@ -219,13 +422,13 @@ final class ModelManagerDialog {
 
                 LinearLayout card = new LinearLayout(ctx);
                 card.setOrientation(LinearLayout.VERTICAL);
-                card.setBackground(rounded(
-                        isActive ? ACTIVE_BG : CARD_BG,
-                        isActive ? ACTIVE_BORDER : BORDER,
-                        dp(density, 14), dp(density, 1)));
-                card.setPadding(dp(density, 12), dp(density, 11), dp(density, 12), dp(density, 11));
+                card.setBackground(isActive
+                        ? PhosphorTheme.activeIndigoCard(ctx, 18)
+                        : PhosphorTheme.glassCard(ctx, 18));
+                card.setPadding(PhosphorTheme.dp(ctx, 14), PhosphorTheme.dp(ctx, 13),
+                        PhosphorTheme.dp(ctx, 14), PhosphorTheme.dp(ctx, 13));
 
-                // Title row + badges
+                // Title row + status pill
                 LinearLayout topRow = new LinearLayout(ctx);
                 topRow.setOrientation(LinearLayout.HORIZONTAL);
                 topRow.setGravity(Gravity.CENTER_VERTICAL);
@@ -234,15 +437,17 @@ final class ModelManagerDialog {
                 nameTv.setText(entry.name);
                 nameTv.setTextSize(15f);
                 nameTv.setTypeface(null, Typeface.BOLD);
-                nameTv.setTextColor(TEXT_MAIN);
-                topRow.addView(nameTv, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                nameTv.setTextColor(PhosphorTheme.TEXT_PRIMARY);
+                topRow.addView(nameTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
 
-                String statusLabel = isActive ? "Active"
-                        : isDownloadingThis ? "Downloading"
-                        : installed ? "Installed"
-                        : "Not installed";
-                int statusColor = isActive ? DOT_READY : (isDownloadingThis ? HOTPINK : (installed ? LAVENDER : TEXT_MUTED));
-                TextView statusPill = badge(ctx, statusLabel, statusColor, BADGE_BG, density);
+                TextView statusPill = isActive
+                        ? PhosphorTheme.pillEmerald(ctx, "Active")
+                        : isDownloadingThis
+                        ? PhosphorTheme.pillIndigo(ctx, "Downloading")
+                        : installed
+                        ? PhosphorTheme.pillIndigo(ctx, "Installed")
+                        : PhosphorTheme.pill(ctx, "Not installed", PhosphorTheme.TEXT_MUTED,
+                                PhosphorTheme.SURFACE_GHOST, PhosphorTheme.BORDER_HAIRLINE);
                 topRow.addView(statusPill);
                 card.addView(topRow);
 
@@ -251,18 +456,19 @@ final class ModelManagerDialog {
                     TextView descTv = new TextView(ctx);
                     descTv.setText(entry.description);
                     descTv.setTextSize(12.5f);
-                    descTv.setTextColor(TEXT_SOFT);
-                    descTv.setPadding(0, dp(density, 4), 0, dp(density, 4));
+                    descTv.setTextColor(PhosphorTheme.TEXT_SECONDARY);
+                    descTv.setLineSpacing(PhosphorTheme.dp(ctx, 2), 1f);
+                    descTv.setPadding(0, PhosphorTheme.dp(ctx, 5), 0, PhosphorTheme.dp(ctx, 5));
                     card.addView(descTv);
                 }
 
-                // Metadata details (pack kind, size, recommended cache MB, min free storage)
+                // Metadata details (pack kind, size, recommended cache MB, Heretic, min free, file count)
                 String sizePart = entry.totalBytes > 0L
                         ? ModelDownloader.formatBytes(entry.totalBytes)
                         : (diskBytes > 0L ? ModelDownloader.formatBytes(diskBytes) : "size from manifest");
                 String cachePart = entry.recommendedCacheMb > 0
                         ? ("cache " + entry.recommendedCacheMb + " MB")
-                        : "default auto cache";
+                        : "auto cache";
                 String hereticPart = entry.hereticEdit ? "Heretic on" : "Heretic off";
                 String freePart = entry.minFreeBytes > 0L
                         ? ("min free " + ModelDownloader.formatBytes(entry.minFreeBytes))
@@ -276,47 +482,61 @@ final class ModelManagerDialog {
                 }
                 TextView metaTv = new TextView(ctx);
                 metaTv.setText(metaLine.toString());
-                metaTv.setTextSize(11.5f);
-                metaTv.setTextColor(TEXT_MUTED);
+                metaTv.setTextSize(11f);
+                metaTv.setTypeface(Typeface.MONOSPACE);
+                metaTv.setTextColor(PhosphorTheme.TEXT_MUTED);
                 card.addView(metaTv);
 
                 if (dir != null) {
                     TextView pathTv = new TextView(ctx);
                     pathTv.setText("Folder: " + entry.folder + " (" + entry.packFile + ")");
                     pathTv.setTextSize(10.5f);
-                    pathTv.setTextColor(TEXT_DIM);
-                    pathTv.setPadding(0, dp(density, 2), 0, dp(density, 6));
+                    pathTv.setTypeface(Typeface.MONOSPACE);
+                    pathTv.setTextColor(PhosphorTheme.TEXT_DIM);
+                    pathTv.setPadding(0, PhosphorTheme.dp(ctx, 2), 0, PhosphorTheme.dp(ctx, 6));
                     card.addView(pathTv);
                 }
 
-                // Inline progress area for active download
+                // Inline download progress bar
                 ProgressBar progBar = new ProgressBar(ctx, null, android.R.attr.progressBarStyleHorizontal);
                 progBar.setMax(1000);
-                progBar.setProgressTintList(ColorStateList.valueOf(HOTPINK));
-                progBar.setProgressBackgroundTintList(ColorStateList.valueOf(BADGE_BG));
+                progBar.setProgressTintList(ColorStateList.valueOf(PhosphorTheme.INDIGO));
+                progBar.setProgressBackgroundTintList(ColorStateList.valueOf(0x18FFFFFF));
                 progBar.setVisibility(isDownloadingThis ? View.VISIBLE : View.GONE);
                 LinearLayout.LayoutParams pbLp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, dp(density, 7));
-                pbLp.bottomMargin = dp(density, 4);
+                        ViewGroup.LayoutParams.MATCH_PARENT, PhosphorTheme.dp(ctx, 6));
+                pbLp.bottomMargin = PhosphorTheme.dp(ctx, 4);
                 card.addView(progBar, pbLp);
 
                 TextView progText = new TextView(ctx);
                 progText.setTextSize(11f);
-                progText.setTextColor(TEXT_MUTED);
+                progText.setTypeface(Typeface.MONOSPACE);
+                progText.setTextColor(PhosphorTheme.INDIGO_LIGHT);
                 progText.setVisibility(isDownloadingThis ? View.VISIBLE : View.GONE);
-                if (isDownloadingThis) progText.setText("Downloading in background…");
+                if (isDownloadingThis) {
+                    progText.setText("Downloading in background…");
+                    activeProgBar[0] = progBar;
+                    activeProgText[0] = progText;
+                    DownloadService.ui = liveListener;
+                }
                 card.addView(progText);
 
-                // Action buttons row
+                // Horizontally scrollable pill action row so buttons never clip
+                HorizontalScrollView actScroll = new HorizontalScrollView(ctx);
+                actScroll.setHorizontalScrollBarEnabled(false);
                 LinearLayout actions = new LinearLayout(ctx);
                 actions.setOrientation(LinearLayout.HORIZONTAL);
                 actions.setGravity(Gravity.CENTER_VERTICAL);
+                actScroll.addView(actions);
                 LinearLayout.LayoutParams aLp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                aLp.topMargin = dp(density, 6);
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                aLp.topMargin = PhosphorTheme.dp(ctx, 8);
 
                 if (installed && !isActive) {
-                    TextView useBtn = chipButton(ctx, "Switch to model", Color.WHITE, 0xFFC71585, density);
+                    TextView useBtn = PhosphorTheme.primaryButton(ctx, "Switch");
+                    useBtn.setTextSize(11.5f);
+                    useBtn.setPadding(PhosphorTheme.dp(ctx, 14), PhosphorTheme.dp(ctx, 7),
+                            PhosphorTheme.dp(ctx, 14), PhosphorTheme.dp(ctx, 7));
                     useBtn.setOnClickListener(v -> {
                         if (host.isBusy()) {
                             Toast.makeText(ctx, "Wait for generation to finish first.", Toast.LENGTH_SHORT).show();
@@ -325,28 +545,36 @@ final class ModelManagerDialog {
                         host.onSwitchModel(entry);
                         if (dialogRef[0] != null) dialogRef[0].dismiss();
                     });
-                    addActionBtn(actions, useBtn, density);
+                    addActionBtn(ctx, actions, useBtn);
                 }
 
                 if (!installed) {
                     if (isDownloadingThis) {
-                        TextView pauseBtn = chipButton(ctx, "Pause", LAVENDER, BADGE_BG, density);
+                        TextView pauseBtn = PhosphorTheme.ghostButton(ctx, "Pause");
+                        pauseBtn.setTextSize(11.5f);
+                        pauseBtn.setPadding(PhosphorTheme.dp(ctx, 13), PhosphorTheme.dp(ctx, 7),
+                                PhosphorTheme.dp(ctx, 13), PhosphorTheme.dp(ctx, 7));
                         pauseBtn.setOnClickListener(v -> {
                             host.onPauseDownload();
                             progText.setText("Pausing…");
                         });
-                        addActionBtn(actions, pauseBtn, density);
+                        addActionBtn(ctx, actions, pauseBtn);
 
-                        TextView cancelBtn = chipButton(ctx, "Cancel", DOT_ERROR, BADGE_BG, density);
+                        TextView cancelBtn = PhosphorTheme.dangerButton(ctx, "Cancel");
+                        cancelBtn.setTextSize(11.5f);
+                        cancelBtn.setPadding(PhosphorTheme.dp(ctx, 13), PhosphorTheme.dp(ctx, 7),
+                                PhosphorTheme.dp(ctx, 13), PhosphorTheme.dp(ctx, 7));
                         cancelBtn.setOnClickListener(v -> {
                             host.onCancelDownload();
                             progText.setText("Cancelled");
                             ui.postDelayed(rebuildCardsRef[0], 300);
                         });
-                        addActionBtn(actions, cancelBtn, density);
+                        addActionBtn(ctx, actions, cancelBtn);
                     } else {
-                        String dlLabel = entry.hasDownloadFiles() ? "Download" : "Download";
-                        TextView dlBtn = chipButton(ctx, dlLabel, Color.WHITE, 0xFFC71585, density);
+                        TextView dlBtn = PhosphorTheme.primaryButton(ctx, "Download");
+                        dlBtn.setTextSize(11.5f);
+                        dlBtn.setPadding(PhosphorTheme.dp(ctx, 14), PhosphorTheme.dp(ctx, 7),
+                                PhosphorTheme.dp(ctx, 14), PhosphorTheme.dp(ctx, 7));
                         dlBtn.setOnClickListener(v -> {
                             if (!saveUrls(ctx, mfEdit, baseEdit, srcStatus)) return;
                             if (!entry.hasDownloadFiles()) {
@@ -365,56 +593,21 @@ final class ModelManagerDialog {
                             }
                             progBar.setVisibility(View.VISIBLE);
                             progText.setVisibility(View.VISIBLE);
-                            progText.setTextColor(TEXT_MUTED);
+                            progText.setTextColor(PhosphorTheme.INDIGO_LIGHT);
                             progText.setText("Starting download…");
-                            host.onStartDownload(entry, new ModelDownloader.Listener() {
-                                @Override
-                                public void onProgress(long d, long tot, int idx, int cnt, String file, double mbps, String phase) {
-                                    ui.post(() -> {
-                                        if (dismissed[0]) return;
-                                        progBar.setVisibility(View.VISIBLE);
-                                        progText.setVisibility(View.VISIBLE);
-                                        int p = tot > 0 ? (int) ((d * 1000L) / tot) : 0;
-                                        progBar.setProgress(p);
-                                        double pct = tot > 0 ? (100.0 * d / tot) : 0.0;
-                                        String spd = mbps > 0.05 ? String.format(Locale.US, " · %.1f MB/s", mbps) : "";
-                                        progText.setText(String.format(Locale.US, "%s (%d/%d): %s · %.1f%%%s",
-                                                phase, idx, cnt, file, pct, spd));
-                                    });
-                                }
-
-                                @Override
-                                public void onComplete() {
-                                    ui.post(() -> {
-                                        host.onCatalogChanged();
-                                        if (!dismissed[0]) rebuildCardsRef[0].run();
-                                    });
-                                }
-
-                                @Override
-                                public void onPaused(long d, long tot) {
-                                    ui.post(() -> {
-                                        if (!dismissed[0]) rebuildCardsRef[0].run();
-                                    });
-                                }
-
-                                @Override
-                                public void onError(String message) {
-                                    ui.post(() -> {
-                                        if (dismissed[0]) return;
-                                        progText.setVisibility(View.VISIBLE);
-                                        progText.setTextColor(DOT_ERROR);
-                                        progText.setText("Error: " + message);
-                                    });
-                                }
-                            });
+                            activeProgBar[0] = progBar;
+                            activeProgText[0] = progText;
+                            host.onStartDownload(entry, liveListener);
                             ui.postDelayed(rebuildCardsRef[0], 200);
                         });
-                        addActionBtn(actions, dlBtn, density);
+                        addActionBtn(ctx, actions, dlBtn);
                     }
                 }
 
-                TextView importBtn = chipButton(ctx, "Import folder", LAVENDER, BADGE_BG, density);
+                TextView importBtn = PhosphorTheme.ghostButton(ctx, "Import folder");
+                importBtn.setTextSize(11.5f);
+                importBtn.setPadding(PhosphorTheme.dp(ctx, 13), PhosphorTheme.dp(ctx, 7),
+                        PhosphorTheme.dp(ctx, 13), PhosphorTheme.dp(ctx, 7));
                 importBtn.setOnClickListener(v -> {
                     if (host.isBusy()) {
                         Toast.makeText(ctx, "Wait for generation to finish first.", Toast.LENGTH_SHORT).show();
@@ -423,43 +616,52 @@ final class ModelManagerDialog {
                     if (dialogRef[0] != null) dialogRef[0].dismiss();
                     host.onImportFolder(entry);
                 });
-                addActionBtn(actions, importBtn, density);
+                addActionBtn(ctx, actions, importBtn);
 
                 if (installed && entry.hasDownloadFiles()) {
-                    TextView verifyBtn = chipButton(ctx, "Verify", TEXT_SOFT, BADGE_BG, density);
+                    TextView verifyBtn = PhosphorTheme.ghostButton(ctx, "Verify");
+                    verifyBtn.setTextSize(11.5f);
+                    verifyBtn.setPadding(PhosphorTheme.dp(ctx, 13), PhosphorTheme.dp(ctx, 7),
+                            PhosphorTheme.dp(ctx, 13), PhosphorTheme.dp(ctx, 7));
                     verifyBtn.setOnClickListener(v -> {
                         if (dialogRef[0] != null) dialogRef[0].dismiss();
                         host.onVerifyModel(entry);
                     });
-                    addActionBtn(actions, verifyBtn, density);
+                    addActionBtn(ctx, actions, verifyBtn);
                 }
 
                 if (installed && !isDownloadingThis) {
-                    TextView delBtn = chipButton(ctx, "Delete", DOT_ERROR, BADGE_BG, density);
+                    TextView delBtn = PhosphorTheme.dangerButton(ctx, "Delete");
+                    delBtn.setTextSize(11.5f);
+                    delBtn.setPadding(PhosphorTheme.dp(ctx, 13), PhosphorTheme.dp(ctx, 7),
+                            PhosphorTheme.dp(ctx, 13), PhosphorTheme.dp(ctx, 7));
                     delBtn.setOnClickListener(v -> {
                         if (host.isBusy()) {
                             Toast.makeText(ctx, "Wait for generation to finish before deleting a model.", Toast.LENGTH_SHORT).show();
                             return;
                         }
-                        new AlertDialog.Builder(ctx, android.R.style.Theme_Material_Dialog_Alert)
-                                .setTitle("Delete " + entry.name + "?")
-                                .setMessage("Removes " + ModelDownloader.formatBytes(diskBytes)
-                                        + " of model files and any saved reading states for this model. Your chat text stays.")
-                                .setPositiveButton("Delete", (d2, w2) -> host.onDeleteModel(entry, () -> ui.post(() -> {
+                        PhosphorTheme.showMessageSheet(
+                                ctx,
+                                "Delete " + entry.name + "?",
+                                "Removes " + ModelDownloader.formatBytes(diskBytes)
+                                        + " of model files and any saved reading states for this model. Your chat text stays.",
+                                null,
+                                true,
+                                PhosphorTheme.SheetAction.ghost("Cancel", null),
+                                PhosphorTheme.SheetAction.danger("Delete", () -> host.onDeleteModel(entry, () -> ui.post(() -> {
                                     host.onCatalogChanged();
                                     if (!dismissed[0]) rebuildCardsRef[0].run();
                                 })))
-                                .setNegativeButton("Cancel", null)
-                                .show();
+                        );
                     });
-                    addActionBtn(actions, delBtn, density);
+                    addActionBtn(ctx, actions, delBtn);
                 }
 
-                card.addView(actions, aLp);
+                card.addView(actScroll, aLp);
 
                 LinearLayout.LayoutParams cLp = new LinearLayout.LayoutParams(
-                        LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-                cLp.bottomMargin = dp(density, 10);
+                        ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                cLp.bottomMargin = PhosphorTheme.dp(ctx, 10);
                 cardsBox.addView(card, cLp);
             }
         };
@@ -468,13 +670,13 @@ final class ModelManagerDialog {
             if (!saveUrls(ctx, mfEdit, baseEdit, srcStatus)) return;
             String mUrl = ModelCatalog.manifestUrl(ctx);
             if (mUrl.isEmpty()) {
-                srcStatus.setTextColor(LAVENDER);
+                srcStatus.setTextColor(PhosphorTheme.INDIGO_LIGHT);
                 srcStatus.setText("Saved URL settings. Enter a Manifest URL to fetch a catalog.");
                 host.onCatalogChanged();
                 rebuildCardsRef[0].run();
                 return;
             }
-            srcStatus.setTextColor(HOTPINK);
+            srcStatus.setTextColor(PhosphorTheme.INDIGO_SOFT);
             srcStatus.setText("Fetching manifest…");
             fetchBtn.setEnabled(false);
             host.ioExecutor().execute(() -> {
@@ -485,7 +687,7 @@ final class ModelManagerDialog {
                     ui.post(() -> {
                         fetchBtn.setEnabled(true);
                         if (dismissed[0]) return;
-                        srcStatus.setTextColor(DOT_READY);
+                        srcStatus.setTextColor(PhosphorTheme.EMERALD);
                         srcStatus.setText("Loaded manifest (" + parsed.size() + " models)");
                         host.onCatalogChanged();
                         rebuildCardsRef[0].run();
@@ -494,7 +696,7 @@ final class ModelManagerDialog {
                     ui.post(() -> {
                         fetchBtn.setEnabled(true);
                         if (dismissed[0]) return;
-                        srcStatus.setTextColor(DOT_ERROR);
+                        srcStatus.setTextColor(PhosphorTheme.DANGER_TEXT);
                         srcStatus.setText("Manifest fetch failed: " + e.getMessage());
                     });
                 }
@@ -510,13 +712,10 @@ final class ModelManagerDialog {
 
         rebuildCardsRef[0].run();
 
-        AlertDialog dialog = new AlertDialog.Builder(ctx, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Models")
-                .setView(scroller)
-                .setNegativeButton("Close", null)
-                .create();
+        Dialog dialog = PhosphorTheme.createFullScreenDialog(ctx, screen);
         dialog.setOnDismissListener(d -> {
             dismissed[0] = true;
+            if (DownloadService.ui == liveListener) DownloadService.ui = null;
             saveUrls(ctx, mfEdit, baseEdit, srcStatus);
         });
         dialogRef[0] = dialog;
@@ -529,20 +728,26 @@ final class ModelManagerDialog {
         String mfErr = ModelCatalog.validateModelUrl(mfRaw, false);
         if (mfErr != null) {
             mfEdit.setError(mfErr);
-            status.setTextColor(DOT_ERROR);
+            status.setTextColor(PhosphorTheme.DANGER_TEXT);
             status.setText(mfErr);
             return false;
         }
         String baseErr = ModelCatalog.validateModelUrl(baseRaw, true);
         if (baseErr != null) {
             baseEdit.setError(baseErr);
-            status.setTextColor(DOT_ERROR);
+            status.setTextColor(PhosphorTheme.DANGER_TEXT);
             status.setText(baseErr);
             return false;
         }
         ModelCatalog.setManifestUrl(ctx, mfRaw);
         ModelCatalog.setFileBaseUrl(ctx, baseRaw);
         return true;
+    }
+
+    private static String formatFreeDisk(File dir) {
+        long bytes = availableStorageBytes(dir);
+        if (bytes < 0) return "Storage";
+        return String.format(Locale.US, "%.1f GB free", bytes / (1024.0 * 1024.0 * 1024.0));
     }
 
     private static long availableStorageBytes(File dir) {
@@ -556,67 +761,36 @@ final class ModelManagerDialog {
         }
     }
 
-    private static void addActionBtn(LinearLayout row, View btn, float density) {
+    private static void addActionBtn(Context ctx, LinearLayout row, View btn) {
         LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        if (row.getChildCount() > 0) lp.setMarginStart(dp(density, 6));
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        if (row.getChildCount() > 0) lp.setMarginStart(PhosphorTheme.dp(ctx, 7));
         row.addView(btn, lp);
     }
 
-    private static TextView label(Context ctx, String text, int color, float sizeSp) {
+    private static TextView fieldLabel(Context ctx, String text) {
         TextView tv = new TextView(ctx);
         tv.setText(text);
-        tv.setTextColor(color);
-        tv.setTextSize(sizeSp);
+        tv.setTextColor(PhosphorTheme.TEXT_SECONDARY);
+        tv.setTextSize(11.5f);
+        tv.setTypeface(null, Typeface.BOLD);
         return tv;
     }
 
-    private static EditText urlField(Context ctx, String hint, String value, float density) {
+    private static EditText urlField(Context ctx, String hint, String value) {
         EditText et = new EditText(ctx);
         et.setHint(hint);
         et.setText(value);
-        et.setTextColor(TEXT_MAIN);
-        et.setHintTextColor(TEXT_DIM);
+        et.setTextColor(PhosphorTheme.TEXT_PRIMARY);
+        et.setHintTextColor(PhosphorTheme.TEXT_DIM);
         et.setTextSize(12.5f);
+        et.setTypeface(Typeface.MONOSPACE);
         et.setSingleLine(true);
         et.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        et.setMinHeight(dp(density, 44));
+        et.setPadding(PhosphorTheme.dp(ctx, 11), PhosphorTheme.dp(ctx, 9),
+                PhosphorTheme.dp(ctx, 11), PhosphorTheme.dp(ctx, 9));
+        et.setBackground(PhosphorTheme.rounded(ctx, PhosphorTheme.SURFACE_INPUT, 12,
+                PhosphorTheme.BORDER_HAIRLINE, 1));
         return et;
-    }
-
-    private static TextView badge(Context ctx, String text, int fg, int bg, float density) {
-        TextView tv = new TextView(ctx);
-        tv.setText(text);
-        tv.setTextSize(11f);
-        tv.setTypeface(null, Typeface.BOLD);
-        tv.setTextColor(fg);
-        tv.setPadding(dp(density, 8), dp(density, 3), dp(density, 8), dp(density, 3));
-        tv.setBackground(rounded(bg, BORDER, dp(density, 10), dp(density, 1)));
-        return tv;
-    }
-
-    private static TextView chipButton(Context ctx, String text, int fg, int bg, float density) {
-        TextView tv = new TextView(ctx);
-        tv.setText(text);
-        tv.setTextSize(12f);
-        tv.setTypeface(null, Typeface.BOLD);
-        tv.setTextColor(fg);
-        tv.setGravity(Gravity.CENTER);
-        tv.setMinHeight(dp(density, 40));
-        tv.setPadding(dp(density, 11), dp(density, 7), dp(density, 11), dp(density, 7));
-        tv.setBackground(rounded(bg, BORDER, dp(density, 10), dp(density, 1)));
-        return tv;
-    }
-
-    private static GradientDrawable rounded(int fill, int stroke, int radiusPx, int strokePx) {
-        GradientDrawable d = new GradientDrawable();
-        d.setColor(fill);
-        d.setCornerRadius(radiusPx);
-        if (strokePx > 0) d.setStroke(strokePx, stroke);
-        return d;
-    }
-
-    private static int dp(float density, int v) {
-        return Math.round(v * density);
     }
 }

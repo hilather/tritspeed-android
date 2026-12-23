@@ -32,6 +32,7 @@ public final class ChatListFormatTest {
         testSectionRowBuilding();
         testMarkersAndPalettes();
         testRenameAndSummaryPersistence();
+        testPinAndSearchFilter();
         System.out.println("ChatListFormatTest ok");
     }
 
@@ -246,6 +247,49 @@ public final class ChatListFormatTest {
             check("Draft my S26 launch checklist".equals(restored), "blank rename restored default: " + restored);
             check("Draft my S26 launch checklist".equals(ChatStore.list(dir).get(0).title),
                     "restored default title persisted");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void testPinAndSearchFilter() throws Exception {
+        File dir = Files.createTempDirectory("tf-chatlist-pin").toFile();
+        try {
+            String idOld = String.valueOf(System.currentTimeMillis() - 10000);
+            String idNew = String.valueOf(System.currentTimeMillis());
+            JSONArray bOld = new JSONArray()
+                    .put(new JSONObject().put("role", "user").put("text", "Vulkan shader notes"))
+                    .put(new JSONObject().put("role", "assistant").put("text", "Subgroup ballot optimization"));
+            JSONArray bNew = new JSONArray()
+                    .put(new JSONObject().put("role", "user").put("text", "Grocery list"))
+                    .put(new JSONObject().put("role", "assistant").put("text", "Apples and coffee"));
+            ChatStore.save(dir, idOld, new JSONArray(), bOld, false, null, "off");
+            Thread.sleep(10);
+            ChatStore.save(dir, idNew, new JSONArray(), bNew, false, null, "off");
+
+            // Pin the older chat -> it sorts first and survives subsequent save()
+            check(ChatStore.setPinned(dir, idOld, true), "setPinned true");
+            ChatStore.save(dir, idOld, new JSONArray(), bOld, false, null, "off");
+            List<ChatStore.Summary> list = ChatStore.list(dir);
+            check(list.size() == 2 && idOld.equals(list.get(0).id) && list.get(0).pinned,
+                    "pinned chat must sort first and preserve pin across save");
+
+            // Section rows emit Pinned header first
+            ZoneId zone = ZoneId.of("America/Toronto");
+            List<ChatListFormat.Row> rows = ChatListFormat.buildRows(list, System.currentTimeMillis(), zone);
+            check(rows.get(0).type == ChatListFormat.Row.TYPE_HEADER && "Pinned".equals(rows.get(0).headerLabel),
+                    "pinned header emitted first");
+
+            // Instant local search matches title or preview case-insensitively
+            List<ChatStore.Summary> hitPreview = ChatListFormat.filter(list, "BALLOT");
+            check(hitPreview.size() == 1 && idOld.equals(hitPreview.get(0).id), "search matches preview");
+            List<ChatStore.Summary> hitTitle = ChatListFormat.filter(list, "grocery");
+            check(hitTitle.size() == 1 && idNew.equals(hitTitle.get(0).id), "search matches title");
+            check(ChatListFormat.filter(list, "  ").size() == 2, "blank search returns all");
+
+            // Unpinning clears pinned flag
+            check(ChatStore.setPinned(dir, idOld, false), "setPinned false");
+            check(!ChatStore.list(dir).get(0).pinned && !ChatStore.list(dir).get(1).pinned, "unpin persisted");
         } finally {
             deleteRecursively(dir);
         }
