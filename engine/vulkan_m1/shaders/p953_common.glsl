@@ -21,8 +21,19 @@ uint p953_row_bytes(uint k) {
 
 float p953_dec5(uint w, int pos) {
     int v = bitfieldExtract(int(w), pos, 5);
-    float f = float(v);
-    return (abs(f) == 15.0) ? (f * (17.0 / 15.0)) : f;
+    return float((v == 15) ? 17 : ((v == -15) ? -17 : v));
+}
+
+vec4 p953_dec4(uint w, int p0, int p1, int p2, int p3) {
+    return vec4(p953_dec5(w, p0), p953_dec5(w, p1), p953_dec5(w, p2), p953_dec5(w, p3));
+}
+
+vec4 p953_dec4_split(uint wa, int p0, int p1, uint wb, int p2, int p3) {
+    return vec4(p953_dec5(wa, p0), p953_dec5(wa, p1), p953_dec5(wb, p2), p953_dec5(wb, p3));
+}
+
+float p953_dot4_fma(vec4 w, vec4 x, float s) {
+    return fma(w.w, x.w, fma(w.z, x.z, fma(w.y, x.y, fma(w.x, x.x, s))));
 }
 
 uint p953_hi10(uvec4 w03, uint w4) {

@@ -134,6 +134,36 @@ void main() {
         return;
     }
 
+    if (pc.n == 256u) {
+        uint i0 = t << 2u;
+        vec4 v = vec4(LOAD(base + i0 + 0u) * float(SIGNS[i0 + 0u]),
+                      LOAD(base + i0 + 1u) * float(SIGNS[i0 + 1u]),
+                      LOAD(base + i0 + 2u) * float(SIGNS[i0 + 2u]),
+                      LOAD(base + i0 + 3u) * float(SIGNS[i0 + 3u]));
+        float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+        v = vec4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+        for (uint s = 1u; s <= 16u; s <<= 1u) {
+            vec4 p = subgroupShuffleXor(v, s);
+            v = ((t & s) == 0u) ? (v + p) : (p - v);
+        }
+        if (gl_SubgroupSize >= 64u) {
+            vec4 p = subgroupShuffleXor(v, 32u);
+            v = ((t & 32u) == 0u) ? (v + p) : (p - v);
+        } else {
+            buf[i0 + 0u] = v.x; buf[i0 + 1u] = v.y; buf[i0 + 2u] = v.z; buf[i0 + 3u] = v.w;
+            barrier();
+            uint po = (t ^ 32u) << 2u;
+            vec4 p = vec4(buf[po + 0u], buf[po + 1u], buf[po + 2u], buf[po + 3u]);
+            v = ((t & 32u) == 0u) ? (v + p) : (p - v);
+        }
+        v *= pc.inv_sqrt_n;
+        OUT[base + i0 + 0u] = v.x;
+        OUT[base + i0 + 1u] = v.y;
+        OUT[base + i0 + 2u] = v.z;
+        OUT[base + i0 + 3u] = v.w;
+        return;
+    }
+
     if (pc.n == 512u) {
         uint i0 = t << 3u;
         float v0 = LOAD(base + i0 + 0u) * float(SIGNS[i0 + 0u]);

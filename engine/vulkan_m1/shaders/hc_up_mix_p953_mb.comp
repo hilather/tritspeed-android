@@ -2,16 +2,19 @@
 #include "common.glsl"
 #include "p953_common.glsl"
 
-// Batched multi-token (4 tokens/WG) fused B=256 FWHT prologue + HC up (5-bit P953) + hcMix.
-// Dispatch: ((hidden + 1) / 2, (n_tok + 3) / 4, 1) with 64 threads/group. Requires K % 256 == 0.
+// Batched multi-token (4 tokens/WG) pre-rotated HC up (5-bit P953) + hcMix (4 streams -> [2048]).
+// Paired with 0-barrier ts_rot_bf16(B=256) on b_hc_low:
+//   - ZERO shared memory, ZERO WG barriers! (Eliminates 335.5 MILLION redundant barriers per 512-tok chunk!)
+//   - 8 outputs/WG x 4 tokens/WG (256 x 128 = 32,768 WGs, 4x fewer than 131,072!)
+//   - Unpacks each 5b weight ONCE across all 4 tokens, streams 1 vec4 X at a time across 2 streams (~44 VGPRs, 0 spilling!)
+// Dispatch: ((hidden + 7) / 8, (n_tok + 3) / 4, 1) with 64 threads/group. Requires K % 256 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer LowBuf   { uint16_t LOW[]; };
-layout(set = 0, binding = 1) readonly buffer WABuf    { uvec4 W_A[]; };
-layout(set = 0, binding = 2) readonly buffer WBBuf    { uint W_B[]; };
-layout(set = 0, binding = 3) readonly buffer NormBuf  { uint16_t NORMED[]; };
-layout(set = 0, binding = 4) readonly buffer SignBuf  { int8_t SIGNS[]; };
-layout(set = 0, binding = 5) writeonly buffer MixBuf  { uint16_t MIXED[]; };
+layout(set = 0, binding = 0) readonly buffer XBuf    { vec4 X4[]; };      // [n_tok * (K/4)] pre-rotated F32
+layout(set = 0, binding = 1) readonly buffer WABuf   { uvec4 W_A[]; };    // aliased to W (16B/elem)
+layout(set = 0, binding = 2) readonly buffer WBBuf   { uint W_B[]; };     // aliased to W (4B/elem)
+layout(set = 0, binding = 3) readonly buffer NormBuf { uint16_t NORMED[]; };
+layout(set = 0, binding = 4) writeonly buffer MixBuf { uint16_t MIXED[]; };
 
 layout(push_constant) uniform PC {
     uint hidden;   // 2048
@@ -21,9 +24,6 @@ layout(push_constant) uniform PC {
     uint tok_off;
 } pc;
 
-shared float xrot[4][256];
-shared vec4 st[2][4];
-
 float xor_reduce8(float v) {
     v += subgroupShuffleXor(v, 4u);
     v += subgroupShuffleXor(v, 2u);
@@ -31,138 +31,136 @@ float xor_reduce8(float v) {
     return v;
 }
 
-void fwht256_load_one(uint tid, uint tslot, uint base_elem) {
-    uint i0 = tid << 2u;
-    float v0 = bf(LOW[base_elem + i0 + 0u]) * float(SIGNS[i0 + 0u]);
-    float v1 = bf(LOW[base_elem + i0 + 1u]) * float(SIGNS[i0 + 1u]);
-    float v2 = bf(LOW[base_elem + i0 + 2u]) * float(SIGNS[i0 + 2u]);
-    float v3 = bf(LOW[base_elem + i0 + 3u]) * float(SIGNS[i0 + 3u]);
-    float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
-    xrot[tslot][i0 + 0u] = a0 + a2;
-    xrot[tslot][i0 + 1u] = a1 + a3;
-    xrot[tslot][i0 + 2u] = a0 - a2;
-    xrot[tslot][i0 + 3u] = a1 - a3;
-    barrier();
-    for (uint h = 4u; h < 256u; h <<= 1u) {
-        uint mask = h - 1u;
-        for (uint p = tid; p < 128u; p += 64u) {
-            uint idx = ((p & ~mask) << 1u) | (p & mask);
-            float a = xrot[tslot][idx];
-            float b = xrot[tslot][idx + h];
-            xrot[tslot][idx] = a + b;
-            xrot[tslot][idx + h] = a - b;
-        }
-        barrier();
-    }
-    xrot[tslot][i0 + 0u] *= 0.0625;
-    xrot[tslot][i0 + 1u] *= 0.0625;
-    xrot[tslot][i0 + 2u] *= 0.0625;
-    xrot[tslot][i0 + 3u] *= 0.0625;
-    barrier();
+void dot4_2r_m4(vec4 w0, vec4 w1,
+                uint xb0, uint xb1, uint xb2, uint xb3, uint xo,
+                inout vec4 s0, inout vec4 s1) {
+    vec4 x;
+    x = X4[xb0 + xo];
+    s0.x = p953_dot4_fma(w0, x, s0.x);
+    s1.x = p953_dot4_fma(w1, x, s1.x);
+    x = X4[xb1 + xo];
+    s0.y = p953_dot4_fma(w0, x, s0.y);
+    s1.y = p953_dot4_fma(w1, x, s1.y);
+    x = X4[xb2 + xo];
+    s0.z = p953_dot4_fma(w0, x, s0.z);
+    s1.z = p953_dot4_fma(w1, x, s1.z);
+    x = X4[xb3 + xo];
+    s0.w = p953_dot4_fma(w0, x, s0.w);
+    s1.w = p953_dot4_fma(w1, x, s1.w);
+}
+
+void accum32_2r_m4(uvec4 w0a, uint w0b, float d0,
+                   uvec4 w1a, uint w1b, float d1,
+                   uint xi, uint xb0, uint xb1, uint xb2, uint xb3,
+                   inout vec4 acc0, inout vec4 acc1) {
+    vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+    dot4_2r_m4(p953_dec4(w0a.x, 0, 5, 10, 15), p953_dec4(w1a.x, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 0u, s0, s1);
+    dot4_2r_m4(p953_dec4_split(w0a.x, 20, 25, w0a.y, 0, 5), p953_dec4_split(w1a.x, 20, 25, w1a.y, 0, 5), xb0, xb1, xb2, xb3, xi + 1u, s0, s1);
+    dot4_2r_m4(p953_dec4(w0a.y, 10, 15, 20, 25), p953_dec4(w1a.y, 10, 15, 20, 25), xb0, xb1, xb2, xb3, xi + 2u, s0, s1);
+    dot4_2r_m4(p953_dec4(w0a.z, 0, 5, 10, 15), p953_dec4(w1a.z, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 3u, s0, s1);
+    dot4_2r_m4(p953_dec4_split(w0a.z, 20, 25, w0a.w, 0, 5), p953_dec4_split(w1a.z, 20, 25, w1a.w, 0, 5), xb0, xb1, xb2, xb3, xi + 4u, s0, s1);
+    dot4_2r_m4(p953_dec4(w0a.w, 10, 15, 20, 25), p953_dec4(w1a.w, 10, 15, 20, 25), xb0, xb1, xb2, xb3, xi + 5u, s0, s1);
+    dot4_2r_m4(p953_dec4(w0b, 0, 5, 10, 15), p953_dec4(w1b, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 6u, s0, s1);
+    uint h0 = p953_hi10(w0a, w0b), h1 = p953_hi10(w1a, w1b);
+    dot4_2r_m4(p953_dec4_split(w0b, 20, 25, h0, 0, 5), p953_dec4_split(w1b, 20, 25, h1, 0, 5), xb0, xb1, xb2, xb3, xi + 7u, s0, s1);
+    acc0 = fma(s0, vec4(d0), acc0);
+    acc1 = fma(s1, vec4(d1), acc1);
 }
 
 void main() {
     uint loc0 = gl_WorkGroupID.y * 4u;
-    if (loc0 >= pc.n_tok) return; // uniform across workgroup
+    uint tid   = gl_LocalInvocationID.x;
+    uint sub   = tid >> 3u;
+    uint lane8 = tid & 7u;
+    uint j     = gl_WorkGroupID.x * 8u + sub;
+    if (j >= pc.hidden || loc0 >= pc.n_tok) return;
+
     uint n_loc = min(4u, pc.n_tok - loc0);
     uint tok0 = pc.tok_off + loc0;
-
-    uint tid   = gl_LocalInvocationID.x;
-    uint hw    = tid >> 5u;
-    uint lane  = tid & 31u;
-    uint s_idx = lane >> 3u;
-    uint lane8 = lane & 7u;
-    uint j     = gl_WorkGroupID.x * 2u + hw;
-    bool valid = (j < pc.hidden);
-
+    uint K4 = pc.k >> 2u;
     uint row_bytes = p953_row_bytes(pc.k);
     uint row_u4  = row_bytes >> 4u;
     uint row_u32 = row_bytes >> 2u;
     uint wb_off  = pc.k >> 3u;
     uint sc_off  = wb_off + (pc.k >> 5u);
-    uint row = valid ? (j * 4u + s_idx) : 0u;
-    uint wa0 = row * row_u4;
-    uint wb0 = row * row_u32 + wb_off;
-    uint sc0 = row * row_u32 + sc_off;
-
+    uint r0 = j * 4u;
     uint nb256 = pc.k >> 8u;
-    vec4 acc = vec4(0.0);
+
+    uint xb0 = tok0 * K4;
+    uint xb1 = (tok0 + min(1u, n_loc - 1u)) * K4;
+    uint xb2 = (tok0 + min(2u, n_loc - 1u)) * K4;
+    uint xb3 = (tok0 + min(3u, n_loc - 1u)) * K4;
+
+    vec4 t0 = vec4(0.0), t1 = vec4(0.0), t2 = vec4(0.0), t3 = vec4(0.0);
 
     for (uint g = 0u; g < nb256; ++g) {
-        uint boff = g << 8u;
-        for (uint t = 0u; t < n_loc; ++t) {
-            fwht256_load_one(tid, t, (tok0 + t) * pc.k + boff);
-        }
-        if (valid) {
-            uint wi = (g << 3u) + lane8;
-            uint xi = lane8 << 5u;
-            uvec4 wa = W_A[wa0 + wi];
-            uint  wb = W_B[wb0 + wi];
-            vec2 sp = unpackHalf2x16(W_B[sc0 + (g >> 1u)]);
-            float d = ((g & 1u) != 0u) ? sp.y : sp.x;
-            uint t1 = min(1u, n_loc - 1u);
-            uint t2 = min(2u, n_loc - 1u);
-            uint t3 = min(3u, n_loc - 1u);
-            vec4 s = vec4(0.0);
-            dot6_5b_m4(wa.x,
-                       xrot[0][xi+0u],  xrot[0][xi+1u],  xrot[0][xi+2u],  xrot[0][xi+3u],  xrot[0][xi+4u],  xrot[0][xi+5u],
-                       xrot[t1][xi+0u], xrot[t1][xi+1u], xrot[t1][xi+2u], xrot[t1][xi+3u], xrot[t1][xi+4u], xrot[t1][xi+5u],
-                       xrot[t2][xi+0u], xrot[t2][xi+1u], xrot[t2][xi+2u], xrot[t2][xi+3u], xrot[t2][xi+4u], xrot[t2][xi+5u],
-                       xrot[t3][xi+0u], xrot[t3][xi+1u], xrot[t3][xi+2u], xrot[t3][xi+3u], xrot[t3][xi+4u], xrot[t3][xi+5u], s);
-            dot6_5b_m4(wa.y,
-                       xrot[0][xi+6u],  xrot[0][xi+7u],  xrot[0][xi+8u],  xrot[0][xi+9u],  xrot[0][xi+10u], xrot[0][xi+11u],
-                       xrot[t1][xi+6u], xrot[t1][xi+7u], xrot[t1][xi+8u], xrot[t1][xi+9u], xrot[t1][xi+10u], xrot[t1][xi+11u],
-                       xrot[t2][xi+6u], xrot[t2][xi+7u], xrot[t2][xi+8u], xrot[t2][xi+9u], xrot[t2][xi+10u], xrot[t2][xi+11u],
-                       xrot[t3][xi+6u], xrot[t3][xi+7u], xrot[t3][xi+8u], xrot[t3][xi+9u], xrot[t3][xi+10u], xrot[t3][xi+11u], s);
-            dot6_5b_m4(wa.z,
-                       xrot[0][xi+12u], xrot[0][xi+13u], xrot[0][xi+14u], xrot[0][xi+15u], xrot[0][xi+16u], xrot[0][xi+17u],
-                       xrot[t1][xi+12u],xrot[t1][xi+13u],xrot[t1][xi+14u],xrot[t1][xi+15u],xrot[t1][xi+16u],xrot[t1][xi+17u],
-                       xrot[t2][xi+12u],xrot[t2][xi+13u],xrot[t2][xi+14u],xrot[t2][xi+15u],xrot[t2][xi+16u],xrot[t2][xi+17u],
-                       xrot[t3][xi+12u],xrot[t3][xi+13u],xrot[t3][xi+14u],xrot[t3][xi+15u],xrot[t3][xi+16u],xrot[t3][xi+17u], s);
-            dot6_5b_m4(wa.w,
-                       xrot[0][xi+18u], xrot[0][xi+19u], xrot[0][xi+20u], xrot[0][xi+21u], xrot[0][xi+22u], xrot[0][xi+23u],
-                       xrot[t1][xi+18u],xrot[t1][xi+19u],xrot[t1][xi+20u],xrot[t1][xi+21u],xrot[t1][xi+22u],xrot[t1][xi+23u],
-                       xrot[t2][xi+18u],xrot[t2][xi+19u],xrot[t2][xi+20u],xrot[t2][xi+21u],xrot[t2][xi+22u],xrot[t2][xi+23u],
-                       xrot[t3][xi+18u],xrot[t3][xi+19u],xrot[t3][xi+20u],xrot[t3][xi+21u],xrot[t3][xi+22u],xrot[t3][xi+23u], s);
-            dot6_5b_m4(wb,
-                       xrot[0][xi+24u], xrot[0][xi+25u], xrot[0][xi+26u], xrot[0][xi+27u], xrot[0][xi+28u], xrot[0][xi+29u],
-                       xrot[t1][xi+24u],xrot[t1][xi+25u],xrot[t1][xi+26u],xrot[t1][xi+27u],xrot[t1][xi+28u],xrot[t1][xi+29u],
-                       xrot[t2][xi+24u],xrot[t2][xi+25u],xrot[t2][xi+26u],xrot[t2][xi+27u],xrot[t2][xi+28u],xrot[t2][xi+29u],
-                       xrot[t3][xi+24u],xrot[t3][xi+25u],xrot[t3][xi+26u],xrot[t3][xi+27u],xrot[t3][xi+28u],xrot[t3][xi+29u], s);
-            uint hi10 = p953_hi10(wa, wb);
-            float f30 = p953_dec5(hi10, 0);
-            float f31 = p953_dec5(hi10, 5);
-            s = fma(vec4(f30), vec4(xrot[0][xi+30u], xrot[t1][xi+30u], xrot[t2][xi+30u], xrot[t3][xi+30u]), s);
-            s = fma(vec4(f31), vec4(xrot[0][xi+31u], xrot[t1][xi+31u], xrot[t2][xi+31u], xrot[t3][xi+31u]), s);
-            acc = fma(s, vec4(d), acc);
-        }
-        if (nb256 > 1u) barrier();
+        uint wi = (g << 3u) + lane8;
+        uint xi = wi << 3u;
+        uint sg = g >> 1u;
+        bool hi = (g & 1u) != 0u;
+
+        vec2 sp0 = unpackHalf2x16(W_B[(r0 + 0u) * row_u32 + sc_off + sg]);
+        vec2 sp1 = unpackHalf2x16(W_B[(r0 + 1u) * row_u32 + sc_off + sg]);
+        accum32_2r_m4(W_A[(r0 + 0u) * row_u4 + wi], W_B[(r0 + 0u) * row_u32 + wb_off + wi], hi ? sp0.y : sp0.x,
+                      W_A[(r0 + 1u) * row_u4 + wi], W_B[(r0 + 1u) * row_u32 + wb_off + wi], hi ? sp1.y : sp1.x,
+                      xi, xb0, xb1, xb2, xb3, t0, t1);
+
+        vec2 sp2 = unpackHalf2x16(W_B[(r0 + 2u) * row_u32 + sc_off + sg]);
+        vec2 sp3 = unpackHalf2x16(W_B[(r0 + 3u) * row_u32 + sc_off + sg]);
+        accum32_2r_m4(W_A[(r0 + 2u) * row_u4 + wi], W_B[(r0 + 2u) * row_u32 + wb_off + wi], hi ? sp2.y : sp2.x,
+                      W_A[(r0 + 3u) * row_u4 + wi], W_B[(r0 + 3u) * row_u32 + wb_off + wi], hi ? sp3.y : sp3.x,
+                      xi, xb0, xb1, xb2, xb3, t2, t3);
     }
 
-    vec4 red = vec4(
-        xor_reduce8(acc.x),
-        n_loc >= 2u ? xor_reduce8(acc.y) : 0.0,
-        n_loc >= 3u ? xor_reduce8(acc.z) : 0.0,
-        n_loc >= 4u ? xor_reduce8(acc.w) : 0.0
-    );
-    if (lane8 == 0u) st[hw][s_idx] = red;
-    barrier();
+    uint W_norm = pc.streams * pc.hidden;
+    uint c0 = j, c1 = pc.hidden + j, c2 = 2u * pc.hidden + j, c3 = 3u * pc.hidden + j;
+    float f_streams = float(pc.streams);
 
-    if (valid && lane == 0u) {
-        uint W_norm = pc.streams * pc.hidden;
-        uint c0 = j;
-        uint c1 = pc.hidden + j;
-        uint c2 = 2u * pc.hidden + j;
-        uint c3 = 3u * pc.hidden + j;
-        float f_streams = float(pc.streams);
-        for (uint t = 0u; t < n_loc; ++t) {
-            uint tm = tok0 + t;
-            uint nb_n = tm * W_norm;
+    {
+        float v0 = xor_reduce8(t0.x), v1 = xor_reduce8(t1.x), v2 = xor_reduce8(t2.x), v3 = xor_reduce8(t3.x);
+        if (lane8 == 0u) {
+            uint nb = tok0 * W_norm;
             float m = 0.0;
-            m += cut(cut(tf_sigmoid(bf(to_bf16(st[hw][0][t])))) * bf(NORMED[nb_n + c0]));
-            m += cut(cut(tf_sigmoid(bf(to_bf16(st[hw][1][t])))) * bf(NORMED[nb_n + c1]));
-            m += cut(cut(tf_sigmoid(bf(to_bf16(st[hw][2][t])))) * bf(NORMED[nb_n + c2]));
-            m += cut(cut(tf_sigmoid(bf(to_bf16(st[hw][3][t])))) * bf(NORMED[nb_n + c3]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
+            MIXED[tok0 * pc.hidden + j] = to_bf16(m / f_streams);
+        }
+    }
+    if (n_loc >= 2u) {
+        float v0 = xor_reduce8(t0.y), v1 = xor_reduce8(t1.y), v2 = xor_reduce8(t2.y), v3 = xor_reduce8(t3.y);
+        if (lane8 == 0u) {
+            uint tm = tok0 + 1u; uint nb = tm * W_norm;
+            float m = 0.0;
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
+            MIXED[tm * pc.hidden + j] = to_bf16(m / f_streams);
+        }
+    }
+    if (n_loc >= 3u) {
+        float v0 = xor_reduce8(t0.z), v1 = xor_reduce8(t1.z), v2 = xor_reduce8(t2.z), v3 = xor_reduce8(t3.z);
+        if (lane8 == 0u) {
+            uint tm = tok0 + 2u; uint nb = tm * W_norm;
+            float m = 0.0;
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
+            MIXED[tm * pc.hidden + j] = to_bf16(m / f_streams);
+        }
+    }
+    if (n_loc >= 4u) {
+        float v0 = xor_reduce8(t0.w), v1 = xor_reduce8(t1.w), v2 = xor_reduce8(t2.w), v3 = xor_reduce8(t3.w);
+        if (lane8 == 0u) {
+            uint tm = tok0 + 3u; uint nb = tm * W_norm;
+            float m = 0.0;
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
+            m += cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
             MIXED[tm * pc.hidden + j] = to_bf16(m / f_streams);
         }
     }

@@ -1,9 +1,12 @@
 #version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 #include "p953_common.glsl"
 
 // Small-N M=2 Dense P953 (5-bit packed, g=256 fp16 scale) GEMV.
 // 1 output row per 64-thread workgroup (64 lanes x 32w = 2048 weights/iter), streaming both tokens.
+// Low-VGPR streamed 1-vec4 X (8 X VGPRs vs 24), integer +-17 decode, and 0-barrier 64-lane subgroup
+// reduction on Adreno 840 (with 32-lane desktop fallback).
 // Dispatch: (N, 1, 1) with 64 threads/group. Requires K % 256 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -24,8 +27,50 @@ layout(push_constant) uniform PC {
 shared float hw_sum0[2];
 shared float hw_sum1[2];
 
+void accum32_1r_m2(uvec4 wa, uint wb, float d, uint xi, uint K4,
+                   inout float t0, inout float u0) {
+    float s0 = 0.0, s1 = 0.0;
+    vec4 w, a, b;
+
+    w = p953_dec4(wa.x, 0, 5, 10, 15);
+    a = X4[xi + 0u]; b = X4[K4 + xi + 0u];
+    s0 = p953_dot4_fma(w, a, s0); s1 = p953_dot4_fma(w, b, s1);
+
+    w = p953_dec4_split(wa.x, 20, 25, wa.y, 0, 5);
+    a = X4[xi + 1u]; b = X4[K4 + xi + 1u];
+    s0 = p953_dot4_fma(w, a, s0); s1 = p953_dot4_fma(w, b, s1);
+
+    w = p953_dec4(wa.y, 10, 15, 20, 25);
+    a = X4[xi + 2u]; b = X4[K4 + xi + 2u];
+    s0 = p953_dot4_fma(w, a, s0); s1 = p953_dot4_fma(w, b, s1);
+
+    w = p953_dec4(wa.z, 0, 5, 10, 15);
+    a = X4[xi + 3u]; b = X4[K4 + xi + 3u];
+    s0 = p953_dot4_fma(w, a, s0); s1 = p953_dot4_fma(w, b, s1);
+
+    w = p953_dec4_split(wa.z, 20, 25, wa.w, 0, 5);
+    a = X4[xi + 4u]; b = X4[K4 + xi + 4u];
+    s0 = p953_dot4_fma(w, a, s0); s1 = p953_dot4_fma(w, b, s1);
+
+    w = p953_dec4(wa.w, 10, 15, 20, 25);
+    a = X4[xi + 5u]; b = X4[K4 + xi + 5u];
+    s0 = p953_dot4_fma(w, a, s0); s1 = p953_dot4_fma(w, b, s1);
+
+    w = p953_dec4(wb, 0, 5, 10, 15);
+    a = X4[xi + 6u]; b = X4[K4 + xi + 6u];
+    s0 = p953_dot4_fma(w, a, s0); s1 = p953_dot4_fma(w, b, s1);
+
+    uint hi10 = p953_hi10(wa, wb);
+    w = p953_dec4_split(wb, 20, 25, hi10, 0, 5);
+    a = X4[xi + 7u]; b = X4[K4 + xi + 7u];
+    s0 = p953_dot4_fma(w, a, s0); s1 = p953_dot4_fma(w, b, s1);
+
+    t0 = fma(s0, d, t0);
+    u0 = fma(s1, d, u0);
+}
+
 void main() {
-    uint row  = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.x;
     if (row >= pc.n) return;
     uint tid  = gl_LocalInvocationID.x;
     uint hw   = tid >> 5u;
@@ -42,38 +87,33 @@ void main() {
     for (uint base = 0u; base < K32; base += 64u) {
         uint wi = base + tid;
         if (wi < K32) {
-            uint xi = wi << 3u;
-            uint g  = wi >> 3u;
-            uvec4 w0a = W_A[wa0 + wi];
-            uint  w0b = W_B[wb0 + wi];
+            uint g = wi >> 3u;
             vec2 sp = unpackHalf2x16(W_B[sc0 + (g >> 1u)]);
             float d = ((g & 1u) != 0u) ? sp.y : sp.x;
-            float a0s = 0.0, b0s = 0.0;
-
-            dot12_5b_m2(w0a.x, w0a.y,
-                        X4[xi + 0u], X4[xi + 1u], X4[xi + 2u],
-                        X4[K4 + xi + 0u], X4[K4 + xi + 1u], X4[K4 + xi + 2u], a0s, b0s);
-            dot12_5b_m2(w0a.z, w0a.w,
-                        X4[xi + 3u], X4[xi + 4u], X4[xi + 5u],
-                        X4[K4 + xi + 3u], X4[K4 + xi + 4u], X4[K4 + xi + 5u], a0s, b0s);
-            dot8_tail_5b_m2(w0b, p953_hi10(w0a, w0b),
-                            X4[xi + 6u], X4[xi + 7u],
-                            X4[K4 + xi + 6u], X4[K4 + xi + 7u], a0s, b0s);
-            t0 = fma(a0s, d, t0);
-            u0 = fma(b0s, d, u0);
+            accum32_1r_m2(W_A[wa0 + wi], W_B[wb0 + wi], d, wi << 3u, K4, t0, u0);
         }
     }
 
     t0 = xor_reduce32(t0);
     u0 = xor_reduce32(u0);
-    if (lane == 0u) {
-        hw_sum0[hw] = t0;
-        hw_sum1[hw] = u0;
+    if (gl_SubgroupSize >= 64u) {
+        t0 += subgroupShuffleXor(t0, 32u);
+        u0 += subgroupShuffleXor(u0, 32u);
+    } else {
+        if (lane == 0u) {
+            hw_sum0[hw] = t0;
+            hw_sum1[hw] = u0;
+        }
+        barrier();
+        if (tid == 0u) {
+            t0 = hw_sum0[0] + hw_sum0[1];
+            u0 = hw_sum1[0] + hw_sum1[1];
+        }
     }
-    barrier();
+
     if (tid == 0u) {
-        uint16_t r0 = to_bf16(hw_sum0[0] + hw_sum0[1]);
-        uint16_t r1 = to_bf16(hw_sum1[0] + hw_sum1[1]);
+        uint16_t r0 = to_bf16(t0);
+        uint16_t r1 = to_bf16(u0);
         if (pc.act_mode == 1u) {
             r0 = to_bf16(tf_silu(cut(bf(r0) / float(pc.streams))));
             r1 = to_bf16(tf_silu(cut(bf(r1) / float(pc.streams))));

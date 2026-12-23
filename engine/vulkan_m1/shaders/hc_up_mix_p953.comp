@@ -1,11 +1,12 @@
 #version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 #include "p953_common.glsl"
 
 // Fused M=1 B=256 FWHT prologue + HC up (5-bit P953, stream-interleaved [j*4 + s]) + hcMix.
-// Eliminates the separate ts_rot_bf16(B=256) dispatch before hc_up!
+// Uses register + subgroupShuffleXor FWHT256 (1 WG barrier vs 8 on 64-lane Adreno!) and streamed vec4 X.
 // 2 half-waves x 32 lanes = 2 hidden dims per WG; inside each half-wave, 4 sub-groups of 8 lanes
-// process all 4 streams in parallel (1 uvec4 + 1 uint per lane when K=256).
+// process all 4 streams in parallel.
 // Dispatch: ((hidden + 1) / 2, 1, 1) with 64 threads/group. Requires K % 256 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -22,7 +23,7 @@ layout(push_constant) uniform PC {
     uint k;        // 256
 } pc;
 
-shared float xrot[256];
+shared vec4 xrot[64];
 shared float st[2][4];
 
 float xor_reduce8(float v) {
@@ -38,30 +39,32 @@ void fwht256_load(uint tid, uint tok_off_elem, uint blk_off) {
     float v1 = bf(LOW[tok_off_elem + blk_off + i0 + 1u]) * float(SIGNS[i0 + 1u]);
     float v2 = bf(LOW[tok_off_elem + blk_off + i0 + 2u]) * float(SIGNS[i0 + 2u]);
     float v3 = bf(LOW[tok_off_elem + blk_off + i0 + 3u]) * float(SIGNS[i0 + 3u]);
-    // Stages h = 1, 2 in-register
     float a0 = v0 + v1, a1 = v0 - v1;
     float a2 = v2 + v3, a3 = v2 - v3;
-    xrot[i0 + 0u] = a0 + a2;
-    xrot[i0 + 1u] = a1 + a3;
-    xrot[i0 + 2u] = a0 - a2;
-    xrot[i0 + 3u] = a1 - a3;
-    barrier();
-    for (uint h = 4u; h < 256u; h <<= 1u) {
-        uint mask = h - 1u;
-        for (uint p = tid; p < 128u; p += 64u) {
-            uint idx = ((p & ~mask) << 1u) | (p & mask);
-            float a = xrot[idx];
-            float b = xrot[idx + h];
-            xrot[idx] = a + b;
-            xrot[idx + h] = a - b;
+    vec4 v = vec4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+
+    for (uint bit = 1u; bit <= 16u; bit <<= 1u) {
+        vec4 pv = subgroupShuffleXor(v, bit);
+        v = ((tid & bit) != 0u) ? (pv - v) : (v + pv);
+    }
+
+    if (gl_SubgroupSize >= 64u) {
+        vec4 pv = subgroupShuffleXor(v, 32u);
+        v = (((tid & 32u) != 0u) ? (pv - v) : (v + pv)) * 0.0625;
+        xrot[tid] = v;
+        barrier();
+    } else {
+        xrot[tid] = v;
+        barrier();
+        if (tid < 32u) {
+            uint p = tid + 32u;
+            vec4 u0 = xrot[tid];
+            vec4 u1 = xrot[p];
+            xrot[tid] = (u0 + u1) * 0.0625;
+            xrot[p]   = (u0 - u1) * 0.0625;
         }
         barrier();
     }
-    xrot[i0 + 0u] *= 0.0625;
-    xrot[i0 + 1u] *= 0.0625;
-    xrot[i0 + 2u] *= 0.0625;
-    xrot[i0 + 3u] *= 0.0625;
-    barrier();
 }
 
 void main() {
@@ -69,7 +72,7 @@ void main() {
     uint hw    = tid >> 5u;
     uint lane  = tid & 31u;
     uint s_idx = lane >> 3u;  // 0..3
-    uint lane8 = lane & 7u;   // 0..7 (32 weights/lane x 8 lanes = 256 weights)
+    uint lane8 = lane & 7u;   // 0..7
     uint j     = gl_WorkGroupID.x * 2u + hw;
     bool valid = (j < pc.hidden);
 
@@ -90,18 +93,22 @@ void main() {
         fwht256_load(tid, 0u, g << 8u);
         if (valid) {
             uint wi = (g << 3u) + lane8;
-            uint xi = lane8 << 5u;
+            uint xi = lane8 << 3u;
             vec2 sp = unpackHalf2x16(W_B[sc0 + (g >> 1u)]);
             float d = ((g & 1u) != 0u) ? sp.y : sp.x;
-            vec4 x0 = vec4(xrot[xi + 0u],  xrot[xi + 1u],  xrot[xi + 2u],  xrot[xi + 3u]);
-            vec4 x1 = vec4(xrot[xi + 4u],  xrot[xi + 5u],  xrot[xi + 6u],  xrot[xi + 7u]);
-            vec4 x2 = vec4(xrot[xi + 8u],  xrot[xi + 9u],  xrot[xi + 10u], xrot[xi + 11u]);
-            vec4 x3 = vec4(xrot[xi + 12u], xrot[xi + 13u], xrot[xi + 14u], xrot[xi + 15u]);
-            vec4 x4 = vec4(xrot[xi + 16u], xrot[xi + 17u], xrot[xi + 18u], xrot[xi + 19u]);
-            vec4 x5 = vec4(xrot[xi + 20u], xrot[xi + 21u], xrot[xi + 22u], xrot[xi + 23u]);
-            vec4 x6 = vec4(xrot[xi + 24u], xrot[xi + 25u], xrot[xi + 26u], xrot[xi + 27u]);
-            vec4 x7 = vec4(xrot[xi + 28u], xrot[xi + 29u], xrot[xi + 30u], xrot[xi + 31u]);
-            acc = fma(dot32_5b(W_A[wa0 + wi], W_B[wb0 + wi], x0, x1, x2, x3, x4, x5, x6, x7), d, acc);
+            uvec4 wa = W_A[wa0 + wi];
+            uint  wb = W_B[wb0 + wi];
+            float s = 0.0;
+            s = p953_dot4_fma(p953_dec4(wa.x, 0, 5, 10, 15), xrot[xi + 0u], s);
+            s = p953_dot4_fma(p953_dec4_split(wa.x, 20, 25, wa.y, 0, 5), xrot[xi + 1u], s);
+            s = p953_dot4_fma(p953_dec4(wa.y, 10, 15, 20, 25), xrot[xi + 2u], s);
+            s = p953_dot4_fma(p953_dec4(wa.z, 0, 5, 10, 15), xrot[xi + 3u], s);
+            s = p953_dot4_fma(p953_dec4_split(wa.z, 20, 25, wa.w, 0, 5), xrot[xi + 4u], s);
+            s = p953_dot4_fma(p953_dec4(wa.w, 10, 15, 20, 25), xrot[xi + 5u], s);
+            s = p953_dot4_fma(p953_dec4(wb, 0, 5, 10, 15), xrot[xi + 6u], s);
+            uint hi10 = p953_hi10(wa, wb);
+            s = p953_dot4_fma(p953_dec4_split(wb, 20, 25, hi10, 0, 5), xrot[xi + 7u], s);
+            acc = fma(s, d, acc);
         }
         if (nb256 > 1u) barrier();
     }

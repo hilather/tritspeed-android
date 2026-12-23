@@ -336,7 +336,7 @@ int main(void) {
         "engine/vulkan_m1/shaders/spv/p953_gemv_m2_lora.spv",               /* 21 */
         "engine/vulkan_m1/shaders/spv/shared_gate_up_act_p953_m2_lora.spv", /* 22 */
     };
-    const uint32_t binds[23] = { 4, 4, 4, 4, 4, 6, 6, 6, 6, 6, 6, 4, 3, 7, 5, 5, 5, 5, 4, 8, 9, 6, 8 };
+    const uint32_t binds[23] = { 4, 4, 4, 4, 4, 6, 5, 5, 6, 6, 6, 4, 3, 7, 5, 5, 5, 5, 4, 8, 9, 6, 8 };
     const uint32_t pcs[23] = {
         sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcMb),
         sizeof(PcUpMix), sizeof(PcUpMix), sizeof(PcUpMixMb),
@@ -443,15 +443,16 @@ int main(void) {
         free(y_ref);
     }
 
-    /* 2. Test hc_up_mix_p953 (M=1, M=2, MB) with fused B=256 FWHT prologue */
+    /* 2. Test hc_up_mix_p953 (M=1 fused B=256, M=2 & MB pre-rotated via ts_rot_bf16 B=256) */
     {
         const uint32_t HID = 128, S = 4, K = 256, MAX_T = 7;
-        void *plow, *pw, *pnorm, *psgn, *pmix;
-        int32_t blow  = tf_vk_l0_alloc(vk, MAX_T * K * 2, &plow);
-        int32_t bw    = tf_vk_l0_alloc(vk, (size_t)HID * S * p953_row_bytes(K), &pw);
-        int32_t bnorm = tf_vk_l0_alloc(vk, MAX_T * S * HID * 2, &pnorm);
-        int32_t bsgn  = tf_vk_l0_alloc(vk, K, &psgn);
-        int32_t bmix  = tf_vk_l0_alloc(vk, MAX_T * HID * 2, &pmix);
+        void *plow, *plow_rot, *pw, *pnorm, *psgn, *pmix;
+        int32_t blow     = tf_vk_l0_alloc(vk, MAX_T * K * 2, &plow);
+        int32_t blow_rot = tf_vk_l0_alloc(vk, MAX_T * K * 4, &plow_rot);
+        int32_t bw       = tf_vk_l0_alloc(vk, (size_t)HID * S * p953_row_bytes(K), &pw);
+        int32_t bnorm    = tf_vk_l0_alloc(vk, MAX_T * S * HID * 2, &pnorm);
+        int32_t bsgn     = tf_vk_l0_alloc(vk, K, &psgn);
+        int32_t bmix     = tf_vk_l0_alloc(vk, MAX_T * HID * 2, &pmix);
 
         uint16_t *lowh = (uint16_t *)plow;
         for (size_t i = 0; i < MAX_T * K; ++i) lowh[i] = f32_to_bf16(randf(-1.0f, 1.0f));
@@ -480,11 +481,31 @@ int main(void) {
             }
         }
 
+        int32_t br3[3] = { blow, bsgn, blow_rot };
+        int32_t s_rot256 = tf_vk_l0_make_set(vk, 12, br3, 3);
         int32_t b6[6] = { blow, bw, bw, bnorm, bsgn, bmix };
+        int32_t b5[5] = { blow_rot, bw, bw, bnorm, bmix };
         int32_t s1  = tf_vk_l0_make_set(vk, 5, b6, 6);
-        int32_t s2  = tf_vk_l0_make_set(vk, 6, b6, 6);
-        int32_t smb = tf_vk_l0_make_set(vk, 7, b6, 6);
+        int32_t s2  = tf_vk_l0_make_set(vk, 6, b5, 5);
+        int32_t smb = tf_vk_l0_make_set(vk, 7, b5, 5);
         uint16_t *mix_gpu = (uint16_t *)pmix;
+
+        /* Verify ts_rot_bf16(B=256) fast path bit-exactness against CPU FWHT */
+        PcTsRot pcr = { K, 256u, 1.0f / 16.0f };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, 12, s_rot256, &pcr, sizeof(pcr), K / 256u, MAX_T, 1);
+        tf_vk_l0_submit_wait(vk);
+        {
+            const float *got_rot = (const float *)plow_rot;
+            float max_abs = 0.0f;
+            for (size_t i = 0; i < MAX_T * K; ++i) {
+                float d = fabsf(got_rot[i] - low_rot[i]);
+                if (d > max_abs) max_abs = d;
+            }
+            printf("  %-34s n=%-5u max_abs=%.2e %s\n",
+                   "ts_rot_bf16(B=256,n=7)", MAX_T * K, max_abs, max_abs < 1e-5f ? "PASS" : "FAIL");
+            if (max_abs >= 1e-5f) exit(1);
+        }
 
         PcUpMix pc = { HID, S, K };
         memset(pmix, 0, MAX_T * HID * 2);
@@ -495,16 +516,16 @@ int main(void) {
 
         memset(pmix, 0, MAX_T * HID * 2);
         tf_vk_l0_begin(vk);
-        tf_vk_l0_dispatch(vk, 6, s2, &pc, sizeof(pc), (HID + 1) / 2, 1, 1);
+        tf_vk_l0_dispatch(vk, 6, s2, &pc, sizeof(pc), (HID + 7) / 8, 1, 1);
         tf_vk_l0_submit_wait(vk);
-        check_bf16_vec("hc_up_mix_p953_m2+rot256 (M=2)", mix_gpu, mix_ref, 2 * HID, 1);
+        check_bf16_vec("hc_up_mix_p953_m2 (pre-rot,M=2)", mix_gpu, mix_ref, 2 * HID, 1);
 
         memset(pmix, 0, MAX_T * HID * 2);
         PcUpMixMb pcmb = { HID, S, K, 6, 1 };
         tf_vk_l0_begin(vk);
-        tf_vk_l0_dispatch(vk, 7, smb, &pcmb, sizeof(pcmb), (HID + 1) / 2, (6 + 3) / 4, 1);
+        tf_vk_l0_dispatch(vk, 7, smb, &pcmb, sizeof(pcmb), (HID + 7) / 8, (6 + 3) / 4, 1);
         tf_vk_l0_submit_wait(vk);
-        check_bf16_vec("hc_up_mix_p953_mb+rot256 (n6)", mix_gpu + HID, mix_ref + HID, 6 * HID, 1);
+        check_bf16_vec("hc_up_mix_p953_mb (pre-rot,n6)", mix_gpu + HID, mix_ref + HID, 6 * HID, 1);
 
         free(wf);
         free(low_rot);
