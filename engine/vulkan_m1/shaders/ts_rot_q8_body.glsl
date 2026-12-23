@@ -23,6 +23,9 @@ layout(set = 0, binding = 3) writeonly buffer OutScBuf { float OUT_SC[]; };
 #ifdef USE_PAIRS
 layout(set = 0, binding = 4) readonly buffer PairBuf { uvec2 PAIRS[]; };
 #endif
+#ifdef WRITE_F32_OUT
+layout(set = 0, binding = 5) writeonly buffer OutF32Buf { float OUT_F32[]; };
+#endif
 
 layout(push_constant) uniform PC {
     uint len;        // multiple of 128
@@ -113,6 +116,10 @@ void main() {
     }
     precise float a = (v0 + v1) * pc.inv_sqrt_n; // element t (0..63)
     precise float b = (v0 - v1) * pc.inv_sqrt_n; // element t + 64 (64..127)
+#ifdef WRITE_F32_OUT
+    OUT_F32[base + t] = a;
+    OUT_F32[base + t + 64u] = b;
+#endif
 
     // 2. Fused symmetric INT8 quantization + packed int8x4 store directly from registers.
     int qa, qb;

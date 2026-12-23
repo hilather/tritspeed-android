@@ -2,14 +2,13 @@
 #include "common.glsl"
 
 // Batched multi-token (4 tokens/WG) fused HC up (Q4 group-64) + hcMix (4 streams -> [2048]).
-// Uses coalesced 16-byte uvec4 LOW8 (8x bf16) loads (4x fewer load instructions), zero local arrays,
-// and a branchless fast path for full 4-token tiles.
-// 100% bit-exact with hc_up_mix_q4_m2.comp, runs all n_tok tokens in 1 single dispatch.
+// Uses 1-pass uvec2 W16 (128 B coalesced burst per 16 lanes, K % 256 == 0) matching hc_up_mix_q4_m2.comp
+// bit-for-bit in element-to-lane assignment and accumulation order, with a K % 128 fallback.
 // Dispatch: ((hidden + 3) / 4, (n_tok + 3) / 4, 1) with 64 threads/group.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer LowBuf { uvec4 LOW8[]; };
-layout(set = 0, binding = 1) readonly buffer WBuf { uint W8[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uvec2 W16[]; };
 layout(set = 0, binding = 2) readonly buffer SBuf { uint16_t SC[]; };
 layout(set = 0, binding = 3) readonly buffer BBuf { uint16_t BI[]; };
 layout(set = 0, binding = 4) readonly buffer NormBuf { uint16_t NORMED[]; };
@@ -18,7 +17,7 @@ layout(set = 0, binding = 5) writeonly buffer MixBuf { uint16_t MIXED[]; };
 layout(push_constant) uniform PC {
     uint hidden;   // 2048
     uint streams;  // 4
-    uint k;        // LR (128 or 256)
+    uint k;        // LR (256 or 128)
     uint n_tok;
     uint tok_off;
 } pc;
@@ -29,6 +28,23 @@ float xor_reduce16(float v) {
     v += subgroupShuffleXor(v, 2u);
     v += subgroupShuffleXor(v, 1u);
     return v;
+}
+
+void dot16_q4(uvec2 w, float sc, float bi, float asum0, float asum1,
+              float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7,
+              float a8, float a9, float aa, float ab, float ac, float ad, float ae, float af,
+              inout float t) {
+    uint w0 = w.x, w1 = w.y;
+    float s0 = fma(float(w0 >> 28u), a7, fma(float((w0 >> 24u) & 15u), a6,
+               fma(float((w0 >> 20u) & 15u), a5, fma(float((w0 >> 16u) & 15u), a4,
+               fma(float((w0 >> 12u) & 15u), a3, fma(float((w0 >> 8u) & 15u), a2,
+               fma(float((w0 >> 4u) & 15u), a1, float(w0 & 15u) * a0)))))));
+    float s1 = fma(float(w1 >> 28u), af, fma(float((w1 >> 24u) & 15u), ae,
+               fma(float((w1 >> 20u) & 15u), ad, fma(float((w1 >> 16u) & 15u), ac,
+               fma(float((w1 >> 12u) & 15u), ab, fma(float((w1 >> 8u) & 15u), aa,
+               fma(float((w1 >> 4u) & 15u), a9, float(w1 & 15u) * a8)))))));
+    t += fma(s0, sc, bi * asum0);
+    t += fma(s1, sc, bi * asum1);
 }
 
 float dot8_q4(uint w8, float sc, float bi, float asum,
@@ -45,18 +61,42 @@ float dot8_q4(uint w8, float sc, float bi, float asum,
     return fma(s, sc, bi * asum);
 }
 
-#define HC_UP_TOK(LB, COMP)                                                              \
-    {                                                                                    \
-        uvec4 xv = LOW8[(LB) + x_idx];                                                   \
+#define HC_UP_TOK16(LB, COMP)                                                              \
+    {                                                                                      \
+        uvec4 x0 = LOW8[(LB) + xi];                                                        \
+        uvec4 x1 = LOW8[(LB) + xi + 1u];                                                   \
+        float a0 = uintBitsToFloat((x0.x & 0xffffu) << 16u), a1 = uintBitsToFloat(x0.x & 0xffff0000u); \
+        float a2 = uintBitsToFloat((x0.y & 0xffffu) << 16u), a3 = uintBitsToFloat(x0.y & 0xffff0000u); \
+        float a4 = uintBitsToFloat((x0.z & 0xffffu) << 16u), a5 = uintBitsToFloat(x0.z & 0xffff0000u); \
+        float a6 = uintBitsToFloat((x0.w & 0xffffu) << 16u), a7 = uintBitsToFloat(x0.w & 0xffff0000u); \
+        float a8 = uintBitsToFloat((x1.x & 0xffffu) << 16u), a9 = uintBitsToFloat(x1.x & 0xffff0000u); \
+        float aa = uintBitsToFloat((x1.y & 0xffffu) << 16u), ab = uintBitsToFloat(x1.y & 0xffff0000u); \
+        float ac = uintBitsToFloat((x1.z & 0xffffu) << 16u), ad = uintBitsToFloat(x1.z & 0xffff0000u); \
+        float ae = uintBitsToFloat((x1.w & 0xffffu) << 16u), af = uintBitsToFloat(x1.w & 0xffff0000u); \
+        float asum0 = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));                   \
+        float asum1 = ((a8 + a9) + (aa + ab)) + ((ac + ad) + (ae + af));                   \
+        dot16_q4(w0, sc0, bi0, asum0, asum1, a0, a1, a2, a3, a4, a5, a6, a7,               \
+                 a8, a9, aa, ab, ac, ad, ae, af, t0.COMP);                                 \
+        dot16_q4(w1, sc1, bi1, asum0, asum1, a0, a1, a2, a3, a4, a5, a6, a7,               \
+                 a8, a9, aa, ab, ac, ad, ae, af, t1.COMP);                                 \
+        dot16_q4(w2, sc2, bi2, asum0, asum1, a0, a1, a2, a3, a4, a5, a6, a7,               \
+                 a8, a9, aa, ab, ac, ad, ae, af, t2.COMP);                                 \
+        dot16_q4(w3, sc3, bi3, asum0, asum1, a0, a1, a2, a3, a4, a5, a6, a7,               \
+                 a8, a9, aa, ab, ac, ad, ae, af, t3.COMP);                                 \
+    }
+
+#define HC_UP_TOK8(LB, COMP)                                                               \
+    {                                                                                      \
+        uvec4 xv = LOW8[(LB) + x_idx];                                                     \
         float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv.x & 0xffff0000u); \
         float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv.y & 0xffff0000u); \
         float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv.z & 0xffff0000u); \
         float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv.w & 0xffff0000u); \
-        float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));                  \
-        t0.COMP += dot8_q4(w0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7);          \
-        t1.COMP += dot8_q4(w1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7);          \
-        t2.COMP += dot8_q4(w2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7);          \
-        t3.COMP += dot8_q4(w3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7);          \
+        float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));                    \
+        t0.COMP += dot8_q4(w0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7);            \
+        t1.COMP += dot8_q4(w1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7);            \
+        t2.COMP += dot8_q4(w2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7);            \
+        t3.COMP += dot8_q4(w3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7);            \
     }
 
 void main() {
@@ -69,9 +109,8 @@ void main() {
     uint n_loc = min(4u, pc.n_tok - loc0);
     uint tok0 = pc.tok_off + loc0;
     uint K8 = pc.k >> 3u;
+    uint K16 = pc.k >> 4u;
     uint G = pc.k >> 6u;
-    uint G2 = pc.k >> 7u;
-    uint half_g = lane >> 3u;
     uint W = pc.streams * pc.hidden;
 
     uint lb0 = tok0 * K8;
@@ -86,36 +125,59 @@ void main() {
     uint c3 = 3u * pc.hidden + j;
     uint r0 = j * 4u, r1 = r0 + 1u, r2 = r0 + 2u, r3 = r0 + 3u;
 
-    if (n_loc == 4u) {
-        for (uint g2 = 0u; g2 < G2; ++g2) {
-            uint g = (g2 << 1u) + half_g;
-            uint x_idx = (g2 << 4u) + lane;
-            uint w_off = x_idx;
+    if ((pc.k & 255u) == 0u) {
+        uint G4 = pc.k >> 8u;
+        uint qg = lane >> 2u; // 0..3 (4 lanes per 64-element Q4 group)
+        if (n_loc == 4u) {
+            for (uint g4 = 0u; g4 < G4; ++g4) {
+                uint wi = (g4 << 4u) + lane;
+                uint xi = wi << 1u;
+                uint g = (g4 << 2u) + qg;
 
-            uint gi0 = r0 * G + g; uint w0 = W8[r0 * K8 + w_off]; float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
-            uint gi1 = r1 * G + g; uint w1 = W8[r1 * K8 + w_off]; float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
-            uint gi2 = r2 * G + g; uint w2 = W8[r2 * K8 + w_off]; float sc2 = bf(SC[gi2]), bi2 = bf(BI[gi2]);
-            uint gi3 = r3 * G + g; uint w3 = W8[r3 * K8 + w_off]; float sc3 = bf(SC[gi3]), bi3 = bf(BI[gi3]);
+                uint gi0 = r0 * G + g; uvec2 w0 = W16[r0 * K16 + wi]; float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
+                uint gi1 = r1 * G + g; uvec2 w1 = W16[r1 * K16 + wi]; float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
+                uint gi2 = r2 * G + g; uvec2 w2 = W16[r2 * K16 + wi]; float sc2 = bf(SC[gi2]), bi2 = bf(BI[gi2]);
+                uint gi3 = r3 * G + g; uvec2 w3 = W16[r3 * K16 + wi]; float sc3 = bf(SC[gi3]), bi3 = bf(BI[gi3]);
 
-            HC_UP_TOK(lb0, x)
-            HC_UP_TOK(lb1, y)
-            HC_UP_TOK(lb2, z)
-            HC_UP_TOK(lb3, w)
+                HC_UP_TOK16(lb0, x)
+                HC_UP_TOK16(lb1, y)
+                HC_UP_TOK16(lb2, z)
+                HC_UP_TOK16(lb3, w)
+            }
+        } else {
+            for (uint g4 = 0u; g4 < G4; ++g4) {
+                uint wi = (g4 << 4u) + lane;
+                uint xi = wi << 1u;
+                uint g = (g4 << 2u) + qg;
+
+                uint gi0 = r0 * G + g; uvec2 w0 = W16[r0 * K16 + wi]; float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
+                uint gi1 = r1 * G + g; uvec2 w1 = W16[r1 * K16 + wi]; float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
+                uint gi2 = r2 * G + g; uvec2 w2 = W16[r2 * K16 + wi]; float sc2 = bf(SC[gi2]), bi2 = bf(BI[gi2]);
+                uint gi3 = r3 * G + g; uvec2 w3 = W16[r3 * K16 + wi]; float sc3 = bf(SC[gi3]), bi3 = bf(BI[gi3]);
+
+                HC_UP_TOK16(lb0, x)
+                if (n_loc >= 2u) { HC_UP_TOK16(lb1, y) }
+                if (n_loc >= 3u) { HC_UP_TOK16(lb2, z) }
+            }
         }
     } else {
+        uint G2 = pc.k >> 7u;
+        uint half_g = lane >> 3u;
         for (uint g2 = 0u; g2 < G2; ++g2) {
             uint g = (g2 << 1u) + half_g;
             uint x_idx = (g2 << 4u) + lane;
-            uint w_off = x_idx;
+            uint wp_idx = x_idx >> 1u;
+            bool hi = (x_idx & 1u) != 0u;
 
-            uint gi0 = r0 * G + g; uint w0 = W8[r0 * K8 + w_off]; float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
-            uint gi1 = r1 * G + g; uint w1 = W8[r1 * K8 + w_off]; float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
-            uint gi2 = r2 * G + g; uint w2 = W8[r2 * K8 + w_off]; float sc2 = bf(SC[gi2]), bi2 = bf(BI[gi2]);
-            uint gi3 = r3 * G + g; uint w3 = W8[r3 * K8 + w_off]; float sc3 = bf(SC[gi3]), bi3 = bf(BI[gi3]);
+            uint gi0 = r0 * G + g; uvec2 p0 = W16[r0 * K16 + wp_idx]; uint w0 = hi ? p0.y : p0.x; float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
+            uint gi1 = r1 * G + g; uvec2 p1 = W16[r1 * K16 + wp_idx]; uint w1 = hi ? p1.y : p1.x; float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
+            uint gi2 = r2 * G + g; uvec2 p2 = W16[r2 * K16 + wp_idx]; uint w2 = hi ? p2.y : p2.x; float sc2 = bf(SC[gi2]), bi2 = bf(BI[gi2]);
+            uint gi3 = r3 * G + g; uvec2 p3 = W16[r3 * K16 + wp_idx]; uint w3 = hi ? p3.y : p3.x; float sc3 = bf(SC[gi3]), bi3 = bf(BI[gi3]);
 
-            HC_UP_TOK(lb0, x)
-            if (n_loc >= 2u) { HC_UP_TOK(lb1, y) }
-            if (n_loc >= 3u) { HC_UP_TOK(lb2, z) }
+            HC_UP_TOK8(lb0, x)
+            if (n_loc >= 2u) { HC_UP_TOK8(lb1, y) }
+            if (n_loc >= 3u) { HC_UP_TOK8(lb2, z) }
+            if (n_loc >= 4u) { HC_UP_TOK8(lb3, w) }
         }
     }
 

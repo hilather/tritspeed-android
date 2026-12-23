@@ -15,18 +15,32 @@ layout(set = 0, binding = 0) readonly buffer InBuf { float IN[]; };
 #endif
 layout(set = 0, binding = 1) readonly buffer SignBuf { int8_t SIGNS[]; };
 layout(set = 0, binding = 2) writeonly buffer OutBuf { float OUT[]; };
+#ifdef USE_PAIRS
+layout(set = 0, binding = 3) readonly buffer PairBuf { uvec2 PAIRS[]; };
+#endif
 
 layout(push_constant) uniform PC {
     uint len;   // values per vector
     uint n;     // block size
     float inv_sqrt_n;
+#ifdef USE_PAIRS
+    uint pair_off;
+    uint pair_cnt;
+#endif
 } pc;
 
 shared float buf[2048];
 
 void main() {
     uint t = gl_LocalInvocationID.x;
-    uint base = gl_WorkGroupID.y * pc.len + gl_WorkGroupID.x * pc.n;
+#ifdef USE_PAIRS
+    uint pi = gl_WorkGroupID.y;
+    if (pi >= pc.pair_cnt) return;
+    uint row = PAIRS[pc.pair_off + pi].y;
+#else
+    uint row = gl_WorkGroupID.y;
+#endif
+    uint base = row * pc.len + gl_WorkGroupID.x * pc.n;
     if (pc.n == 128u) {
         float v0 = LOAD(base + t) * float(SIGNS[t]);
         float v1 = LOAD(base + t + 64u) * float(SIGNS[t + 64u]);

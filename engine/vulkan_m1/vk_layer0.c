@@ -68,7 +68,10 @@ static int l0_pipe_requires_coop_s8(uint32_t pipe_id) {
 
 static int l0_pipe_is_lazy(uint32_t pipe_id) {
     return (pipe_id >= VK_PIPE_TS_QUANT_I8 && pipe_id <= VK_PIPE_TS_DOWN_IDOT_V2_MB_SC) ||
-           (pipe_id >= VK_PIPE_Q4_QUANT_BF16_I8 && pipe_id <= VK_PIPE_Q4_COOP_S8_GEMM);
+           (pipe_id >= VK_PIPE_Q4_QUANT_BF16_I8 && pipe_id <= VK_PIPE_Q4_COOP_S8_GEMM) ||
+           pipe_id == VK_PIPE_TS_ROT_F32_PAIRS_F32_Q8 ||
+           pipe_id == VK_PIPE_TS_QUANT_I8_PAIRS ||
+           pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB_SG64;
 }
 
 static void *l0_pipe_worker(void *arg) {
@@ -150,6 +153,7 @@ typedef struct {
     int auto_flush_failed;  /* an automatic mid-buffer flush failed: the next submit reports it */
     int has_idot4x8;        /* VK_KHR_shader_integer_dot_product + 4x8-bit packed signed HW accel */
     int has_coop_s8_body;   /* VK_KHR_cooperative_matrix s8x8->s32 (64x16x32 & 64x32x32) + subgroup 64 */
+    uint32_t sg_size;
     uint32_t sg_min;
     uint32_t sg_max;
     uint32_t sg_stages;
@@ -165,6 +169,16 @@ int tf_vk_l0_has_idot4x8(void *opaque) {
 int tf_vk_l0_has_coop_s8_body(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     return c ? c->has_coop_s8_body : 0;
+}
+
+int tf_vk_l0_has_sg64(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return 0;
+    if (c->sg_ctrl_enabled && ((c->sg_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) &&
+        c->sg_min <= 64u && c->sg_max >= 64u) {
+        return 1;
+    }
+    return c->sg_size >= 64u ? 1 : 0;
 }
 
 static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
@@ -193,7 +207,9 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
         .dataSize = sizeof(uint32_t),
         .pData = &spec_val,
     };
-    const int need_sg64 = l0_pipe_requires_coop_s8(pipe_id) &&
+    const int want_sg64 = l0_pipe_requires_coop_s8(pipe_id) ||
+                          pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB_SG64;
+    const int need_sg64 = want_sg64 &&
                           c->sg_ctrl_enabled &&
                           ((c->sg_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) &&
                           c->sg_min <= 64u && c->sg_max >= 64u;
@@ -354,6 +370,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     };
     vkGetPhysicalDeviceProperties2(c->phys, &props2);
 
+    c->sg_size = sg.subgroupSize;
     c->sg_min = has_sg_ctrl_ext ? sg_ctrl_p.minSubgroupSize : sg.subgroupSize;
     c->sg_max = has_sg_ctrl_ext ? sg_ctrl_p.maxSubgroupSize : sg.subgroupSize;
     c->sg_stages = has_sg_ctrl_ext ? (uint32_t)sg_ctrl_p.requiredSubgroupSizeStages : 0u;
