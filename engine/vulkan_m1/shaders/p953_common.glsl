@@ -20,16 +20,36 @@ uint p953_row_bytes(uint k) {
 }
 
 float p953_dec5(uint w, int pos) {
-    int v = bitfieldExtract(int(w), pos, 5);
-    return float((v == 15) ? 17 : ((v == -15) ? -17 : v));
+    // Valid P953 5-bit codes are in [-15, +15] with +-15 representing +-17.
+    // Pure FP32: 14*0.067=0.938 -> trunc 0 -> f; 15*0.067=1.005 -> trunc 1 -> f+2=17 (0-bit exact).
+    float f = float(bitfieldExtract(int(w), pos, 5));
+    return fma(trunc(f * 0.067), 2.0, f);
 }
 
 vec4 p953_dec4(uint w, int p0, int p1, int p2, int p3) {
-    return vec4(p953_dec5(w, p0), p953_dec5(w, p1), p953_dec5(w, p2), p953_dec5(w, p3));
+    vec4 f = vec4(bitfieldExtract(int(w), p0, 5), bitfieldExtract(int(w), p1, 5),
+                  bitfieldExtract(int(w), p2, 5), bitfieldExtract(int(w), p3, 5));
+    return fma(trunc(f * 0.067), vec4(2.0), f);
 }
 
 vec4 p953_dec4_split(uint wa, int p0, int p1, uint wb, int p2, int p3) {
-    return vec4(p953_dec5(wa, p0), p953_dec5(wa, p1), p953_dec5(wb, p2), p953_dec5(wb, p3));
+    vec4 f = vec4(bitfieldExtract(int(wa), p0, 5), bitfieldExtract(int(wa), p1, 5),
+                  bitfieldExtract(int(wb), p2, 5), bitfieldExtract(int(wb), p3, 5));
+    return fma(trunc(f * 0.067), vec4(2.0), f);
+}
+
+// Coalesced [blk][k=0..7][chunk=0..C-1] vec4 X indexing helpers (C = B / 32).
+// Eliminates 8x stride-128B cache-line amplification across lanes reading X4[xb + xoff].
+uint p953_xoff_2048(uint wi, uint kk) {
+    return ((wi & ~63u) << 3u) + (kk << 6u) + (wi & 63u);
+}
+
+uint p953_xoff_512(uint wi, uint kk) {
+    return ((wi & ~15u) << 3u) + (kk << 4u) + (wi & 15u);
+}
+
+uint p953_xoff_256(uint wi, uint kk) {
+    return ((wi & ~7u) << 3u) + (kk << 3u) + (wi & 7u);
 }
 
 float p953_dot4_fma(vec4 w, vec4 x, float s) {

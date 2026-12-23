@@ -2,13 +2,14 @@
 #include "common.glsl"
 #include "p953_common.glsl"
 
-// Batched multi-token (4 tokens/WG) fused shared expert P953 (5-bit packed) gate + up + SwiGLU.
-// Low-VGPR streamed-X design (~44 VGPRs -> zero spilling on Adreno 840!):
-//   - Shares each loaded X vec4 across BOTH gate & up (2x fewer X loads!), 4 X VGPRs vs 48.
-//   - Unpacks each 5b weight ONCE across all 4 tokens.
-// 2 half-waves x 32 lanes = 2 outputs/WG.
-// Dispatch: ((N + 1) / 2, (n_tok + 3) / 4, 1) with 64 threads/group. Requires K % 256 == 0.
+// Batched multi-token fused shared expert P953 (5-bit packed) gate + up + SwiGLU.
+// P953_FAST == 0 (default): 4 tokens/WG, linear X4 layout. Grid: ((N + 1) / 2, (n_tok + 3) / 4, 1).
+// P953_FAST != 0: 8 tokens/WG (2x fewer weight loads & unpack ALU) + coalesced [blk][k][chunk] X4 layout.
+//   Grid: ((N + 1) / 2, (n_tok + 7) / 8, 1).
+// Pure compile-time spec split + ZERO Function arrays + 0 SLM + 0 barriers. Requires K % 256 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint P953_FAST = 0u;
 
 layout(set = 0, binding = 0) readonly buffer XBuf   { vec4 X4[]; };
 layout(set = 0, binding = 1) readonly buffer WgABuf { uvec4 WG_A[]; };
@@ -27,46 +28,37 @@ void dot4_2r_m4(vec4 wg, vec4 wu,
                 uint xb0, uint xb1, uint xb2, uint xb3, uint xo,
                 inout vec4 sg, inout vec4 su) {
     vec4 x;
-    x = X4[xb0 + xo];
-    sg.x = p953_dot4_fma(wg, x, sg.x);
-    su.x = p953_dot4_fma(wu, x, su.x);
-    x = X4[xb1 + xo];
-    sg.y = p953_dot4_fma(wg, x, sg.y);
-    su.y = p953_dot4_fma(wu, x, su.y);
-    x = X4[xb2 + xo];
-    sg.z = p953_dot4_fma(wg, x, sg.z);
-    su.z = p953_dot4_fma(wu, x, su.z);
-    x = X4[xb3 + xo];
-    sg.w = p953_dot4_fma(wg, x, sg.w);
-    su.w = p953_dot4_fma(wu, x, su.w);
+    x = X4[xb0 + xo]; sg.x = p953_dot4_fma(wg, x, sg.x); su.x = p953_dot4_fma(wu, x, su.x);
+    x = X4[xb1 + xo]; sg.y = p953_dot4_fma(wg, x, sg.y); su.y = p953_dot4_fma(wu, x, su.y);
+    x = X4[xb2 + xo]; sg.z = p953_dot4_fma(wg, x, sg.z); su.z = p953_dot4_fma(wu, x, su.z);
+    x = X4[xb3 + xo]; sg.w = p953_dot4_fma(wg, x, sg.w); su.w = p953_dot4_fma(wu, x, su.w);
 }
 
-void accum32_gu_m4(uvec4 wga, uint wgb, float dg,
-                   uvec4 wua, uint wub, float du,
-                   uint xi, uint xb0, uint xb1, uint xb2, uint xb3,
-                   inout vec4 ag, inout vec4 au) {
-    vec4 sg = vec4(0.0), su = vec4(0.0);
-    dot4_2r_m4(p953_dec4(wga.x, 0, 5, 10, 15), p953_dec4(wua.x, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 0u, sg, su);
-    dot4_2r_m4(p953_dec4_split(wga.x, 20, 25, wga.y, 0, 5), p953_dec4_split(wua.x, 20, 25, wua.y, 0, 5), xb0, xb1, xb2, xb3, xi + 1u, sg, su);
-    dot4_2r_m4(p953_dec4(wga.y, 10, 15, 20, 25), p953_dec4(wua.y, 10, 15, 20, 25), xb0, xb1, xb2, xb3, xi + 2u, sg, su);
-    dot4_2r_m4(p953_dec4(wga.z, 0, 5, 10, 15), p953_dec4(wua.z, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 3u, sg, su);
-    dot4_2r_m4(p953_dec4_split(wga.z, 20, 25, wga.w, 0, 5), p953_dec4_split(wua.z, 20, 25, wua.w, 0, 5), xb0, xb1, xb2, xb3, xi + 4u, sg, su);
-    dot4_2r_m4(p953_dec4(wga.w, 10, 15, 20, 25), p953_dec4(wua.w, 10, 15, 20, 25), xb0, xb1, xb2, xb3, xi + 5u, sg, su);
-    dot4_2r_m4(p953_dec4(wgb, 0, 5, 10, 15), p953_dec4(wub, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 6u, sg, su);
-    uint hg = p953_hi10(wga, wgb), hu = p953_hi10(wua, wub);
-    dot4_2r_m4(p953_dec4_split(wgb, 20, 25, hg, 0, 5), p953_dec4_split(wub, 20, 25, hu, 0, 5), xb0, xb1, xb2, xb3, xi + 7u, sg, su);
-    ag = fma(sg, vec4(dg), ag);
-    au = fma(su, vec4(du), au);
+void dot4_2r_m8(vec4 wg, vec4 wu,
+                uint xb0, uint xb1, uint xb2, uint xb3,
+                uint xb4, uint xb5, uint xb6, uint xb7,
+                uint xo,
+                inout vec4 sga, inout vec4 sgb,
+                inout vec4 sua, inout vec4 sub) {
+    vec4 x;
+    x = X4[xb0 + xo]; sga.x = p953_dot4_fma(wg, x, sga.x); sua.x = p953_dot4_fma(wu, x, sua.x);
+    x = X4[xb1 + xo]; sga.y = p953_dot4_fma(wg, x, sga.y); sua.y = p953_dot4_fma(wu, x, sua.y);
+    x = X4[xb2 + xo]; sga.z = p953_dot4_fma(wg, x, sga.z); sua.z = p953_dot4_fma(wu, x, sua.z);
+    x = X4[xb3 + xo]; sga.w = p953_dot4_fma(wg, x, sga.w); sua.w = p953_dot4_fma(wu, x, sua.w);
+    x = X4[xb4 + xo]; sgb.x = p953_dot4_fma(wg, x, sgb.x); sub.x = p953_dot4_fma(wu, x, sub.x);
+    x = X4[xb5 + xo]; sgb.y = p953_dot4_fma(wg, x, sgb.y); sub.y = p953_dot4_fma(wu, x, sub.y);
+    x = X4[xb6 + xo]; sgb.z = p953_dot4_fma(wg, x, sgb.z); sub.z = p953_dot4_fma(wu, x, sub.z);
+    x = X4[xb7 + xo]; sgb.w = p953_dot4_fma(wg, x, sgb.w); sub.w = p953_dot4_fma(wu, x, sub.w);
+}
+
+void store_swiglu(uint tok, uint c0, float g, float u) {
+    Y[tok * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(g)))) * bf(to_bf16(u)));
 }
 
 void main() {
     uint hw   = gl_LocalInvocationID.x >> 5u;
     uint lane = gl_LocalInvocationID.x & 31u;
     uint c0   = gl_WorkGroupID.x * 2u + hw;
-    uint tok0 = gl_WorkGroupID.y * 4u;
-    if (c0 >= pc.n || tok0 >= pc.n_tok) return;
-
-    uint cnt = min(4u, pc.n_tok - tok0);
     uint K4 = pc.k >> 2u;
     uint row_bytes = p953_row_bytes(pc.k);
     uint wa0 = c0 * (row_bytes >> 4u);
@@ -77,41 +69,106 @@ void main() {
     uint lgrp_w = lgrp >> 1u;
     bool lgrp_hi = (lgrp & 1u) != 0u;
 
+    if (P953_FAST != 0u) {
+        uint tok0 = gl_WorkGroupID.y * 8u;
+        if (c0 >= pc.n || tok0 >= pc.n_tok) return;
+        uint cnt = min(8u, pc.n_tok - tok0);
+
+        uint xb0 = tok0 * K4;
+        uint xb1 = (tok0 + min(1u, cnt - 1u)) * K4;
+        uint xb2 = (tok0 + min(2u, cnt - 1u)) * K4;
+        uint xb3 = (tok0 + min(3u, cnt - 1u)) * K4;
+        uint xb4 = (tok0 + min(4u, cnt - 1u)) * K4;
+        uint xb5 = (tok0 + min(5u, cnt - 1u)) * K4;
+        uint xb6 = (tok0 + min(6u, cnt - 1u)) * K4;
+        uint xb7 = (tok0 + min(7u, cnt - 1u)) * K4;
+
+        vec4 ag_a = vec4(0.0), ag_b = vec4(0.0), au_a = vec4(0.0), au_b = vec4(0.0);
+        for (uint base = 0u; base < K32; base += 32u) {
+            uint wi = base + lane;
+            if (wi < K32) {
+                uint sci = (base >> 4u) + lgrp_w;
+                uvec4 wga = WG_A[wa0 + wi], wua = WU_A[wa0 + wi];
+                uint  wgb = WG_B[wb0 + wi], wub = WU_B[wb0 + wi];
+                vec4 sga = vec4(0.0), sgb = vec4(0.0), sua = vec4(0.0), sub = vec4(0.0);
+                dot4_2r_m8(p953_dec4(wga.x, 0, 5, 10, 15), p953_dec4(wua.x, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_2048(wi, 0u), sga, sgb, sua, sub);
+                dot4_2r_m8(p953_dec4_split(wga.x, 20, 25, wga.y, 0, 5), p953_dec4_split(wua.x, 20, 25, wua.y, 0, 5), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_2048(wi, 1u), sga, sgb, sua, sub);
+                dot4_2r_m8(p953_dec4(wga.y, 10, 15, 20, 25), p953_dec4(wua.y, 10, 15, 20, 25), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_2048(wi, 2u), sga, sgb, sua, sub);
+                dot4_2r_m8(p953_dec4(wga.z, 0, 5, 10, 15), p953_dec4(wua.z, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_2048(wi, 3u), sga, sgb, sua, sub);
+                dot4_2r_m8(p953_dec4_split(wga.z, 20, 25, wga.w, 0, 5), p953_dec4_split(wua.z, 20, 25, wua.w, 0, 5), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_2048(wi, 4u), sga, sgb, sua, sub);
+                dot4_2r_m8(p953_dec4(wga.w, 10, 15, 20, 25), p953_dec4(wua.w, 10, 15, 20, 25), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_2048(wi, 5u), sga, sgb, sua, sub);
+                dot4_2r_m8(p953_dec4(wgb, 0, 5, 10, 15), p953_dec4(wub, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_2048(wi, 6u), sga, sgb, sua, sub);
+                uint hg = p953_hi10(wga, wgb), hu = p953_hi10(wua, wub);
+                dot4_2r_m8(p953_dec4_split(wgb, 20, 25, hg, 0, 5), p953_dec4_split(wub, 20, 25, hu, 0, 5), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_2048(wi, 7u), sga, sgb, sua, sub);
+                vec2 spg = unpackHalf2x16(WG_B[sc0 + sci]); float dg = lgrp_hi ? spg.y : spg.x;
+                vec2 spu = unpackHalf2x16(WU_B[sc0 + sci]); float du = lgrp_hi ? spu.y : spu.x;
+                ag_a = fma(sga, vec4(dg), ag_a); ag_b = fma(sgb, vec4(dg), ag_b);
+                au_a = fma(sua, vec4(du), au_a); au_b = fma(sub, vec4(du), au_b);
+            }
+        }
+        float g0 = xor_reduce32(ag_a.x), u0 = xor_reduce32(au_a.x);
+        float g1 = xor_reduce32(ag_a.y), u1 = xor_reduce32(au_a.y);
+        float g2 = xor_reduce32(ag_a.z), u2 = xor_reduce32(au_a.z);
+        float g3 = xor_reduce32(ag_a.w), u3 = xor_reduce32(au_a.w);
+        float g4 = xor_reduce32(ag_b.x), u4 = xor_reduce32(au_b.x);
+        float g5 = xor_reduce32(ag_b.y), u5 = xor_reduce32(au_b.y);
+        float g6 = xor_reduce32(ag_b.z), u6 = xor_reduce32(au_b.z);
+        float g7 = xor_reduce32(ag_b.w), u7 = xor_reduce32(au_b.w);
+        if (lane == 0u) {
+            store_swiglu(tok0 + 0u, c0, g0, u0);
+            if (cnt >= 2u) store_swiglu(tok0 + 1u, c0, g1, u1);
+            if (cnt >= 3u) store_swiglu(tok0 + 2u, c0, g2, u2);
+            if (cnt >= 4u) store_swiglu(tok0 + 3u, c0, g3, u3);
+            if (cnt >= 5u) store_swiglu(tok0 + 4u, c0, g4, u4);
+            if (cnt >= 6u) store_swiglu(tok0 + 5u, c0, g5, u5);
+            if (cnt >= 7u) store_swiglu(tok0 + 6u, c0, g6, u6);
+            if (cnt >= 8u) store_swiglu(tok0 + 7u, c0, g7, u7);
+        }
+        return;
+    }
+
+    uint tok0 = gl_WorkGroupID.y * 4u;
+    if (c0 >= pc.n || tok0 >= pc.n_tok) return;
+    uint cnt = min(4u, pc.n_tok - tok0);
+
     uint xb0 = tok0 * K4;
     uint xb1 = (tok0 + min(1u, cnt - 1u)) * K4;
     uint xb2 = (tok0 + min(2u, cnt - 1u)) * K4;
     uint xb3 = (tok0 + min(3u, cnt - 1u)) * K4;
 
     vec4 ag = vec4(0.0), au = vec4(0.0);
-
     for (uint base = 0u; base < K32; base += 32u) {
         uint wi = base + lane;
         if (wi < K32) {
             uint sci = (base >> 4u) + lgrp_w;
-            vec2 spg = unpackHalf2x16(WG_B[sc0 + sci]);
-            vec2 spu = unpackHalf2x16(WU_B[sc0 + sci]);
-            accum32_gu_m4(WG_A[wa0 + wi], WG_B[wb0 + wi], lgrp_hi ? spg.y : spg.x,
-                          WU_A[wa0 + wi], WU_B[wb0 + wi], lgrp_hi ? spu.y : spu.x,
-                          wi << 3u, xb0, xb1, xb2, xb3, ag, au);
+            uint xi = wi << 3u;
+            uvec4 wga = WG_A[wa0 + wi], wua = WU_A[wa0 + wi];
+            uint  wgb = WG_B[wb0 + wi], wub = WU_B[wb0 + wi];
+            vec4 sg = vec4(0.0), su = vec4(0.0);
+            dot4_2r_m4(p953_dec4(wga.x, 0, 5, 10, 15), p953_dec4(wua.x, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 0u, sg, su);
+            dot4_2r_m4(p953_dec4_split(wga.x, 20, 25, wga.y, 0, 5), p953_dec4_split(wua.x, 20, 25, wua.y, 0, 5), xb0, xb1, xb2, xb3, xi + 1u, sg, su);
+            dot4_2r_m4(p953_dec4(wga.y, 10, 15, 20, 25), p953_dec4(wua.y, 10, 15, 20, 25), xb0, xb1, xb2, xb3, xi + 2u, sg, su);
+            dot4_2r_m4(p953_dec4(wga.z, 0, 5, 10, 15), p953_dec4(wua.z, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 3u, sg, su);
+            dot4_2r_m4(p953_dec4_split(wga.z, 20, 25, wga.w, 0, 5), p953_dec4_split(wua.z, 20, 25, wua.w, 0, 5), xb0, xb1, xb2, xb3, xi + 4u, sg, su);
+            dot4_2r_m4(p953_dec4(wga.w, 10, 15, 20, 25), p953_dec4(wua.w, 10, 15, 20, 25), xb0, xb1, xb2, xb3, xi + 5u, sg, su);
+            dot4_2r_m4(p953_dec4(wgb, 0, 5, 10, 15), p953_dec4(wub, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 6u, sg, su);
+            uint hg = p953_hi10(wga, wgb), hu = p953_hi10(wua, wub);
+            dot4_2r_m4(p953_dec4_split(wgb, 20, 25, hg, 0, 5), p953_dec4_split(wub, 20, 25, hu, 0, 5), xb0, xb1, xb2, xb3, xi + 7u, sg, su);
+            vec2 spg = unpackHalf2x16(WG_B[sc0 + sci]); float dg = lgrp_hi ? spg.y : spg.x;
+            vec2 spu = unpackHalf2x16(WU_B[sc0 + sci]); float du = lgrp_hi ? spu.y : spu.x;
+            ag = fma(sg, vec4(dg), ag);
+            au = fma(su, vec4(du), au);
         }
     }
 
-    float rg[4] = float[4](
-        xor_reduce32(ag.x),
-        cnt >= 2u ? xor_reduce32(ag.y) : 0.0,
-        cnt >= 3u ? xor_reduce32(ag.z) : 0.0,
-        cnt >= 4u ? xor_reduce32(ag.w) : 0.0
-    );
-    float ru[4] = float[4](
-        xor_reduce32(au.x),
-        cnt >= 2u ? xor_reduce32(au.y) : 0.0,
-        cnt >= 3u ? xor_reduce32(au.z) : 0.0,
-        cnt >= 4u ? xor_reduce32(au.w) : 0.0
-    );
-
+    float g0 = xor_reduce32(ag.x), u0 = xor_reduce32(au.x);
+    float g1 = xor_reduce32(ag.y), u1 = xor_reduce32(au.y);
+    float g2 = xor_reduce32(ag.z), u2 = xor_reduce32(au.z);
+    float g3 = xor_reduce32(ag.w), u3 = xor_reduce32(au.w);
     if (lane == 0u) {
-        for (uint t = 0u; t < cnt; ++t) {
-            Y[(tok0 + t) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(rg[t])))) * bf(to_bf16(ru[t])));
-        }
+        store_swiglu(tok0 + 0u, c0, g0, u0);
+        if (cnt >= 2u) store_swiglu(tok0 + 1u, c0, g1, u1);
+        if (cnt >= 3u) store_swiglu(tok0 + 2u, c0, g2, u2);
+        if (cnt >= 4u) store_swiglu(tok0 + 3u, c0, g3, u3);
     }
 }

@@ -9,12 +9,14 @@
 // Eliminates 81 standalone B=2048 rotation dispatches + GPU pipeline barriers per token!
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint COAL_X = 0u;
+
 layout(set = 0, binding = 0) buffer HBuf           { uvec4 H8[]; };
 layout(set = 0, binding = 1) readonly buffer BrBuf { uvec4 BR8[]; };
 layout(set = 0, binding = 2) readonly buffer InjBuf{ uint16_t INJ[]; };
 layout(set = 0, binding = 3) readonly buffer NwBuf { vec4 NW4[]; };
 layout(set = 0, binding = 4) writeonly buffer OutBuf { uvec4 OUT8[]; };
-layout(set = 0, binding = 5) readonly buffer SignBuf { int8_t SIGNS[]; };
+layout(set = 0, binding = 5) readonly buffer SignBuf { uint SIGNS4[]; };
 layout(set = 0, binding = 6) writeonly buffer RotBuf { vec4 ROT4[]; };
 
 layout(push_constant) uniform PC {
@@ -28,25 +30,30 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared float warp_part[8];
-shared float fwht[2048];
+// Padded 4 x 528 SLM layout (idx + (idx >> 5)) eliminates 16-way write / 8-way read bank conflicts.
+shared float fwht[4][528];
 
 const float INV_SQRT_2048 = 0.02209708691207961;
 
-uint pack2_bf16(float a, float b) {
-    return uint(to_bf16(a)) | (uint(to_bf16(b)) << 16u);
-}
+uint fwht_pad(uint x) { return x + (x >> 5u); }
 
 // Fast B=2048 FWHT across 256 threads (4 x 64-lane subgroups x 8 contiguous elems/thread):
 //   h=1,2,4 local in regs; h=8..256 via subgroupShuffleXor (0 barriers on 64-lane Adreno!);
-//   1 shared barrier + local 4-point butterfly for h=512,1024 -> coalesced vec4 ROT4 stores!
+//   1 bank-conflict-free shared barrier + local 4-point butterfly for h=512,1024 -> coalesced vec4 ROT4 stores!
 void fwht2048_and_store(uint tid, uint rot4_dst,
                         float v0, float v1, float v2, float v3,
                         float v4, float v5, float v6, float v7) {
-    uint i0 = tid << 3u;
-    v0 *= float(SIGNS[i0 + 0u]); v1 *= float(SIGNS[i0 + 1u]);
-    v2 *= float(SIGNS[i0 + 2u]); v3 *= float(SIGNS[i0 + 3u]);
-    v4 *= float(SIGNS[i0 + 4u]); v5 *= float(SIGNS[i0 + 5u]);
-    v6 *= float(SIGNS[i0 + 6u]); v7 *= float(SIGNS[i0 + 7u]);
+    uint s0 = SIGNS4[tid << 1u];
+    uint s1 = SIGNS4[(tid << 1u) + 1u];
+    v0 = uintBitsToFloat(floatBitsToUint(v0) ^ ((s0 & 0x80u) << 24u));
+    v1 = uintBitsToFloat(floatBitsToUint(v1) ^ ((s0 & 0x8000u) << 16u));
+    v2 = uintBitsToFloat(floatBitsToUint(v2) ^ ((s0 & 0x800000u) << 8u));
+    v3 = uintBitsToFloat(floatBitsToUint(v3) ^ (s0 & 0x80000000u));
+    v4 = uintBitsToFloat(floatBitsToUint(v4) ^ ((s1 & 0x80u) << 24u));
+    v5 = uintBitsToFloat(floatBitsToUint(v5) ^ ((s1 & 0x8000u) << 16u));
+    v6 = uintBitsToFloat(floatBitsToUint(v6) ^ ((s1 & 0x800000u) << 8u));
+    v7 = uintBitsToFloat(floatBitsToUint(v7) ^ (s1 & 0x80000000u));
+
     // Stage h = 1, 2, 4
     float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
     float a4 = v4 + v5, a5 = v4 - v5, a6 = v6 + v7, a7 = v6 - v7;
@@ -68,6 +75,10 @@ void fwht2048_and_store(uint tid, uint rot4_dst,
         float p7 = subgroupShuffleXor(v7, s); v7 = lo ? (v7 + p7) : (p7 - v7);
     }
 
+    uint qid = tid >> 6u;          // 0..3 (quarter of 2048)
+    uint lo8 = (tid & 63u) << 3u;  // 0..504 step 8
+    uint sp  = fwht_pad(lo8);
+
     // Stage h = 256 (0 barriers on 64-lane Adreno; 1 shared exchange on 32-lane desktop)
     if (gl_SubgroupSize >= 64u) {
         bool lo = ((tid & 32u) == 0u);
@@ -79,43 +90,63 @@ void fwht2048_and_store(uint tid, uint rot4_dst,
         float p5 = subgroupShuffleXor(v5, 32u); v5 = lo ? (v5 + p5) : (p5 - v5);
         float p6 = subgroupShuffleXor(v6, 32u); v6 = lo ? (v6 + p6) : (p6 - v6);
         float p7 = subgroupShuffleXor(v7, 32u); v7 = lo ? (v7 + p7) : (p7 - v7);
-        fwht[i0 + 0u] = v0; fwht[i0 + 1u] = v1; fwht[i0 + 2u] = v2; fwht[i0 + 3u] = v3;
-        fwht[i0 + 4u] = v4; fwht[i0 + 5u] = v5; fwht[i0 + 6u] = v6; fwht[i0 + 7u] = v7;
+        fwht[qid][sp + 0u] = v0; fwht[qid][sp + 1u] = v1; fwht[qid][sp + 2u] = v2; fwht[qid][sp + 3u] = v3;
+        fwht[qid][sp + 4u] = v4; fwht[qid][sp + 5u] = v5; fwht[qid][sp + 6u] = v6; fwht[qid][sp + 7u] = v7;
         barrier();
     } else {
-        fwht[i0 + 0u] = v0; fwht[i0 + 1u] = v1; fwht[i0 + 2u] = v2; fwht[i0 + 3u] = v3;
-        fwht[i0 + 4u] = v4; fwht[i0 + 5u] = v5; fwht[i0 + 6u] = v6; fwht[i0 + 7u] = v7;
+        fwht[qid][sp + 0u] = v0; fwht[qid][sp + 1u] = v1; fwht[qid][sp + 2u] = v2; fwht[qid][sp + 3u] = v3;
+        fwht[qid][sp + 4u] = v4; fwht[qid][sp + 5u] = v5; fwht[qid][sp + 6u] = v6; fwht[qid][sp + 7u] = v7;
         barrier();
-        uint po = (tid ^ 32u) << 3u;
+        uint pp = fwht_pad(((tid ^ 32u) & 63u) << 3u);
         bool lo = ((tid & 32u) == 0u);
-        float p0 = fwht[po + 0u]; v0 = lo ? (v0 + p0) : (p0 - v0);
-        float p1 = fwht[po + 1u]; v1 = lo ? (v1 + p1) : (p1 - v1);
-        float p2 = fwht[po + 2u]; v2 = lo ? (v2 + p2) : (p2 - v2);
-        float p3 = fwht[po + 3u]; v3 = lo ? (v3 + p3) : (p3 - v3);
-        float p4 = fwht[po + 4u]; v4 = lo ? (v4 + p4) : (p4 - v4);
-        float p5 = fwht[po + 5u]; v5 = lo ? (v5 + p5) : (p5 - v5);
-        float p6 = fwht[po + 6u]; v6 = lo ? (v6 + p6) : (p6 - v6);
-        float p7 = fwht[po + 7u]; v7 = lo ? (v7 + p7) : (p7 - v7);
+        float p0 = fwht[qid][pp + 0u]; v0 = lo ? (v0 + p0) : (p0 - v0);
+        float p1 = fwht[qid][pp + 1u]; v1 = lo ? (v1 + p1) : (p1 - v1);
+        float p2 = fwht[qid][pp + 2u]; v2 = lo ? (v2 + p2) : (p2 - v2);
+        float p3 = fwht[qid][pp + 3u]; v3 = lo ? (v3 + p3) : (p3 - v3);
+        float p4 = fwht[qid][pp + 4u]; v4 = lo ? (v4 + p4) : (p4 - v4);
+        float p5 = fwht[qid][pp + 5u]; v5 = lo ? (v5 + p5) : (p5 - v5);
+        float p6 = fwht[qid][pp + 6u]; v6 = lo ? (v6 + p6) : (p6 - v6);
+        float p7 = fwht[qid][pp + 7u]; v7 = lo ? (v7 + p7) : (p7 - v7);
         barrier();
-        fwht[i0 + 0u] = v0; fwht[i0 + 1u] = v1; fwht[i0 + 2u] = v2; fwht[i0 + 3u] = v3;
-        fwht[i0 + 4u] = v4; fwht[i0 + 5u] = v5; fwht[i0 + 6u] = v6; fwht[i0 + 7u] = v7;
+        fwht[qid][sp + 0u] = v0; fwht[qid][sp + 1u] = v1; fwht[qid][sp + 2u] = v2; fwht[qid][sp + 3u] = v3;
+        fwht[qid][sp + 4u] = v4; fwht[qid][sp + 5u] = v5; fwht[qid][sp + 6u] = v6; fwht[qid][sp + 7u] = v7;
         barrier();
     }
 
     // Stages h = 512, 1024 -> 2 coalesced vec4 stores per thread (512 vec4s = 2048 floats)
-    uint q = tid & 127u;
-    uint j = q << 2u;
-    vec4 x0 = vec4(fwht[j + 0u],    fwht[j + 1u],    fwht[j + 2u],    fwht[j + 3u]);
-    vec4 x1 = vec4(fwht[j + 512u],  fwht[j + 513u],  fwht[j + 514u],  fwht[j + 515u]);
-    vec4 x2 = vec4(fwht[j + 1024u], fwht[j + 1025u], fwht[j + 1026u], fwht[j + 1027u]);
-    vec4 x3 = vec4(fwht[j + 1536u], fwht[j + 1537u], fwht[j + 1538u], fwht[j + 1539u]);
-    vec4 s0 = x0 + x1, s1 = x0 - x1, s2 = x2 + x3, s3 = x2 - x3;
-    if (tid < 128u) {
-        ROT4[rot4_dst + 0u   + q] = (s0 + s2) * INV_SQRT_2048;
-        ROT4[rot4_dst + 128u + q] = (s1 + s3) * INV_SQRT_2048;
+    if (COAL_X != 0u) {
+        uint t128 = tid & 127u;
+        uint kk   = t128 >> 4u;             // 0..7
+        uint c16  = t128 & 15u;             // 0..15 (16 contiguous vec4s = 256B coalesced store!)
+        uint j    = fwht_pad((c16 << 5u) + (kk << 2u));
+        vec4 x0 = vec4(fwht[0][j + 0u], fwht[0][j + 1u], fwht[0][j + 2u], fwht[0][j + 3u]);
+        vec4 x1 = vec4(fwht[1][j + 0u], fwht[1][j + 1u], fwht[1][j + 2u], fwht[1][j + 3u]);
+        vec4 x2 = vec4(fwht[2][j + 0u], fwht[2][j + 1u], fwht[2][j + 2u], fwht[2][j + 3u]);
+        vec4 x3 = vec4(fwht[3][j + 0u], fwht[3][j + 1u], fwht[3][j + 2u], fwht[3][j + 3u]);
+        vec4 u0 = x0 + x1, u1 = x0 - x1, u2 = x2 + x3, u3 = x2 - x3;
+        uint kb = rot4_dst + (kk << 6u);
+        if (tid < 128u) {
+            ROT4[kb + 0u  + c16] = (u0 + u2) * INV_SQRT_2048;
+            ROT4[kb + 16u + c16] = (u1 + u3) * INV_SQRT_2048;
+        } else {
+            ROT4[kb + 32u + c16] = (u0 - u2) * INV_SQRT_2048;
+            ROT4[kb + 48u + c16] = (u1 - u3) * INV_SQRT_2048;
+        }
     } else {
-        ROT4[rot4_dst + 256u + q] = (s0 - s2) * INV_SQRT_2048;
-        ROT4[rot4_dst + 384u + q] = (s1 - s3) * INV_SQRT_2048;
+        uint q = tid & 127u;
+        uint j = fwht_pad(q << 2u);
+        vec4 x0 = vec4(fwht[0][j + 0u], fwht[0][j + 1u], fwht[0][j + 2u], fwht[0][j + 3u]);
+        vec4 x1 = vec4(fwht[1][j + 0u], fwht[1][j + 1u], fwht[1][j + 2u], fwht[1][j + 3u]);
+        vec4 x2 = vec4(fwht[2][j + 0u], fwht[2][j + 1u], fwht[2][j + 2u], fwht[2][j + 3u]);
+        vec4 x3 = vec4(fwht[3][j + 0u], fwht[3][j + 1u], fwht[3][j + 2u], fwht[3][j + 3u]);
+        vec4 u0 = x0 + x1, u1 = x0 - x1, u2 = x2 + x3, u3 = x2 - x3;
+        if (tid < 128u) {
+            ROT4[rot4_dst + 0u   + q] = (u0 + u2) * INV_SQRT_2048;
+            ROT4[rot4_dst + 128u + q] = (u1 + u3) * INV_SQRT_2048;
+        } else {
+            ROT4[rot4_dst + 256u + q] = (u0 - u2) * INV_SQRT_2048;
+            ROT4[rot4_dst + 384u + q] = (u1 - u3) * INV_SQRT_2048;
+        }
     }
 }
 

@@ -7,14 +7,14 @@
 // Dispatch: (streams, n_tok, 1) with 256 threads/group. Requires hidden % 2048 == 0 and b_off % 8 == 0.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout(constant_id = 0) const uint LORA_BF16 = 0u;
+layout(constant_id = 0) const uint SPEC_FLAGS = 0u; // bit 0: LORA_BF16, bit 1: COAL_X
 
 layout(set = 0, binding = 0) buffer HBuf             { uvec4 H8[]; };
 layout(set = 0, binding = 1) readonly buffer BrBuf   { uvec4 BR8[]; };
 layout(set = 0, binding = 2) readonly buffer InjBuf  { uint16_t INJ[]; };
 layout(set = 0, binding = 3) readonly buffer NwBuf   { vec4 NW4[]; };
 layout(set = 0, binding = 4) writeonly buffer OutBuf { uvec4 OUT8[]; };
-layout(set = 0, binding = 5) readonly buffer SignBuf { int8_t SIGNS[]; };
+layout(set = 0, binding = 5) readonly buffer SignBuf { uint SIGNS4[]; };
 layout(set = 0, binding = 6) writeonly buffer RotBuf { vec4 ROT4[]; };
 layout(set = 0, binding = 7) readonly buffer LoraWBuf { uvec4 LORA_W4[]; }; // B_T [rank, hidden]
 layout(set = 0, binding = 8) readonly buffer LoraHBuf { float LORA_H[]; };  // H [n_tok, rank]
@@ -34,14 +34,16 @@ layout(push_constant) uniform PC {
 
 shared float warp_part[8];
 shared float sh_h[64];
-shared float fwht[2048];
+shared float fwht[4][528];
 
 const float INV_SQRT_2048 = 0.02209708691207961;
+
+uint fwht_pad(uint x) { return x + (x >> 5u); }
 
 void accum_lora_b8(uint row_elem, uint idx8, float hr,
                    inout float d0, inout float d1, inout float d2, inout float d3,
                    inout float d4, inout float d5, inout float d6, inout float d7) {
-    if (LORA_BF16 != 0u) {
+    if ((SPEC_FLAGS & 1u) != 0u) {
         uvec4 pk = LORA_W4[(row_elem >> 3u) + idx8];
         d0 = fma(uintBitsToFloat((pk.x & 0xffffu) << 16u), hr, d0);
         d1 = fma(uintBitsToFloat(pk.x & 0xffff0000u),      hr, d1);
@@ -65,11 +67,17 @@ void accum_lora_b8(uint row_elem, uint idx8, float hr,
 void fwht2048_and_store(uint tid, uint rot4_dst,
                         float v0, float v1, float v2, float v3,
                         float v4, float v5, float v6, float v7) {
-    uint i0 = tid << 3u;
-    v0 *= float(SIGNS[i0 + 0u]); v1 *= float(SIGNS[i0 + 1u]);
-    v2 *= float(SIGNS[i0 + 2u]); v3 *= float(SIGNS[i0 + 3u]);
-    v4 *= float(SIGNS[i0 + 4u]); v5 *= float(SIGNS[i0 + 5u]);
-    v6 *= float(SIGNS[i0 + 6u]); v7 *= float(SIGNS[i0 + 7u]);
+    uint s0 = SIGNS4[tid << 1u];
+    uint s1 = SIGNS4[(tid << 1u) + 1u];
+    v0 = uintBitsToFloat(floatBitsToUint(v0) ^ ((s0 & 0x80u) << 24u));
+    v1 = uintBitsToFloat(floatBitsToUint(v1) ^ ((s0 & 0x8000u) << 16u));
+    v2 = uintBitsToFloat(floatBitsToUint(v2) ^ ((s0 & 0x800000u) << 8u));
+    v3 = uintBitsToFloat(floatBitsToUint(v3) ^ (s0 & 0x80000000u));
+    v4 = uintBitsToFloat(floatBitsToUint(v4) ^ ((s1 & 0x80u) << 24u));
+    v5 = uintBitsToFloat(floatBitsToUint(v5) ^ ((s1 & 0x8000u) << 16u));
+    v6 = uintBitsToFloat(floatBitsToUint(v6) ^ ((s1 & 0x800000u) << 8u));
+    v7 = uintBitsToFloat(floatBitsToUint(v7) ^ (s1 & 0x80000000u));
+
     float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
     float a4 = v4 + v5, a5 = v4 - v5, a6 = v6 + v7, a7 = v6 - v7;
     float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
@@ -89,6 +97,9 @@ void fwht2048_and_store(uint tid, uint rot4_dst,
         float p7 = subgroupShuffleXor(v7, s); v7 = lo ? (v7 + p7) : (p7 - v7);
     }
 
+    uint qid = tid >> 6u;
+    uint sp  = fwht_pad((tid & 63u) << 3u);
+
     if (gl_SubgroupSize >= 64u) {
         bool lo = ((tid & 32u) == 0u);
         float p0 = subgroupShuffleXor(v0, 32u); v0 = lo ? (v0 + p0) : (p0 - v0);
@@ -99,42 +110,62 @@ void fwht2048_and_store(uint tid, uint rot4_dst,
         float p5 = subgroupShuffleXor(v5, 32u); v5 = lo ? (v5 + p5) : (p5 - v5);
         float p6 = subgroupShuffleXor(v6, 32u); v6 = lo ? (v6 + p6) : (p6 - v6);
         float p7 = subgroupShuffleXor(v7, 32u); v7 = lo ? (v7 + p7) : (p7 - v7);
-        fwht[i0 + 0u] = v0; fwht[i0 + 1u] = v1; fwht[i0 + 2u] = v2; fwht[i0 + 3u] = v3;
-        fwht[i0 + 4u] = v4; fwht[i0 + 5u] = v5; fwht[i0 + 6u] = v6; fwht[i0 + 7u] = v7;
+        fwht[qid][sp + 0u] = v0; fwht[qid][sp + 1u] = v1; fwht[qid][sp + 2u] = v2; fwht[qid][sp + 3u] = v3;
+        fwht[qid][sp + 4u] = v4; fwht[qid][sp + 5u] = v5; fwht[qid][sp + 6u] = v6; fwht[qid][sp + 7u] = v7;
         barrier();
     } else {
-        fwht[i0 + 0u] = v0; fwht[i0 + 1u] = v1; fwht[i0 + 2u] = v2; fwht[i0 + 3u] = v3;
-        fwht[i0 + 4u] = v4; fwht[i0 + 5u] = v5; fwht[i0 + 6u] = v6; fwht[i0 + 7u] = v7;
+        fwht[qid][sp + 0u] = v0; fwht[qid][sp + 1u] = v1; fwht[qid][sp + 2u] = v2; fwht[qid][sp + 3u] = v3;
+        fwht[qid][sp + 4u] = v4; fwht[qid][sp + 5u] = v5; fwht[qid][sp + 6u] = v6; fwht[qid][sp + 7u] = v7;
         barrier();
-        uint po = (tid ^ 32u) << 3u;
+        uint pp = fwht_pad(((tid ^ 32u) & 63u) << 3u);
         bool lo = ((tid & 32u) == 0u);
-        float p0 = fwht[po + 0u]; v0 = lo ? (v0 + p0) : (p0 - v0);
-        float p1 = fwht[po + 1u]; v1 = lo ? (v1 + p1) : (p1 - v1);
-        float p2 = fwht[po + 2u]; v2 = lo ? (v2 + p2) : (p2 - v2);
-        float p3 = fwht[po + 3u]; v3 = lo ? (v3 + p3) : (p3 - v3);
-        float p4 = fwht[po + 4u]; v4 = lo ? (v4 + p4) : (p4 - v4);
-        float p5 = fwht[po + 5u]; v5 = lo ? (v5 + p5) : (p5 - v5);
-        float p6 = fwht[po + 6u]; v6 = lo ? (v6 + p6) : (p6 - v6);
-        float p7 = fwht[po + 7u]; v7 = lo ? (v7 + p7) : (p7 - v7);
+        float p0 = fwht[qid][pp + 0u]; v0 = lo ? (v0 + p0) : (p0 - v0);
+        float p1 = fwht[qid][pp + 1u]; v1 = lo ? (v1 + p1) : (p1 - v1);
+        float p2 = fwht[qid][pp + 2u]; v2 = lo ? (v2 + p2) : (p2 - v2);
+        float p3 = fwht[qid][pp + 3u]; v3 = lo ? (v3 + p3) : (p3 - v3);
+        float p4 = fwht[qid][pp + 4u]; v4 = lo ? (v4 + p4) : (p4 - v4);
+        float p5 = fwht[qid][pp + 5u]; v5 = lo ? (v5 + p5) : (p5 - v5);
+        float p6 = fwht[qid][pp + 6u]; v6 = lo ? (v6 + p6) : (p6 - v6);
+        float p7 = fwht[qid][pp + 7u]; v7 = lo ? (v7 + p7) : (p7 - v7);
         barrier();
-        fwht[i0 + 0u] = v0; fwht[i0 + 1u] = v1; fwht[i0 + 2u] = v2; fwht[i0 + 3u] = v3;
-        fwht[i0 + 4u] = v4; fwht[i0 + 5u] = v5; fwht[i0 + 6u] = v6; fwht[i0 + 7u] = v7;
+        fwht[qid][sp + 0u] = v0; fwht[qid][sp + 1u] = v1; fwht[qid][sp + 2u] = v2; fwht[qid][sp + 3u] = v3;
+        fwht[qid][sp + 4u] = v4; fwht[qid][sp + 5u] = v5; fwht[qid][sp + 6u] = v6; fwht[qid][sp + 7u] = v7;
         barrier();
     }
 
-    uint q = tid & 127u;
-    uint j = q << 2u;
-    vec4 x0 = vec4(fwht[j + 0u],    fwht[j + 1u],    fwht[j + 2u],    fwht[j + 3u]);
-    vec4 x1 = vec4(fwht[j + 512u],  fwht[j + 513u],  fwht[j + 514u],  fwht[j + 515u]);
-    vec4 x2 = vec4(fwht[j + 1024u], fwht[j + 1025u], fwht[j + 1026u], fwht[j + 1027u]);
-    vec4 x3 = vec4(fwht[j + 1536u], fwht[j + 1537u], fwht[j + 1538u], fwht[j + 1539u]);
-    vec4 s0 = x0 + x1, s1 = x0 - x1, s2 = x2 + x3, s3 = x2 - x3;
-    if (tid < 128u) {
-        ROT4[rot4_dst + 0u   + q] = (s0 + s2) * INV_SQRT_2048;
-        ROT4[rot4_dst + 128u + q] = (s1 + s3) * INV_SQRT_2048;
+    if ((SPEC_FLAGS & 2u) != 0u) {
+        uint t128 = tid & 127u;
+        uint kk   = t128 >> 4u;
+        uint c16  = t128 & 15u;
+        uint j    = fwht_pad((c16 << 5u) + (kk << 2u));
+        vec4 x0 = vec4(fwht[0][j + 0u], fwht[0][j + 1u], fwht[0][j + 2u], fwht[0][j + 3u]);
+        vec4 x1 = vec4(fwht[1][j + 0u], fwht[1][j + 1u], fwht[1][j + 2u], fwht[1][j + 3u]);
+        vec4 x2 = vec4(fwht[2][j + 0u], fwht[2][j + 1u], fwht[2][j + 2u], fwht[2][j + 3u]);
+        vec4 x3 = vec4(fwht[3][j + 0u], fwht[3][j + 1u], fwht[3][j + 2u], fwht[3][j + 3u]);
+        vec4 u0 = x0 + x1, u1 = x0 - x1, u2 = x2 + x3, u3 = x2 - x3;
+        uint kb = rot4_dst + (kk << 6u);
+        if (tid < 128u) {
+            ROT4[kb + 0u  + c16] = (u0 + u2) * INV_SQRT_2048;
+            ROT4[kb + 16u + c16] = (u1 + u3) * INV_SQRT_2048;
+        } else {
+            ROT4[kb + 32u + c16] = (u0 - u2) * INV_SQRT_2048;
+            ROT4[kb + 48u + c16] = (u1 - u3) * INV_SQRT_2048;
+        }
     } else {
-        ROT4[rot4_dst + 256u + q] = (s0 - s2) * INV_SQRT_2048;
-        ROT4[rot4_dst + 384u + q] = (s1 - s3) * INV_SQRT_2048;
+        uint q = tid & 127u;
+        uint j = fwht_pad(q << 2u);
+        vec4 x0 = vec4(fwht[0][j + 0u], fwht[0][j + 1u], fwht[0][j + 2u], fwht[0][j + 3u]);
+        vec4 x1 = vec4(fwht[1][j + 0u], fwht[1][j + 1u], fwht[1][j + 2u], fwht[1][j + 3u]);
+        vec4 x2 = vec4(fwht[2][j + 0u], fwht[2][j + 1u], fwht[2][j + 2u], fwht[2][j + 3u]);
+        vec4 x3 = vec4(fwht[3][j + 0u], fwht[3][j + 1u], fwht[3][j + 2u], fwht[3][j + 3u]);
+        vec4 u0 = x0 + x1, u1 = x0 - x1, u2 = x2 + x3, u3 = x2 - x3;
+        if (tid < 128u) {
+            ROT4[rot4_dst + 0u   + q] = (u0 + u2) * INV_SQRT_2048;
+            ROT4[rot4_dst + 128u + q] = (u1 + u3) * INV_SQRT_2048;
+        } else {
+            ROT4[rot4_dst + 256u + q] = (u0 - u2) * INV_SQRT_2048;
+            ROT4[rot4_dst + 384u + q] = (u1 - u3) * INV_SQRT_2048;
+        }
     }
 }
 

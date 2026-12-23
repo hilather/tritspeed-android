@@ -34,7 +34,7 @@ layout(push_constant) uniform PC {
     uint sc_gu_gx;    // max_gu_rank / 32 (0 when layer has no sidecars)
     uint sc_dn_gx;    // max_dn_rank / 2  (0 when layer has no sidecars)
     uint lora_rank;   // LoRA max rank (0 when TF_VK_LORA is unset)
-    uint body_flags;  // bit 0: ternary dense body on; bit 1: ternary lm_head on
+    uint body_flags;  // bit 0: ternary dense body; bit 1: ternary lm_head; bit 2: p953_fast (8r/WG); bit 3: fused_up_m2 (sg64)
     uint lm_spec_gx;  // (n_spec + 1) / 2 for P2731 special head rows
     uint attn_rot_gx; // attn_out_dim / 2048 (e.g. 4096 / 2048 = 2)
 } pc;
@@ -100,6 +100,8 @@ void main() {
 
     bool body_ts = (pc.body_flags & 1u) != 0u;
     bool head_ts = (pc.body_flags & 2u) != 0u;
+    bool p953_fast = (pc.body_flags & 4u) != 0u;
+    bool fused_up_m2 = (pc.body_flags & 8u) != 0u;
 
     if (ok && n_uniq > 0u) {
         uint ubase = pc.slot * 16u;
@@ -136,18 +138,19 @@ void main() {
             set_ind(base, 33u, head_ts ? pc.lm_spec_gx : 0u, head_ts ? 1u : 0u, 1u);  // p2731_rows
             set_ind(base, 34u, 0u, 0u, 0u);
             set_ind(base, 35u, 0u, 0u, 0u);
+            set_ind(base, 36u, 0u, 0u, 0u);
         } else {
             set_ind(base,  0u, pc.D / pc.rot_in,         2u,              1u); // ts_rot_in
             set_ind(base,  1u, (pc.MI + 3u) / 4u,        n_uniq,          1u); // ts_gu_m2
             set_ind(base,  2u, body_ts ? ((pc.MI + 3u) / 4u) : ((pc.MI + 7u) / 8u), 1u, 1u); // sh_gua_m2
             set_ind(base,  3u, pc.MI / pc.rot_mid,       2u * pc.topk,    1u); // ts_rot_mid
             set_ind(base,  4u, (pc.D + 7u) / 8u,         n_uniq,          1u); // ts_dn_m2
-            set_ind(base,  5u, body_ts ? ((pc.D + 3u) / 4u) : ((pc.D + 7u) / 8u), 1u, 1u); // sh_down_m2 / wout_m2
+            set_ind(base,  5u, (body_ts && !p953_fast) ? ((pc.D + 3u) / 4u) : ((pc.D + 7u) / 8u), 1u, 1u); // sh_down_m2
             set_ind(base,  6u, pc.D / 128u,              2u,              1u); // combine_m2
             set_ind(base,  7u, pc.S,                     2u,              1u); // hc_wb_norm_m2
             set_ind(base,  8u, pc.LR,                    1u,              1u); // down_m2 (N WGs for both Q4 and P953!)
             set_ind(base,  9u, pc.S,                     1u,              1u); // inj_m2
-            set_ind(base, 10u, body_ts ? ((pc.D + 7u) / 8u) : ((pc.D + 3u) / 4u), 1u, 1u); // hc_up_m2 (pre-rotated P953: 8 outputs/WG!)
+            set_ind(base, 10u, body_ts ? ((pc.D + 7u) / 8u) : ((pc.D + 3u) / 4u), 1u, 1u); // hc_up_m2 (8 outputs/WG for P953!)
             set_ind(base, 11u, pc.gdn_proj_gx,           1u,              1u); // gdn_proj_m2
             set_ind(base, 12u, pc.CH / 128u,             1u,              1u); // gdn_front_m2
             set_ind(base, 13u, pc.VH,                    1u,              1u); // gdn_recur_m2
@@ -168,17 +171,18 @@ void main() {
             set_ind(base, 28u, (pc.D + 63u) / 64u,       1u,              1u); // lora_b_add out_dim=D (M=2)
             set_ind(base, 29u, (pc.VH * 128u + 63u) / 64u, 1u,            1u); // lora_b_add out_dim=VW (M=2)
             set_ind(base, 30u, pc.lora_rank,             1u,              2u); // lora_a_pair (sh_gate + sh_up, M=2)
-            // Ternary dense body rotation & P2731 special head slots (31..35)
+            // Ternary dense body rotation & P2731 special head slots (31..36)
             set_ind(base, 31u, (body_ts || (pc.layer == 39u && head_ts)) ? (pc.D / 2048u) : 0u, 2u, 1u); // rot_mixed (B=2048, 2 tok)
             set_ind(base, 32u, body_ts ? pc.attn_rot_gx : 0u, 2u, 1u);                                   // rot_attn_out (B=2048, 2 tok)
             set_ind(base, 33u, (pc.layer == 39u && head_ts) ? pc.lm_spec_gx : 0u, 1u, 1u);               // p2731_rows
             set_ind(base, 34u, body_ts ? (pc.MI / 512u) : 0u, 2u, 1u);                                   // rot_sh_act (B=512, 2 tok)
-            set_ind(base, 35u, body_ts ? (pc.LR / 256u) : 0u, 2u, 1u);                                   // rot_low (B=256, 2 tok)
+            set_ind(base, 35u, (body_ts && !fused_up_m2) ? (pc.LR / 256u) : 0u, 2u, 1u);                 // rot_low (B=256, 2 tok)
+            set_ind(base, 36u, (body_ts && !p953_fast) ? ((pc.D + 3u) / 4u) : ((pc.D + 7u) / 8u), 1u, 1u); // wout_m2
         }
         IND[base + 76u] = n_uniq;
     } else {
         for (uint e = 0u; e < 19u; ++e) set_ind(base, e, 0u, 0u, 0u);
-        for (uint e = 24u; e < 36u; ++e) set_ind(base, e, 0u, 0u, 0u);
+        for (uint e = 24u; e < 37u; ++e) set_ind(base, e, 0u, 0u, 0u);
         IND[base + 76u] = 0u;
     }
 }

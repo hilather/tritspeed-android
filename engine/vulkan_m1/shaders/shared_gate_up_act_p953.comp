@@ -4,8 +4,11 @@
 
 // Fused M=1 shared expert P953 (5-bit packed, g=256 fp16 scale) gate + up + SwiGLU.
 // 2 half-waves x 32 lanes x 2 outputs/half-wave = 4 outputs/WG, 32 weights/lane.
+// P953_FAST != 0 uses coalesced [blk][k][chunk] X4 layout (B=2048).
 // Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group. Requires K % 256 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint P953_FAST = 0u;
 
 layout(set = 0, binding = 0) readonly buffer XBuf   { vec4 X4[]; };
 layout(set = 0, binding = 1) readonly buffer WgABuf { uvec4 WG_A[]; };
@@ -18,6 +21,10 @@ layout(push_constant) uniform PC {
     uint n;
     uint k;
 } pc;
+
+uint xoff_2048(uint wi, uint kk) {
+    return (P953_FAST != 0u) ? p953_xoff_2048(wi, kk) : ((wi << 3u) + kk);
+}
 
 void main() {
     uint hw   = gl_LocalInvocationID.x >> 5u;
@@ -46,11 +53,12 @@ void main() {
     for (uint base = 0u; base < K32; base += 32u) {
         uint wi = base + lane;
         if (wi < K32) {
-            uint xi = wi << 3u;
             uint sci = (base >> 4u) + lgrp_w;
 
-            vec4 x0 = X4[xi + 0u], x1 = X4[xi + 1u], x2 = X4[xi + 2u], x3 = X4[xi + 3u];
-            vec4 x4 = X4[xi + 4u], x5 = X4[xi + 5u], x6 = X4[xi + 6u], x7 = X4[xi + 7u];
+            vec4 x0 = X4[xoff_2048(wi, 0u)], x1 = X4[xoff_2048(wi, 1u)];
+            vec4 x2 = X4[xoff_2048(wi, 2u)], x3 = X4[xoff_2048(wi, 3u)];
+            vec4 x4 = X4[xoff_2048(wi, 4u)], x5 = X4[xoff_2048(wi, 5u)];
+            vec4 x6 = X4[xoff_2048(wi, 6u)], x7 = X4[xoff_2048(wi, 7u)];
 
             vec2 sp;
             sp = unpackHalf2x16(WG_B[sc0 + sci]);

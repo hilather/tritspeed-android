@@ -3,15 +3,13 @@
 #include "p953_common.glsl"
 
 // Specialized M=2 fused shared expert P953 (5-bit packed, g=256 fp16 scale) gate + up + LoRA B_gate/B_up + SwiGLU.
-// Replaces the 4-token accum_chunk_m4 path on M=2 decode & chained decode:
-//   - 4 outputs/WG (2 half-waves x 32 lanes x 2 outputs/hw -> 4x X reuse across c0/c1 + gate/up)
-//   - Streams X0/X1 1 vec4 at a time (8 X VGPRs instead of 48 -> full wave occupancy on Adreno 840!)
-//   - Zero wasted token-2/3 compute, shared-memory cached LoRA H (sh_hg0/1, sh_hu0/1)
-// Bit-for-bit identical (0-bit diff) to shared_gate_up_act_p953_lora.comp for n_tok == 2!
+// SPEC_FLAGS: bit 0 = LORA_BF16, bit 1 = P953_FAST (coalesced [blk][k][chunk] B=2048 X4).
+// 4 outputs/WG (2 half-waves x 32 lanes x 2 outputs/hw -> true 4x X reuse across WG/WU c0/c1),
+// pure-FP32 +-17 decode, shared-memory cached LoRA H (sh_hg0/1, sh_hu0/1).
 // Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group. Requires K % 256 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-layout(constant_id = 0) const uint LORA_BF16 = 0u;
+layout(constant_id = 0) const uint SPEC_FLAGS = 0u;
 
 layout(set = 0, binding = 0) readonly buffer XBuf     { vec4 X4[]; };
 layout(set = 0, binding = 1) readonly buffer WgABuf   { uvec4 WG_A[]; };
@@ -39,110 +37,85 @@ shared float sh_hu0[64];
 shared float sh_hu1[64];
 
 float load_lw(uint idx) {
-    if (LORA_BF16 != 0u) {
+    if ((SPEC_FLAGS & 1u) != 0u) {
         uint w = LORA_W[idx >> 1u];
         return uintBitsToFloat(((idx & 1u) == 0u) ? ((w & 0xffffu) << 16u) : (w & 0xffff0000u));
     }
     return uintBitsToFloat(LORA_W[idx]);
 }
 
-float dec5_i17(uint w, int pos) {
-    int v = bitfieldExtract(int(w), pos, 5);
-    return float((v == 15) ? 17 : ((v == -15) ? -17 : v));
+uint xoff_2048(uint wi, uint kk) {
+    return ((SPEC_FLAGS & 2u) != 0u) ? p953_xoff_2048(wi, kk) : ((wi << 3u) + kk);
 }
 
-void accum_m2_pair(uvec4 wga, uint wgb, float dg,
-                   uvec4 wua, uint wub, float du,
-                   uint xi, uint K4,
-                   inout float tg0, inout float tg1,
-                   inout float tu0, inout float tu1) {
-    float sg0 = 0.0, sg1 = 0.0, su0 = 0.0, su1 = 0.0;
-    float f;
+void accum_m2_quad(uvec4 wg0a, uint wg0b, float dg0,
+                   uvec4 wu0a, uint wu0b, float du0,
+                   uvec4 wg1a, uint wg1b, float dg1,
+                   uvec4 wu1a, uint wu1b, float du1,
+                   uint wi, uint K4,
+                   inout float tg0_0, inout float tg0_1,
+                   inout float tu0_0, inout float tu0_1,
+                   inout float tg1_0, inout float tg1_1,
+                   inout float tu1_0, inout float tu1_1) {
+    float sg0a = 0.0, sg0b = 0.0, su0a = 0.0, su0b = 0.0;
+    float sg1a = 0.0, sg1b = 0.0, su1a = 0.0, su1b = 0.0;
+    vec4 a, b, w;
+    uint o;
 
-    vec4 a = X4[xi + 0u], b = X4[K4 + xi + 0u];
-    f = dec5_i17(wga.x, 0);  sg0 = fma(f, a.x, sg0); sg1 = fma(f, b.x, sg1);
-    f = dec5_i17(wga.x, 5);  sg0 = fma(f, a.y, sg0); sg1 = fma(f, b.y, sg1);
-    f = dec5_i17(wga.x, 10); sg0 = fma(f, a.z, sg0); sg1 = fma(f, b.z, sg1);
-    f = dec5_i17(wga.x, 15); sg0 = fma(f, a.w, sg0); sg1 = fma(f, b.w, sg1);
-    f = dec5_i17(wua.x, 0);  su0 = fma(f, a.x, su0); su1 = fma(f, b.x, su1);
-    f = dec5_i17(wua.x, 5);  su0 = fma(f, a.y, su0); su1 = fma(f, b.y, su1);
-    f = dec5_i17(wua.x, 10); su0 = fma(f, a.z, su0); su1 = fma(f, b.z, su1);
-    f = dec5_i17(wua.x, 15); su0 = fma(f, a.w, su0); su1 = fma(f, b.w, su1);
+    o = xoff_2048(wi, 0u); a = X4[o]; b = X4[K4 + o];
+    w = p953_dec4(wg0a.x, 0, 5, 10, 15); sg0a = p953_dot4_fma(w, a, sg0a); sg0b = p953_dot4_fma(w, b, sg0b);
+    w = p953_dec4(wu0a.x, 0, 5, 10, 15); su0a = p953_dot4_fma(w, a, su0a); su0b = p953_dot4_fma(w, b, su0b);
+    w = p953_dec4(wg1a.x, 0, 5, 10, 15); sg1a = p953_dot4_fma(w, a, sg1a); sg1b = p953_dot4_fma(w, b, sg1b);
+    w = p953_dec4(wu1a.x, 0, 5, 10, 15); su1a = p953_dot4_fma(w, a, su1a); su1b = p953_dot4_fma(w, b, su1b);
 
-    a = X4[xi + 1u]; b = X4[K4 + xi + 1u];
-    f = dec5_i17(wga.x, 20); sg0 = fma(f, a.x, sg0); sg1 = fma(f, b.x, sg1);
-    f = dec5_i17(wga.x, 25); sg0 = fma(f, a.y, sg0); sg1 = fma(f, b.y, sg1);
-    f = dec5_i17(wga.y, 0);  sg0 = fma(f, a.z, sg0); sg1 = fma(f, b.z, sg1);
-    f = dec5_i17(wga.y, 5);  sg0 = fma(f, a.w, sg0); sg1 = fma(f, b.w, sg1);
-    f = dec5_i17(wua.x, 20); su0 = fma(f, a.x, su0); su1 = fma(f, b.x, su1);
-    f = dec5_i17(wua.x, 25); su0 = fma(f, a.y, su0); su1 = fma(f, b.y, su1);
-    f = dec5_i17(wua.y, 0);  su0 = fma(f, a.z, su0); su1 = fma(f, b.z, su1);
-    f = dec5_i17(wua.y, 5);  su0 = fma(f, a.w, su0); su1 = fma(f, b.w, su1);
+    o = xoff_2048(wi, 1u); a = X4[o]; b = X4[K4 + o];
+    w = p953_dec4_split(wg0a.x, 20, 25, wg0a.y, 0, 5); sg0a = p953_dot4_fma(w, a, sg0a); sg0b = p953_dot4_fma(w, b, sg0b);
+    w = p953_dec4_split(wu0a.x, 20, 25, wu0a.y, 0, 5); su0a = p953_dot4_fma(w, a, su0a); su0b = p953_dot4_fma(w, b, su0b);
+    w = p953_dec4_split(wg1a.x, 20, 25, wg1a.y, 0, 5); sg1a = p953_dot4_fma(w, a, sg1a); sg1b = p953_dot4_fma(w, b, sg1b);
+    w = p953_dec4_split(wu1a.x, 20, 25, wu1a.y, 0, 5); su1a = p953_dot4_fma(w, a, su1a); su1b = p953_dot4_fma(w, b, su1b);
 
-    a = X4[xi + 2u]; b = X4[K4 + xi + 2u];
-    f = dec5_i17(wga.y, 10); sg0 = fma(f, a.x, sg0); sg1 = fma(f, b.x, sg1);
-    f = dec5_i17(wga.y, 15); sg0 = fma(f, a.y, sg0); sg1 = fma(f, b.y, sg1);
-    f = dec5_i17(wga.y, 20); sg0 = fma(f, a.z, sg0); sg1 = fma(f, b.z, sg1);
-    f = dec5_i17(wga.y, 25); sg0 = fma(f, a.w, sg0); sg1 = fma(f, b.w, sg1);
-    f = dec5_i17(wua.y, 10); su0 = fma(f, a.x, su0); su1 = fma(f, b.x, su1);
-    f = dec5_i17(wua.y, 15); su0 = fma(f, a.y, su0); su1 = fma(f, b.y, su1);
-    f = dec5_i17(wua.y, 20); su0 = fma(f, a.z, su0); su1 = fma(f, b.z, su1);
-    f = dec5_i17(wua.y, 25); su0 = fma(f, a.w, su0); su1 = fma(f, b.w, su1);
+    o = xoff_2048(wi, 2u); a = X4[o]; b = X4[K4 + o];
+    w = p953_dec4(wg0a.y, 10, 15, 20, 25); sg0a = p953_dot4_fma(w, a, sg0a); sg0b = p953_dot4_fma(w, b, sg0b);
+    w = p953_dec4(wu0a.y, 10, 15, 20, 25); su0a = p953_dot4_fma(w, a, su0a); su0b = p953_dot4_fma(w, b, su0b);
+    w = p953_dec4(wg1a.y, 10, 15, 20, 25); sg1a = p953_dot4_fma(w, a, sg1a); sg1b = p953_dot4_fma(w, b, sg1b);
+    w = p953_dec4(wu1a.y, 10, 15, 20, 25); su1a = p953_dot4_fma(w, a, su1a); su1b = p953_dot4_fma(w, b, su1b);
 
-    a = X4[xi + 3u]; b = X4[K4 + xi + 3u];
-    f = dec5_i17(wga.z, 0);  sg0 = fma(f, a.x, sg0); sg1 = fma(f, b.x, sg1);
-    f = dec5_i17(wga.z, 5);  sg0 = fma(f, a.y, sg0); sg1 = fma(f, b.y, sg1);
-    f = dec5_i17(wga.z, 10); sg0 = fma(f, a.z, sg0); sg1 = fma(f, b.z, sg1);
-    f = dec5_i17(wga.z, 15); sg0 = fma(f, a.w, sg0); sg1 = fma(f, b.w, sg1);
-    f = dec5_i17(wua.z, 0);  su0 = fma(f, a.x, su0); su1 = fma(f, b.x, su1);
-    f = dec5_i17(wua.z, 5);  su0 = fma(f, a.y, su0); su1 = fma(f, b.y, su1);
-    f = dec5_i17(wua.z, 10); su0 = fma(f, a.z, su0); su1 = fma(f, b.z, su1);
-    f = dec5_i17(wua.z, 15); su0 = fma(f, a.w, su0); su1 = fma(f, b.w, su1);
+    o = xoff_2048(wi, 3u); a = X4[o]; b = X4[K4 + o];
+    w = p953_dec4(wg0a.z, 0, 5, 10, 15); sg0a = p953_dot4_fma(w, a, sg0a); sg0b = p953_dot4_fma(w, b, sg0b);
+    w = p953_dec4(wu0a.z, 0, 5, 10, 15); su0a = p953_dot4_fma(w, a, su0a); su0b = p953_dot4_fma(w, b, su0b);
+    w = p953_dec4(wg1a.z, 0, 5, 10, 15); sg1a = p953_dot4_fma(w, a, sg1a); sg1b = p953_dot4_fma(w, b, sg1b);
+    w = p953_dec4(wu1a.z, 0, 5, 10, 15); su1a = p953_dot4_fma(w, a, su1a); su1b = p953_dot4_fma(w, b, su1b);
 
-    a = X4[xi + 4u]; b = X4[K4 + xi + 4u];
-    f = dec5_i17(wga.z, 20); sg0 = fma(f, a.x, sg0); sg1 = fma(f, b.x, sg1);
-    f = dec5_i17(wga.z, 25); sg0 = fma(f, a.y, sg0); sg1 = fma(f, b.y, sg1);
-    f = dec5_i17(wga.w, 0);  sg0 = fma(f, a.z, sg0); sg1 = fma(f, b.z, sg1);
-    f = dec5_i17(wga.w, 5);  sg0 = fma(f, a.w, sg0); sg1 = fma(f, b.w, sg1);
-    f = dec5_i17(wua.z, 20); su0 = fma(f, a.x, su0); su1 = fma(f, b.x, su1);
-    f = dec5_i17(wua.z, 25); su0 = fma(f, a.y, su0); su1 = fma(f, b.y, su1);
-    f = dec5_i17(wua.w, 0);  su0 = fma(f, a.z, su0); su1 = fma(f, b.z, su1);
-    f = dec5_i17(wua.w, 5);  su0 = fma(f, a.w, su0); su1 = fma(f, b.w, su1);
+    o = xoff_2048(wi, 4u); a = X4[o]; b = X4[K4 + o];
+    w = p953_dec4_split(wg0a.z, 20, 25, wg0a.w, 0, 5); sg0a = p953_dot4_fma(w, a, sg0a); sg0b = p953_dot4_fma(w, b, sg0b);
+    w = p953_dec4_split(wu0a.z, 20, 25, wu0a.w, 0, 5); su0a = p953_dot4_fma(w, a, su0a); su0b = p953_dot4_fma(w, b, su0b);
+    w = p953_dec4_split(wg1a.z, 20, 25, wg1a.w, 0, 5); sg1a = p953_dot4_fma(w, a, sg1a); sg1b = p953_dot4_fma(w, b, sg1b);
+    w = p953_dec4_split(wu1a.z, 20, 25, wu1a.w, 0, 5); su1a = p953_dot4_fma(w, a, su1a); su1b = p953_dot4_fma(w, b, su1b);
 
-    a = X4[xi + 5u]; b = X4[K4 + xi + 5u];
-    f = dec5_i17(wga.w, 10); sg0 = fma(f, a.x, sg0); sg1 = fma(f, b.x, sg1);
-    f = dec5_i17(wga.w, 15); sg0 = fma(f, a.y, sg0); sg1 = fma(f, b.y, sg1);
-    f = dec5_i17(wga.w, 20); sg0 = fma(f, a.z, sg0); sg1 = fma(f, b.z, sg1);
-    f = dec5_i17(wga.w, 25); sg0 = fma(f, a.w, sg0); sg1 = fma(f, b.w, sg1);
-    f = dec5_i17(wua.w, 10); su0 = fma(f, a.x, su0); su1 = fma(f, b.x, su1);
-    f = dec5_i17(wua.w, 15); su0 = fma(f, a.y, su0); su1 = fma(f, b.y, su1);
-    f = dec5_i17(wua.w, 20); su0 = fma(f, a.z, su0); su1 = fma(f, b.z, su1);
-    f = dec5_i17(wua.w, 25); su0 = fma(f, a.w, su0); su1 = fma(f, b.w, su1);
+    o = xoff_2048(wi, 5u); a = X4[o]; b = X4[K4 + o];
+    w = p953_dec4(wg0a.w, 10, 15, 20, 25); sg0a = p953_dot4_fma(w, a, sg0a); sg0b = p953_dot4_fma(w, b, sg0b);
+    w = p953_dec4(wu0a.w, 10, 15, 20, 25); su0a = p953_dot4_fma(w, a, su0a); su0b = p953_dot4_fma(w, b, su0b);
+    w = p953_dec4(wg1a.w, 10, 15, 20, 25); sg1a = p953_dot4_fma(w, a, sg1a); sg1b = p953_dot4_fma(w, b, sg1b);
+    w = p953_dec4(wu1a.w, 10, 15, 20, 25); su1a = p953_dot4_fma(w, a, su1a); su1b = p953_dot4_fma(w, b, su1b);
 
-    a = X4[xi + 6u]; b = X4[K4 + xi + 6u];
-    f = dec5_i17(wgb, 0);    sg0 = fma(f, a.x, sg0); sg1 = fma(f, b.x, sg1);
-    f = dec5_i17(wgb, 5);    sg0 = fma(f, a.y, sg0); sg1 = fma(f, b.y, sg1);
-    f = dec5_i17(wgb, 10);   sg0 = fma(f, a.z, sg0); sg1 = fma(f, b.z, sg1);
-    f = dec5_i17(wgb, 15);   sg0 = fma(f, a.w, sg0); sg1 = fma(f, b.w, sg1);
-    f = dec5_i17(wub, 0);    su0 = fma(f, a.x, su0); su1 = fma(f, b.x, su1);
-    f = dec5_i17(wub, 5);    su0 = fma(f, a.y, su0); su1 = fma(f, b.y, su1);
-    f = dec5_i17(wub, 10);   su0 = fma(f, a.z, su0); su1 = fma(f, b.z, su1);
-    f = dec5_i17(wub, 15);   su0 = fma(f, a.w, su0); su1 = fma(f, b.w, su1);
+    o = xoff_2048(wi, 6u); a = X4[o]; b = X4[K4 + o];
+    w = p953_dec4(wg0b, 0, 5, 10, 15); sg0a = p953_dot4_fma(w, a, sg0a); sg0b = p953_dot4_fma(w, b, sg0b);
+    w = p953_dec4(wu0b, 0, 5, 10, 15); su0a = p953_dot4_fma(w, a, su0a); su0b = p953_dot4_fma(w, b, su0b);
+    w = p953_dec4(wg1b, 0, 5, 10, 15); sg1a = p953_dot4_fma(w, a, sg1a); sg1b = p953_dot4_fma(w, b, sg1b);
+    w = p953_dec4(wu1b, 0, 5, 10, 15); su1a = p953_dot4_fma(w, a, su1a); su1b = p953_dot4_fma(w, b, su1b);
 
-    uint hg = p953_hi10(wga, wgb);
-    uint hu = p953_hi10(wua, wub);
-    a = X4[xi + 7u]; b = X4[K4 + xi + 7u];
-    f = dec5_i17(wgb, 20);   sg0 = fma(f, a.x, sg0); sg1 = fma(f, b.x, sg1);
-    f = dec5_i17(wgb, 25);   sg0 = fma(f, a.y, sg0); sg1 = fma(f, b.y, sg1);
-    f = dec5_i17(hg, 0);     sg0 = fma(f, a.z, sg0); sg1 = fma(f, b.z, sg1);
-    f = dec5_i17(hg, 5);     sg0 = fma(f, a.w, sg0); sg1 = fma(f, b.w, sg1);
-    f = dec5_i17(wub, 20);   su0 = fma(f, a.x, su0); su1 = fma(f, b.x, su1);
-    f = dec5_i17(wub, 25);   su0 = fma(f, a.y, su0); su1 = fma(f, b.y, su1);
-    f = dec5_i17(hu, 0);     su0 = fma(f, a.z, su0); su1 = fma(f, b.z, su1);
-    f = dec5_i17(hu, 5);     su0 = fma(f, a.w, su0); su1 = fma(f, b.w, su1);
+    uint hg0 = p953_hi10(wg0a, wg0b), hu0 = p953_hi10(wu0a, wu0b);
+    uint hg1 = p953_hi10(wg1a, wg1b), hu1 = p953_hi10(wu1a, wu1b);
+    o = xoff_2048(wi, 7u); a = X4[o]; b = X4[K4 + o];
+    w = p953_dec4_split(wg0b, 20, 25, hg0, 0, 5); sg0a = p953_dot4_fma(w, a, sg0a); sg0b = p953_dot4_fma(w, b, sg0b);
+    w = p953_dec4_split(wu0b, 20, 25, hu0, 0, 5); su0a = p953_dot4_fma(w, a, su0a); su0b = p953_dot4_fma(w, b, su0b);
+    w = p953_dec4_split(wg1b, 20, 25, hg1, 0, 5); sg1a = p953_dot4_fma(w, a, sg1a); sg1b = p953_dot4_fma(w, b, sg1b);
+    w = p953_dec4_split(wu1b, 20, 25, hu1, 0, 5); su1a = p953_dot4_fma(w, a, su1a); su1b = p953_dot4_fma(w, b, su1b);
 
-    tg0 = fma(sg0, dg, tg0); tg1 = fma(sg1, dg, tg1);
-    tu0 = fma(su0, du, tu0); tu1 = fma(su1, du, tu1);
+    tg0_0 = fma(sg0a, dg0, tg0_0); tg0_1 = fma(sg0b, dg0, tg0_1);
+    tu0_0 = fma(su0a, du0, tu0_0); tu0_1 = fma(su0b, du0, tu0_1);
+    tg1_0 = fma(sg1a, dg1, tg1_0); tg1_1 = fma(sg1b, dg1, tg1_1);
+    tu1_0 = fma(su1a, du1, tu1_0); tu1_1 = fma(su1b, du1, tu1_1);
 }
 
 void main() {
@@ -187,19 +160,16 @@ void main() {
     for (uint base = 0u; base < K32; base += 32u) {
         uint wi = base + lane;
         if (wi < K32) {
-            uint xi = wi << 3u;
             uint sci = (base >> 4u) + lgrp_w;
-            vec2 spg, spu;
-            spg = unpackHalf2x16(WG_B[sc0 + sci]);
-            spu = unpackHalf2x16(WU_B[sc0 + sci]);
-            accum_m2_pair(WG_A[wa0 + wi], WG_B[wb0 + wi], lgrp_hi ? spg.y : spg.x,
-                          WU_A[wa0 + wi], WU_B[wb0 + wi], lgrp_hi ? spu.y : spu.x,
-                          xi, K4, tg0_0, tg0_1, tu0_0, tu0_1);
-            spg = unpackHalf2x16(WG_B[sc1 + sci]);
-            spu = unpackHalf2x16(WU_B[sc1 + sci]);
-            accum_m2_pair(WG_A[wa1 + wi], WG_B[wb1 + wi], lgrp_hi ? spg.y : spg.x,
-                          WU_A[wa1 + wi], WU_B[wb1 + wi], lgrp_hi ? spu.y : spu.x,
-                          xi, K4, tg1_0, tg1_1, tu1_0, tu1_1);
+            vec2 spg0 = unpackHalf2x16(WG_B[sc0 + sci]);
+            vec2 spu0 = unpackHalf2x16(WU_B[sc0 + sci]);
+            vec2 spg1 = unpackHalf2x16(WG_B[sc1 + sci]);
+            vec2 spu1 = unpackHalf2x16(WU_B[sc1 + sci]);
+            accum_m2_quad(WG_A[wa0 + wi], WG_B[wb0 + wi], lgrp_hi ? spg0.y : spg0.x,
+                          WU_A[wa0 + wi], WU_B[wb0 + wi], lgrp_hi ? spu0.y : spu0.x,
+                          WG_A[wa1 + wi], WG_B[wb1 + wi], lgrp_hi ? spg1.y : spg1.x,
+                          WU_A[wa1 + wi], WU_B[wb1 + wi], lgrp_hi ? spu1.y : spu1.x,
+                          wi, K4, tg0_0, tg0_1, tu0_0, tu0_1, tg1_0, tg1_1, tu1_0, tu1_1);
         }
     }
 

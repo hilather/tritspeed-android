@@ -78,6 +78,9 @@ compile_shaders() {
       "$ROOT/vulkan_m1/shaders/$base.comp" \
       -o "$ROOT/vulkan_m1/shaders/spv/${base}_bc.spv"
   done
+  "$GLSLC" --target-env=vulkan1.2 -O -DP953_COAL_OUT=1 \
+    "$ROOT/vulkan_m1/shaders/ts_rot_bf16.comp" \
+    -o "$ROOT/vulkan_m1/shaders/spv/ts_rot_bf16_coal.spv"
 }
 
 # write_libc <api level> <file>: the libc description Zig needs to link against the NDK's Bionic.

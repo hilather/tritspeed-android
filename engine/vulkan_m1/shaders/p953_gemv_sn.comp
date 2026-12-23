@@ -6,11 +6,13 @@
 // Small-N M=1 Dense P953 (5-bit packed, g=256 fp16 scale) GEMV.
 // 1 output row per 64-thread workgroup (64 lanes x 32w = 2048 weights/iter) so small N
 // (LR=256, b/a=32, k/v=512) saturates Adreno 840.
-// Low-VGPR streamed 1-vec4 X (4 X VGPRs vs 12), integer +-17 decode, and 0-barrier 64-lane
-// subgroup reduction on Adreno 840 (with 32-lane desktop fallback) — bit-identical to
-// p953_gemv_sn_m2 token 0.
+// Low-VGPR streamed 1-vec4 X (4 X VGPRs vs 12), pure-FP32 +-17 decode, optional coalesced X4
+// (P953_FAST != 0), and 0-barrier 64-lane subgroup reduction on Adreno 840 (with 32-lane desktop
+// fallback) — bit-identical to 0f1d283b and p953_gemv_sn_m2 token 0.
 // Dispatch: (N, 1, 1) with 64 threads/group. Requires K % 256 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint P953_FAST = 0u;
 
 layout(set = 0, binding = 0) readonly buffer XBuf  { vec4 X4[]; };
 layout(set = 0, binding = 1) readonly buffer WABuf { uvec4 W_A[]; };
@@ -27,17 +29,21 @@ layout(push_constant) uniform PC {
 
 shared float hw_sum[2];
 
-void accum32_1r_m1(uvec4 wa, uint wb, float d, uint xi, inout float t0) {
+uint xoff_2048(uint wi, uint kk) {
+    return (P953_FAST != 0u) ? p953_xoff_2048(wi, kk) : ((wi << 3u) + kk);
+}
+
+void accum32_1r_m1(uvec4 wa, uint wb, float d, uint wi, inout float t0) {
     float s0 = 0.0;
-    s0 = p953_dot4_fma(p953_dec4(wa.x, 0, 5, 10, 15), X4[xi + 0u], s0);
-    s0 = p953_dot4_fma(p953_dec4_split(wa.x, 20, 25, wa.y, 0, 5), X4[xi + 1u], s0);
-    s0 = p953_dot4_fma(p953_dec4(wa.y, 10, 15, 20, 25), X4[xi + 2u], s0);
-    s0 = p953_dot4_fma(p953_dec4(wa.z, 0, 5, 10, 15), X4[xi + 3u], s0);
-    s0 = p953_dot4_fma(p953_dec4_split(wa.z, 20, 25, wa.w, 0, 5), X4[xi + 4u], s0);
-    s0 = p953_dot4_fma(p953_dec4(wa.w, 10, 15, 20, 25), X4[xi + 5u], s0);
-    s0 = p953_dot4_fma(p953_dec4(wb, 0, 5, 10, 15), X4[xi + 6u], s0);
+    s0 = p953_dot4_fma(p953_dec4(wa.x, 0, 5, 10, 15), X4[xoff_2048(wi, 0u)], s0);
+    s0 = p953_dot4_fma(p953_dec4_split(wa.x, 20, 25, wa.y, 0, 5), X4[xoff_2048(wi, 1u)], s0);
+    s0 = p953_dot4_fma(p953_dec4(wa.y, 10, 15, 20, 25), X4[xoff_2048(wi, 2u)], s0);
+    s0 = p953_dot4_fma(p953_dec4(wa.z, 0, 5, 10, 15), X4[xoff_2048(wi, 3u)], s0);
+    s0 = p953_dot4_fma(p953_dec4_split(wa.z, 20, 25, wa.w, 0, 5), X4[xoff_2048(wi, 4u)], s0);
+    s0 = p953_dot4_fma(p953_dec4(wa.w, 10, 15, 20, 25), X4[xoff_2048(wi, 5u)], s0);
+    s0 = p953_dot4_fma(p953_dec4(wb, 0, 5, 10, 15), X4[xoff_2048(wi, 6u)], s0);
     uint hi10 = p953_hi10(wa, wb);
-    s0 = p953_dot4_fma(p953_dec4_split(wb, 20, 25, hi10, 0, 5), X4[xi + 7u], s0);
+    s0 = p953_dot4_fma(p953_dec4_split(wb, 20, 25, hi10, 0, 5), X4[xoff_2048(wi, 7u)], s0);
     t0 = fma(s0, d, t0);
 }
 
@@ -61,7 +67,7 @@ void main() {
             uint g  = wi >> 3u;
             vec2 sp = unpackHalf2x16(W_B[sc0 + (g >> 1u)]);
             float d = ((g & 1u) != 0u) ? sp.y : sp.x;
-            accum32_1r_m1(W_A[wa0 + wi], W_B[wb0 + wi], d, wi << 3u, acc);
+            accum32_1r_m1(W_A[wa0 + wi], W_B[wb0 + wi], d, wi, acc);
         }
     }
 
