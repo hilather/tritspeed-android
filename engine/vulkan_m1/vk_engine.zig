@@ -423,6 +423,86 @@ inline fn bf16UlpDiff(a_u16: u16, b_u16: u16) u32 {
     return @intCast(@abs(a - b));
 }
 
+const BodyCheckMetric = struct {
+    eff_ulp: u32,
+    raw_ulp: u32,
+    diff: f64,
+    rel: f64,
+};
+
+inline fn tsBodyCheckEval(got_u: u16, ref_f32: f32) BodyCheckMetric {
+    const got_f32 = bf(got_u);
+    if (std.math.isNan(got_f32) or std.math.isNan(ref_f32)) {
+        return .{ .eff_ulp = 0xffff, .raw_ulp = 0xffff, .diff = std.math.inf(f64), .rel = std.math.inf(f64) };
+    }
+    const ref_u = roundBf16(ref_f32);
+    const raw_ulp: u32 = bf16UlpDiff(got_u, ref_u);
+    const diff: f64 = @abs(@as(f64, got_f32) - @as(f64, ref_f32));
+    const rel: f64 = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
+    // Catastrophic near-zero cancellation guard: an 8,192-term FP32 dot product with L1 ~ O(100)
+    // has an irreducible FP32 rounding floor of ~1e-7. When the exact sum cancels down to ~1e-6
+    // (e.g. L26 attn_hc_down row 9: L1=84.3, d=-8.36e-6 -> 1e7x cancellation), 1 BF16 ULP is
+    // 7.45e-9 so a 1.5e-8..3e-8 rounding delta spans 2..4 raw BF16 ULPs. A 1e-6 absolute floor
+    // guarantees rel <= 1e-2 at the 1e-4 denominator floor and is < 1 BF16 ULP for every |ref| >= 2e-4,
+    // so it never masks errors on normal-magnitude outputs while preventing false ULP blowups near zero.
+    const eff_ulp: u32 = if (diff <= 1e-6) 0 else raw_ulp;
+    return .{ .eff_ulp = eff_ulp, .raw_ulp = raw_ulp, .diff = diff, .rel = rel };
+}
+
+const BodyCheckStats = struct {
+    cnt: [11]u32 = @splat(0),
+    worst_rel: [11]f64 = @splat(0.0),
+    max_ulp: [11]u32 = @splat(0),
+    raw_max_ulp: [11]u32 = @splat(0),
+    raw_worst_abs: [11]f64 = @splat(0.0),
+    fail_ri: [11]u32 = @splat(0),
+    fail_row: [11]u32 = @splat(0),
+    fail_got: [11]u16 = @splat(0),
+    fail_ref: [11]f32 = @splat(0.0),
+
+    fn record(self: *BodyCheckStats, cat: usize, ri: usize, row: usize, got_u: u16, ref_f32: f32) void {
+        const m = tsBodyCheckEval(got_u, ref_f32);
+        const better_rel = m.rel > self.worst_rel[cat];
+        if (better_rel) self.worst_rel[cat] = m.rel;
+        if (m.raw_ulp > self.raw_max_ulp[cat] or (m.raw_ulp == self.raw_max_ulp[cat] and m.diff > self.raw_worst_abs[cat])) {
+            self.raw_max_ulp[cat] = m.raw_ulp;
+            self.raw_worst_abs[cat] = m.diff;
+        }
+        if (m.eff_ulp > self.max_ulp[cat] or (m.eff_ulp == self.max_ulp[cat] and better_rel)) {
+            self.max_ulp[cat] = m.eff_ulp;
+            self.fail_ri[cat] = @intCast(ri);
+            self.fail_row[cat] = @intCast(row);
+            self.fail_got[cat] = got_u;
+            self.fail_ref[cat] = ref_f32;
+        }
+    }
+
+    fn printAll(self: *const BodyCheckStats, tag: []const u8, show_matrices: bool, cat_names: [11][]const u8) void {
+        for (0..11) |ci| {
+            if (self.cnt[ci] == 0) continue;
+            const ok = (self.max_ulp[ci] <= 1 and self.worst_rel[ci] <= 1.5e-2);
+            if (show_matrices) {
+                std.debug.print("{s} category={s} matrices={d} worst_rel={e:.3} max_bf16_ulp={d}", .{
+                    tag, cat_names[ci], self.cnt[ci], self.worst_rel[ci], self.max_ulp[ci],
+                });
+            } else {
+                std.debug.print("{s} category={s} worst_rel={e:.3} max_bf16_ulp={d}", .{
+                    tag, cat_names[ci], self.worst_rel[ci], self.max_ulp[ci],
+                });
+            }
+            if (self.raw_max_ulp[ci] > self.max_ulp[ci]) {
+                std.debug.print(" raw_ulp={d} near_zero_abs={e:.3}", .{ self.raw_max_ulp[ci], self.raw_worst_abs[ci] });
+            }
+            if (!ok) {
+                std.debug.print(" worst_ri={d} worst_row={d} got=0x{x:0>4} ref={e:.6}", .{
+                    self.fail_ri[ci], self.fail_row[ci], self.fail_got[ci], self.fail_ref[ci],
+                });
+            }
+            std.debug.print(" {s}\n", .{if (ok) "OK" else "FAIL"});
+        }
+    }
+};
+
 inline fn fp8E4M3(code: u8) f32 {
     const e: u32 = (code >> 3) & 15;
     const m: u32 = code & 7;
@@ -7385,9 +7465,7 @@ pub const VkQwen4Engine = struct {
             const cat_names = [11][]const u8{
                 "ple", "hc_down", "hc_up", "gdn_in", "gdn_out", "attn_qkv", "attn_o", "sh_gua", "sh_down", "lm_head_p953", "lm_head_p2731",
             };
-            var cat_cnt: [11]u32 = @splat(0);
-            var cat_worst_rel: [11]f64 = @splat(0.0);
-            var cat_max_ulp: [11]u32 = @splat(0);
+            var m1_stats: BodyCheckStats = .{};
             const s_rot_2048 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_normed.id, body_sign_2048_id, b_body_rot_normed.id }, 3);
             var x_f32: [8192]f32 = undefined;
             var x_rot: [8192]f32 = undefined;
@@ -7447,46 +7525,25 @@ pub const VkQwen4Engine = struct {
                 const row_b: usize = ts_body.Gear.p953.rowBytes(rec.cols);
                 const out_n: usize = if (rec.cat == 2) D else rows;
                 const check_n: usize = @min(out_n, 32);
-                cat_cnt[rec.cat] += 1;
+                m1_stats.cnt[rec.cat] += 1;
                 for (0..check_n) |ci| {
                     const r_idx: usize = if (ci < 16) ci else out_n - (check_n - ci);
                     if (rec.cat == 9 and rec.spec_count > 0 and r_idx >= out_n - rec.spec_count) continue;
                     const ref_f32 = tsBodyCheckRef(rec.cat, rec.act_mode, rec.w_buf.ptr, rec.mate_w_buf.ptr, row_b, x_rot[0..cols], nrm_f32[0..W], r_idx, S, D);
-                    const ref_u = roundBf16(ref_f32);
-                    const got_u = y_bf[r_idx];
-                    const ulp: u32 = bf16UlpDiff(got_u, ref_u);
-                    const diff = @abs(@as(f64, bf(got_u)) - @as(f64, ref_f32));
-                    const rel = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
-                    cat_worst_rel[rec.cat] = @max(cat_worst_rel[rec.cat], rel);
-                    cat_max_ulp[rec.cat] = @max(cat_max_ulp[rec.cat], ulp);
+                    m1_stats.record(rec.cat, ri, r_idx, y_bf[r_idx], ref_f32);
                 }
                 if (rec.cat == 9 and rec.spec_count > 0) {
                     const row_b4: usize = ts_body.Gear.p2731.rowBytes(rec.cols);
                     const spec_ids = rec.spec_ids_buf.?.asU32()[0..rec.spec_count];
-                    cat_cnt[10] += 1;
+                    m1_stats.cnt[10] += 1;
                     for (spec_ids, 0..) |rid, si| {
                         const ref_f32 = ts_body.dotRowCpu(.p2731, rec.spec_w_buf.?.ptr[si * row_b4 ..][0..row_b4], x_rot[0..cols]);
-                        const ref_u = roundBf16(ref_f32);
-                        const got_u = y_bf[rid];
-                        const ulp: u32 = bf16UlpDiff(got_u, ref_u);
-                        const diff = @abs(@as(f64, bf(got_u)) - @as(f64, ref_f32));
-                        const rel = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
-                        cat_worst_rel[10] = @max(cat_worst_rel[10], rel);
-                        cat_max_ulp[10] = @max(cat_max_ulp[10], ulp);
+                        m1_stats.record(10, ri, rid, y_bf[rid], ref_f32);
                     }
                 }
             }
             @memset(b_h.asU16(), 0);
-            for (0..11) |ci| {
-                if (cat_cnt[ci] == 0) continue;
-                std.debug.print("VK_TS_BODY_CHECK category={s} matrices={d} worst_rel={e:.3} max_bf16_ulp={d} {s}\n", .{
-                    cat_names[ci],
-                    cat_cnt[ci],
-                    cat_worst_rel[ci],
-                    cat_max_ulp[ci],
-                    if (cat_max_ulp[ci] <= 1) "OK" else "FAIL",
-                });
-            }
+            m1_stats.printAll("VK_TS_BODY_CHECK", true, cat_names);
 
             // Batched read (_mb, n_tok=5) + coop-body (p953_decode_s8 + p953_quant_f32_i8 [+ live q4_coop_s8_gemm])
             // bit-check against ts_body CPU reference when TS_CHECK is enabled.
@@ -7502,22 +7559,20 @@ pub const VkQwen4Engine = struct {
                 const mb_x_bf = b_mb_x.asU16();
                 const mb_nrm_bf = b_mb_nrm.asU16();
                 const mb_y_bf = b_mb_y.asU16();
-                var mb_done: [11]bool = @splat(false);
-                var mb_worst_rel: [11]f64 = @splat(0.0);
-                var mb_max_ulp: [11]u32 = @splat(0);
+                var mb_stats: BodyCheckStats = .{};
                 var mb_x_f32: [MB_T][8192]f32 = undefined;
                 var mb_x_rot: [MB_T][8192]f32 = undefined;
                 var mb_nrm_f32: [MB_T][8192]f32 = undefined;
                 var coop_checked = false;
 
                 for (body_check_recs.items, 0..) |rec, ri| {
-                    if (mb_done[rec.cat]) continue;
+                    if (mb_stats.cnt[rec.cat] != 0) continue;
                     // Skip lm_head in 5-tok scratch buffer (248k rows checked with n_tok=2 in b_logits below).
                     const is_lm = (rec.cat == 9);
                     const nt: usize = if (is_lm) (if (want_mtp) 2 else 1) else MB_T;
                     const out_n: usize = if (rec.cat == 2) D else rec.rows;
                     if (!is_lm and out_n > 16384) continue;
-                    mb_done[rec.cat] = true;
+                    mb_stats.cnt[rec.cat] = 1;
 
                     const cols: usize = rec.cols;
                     for (0..nt) |t| {
@@ -7580,27 +7635,15 @@ pub const VkQwen4Engine = struct {
                             const r_idx: usize = if (ci < 8) ci else out_n - (check_n - ci);
                             if (is_lm and rec.spec_count > 0 and r_idx >= out_n - rec.spec_count) continue;
                             const ref_f32 = tsBodyCheckRef(rec.cat, rec.act_mode, rec.w_buf.ptr, rec.mate_w_buf.ptr, row_b, mb_x_rot[t][0..cols], mb_nrm_f32[t][0..W], r_idx, S, D);
-                            const ref_u = roundBf16(ref_f32);
-                            const got_u = y_dst_bf[t * out_n + r_idx];
-                            const ulp: u32 = bf16UlpDiff(got_u, ref_u);
-                            const diff = @abs(@as(f64, bf(got_u)) - @as(f64, ref_f32));
-                            const rel = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
-                            mb_worst_rel[rec.cat] = @max(mb_worst_rel[rec.cat], rel);
-                            mb_max_ulp[rec.cat] = @max(mb_max_ulp[rec.cat], ulp);
+                            mb_stats.record(rec.cat, ri, r_idx, y_dst_bf[t * out_n + r_idx], ref_f32);
                         }
                         if (is_lm and rec.spec_count > 0) {
-                            mb_done[10] = true;
+                            mb_stats.cnt[10] = 1;
                             const row_b4: usize = ts_body.Gear.p2731.rowBytes(rec.cols);
                             const spec_ids = rec.spec_ids_buf.?.asU32()[0..rec.spec_count];
                             for (spec_ids, 0..) |rid, si| {
                                 const ref_f32 = ts_body.dotRowCpu(.p2731, rec.spec_w_buf.?.ptr[si * row_b4 ..][0..row_b4], mb_x_rot[t][0..cols]);
-                                const ref_u = roundBf16(ref_f32);
-                                const got_u = y_dst_bf[t * out_n + rid];
-                                const ulp: u32 = bf16UlpDiff(got_u, ref_u);
-                                const diff = @abs(@as(f64, bf(got_u)) - @as(f64, ref_f32));
-                                const rel = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
-                                mb_worst_rel[10] = @max(mb_worst_rel[10], rel);
-                                mb_max_ulp[10] = @max(mb_max_ulp[10], ulp);
+                                mb_stats.record(10, ri, rid, y_dst_bf[t * out_n + rid], ref_f32);
                             }
                         }
                     }
@@ -7695,28 +7738,18 @@ pub const VkQwen4Engine = struct {
                         }
                     }
                 }
-                for (0..11) |ci| {
-                    if (!mb_done[ci]) continue;
-                    std.debug.print("VK_TS_BODY_MB_CHECK category={s} worst_rel={e:.3} max_bf16_ulp={d} {s}\n", .{
-                        cat_names[ci],
-                        mb_worst_rel[ci],
-                        mb_max_ulp[ci],
-                        if (mb_max_ulp[ci] <= 1) "OK" else "FAIL",
-                    });
-                }
+                mb_stats.printAll("VK_TS_BODY_MB_CHECK", false, cat_names);
 
                 // Live M=2 decode kernel bit-check (hc_up_mix_p953_m2, p953_gemv_sn_m2, p953_gemv_m2,
                 // shared_gua_p953_m2, p953_gemv_m2_lora no-LoRA sh_down, p2731_rows) reusing scratch bufs.
                 if (want_mtp) {
-                    var m2_done: [11]bool = @splat(false);
-                    var m2_worst_rel: [11]f64 = @splat(0.0);
-                    var m2_max_ulp: [11]u32 = @splat(0);
+                    var m2_stats: BodyCheckStats = .{};
                     for (body_check_recs.items, 0..) |rec, ri| {
-                        if (m2_done[rec.cat]) continue;
+                        if (m2_stats.cnt[rec.cat] != 0) continue;
                         const is_lm = (rec.cat == 9);
                         const out_n: usize = if (rec.cat == 2) D else rec.rows;
                         if (!is_lm and out_n > 16384) continue;
-                        m2_done[rec.cat] = true;
+                        m2_stats.cnt[rec.cat] = 1;
 
                         const cols: usize = rec.cols;
                         for (0..2) |t| {
@@ -7781,40 +7814,20 @@ pub const VkQwen4Engine = struct {
                                 const r_idx: usize = if (ci < 8) ci else out_n - (check_n - ci);
                                 if (is_lm and rec.spec_count > 0 and r_idx >= out_n - rec.spec_count) continue;
                                 const ref_f32 = tsBodyCheckRef(rec.cat, rec.act_mode, rec.w_buf.ptr, rec.mate_w_buf.ptr, row_b, mb_x_rot[t][0..cols], mb_nrm_f32[t][0..W], r_idx, S, D);
-                                const ref_u = roundBf16(ref_f32);
-                                const got_u = y_dst_bf[t * out_n + r_idx];
-                                const ulp: u32 = bf16UlpDiff(got_u, ref_u);
-                                const diff = @abs(@as(f64, bf(got_u)) - @as(f64, ref_f32));
-                                const rel = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
-                                m2_worst_rel[rec.cat] = @max(m2_worst_rel[rec.cat], rel);
-                                m2_max_ulp[rec.cat] = @max(m2_max_ulp[rec.cat], ulp);
+                                m2_stats.record(rec.cat, ri, r_idx, y_dst_bf[t * out_n + r_idx], ref_f32);
                             }
                             if (is_lm and rec.spec_count > 0) {
-                                m2_done[10] = true;
+                                m2_stats.cnt[10] = 1;
                                 const row_b4: usize = ts_body.Gear.p2731.rowBytes(rec.cols);
                                 const spec_ids = rec.spec_ids_buf.?.asU32()[0..rec.spec_count];
                                 for (spec_ids, 0..) |rid, si| {
                                     const ref_f32 = ts_body.dotRowCpu(.p2731, rec.spec_w_buf.?.ptr[si * row_b4 ..][0..row_b4], mb_x_rot[t][0..cols]);
-                                    const ref_u = roundBf16(ref_f32);
-                                    const got_u = y_dst_bf[t * out_n + rid];
-                                    const ulp: u32 = bf16UlpDiff(got_u, ref_u);
-                                    const diff = @abs(@as(f64, bf(got_u)) - @as(f64, ref_f32));
-                                    const rel = diff / @max(@abs(@as(f64, ref_f32)), 1e-4);
-                                    m2_worst_rel[10] = @max(m2_worst_rel[10], rel);
-                                    m2_max_ulp[10] = @max(m2_max_ulp[10], ulp);
+                                    m2_stats.record(10, ri, rid, y_dst_bf[t * out_n + rid], ref_f32);
                                 }
                             }
                         }
                     }
-                    for (0..11) |ci| {
-                        if (!m2_done[ci]) continue;
-                        std.debug.print("VK_TS_BODY_M2_CHECK category={s} worst_rel={e:.3} max_bf16_ulp={d} {s}\n", .{
-                            cat_names[ci],
-                            m2_worst_rel[ci],
-                            m2_max_ulp[ci],
-                            if (m2_max_ulp[ci] <= 1) "OK" else "FAIL",
-                        });
-                    }
+                    m2_stats.printAll("VK_TS_BODY_M2_CHECK", false, cat_names);
                 }
             }
         }
