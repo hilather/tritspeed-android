@@ -129,6 +129,7 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_has_coop_f16_attn(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_compile_pipe(ctx: *anyopaque, pipe_id: u32) c_int;
     pub extern "c" fn tf_vk_l0_compile_pipe_spec_u32(ctx: *anyopaque, pipe_id: u32, spec_u32: u32) c_int;
+    pub extern "c" fn tf_vk_l0_flush_pipe_cache(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
     pub extern "c" fn tf_vk_l0_make_set(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, count: u32) i32;
     pub extern "c" fn tf_vk_l0_make_set_ranged(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, offsets: [*]const u64, ranges: [*]const u64, count: u32) i32;
@@ -4357,6 +4358,14 @@ pub const VkQwen4Engine = struct {
     }
 
     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, max_ctx_in: u32) !*VkQwen4Engine {
+        const prof_open = blk_po: {
+            if (std.c.getenv("TF_VK_PROFILE")) |ep| {
+                const s = std.mem.span(ep);
+                break :blk_po s.len > 0 and s[0] != '0';
+            }
+            break :blk_po false;
+        };
+        const t_open0: u64 = if (prof_open) nowNs() else 0;
         const exp_bits: u8 = envExpBits();
         const pipes = [_]c.TfVkSpv{
             spv(&spv_hc_wb_norm, 5, 20),
@@ -4461,6 +4470,7 @@ pub const VkQwen4Engine = struct {
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
+        const t_after_vk_open: u64 = if (prof_open) nowNs() else 0;
 
         var p: cfg.Problem = .{};
         const cfg_path = try std.fs.path.join(a, &.{ dir, "config.json" });
@@ -5084,6 +5094,7 @@ pub const VkQwen4Engine = struct {
         const fn_down = try loadDenseChunked(vk, &r, "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", LR, W, load_scratch, q4_mode);
         const fn_up = try loadDenseHcUp(vk, &r, "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", S, D, LR, load_scratch, q4_mode);
         const w_lm = try loadDenseChunked(vk, &r, "lm_head.weight", VOCAB, D, load_scratch, q4_lm);
+        const t_after_weights: u64 = if (prof_open) nowNs() else 0;
 
         var s_final_norm_t1: i32 = -1;
         var s_final_up_t1: i32 = -1;
@@ -5301,6 +5312,10 @@ pub const VkQwen4Engine = struct {
             };
         }
 
+        const t_after_mtp: u64 = if (prof_open) nowNs() else 0;
+        var ck_qsa_ns: u64 = 0;
+        var ck_coop_body_ns: u64 = 0;
+        var ck_moe_idot_ns: u64 = 0;
         var ck: ?ChunkPrefill = null;
         var ck_pinned: []bool = &.{};
         const ck_env = envPrefillChunk();
@@ -5431,25 +5446,14 @@ pub const VkQwen4Engine = struct {
                 }
                 const want_qsa_mb = envPrefillQsaMb() or (want_gpu_batch and std.c.getenv("TF_VK_PREFILL_QSA_MB") == null);
                 if (want_qsa_mb) {
+                    const t_qsa0: u64 = if (prof_open) nowNs() else 0;
                     const b_qm = try VkBuf.alloc(vk, max_t * NQ * HD * 2);
-                    const qsa_chunk_ok = (HD == 256) and (NKV > 0) and (NQ % 4 == 0) and ((NQ / NKV) % 4 == 0);
-                    const use_qsa_chunk = qsa_chunk_ok and !batch_fb.qsa_chunk and envQsaChunkAttn(want_gpu_batch);
-                    const qsa_chunk_sg64 = use_qsa_chunk and c.tf_vk_l0_has_sg64(vk) != 0 and
-                        c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_ATTN_CHUNK_MB_SG64) == 0;
-                    const qsa_chunk_pipe: u32 = if (qsa_chunk_sg64) c.VK_PIPE_QSA_ATTN_CHUNK_MB_SG64 else c.VK_PIPE_QSA_ATTN_CHUNK_MB;
-                    const qsa_chunk_min_ctx: u32 = envQsaChunkMinCtx();
                     ck.?.qsa_mb_on = true;
-                    ck.?.qsa_chunk_on = use_qsa_chunk;
-                    ck.?.qsa_chunk_pipe = qsa_chunk_pipe;
-                    ck.?.qsa_chunk_min_ctx = qsa_chunk_min_ctx;
                     ck.?.b_qsa_q_mb = b_qm;
                     for (&layers) |*ls_q| {
                         if (!ls_q.is_linear) {
                             ls_q.s_qsa_prep_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PREP_MB, &[_]i32{ b_hq.id, ls_q.b_qn_id, ls_q.b_kn_id, b_qm.id, ls_q.b_kc_id, ls_q.b_vc_id }, 6);
                             ls_q.s_qsa_attn_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_MB, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id }, 5);
-                            if (use_qsa_chunk) {
-                                ls_q.s_qsa_attn_chunk_mb = c.tf_vk_l0_make_set(vk, qsa_chunk_pipe, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id }, 5);
-                            }
                         }
                     }
                     if (envQsaCoopAttn()) {
@@ -5487,6 +5491,29 @@ pub const VkQwen4Engine = struct {
                             }
                         }
                     }
+                    var use_qsa_chunk = false;
+                    var qsa_chunk_sg64 = false;
+                    const qsa_chunk_min_ctx: u32 = envQsaChunkMinCtx();
+                    if (!ck.?.qsa_coop_on) {
+                        const qsa_chunk_ok = (HD == 256) and (NKV > 0) and (NQ % 4 == 0) and ((NQ / NKV) % 4 == 0);
+                        const want_qsa_chunk = qsa_chunk_ok and !batch_fb.qsa_chunk and envQsaChunkAttn(want_gpu_batch);
+                        if (want_qsa_chunk) {
+                            qsa_chunk_sg64 = c.tf_vk_l0_has_sg64(vk) != 0 and
+                                c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_ATTN_CHUNK_MB_SG64) == 0;
+                            const qsa_chunk_pipe: u32 = if (qsa_chunk_sg64) c.VK_PIPE_QSA_ATTN_CHUNK_MB_SG64 else c.VK_PIPE_QSA_ATTN_CHUNK_MB;
+                            if (qsa_chunk_sg64 or c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_ATTN_CHUNK_MB) == 0) {
+                                use_qsa_chunk = true;
+                                ck.?.qsa_chunk_on = true;
+                                ck.?.qsa_chunk_pipe = qsa_chunk_pipe;
+                                ck.?.qsa_chunk_min_ctx = qsa_chunk_min_ctx;
+                                for (&layers) |*ls_q| {
+                                    if (!ls_q.is_linear) {
+                                        ls_q.s_qsa_attn_chunk_mb = c.tf_vk_l0_make_set(vk, qsa_chunk_pipe, &[_]i32{ b_qm.id, b_hq.id, ls_q.b_kc_id, ls_q.b_vc_id, b_ha.id }, 5);
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if (ck.?.qsa_coop_on) {
                         std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (coopMat f16 64x32x16 FlashAttn, 64x KV-reuse)\n", .{max_t});
                     } else if (use_qsa_chunk) {
@@ -5494,6 +5521,7 @@ pub const VkQwen4Engine = struct {
                     } else {
                         std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (4-tok KV-reuse + subgroupAdd)\n", .{max_t});
                     }
+                    if (prof_open) ck_qsa_ns = nowNs() - t_qsa0;
                 }
                 const want_gdn_mb = envPrefillGdnMb() or (want_gpu_batch and std.c.getenv("TF_VK_PREFILL_GDN_MB") == null);
                 if (q4_mode and want_gdn_mb) {
@@ -5561,6 +5589,7 @@ pub const VkQwen4Engine = struct {
                     std.debug.print("VK_PREFILL_HC_MB on: max_tok={d} (batched A1/A5 HC + router)\n", .{max_t});
                 }
                 if (want_gpu_batch and envCoopBody()) {
+                    const t_cb0: u64 = if (prof_open) nowNs() else 0;
                     const coop_shapes_ok = (PW % 32 == 0) and (QSA_PW % 32 == 0) and (D % 64 == 0) and (VW % 64 == 0) and ((NQ * HD) % 64 == 0);
                     if (!coop_shapes_ok) {
                         std.debug.print("VK_COOP_BODY warn: incompatible dense shapes; falling back to Q4_GEMV_SN_MB\n", .{});
@@ -5604,6 +5633,7 @@ pub const VkQwen4Engine = struct {
                             std.debug.print("VK_COOP_BODY warn: lazy coop pipeline compile failed; falling back to Q4_GEMV_SN_MB\n", .{});
                         }
                     }
+                    if (prof_open) ck_coop_body_ns = nowNs() - t_cb0;
                 }
             }
             const ts_moe_mb_default = ((ts_info != null or want_gpu_batch) and std.c.getenv("TF_VK_PREFILL_MOE_MB") == null);
@@ -5647,6 +5677,7 @@ pub const VkQwen4Engine = struct {
                     }
 
                     if (envPrefillMoeIdot()) {
+                        const t_id0: u64 = if (prof_open) nowNs() else 0;
                         if (c.tf_vk_l0_has_idot4x8(vk) != 0) {
                             const grain = envInt8Grain();
                             const ok_sc = !ti.has_sidecars or (
@@ -5654,6 +5685,7 @@ pub const VkQwen4Engine = struct {
                                 c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_TS_GATE_UP_IDOT_V2_MB_SC, grain) == 0 and
                                 c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_TS_DOWN_IDOT_V2_MB_SC, grain) == 0);
                             const ok_p = ok_sc and
+                                c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_TS_QUANT_I8) == 0 and
                                 c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_TS_QUANT_I8_PAIRS) == 0 and
                                 c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_TS_ROT_BF16_Q8, grain) == 0 and
                                 c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_TS_ROT_F32_Q8, grain) == 0 and
@@ -5696,6 +5728,7 @@ pub const VkQwen4Engine = struct {
                         } else {
                             std.debug.print("VK_PREFILL_MOE_IDOT warn: GPU lacks accelerated dot4x8; falling back to FP32 MB\n", .{});
                         }
+                        if (prof_open) ck_moe_idot_ns = nowNs() - t_id0;
                     }
                 } else {
                     const b_ma = try VkBuf.alloc(vk, max_t * TK * MI * 2);
@@ -5756,6 +5789,9 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
+        const t_flush0: u64 = if (prof_open) nowNs() else 0;
+        _ = c.tf_vk_l0_flush_pipe_cache(vk);
+        const t_after_flush: u64 = if (prof_open) nowNs() else 0;
 
         var spec_topk: usize = 8;
         if (std.c.getenv("TF_VK_SPEC_TOPK")) |ep| spec_topk = @min(@as(usize, 12), std.fmt.parseInt(usize, std.mem.span(ep), 10) catch 8);
@@ -6015,8 +6051,26 @@ pub const VkQwen4Engine = struct {
                 eng.heretic_state = hs;
             }
         }
+        const t_wp0: u64 = if (prof_open) nowNs() else 0;
         try eng.ec.startWorkers(a, dir, &eng.r);
         eng.initHeatAndPin(a, dir);
+        const t_wp1: u64 = if (prof_open) nowNs() else 0;
+        if (prof_open) {
+            std.debug.print(
+                "VK_OPEN_PROFILE total_ms={d:.1} vk_open_ms={d:.1} weights_ms={d:.1} mtp_ms={d:.1} ck_qsa_ms={d:.1} ck_coop_body_ms={d:.1} ck_moe_idot_ms={d:.1} pipe_flush_ms={d:.1} workers_pin_ms={d:.1}\n",
+                .{
+                    @as(f64, @floatFromInt(t_wp1 - t_open0)) / 1e6,
+                    @as(f64, @floatFromInt(t_after_vk_open - t_open0)) / 1e6,
+                    @as(f64, @floatFromInt(t_after_weights - t_after_vk_open)) / 1e6,
+                    @as(f64, @floatFromInt(t_after_mtp - t_after_weights)) / 1e6,
+                    @as(f64, @floatFromInt(ck_qsa_ns)) / 1e6,
+                    @as(f64, @floatFromInt(ck_coop_body_ns)) / 1e6,
+                    @as(f64, @floatFromInt(ck_moe_idot_ns)) / 1e6,
+                    @as(f64, @floatFromInt(t_after_flush - t_flush0)) / 1e6,
+                    @as(f64, @floatFromInt(t_wp1 - t_wp0)) / 1e6,
+                },
+            );
+        }
         var rss_mb: usize = 0;
         var swap_mb: usize = 0;
         {

@@ -16,6 +16,11 @@ static uint64_t l0_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+static int l0_profile_enabled(void) {
+    const char *e = getenv("TF_VK_PROFILE");
+    return (e && e[0] != '\0' && e[0] != '0') ? 1 : 0;
+}
+
 static uint64_t l0_hash_spv_pipes(const TfVkSpv *pipes, uint32_t pipe_count) {
     uint64_t h = tf_fnv1a64_u32(tf_fnv1a64_init(), pipe_count);
     for (uint32_t i = 0; i < pipe_count; ++i) {
@@ -166,6 +171,21 @@ typedef struct {
     uint32_t sg_stages;
     uint32_t sg_ctrl_enabled;
     uint32_t sg_full_enabled;
+    /* Persistent pipeline cache metadata (shared by eager and lazy pipeline compiles). */
+    char pipe_cache_dir[1024];
+    char pipe_cache_path[1024];
+    TfPipeCacheKey pipe_cache_key;
+    int has_fb_ext;
+    int pipe_cache_loaded;
+    int pipe_cache_dirty;
+    size_t pipe_cache_saved_size;
+    uint64_t pipe_cache_saved_hash;
+    /* Lazy pipeline compilation telemetry (reset on each flush). */
+    uint32_t lazy_pipe_count;
+    uint32_t lazy_fb_valid;
+    uint32_t lazy_fb_hits;
+    uint64_t lazy_wall_ns;
+    uint64_t lazy_drv_ns;
 } VkCtx;
 
 int tf_vk_l0_has_idot4x8(void *opaque) {
@@ -193,6 +213,78 @@ int tf_vk_l0_has_coop_f16_attn(void *opaque) {
     return c ? c->has_coop_f16_attn : 0;
 }
 
+static int l0_save_pipe_cache(VkCtx *c, size_t *out_saved_size) {
+    if (out_saved_size) *out_saved_size = 0;
+    if (!c) return 0;
+    if (c->pipe_cache == VK_NULL_HANDLE || c->pipe_cache_path[0] == '\0' || c->pipe_cache_dir[0] == '\0') {
+        c->pipe_cache_dirty = 0;
+        return 0;
+    }
+    if (!c->pipe_cache_dirty) return 0;
+
+    size_t blob_sz = 0;
+    if (vkGetPipelineCacheData(c->device, c->pipe_cache, &blob_sz, NULL) != VK_SUCCESS ||
+        blob_sz == 0 || blob_sz > TF_PIPE_CACHE_MAX_BYTES) {
+        c->pipe_cache_dirty = 0;
+        return 0;
+    }
+    uint8_t *blob = (uint8_t *)malloc(blob_sz);
+    if (!blob) return 0;
+    size_t got_sz = blob_sz;
+    VkResult gr = vkGetPipelineCacheData(c->device, c->pipe_cache, &got_sz, blob);
+    int saved = 0;
+    if ((gr == VK_SUCCESS || gr == VK_INCOMPLETE) && got_sz > 0 && got_sz <= TF_PIPE_CACHE_MAX_BYTES) {
+        const uint64_t got_hash = tf_fnv1a64_update(tf_fnv1a64_init(), blob, got_sz);
+        const int changed = !c->pipe_cache_loaded ||
+                            got_sz != c->pipe_cache_saved_size ||
+                            got_hash != c->pipe_cache_saved_hash;
+        if (changed) {
+            if (tf_pipe_cache_save(c->pipe_cache_dir, c->pipe_cache_path, &c->pipe_cache_key, blob, got_sz)) {
+                c->pipe_cache_loaded = 1;
+                c->pipe_cache_saved_size = got_sz;
+                c->pipe_cache_saved_hash = got_hash;
+                c->pipe_cache_dirty = 0;
+                if (out_saved_size) *out_saved_size = got_sz;
+                saved = 1;
+            }
+        } else {
+            c->pipe_cache_dirty = 0;
+        }
+    }
+    free(blob);
+    return saved;
+}
+
+int tf_vk_l0_flush_pipe_cache(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return 0;
+    const int had_lazy = (c->lazy_pipe_count > 0);
+    const int was_dirty = c->pipe_cache_dirty;
+    const uint64_t t0 = l0_now_ns();
+    size_t saved_size = 0;
+    int saved = 0;
+    if (was_dirty) {
+        saved = l0_save_pipe_cache(c, &saved_size);
+    }
+    const uint64_t t1 = l0_now_ns();
+    if (had_lazy || saved) {
+        fprintf(stderr, "VK_PIPE_LAZY_TIMING pipes=%u wall_ms=%.1f drv_ms=%.1f save_ms=%.1f save_kb=%.1f fb_valid=%u fb_hits=%u\n",
+                c->lazy_pipe_count,
+                (double)c->lazy_wall_ns / 1e6,
+                (double)c->lazy_drv_ns / 1e6,
+                (double)(t1 - t0) / 1e6,
+                (double)saved_size / 1024.0,
+                c->lazy_fb_valid,
+                c->lazy_fb_hits);
+        c->lazy_pipe_count = 0;
+        c->lazy_fb_valid = 0;
+        c->lazy_fb_hits = 0;
+        c->lazy_wall_ns = 0;
+        c->lazy_drv_ns = 0;
+    }
+    return saved;
+}
+
 static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
     if (!c || pipe_id >= c->pipe_count) return -1;
     VkPipe *p = &c->pipes[pipe_id];
@@ -201,6 +293,8 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
     if (!c->has_idot4x8 && l0_pipe_requires_idot4x8(pipe_id)) return -1;
     if (!c->has_coop_s8_body && l0_pipe_requires_coop_s8(pipe_id)) return -1;
     if (!c->has_coop_f16_attn && l0_pipe_requires_coop_f16(pipe_id)) return -1;
+
+    const uint64_t t0 = l0_now_ns();
     VkShaderModuleCreateInfo smci = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = p->spv_bytes,
@@ -236,8 +330,17 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
     if (need_sg64 && c->sg_full_enabled) {
         stage_flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
     }
+    VkPipelineCreationFeedbackEXT fb = {0};
+    VkPipelineCreationFeedbackEXT stage_fb = {0};
+    VkPipelineCreationFeedbackCreateInfoEXT fb_ci = {
+        .sType = VK_STRUCTURE_TYPE_PIPELINE_CREATION_FEEDBACK_CREATE_INFO_EXT,
+        .pPipelineCreationFeedback = &fb,
+        .pipelineStageCreationFeedbackCount = 1,
+        .pPipelineStageCreationFeedbacks = &stage_fb,
+    };
     VkComputePipelineCreateInfo cpci = {
         .sType = VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO,
+        .pNext = c->has_fb_ext ? (const void *)&fb_ci : NULL,
         .stage = {
             .sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
             .pNext = need_sg64 ? (const void *)&sg_req : NULL,
@@ -251,7 +354,37 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
     };
     VkResult r = vkCreateComputePipelines(c->device, c->pipe_cache, 1, &cpci, NULL, &p->pipe);
     vkDestroyShaderModule(c->device, mod, NULL);
-    return (r == VK_SUCCESS) ? 0 : -1;
+    if (r != VK_SUCCESS) return -1;
+
+    const uint64_t t1 = l0_now_ns();
+    c->lazy_pipe_count++;
+    c->lazy_wall_ns += (t1 - t0);
+    int fb_hit = -1;
+    uint64_t pipe_drv_ns = 0;
+    if (c->has_fb_ext && (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT)) {
+        c->lazy_fb_valid++;
+        pipe_drv_ns = fb.duration;
+        c->lazy_drv_ns += fb.duration;
+        if (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_APPLICATION_PIPELINE_CACHE_HIT_BIT_EXT) {
+            c->lazy_fb_hits++;
+            fb_hit = 1;
+        } else {
+            fb_hit = 0;
+            c->pipe_cache_dirty = 1;
+        }
+    } else {
+        c->pipe_cache_dirty = 1;
+    }
+    if (l0_profile_enabled()) {
+        fprintf(stderr, "VK_PIPE_LAZY id=%u wall_ms=%.2f drv_ms=%.2f hit=%d spec=%u:%u\n",
+                pipe_id,
+                (double)(t1 - t0) / 1e6,
+                (double)pipe_drv_ns / 1e6,
+                fb_hit,
+                (unsigned)p->has_spec_u32,
+                p->spec_u32);
+    }
+    return 0;
 }
 
 int tf_vk_l0_compile_pipe(void *opaque, uint32_t pipe_id) {
@@ -267,6 +400,7 @@ int tf_vk_l0_compile_pipe_spec_u32(void *opaque, uint32_t pipe_id, uint32_t spec
         vkDeviceWaitIdle(c->device);
         vkDestroyPipeline(c->device, p->pipe, NULL);
         p->pipe = VK_NULL_HANDLE;
+        if (c->last_pipe == pipe_id) c->last_pipe = UINT32_MAX;
     }
     p->spec_u32 = spec_u32;
     p->has_spec_u32 = 1;
@@ -300,6 +434,9 @@ void tf_vk_l0_close(void *opaque) {
     if (!c) return;
     if (c->device) {
         vkDeviceWaitIdle(c->device);
+        if (c->pipe_cache_dirty || c->lazy_pipe_count > 0) {
+            tf_vk_l0_flush_pipe_cache(c);
+        }
         for (uint32_t i = 0; i < c->buf_count; ++i) drop_buf(c, &c->bufs[i]);
         for (uint32_t i = 0; i < c->slab_count; ++i) {
             if (c->slabs[i].mapped) vkUnmapMemory(c->device, c->slabs[i].memory);
@@ -566,27 +703,34 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     const char *cache_dir = getenv("TF_VK_PIPELINE_CACHE_DIR");
     const char *cache_toggle = getenv("TF_VK_PIPELINE_CACHE");
     const int cache_persist = (cache_dir && cache_dir[0] != '\0') && !(cache_toggle && cache_toggle[0] == '0');
-    char cache_path[1024];
-    cache_path[0] = '\0';
+    c->has_fb_ext = has_fb_ext;
     if (cache_persist) {
-        int pn = snprintf(cache_path, sizeof(cache_path), "%s/pipelines.bin", cache_dir);
-        if (pn <= 0 || (size_t)pn >= sizeof(cache_path)) cache_path[0] = '\0';
+        int dn = snprintf(c->pipe_cache_dir, sizeof(c->pipe_cache_dir), "%s", cache_dir);
+        int pn = snprintf(c->pipe_cache_path, sizeof(c->pipe_cache_path), "%s/pipelines.bin", cache_dir);
+        if (dn <= 0 || (size_t)dn >= sizeof(c->pipe_cache_dir) ||
+            pn <= 0 || (size_t)pn >= sizeof(c->pipe_cache_path)) {
+            c->pipe_cache_dir[0] = '\0';
+            c->pipe_cache_path[0] = '\0';
+        }
     }
 
-    TfPipeCacheKey pkey;
-    memset(&pkey, 0, sizeof(pkey));
-    pkey.vendor_id = props2.properties.vendorID;
-    pkey.device_id = props2.properties.deviceID;
-    pkey.driver_version = props2.properties.driverVersion;
-    memcpy(pkey.uuid, props2.properties.pipelineCacheUUID, TF_PIPE_CACHE_UUID_LEN);
-    pkey.spv_hash = l0_hash_spv_pipes(pipes, pipe_count);
-    pkey.pipe_count = pipe_count;
+    memset(&c->pipe_cache_key, 0, sizeof(c->pipe_cache_key));
+    c->pipe_cache_key.vendor_id = props2.properties.vendorID;
+    c->pipe_cache_key.device_id = props2.properties.deviceID;
+    c->pipe_cache_key.driver_version = props2.properties.driverVersion;
+    memcpy(c->pipe_cache_key.uuid, props2.properties.pipelineCacheUUID, TF_PIPE_CACHE_UUID_LEN);
+    c->pipe_cache_key.spv_hash = l0_hash_spv_pipes(pipes, pipe_count);
+    c->pipe_cache_key.pipe_count = pipe_count;
 
     uint8_t *loaded_blob = NULL;
     size_t loaded_size = 0;
+    uint64_t loaded_hash = 0;
     int cache_loaded = 0;
-    if (cache_path[0] != '\0') {
-        cache_loaded = tf_pipe_cache_load(cache_path, &pkey, &loaded_blob, &loaded_size);
+    if (c->pipe_cache_path[0] != '\0') {
+        cache_loaded = tf_pipe_cache_load(c->pipe_cache_path, &c->pipe_cache_key, &loaded_blob, &loaded_size);
+        if (cache_loaded && loaded_blob && loaded_size > 0) {
+            loaded_hash = tf_fnv1a64_update(tf_fnv1a64_init(), loaded_blob, loaded_size);
+        }
     }
 
     VkPipelineCache main_cache = VK_NULL_HANDLE;
@@ -598,6 +742,8 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         };
         if (vkCreatePipelineCache(c->device, &pcci, NULL, &main_cache) != VK_SUCCESS) {
             cache_loaded = 0;
+            loaded_size = 0;
+            loaded_hash = 0;
             pcci.initialDataSize = 0;
             pcci.pInitialData = NULL;
             if (vkCreatePipelineCache(c->device, &pcci, NULL, &main_cache) != VK_SUCCESS) {
@@ -607,6 +753,10 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     }
     free(loaded_blob);
     loaded_blob = NULL;
+    c->pipe_cache = main_cache;
+    c->pipe_cache_loaded = cache_loaded;
+    c->pipe_cache_saved_size = cache_loaded ? loaded_size : 0;
+    c->pipe_cache_saved_hash = cache_loaded ? loaded_hash : 0;
 
     VkShaderModule mods[MAX_PIPES];
     VkComputePipelineCreateInfo cpcis[MAX_PIPES];
@@ -770,7 +920,6 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
         c->pipes[i].pipe = out_pipes[i];
     }
     if (pipe_prep_err != VK_SUCCESS) {
-        if (main_cache != VK_NULL_HANDLE) vkDestroyPipelineCache(c->device, main_cache, NULL);
         CHECK(pipe_prep_err);
     }
 
@@ -793,27 +942,15 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     }
 
     size_t saved_size = 0;
-    if (cache_path[0] != '\0' && main_cache != VK_NULL_HANDLE) {
-        size_t blob_sz = 0;
-        if (vkGetPipelineCacheData(c->device, main_cache, &blob_sz, NULL) == VK_SUCCESS &&
-            blob_sz > 0 && blob_sz <= TF_PIPE_CACHE_MAX_BYTES) {
-            const int need_save = !cache_loaded || (has_fb_ext && fb_hits < eager_pipes) || (blob_sz != loaded_size);
-            if (need_save) {
-                uint8_t *blob = (uint8_t *)malloc(blob_sz);
-                if (blob) {
-                    size_t got_sz = blob_sz;
-                    VkResult gr = vkGetPipelineCacheData(c->device, main_cache, &got_sz, blob);
-                    if ((gr == VK_SUCCESS || gr == VK_INCOMPLETE) && got_sz > 0) {
-                        if (tf_pipe_cache_save(cache_dir, cache_path, &pkey, blob, got_sz)) {
-                            saved_size = got_sz;
-                        }
-                    }
-                    free(blob);
-                }
-            }
+    if (c->pipe_cache_path[0] != '\0' && c->pipe_cache != VK_NULL_HANDLE) {
+        const int need_save = !cache_loaded ||
+                              (has_fb_ext && fb_hits < eager_pipes) ||
+                              (!has_fb_ext && eager_pipes > 0);
+        if (need_save) {
+            c->pipe_cache_dirty = 1;
+            l0_save_pipe_cache(c, &saved_size);
         }
     }
-    c->pipe_cache = main_cache;
     const uint64_t t_pipe2 = l0_now_ns();
     fprintf(stderr, "VK_PIPE_TIMING pipes=%u wall_ms=%.1f drv_ms=%.1f save_ms=%.1f cache_loaded=%d load_kb=%.1f save_kb=%.1f fb_valid=%u fb_hits=%u threads=%u\n",
             pipe_count,

@@ -122,6 +122,9 @@ int tf_vk_l0_has_coop_f16_attn(void *ctx);
 int tf_vk_l0_compile_pipe(void *ctx, uint32_t pipe_id);
 /* Compile (or recompile) a lazy compute pipeline with specialization constant_id=0 set to spec_u32. */
 int tf_vk_l0_compile_pipe_spec_u32(void *ctx, uint32_t pipe_id, uint32_t spec_u32);
+/* Persist any newly compiled (lazy) pipelines into TF_VK_PIPELINE_CACHE_DIR and emit VK_PIPE_LAZY_TIMING.
+ * Returns 1 if an updated cache file was written, 0 otherwise. */
+int tf_vk_l0_flush_pipe_cache(void *ctx);
 
 /* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT storage buffer. Returns handle >= 0 or -1. */
 int32_t tf_vk_l0_alloc(void *ctx, size_t bytes, void **out_mapped);

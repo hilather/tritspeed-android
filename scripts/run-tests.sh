@@ -289,6 +289,9 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
             echo "c test tests/qsa_attn_coop_test.c"
             "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc tests/qsa_attn_coop_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/qsa_attn_coop_test"
             env $vk_env "$out/qsa_attn_coop_test"
+            echo "c test tests/vk_lazy_pipe_cache_test.c"
+            "$ZIG" cc -O2 -Wall -Wextra -Werror -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc tests/vk_lazy_pipe_cache_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/vk_lazy_pipe_cache_test"
+            env $vk_env "$out/vk_lazy_pipe_cache_test"
         fi
         if [ -f engine/vulkan_m1/shaders/spv/q4_gemv_sn_mb.spv ] && [ -f tests/batch_bitexact_test.c ]; then
             echo "c test tests/batch_bitexact_test.c"
