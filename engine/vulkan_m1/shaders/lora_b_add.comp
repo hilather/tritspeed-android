@@ -1,0 +1,91 @@
+#version 450
+#include "common.glsl"
+
+// LoRA second stage (up-projection + in-place BF16 residual add):
+//   Y[(tok_off + loc0 + m) * y_stride + y_off + j] =
+//       to_bf16(bf(Y[...]) + sum_{r=0..rank-1} B_T[b_off + r * out_dim + j] * H[h_off + (loc0 + m) * rank + r])
+// B_T is stored transposed [rank, out_dim] so all 64 threads perform 100% coalesced 256B loads.
+// Processes up to BM=4 tokens per workgroup so B_T is read once per 4 tokens.
+// 100% subgroup-size independent.
+// Dispatch: ((out_dim + 63) / 64, (n_tok + 3) / 4, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer HBuf { float H[]; };
+layout(set = 0, binding = 1) readonly buffer BBuf { float B[]; };
+layout(set = 0, binding = 2) buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint out_dim;   // output dimension (e.g. 2048 or 4096)
+    uint rank;      // LoRA rank (e.g. 32; <= 64)
+    uint b_off;     // float offset of transposed B_T [rank, out_dim] in B[]
+    uint h_off;     // float offset of H [n_tok, rank] in H[]
+    uint y_off;     // element offset within each token's row in Y[] (e.g. CH=8192 for in_proj_z, 0 otherwise)
+    uint y_stride;  // element stride between tokens in Y[] (e.g. PW_STRIDE=12352 or D=2048)
+    uint n_tok;     // number of tokens
+    uint tok_off;   // starting token index in Y[]
+} pc;
+
+shared float sh_h[256]; // 4 tokens * 64 rank slots
+
+void main() {
+    uint loc0 = gl_WorkGroupID.y * 4u;
+    if (loc0 >= pc.n_tok) return;
+
+    uint tid = gl_LocalInvocationID.x; // 0..63
+    uint cnt = min(4u, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
+
+    if (tid < pc.rank) {
+        sh_h[0u * 64u + tid] = H[pc.h_off + (loc0 + 0u) * pc.rank + tid];
+        if (cnt > 1u) sh_h[1u * 64u + tid] = H[pc.h_off + (loc0 + 1u) * pc.rank + tid];
+        if (cnt > 2u) sh_h[2u * 64u + tid] = H[pc.h_off + (loc0 + 2u) * pc.rank + tid];
+        if (cnt > 3u) sh_h[3u * 64u + tid] = H[pc.h_off + (loc0 + 3u) * pc.rank + tid];
+    }
+    barrier();
+
+    uint j = gl_WorkGroupID.x * 64u + tid;
+    if (j >= pc.out_dim) return;
+
+    float d0 = 0.0;
+    float d1 = 0.0;
+    float d2 = 0.0;
+    float d3 = 0.0;
+
+    if (cnt == 4u) {
+        for (uint r = 0u; r < pc.rank; ++r) {
+            float bv = B[pc.b_off + r * pc.out_dim + j];
+            d0 = fma(bv, sh_h[0u * 64u + r], d0);
+            d1 = fma(bv, sh_h[1u * 64u + r], d1);
+            d2 = fma(bv, sh_h[2u * 64u + r], d2);
+            d3 = fma(bv, sh_h[3u * 64u + r], d3);
+        }
+    } else if (cnt == 2u) {
+        for (uint r = 0u; r < pc.rank; ++r) {
+            float bv = B[pc.b_off + r * pc.out_dim + j];
+            d0 = fma(bv, sh_h[0u * 64u + r], d0);
+            d1 = fma(bv, sh_h[1u * 64u + r], d1);
+        }
+    } else {
+        for (uint r = 0u; r < pc.rank; ++r) {
+            float bv = B[pc.b_off + r * pc.out_dim + j];
+            d0 = fma(bv, sh_h[0u * 64u + r], d0);
+            if (cnt > 1u) d1 = fma(bv, sh_h[1u * 64u + r], d1);
+            if (cnt > 2u) d2 = fma(bv, sh_h[2u * 64u + r], d2);
+        }
+    }
+
+    uint y0 = (tok0 + 0u) * pc.y_stride + pc.y_off + j;
+    Y[y0] = to_bf16(bf(Y[y0]) + d0);
+    if (cnt > 1u) {
+        uint y1 = (tok0 + 1u) * pc.y_stride + pc.y_off + j;
+        Y[y1] = to_bf16(bf(Y[y1]) + d1);
+    }
+    if (cnt > 2u) {
+        uint y2 = (tok0 + 2u) * pc.y_stride + pc.y_off + j;
+        Y[y2] = to_bf16(bf(Y[y2]) + d2);
+    }
+    if (cnt > 3u) {
+        uint y3 = (tok0 + 3u) * pc.y_stride + pc.y_off + j;
+        Y[y3] = to_bf16(bf(Y[y3]) + d3);
+    }
+}

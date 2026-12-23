@@ -243,6 +243,7 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     for tf in \
         engine/vulkan_m1/dry.zig \
         engine/vulkan_m1/heretic_edit.zig \
+        engine/vulkan_m1/lora_adapter.zig \
         engine/vulkan_m1/perf_runtime.zig \
         engine/vulkan_m1/ple_decode.zig \
         engine/vulkan_m1/think_template.zig \
@@ -297,6 +298,11 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
             echo "c test tests/batch_bitexact_test.c"
             "$ZIG" cc -O2 -DSLAB_BYTES='(128ull*1024ull*1024ull)' $vk_inc tests/batch_bitexact_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/batch_bitexact_test"
             env $vk_env "$out/batch_bitexact_test"
+        fi
+        if [ -f engine/vulkan_m1/shaders/spv/lora_a.spv ] && [ -f tests/lora_host_test.c ]; then
+            echo "c test tests/lora_host_test.c"
+            "$ZIG" cc -O2 -Wall -Wextra -Werror -DSLAB_BYTES='(128ull*1024ull*1024ull)' $vk_inc tests/lora_host_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/lora_host_test"
+            env $vk_env "$out/lora_host_test"
         fi
     fi
 else

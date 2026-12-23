@@ -1,0 +1,160 @@
+#version 450
+#include "common.glsl"
+
+// Fused multi-token (BM <= 4) shared expert Q4 group-64 gate + up + LoRA B_gate/B_up + SwiGLU.
+// Adds B_gate @ H_gate and B_up @ H_up in FP32 BEFORE BF16 rounding and SiLU*up activation!
+// Works for any n_tok >= 1 (M=1 decode, M=2 decode/chain, M=2..4 spec, and chunked prefill).
+// Dispatch: ((N + 3) / 4, (n_tok + 3) / 4, 1) with 64 threads/group (4 sub-warps x 16 lanes).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
+layout(set = 0, binding = 1) readonly buffer WgBuf { uint WG8[]; };
+layout(set = 0, binding = 2) readonly buffer SgBuf { uint16_t SG[]; };
+layout(set = 0, binding = 3) readonly buffer BgBuf { uint16_t BG[]; };
+layout(set = 0, binding = 4) readonly buffer WuBuf { uint WU8[]; };
+layout(set = 0, binding = 5) readonly buffer SuBuf { uint16_t SU[]; };
+layout(set = 0, binding = 6) readonly buffer BuBuf { uint16_t BU[]; };
+layout(set = 0, binding = 7) writeonly buffer YBuf { uint16_t Y[]; };
+layout(set = 0, binding = 8) readonly buffer LoraWBuf { float LORA_W[]; };
+layout(set = 0, binding = 9) readonly buffer LoraHBuf { float LORA_H[]; };
+
+layout(push_constant) uniform PC {
+    uint n;       // MI = 512
+    uint k;       // D = 2048
+    uint n_tok;   // 1..1024
+    uint ranks;   // packed: low 16 bits = rank_gate, high 16 bits = rank_up
+    uint bg_off;  // float offset of B_gate [n, rank_g] in LORA_W (0xFFFFFFFFu if absent)
+    uint bu_off;  // float offset of B_up   [n, rank_u] in LORA_W (0xFFFFFFFFu if absent)
+    uint hg_off;  // float offset of H_gate [n_tok, rank_g] in LORA_H
+    uint hu_off;  // float offset of H_up   [n_tok, rank_u] in LORA_H
+} pc;
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+float dot8_unpacked(vec4 wl, vec4 wh, float sc, float bi, float asum,
+                    float a0, float a1, float a2, float a3,
+                    float a4, float a5, float a6, float a7) {
+    float s = wl.x * a0;
+    s = fma(wl.y, a1, s);
+    s = fma(wl.z, a2, s);
+    s = fma(wl.w, a3, s);
+    s = fma(wh.x, a4, s);
+    s = fma(wh.y, a5, s);
+    s = fma(wh.z, a6, s);
+    s = fma(wh.w, a7, s);
+    return fma(s, sc, bi * asum);
+}
+
+#define SH_GUA_TOK(XB, TG, TU)                                                           \
+    {                                                                                    \
+        uvec4 xv = X8[(XB) + x_idx];                                                     \
+        float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv.x & 0xffff0000u); \
+        float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv.y & 0xffff0000u); \
+        float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv.z & 0xffff0000u); \
+        float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv.w & 0xffff0000u); \
+        float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));                  \
+        TG += dot8_unpacked(wgl, wgh, scg, big, asum, a0, a1, a2, a3, a4, a5, a6, a7);   \
+        TU += dot8_unpacked(wul, wuh, scu, biu, asum, a0, a1, a2, a3, a4, a5, a6, a7);   \
+    }
+
+void main() {
+    uint sub = gl_LocalInvocationID.x >> 4u;
+    uint lane = gl_LocalInvocationID.x & 15u;
+    uint c0 = gl_WorkGroupID.x * 4u + sub;
+    uint tok0 = gl_WorkGroupID.y * 4u;
+    if (c0 >= pc.n || tok0 >= pc.n_tok) return;
+
+    uint cnt = min(4u, pc.n_tok - tok0);
+    uint K8 = pc.k >> 3u;
+    uint G = pc.k >> 6u;
+    uint G2 = pc.k >> 7u;
+    uint half_g = lane >> 3u;
+
+    uint w_row = c0 * K8;
+    uint g_row = c0 * G;
+    uint xb0 = tok0 * K8;
+    uint xb1 = (tok0 + 1u) * K8;
+    uint xb2 = (tok0 + 2u) * K8;
+    uint xb3 = (tok0 + 3u) * K8;
+
+    float tg0 = 0.0, tu0 = 0.0;
+    float tg1 = 0.0, tu1 = 0.0;
+    float tg2 = 0.0, tu2 = 0.0;
+    float tg3 = 0.0, tu3 = 0.0;
+
+    if (cnt == 4u) {
+        for (uint g2 = 0u; g2 < G2; ++g2) {
+            uint x_idx = (g2 << 4u) + lane;
+            uint w_off = w_row + x_idx;
+            uint gi = g_row + (g2 << 1u) + half_g;
+            uint wg = WG8[w_off]; float scg = bf(SG[gi]), big = bf(BG[gi]);
+            uint wu = WU8[w_off]; float scu = bf(SU[gi]), biu = bf(BU[gi]);
+            vec4 wgl = vec4(float(wg & 15u), float((wg >> 4u) & 15u), float((wg >> 8u) & 15u), float((wg >> 12u) & 15u));
+            vec4 wgh = vec4(float((wg >> 16u) & 15u), float((wg >> 20u) & 15u), float((wg >> 24u) & 15u), float(wg >> 28u));
+            vec4 wul = vec4(float(wu & 15u), float((wu >> 4u) & 15u), float((wu >> 8u) & 15u), float((wu >> 12u) & 15u));
+            vec4 wuh = vec4(float((wu >> 16u) & 15u), float((wu >> 20u) & 15u), float((wu >> 24u) & 15u), float(wu >> 28u));
+
+            SH_GUA_TOK(xb0, tg0, tu0)
+            SH_GUA_TOK(xb1, tg1, tu1)
+            SH_GUA_TOK(xb2, tg2, tu2)
+            SH_GUA_TOK(xb3, tg3, tu3)
+        }
+    } else {
+        for (uint g2 = 0u; g2 < G2; ++g2) {
+            uint x_idx = (g2 << 4u) + lane;
+            uint w_off = w_row + x_idx;
+            uint gi = g_row + (g2 << 1u) + half_g;
+            uint wg = WG8[w_off]; float scg = bf(SG[gi]), big = bf(BG[gi]);
+            uint wu = WU8[w_off]; float scu = bf(SU[gi]), biu = bf(BU[gi]);
+            vec4 wgl = vec4(float(wg & 15u), float((wg >> 4u) & 15u), float((wg >> 8u) & 15u), float((wg >> 12u) & 15u));
+            vec4 wgh = vec4(float((wg >> 16u) & 15u), float((wg >> 20u) & 15u), float((wg >> 24u) & 15u), float(wg >> 28u));
+            vec4 wul = vec4(float(wu & 15u), float((wu >> 4u) & 15u), float((wu >> 8u) & 15u), float((wu >> 12u) & 15u));
+            vec4 wuh = vec4(float((wu >> 16u) & 15u), float((wu >> 20u) & 15u), float((wu >> 24u) & 15u), float(wu >> 28u));
+
+            SH_GUA_TOK(xb0, tg0, tu0)
+            if (cnt > 1u) { SH_GUA_TOK(xb1, tg1, tu1) }
+            if (cnt > 2u) { SH_GUA_TOK(xb2, tg2, tu2) }
+        }
+    }
+
+    uint rank_g = pc.ranks & 0xffffu;
+    uint rank_u = pc.ranks >> 16u;
+    if (pc.bg_off != 0xffffffffu) {
+        uint brow = pc.bg_off + c0 * rank_g;
+        for (uint r = lane; r < rank_g; r += 16u) {
+            float bv = LORA_W[brow + r];
+            tg0 = fma(bv, LORA_H[pc.hg_off + (tok0 + 0u) * rank_g + r], tg0);
+            if (cnt > 1u) tg1 = fma(bv, LORA_H[pc.hg_off + (tok0 + 1u) * rank_g + r], tg1);
+            if (cnt > 2u) tg2 = fma(bv, LORA_H[pc.hg_off + (tok0 + 2u) * rank_g + r], tg2);
+            if (cnt > 3u) tg3 = fma(bv, LORA_H[pc.hg_off + (tok0 + 3u) * rank_g + r], tg3);
+        }
+    }
+    if (pc.bu_off != 0xffffffffu) {
+        uint brow = pc.bu_off + c0 * rank_u;
+        for (uint r = lane; r < rank_u; r += 16u) {
+            float bv = LORA_W[brow + r];
+            tu0 = fma(bv, LORA_H[pc.hu_off + (tok0 + 0u) * rank_u + r], tu0);
+            if (cnt > 1u) tu1 = fma(bv, LORA_H[pc.hu_off + (tok0 + 1u) * rank_u + r], tu1);
+            if (cnt > 2u) tu2 = fma(bv, LORA_H[pc.hu_off + (tok0 + 2u) * rank_u + r], tu2);
+            if (cnt > 3u) tu3 = fma(bv, LORA_H[pc.hu_off + (tok0 + 3u) * rank_u + r], tu3);
+        }
+    }
+
+    tg0 = xor_reduce16(tg0); tu0 = xor_reduce16(tu0);
+    if (cnt > 1u) { tg1 = xor_reduce16(tg1); tu1 = xor_reduce16(tu1); }
+    if (cnt > 2u) { tg2 = xor_reduce16(tg2); tu2 = xor_reduce16(tu2); }
+    if (cnt > 3u) { tg3 = xor_reduce16(tg3); tu3 = xor_reduce16(tu3); }
+
+    if (lane == 0u) {
+        Y[tok0 * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg0)))) * bf(to_bf16(tu0)));
+        if (cnt > 1u) Y[(tok0 + 1u) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg1)))) * bf(to_bf16(tu1)));
+        if (cnt > 2u) Y[(tok0 + 2u) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg2)))) * bf(to_bf16(tu2)));
+        if (cnt > 3u) Y[(tok0 + 3u) * pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg3)))) * bf(to_bf16(tu3)));
+    }
+}

@@ -32,6 +32,7 @@ layout(push_constant) uniform PC {
     uint rot_mid;     // 128
     uint sc_gu_gx;    // max_gu_rank / 32 (0 when layer has no sidecars)
     uint sc_dn_gx;    // max_dn_rank / 2  (0 when layer has no sidecars)
+    uint lora_rank;   // LoRA max rank (0 when TF_VK_LORA is unset)
 } pc;
 
 void set_ind(uint base, uint idx, uint gx, uint gy, uint gz) {
@@ -118,6 +119,10 @@ void main() {
             for (uint e = 13u; e < 19u; ++e) set_ind(base, e, 0u, 0u, 0u);
             set_ind(base, 24u, pc.sc_gu_gx,              n_uniq,          1u);
             set_ind(base, 25u, pc.sc_dn_gx,              n_uniq,          1u);
+            set_ind(base, 26u, 0u,                       0u,              0u);
+            set_ind(base, 27u, 0u,                       0u,              0u);
+            set_ind(base, 28u, 0u,                       0u,              0u);
+            set_ind(base, 29u, 0u,                       0u,              0u);
         } else {
             set_ind(base,  0u, pc.D / pc.rot_in,         2u,              1u); // ts_rot_in
             set_ind(base,  1u, (pc.MI + 3u) / 4u,        n_uniq,          1u); // ts_gu_m2
@@ -145,12 +150,20 @@ void main() {
             set_ind(base, 18u, 2u,                       1u,              1u); // route_topk_m2
             set_ind(base, 24u, pc.sc_gu_gx,              n_uniq,          1u); // ts_sc_proj_m2 (mode 0)
             set_ind(base, 25u, pc.sc_dn_gx,              n_uniq,          1u); // ts_sc_proj_m2 (mode 1)
+            set_ind(base, 26u, pc.lora_rank,             1u,              1u); // lora_a (M=2)
+            set_ind(base, 27u, (pc.MI + 3u) / 4u,        1u,              1u); // shared_gate_up_act_q4_lora (M=2)
+            set_ind(base, 28u, (pc.D + 63u) / 64u,       1u,              1u); // lora_b_add out_dim=D (M=2)
+            set_ind(base, 29u, (pc.VH * 128u + 63u) / 64u, 1u,            1u); // lora_b_add out_dim=VW (M=2)
         }
         IND[base + 76u] = n_uniq;
     } else {
         for (uint e = 0u; e < 19u; ++e) set_ind(base, e, 0u, 0u, 0u);
         set_ind(base, 24u, 0u, 0u, 0u);
         set_ind(base, 25u, 0u, 0u, 0u);
+        set_ind(base, 26u, 0u, 0u, 0u);
+        set_ind(base, 27u, 0u, 0u, 0u);
+        set_ind(base, 28u, 0u, 0u, 0u);
+        set_ind(base, 29u, 0u, 0u, 0u);
         IND[base + 76u] = 0u;
     }
 }

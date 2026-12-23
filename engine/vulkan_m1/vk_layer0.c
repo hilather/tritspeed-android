@@ -82,7 +82,8 @@ static int l0_pipe_is_lazy(uint32_t pipe_id) {
            pipe_id == VK_PIPE_TS_QUANT_I8_PAIRS ||
            pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB ||
            pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB_SG64 ||
-           (pipe_id >= VK_PIPE_QSA_PACK_Q_F16 && pipe_id <= VK_PIPE_QSA_ATTN_COOP_F16);
+           (pipe_id >= VK_PIPE_QSA_PACK_Q_F16 && pipe_id <= VK_PIPE_QSA_ATTN_COOP_F16) ||
+           (pipe_id >= VK_PIPE_LORA_A && pipe_id <= VK_PIPE_SHARED_GUA_LORA);
 }
 
 static void *l0_pipe_worker(void *arg) {
