@@ -153,6 +153,9 @@ const c = struct {
     pub const VK_PIPE_TS_DOWN_M2_SC_BC: u32 = 133;
     pub const VK_PIPE_TS_GATE_UP_MB_SC_BC: u32 = 134;
     pub const VK_PIPE_TS_DOWN_MB_SC_BC: u32 = 135;
+    pub const VK_PIPE_HC_WB_NORM_ROT_LORA: u32 = 136;
+    pub const VK_PIPE_P953_GEMV_M2_LORA: u32 = 137;
+    pub const VK_PIPE_SHARED_GUA_P953_M2_LORA: u32 = 138;
 
     pub const TfVkSpv = batch_selftest.TfVkSpv;
 
@@ -338,6 +341,9 @@ const spv_p953_gemv_rot512_mb align(4) = @embedFile("shaders/spv/p953_gemv_rot51
 const spv_p953_decode_s8 align(4) = @embedFile("shaders/spv/p953_decode_s8.spv").*;
 const spv_p953_quant_f32_i8 align(4) = @embedFile("shaders/spv/p953_quant_f32_i8.spv").*;
 const spv_shared_gua_p953_lora align(4) = @embedFile("shaders/spv/shared_gate_up_act_p953_lora.spv").*;
+const spv_hc_wb_norm_rot_lora align(4) = @embedFile("shaders/spv/hc_wb_norm_rot_lora.spv").*;
+const spv_p953_gemv_m2_lora align(4) = @embedFile("shaders/spv/p953_gemv_m2_lora.spv").*;
+const spv_shared_gua_p953_m2_lora align(4) = @embedFile("shaders/spv/shared_gate_up_act_p953_m2_lora.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -3663,6 +3669,7 @@ const LayerSets = struct {
     s_sh_gua_m2_lora: i32 = -1,
     s_sh_gua_lora_mb: i32 = -1,
     s_sh_down_m2_lora: i32 = -1,
+    s_sh_down_p953_pre: i32 = -1,
     s_mlp_wbnorm_m2_lora: i32 = -1,
     s_gdn_recur_m2_lora: i32 = -1,
     // Dense body weight IDs + GPU-batched / decode-once coop s8 descriptor sets (Job 1 + coop body)
@@ -4839,6 +4846,7 @@ pub const VkQwen4Engine = struct {
     s_body_rot_mixed: i32 = -1,
     s_body_rot_gdn_out: i32 = -1,
     s_body_rot_qsa_out: i32 = -1,
+    s_body_rot_sh_act: i32 = -1,
     heretic_state: ?HereticState = null,
     lora_state: ?LoraState = null,
     s_combine: i32,
@@ -5045,6 +5053,9 @@ pub const VkQwen4Engine = struct {
             spv(&spv_ts_down_m2_sc_bc, 10, 16),
             spv(&spv_ts_gate_up_mb_sc_bc, 11, 16),
             spv(&spv_ts_down_mb_sc_bc, 11, 16),
+            spv(&spv_hc_wb_norm_rot_lora, 9, 40),
+            spv(&spv_p953_gemv_m2_lora, 6, 44),
+            spv(&spv_shared_gua_p953_m2_lora, 8, 32),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -5388,10 +5399,12 @@ pub const VkQwen4Engine = struct {
         var b_body_rot_mixed: VkBuf = empty_vk_buf;
         var b_body_rot_gdn_out: VkBuf = empty_vk_buf;
         var b_body_rot_qsa_out: VkBuf = empty_vk_buf;
+        var b_body_rot_sh_act: VkBuf = empty_vk_buf;
         var s_body_rot_ple: i32 = -1;
         var s_body_rot_mixed: i32 = -1;
         var s_body_rot_gdn_out: i32 = -1;
         var s_body_rot_qsa_out: i32 = -1;
+        var s_body_rot_sh_act: i32 = -1;
         if (body_pack_ptr) |bp| {
             for (bp.signs, 0..) |se, si| {
                 const sb = try VkBuf.alloc(vk, se.block_size);
@@ -5406,15 +5419,17 @@ pub const VkQwen4Engine = struct {
             b_body_rot_mixed = try VkBuf.alloc(vk, m4_mult * D * 4);
             b_body_rot_gdn_out = try VkBuf.alloc(vk, m4_mult * VW * 4);
             b_body_rot_qsa_out = try VkBuf.alloc(vk, m4_mult * NQ * HD * 4);
+            b_body_rot_sh_act = try VkBuf.alloc(vk, m4_mult * MI * 4);
             s_body_rot_ple = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_ple_emb.id, body_sign_2048_id, b_body_rot_ple.id }, 3);
             s_body_rot_mixed = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mixed.id, body_sign_2048_id, b_body_rot_mixed.id }, 3);
             s_body_rot_gdn_out = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_gdn_out.id, body_sign_2048_id, b_body_rot_gdn_out.id }, 3);
             s_body_rot_qsa_out = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_qsa_out.id, body_sign_2048_id, b_body_rot_qsa_out.id }, 3);
+            s_body_rot_sh_act = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_sh_act.id, body_sign_512_id, b_body_rot_sh_act.id }, 3);
         }
 
         const want_body_check: bool = blk_bc: {
             if (!body_on) break :blk_bc false;
-            const ev = std.c.getenv("TS_CHECK") orelse std.c.getenv("TF_VK_TS_BODY_CHECK") orelse break :blk_bc false;
+            const ev = std.c.getenv("TF_VK_TS_CHECK") orelse std.c.getenv("TS_CHECK") orelse std.c.getenv("TF_VK_TS_BODY_CHECK") orelse break :blk_bc false;
             const s = std.mem.span(ev);
             break :blk_bc (s.len > 0 and s[0] != '0');
         };
@@ -5773,6 +5788,11 @@ pub const VkQwen4Engine = struct {
             mu_w_ids[L] = mu.w.id; mu_s_ids[L] = mu.s.id; mu_b_ids[L] = mu.b.id;
             ls.s_sh_gua = makeShGuaSet(vk, if (want_mtp) p_sh_gua_m2 else p_sh_gua, if (want_mtp) c.VK_PIPE_SHARED_GUA_P953_M2 else c.VK_PIPE_SHARED_GUA_P953, b_mixed.id, b_body_rot_mixed.id, sg, su, b_sh_act.id);
             ls.s_sh_down = makeShDownSet(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, if (want_mtp) c.VK_PIPE_P953_GEMV_ROT512_M2 else c.VK_PIPE_P953_GEMV_ROT512, b_sh_act.id, body_sign_512_id, sd, b_mlp_out.id);
+            if (want_mtp and sd.is_ts and s_body_rot_sh_act >= 0) {
+                ls.s_sh_down_p953_pre = c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_M2_LORA, &[_]i32{
+                    b_body_rot_sh_act.id, sd.w.id, sd.w.id, b_mlp_out.id, sd.w.id, b_body_rot_sh_act.id,
+                }, 6);
+            }
             ls.sg_w_id = sg.w.id;
             ls.sg_s_id = sg.s.id;
             ls.sg_b_id = sg.b.id;
@@ -6813,6 +6833,7 @@ pub const VkQwen4Engine = struct {
             .s_body_rot_mixed = s_body_rot_mixed,
             .s_body_rot_gdn_out = s_body_rot_gdn_out,
             .s_body_rot_qsa_out = s_body_rot_qsa_out,
+            .s_body_rot_sh_act = s_body_rot_sh_act,
             .s_argmax_p1 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ARGMAX_P1, &[_]i32{ b_logits.id, b_am_pv.id, b_am_pi.id, b_am_pnf.id }, 4),
             .s_argmax_p2 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ARGMAX_P2, &[_]i32{ b_am_pv.id, b_am_pi.id, b_am_pnf.id, b_am_out.id }, 4),
             .s_dry_p0 = s_dry_p0,
@@ -6917,7 +6938,7 @@ pub const VkQwen4Engine = struct {
             eng.b_ts_moe_ys = ts_bufs[1];
             eng.ts_signs_in = t.signs_in;
             eng.ts_signs_mid = t.signs_mid;
-            if (std.c.getenv("TF_VK_TS_CHECK")) |v| eng.ts_check_left = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 3;
+            if (std.c.getenv("TF_VK_TS_CHECK") orelse std.c.getenv("TS_CHECK")) |v| eng.ts_check_left = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 3;
             eng.spec_max = 0; // staged speculative loads copy NVFP4 records; not used with ternary slots
         }
         eng.mtp_vocab_cfg = blk: {
@@ -7024,6 +7045,14 @@ pub const VkQwen4Engine = struct {
                     if (c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_SHARED_GUA_P953_LORA, spec_bf16) != 0) {
                         return error.VkPipeCompileFailed;
                     }
+                    if (want_mtp) {
+                        if (c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_HC_WB_NORM_ROT_LORA, spec_bf16) != 0 or
+                            c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_P953_GEMV_M2_LORA, spec_bf16) != 0 or
+                            c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_SHARED_GUA_P953_M2_LORA, spec_bf16) != 0)
+                        {
+                            return error.VkPipeCompileFailed;
+                        }
+                    }
                 }
                 if (want_mtp) {
                     if (c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_HC_WB_NORM_M2_LORA, spec_bf16) != 0 or
@@ -7042,7 +7071,7 @@ pub const VkQwen4Engine = struct {
                 _ = c.tf_vk_l0_flush_pipe_cache(vk);
 
                 if (eng.ts_check_left == 0) {
-                    if (std.c.getenv("TF_VK_TS_CHECK")) |v| eng.ts_check_left = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 3;
+                    if (std.c.getenv("TF_VK_TS_CHECK") orelse std.c.getenv("TS_CHECK")) |v| eng.ts_check_left = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 3;
                 }
 
                 const w_bytes = adapter.residentBytesFor(lora_bf16);
@@ -7101,6 +7130,13 @@ pub const VkQwen4Engine = struct {
                                 lyr.su_w_id, lyr.su_w_id, b_sh_act.id,
                                 b_lw.id, b_lh.id,
                             }, 8);
+                            if (want_mtp) {
+                                lyr.s_sh_gua_m2_lora = c.tf_vk_l0_make_set(vk, c.VK_PIPE_SHARED_GUA_P953_M2_LORA, &[_]i32{
+                                    b_body_rot_mixed.id, lyr.sg_w_id, lyr.sg_w_id,
+                                    lyr.su_w_id, lyr.su_w_id, b_sh_act.id,
+                                    b_lw.id, b_lh.id,
+                                }, 8);
+                            }
                             if (eng.ck) |k| {
                                 if (k.hc_mb_on and q4_mode and k.s_combine_mb >= 0) {
                                     lyr.s_sh_gua_lora_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_SHARED_GUA_P953_LORA, &[_]i32{
@@ -7134,17 +7170,31 @@ pub const VkQwen4Engine = struct {
                             }
                         }
                     }
-                    if (want_mtp and q4_mode and !lyr.ts_sh_down and lm.get(.sh_down) != null) {
-                        lyr.s_sh_down_m2_lora = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_M2_LORA, &[_]i32{
-                            b_sh_act.id, lyr.sd_w_id, lyr.sd_s_id, lyr.sd_b_id,
-                            b_mlp_out.id, b_lw.id, b_lh.id,
-                        }, 7);
+                    if (want_mtp and lm.get(.sh_down) != null) {
+                        if (lyr.ts_sh_down and s_body_rot_sh_act >= 0) {
+                            lyr.s_sh_down_m2_lora = c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_M2_LORA, &[_]i32{
+                                b_body_rot_sh_act.id, lyr.sd_w_id, lyr.sd_w_id,
+                                b_mlp_out.id, b_lw.id, b_lh.id,
+                            }, 6);
+                        } else if (!lyr.ts_sh_down and q4_mode) {
+                            lyr.s_sh_down_m2_lora = c.tf_vk_l0_make_set(vk, c.VK_PIPE_Q4_GEMV_M2_LORA, &[_]i32{
+                                b_sh_act.id, lyr.sd_w_id, lyr.sd_s_id, lyr.sd_b_id,
+                                b_mlp_out.id, b_lw.id, b_lh.id,
+                            }, 7);
+                        }
                     }
-                    if (want_mtp and !lyr.ts_mlp_down and ((lyr.is_linear and lm.get(.lin_out_proj) != null) or (!lyr.is_linear and lm.get(.self_o_proj) != null))) {
-                        lyr.s_mlp_wbnorm_m2_lora = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_WB_NORM_M2_LORA, &[_]i32{
-                            b_h.id, b_branch.id, b_inj.id, mn_ids[Li],
-                            b_normed.id, b_lw.id, b_lh.id,
-                        }, 7);
+                    if (want_mtp and ((lyr.is_linear and lm.get(.lin_out_proj) != null) or (!lyr.is_linear and lm.get(.self_o_proj) != null))) {
+                        if (lyr.ts_mlp_down) {
+                            lyr.s_mlp_wbnorm_m2_lora = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_WB_NORM_ROT_LORA, &[_]i32{
+                                b_h.id, b_branch.id, b_inj.id, mn_ids[Li],
+                                b_normed.id, body_sign_2048_id, b_body_rot_normed.id, b_lw.id, b_lh.id,
+                            }, 9);
+                        } else {
+                            lyr.s_mlp_wbnorm_m2_lora = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_WB_NORM_M2_LORA, &[_]i32{
+                                b_h.id, b_branch.id, b_inj.id, mn_ids[Li],
+                                b_normed.id, b_lw.id, b_lh.id,
+                            }, 7);
+                        }
                     }
                     if (want_mtp and lyr.is_linear and lm.get(.lin_in_proj_z) != null) {
                         if (lyr.b_state) |bs| {
@@ -7211,6 +7261,10 @@ pub const VkQwen4Engine = struct {
                 );
                 eng.lora_state = lst;
             }
+        }
+        if (body_on and want_mtp and eng.lora_state == null and s_body_rot_sh_act >= 0) {
+            if (c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_P953_GEMV_M2_LORA, 0) != 0) return error.VkPipeCompileFailed;
+            _ = c.tf_vk_l0_flush_pipe_cache(vk);
         }
         const t_wp0: u64 = if (prof_open) nowNs() else 0;
         try eng.ec.startWorkers(a, dir, &eng.r);
@@ -8436,7 +8490,7 @@ pub const VkQwen4Engine = struct {
     }
 
     inline fn canFuseLoraWbnormM2(eng: *const VkQwen4Engine, ls: LayerSets) bool {
-        return !ls.ts_mlp_down and eng.getLoraAttnOutSlot(ls) != null and ls.s_mlp_wbnorm_m2_lora >= 0 and !eng.hasHereticAttnProjForLayer(ls.layer_idx);
+        return eng.getLoraAttnOutSlot(ls) != null and ls.s_mlp_wbnorm_m2_lora >= 0 and !eng.hasHereticAttnProjForLayer(ls.layer_idx);
     }
 
     fn dispatchLoraInProjZANb(eng: *VkQwen4Engine, ls: LayerSets, n_tok: u32, tok_off: u32, use_mb: bool) bool {
@@ -8691,7 +8745,8 @@ pub const VkQwen4Engine = struct {
                         .b_off = slot.b_off,
                         .h_off = 0,
                     };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_WB_NORM_M2_LORA, ls.s_mlp_wbnorm_m2_lora, &pc_mnl, @sizeOf(PcWbNormM2Lora), eng.S, n_tok, 1);
+                    const p_wbnl: u32 = if (ls.ts_mlp_down) c.VK_PIPE_HC_WB_NORM_ROT_LORA else c.VK_PIPE_HC_WB_NORM_M2_LORA;
+                    c.tf_vk_l0_dispatch(vk, p_wbnl, ls.s_mlp_wbnorm_m2_lora, &pc_mnl, @sizeOf(PcWbNormM2Lora), eng.S, n_tok, 1);
                     if (loraTimingOn(eng)) lora_timing.fused_b += 1;
                     return;
                 }
@@ -8718,7 +8773,8 @@ pub const VkQwen4Engine = struct {
                         .b_off = slot.b_off,
                         .h_off = 0,
                     };
-                    c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_HC_WB_NORM_M2_LORA, ls.s_mlp_wbnorm_m2_lora, &pc_mnl, @sizeOf(PcWbNormM2Lora), ibuf, sb + 7 * 16);
+                    const p_wbnl: u32 = if (ls.ts_mlp_down) c.VK_PIPE_HC_WB_NORM_ROT_LORA else c.VK_PIPE_HC_WB_NORM_M2_LORA;
+                    c.tf_vk_l0_dispatch_ind(vk, p_wbnl, ls.s_mlp_wbnorm_m2_lora, &pc_mnl, @sizeOf(PcWbNormM2Lora), ibuf, sb + 7 * 16);
                     return;
                 }
             }
@@ -8792,14 +8848,24 @@ pub const VkQwen4Engine = struct {
                     .hg_off = 0,
                     .hu_off = lst.h_half_stride,
                 };
-                if (!ls.ts_sh_gua and !use_mb and n_tok == 2 and eng.q4_mode and ls.s_sh_gua_m2_lora >= 0) {
-                    const gx: u32 = (eng.MI + 7) / 8;
-                    if (barrier_after)
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_M2_LORA, ls.s_sh_gua_m2_lora, &pc_sgl, @sizeOf(PcShGuaLora), gx, 1, 1)
-                    else
-                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_SHARED_GUA_Q4_M2_LORA, ls.s_sh_gua_m2_lora, &pc_sgl, @sizeOf(PcShGuaLora), gx, 1, 1);
-                    if (loraTimingOn(eng)) lora_timing.fused_b += 1;
-                    return;
+                if (!use_mb and n_tok == 2 and ls.s_sh_gua_m2_lora >= 0) {
+                    if (ls.ts_sh_gua) {
+                        const gx: u32 = (eng.MI + 3) / 4;
+                        if (barrier_after)
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_P953_M2_LORA, ls.s_sh_gua_m2_lora, &pc_sgl, @sizeOf(PcShGuaLora), gx, 1, 1)
+                        else
+                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_SHARED_GUA_P953_M2_LORA, ls.s_sh_gua_m2_lora, &pc_sgl, @sizeOf(PcShGuaLora), gx, 1, 1);
+                        if (loraTimingOn(eng)) lora_timing.fused_b += 1;
+                        return;
+                    } else if (eng.q4_mode) {
+                        const gx: u32 = (eng.MI + 7) / 8;
+                        if (barrier_after)
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_M2_LORA, ls.s_sh_gua_m2_lora, &pc_sgl, @sizeOf(PcShGuaLora), gx, 1, 1)
+                        else
+                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_SHARED_GUA_Q4_M2_LORA, ls.s_sh_gua_m2_lora, &pc_sgl, @sizeOf(PcShGuaLora), gx, 1, 1);
+                        if (loraTimingOn(eng)) lora_timing.fused_b += 1;
+                        return;
+                    }
                 }
                 const set_gua = if (use_mb) ls.s_sh_gua_lora_mb else ls.s_sh_gua_lora;
                 const pipe = if (ls.ts_sh_gua)
@@ -8905,8 +8971,8 @@ pub const VkQwen4Engine = struct {
                     .hg_off = 0,
                     .hu_off = lst.h_half_stride,
                 };
-                if (ls.ts_sh_gua and ls.s_sh_gua_lora >= 0) {
-                    c.tf_vk_l0_dispatch_ind_nb(eng.vk, c.VK_PIPE_SHARED_GUA_P953_LORA, ls.s_sh_gua_lora, &pc_sgl, @sizeOf(PcShGuaLora), ibuf, sb + 27 * 16);
+                if (ls.ts_sh_gua) {
+                    c.tf_vk_l0_dispatch_ind_nb(eng.vk, c.VK_PIPE_SHARED_GUA_P953_M2_LORA, ls.s_sh_gua_m2_lora, &pc_sgl, @sizeOf(PcShGuaLora), ibuf, sb + 27 * 16);
                     return;
                 }
                 if (ls.s_sh_gua_m2_lora >= 0) {
@@ -8968,9 +9034,50 @@ pub const VkQwen4Engine = struct {
         }
     }
 
-    /// Dispatch M=2 shared_expert.down_proj with fused LoRA B epilogue (`q4_gemv_m2_lora`, NO barrier).
+    /// Dispatch M=2 shared_expert.down_proj with fused LoRA B epilogue (`p953_gemv_m2_lora` / `q4_gemv_m2_lora`, NO barrier).
     /// Returns true if LoRA B was fused (caller does NOT need separate `lora_b_add`).
     fn dispatchShDownM2Nb(eng: *VkQwen4Engine, ls: LayerSets) bool {
+        if (ls.ts_sh_down) {
+            if (ls.s_sh_down_m2_lora >= 0) {
+                if (eng.lora_state) |*lst| {
+                    if (lst.adapter.layer(ls.layer_idx).get(.sh_down)) |slot| {
+                        const pc_sdl: PcQ4M2Lora = .{
+                            .n = eng.D,
+                            .k = eng.MI,
+                            .out_off = 0,
+                            .act = 0,
+                            .streams = eng.S,
+                            .y_stride = eng.D,
+                            .rank = slot.rank,
+                            .b_off = slot.b_off,
+                            .h_off = 0,
+                            .lora_y0 = 0,
+                            .lora_y1 = eng.D,
+                        };
+                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV_M2_LORA, ls.s_sh_down_m2_lora, &pc_sdl, @sizeOf(PcQ4M2Lora), (eng.D + 3) / 4, 1, 1);
+                        if (loraTimingOn(eng)) lora_timing.fused_b += 1;
+                        return true;
+                    }
+                }
+            }
+            if (ls.s_sh_down_p953_pre >= 0 and eng.s_body_rot_sh_act >= 0) {
+                const pc_sdl: PcQ4M2Lora = .{
+                    .n = eng.D,
+                    .k = eng.MI,
+                    .out_off = 0,
+                    .act = 0,
+                    .streams = eng.S,
+                    .y_stride = eng.D,
+                    .rank = 0,
+                    .b_off = lora.ABSENT_OFF,
+                    .h_off = 0,
+                    .lora_y0 = 0,
+                    .lora_y1 = eng.D,
+                };
+                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV_M2_LORA, ls.s_sh_down_p953_pre, &pc_sdl, @sizeOf(PcQ4M2Lora), (eng.D + 3) / 4, 1, 1);
+                return false;
+            }
+        }
         if (!ls.ts_sh_down and eng.q4_mode and ls.s_sh_down_m2_lora >= 0) {
             if (eng.lora_state) |*lst| {
                 if (lst.adapter.layer(ls.layer_idx).get(.sh_down)) |slot| {
@@ -8999,6 +9106,46 @@ pub const VkQwen4Engine = struct {
 
     /// Indirect chained M=2 shared_expert.down_proj with fused LoRA B epilogue (slot 5, NO barrier).
     fn dispatchShDownM2IndNb(eng: *VkQwen4Engine, ls: LayerSets, ibuf: i32, sb: u64) bool {
+        if (ls.ts_sh_down) {
+            if (ls.s_sh_down_m2_lora >= 0) {
+                if (eng.lora_state) |*lst| {
+                    if (lst.adapter.layer(ls.layer_idx).get(.sh_down)) |slot| {
+                        const pc_sdl: PcQ4M2Lora = .{
+                            .n = eng.D,
+                            .k = eng.MI,
+                            .out_off = 0,
+                            .act = 0,
+                            .streams = eng.S,
+                            .y_stride = eng.D,
+                            .rank = slot.rank,
+                            .b_off = slot.b_off,
+                            .h_off = 0,
+                            .lora_y0 = 0,
+                            .lora_y1 = eng.D,
+                        };
+                        c.tf_vk_l0_dispatch_ind_nb(eng.vk, c.VK_PIPE_P953_GEMV_M2_LORA, ls.s_sh_down_m2_lora, &pc_sdl, @sizeOf(PcQ4M2Lora), ibuf, sb + 5 * 16);
+                        return true;
+                    }
+                }
+            }
+            if (ls.s_sh_down_p953_pre >= 0 and eng.s_body_rot_sh_act >= 0) {
+                const pc_sdl: PcQ4M2Lora = .{
+                    .n = eng.D,
+                    .k = eng.MI,
+                    .out_off = 0,
+                    .act = 0,
+                    .streams = eng.S,
+                    .y_stride = eng.D,
+                    .rank = 0,
+                    .b_off = lora.ABSENT_OFF,
+                    .h_off = 0,
+                    .lora_y0 = 0,
+                    .lora_y1 = eng.D,
+                };
+                c.tf_vk_l0_dispatch_ind_nb(eng.vk, c.VK_PIPE_P953_GEMV_M2_LORA, ls.s_sh_down_p953_pre, &pc_sdl, @sizeOf(PcQ4M2Lora), ibuf, sb + 5 * 16);
+                return false;
+            }
+        }
         if (!ls.ts_sh_down and eng.q4_mode and ls.s_sh_down_m2_lora >= 0) {
             if (eng.lora_state) |*lst| {
                 if (lst.adapter.layer(ls.layer_idx).get(.sh_down)) |slot| {
@@ -9060,7 +9207,7 @@ pub const VkQwen4Engine = struct {
         }
         if (lm.get(.sh_down) != null) {
             lora_timing.disp_a += 1;
-            if (eng.q4_mode and eng.layers[Lc].s_sh_down_m2_lora >= 0) {
+            if ((eng.layers[Lc].ts_sh_down or eng.q4_mode) and eng.layers[Lc].s_sh_down_m2_lora >= 0) {
                 lora_timing.fused_b += 1;
             } else {
                 lora_timing.disp_b += 1;
@@ -9409,15 +9556,18 @@ pub const VkQwen4Engine = struct {
     fn tsRecordDownSet(eng: *VkQwen4Engine, layer_idx: usize, is_hit: bool, n_uniq: usize, vectors: u32, with_sh_lora: bool) void {
         const vk = eng.vk;
         const do_sh_a = with_sh_lora and eng.hasLoraShDown(layer_idx);
+        const do_sh_rot = with_sh_lora and vectors == 2 and layer_idx < eng.mc.layers and eng.layers[layer_idx].ts_sh_down and eng.s_body_rot_sh_act >= 0;
         if (n_uniq == 0) {
-            if (do_sh_a) {
-                eng.dispatchLoraShDownANb(eng.layers[layer_idx], vectors, false);
+            if (do_sh_rot) eng.bodyRotNb(eng.s_body_rot_sh_act, eng.MI, 512, 2);
+            if (do_sh_a) eng.dispatchLoraShDownANb(eng.layers[layer_idx], vectors, false);
+            if (do_sh_rot or do_sh_a) {
                 c.tf_vk_l0_barrier(vk);
-                if (loraTimingOn(eng)) lora_timing.extra_barriers += 1;
+                if (do_sh_a and loraTimingOn(eng)) lora_timing.extra_barriers += 1;
             }
             return;
         }
         const has_sc_dn = eng.hasSidecarsForLayer(layer_idx) and eng.ts_max_dn_rank > 0;
+        if (do_sh_rot) eng.bodyRotNb(eng.s_body_rot_sh_act, eng.MI, 512, 2);
         if (do_sh_a and !has_sc_dn) eng.dispatchLoraShDownANb(eng.layers[layer_idx], vectors, false);
         const pr: PcTsRot = .{ .len = eng.MI, .n = eng.ts_rot_mid, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_mid))) };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pr, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, vectors * eng.TK, 1);
@@ -9619,11 +9769,12 @@ pub const VkQwen4Engine = struct {
 
     // Same for a token pair (M2 kernels, expert union in ec.b_union).
     fn recordMoeM2(eng: *VkQwen4Engine, ls: LayerSets, n_uniq: usize) void {
-        if (ls.ts_sh_gua) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
         if (eng.ts_on) {
+            if (ls.ts_sh_gua) eng.bodyRotNb(eng.s_body_rot_mixed, eng.D, 2048, 2);
             eng.tsRecordUp(ls.layer_idx, n_uniq, 2);
             eng.dispatchSharedGuaBody(ls, 2, .m2, false);
         } else {
+            if (ls.ts_sh_gua) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
             if (eng.dispatchLoraShGuaANb(ls, 2, false)) {
                 c.tf_vk_l0_barrier(eng.vk);
                 if (loraTimingOn(eng)) lora_timing.extra_barriers += 1;
@@ -10057,6 +10208,7 @@ pub const VkQwen4Engine = struct {
         const fuse_wbn = eng.canFuseLoraWbnormM2(ls);
         if (ls.is_linear) {
             if (lgp) c.tf_vk_l0_ts(vk, tb + 0);
+            const has_in_z = eng.dispatchLoraInProjZANb(ls, 2, 0, false);
             if (ls.s_gdn_proj >= 0) {
                 const n_proj = eng.CH + eng.VW + 2 * eng.VH;
                 if (ls.ts_gdn_proj) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
@@ -10068,7 +10220,6 @@ pub const VkQwen4Engine = struct {
                 eng.dispatchDenseM2Nb(ls.ts_b, false, ls.s_b, eng.VH, eng.D, eng.CH + eng.VW, 0, eng.PW_STRIDE);
                 eng.dispatchDenseM2Nb(ls.ts_a, false, ls.s_a, eng.VH, eng.D, eng.CH + eng.VW + eng.VH, 0, eng.PW_STRIDE);
             }
-            const has_in_z = eng.dispatchLoraInProjZANb(ls, 2, 0, false);
             c.tf_vk_l0_barrier(vk);
             if (lgp) c.tf_vk_l0_ts(vk, tb + 1);
             const fuse_in_z = has_in_z and (ls.s_gdn_recur_m2_lora >= 0);
@@ -10085,9 +10236,9 @@ pub const VkQwen4Engine = struct {
             if (lgp) c.tf_vk_l0_ts(vk, tb + 3);
             eng.dispatchHereticAttnCol(ls, 2);
             if (lgp) c.tf_vk_l0_ts(vk, tb + 4);
+            const has_out = eng.dispatchLoraAttnOutANb(ls, 2, 0, false);
             if (ls.ts_wout) eng.bodyRot(eng.s_body_rot_gdn_out, eng.VW, 2048, 2);
             eng.dispatchDenseM2Nb(ls.ts_wout, false, ls.s_wout, eng.D, eng.VW, 0, 0, eng.D);
-            const has_out = eng.dispatchLoraAttnOutANb(ls, 2, 0, false);
             c.tf_vk_l0_barrier(vk);
             if (lgp) c.tf_vk_l0_ts(vk, tb + 5);
             if (lgp) c.tf_vk_l0_ts(vk, tb + 6);
@@ -10131,9 +10282,9 @@ pub const VkQwen4Engine = struct {
             }
             eng.dispatchHereticAttnCol(ls, 2);
             if (lgp) c.tf_vk_l0_ts(vk, tb + 4);
+            const has_out = eng.dispatchLoraAttnOutANb(ls, 2, 0, false);
             if (ls.ts_wout) eng.bodyRot(eng.s_body_rot_qsa_out, eng.NQ * eng.HD, 2048, 2);
             eng.dispatchDenseM2Nb(ls.ts_wout, false, ls.s_wout, eng.D, eng.NQ * eng.HD, 0, 0, eng.D);
-            const has_out = eng.dispatchLoraAttnOutANb(ls, 2, 0, false);
             c.tf_vk_l0_barrier(vk);
             if (lgp) c.tf_vk_l0_ts(vk, tb + 5);
             if (lgp) c.tf_vk_l0_ts(vk, tb + 6);
@@ -10263,6 +10414,10 @@ pub const VkQwen4Engine = struct {
         const pc_dn: PcTsM2 = .{ .n_uniq = 16, .topk = eng.TK, .n = eng.D, .k = eng.MI };
         var sh_dn_fused = false;
         if (sc_l and eng.ts_max_dn_rank > 0) {
+            if (body_ts and eng.s_body_rot_sh_act >= 0) {
+                const pr_sh: PcTsRot = .{ .len = eng.MI, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
+                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_sh_act, &pr_sh, @sizeOf(PcTsRot), ibuf, sb + 34 * 16);
+            }
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, sb + 3 * 16);
             const pp_dn: PcScProjM2 = .{ .n_uniq = 16, .topk = eng.TK, .k = eng.MI, .other_dim = eng.D, .mode = 1 };
             c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_SC_PROJ_M2, eng.s_ts_sc_proj_dn_chain[slot], &pp_dn, @sizeOf(PcScProjM2), ibuf, sb + 25 * 16);
@@ -10272,6 +10427,10 @@ pub const VkQwen4Engine = struct {
             sh_dn_fused = eng.dispatchShDownM2IndNb(ls, ibuf, sb);
             c.tf_vk_l0_barrier(vk);
         } else {
+            if (body_ts and eng.s_body_rot_sh_act >= 0) {
+                const pr_sh: PcTsRot = .{ .len = eng.MI, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
+                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_sh_act, &pr_sh, @sizeOf(PcTsRot), ibuf, sb + 34 * 16);
+            }
             eng.dispatchLoraShDownAIndNb(ls, ibuf, sb);
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, sb + 3 * 16);
             if (sc_l) {
@@ -10298,6 +10457,7 @@ pub const VkQwen4Engine = struct {
 
         const fuse_wbn_next = eng.canFuseLoraWbnormM2(ls_next);
         if (ls_next.is_linear) {
+            eng.dispatchLoraInProjZAIndNb(ls_next, ibuf, sb);
             if (body_ts) {
                 const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
                 c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
@@ -10305,18 +10465,17 @@ pub const VkQwen4Engine = struct {
             const n_proj = eng.CH + eng.VW + 2 * eng.VH;
             const pc_proj: PcQ8M2 = .{ .n = n_proj, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
             c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_m2, ls_next.s_gdn_proj, &pc_proj, @sizeOf(PcQ8M2), ibuf, sb + 11 * 16);
-            eng.dispatchLoraInProjZAIndNb(ls_next, ibuf, sb);
             c.tf_vk_l0_barrier(vk);
             const pc_gf: PcGdnFrontM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE };
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_GDN_FRONT_M2, ls_next.s_gdn_front, &pc_gf, @sizeOf(PcGdnFrontM2), ibuf, sb + 12 * 16);
             eng.dispatchGdnRecurM2Ind(ls_next, ibuf, sb);
+            eng.dispatchLoraAttnOutAIndNb(ls_next, ibuf, sb);
             if (body_ts) {
                 const pr_a: PcTsRot = .{ .len = eng.VW, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
                 c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_gdn_out, &pr_a, @sizeOf(PcTsRot), ibuf, sb + 32 * 16);
             }
             const pc_wo: PcQ8M2 = .{ .n = eng.D, .k = eng.VW, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
             c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_m2, ls_next.s_wout, &pc_wo, @sizeOf(PcQ8M2), ibuf, sb + 5 * 16);
-            eng.dispatchLoraAttnOutAIndNb(ls_next, ibuf, sb);
             c.tf_vk_l0_barrier(vk);
             if (!fuse_wbn_next) eng.dispatchLoraAttnOutBInd(ls_next, ibuf, sb);
             eng.dispatchHereticAttnProjInd(ls_next, ibuf, sb + 18 * 16);
@@ -10332,13 +10491,13 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_QSA_PREP_MB, ls_next.s_qsa_prep_m2, &pc_qp, @sizeOf(PcQsaPrepMb), ibuf, sb + 15 * 16);
             const pc_qa: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = eng.pos, .n_tok = 2, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = 0 };
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_QSA_ATTN_MB, ls_next.s_qsa_attn_m2, &pc_qa, @sizeOf(PcQsaAttnMb), ibuf, sb + 16 * 16);
+            eng.dispatchLoraAttnOutAIndNb(ls_next, ibuf, sb);
             if (body_ts) {
                 const pr_a: PcTsRot = .{ .len = eng.NQ * eng.HD, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
                 c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_qsa_out, &pr_a, @sizeOf(PcTsRot), ibuf, sb + 32 * 16);
             }
             const pc_wo: PcQ8M2 = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
             c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_m2, ls_next.s_wout, &pc_wo, @sizeOf(PcQ8M2), ibuf, sb + 5 * 16);
-            eng.dispatchLoraAttnOutAIndNb(ls_next, ibuf, sb);
             c.tf_vk_l0_barrier(vk);
             if (!fuse_wbn_next) eng.dispatchLoraAttnOutBInd(ls_next, ibuf, sb);
             eng.dispatchHereticAttnProjInd(ls_next, ibuf, sb + 18 * 16);
@@ -10449,6 +10608,10 @@ pub const VkQwen4Engine = struct {
         const pc_dn: PcTsM2 = .{ .n_uniq = 16, .topk = eng.TK, .n = eng.D, .k = eng.MI };
         var sh_dn_fused = false;
         if (sc_l and eng.ts_max_dn_rank > 0) {
+            if (body_ts and eng.s_body_rot_sh_act >= 0) {
+                const pr_sh: PcTsRot = .{ .len = eng.MI, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
+                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_sh_act, &pr_sh, @sizeOf(PcTsRot), ibuf, sb + 34 * 16);
+            }
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, sb + 3 * 16);
             const pp_dn: PcScProjM2 = .{ .n_uniq = 16, .topk = eng.TK, .k = eng.MI, .other_dim = eng.D, .mode = 1 };
             c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_SC_PROJ_M2, eng.s_ts_sc_proj_dn_chain[slot], &pp_dn, @sizeOf(PcScProjM2), ibuf, sb + 25 * 16);
@@ -10458,6 +10621,10 @@ pub const VkQwen4Engine = struct {
             sh_dn_fused = eng.dispatchShDownM2IndNb(ls, ibuf, sb);
             c.tf_vk_l0_barrier(vk);
         } else {
+            if (body_ts and eng.s_body_rot_sh_act >= 0) {
+                const pr_sh: PcTsRot = .{ .len = eng.MI, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
+                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_sh_act, &pr_sh, @sizeOf(PcTsRot), ibuf, sb + 34 * 16);
+            }
             eng.dispatchLoraShDownAIndNb(ls, ibuf, sb);
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, sb + 3 * 16);
             if (sc_l) {
@@ -10822,7 +10989,7 @@ pub const VkQwen4Engine = struct {
                         const Lc = L + 1 + n_chained;
                         if (Lc < 2 or Lc >= eng.mc.layers) break;
                         if (eng.hasHereticMoeColForLayer(Lc)) break;
-                        if (eng.hasLoraShGua(Lc) and eng.layers[Lc].s_sh_gua_m2_lora < 0 and !(eng.layers[Lc].ts_sh_gua and eng.layers[Lc].s_sh_gua_lora >= 0)) break;
+                        if (eng.hasLoraShGua(Lc) and eng.layers[Lc].s_sh_gua_m2_lora < 0) break;
                         if (Lc + 1 == eng.mc.layers) {
                             if (want_logits and dry_n0 == 0 and dry_n1 == 0 and !eng.layers[Lc].has_ple) {
                                 eng.recordChainFinalM2(n_chained);
@@ -11221,11 +11388,16 @@ pub const VkQwen4Engine = struct {
                 eng.tsRecordSpecMbUp(L, true, @intCast(sp.n_hit), false);
                 eng.dispatchSharedGuaBody(ls, n_tok, .spec, false);
                 c.tf_vk_l0_barrier(eng.vk);
+                if (n_tok == 2 and ls.ts_sh_down and eng.s_body_rot_sh_act >= 0) eng.bodyRotNb(eng.s_body_rot_sh_act, eng.MI, 512, 2);
                 eng.dispatchLoraShDownANb(ls, n_tok, false);
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, n_tok * eng.TK, 1);
                 eng.tsRecordSpecMbDown(L, true, @intCast(sp.n_hit), false);
-                if (n_tok == 2 and eng.hasLoraShDown(L) and eng.dispatchShDownM2Nb(ls)) {
-                    // Fused sh_down + LoRA B ran in parallel with tsRecordSpecMbDown!
+                if (n_tok == 2 and (eng.hasLoraShDown(L) or (ls.ts_sh_down and ls.s_sh_down_p953_pre >= 0 and eng.s_body_rot_sh_act >= 0))) {
+                    const sh_dn_fused = eng.dispatchShDownM2Nb(ls);
+                    if (!sh_dn_fused and eng.hasLoraShDown(L)) {
+                        c.tf_vk_l0_barrier(eng.vk);
+                        eng.dispatchLoraShDownB(ls, n_tok, false, false);
+                    }
                 } else {
                     eng.dispatchShDownMbNb(ls.ts_sh_down, ls.s_sh_down, n_tok);
                     if (eng.hasLoraShDown(L)) {
@@ -11272,11 +11444,14 @@ pub const VkQwen4Engine = struct {
                 c.tf_vk_l0_barrier(eng.vk);
                 if (gp) c.tf_vk_l0_ts(eng.vk, 1);
                 eng.dispatchHereticMoeCol(@intCast(L), n_tok, true);
+                if (n_tok == 2 and ls.ts_sh_down and eng.s_body_rot_sh_act >= 0) eng.bodyRotNb(eng.s_body_rot_sh_act, eng.MI, 512, 2);
                 eng.dispatchLoraShDownANb(ls, n_tok, false);
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, n_tok * eng.TK, 1);
                 eng.tsRecordSpecMbDown(L, use_hit, use_n, false);
-                if (n_tok == 2 and eng.hasLoraShDown(L) and eng.dispatchShDownM2Nb(ls)) {
+                if (n_tok == 2 and (eng.hasLoraShDown(L) or (ls.ts_sh_down and ls.s_sh_down_p953_pre >= 0 and eng.s_body_rot_sh_act >= 0))) {
+                    const sh_dn_fused = eng.dispatchShDownM2Nb(ls);
                     c.tf_vk_l0_barrier(eng.vk);
+                    if (!sh_dn_fused) eng.dispatchLoraShDownB(ls, n_tok, false, true);
                 } else {
                     eng.dispatchShDownMbNb(ls.ts_sh_down, ls.s_sh_down, n_tok);
                     c.tf_vk_l0_barrier(eng.vk);

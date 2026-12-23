@@ -2,8 +2,10 @@
 // out[v][b*n + i] = (H_n . (signs * in[v][b*n ..]))[i] / sqrt(n), with one sign vector shared by every block.
 // Input is BF16 (IN_BF16) or FP32; output FP32. n is a power of two from 128 to 2048.
 // Dispatch: (len / n, vectors, 1) with 64 threads/group.
-// Fast path (n == 128): 1 full Adreno 840 wave (64 lanes x 2 elems), ZERO shared memory and ZERO barriers!
-// (On 32-lane desktop GPUs, uses 1 tiny shared-mem exchange for the h=32 butterfly.)
+// Fast paths:
+//   - n == 128 : 1 full Adreno 840 wave (64 lanes x 2 elems), 0 shared memory & 0 barriers on 64-lane GPUs.
+//   - n == 512 : 64 lanes x 8 elems (h=1,2,4 in registers; h=8..256 via subgroupShuffleXor), 0 barriers on 64-lane GPUs.
+//   - n == 2048: 4 x 512-point butterflies + local 4-point (h=512,1024), 0 barriers on 64-lane GPUs, 0 integer div/mod!
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 #ifdef IN_BF16
@@ -31,6 +33,62 @@ layout(push_constant) uniform PC {
 
 shared float buf[2048];
 
+// Exact 512-point FWHT across 64 lanes x 8 contiguous elements (zero local arrays, zero barriers on 64-lane GPUs).
+void fwht512_reg(uint t, uint sh_base,
+                 inout float v0, inout float v1, inout float v2, inout float v3,
+                 inout float v4, inout float v5, inout float v6, inout float v7) {
+    // Stage h = 1
+    float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
+    float a4 = v4 + v5, a5 = v4 - v5, a6 = v6 + v7, a7 = v6 - v7;
+    // Stage h = 2
+    float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+    float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+    // Stage h = 4
+    v0 = b0 + b4; v1 = b1 + b5; v2 = b2 + b6; v3 = b3 + b7;
+    v4 = b0 - b4; v5 = b1 - b5; v6 = b2 - b6; v7 = b3 - b7;
+
+    // Stages h = 8, 16, 32, 64, 128 (thread XOR stride s = 1, 2, 4, 8, 16; valid on 32- and 64-lane GPUs)
+    for (uint s = 1u; s <= 16u; s <<= 1u) {
+        bool lo = ((t & s) == 0u);
+        float p0 = subgroupShuffleXor(v0, s); v0 = lo ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, s); v1 = lo ? (v1 + p1) : (p1 - v1);
+        float p2 = subgroupShuffleXor(v2, s); v2 = lo ? (v2 + p2) : (p2 - v2);
+        float p3 = subgroupShuffleXor(v3, s); v3 = lo ? (v3 + p3) : (p3 - v3);
+        float p4 = subgroupShuffleXor(v4, s); v4 = lo ? (v4 + p4) : (p4 - v4);
+        float p5 = subgroupShuffleXor(v5, s); v5 = lo ? (v5 + p5) : (p5 - v5);
+        float p6 = subgroupShuffleXor(v6, s); v6 = lo ? (v6 + p6) : (p6 - v6);
+        float p7 = subgroupShuffleXor(v7, s); v7 = lo ? (v7 + p7) : (p7 - v7);
+    }
+
+    // Stage h = 256 (thread XOR stride 32): zero-barrier on 64-lane Adreno, 1 shared exchange on 32-lane GPUs.
+    if (gl_SubgroupSize >= 64u) {
+        bool lo = ((t & 32u) == 0u);
+        float p0 = subgroupShuffleXor(v0, 32u); v0 = lo ? (v0 + p0) : (p0 - v0);
+        float p1 = subgroupShuffleXor(v1, 32u); v1 = lo ? (v1 + p1) : (p1 - v1);
+        float p2 = subgroupShuffleXor(v2, 32u); v2 = lo ? (v2 + p2) : (p2 - v2);
+        float p3 = subgroupShuffleXor(v3, 32u); v3 = lo ? (v3 + p3) : (p3 - v3);
+        float p4 = subgroupShuffleXor(v4, 32u); v4 = lo ? (v4 + p4) : (p4 - v4);
+        float p5 = subgroupShuffleXor(v5, 32u); v5 = lo ? (v5 + p5) : (p5 - v5);
+        float p6 = subgroupShuffleXor(v6, 32u); v6 = lo ? (v6 + p6) : (p6 - v6);
+        float p7 = subgroupShuffleXor(v7, 32u); v7 = lo ? (v7 + p7) : (p7 - v7);
+    } else {
+        uint o = sh_base + (t << 3u);
+        buf[o + 0u] = v0; buf[o + 1u] = v1; buf[o + 2u] = v2; buf[o + 3u] = v3;
+        buf[o + 4u] = v4; buf[o + 5u] = v5; buf[o + 6u] = v6; buf[o + 7u] = v7;
+        barrier();
+        uint po = sh_base + ((t ^ 32u) << 3u);
+        bool lo = ((t & 32u) == 0u);
+        float p0 = buf[po + 0u]; v0 = lo ? (v0 + p0) : (p0 - v0);
+        float p1 = buf[po + 1u]; v1 = lo ? (v1 + p1) : (p1 - v1);
+        float p2 = buf[po + 2u]; v2 = lo ? (v2 + p2) : (p2 - v2);
+        float p3 = buf[po + 3u]; v3 = lo ? (v3 + p3) : (p3 - v3);
+        float p4 = buf[po + 4u]; v4 = lo ? (v4 + p4) : (p4 - v4);
+        float p5 = buf[po + 5u]; v5 = lo ? (v5 + p5) : (p5 - v5);
+        float p6 = buf[po + 6u]; v6 = lo ? (v6 + p6) : (p6 - v6);
+        float p7 = buf[po + 7u]; v7 = lo ? (v7 + p7) : (p7 - v7);
+    }
+}
+
 void main() {
     uint t = gl_LocalInvocationID.x;
 #ifdef USE_PAIRS
@@ -41,11 +99,11 @@ void main() {
     uint row = gl_WorkGroupID.y;
 #endif
     uint base = row * pc.len + gl_WorkGroupID.x * pc.n;
+
     if (pc.n == 128u) {
         float v0 = LOAD(base + t) * float(SIGNS[t]);
         float v1 = LOAD(base + t + 64u) * float(SIGNS[t + 64u]);
 
-        // Stages h = 1, 2, 4, 8, 16: purely in-register subgroupShuffleXor (works on 32- and 64-lane GPUs).
         for (uint h = 1u; h <= 16u; h <<= 1u) {
             float sgn = ((t & h) == 0u) ? 1.0 : -1.0;
             float p0 = subgroupShuffleXor(v0, h);
@@ -53,7 +111,6 @@ void main() {
             v0 = fma(sgn, v0, p0);
             v1 = fma(sgn, v1, p1);
         }
-        // Stage h = 32: in-register on 64-lane Adreno, 1 shared exchange on 32-lane GPUs.
         if (gl_SubgroupSize >= 64u) {
             float sgn = ((t & 32u) == 0u) ? 1.0 : -1.0;
             float p0 = subgroupShuffleXor(v0, 32u);
@@ -70,7 +127,6 @@ void main() {
             v0 = fma(sgn, v0, p0);
             v1 = fma(sgn, v1, p1);
         }
-        // Stage h = 64: purely local pair butterfly.
         float a = v0 + v1;
         float b = v0 - v1;
         OUT[base + t] = a * pc.inv_sqrt_n;
@@ -78,11 +134,70 @@ void main() {
         return;
     }
 
+    if (pc.n == 512u) {
+        uint i0 = t << 3u;
+        float v0 = LOAD(base + i0 + 0u) * float(SIGNS[i0 + 0u]);
+        float v1 = LOAD(base + i0 + 1u) * float(SIGNS[i0 + 1u]);
+        float v2 = LOAD(base + i0 + 2u) * float(SIGNS[i0 + 2u]);
+        float v3 = LOAD(base + i0 + 3u) * float(SIGNS[i0 + 3u]);
+        float v4 = LOAD(base + i0 + 4u) * float(SIGNS[i0 + 4u]);
+        float v5 = LOAD(base + i0 + 5u) * float(SIGNS[i0 + 5u]);
+        float v6 = LOAD(base + i0 + 6u) * float(SIGNS[i0 + 6u]);
+        float v7 = LOAD(base + i0 + 7u) * float(SIGNS[i0 + 7u]);
+        fwht512_reg(t, 0u, v0, v1, v2, v3, v4, v5, v6, v7);
+        OUT[base + i0 + 0u] = v0 * pc.inv_sqrt_n;
+        OUT[base + i0 + 1u] = v1 * pc.inv_sqrt_n;
+        OUT[base + i0 + 2u] = v2 * pc.inv_sqrt_n;
+        OUT[base + i0 + 3u] = v3 * pc.inv_sqrt_n;
+        OUT[base + i0 + 4u] = v4 * pc.inv_sqrt_n;
+        OUT[base + i0 + 5u] = v5 * pc.inv_sqrt_n;
+        OUT[base + i0 + 6u] = v6 * pc.inv_sqrt_n;
+        OUT[base + i0 + 7u] = v7 * pc.inv_sqrt_n;
+        return;
+    }
+
+    if (pc.n == 2048u) {
+        uint t8 = t << 3u;
+        for (uint c = 0u; c < 4u; ++c) {
+            uint cbase = c << 9u;
+            uint i0 = cbase + t8;
+            float v0 = LOAD(base + i0 + 0u) * float(SIGNS[i0 + 0u]);
+            float v1 = LOAD(base + i0 + 1u) * float(SIGNS[i0 + 1u]);
+            float v2 = LOAD(base + i0 + 2u) * float(SIGNS[i0 + 2u]);
+            float v3 = LOAD(base + i0 + 3u) * float(SIGNS[i0 + 3u]);
+            float v4 = LOAD(base + i0 + 4u) * float(SIGNS[i0 + 4u]);
+            float v5 = LOAD(base + i0 + 5u) * float(SIGNS[i0 + 5u]);
+            float v6 = LOAD(base + i0 + 6u) * float(SIGNS[i0 + 6u]);
+            float v7 = LOAD(base + i0 + 7u) * float(SIGNS[i0 + 7u]);
+            fwht512_reg(t, cbase, v0, v1, v2, v3, v4, v5, v6, v7);
+            if (gl_SubgroupSize < 64u) barrier();
+            buf[i0 + 0u] = v0; buf[i0 + 1u] = v1; buf[i0 + 2u] = v2; buf[i0 + 3u] = v3;
+            buf[i0 + 4u] = v4; buf[i0 + 5u] = v5; buf[i0 + 6u] = v6; buf[i0 + 7u] = v7;
+        }
+        // Stages h = 512 and h = 1024 are purely local per thread t (zero barriers!).
+        for (uint k = 0u; k < 8u; ++k) {
+            uint j = t8 + k;
+            float x0 = buf[j + 0u];
+            float x1 = buf[j + 512u];
+            float x2 = buf[j + 1024u];
+            float x3 = buf[j + 1536u];
+            float a0 = x0 + x1, a1 = x0 - x1;
+            float a2 = x2 + x3, a3 = x2 - x3;
+            OUT[base + j + 0u]    = (a0 + a2) * pc.inv_sqrt_n;
+            OUT[base + j + 512u]  = (a1 + a3) * pc.inv_sqrt_n;
+            OUT[base + j + 1024u] = (a0 - a2) * pc.inv_sqrt_n;
+            OUT[base + j + 1536u] = (a1 - a3) * pc.inv_sqrt_n;
+        }
+        return;
+    }
+
+    // Generic power-of-two fallback (e.g. n == 256, 1024): bitwise index, zero integer div/mod.
     for (uint i = t; i < pc.n; i += 64u) buf[i] = LOAD(base + i) * float(SIGNS[i]);
     barrier();
     for (uint h = 1u; h < pc.n; h <<= 1u) {
+        uint mask = h - 1u;
         for (uint p = t; p < (pc.n >> 1u); p += 64u) {
-            uint i = (p / h) * (h << 1u) + (p % h);
+            uint i = ((p & ~mask) << 1u) | (p & mask);
             float a = buf[i];
             float b = buf[i + h];
             buf[i] = a + b;

@@ -3,7 +3,7 @@
 // GPU Zero-Miss Multi-Layer Chaining planner for M=2 twinplane decode!
 // Checks if ALL unique routed experts of `layer` are already resident in K2S[layer*256 + eid].
 // If prev_ok != 0 and zero misses: builds UNION[slot*16..] and populates indirect dispatch args
-// in slots 0..18, sidecar/LoRA slots 24..30, and P953/P2731 body/head slots 31..33 (stride = 160 uints / slot).
+// in slots 0..18, sidecar/LoRA slots 24..30, and P953/P2731 body/head slots 31..34 (stride = 160 uints / slot).
 // Otherwise: zeroes all indirect dispatch args so the chained layer's GPU dispatches are 0-cost no-ops!
 // Dispatch: (1, 1, 1) with 1 thread/group (~2 microseconds!).
 layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
@@ -134,6 +134,7 @@ void main() {
             set_ind(base, 31u, head_ts ? (pc.D / 2048u) : 0u, head_ts ? 1u : 0u, 1u); // rot_mixed (1 tok for lm_head)
             set_ind(base, 32u, 0u, 0u, 0u);
             set_ind(base, 33u, head_ts ? pc.lm_spec_gx : 0u, head_ts ? 1u : 0u, 1u);  // p2731_rows
+            set_ind(base, 34u, 0u, 0u, 0u);
         } else {
             set_ind(base,  0u, pc.D / pc.rot_in,         2u,              1u); // ts_rot_in
             set_ind(base,  1u, (pc.MI + 3u) / 4u,        n_uniq,          1u); // ts_gu_m2
@@ -162,19 +163,20 @@ void main() {
             set_ind(base, 24u, pc.sc_gu_gx,              n_uniq,          1u); // ts_sc_proj_m2 (mode 0)
             set_ind(base, 25u, pc.sc_dn_gx,              n_uniq,          1u); // ts_sc_proj_m2 (mode 1)
             set_ind(base, 26u, pc.lora_rank,             1u,              1u); // lora_a (M=2)
-            set_ind(base, 27u, body_ts ? ((pc.MI + 1u) / 2u) : ((pc.MI + 7u) / 8u), 1u, 1u); // shared_gua_*_lora (M=2)
+            set_ind(base, 27u, body_ts ? ((pc.MI + 3u) / 4u) : ((pc.MI + 7u) / 8u), 1u, 1u); // shared_gua_*_m2_lora (M=2)
             set_ind(base, 28u, (pc.D + 63u) / 64u,       1u,              1u); // lora_b_add out_dim=D (M=2)
             set_ind(base, 29u, (pc.VH * 128u + 63u) / 64u, 1u,            1u); // lora_b_add out_dim=VW (M=2)
             set_ind(base, 30u, pc.lora_rank,             1u,              2u); // lora_a_pair (sh_gate + sh_up, M=2)
-            // Ternary dense body rotation & P2731 special head slots (31..33)
+            // Ternary dense body rotation & P2731 special head slots (31..34)
             set_ind(base, 31u, (body_ts || (pc.layer == 39u && head_ts)) ? (pc.D / 2048u) : 0u, 2u, 1u); // rot_mixed (B=2048, 2 tok)
             set_ind(base, 32u, body_ts ? pc.attn_rot_gx : 0u, 2u, 1u);                                   // rot_attn_out (B=2048, 2 tok)
             set_ind(base, 33u, (pc.layer == 39u && head_ts) ? pc.lm_spec_gx : 0u, 1u, 1u);               // p2731_rows
+            set_ind(base, 34u, body_ts ? (pc.MI / 512u) : 0u, 2u, 1u);                                   // rot_sh_act (B=512, 2 tok)
         }
         IND[base + 76u] = n_uniq;
     } else {
         for (uint e = 0u; e < 19u; ++e) set_ind(base, e, 0u, 0u, 0u);
-        for (uint e = 24u; e < 34u; ++e) set_ind(base, e, 0u, 0u, 0u);
+        for (uint e = 24u; e < 35u; ++e) set_ind(base, e, 0u, 0u, 0u);
         IND[base + 76u] = 0u;
     }
 }
