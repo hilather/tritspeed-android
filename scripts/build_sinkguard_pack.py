@@ -53,9 +53,11 @@ INDEX_ENTRY = 24
 
 HAS_ABSENT_FLAG = 1
 HAS_SIDECARS_FLAG = 2
+HAS_BITCOS_FLAG = 4
 ABSENT_GEAR = 0xFF
 GEAR_PTQ1_0 = 3
 GEAR_PTQ2_0 = 4
+GEAR_BITCOS1_0 = 5
 
 VALID_GU_RANKS = (0, 32, 64, 128)
 VALID_DN_RANKS = (0, 8, 16, 32)
@@ -213,6 +215,84 @@ def decode_ptq_bytes(raw: bytes, two_plane: bool, rows: int, width: int) -> np.n
     return out.reshape(rows, width)
 
 
+def encode_bitcos1_matrix(packed_2b: np.ndarray, scales_f16: np.ndarray) -> bytes:
+    """Losslessly encode 2-bit packed ternary plane [rows, width/4] u8 + scales [rows, width/128] f16 -> bitcos1_0 bytes."""
+    assert packed_2b.dtype == np.uint8 and packed_2b.ndim == 2
+    rows, w_bytes = packed_2b.shape
+    width = w_bytes * 4
+    assert width % 128 == 0
+    nb_row = width // 128
+    assert scales_f16.shape == (rows, nb_row)
+
+    digits = LUT2B_DIGITS[packed_2b].reshape(rows, width)  # 0 => -1, 1 => 0, 2 => +1
+    nz_bool = digits != 1
+    row_counts = nz_bool.sum(axis=1, dtype=np.uint64)
+    row_offs = np.zeros(rows, dtype="<u4")
+    if rows > 1:
+        row_offs[1:] = np.cumsum(row_counts[:-1], dtype=np.uint64).astype("<u4")
+    total_nnz = int(row_counts.sum())
+
+    nz_bytes = np.packbits(nz_bool.reshape(-1), bitorder="little").tobytes()
+    sc_u16 = np.ascontiguousarray(scales_f16, dtype="<f2").view("<u2").reshape(-1)
+    if sc_u16.size & 1:
+        sc_u16 = np.concatenate([sc_u16, np.zeros(1, dtype="<u2")])
+    sc_bytes = sc_u16.tobytes()
+
+    sign_words = (total_nnz >> 5) + 2
+    sign_buf = bytearray(sign_words * 4)
+    if total_nnz > 0:
+        signs_bool = digits[nz_bool] == 2
+        packed_signs = np.packbits(signs_bool, bitorder="little").tobytes()
+        sign_buf[: len(packed_signs)] = packed_signs
+
+    total_words = 1 + rows + (len(nz_bytes) // 4) + (len(sc_bytes) // 4) + sign_words
+    return struct.pack("<I", total_words) + row_offs.tobytes() + nz_bytes + sc_bytes + bytes(sign_buf)
+
+
+def decode_bitcos1_matrix(raw: bytes, rows: int, width: int) -> np.ndarray:
+    """Decode `bitcos1_0` bytes -> float32 [rows, width] (bit-exact with decode_ptq_plane)."""
+    assert len(raw) % 4 == 0 and width % 128 == 0
+    words = np.frombuffer(raw, "<u4")
+    assert int(words[0]) == words.size
+    nb = width // 128
+    nz_base = 1 + rows
+    sc_base = nz_base + rows * nb * 4
+    sc_words = (rows * nb + 1) // 2
+    sign_base = sc_base + sc_words
+
+    row_offs = words[1:nz_base].astype(np.uint64)
+    nz_u8 = words[nz_base:sc_base].view(np.uint8)
+    nz_bits = np.unpackbits(nz_u8, bitorder="little").reshape(rows, width).astype(bool)
+
+    row_counts = nz_bits.sum(axis=1, dtype=np.uint64)
+    want_offs = np.zeros(rows, dtype=np.uint64)
+    if rows > 1:
+        want_offs[1:] = np.cumsum(row_counts[:-1])
+    assert np.array_equal(row_offs, want_offs), "BITCOS row_sign_bit mismatch"
+
+    total_nnz = int(row_counts.sum())
+    assert words.size - sign_base == (total_nnz >> 5) + 2
+    assert int(words[-1]) == 0
+    tail_bits = total_nnz & 31
+    tail_word = int(words[sign_base + (total_nnz >> 5)])
+    assert (tail_word == 0) if tail_bits == 0 else ((tail_word >> tail_bits) == 0), "BITCOS non-zero trailing sign bits"
+
+    t = np.zeros((rows, width), dtype=np.float32)
+    if total_nnz > 0:
+        sign_u8 = words[sign_base:].view(np.uint8)
+        sign_bits = np.unpackbits(sign_u8, bitorder="little")[:total_nnz]
+        t[nz_bits] = np.where(sign_bits != 0, np.float32(1.0), np.float32(-1.0))
+
+    sc_f32 = words[sc_base:sign_base].view("<f2")[: rows * nb].astype(np.float32).reshape(rows, nb, 1)
+    return (t.reshape(rows, nb, 128) * sc_f32).reshape(rows, width)
+
+
+def decode_matrix_bytes(raw: bytes, gear: int, rows: int, width: int) -> np.ndarray:
+    if gear == GEAR_BITCOS1_0:
+        return decode_bitcos1_matrix(raw, rows, width)
+    return decode_ptq_bytes(raw, gear == GEAR_PTQ2_0, rows, width)
+
+
 def sidecar_bytes(d_model: int, d_ff: int, gu_r: int, dn_r: int) -> int:
     if gu_r not in VALID_GU_RANKS or dn_r not in VALID_DN_RANKS:
         raise ValueError(f"invalid ranks gu_r={gu_r}, dn_r={dn_r}")
@@ -310,7 +390,7 @@ def build_header(
     return hdr
 
 
-def self_test(out_dir: str) -> None:
+def self_test(out_dir: str, bitcos: bool = False) -> None:
     """Pure-NumPy synthetic pack test: writes experts_ts.bin + expected_rot.f32 for ts_sidecar.zig."""
     d = Path(out_dir)
     d.mkdir(parents=True, exist_ok=True)
@@ -371,6 +451,17 @@ def self_test(out_dir: str) -> None:
             dn_raw = encode_ptq2_blocks(p1_dn, s1_dn, p2_dn, s2_dn).tobytes()
             gear = GEAR_PTQ2_0
             assert len(gu_raw) == gu_2p_bytes and len(dn_raw) == dn_2p_bytes
+        elif bitcos:
+            gu_raw = encode_bitcos1_matrix(p1_gu, s1_gu)
+            dn_raw = encode_bitcos1_matrix(p1_dn, s1_dn)
+            gear = GEAR_BITCOS1_0
+            # Verify bit-exact parity against ptq1_0 before writing!
+            ptq_gu = decode_ptq_bytes(encode_ptq1_blocks(p1_gu, s1_gu).tobytes(), False, 2 * d_ff, d_model)
+            ptq_dn = decode_ptq_bytes(encode_ptq1_blocks(p1_dn, s1_dn).tobytes(), False, d_model, d_ff)
+            bc_gu = decode_bitcos1_matrix(gu_raw, 2 * d_ff, d_model)
+            bc_dn = decode_bitcos1_matrix(dn_raw, d_model, d_ff)
+            assert np.array_equal(ptq_gu.view(np.uint32), bc_gu.view(np.uint32)), "BITCOS gate_up bit mismatch"
+            assert np.array_equal(ptq_dn.view(np.uint32), bc_dn.view(np.uint32)), "BITCOS down bit mismatch"
         else:
             gu_raw = encode_ptq1_blocks(p1_gu, s1_gu).tobytes()
             dn_raw = encode_ptq1_blocks(p1_dn, s1_dn).tobytes()
@@ -397,8 +488,8 @@ def self_test(out_dir: str) -> None:
         records.append(rec + b"\0" * pad)
         off += len(rec) + pad
 
-        gu_f = decode_ptq_bytes(gu_raw, two, 2 * d_ff, d_model)
-        dn_f = decode_ptq_bytes(dn_raw, two, d_model, d_ff)
+        gu_f = decode_matrix_bytes(gu_raw, gear, 2 * d_ff, d_model)
+        dn_f = decode_matrix_bytes(dn_raw, gear, d_model, d_ff)
         if sc_raw:
             d_gu, d_dn = decode_sidecar_np(bytes(sc_raw), d_model, d_ff, gu_r, dn_r)
             if d_gu is not None:
@@ -408,6 +499,7 @@ def self_test(out_dir: str) -> None:
         expected_parts.append(np.ascontiguousarray(gu_f, dtype="<f4").tobytes())
         expected_parts.append(np.ascontiguousarray(dn_f, dtype="<f4").tobytes())
 
+    flags = HAS_ABSENT_FLAG | HAS_SIDECARS_FLAG | (HAS_BITCOS_FLAG if bitcos else 0)
     hdr = build_header(
         n_layers=n_layers,
         n_experts=n_exp,
@@ -421,8 +513,8 @@ def self_test(out_dir: str) -> None:
         rot_mid_dim=128,
         rot_in_off=rin_off,
         rot_mid_off=rmid_off,
-        source_sig=hashlib.sha256(b"sinkguard-self-test").digest(),
-        flags=HAS_ABSENT_FLAG | HAS_SIDECARS_FLAG,
+        source_sig=hashlib.sha256(b"sinkguard-self-test-bitcos" if bitcos else b"sinkguard-self-test").digest(),
+        flags=flags,
         kept_entries=kept,
     )
     signs_ones = np.ones(128, dtype=np.int8).tobytes()
@@ -439,7 +531,8 @@ def self_test(out_dir: str) -> None:
     with open(d / "expected_rot.f32", "wb") as f:
         for p in expected_parts:
             f.write(p)
-    print(f"[build_sinkguard_pack] SELF-TEST OK: {pack_path} ({off} bytes, kept={kept})")
+    mode = "BITCOS" if bitcos else "PTQ1"
+    print(f"[build_sinkguard_pack] SELF-TEST ({mode}) OK: {pack_path} ({off} bytes, kept={kept})")
 
 
 def load_assemble_module(assemble_path: Path):
@@ -460,6 +553,7 @@ def build_pack(
     out_path: Path,
     meta_out: Path,
     samples_per_layer: int,
+    bitcos: bool = False,
 ) -> None:
     import torch
 
@@ -502,14 +596,12 @@ def build_pack(
     rmid_off = rin_off + 128
     data_off = _align(rmid_off + 128)
 
-    # Pre-plan offsets and build index table.
-    index = bytearray()
+    # Count entries per layer and write records (streaming offsets for variable-length BITCOS).
+    index = bytearray(index_bytes)
     kept_per_layer: list[int] = []
     two_per_layer: list[int] = []
     sc_per_layer: list[int] = []
-    entry_meta: list[tuple[int, int, str, int, int, int]] = []  # (L, e, kind, gu_r, dn_r, off)
 
-    off = data_off
     total_kept = 0
     total_two = 0
     total_sc = 0
@@ -520,7 +612,7 @@ def build_pack(
         sc_l = 0
         for e in range(n_experts):
             if e not in kept_set:
-                index += struct.pack("<QIIBB6x", 0, 0, 0, ABSENT_GEAR, ABSENT_GEAR)
+                struct.pack_into("<QIIBB6x", index, (li * n_experts + e) * INDEX_ENTRY, 0, 0, 0, ABSENT_GEAR, ABSENT_GEAR)
                 continue
             kept_l += 1
             total_kept += 1
@@ -530,59 +622,35 @@ def build_pack(
                 gu_r = int(plan["gu_r"][li, e].item())
                 dn_r = int(plan["dn_r"][li, e].item())
                 assert gu_r == 0 and dn_r == 0, f"2p expert L{li}.e{e} has sidecar ({gu_r}, {dn_r})"
-                index += struct.pack("<QIIBBBBI", off, gu_2p_bytes, dn_2p_bytes, GEAR_PTQ2_0, GEAR_PTQ2_0, 0, 0, 0)
-                entry_meta.append((li, e, "2p", 0, 0, off))
-                off += _align(gu_2p_bytes + dn_2p_bytes)
             else:
                 gu_r = int(plan["gu_r"][li, e].item()) if li < 40 else 0
                 dn_r = int(plan["dn_r"][li, e].item()) if li < 40 else 0
                 assert gu_r in VALID_GU_RANKS and dn_r in VALID_DN_RANKS
-                sc_b = sidecar_bytes(d_model, d_ff, gu_r, dn_r)
-                sc_off = (gu_1p_bytes + dn_1p_bytes) if sc_b > 0 else 0
-                if sc_b > 0:
+                if sidecar_bytes(d_model, d_ff, gu_r, dn_r) > 0:
                     sc_l += 1
                     total_sc += 1
-                index += struct.pack("<QIIBBBBI", off, gu_1p_bytes, dn_1p_bytes, GEAR_PTQ1_0, GEAR_PTQ1_0, gu_r, dn_r, sc_off)
-                entry_meta.append((li, e, "1p", gu_r, dn_r, off))
-                off += _align(gu_1p_bytes + dn_1p_bytes + sc_b)
         kept_per_layer.append(kept_l)
         two_per_layer.append(two_l)
         sc_per_layer.append(sc_l)
 
-    file_bytes = off
-    hdr = build_header(
-        n_layers=n_layers,
-        n_experts=n_experts,
-        d_model=d_model,
-        d_ff=d_ff,
-        index_off=index_off,
-        index_bytes=index_bytes,
-        data_off=data_off,
-        file_bytes=file_bytes,
-        rot_in_dim=128,
-        rot_mid_dim=128,
-        rot_in_off=rin_off,
-        rot_mid_off=rmid_off,
-        source_sig=source_sig,
-        flags=HAS_ABSENT_FLAG | HAS_SIDECARS_FLAG,
-        kept_entries=total_kept,
-    )
-
+    flags = HAS_ABSENT_FLAG | (HAS_SIDECARS_FLAG if total_sc > 0 else 0) | (HAS_BITCOS_FLAG if bitcos else 0)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = Path(str(out_path) + ".tmp")
     signs_ones = np.ones(128, dtype=np.int8).tobytes()
     t_write = time.time()
+    mode_tag = "BITCOS 1p + PTQ2 2p" if bitcos else "PTQ1 1p + PTQ2 2p"
     print(
-        f"[build_sinkguard_pack] Writing {out_path} ({file_bytes:,} B = {file_bytes / (1024**2):.2f} MiB): "
+        f"[build_sinkguard_pack] Writing {out_path} ({mode_tag}): "
         f"kept={total_kept} (1p_sc={total_sc}, 1p_plain={total_kept - total_two - total_sc}, 2p={total_two})"
     )
 
+    one_plane_rec_sum = 0
+    one_plane_rec_aligned_sum = 0
+    one_plane_rec_max = 0
     with open(tmp_path, "wb") as f:
-        f.write(hdr)
-        f.write(index)
-        f.write(signs_ones)
-        f.write(signs_ones)
-        f.write(b"\0" * (data_off - f.tell()))
+        # Reserve header + index + rotation signs up to data_off; finalized after all variable-length records are written.
+        f.write(b"\0" * data_off)
+        off = data_off
 
         for li in range(n_layers):
             ld = ck2["layers"][li]
@@ -611,12 +679,23 @@ def build_pack(
                         ld["packed_p2"]["down"][e].numpy(),
                         ld["scales_p2"]["down"][e].numpy(),
                     ).tobytes()
+                    assert len(gu_raw) == gu_2p_bytes and len(dn_raw) == dn_2p_bytes
+                    gear = GEAR_PTQ2_0
+                    gu_r = 0
+                    dn_r = 0
                     sc_raw = b""
                 else:
                     gu_p1 = np.concatenate([p1_g[e].numpy(), p1_u[e].numpy()], axis=0)
                     gu_s1 = np.concatenate([s1r_g[e].numpy(), s1r_u[e].numpy()], axis=0)
-                    gu_raw = encode_ptq1_blocks(gu_p1, gu_s1).tobytes()
-                    dn_raw = encode_ptq1_blocks(p1_d[e].numpy(), s1r_d[e].numpy()).tobytes()
+                    if bitcos:
+                        gu_raw = encode_bitcos1_matrix(gu_p1, gu_s1)
+                        dn_raw = encode_bitcos1_matrix(p1_d[e].numpy(), s1r_d[e].numpy())
+                        gear = GEAR_BITCOS1_0
+                    else:
+                        gu_raw = encode_ptq1_blocks(gu_p1, gu_s1).tobytes()
+                        dn_raw = encode_ptq1_blocks(p1_d[e].numpy(), s1r_d[e].numpy()).tobytes()
+                        assert len(gu_raw) == gu_1p_bytes and len(dn_raw) == dn_1p_bytes
+                        gear = GEAR_PTQ1_0
                     gu_r = int(plan["gu_r"][li, e].item()) if li < 40 else 0
                     dn_r = int(plan["dn_r"][li, e].item()) if li < 40 else 0
                     sc_buf = bytearray()
@@ -631,25 +710,71 @@ def build_pack(
                     assert len(sc_buf) == sidecar_bytes(d_model, d_ff, gu_r, dn_r)
                     sc_raw = bytes(sc_buf)
 
+                sc_off = (len(gu_raw) + len(dn_raw)) if sc_raw else 0
+                struct.pack_into(
+                    "<QIIBBBBI",
+                    index,
+                    (li * n_experts + e) * INDEX_ENTRY,
+                    off,
+                    len(gu_raw),
+                    len(dn_raw),
+                    gear,
+                    gear,
+                    gu_r,
+                    dn_r,
+                    sc_off,
+                )
                 rec_len = len(gu_raw) + len(dn_raw) + len(sc_raw)
-                pad_len = _align(rec_len) - rec_len
+                rec_aligned = _align(rec_len)
+                pad_len = rec_aligned - rec_len
+                if not is_two:
+                    one_plane_rec_sum += rec_len
+                    one_plane_rec_aligned_sum += rec_aligned
+                    one_plane_rec_max = max(one_plane_rec_max, rec_aligned)
                 f.write(gu_raw)
                 f.write(dn_raw)
                 if sc_raw:
                     f.write(sc_raw)
                 if pad_len:
                     f.write(b"\0" * pad_len)
+                off += rec_aligned
 
             if li % 10 == 0 or li == n_layers - 1:
                 print(f"  layer {li:2d}/40 written ({time.time() - t_write:.1f}s)")
 
+        file_bytes = off
         if f.tell() != file_bytes:
             raise SystemExit(f"REFUSE: internal size mismatch {f.tell()} != {file_bytes}")
+        hdr = build_header(
+            n_layers=n_layers,
+            n_experts=n_experts,
+            d_model=d_model,
+            d_ff=d_ff,
+            index_off=index_off,
+            index_bytes=index_bytes,
+            data_off=data_off,
+            file_bytes=file_bytes,
+            rot_in_dim=128,
+            rot_mid_dim=128,
+            rot_in_off=rin_off,
+            rot_mid_off=rmid_off,
+            source_sig=source_sig,
+            flags=flags,
+            kept_entries=total_kept,
+        )
+        f.seek(0)
+        f.write(hdr)
+        f.write(index)
+        f.write(signs_ones)
+        f.write(signs_ones)
         f.flush()
         os.fsync(f.fileno())
 
     os.replace(tmp_path, out_path)
-    print(f"[build_sinkguard_pack] Wrote pack in {time.time() - t_write:.1f}s; hashing pack...")
+    print(
+        f"[build_sinkguard_pack] Wrote pack ({file_bytes:,} B = {file_bytes / (1024**2):.2f} MiB) "
+        f"in {time.time() - t_write:.1f}s; hashing pack..."
+    )
     pack_sha256 = sha256_file(out_path)
 
     # Per-layer decode verification against assemble_layer_bf16 at max abs diff == 0.0!
@@ -702,12 +827,11 @@ def build_pack(
             max_dn = 0.0
             for e in sample_eids:
                 e_off, gl, dl, gg, dg, gr, dr, sco = struct.unpack_from("<QIIBBBBI", idx_bytes, (li * n_experts + e) * INDEX_ENTRY)
-                two = gg == GEAR_PTQ2_0
                 sc_b = sidecar_bytes(d_model, d_ff, gr, dr)
                 f.seek(e_off)
                 rec = f.read(gl + dl + sc_b)
-                gu_rot = torch.from_numpy(decode_ptq_bytes(rec[:gl], two, 2 * d_ff, d_model))
-                dn_rot = torch.from_numpy(decode_ptq_bytes(rec[gl : gl + dl], two, d_model, d_ff))
+                gu_rot = torch.from_numpy(decode_matrix_bytes(rec[:gl], gg, 2 * d_ff, d_model))
+                dn_rot = torch.from_numpy(decode_matrix_bytes(rec[gl : gl + dl], dg, d_model, d_ff))
                 if sc_b > 0:
                     assert sco == gl + dl
                     sc_slice = rec[sco : sco + sc_b]
@@ -762,12 +886,16 @@ def build_pack(
     meta = {
         "format": "TFVTSPK1",
         "version": VERSION,
-        "flags": HAS_ABSENT_FLAG | HAS_SIDECARS_FLAG,
+        "flags": flags,
+        "bitcos": bitcos,
         "plan_name": plan.get("meta", {}).get("name", plan_path.stem),
         "pack_path": str(out_path),
         "pack_sha256": pack_sha256,
         "total_bytes": file_bytes,
         "total_mib": round(file_bytes / (1024 * 1024), 4),
+        "one_plane_payload_mib": round(one_plane_rec_sum / (1024 * 1024), 4),
+        "one_plane_aligned_mib": round(one_plane_rec_aligned_sum / (1024 * 1024), 4),
+        "one_plane_max_aligned_kb": one_plane_rec_max // 1024,
         "n_layers": n_layers,
         "n_experts": n_experts,
         "d_model": d_model,
@@ -807,10 +935,11 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--out", type=Path, help="Output experts_ts.bin path")
     ap.add_argument("--meta-out", type=Path, help="Companion JSON path (default: <out_stem>.json beside <out>)")
     ap.add_argument("--samples", type=int, default=4, help="1-plane sample experts per layer to decode-verify (plus all sinks)")
+    ap.add_argument("--bitcos", action="store_true", help="Encode one-plane experts as variable-length BITCOS (gear 5, flag 4)")
     args = ap.parse_args(argv[1:])
 
     if args.self_test:
-        self_test(args.self_test)
+        self_test(args.self_test, bitcos=args.bitcos)
         return 0
 
     if not args.out:
@@ -827,7 +956,7 @@ def main(argv: list[str]) -> int:
             ap.error(f"missing {label}: {p}")
 
     meta_out = args.meta_out or args.out.with_suffix(".json")
-    build_pack(plan_p, ckpt_p, r1b_p, sc_p, asm_p, args.out, meta_out, max(1, args.samples))
+    build_pack(plan_p, ckpt_p, r1b_p, sc_p, asm_p, args.out, meta_out, max(1, args.samples), bitcos=args.bitcos)
     return 0
 
 

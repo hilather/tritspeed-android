@@ -98,6 +98,7 @@ typedef struct {
     uint32_t layer, slot, topk, pick_stride;
     uint32_t D, MI, S, LR, CH, VH, NQ, NKV, NE;
     uint32_t gdn_proj_gx, qsa_qkv_gx, rot_in, rot_mid, sc_gu_gx, sc_dn_gx, lora_rank;
+    uint32_t body_flags, lm_spec_gx, attn_rot_gx;
 } PcChainPlanM2;
 
 static uint32_t *load_spv(const char *dir, const char *name, size_t *out_len) {
@@ -717,7 +718,7 @@ static int test_chain_indirect_lora(void *vk) {
     int32_t b_picks = tf_vk_l0_alloc(vk, 256, &p_picks);
     int32_t b_k2s = tf_vk_l0_alloc(vk, 40u * 256u * 4, &p_k2s);
     int32_t b_union = tf_vk_l0_alloc(vk, 6u * 256u, &p_union);
-    int32_t b_ind = tf_vk_l0_alloc(vk, 6u * 512u, &p_ind);
+    int32_t b_ind = tf_vk_l0_alloc(vk, 6u * 640u, &p_ind);
 
     size_t a_elems = (size_t)R * D_DIM, b_elems = (size_t)VW_DIM * R;
     int32_t bx = tf_vk_l0_alloc(vk, 2u * D_DIM * 2, &p_x);
@@ -1090,7 +1091,7 @@ static int test_fused_m2_kernels_bitexact(void *vk, int bf16_mode) {
         void *p_gin0 = NULL, *p_gin1 = NULL, *p_fr = NULL, *p_st0 = NULL, *p_st1 = NULL;
         void *p_al = NULL, *p_dt = NULL, *p_nm = NULL, *p_o0 = NULL, *p_o1 = NULL;
         void *p_un0 = NULL, *p_un1 = NULL, *p_lw = NULL, *p_lh = NULL;
-        size_t st_elems = 2u * VH_DIM * 128u * 128u;
+        size_t st_elems = (size_t)VH_DIM * 128u * 128u;
         size_t b_elems = (size_t)R * VW_DIM;
         int32_t bgin0 = tf_vk_l0_alloc(vk, N_TOK * PW_STRIDE * 2, &p_gin0);
         int32_t bgin1 = tf_vk_l0_alloc(vk, N_TOK * PW_STRIDE * 2, &p_gin1);
@@ -1168,7 +1169,7 @@ static int test_chain_indirect_fused_slots(void *vk) {
     int32_t b_picks = tf_vk_l0_alloc(vk, 256, &p_picks);
     int32_t b_k2s = tf_vk_l0_alloc(vk, 40u * 256u * 4, &p_k2s);
     int32_t b_union = tf_vk_l0_alloc(vk, 6u * 256u, &p_union);
-    int32_t b_ind = tf_vk_l0_alloc(vk, 6u * 512u, &p_ind);
+    int32_t b_ind = tf_vk_l0_alloc(vk, 6u * 640u, &p_ind);
 
     size_t ag_off = 0, bg_off = (size_t)R * K;
     size_t au_off = bg_off + (size_t)N * R, bu_off = au_off + (size_t)R * K;
@@ -1279,7 +1280,7 @@ int main(void) {
     pipes[VK_PIPE_Q4_GEMV_M2]            = (TfVkSpv){ w_q4m2,  sz_q4m2,  5, 24 };
     pipes[VK_PIPE_HC_WB_NORM_M2]         = (TfVkSpv){ w_wbn,   sz_wbn,   5, 28 };
     pipes[VK_PIPE_SHARED_GUA_Q4_MB]      = (TfVkSpv){ w_sgmb,  sz_sgmb,  8, 12 };
-    pipes[VK_PIPE_TS_CHAIN_PLAN_M2]      = (TfVkSpv){ w_cp,    sz_cp,    4, 80 };
+    pipes[VK_PIPE_TS_CHAIN_PLAN_M2]      = (TfVkSpv){ w_cp,    sz_cp,    4, 92 };
     pipes[VK_PIPE_LORA_A]                = (TfVkSpv){ w_la,    sz_la,    3, 32 };
     pipes[VK_PIPE_LORA_B_ADD]            = (TfVkSpv){ w_lb,    sz_lb,    3, 32 };
     pipes[VK_PIPE_SHARED_GUA_Q4_LORA]    = (TfVkSpv){ w_sgq4,  sz_sgq4,  10, 32 };

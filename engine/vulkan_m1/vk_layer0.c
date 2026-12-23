@@ -93,7 +93,9 @@ static int l0_pipe_is_lazy(uint32_t pipe_id) {
            (pipe_id >= VK_PIPE_QSA_PACK_Q_F16 && pipe_id <= VK_PIPE_QSA_ATTN_COOP_F16) ||
            (pipe_id >= VK_PIPE_LORA_A && pipe_id <= VK_PIPE_SHARED_GUA_LORA) ||
            pipe_id == VK_PIPE_GDN_RECUR_M2_DYN ||
-           (pipe_id >= VK_PIPE_LORA_A_PAIR && pipe_id <= VK_PIPE_GDN_RECUR_M2_LORA);
+           (pipe_id >= VK_PIPE_LORA_A_PAIR && pipe_id <= VK_PIPE_GDN_RECUR_M2_LORA) ||
+           (pipe_id >= VK_PIPE_P953_GEMV && pipe_id <= VK_PIPE_SHARED_GUA_P953_LORA) ||
+           (pipe_id >= VK_PIPE_TS_GATE_UP_M2_BC && pipe_id <= VK_PIPE_TS_DOWN_MB_SC_BC);
 }
 
 static void *l0_pipe_worker(void *arg) {
@@ -112,7 +114,7 @@ static void *l0_pipe_worker(void *arg) {
 
 #define MAX_BUFS 4096
 #define MAX_SETS 8192
-#define MAX_PIPES 128
+#define MAX_PIPES 160
 #define MAX_SLABS 64
 #ifndef SLAB_BYTES
 #define SLAB_BYTES (256ull * 1024ull * 1024ull)
@@ -809,7 +811,7 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
     c->pipe_count = pipe_count;
     VkResult pipe_prep_err = VK_SUCCESS;
     for (uint32_t i = 0; i < pipe_count; ++i) {
-        if (ephemeral && (!pipes[i].words || pipes[i].byte_len == 0)) continue;
+        if (!pipes[i].words || pipes[i].byte_len == 0) continue;
         const uint32_t dyn_mask = l0_pipe_dyn_mask(i);
         VkDescriptorSetLayoutBinding b[16];
         for (uint32_t j = 0; j < pipes[i].binding_count; ++j) {
@@ -1137,7 +1139,7 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
 int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,
                                  const uint64_t *offsets, const uint64_t *ranges, uint32_t count) {
     VkCtx *c = (VkCtx *)opaque;
-    if (!c || pipe_id >= c->pipe_count || c->set_count >= MAX_SETS || count != c->pipes[pipe_id].bindings) return -1;
+    if (!c || pipe_id >= c->pipe_count || c->pipes[pipe_id].dsl == VK_NULL_HANDLE || c->set_count >= MAX_SETS || count != c->pipes[pipe_id].bindings) return -1;
     VkDescriptorSetAllocateInfo dsai = {
         .sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
         .descriptorPool = c->desc_pool,

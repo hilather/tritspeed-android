@@ -1,0 +1,165 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Batched multi-token (4 tokens/WG) Dense P953 (5-bit packed, g=256 fp16 scale) GEMM.
+// 2 half-waves x 32 lanes x 2 rows/half-wave = 4 rows/WG, decoding each 5b weight ONCE across 4 tokens.
+// Matches q4_gemv_sn_mb push constants and dispatch grid: ((N + 3) / 4, (n_tok + 3) / 4, 1).
+// Requires K % 256 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf  { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WABuf { uvec4 W_A[]; };
+layout(set = 0, binding = 2) readonly buffer WBBuf { uint W_B[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+    uint n_tok;
+    uint tok_off;
+} pc;
+
+void accum_chunk_m4(uvec4 wa, uint wb, float sc,
+                    uint xi, uint xb0, uint xb1, uint xb2, uint xb3,
+                    inout vec4 acc) {
+    vec4 s = vec4(0.0);
+    // Words 0..1 (weights 0..11)
+    {
+        vec4 p0 = X4[xb0 + xi + 0u], p1 = X4[xb0 + xi + 1u], p2 = X4[xb0 + xi + 2u];
+        vec4 q0 = X4[xb1 + xi + 0u], q1 = X4[xb1 + xi + 1u], q2 = X4[xb1 + xi + 2u];
+        vec4 r0 = X4[xb2 + xi + 0u], r1 = X4[xb2 + xi + 1u], r2 = X4[xb2 + xi + 2u];
+        vec4 u0 = X4[xb3 + xi + 0u], u1 = X4[xb3 + xi + 1u], u2 = X4[xb3 + xi + 2u];
+        dot6_5b_m4(wa.x,
+                   p0.x, p0.y, p0.z, p0.w, p1.x, p1.y,
+                   q0.x, q0.y, q0.z, q0.w, q1.x, q1.y,
+                   r0.x, r0.y, r0.z, r0.w, r1.x, r1.y,
+                   u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, s);
+        dot6_5b_m4(wa.y,
+                   p1.z, p1.w, p2.x, p2.y, p2.z, p2.w,
+                   q1.z, q1.w, q2.x, q2.y, q2.z, q2.w,
+                   r1.z, r1.w, r2.x, r2.y, r2.z, r2.w,
+                   u1.z, u1.w, u2.x, u2.y, u2.z, u2.w, s);
+    }
+    // Words 2..3 (weights 12..23)
+    {
+        vec4 p0 = X4[xb0 + xi + 3u], p1 = X4[xb0 + xi + 4u], p2 = X4[xb0 + xi + 5u];
+        vec4 q0 = X4[xb1 + xi + 3u], q1 = X4[xb1 + xi + 4u], q2 = X4[xb1 + xi + 5u];
+        vec4 r0 = X4[xb2 + xi + 3u], r1 = X4[xb2 + xi + 4u], r2 = X4[xb2 + xi + 5u];
+        vec4 u0 = X4[xb3 + xi + 3u], u1 = X4[xb3 + xi + 4u], u2 = X4[xb3 + xi + 5u];
+        dot6_5b_m4(wa.z,
+                   p0.x, p0.y, p0.z, p0.w, p1.x, p1.y,
+                   q0.x, q0.y, q0.z, q0.w, q1.x, q1.y,
+                   r0.x, r0.y, r0.z, r0.w, r1.x, r1.y,
+                   u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, s);
+        dot6_5b_m4(wa.w,
+                   p1.z, p1.w, p2.x, p2.y, p2.z, p2.w,
+                   q1.z, q1.w, q2.x, q2.y, q2.z, q2.w,
+                   r1.z, r1.w, r2.x, r2.y, r2.z, r2.w,
+                   u1.z, u1.w, u2.x, u2.y, u2.z, u2.w, s);
+    }
+    // Word 4 + hi10 (weights 24..31)
+    {
+        vec4 p0 = X4[xb0 + xi + 6u], p1 = X4[xb0 + xi + 7u];
+        vec4 q0 = X4[xb1 + xi + 6u], q1 = X4[xb1 + xi + 7u];
+        vec4 r0 = X4[xb2 + xi + 6u], r1 = X4[xb2 + xi + 7u];
+        vec4 u0 = X4[xb3 + xi + 6u], u1 = X4[xb3 + xi + 7u];
+        dot6_5b_m4(wb,
+                   p0.x, p0.y, p0.z, p0.w, p1.x, p1.y,
+                   q0.x, q0.y, q0.z, q0.w, q1.x, q1.y,
+                   r0.x, r0.y, r0.z, r0.w, r1.x, r1.y,
+                   u0.x, u0.y, u0.z, u0.w, u1.x, u1.y, s);
+        uint hi10 = p953_hi10(wa, wb);
+        float f30 = p953_dec5(hi10, 0);
+        float f31 = p953_dec5(hi10, 5);
+        s = fma(vec4(f30), vec4(p1.z, q1.z, r1.z, u1.z), s);
+        s = fma(vec4(f31), vec4(p1.w, q1.w, r1.w, u1.w), s);
+    }
+    acc = fma(s, vec4(sc), acc);
+}
+
+void main() {
+    uint hw   = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint c0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+    uint loc0 = gl_WorkGroupID.y * 4u;
+    if (c0 >= pc.n || loc0 >= pc.n_tok) return;
+
+    bool has1 = (c0 + 1u < pc.n);
+    uint c1 = has1 ? (c0 + 1u) : c0;
+    uint cnt = min(4u, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
+
+    uint K4 = pc.k >> 2u;
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint row_u4  = row_bytes >> 4u;
+    uint row_u32 = row_bytes >> 2u;
+    uint wb_off  = pc.k >> 3u;
+    uint sc_off  = wb_off + (pc.k >> 5u);
+    uint K32 = pc.k >> 5u;
+    uint lgrp = lane >> 3u;
+    uint lgrp_w = lgrp >> 1u;
+    bool lgrp_hi = (lgrp & 1u) != 0u;
+
+    uint wa0 = c0 * row_u4,  wa1 = c1 * row_u4;
+    uint wb0 = c0 * row_u32 + wb_off, wb1 = c1 * row_u32 + wb_off;
+    uint sc0 = c0 * row_u32 + sc_off, sc1 = c1 * row_u32 + sc_off;
+
+    uint xb0 = tok0 * K4;
+    uint xb1 = (tok0 + min(1u, cnt - 1u)) * K4;
+    uint xb2 = (tok0 + min(2u, cnt - 1u)) * K4;
+    uint xb3 = (tok0 + min(3u, cnt - 1u)) * K4;
+
+    vec4 acc0 = vec4(0.0);
+    vec4 acc1 = vec4(0.0);
+
+    for (uint base = 0u; base < K32; base += 32u) {
+        uint wi = base + lane;
+        if (wi < K32) {
+            uint xi = wi << 3u;
+            uint sci = (base >> 4u) + lgrp_w;
+            uvec4 w0a = W_A[wa0 + wi];
+            uvec4 w1a = W_A[wa1 + wi];
+            uint  w0b = W_B[wb0 + wi];
+            uint  w1b = W_B[wb1 + wi];
+            vec2 s0p = unpackHalf2x16(W_B[sc0 + sci]);
+            vec2 s1p = unpackHalf2x16(W_B[sc1 + sci]);
+            float d0 = lgrp_hi ? s0p.y : s0p.x;
+            float d1 = lgrp_hi ? s1p.y : s1p.x;
+            accum_chunk_m4(w0a, w0b, d0, xi, xb0, xb1, xb2, xb3, acc0);
+            accum_chunk_m4(w1a, w1b, d1, xi, xb0, xb1, xb2, xb3, acc1);
+        }
+    }
+
+    float f_streams = float(pc.streams);
+    float r0[4] = float[4](
+        xor_reduce32(acc0.x),
+        cnt >= 2u ? xor_reduce32(acc0.y) : 0.0,
+        cnt >= 3u ? xor_reduce32(acc0.z) : 0.0,
+        cnt >= 4u ? xor_reduce32(acc0.w) : 0.0
+    );
+    float r1[4] = float[4](
+        has1 ? xor_reduce32(acc1.x) : 0.0,
+        (has1 && cnt >= 2u) ? xor_reduce32(acc1.y) : 0.0,
+        (has1 && cnt >= 3u) ? xor_reduce32(acc1.z) : 0.0,
+        (has1 && cnt >= 4u) ? xor_reduce32(acc1.w) : 0.0
+    );
+
+    if (lane == 0u) {
+        for (uint t = 0u; t < cnt; ++t) {
+            uint yb = (tok0 + t) * pc.y_stride + pc.out_offset;
+            uint16_t va = to_bf16(r0[t]);
+            if (pc.act_mode == 1u) va = to_bf16(tf_silu(cut(bf(va) / f_streams)));
+            Y[yb + c0] = va;
+            if (has1) {
+                uint16_t vb = to_bf16(r1[t]);
+                if (pc.act_mode == 1u) vb = to_bf16(tf_silu(cut(bf(vb) / f_streams)));
+                Y[yb + c1] = vb;
+            }
+        }
+    }
+}

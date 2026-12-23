@@ -341,7 +341,7 @@ const GdnHarness = struct {
         const ch: u32 = keys * 256 + values * 128;
         const out_stride: u32 = values * 128;
         const bank_elems: usize = @as(usize, values) * 128 * 128;
-        const state_n: usize = 2 * bank_elems;
+        const state_n: usize = bank_elems;
 
         var bx_mb: i32 = -1;
         var bx_m2: i32 = -1;
@@ -466,7 +466,6 @@ const GdnHarness = struct {
         const t0 = nowNs();
         for (0..n_units) |u_sz| {
             const u: u32 = @intCast(u_sz);
-            const cb: u32 = tc.bank0 ^ (u & 1);
             const tok0: usize = tc.tok_off + 2 * u;
             @memcpy(self.x_m2, self.x_mb[tok0 * self.x_stride ..][0 .. 2 * @as(usize, self.x_stride)]);
             @memcpy(self.fr_m2, self.fr_mb[tok0 * self.ch ..][0 .. 2 * @as(usize, self.ch)]);
@@ -476,7 +475,7 @@ const GdnHarness = struct {
                 .gate_sig = tc.gate_sig,
                 .norm_mid = tc.norm_mid,
                 .eps = tc.eps,
-                .cur_bank = cb,
+                .cur_bank = 1,
                 .x_stride = tc.x_stride,
                 .has_pending = 0,
             };
@@ -490,7 +489,6 @@ const GdnHarness = struct {
 
     fn runCandidate(self: *GdnHarness, tc: GdnCase, use_dyn: bool, ref_out: []const u16) ?CaseResult {
         const n_units: u32 = tc.n_tok >> 1;
-        const alt_bank: usize = tc.bank0 ^ (n_units & 1);
         const t0 = nowNs();
         if (c.tf_vk_l0_begin(self.vk) != 0) return null;
         if (!use_dyn) {
@@ -524,7 +522,7 @@ const GdnHarness = struct {
                     .gate_sig = tc.gate_sig,
                     .norm_mid = tc.norm_mid,
                     .eps = tc.eps,
-                    .cur_bank = tc.bank0 ^ (u & 1),
+                    .cur_bank = 1,
                     .x_stride = tc.x_stride,
                     .has_pending = 0,
                 };
@@ -546,8 +544,8 @@ const GdnHarness = struct {
         const cand_out = self.out_mb[@as(usize, tc.tok_off) * self.out_stride ..][0 .. @as(usize, tc.n_tok) * self.out_stride];
         const out_diff = compareBf16(cand_out, ref_out);
         const state_diff = compareF32(
-            self.st_mb[alt_bank * self.bank_elems ..][0..self.bank_elems],
-            self.st_m2[alt_bank * self.bank_elems ..][0..self.bank_elems],
+            self.st_mb[0..self.bank_elems],
+            self.st_m2[0..self.bank_elems],
         );
         return .{
             .ok = (!oob) and out_diff.bit_diffs == 0 and state_diff.bit_diffs == 0,
@@ -739,7 +737,7 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
     const ch: u32 = ctx.keys * 256 + ctx.values * 128;
     const out_stride: u32 = ctx.values * 128;
     const bank_elems: usize = @as(usize, ctx.values) * 128 * 128;
-    const state_n: usize = 2 * bank_elems;
+    const state_n: usize = bank_elems;
 
     // Cleanly restore STATE and UNDO to zero before returning to engine startup.
     defer {
@@ -795,7 +793,6 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
     for (probe_cases) |tc| {
         const tot_tok: usize = @as(usize, tc.tok_off) + tc.n_tok;
         const n_units: u32 = tc.n_tok >> 1;
-        const alt_bank: usize = tc.bank0 ^ (n_units & 1);
         rng.fillBf16(ctx.x_mb[0 .. tot_tok * ctx.x_stride], -2.5, 2.5);
         var t: u32 = tc.tok_off;
         while (t < tc.tok_off + tc.n_tok) : (t += 7) {
@@ -823,7 +820,7 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
                 .gate_sig = tc.gate_sig,
                 .norm_mid = tc.norm_mid,
                 .eps = tc.eps,
-                .cur_bank = tc.bank0 ^ (u & 1),
+                .cur_bank = 1,
                 .x_stride = tc.x_stride,
                 .has_pending = 0,
             };
@@ -853,7 +850,7 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
         if (c.tf_vk_l0_submit_wait(ctx.vk) != 0) return .m2_copy;
 
         const out_d = compareBf16(ctx.out_mb[@as(usize, tc.tok_off) * out_stride ..][0 .. @as(usize, tc.n_tok) * out_stride], ref_slice);
-        const st_d = compareF32(ctx.state[alt_bank * bank_elems ..][0..bank_elems], ref_st[alt_bank * bank_elems ..][0..bank_elems]);
+        const st_d = compareF32(ctx.state[0..bank_elems], ref_st[0..bank_elems]);
         mb_out_diffs += out_d.bit_diffs;
         mb_state_diffs += st_d.bit_diffs;
         if (out_d.bit_diffs != 0 or st_d.bit_diffs != 0) mb_ok = false;
@@ -883,7 +880,6 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
             for (probe_cases) |tc| {
                 const tot_tok: usize = @as(usize, tc.tok_off) + tc.n_tok;
                 const n_units: u32 = tc.n_tok >> 1;
-                const alt_bank: usize = tc.bank0 ^ (n_units & 1);
                 rng2.fillBf16(ctx.x_mb[0 .. tot_tok * ctx.x_stride], -2.5, 2.5);
                 rng2.fillF32(ctx.fr_mb[0 .. tot_tok * ch], -0.25, 0.25);
                 if (tc.zero_init_state) @memset(init_st, 0.0) else rng2.fillF32(init_st, -0.25, 0.25);
@@ -898,7 +894,7 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
                     @memcpy(ctx.fr_m2[0 .. 2 * @as(usize, ch)], ctx.fr_mb[tok0 * ch ..][0 .. 2 * @as(usize, ch)]);
                     const pc_m2: PcGdnRecurM2 = .{
                         .keys = tc.keys, .values = tc.values, .gate_sig = tc.gate_sig, .norm_mid = tc.norm_mid,
-                        .eps = tc.eps, .cur_bank = tc.bank0 ^ (u & 1), .x_stride = tc.x_stride, .has_pending = 0,
+                        .eps = tc.eps, .cur_bank = 1, .x_stride = tc.x_stride, .has_pending = 0,
                     };
                     if (c.tf_vk_l0_begin(ctx.vk) != 0) { dyn_ok = false; break; }
                     c.tf_vk_l0_dispatch(ctx.vk, VK_PIPE_GDN_RECUR_M2, ctx.s_rm2, &pc_m2, @sizeOf(PcGdnRecurM2), tc.values, 1, 1);
@@ -922,13 +918,13 @@ pub fn probeGdnRecurLive(a: std.mem.Allocator, ctx: LiveProbeCtx) GdnRecurMode {
                     };
                     const pc_m2: PcGdnRecurM2 = .{
                         .keys = tc.keys, .values = tc.values, .gate_sig = tc.gate_sig, .norm_mid = tc.norm_mid,
-                        .eps = tc.eps, .cur_bank = tc.bank0 ^ (u & 1), .x_stride = tc.x_stride, .has_pending = 0,
+                        .eps = tc.eps, .cur_bank = 1, .x_stride = tc.x_stride, .has_pending = 0,
                     };
                     c.tf_vk_l0_dispatch_dyn(ctx.vk, VK_PIPE_GDN_RECUR_M2_DYN, s_dyn, &dyn_offs, 3, &pc_m2, @sizeOf(PcGdnRecurM2), tc.values, 1, 1);
                 }
                 if (c.tf_vk_l0_submit_wait(ctx.vk) != 0) { dyn_ok = false; break; }
                 const out_d = compareBf16(ctx.out_mb[@as(usize, tc.tok_off) * out_stride ..][0 .. @as(usize, tc.n_tok) * out_stride], ref_slice);
-                const st_d = compareF32(ctx.state[alt_bank * bank_elems ..][0..bank_elems], ref_st[alt_bank * bank_elems ..][0..bank_elems]);
+                const st_d = compareF32(ctx.state[0..bank_elems], ref_st[0..bank_elems]);
                 if (out_d.bit_diffs != 0 or st_d.bit_diffs != 0) { dyn_ok = false; break; }
             }
         }

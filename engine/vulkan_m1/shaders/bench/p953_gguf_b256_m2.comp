@@ -1,0 +1,137 @@
+#version 450
+#include "../common.glsl"
+
+// Base-3 gguf_block256 P953 GEMV (M=2): 158 B / 256 w = 4.9375 bpp.
+// 2 half-waves x 32 lanes x 4 rows/half-wave = 8 rows/WG. Dispatch: ((N + 7) / 8, 1, 1).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+} pc;
+
+struct LaneMap { uint word0; uint word1; uint emask; uint mpk; bool is_tail; };
+
+LaneMap lane_map256(uint L) {
+    LaneMap m;
+    const uint pow3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    if (L < 20u) {
+        uint w = L & 3u;
+        uint n0 = L >> 2u;
+        m.word0 = w;
+        m.word1 = 6u + w;
+        m.emask = 0x00FF00FFu;
+        m.mpk = pow3[n0];
+        m.is_tail = false;
+    } else if (L < 30u) {
+        uint j = L - 20u;
+        uint w = 4u + (j & 1u);
+        uint n0 = j >> 1u;
+        m.word0 = w;
+        m.word1 = 6u + w;
+        m.emask = 0x00FF00FFu;
+        m.mpk = pow3[n0];
+        m.is_tail = false;
+    } else {
+        uint j = L - 30u;
+        uint n0 = 2u * j;
+        m.word0 = 12u;
+        m.word1 = 12u;
+        m.emask = 0x000000FFu;
+        m.mpk = pow3[n0] | (pow3[n0 + 1u] << 16u);
+        m.is_tail = true;
+    }
+    return m;
+}
+
+void lane_trits_eo(uint wv, LaneMap m, out uint e, out uint o) {
+    uint pe = ((wv & m.emask) * m.mpk) & 0x00FF00FFu;
+    uint po = (((wv >> 8u) & m.emask) * m.mpk) & 0x00FF00FFu;
+    e = ((pe + (pe << 1u)) >> 8u) & 0x00030003u;
+    o = ((po + (po << 1u)) >> 8u) & 0x00030003u;
+}
+
+vec4 decode4_p953(uint w0, uint w1, uint w2, LaneMap m) {
+    uint e0, o0, e1, o1, e2, o2;
+    lane_trits_eo(w0, m, e0, o0);
+    lane_trits_eo(w1, m, e1, o1);
+    lane_trits_eo(w2, m, e2, o2);
+    uint ec = ((e0 << 3u) + e0) + ((e1 << 2u) + e1) + ((e2 << 1u) + e2);
+    uint oc = ((o0 << 3u) + o0) + ((o1 << 2u) + o1) + ((o2 << 1u) + o2);
+    return vec4(float(int(ec & 0x3Fu) - 17),
+                float(int(oc & 0x3Fu) - 17),
+                float(int(ec >> 16u) - 17),
+                float(int(oc >> 16u) - 17));
+}
+
+void row_blk_dot_m2(uint bo, uint sc_u32, bool sc_hi, LaneMap m,
+                    vec4 xa0, vec4 xb0, vec4 xa1, vec4 xb1,
+                    inout float t, inout float u) {
+    uint w0a = W[bo + m.word0];
+    uint w1a = W[bo + 13u + m.word0];
+    uint w2a = W[bo + 26u + m.word0];
+    uint w0b = m.is_tail ? (w0a >> 16u) : W[bo + m.word1];
+    uint w1b = m.is_tail ? (w1a >> 16u) : W[bo + 13u + m.word1];
+    uint w2b = m.is_tail ? (w2a >> 16u) : W[bo + 26u + m.word1];
+    vec4 va = decode4_p953(w0a, w1a, w2a, m);
+    vec4 vb = decode4_p953(w0b, w1b, w2b, m);
+    vec2 sp = unpackHalf2x16(W[sc_u32]);
+    float d = sc_hi ? sp.y : sp.x;
+    t = fma(dot(va, xa0) + dot(vb, xb0), d, t);
+    u = fma(dot(va, xa1) + dot(vb, xb1), d, u);
+}
+
+void main() {
+    uint hw = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint col0 = (gl_WorkGroupID.x * 2u + hw) * 4u;
+    if (col0 >= pc.n) return;
+
+    LaneMap m = lane_map256(lane);
+    uint K4 = pc.k >> 2u;
+    uint nb = pc.k >> 8u;
+    uint row_bytes = ((nb * 158u) + 15u) & ~15u;
+    uint row_u32 = row_bytes >> 2u;
+    uint sc_off = nb * 39u;
+
+    uint r0 = col0 * row_u32;
+    uint r1 = min(col0 + 1u, pc.n - 1u) * row_u32;
+    uint r2 = min(col0 + 2u, pc.n - 1u) * row_u32;
+    uint r3 = min(col0 + 3u, pc.n - 1u) * row_u32;
+
+    float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+    float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
+    for (uint blk = 0u; blk < nb; ++blk) {
+        uint x0 = (blk << 6u) + lane;
+        vec4 xa0 = X4[x0],      xb0 = X4[x0 + 32u];
+        vec4 xa1 = X4[K4 + x0], xb1 = X4[K4 + x0 + 32u];
+        uint bo = blk * 39u;
+        uint sci = sc_off + (blk >> 1u);
+        bool schi = (blk & 1u) != 0u;
+        row_blk_dot_m2(r0 + bo, r0 + sci, schi, m, xa0, xb0, xa1, xb1, t0, u0);
+        row_blk_dot_m2(r1 + bo, r1 + sci, schi, m, xa0, xb0, xa1, xb1, t1, u1);
+        row_blk_dot_m2(r2 + bo, r2 + sci, schi, m, xa0, xb0, xa1, xb1, t2, u2);
+        row_blk_dot_m2(r3 + bo, r3 + sci, schi, m, xa0, xb0, xa1, xb1, t3, u3);
+    }
+
+    t0 = xor_reduce32(t0); t1 = xor_reduce32(t1); t2 = xor_reduce32(t2); t3 = xor_reduce32(t3);
+    u0 = xor_reduce32(u0); u1 = xor_reduce32(u1); u2 = xor_reduce32(u2); u3 = xor_reduce32(u3);
+    if (lane == 0u) {
+        float v0[4] = float[4](t0, t1, t2, t3);
+        float v1[4] = float[4](u0, u1, u2, u3);
+        for (uint j = 0u; j < 4u; ++j) {
+            if (col0 + j < pc.n) {
+                Y[pc.out_offset + col0 + j] = to_bf16(v0[j]);
+                Y[pc.y_stride + pc.out_offset + col0 + j] = to_bf16(v1[j]);
+            }
+        }
+    }
+}

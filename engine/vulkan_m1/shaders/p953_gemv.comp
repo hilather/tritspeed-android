@@ -1,0 +1,121 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Batch-1 (M=1) Dense P953 (5-bit packed, g=256 fp16 scale) GEMV — Adreno 840 winner (5b_u4_4r_alu).
+// 2 half-waves x 32 lanes x 2 rows/half-wave = 4 rows/WG, 32 weights/lane (uvec4 W_A + uint W_B).
+// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group. Requires K % 256 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf  { vec4 X4[]; };    // [K/4] rotated F32
+layout(set = 0, binding = 1) readonly buffer WABuf { uvec4 W_A[]; };  // aliased to W (16B/elem)
+layout(set = 0, binding = 2) readonly buffer WBBuf { uint W_B[]; };   // aliased to W (4B/elem)
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;   // 0 = none, 1 = hc_down_silu
+    uint streams;
+} pc;
+
+void main() {
+    uint hw   = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint col0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+    if (col0 >= pc.n) return;
+
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint row_u4  = row_bytes >> 4u;
+    uint row_u32 = row_bytes >> 2u;
+    uint wb_off  = pc.k >> 3u;               // (K/2) / 4
+    uint sc_off  = wb_off + (pc.k >> 5u);    // + (K/8) / 4
+    uint G10 = pc.k >> 10u;                  // full 1024-weight blocks
+    uint lgrp = lane >> 3u;                  // 0..3 (8 lanes per 256-weight scale group)
+    uint lgrp_w = lgrp >> 1u;
+    bool lgrp_hi = (lgrp & 1u) != 0u;
+
+    uint c0 = col0;
+    uint c1 = min(col0 + 1u, pc.n - 1u);
+    uint wa0 = c0 * row_u4,  wa1 = c1 * row_u4;
+    uint wb0 = c0 * row_u32 + wb_off, wb1 = c1 * row_u32 + wb_off;
+    uint sc0 = c0 * row_u32 + sc_off, sc1 = c1 * row_u32 + sc_off;
+
+    float t0 = 0.0, t1 = 0.0;
+
+    for (uint g10 = 0u; g10 < G10; ++g10) {
+        uint wi = (g10 << 5u) + lane;
+        uint xi = wi << 3u;
+        uint sci = (g10 << 1u) + lgrp_w;
+
+        uvec4 w0a = W_A[wa0 + wi];
+        uvec4 w1a = W_A[wa1 + wi];
+        uint  w0b = W_B[wb0 + wi];
+        uint  w1b = W_B[wb1 + wi];
+        vec2 s0p = unpackHalf2x16(W_B[sc0 + sci]);
+        vec2 s1p = unpackHalf2x16(W_B[sc1 + sci]);
+        float d0 = lgrp_hi ? s0p.y : s0p.x;
+        float d1 = lgrp_hi ? s1p.y : s1p.x;
+
+        vec4 x0 = X4[xi + 0u], x1 = X4[xi + 1u], x2 = X4[xi + 2u];
+        float a0 = dot12_5b(w0a.x, w0a.y, x0, x1, x2);
+        float a1 = dot12_5b(w1a.x, w1a.y, x0, x1, x2);
+
+        vec4 x3 = X4[xi + 3u], x4 = X4[xi + 4u], x5 = X4[xi + 5u];
+        a0 += dot12_5b(w0a.z, w0a.w, x3, x4, x5);
+        a1 += dot12_5b(w1a.z, w1a.w, x3, x4, x5);
+
+        vec4 x6 = X4[xi + 6u], x7 = X4[xi + 7u];
+        a0 += dot8_tail_5b(w0b, p953_hi10(w0a, w0b), x6, x7);
+        a1 += dot8_tail_5b(w1b, p953_hi10(w1a, w1b), x6, x7);
+
+        t0 = fma(a0, d0, t0);
+        t1 = fma(a1, d1, t1);
+    }
+
+    uint tail = (pc.k & 1023u) >> 5u;
+    if (tail != 0u && lane < tail) {
+        uint wi = (G10 << 5u) + lane;
+        uint xi = wi << 3u;
+        uint sci = (G10 << 1u) + lgrp_w;
+
+        uvec4 w0a = W_A[wa0 + wi];
+        uvec4 w1a = W_A[wa1 + wi];
+        uint  w0b = W_B[wb0 + wi];
+        uint  w1b = W_B[wb1 + wi];
+        vec2 s0p = unpackHalf2x16(W_B[sc0 + sci]);
+        vec2 s1p = unpackHalf2x16(W_B[sc1 + sci]);
+        float d0 = lgrp_hi ? s0p.y : s0p.x;
+        float d1 = lgrp_hi ? s1p.y : s1p.x;
+
+        vec4 x0 = X4[xi + 0u], x1 = X4[xi + 1u], x2 = X4[xi + 2u];
+        float a0 = dot12_5b(w0a.x, w0a.y, x0, x1, x2);
+        float a1 = dot12_5b(w1a.x, w1a.y, x0, x1, x2);
+
+        vec4 x3 = X4[xi + 3u], x4 = X4[xi + 4u], x5 = X4[xi + 5u];
+        a0 += dot12_5b(w0a.z, w0a.w, x3, x4, x5);
+        a1 += dot12_5b(w1a.z, w1a.w, x3, x4, x5);
+
+        vec4 x6 = X4[xi + 6u], x7 = X4[xi + 7u];
+        a0 += dot8_tail_5b(w0b, p953_hi10(w0a, w0b), x6, x7);
+        a1 += dot8_tail_5b(w1b, p953_hi10(w1a, w1b), x6, x7);
+
+        t0 = fma(a0, d0, t0);
+        t1 = fma(a1, d1, t1);
+    }
+
+    t0 = xor_reduce32(t0);
+    t1 = xor_reduce32(t1);
+
+    if (lane == 0u) {
+        uint16_t r0 = to_bf16(t0);
+        if (pc.act_mode == 1u) r0 = to_bf16(tf_silu(cut(bf(r0) / float(pc.streams))));
+        Y[pc.out_offset + col0] = r0;
+        if (col0 + 1u < pc.n) {
+            uint16_t r1 = to_bf16(t1);
+            if (pc.act_mode == 1u) r1 = to_bf16(tf_silu(cut(bf(r1) / float(pc.streams))));
+            Y[pc.out_offset + col0 + 1u] = r1;
+        }
+    }
+}

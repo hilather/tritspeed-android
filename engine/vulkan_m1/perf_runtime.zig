@@ -348,6 +348,103 @@ pub fn decodeTsSinfo(info: u32) TsSinfoDecoded {
     return .{ .words = words, .buf_id = buf_id, .planes = planes };
 }
 
+pub const TsVarPoolPlan = struct {
+    locs: []TsSlotLoc,
+    key_to_fixed_slot: []i32,
+    w0_bytes: usize,
+    w1_bytes: usize,
+    w3_bytes: usize,
+    total_one_bytes: usize,
+    n_one: u32,
+
+    pub fn deinit(self: *TsVarPoolPlan, a: std.mem.Allocator) void {
+        a.free(self.locs);
+        a.free(self.key_to_fixed_slot);
+    }
+};
+
+/// Plans a packed, variable-length full-residency pool for one-plane BITCOS experts across W0/W1/W3
+/// (buf_ids 0, 1, 3) when all 1-plane records + `aux_bytes` (2-plane W2 pool + per-slot metadata)
+/// fit inside `total_budget_bytes` and each SSBO stays <= `max_ssbo_bytes` (<= 2040 MiB so 29-bit
+/// word offsets in `ts_sinfo` never overflow).
+///
+/// `one_plane_rec_aligned[k]` is the 4096-byte aligned record length for 1-plane expert `k`, or `0`
+/// for absent / 2-plane experts. Returns `null` if the records do not fit (caller falls back to
+/// fixed-stride LRU eviction).
+pub fn planVariableOnePlanePool(
+    a: std.mem.Allocator,
+    total_budget_bytes: usize,
+    max_ssbo_bytes: usize,
+    aux_bytes: usize,
+    one_plane_rec_aligned: []const u32,
+) !?TsVarPoolPlan {
+    var total_one: usize = 0;
+    var n_one: usize = 0;
+    for (one_plane_rec_aligned) |sz| {
+        if (sz == 0) continue;
+        if ((sz & 4095) != 0) return null;
+        total_one += sz;
+        n_one += 1;
+    }
+    if (n_one == 0) return null;
+    if (aux_bytes >= total_budget_bytes) return null;
+    if (total_one > total_budget_bytes - aux_bytes) return null;
+    const cap_ssbo: usize = @min(max_ssbo_bytes, (@as(usize, 0x1fff_ffff) * 4) & ~@as(usize, 4095));
+    if (total_one > cap_ssbo * 3) return null;
+
+    // Balance across 3 SSBOs (W0=0, W1=1, W3=3) using greedy fill into the currently least-full SSBO,
+    // guaranteeing every offset is 4096-byte aligned and each SSBO stays tightly balanced <= cap_ssbo.
+    const locs = try a.alloc(TsSlotLoc, n_one);
+    errdefer a.free(locs);
+    const key_to_fixed_slot = try a.alloc(i32, one_plane_rec_aligned.len);
+    errdefer a.free(key_to_fixed_slot);
+    @memset(key_to_fixed_slot, -1);
+
+    const buf_ids = [3]u2{ 0, 1, 3 };
+    var curs = [3]usize{ 0, 0, 0 };
+    var sl: usize = 0;
+    for (one_plane_rec_aligned, 0..) |sz_u32, key| {
+        if (sz_u32 == 0) continue;
+        const sz: usize = sz_u32;
+        var pick: usize = 0;
+        if (curs[1] < curs[pick]) pick = 1;
+        if (curs[2] < curs[pick]) pick = 2;
+        if (curs[pick] + sz > cap_ssbo) {
+            a.free(locs);
+            a.free(key_to_fixed_slot);
+            return null;
+        }
+        const byte_off = curs[pick];
+        curs[pick] += sz;
+        locs[sl] = .{
+            .buf_id = buf_ids[pick],
+            .local_sl = sl,
+            .stride = sz,
+            .words = @intCast(byte_off / 4),
+        };
+        key_to_fixed_slot[key] = @intCast(sl);
+        sl += 1;
+    }
+    std.debug.assert(sl == n_one);
+    const w0_bytes = @max(@as(usize, 4096), curs[0]);
+    const w1_bytes = @max(@as(usize, 4096), curs[1]);
+    const w3_bytes = @max(@as(usize, 4096), curs[2]);
+    if (w0_bytes + w1_bytes + w3_bytes > total_budget_bytes - aux_bytes) {
+        a.free(locs);
+        a.free(key_to_fixed_slot);
+        return null;
+    }
+    return .{
+        .locs = locs,
+        .key_to_fixed_slot = key_to_fixed_slot,
+        .w0_bytes = w0_bytes,
+        .w1_bytes = w1_bytes,
+        .w3_bytes = w3_bytes,
+        .total_one_bytes = total_one,
+        .n_one = @intCast(n_one),
+    };
+}
+
 test "mostly-one-plane packs get slots for every expert when they fit" {
     try std.testing.expect(mostlyOnePlane(7450, 53));
     try std.testing.expect(!mostlyOnePlane(7503, 0));
@@ -633,6 +730,74 @@ test "ts_sinfo encodes all 4 SSBOs cleanly for both twinplane and mostly-one-pla
     try std.testing.expectEqual(TsSinfoDecoded{ .words = 0, .buf_id = 1, .planes = 2 }, decodeTsSinfo(encodeTsSinfo(tp_w1, true)));
     try std.testing.expectEqual(TsSinfoDecoded{ .words = 0, .buf_id = 3, .planes = 2 }, decodeTsSinfo(encodeTsSinfo(tp_w3, true)));
     try std.testing.expectEqual(TsSinfoDecoded{ .words = 0, .buf_id = 2, .planes = 1 }, decodeTsSinfo(encodeTsSinfo(tp_w2, false)));
+}
+
+test "variable-length BITCOS full-residency pool packs Sinkguard under 5000 MiB with zero overlap" {
+    const a = std.testing.allocator;
+    const total_keys: usize = 41 * 256;
+    const mb: usize = 1024 * 1024;
+    const max_ssbo: usize = 2040 * mb;
+
+    const sizes = try a.alloc(u32, total_keys);
+    defer a.free(sizes);
+    @memset(sizes, 0);
+
+    // Simulate 7,180 variable-length BITCOS 1p+45k experts (668..720 KB, avg ~694 KB aligned) + 97 2p sinks.
+    var prng = std.Random.DefaultPrng.init(0xB17C05);
+    const rnd = prng.random();
+    var placed: usize = 0;
+    for (0..total_keys) |k| {
+        if (placed < 7180 and (k % 10) < 7) {
+            const pages: u32 = 167 + rnd.uintLessThan(u32, 14); // 668 KB .. 720 KB
+            sizes[k] = pages * 4096;
+            placed += 1;
+        }
+    }
+    const aux_bytes: usize = 97 * 1376256 + (placed + 97) * (256 + 12 + 8);
+    var plan = (try planVariableOnePlanePool(a, 5000 * mb, max_ssbo, aux_bytes, sizes)).?;
+    defer plan.deinit(a);
+
+    try std.testing.expectEqual(@as(u32, @intCast(placed)), plan.n_one);
+    try std.testing.expect(plan.w0_bytes <= max_ssbo and plan.w1_bytes <= max_ssbo and plan.w3_bytes <= max_ssbo);
+    try std.testing.expect(plan.w0_bytes + plan.w1_bytes + plan.w3_bytes + aux_bytes <= 5000 * mb);
+
+    // Check every key's slot is valid, 4096-byte aligned, non-overlapping, and round-trips through sinfo.
+    var seen_bytes = [4]usize{ 0, 0, 0, 0 };
+    for (sizes, 0..) |sz, k| {
+        const sl = plan.key_to_fixed_slot[k];
+        if (sz == 0) {
+            try std.testing.expectEqual(@as(i32, -1), sl);
+        } else {
+            try std.testing.expect(sl >= 0);
+            const loc = plan.locs[@intCast(sl)];
+            try std.testing.expect(loc.buf_id == 0 or loc.buf_id == 1 or loc.buf_id == 3);
+            try std.testing.expectEqual(@as(usize, sz), loc.stride);
+            const byte_off: usize = @as(usize, loc.words) * 4;
+            try std.testing.expectEqual(@as(usize, 0), byte_off & 4095);
+            try std.testing.expectEqual(seen_bytes[loc.buf_id], byte_off);
+            seen_bytes[loc.buf_id] += sz;
+            const dec = decodeTsSinfo(encodeTsSinfo(loc, false));
+            try std.testing.expectEqual(loc.buf_id, dec.buf_id);
+            try std.testing.expectEqual(loc.words, dec.words);
+            try std.testing.expectEqual(@as(u8, 1), dec.planes);
+        }
+    }
+    try std.testing.expectEqual(plan.w0_bytes, seen_bytes[0]);
+    try std.testing.expectEqual(plan.w1_bytes, seen_bytes[1]);
+    try std.testing.expectEqual(plan.w3_bytes, seen_bytes[3]);
+
+    // Too-small budget must return null so caller falls back to LRU.
+    const small = try planVariableOnePlanePool(a, 2500 * mb, max_ssbo, aux_bytes, sizes);
+    try std.testing.expect(small == null);
+
+    // Tiny 1-expert pack must respect the 4096-byte minimum per empty SSBO in budget checks.
+    const tiny = [_]u32{ 65536, 0, 0, 0 };
+    try std.testing.expect((try planVariableOnePlanePool(a, 65536 + 4096, max_ssbo, 0, &tiny)) == null);
+    var tiny_ok = (try planVariableOnePlanePool(a, 65536 + 8192, max_ssbo, 0, &tiny)).?;
+    defer tiny_ok.deinit(a);
+    try std.testing.expectEqual(@as(usize, 65536), tiny_ok.w0_bytes);
+    try std.testing.expectEqual(@as(usize, 4096), tiny_ok.w1_bytes);
+    try std.testing.expectEqual(@as(usize, 4096), tiny_ok.w3_bytes);
 }
 
 /// Shared eviction victim selector used by both ExpertCache and host unit tests.

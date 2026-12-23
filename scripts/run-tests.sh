@@ -305,6 +305,18 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
             "$ZIG" cc -O2 -Wall -Wextra -Werror -DSLAB_BYTES='(128ull*1024ull*1024ull)' $vk_inc tests/lora_host_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/lora_host_test"
             env $vk_env "$out/lora_host_test"
         fi
+        if [ -f engine/vulkan_m1/shaders/spv/p953_decode_s8.spv ] && [ -f tests/p953_kernels_test.c ]; then
+            echo "zig test engine/vulkan_m1/ts_body.zig"
+            "$ZIG" test -lc engine/vulkan_m1/ts_body.zig
+            echo "c test tests/p953_kernels_test.c"
+            "$ZIG" cc -O2 -DSLAB_BYTES='(64ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/p953_kernels_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/p953_kernels_test"
+            env $vk_env "$out/p953_kernels_test"
+        fi
+        if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_m2_bc.spv ] && [ -f tests/ts_bitcos_vk_test.c ]; then
+            echo "c test tests/ts_bitcos_vk_test.c"
+            "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/ts_bitcos_vk_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_bitcos_vk_test"
+            env $vk_env "$out/ts_bitcos_vk_test"
+        fi
     fi
 else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2

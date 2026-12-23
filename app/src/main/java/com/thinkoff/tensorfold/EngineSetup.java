@@ -58,6 +58,7 @@ final class EngineSetup {
     static final int MAX_CACHE_12GB_NPU_MB = 3584;
     static final String TWINPLANE_PACK_NAME = "experts_ts.bin";
     static final String TWINPLANE_FALLBACK_PATH = "/data/local/tmp/experts_ts.bin";
+    static final String TERNARY_BODY_PACK_NAME = "body_ts.bin";
     static final String HERETIC_EXPERTS_PACK_NAME = "heretic_experts.tshe";
     static final String HERETIC_EXPERTS_ALT_NAME = "heretic_qwen4_nocol_experts_only.tshe";
     static final String HERETIC_EXPERTS_FALLBACK_PATH = "/data/local/tmp/heretic_experts.tshe";
@@ -413,6 +414,24 @@ final class EngineSetup {
     }
 
     /**
+     * Pure-Java helper: locates the active model's ternary dense body pack in modelDir ONLY when its
+     * catalog entry declares a {@code bodyFile} (e.g. {@code body_ts.bin}). Never falls back to
+     * {@code /data/local/tmp} so unrelated catalog models keep NPU prefill and default weights untouched.
+     */
+    static File resolveTernaryBodyPack(ModelCatalog.ModelEntry entry, File modelDir) {
+        if (entry == null || entry.bodyFile == null || entry.bodyFile.isEmpty() || modelDir == null) {
+            return null;
+        }
+        File local = new File(modelDir, entry.bodyFile);
+        if (local.isFile() && local.canRead() && local.length() > 0L) return local;
+        return null;
+    }
+
+    static File ternaryBodyPackFile(Context c) {
+        return resolveTernaryBodyPack(activeModel(c), modelDir(c));
+    }
+
+    /**
      * Pure-Java helper: locates an optional expert-only Heretic `.tshe` runtime edit pack
      * in modelDir first (heretic_experts.tshe or heretic_qwen4_nocol_experts_only.tshe),
      * then fallbackFile.
@@ -604,7 +623,9 @@ final class EngineSetup {
         boolean effectiveTwoBit = !isOnePlane && twoBitExperts;
         File packFile = effectiveTwoBit ? null : resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
         boolean usePack = (packFile != null);
-        boolean npu = effectiveNpuPrefill(c);
+        File ternaryBodyFile = resolveTernaryBodyPack(active, activeDir);
+        boolean useTernaryBody = (ternaryBodyFile != null);
+        boolean npu = !useTernaryBody && effectiveNpuPrefill(c);
         File npuDir = npu ? npuLibDir(c) : null;
         if (npuDir == null) npu = false;
         boolean draft = draftingOn(c);
@@ -616,6 +637,11 @@ final class EngineSetup {
             Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(maxTokens), true);
             Os.setenv("TF_VK_EXP_Q2", effectiveTwoBit ? "1" : "0", true);
             Os.setenv("TF_VK_HMX_PREFILL", npu ? "1" : "0", true);
+            if (useTernaryBody) {
+                Os.setenv("TF_VK_TERNARY_BODY", ternaryBodyFile.getAbsolutePath(), true);
+            } else {
+                Os.unsetenv("TF_VK_TERNARY_BODY");
+            }
             if (npu && npuDir != null) {
                 String dspPath = npuDir.getAbsolutePath() + ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
                 Os.setenv("ADSP_LIBRARY_PATH", dspPath, true);
@@ -646,9 +672,9 @@ final class EngineSetup {
                 Os.unsetenv("TF_VK_HERETIC_EXPERTS_ONLY");
                 Os.unsetenv("TF_VK_GDN_CHUNK");
                 Os.unsetenv("TF_VK_PF_AUTO");
-                Os.setenv("TF_VK_PREFILL_CHUNK", npu ? "1024" : "0", true);
-                Os.setenv("TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
-                Os.setenv("TF_VK_PREFILL_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
+                Os.setenv("TF_VK_PREFILL_CHUNK", (npu || useTernaryBody) ? (npu ? "1024" : "512") : "0", true);
+                Os.setenv("TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0", true);
+                Os.setenv("TF_VK_PREFILL_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0", true);
             }
             File routerOverride = usePack ? routerOverrideFile(c) : null;
             if (routerOverride != null) Os.setenv("TF_VK_ROUTER_OVERRIDE", routerOverride.getAbsolutePath(), true);
