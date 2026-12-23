@@ -1,0 +1,106 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Pass 1 of decode-once scratch coop s8 P953 dense body (128-byte full-cacheline coalesced transpose):
+// Decodes a P953 (5-bit packed 5b_u4_4r_alu, g=256 fp16 scale) dense body weight matrix [N, K] ONCE into:
+//   - W_KN4: plain int8_t [K, N] RowMajor (stored as uint32_t [K, N/4]), exact levels in [-17, +17]
+//   - W_SC:  plain float  [K/64, N] RowMajor per-64-group scale (g=256 fp16 scale replicated across 4 sub-blocks)
+//   - W_BI8: plain float  [K/64, N] RowMajor zeros (P953 is symmetric, zero bias)
+// Dispatch: ((N + 127) / 128, K / 32, 1) with 128 threads/WG. Requires N % 32 == 0 and K % 256 == 0.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WABuf    { uvec4 W_A[]; };   // aliased to P953 W (16B/elem)
+layout(set = 0, binding = 1) readonly buffer WBBuf    { uint  W_B[]; };   // aliased to P953 W (4B/elem)
+layout(set = 0, binding = 2) writeonly buffer WKnBuf  { uint  W_KN4[]; }; // int8[K, N] packed as uint[K, N/4]
+layout(set = 0, binding = 3) writeonly buffer WScBuf  { float W_SC[]; };  // float[K/64, N]
+layout(set = 0, binding = 4) writeonly buffer WBiBuf  { float W_BI8[]; }; // float[K/64, N]
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint _p0;
+    uint _p1;
+} pc;
+
+// 128 rows x 8 uints (32 bytes) with stride 9 to eliminate SLM bank conflicts (4,608 B total).
+shared uint shR[128][9];
+
+int p953_dec5_i32(uint w, int pos) {
+    int v = bitfieldExtract(int(w), pos, 5);
+    if (v == 15) return 17;
+    if (v == -15) return -17;
+    return v;
+}
+
+uint pack4_i8(int a, int b, int c, int d) {
+    return (uint(a) & 0xFFu)
+         | ((uint(b) & 0xFFu) << 8u)
+         | ((uint(c) & 0xFFu) << 16u)
+         | ((uint(d) & 0xFFu) << 24u);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..127
+    uint row0 = gl_WorkGroupID.x * 128u;
+    uint k0 = gl_WorkGroupID.y * 32u;
+    if (row0 >= pc.n || k0 >= pc.k) return;
+
+    uint rglob = row0 + t;
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint row_u4  = row_bytes >> 4u;
+    uint row_u32 = row_bytes >> 2u;
+    uint wb_off  = pc.k >> 3u;            // (K/2) / 4
+    uint sc_off  = wb_off + (pc.k >> 5u); // + (K/8) / 4
+    uint wi = k0 >> 5u;                   // 32-weight chunk index
+
+    if (rglob < pc.n) {
+        uvec4 wa = W_A[rglob * row_u4 + wi];
+        uint  wb = W_B[rglob * row_u32 + wb_off + wi];
+        uint  hi10 = p953_hi10(wa, wb);
+
+        shR[t][0] = pack4_i8(p953_dec5_i32(wa.x, 0),  p953_dec5_i32(wa.x, 5),  p953_dec5_i32(wa.x, 10), p953_dec5_i32(wa.x, 15));
+        shR[t][1] = pack4_i8(p953_dec5_i32(wa.x, 20), p953_dec5_i32(wa.x, 25), p953_dec5_i32(wa.y, 0),  p953_dec5_i32(wa.y, 5));
+        shR[t][2] = pack4_i8(p953_dec5_i32(wa.y, 10), p953_dec5_i32(wa.y, 15), p953_dec5_i32(wa.y, 20), p953_dec5_i32(wa.y, 25));
+        shR[t][3] = pack4_i8(p953_dec5_i32(wa.z, 0),  p953_dec5_i32(wa.z, 5),  p953_dec5_i32(wa.z, 10), p953_dec5_i32(wa.z, 15));
+        shR[t][4] = pack4_i8(p953_dec5_i32(wa.z, 20), p953_dec5_i32(wa.z, 25), p953_dec5_i32(wa.w, 0),  p953_dec5_i32(wa.w, 5));
+        shR[t][5] = pack4_i8(p953_dec5_i32(wa.w, 10), p953_dec5_i32(wa.w, 15), p953_dec5_i32(wa.w, 20), p953_dec5_i32(wa.w, 25));
+        shR[t][6] = pack4_i8(p953_dec5_i32(wb,   0),  p953_dec5_i32(wb,   5),  p953_dec5_i32(wb,   10), p953_dec5_i32(wb,   15));
+        shR[t][7] = pack4_i8(p953_dec5_i32(wb,   20), p953_dec5_i32(wb,   25), p953_dec5_i32(hi10, 0),  p953_dec5_i32(hi10, 5));
+
+        // Write per-64-group scale (replicating g=256 fp16 scale) and zero bias once per 64-group.
+        if ((k0 & 63u) == 0u) {
+            uint g64  = k0 >> 6u;
+            uint g256 = k0 >> 8u;
+            vec2 sp = unpackHalf2x16(W_B[rglob * row_u32 + sc_off + (g256 >> 1u)]);
+            float sc = ((g256 & 1u) != 0u) ? sp.y : sp.x;
+            W_SC[g64 * pc.n + rglob] = sc;
+            W_BI8[g64 * pc.n + rglob] = 0.0;
+        }
+    } else {
+        for (uint j = 0u; j < 8u; ++j) shR[t][j] = 0u;
+    }
+
+    barrier();
+
+    // Coalesced 128-byte-wide transposed writes: 32 lanes x 4 bytes = 128 B/row!
+    uint n4 = pc.n >> 2u;
+    uint r4 = t & 31u;
+    uint k_grp = t >> 5u;
+    uint r0 = r4 * 4u;
+    uint col4 = (row0 >> 2u) + r4;
+    if (col4 < n4) {
+        for (uint kh = 0u; kh < 2u; ++kh) {
+            uint kw = k_grp + kh * 4u;
+            uint v0 = shR[r0 + 0u][kw];
+            uint v1 = shR[r0 + 1u][kw];
+            uint v2 = shR[r0 + 2u][kw];
+            uint v3 = shR[r0 + 3u][kw];
+            uint kbase = k0 + kw * 4u;
+            W_KN4[(kbase + 0u) * n4 + col4] = (v0 & 0xFFu) | ((v1 & 0xFFu) << 8u) | ((v2 & 0xFFu) << 16u) | ((v3 & 0xFFu) << 24u);
+            W_KN4[(kbase + 1u) * n4 + col4] = ((v0 >> 8u) & 0xFFu) | (((v1 >> 8u) & 0xFFu) << 8u) | (((v2 >> 8u) & 0xFFu) << 16u) | (((v3 >> 8u) & 0xFFu) << 24u);
+            W_KN4[(kbase + 2u) * n4 + col4] = ((v0 >> 16u) & 0xFFu) | (((v1 >> 16u) & 0xFFu) << 8u) | (((v2 >> 16u) & 0xFFu) << 16u) | (((v3 >> 16u) & 0xFFu) << 24u);
+            W_KN4[(kbase + 3u) * n4 + col4] = (v0 >> 24u) | ((v1 >> 24u) << 8u) | ((v2 >> 24u) << 16u) | ((v3 >> 24u) << 24u);
+        }
+    }
+}

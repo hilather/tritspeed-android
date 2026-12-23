@@ -1,0 +1,77 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Fused M=1 shared expert P953 (5-bit packed, g=256 fp16 scale) gate + up + SwiGLU.
+// 2 half-waves x 32 lanes x 2 outputs/half-wave = 4 outputs/WG, 32 weights/lane.
+// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group. Requires K % 256 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf   { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WgABuf { uvec4 WG_A[]; };
+layout(set = 0, binding = 2) readonly buffer WgBBuf { uint WG_B[]; };
+layout(set = 0, binding = 3) readonly buffer WuABuf { uvec4 WU_A[]; };
+layout(set = 0, binding = 4) readonly buffer WuBBuf { uint WU_B[]; };
+layout(set = 0, binding = 5) writeonly buffer YBuf  { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+} pc;
+
+void main() {
+    uint hw   = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint col0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+    if (col0 >= pc.n) return;
+
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint row_u4  = row_bytes >> 4u;
+    uint row_u32 = row_bytes >> 2u;
+    uint wb_off  = pc.k >> 3u;
+    uint sc_off  = wb_off + (pc.k >> 5u);
+    uint K32 = pc.k >> 5u;
+    uint lgrp = lane >> 3u;
+    uint lgrp_w = lgrp >> 1u;
+    bool lgrp_hi = (lgrp & 1u) != 0u;
+
+    uint c0 = col0;
+    uint c1 = min(col0 + 1u, pc.n - 1u);
+    uint wa0 = c0 * row_u4,  wa1 = c1 * row_u4;
+    uint wb0 = c0 * row_u32 + wb_off, wb1 = c1 * row_u32 + wb_off;
+    uint sc0 = c0 * row_u32 + sc_off, sc1 = c1 * row_u32 + sc_off;
+
+    float tg0 = 0.0, tu0 = 0.0, tg1 = 0.0, tu1 = 0.0;
+
+    for (uint base = 0u; base < K32; base += 32u) {
+        uint wi = base + lane;
+        if (wi < K32) {
+            uint xi = wi << 3u;
+            uint sci = (base >> 4u) + lgrp_w;
+
+            vec4 x0 = X4[xi + 0u], x1 = X4[xi + 1u], x2 = X4[xi + 2u], x3 = X4[xi + 3u];
+            vec4 x4 = X4[xi + 4u], x5 = X4[xi + 5u], x6 = X4[xi + 6u], x7 = X4[xi + 7u];
+
+            vec2 sp;
+            sp = unpackHalf2x16(WG_B[sc0 + sci]);
+            tg0 = fma(dot32_5b(WG_A[wa0 + wi], WG_B[wb0 + wi], x0, x1, x2, x3, x4, x5, x6, x7), lgrp_hi ? sp.y : sp.x, tg0);
+            sp = unpackHalf2x16(WU_B[sc0 + sci]);
+            tu0 = fma(dot32_5b(WU_A[wa0 + wi], WU_B[wb0 + wi], x0, x1, x2, x3, x4, x5, x6, x7), lgrp_hi ? sp.y : sp.x, tu0);
+
+            sp = unpackHalf2x16(WG_B[sc1 + sci]);
+            tg1 = fma(dot32_5b(WG_A[wa1 + wi], WG_B[wb1 + wi], x0, x1, x2, x3, x4, x5, x6, x7), lgrp_hi ? sp.y : sp.x, tg1);
+            sp = unpackHalf2x16(WU_B[sc1 + sci]);
+            tu1 = fma(dot32_5b(WU_A[wa1 + wi], WU_B[wb1 + wi], x0, x1, x2, x3, x4, x5, x6, x7), lgrp_hi ? sp.y : sp.x, tu1);
+        }
+    }
+
+    tg0 = xor_reduce32(tg0); tu0 = xor_reduce32(tu0);
+    tg1 = xor_reduce32(tg1); tu1 = xor_reduce32(tu1);
+
+    if (lane == 0u) {
+        Y[c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg0)))) * bf(to_bf16(tu0)));
+        if (col0 + 1u < pc.n) {
+            Y[c1] = to_bf16(cut(tf_silu(bf(to_bf16(tg1)))) * bf(to_bf16(tu1)));
+        }
+    }
+}

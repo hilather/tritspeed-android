@@ -2,8 +2,9 @@
 
 // GPU Zero-Miss Multi-Layer Chaining planner for M=2 twinplane decode!
 // Checks if ALL unique routed experts of `layer` are already resident in K2S[layer*256 + eid].
-// If prev_ok != 0 and zero misses: builds UNION[slot*16..] and populates 19 vkCmdDispatchIndirect args.
-// Otherwise: zeroes all 19 indirect dispatch args so the chained layer's GPU dispatches are 0-cost no-ops!
+// If prev_ok != 0 and zero misses: builds UNION[slot*16..] and populates indirect dispatch args
+// in slots 0..18, sidecar/LoRA slots 24..30, and P953/P2731 body/head slots 31..33 (stride = 160 uints / slot).
+// Otherwise: zeroes all indirect dispatch args so the chained layer's GPU dispatches are 0-cost no-ops!
 // Dispatch: (1, 1, 1) with 1 thread/group (~2 microseconds!).
 layout(local_size_x = 1, local_size_y = 1, local_size_z = 1) in;
 
@@ -14,25 +15,28 @@ layout(set = 0, binding = 3) buffer IndBuf { uint IND[]; };
 
 layout(push_constant) uniform PC {
     uint layer;
-    uint slot;        // 0..2
+    uint slot;        // 0..5
     uint topk;        // 8
     uint pick_stride; // PICKS_STRIDE_B / 4
     uint D;           // 2048
     uint MI;          // 512
     uint S;           // 4
-    uint LR;          // 128
+    uint LR;          // 256
     uint CH;          // 8192
     uint VH;          // 32
     uint NQ;          // 16
     uint NKV;         // 2
     uint NE;          // 256
-    uint gdn_proj_gx; // (CH + VW + 2*VH + 7) / 8
-    uint qsa_qkv_gx;  // (QSA_PW + 7) / 8
+    uint gdn_proj_gx; // (CH + VW + 2*VH + 7) / 8 (or +3 / 4 for P953)
+    uint qsa_qkv_gx;  // (QSA_PW + 7) / 8 (or +3 / 4 for P953)
     uint rot_in;      // 128
     uint rot_mid;     // 128
     uint sc_gu_gx;    // max_gu_rank / 32 (0 when layer has no sidecars)
     uint sc_dn_gx;    // max_dn_rank / 2  (0 when layer has no sidecars)
     uint lora_rank;   // LoRA max rank (0 when TF_VK_LORA is unset)
+    uint body_flags;  // bit 0: ternary dense body on; bit 1: ternary lm_head on
+    uint lm_spec_gx;  // (n_spec + 1) / 2 for P2731 special head rows
+    uint attn_rot_gx; // attn_out_dim / 2048 (e.g. 4096 / 2048 = 2)
 } pc;
 
 void set_ind(uint base, uint idx, uint gx, uint gy, uint gz) {
@@ -44,10 +48,10 @@ void set_ind(uint base, uint idx, uint gx, uint gy, uint gz) {
 }
 
 void main() {
-    uint base = pc.slot * 128u;
+    uint base = pc.slot * 160u;
     bool ok = true;
     if (pc.slot > 0u) {
-        if (IND[(pc.slot - 1u) * 128u + 76u] == 0u) ok = false;
+        if (IND[(pc.slot - 1u) * 160u + 76u] == 0u) ok = false;
     }
 
     uint eids[16];
@@ -94,6 +98,9 @@ void main() {
         }
     }
 
+    bool body_ts = (pc.body_flags & 1u) != 0u;
+    bool head_ts = (pc.body_flags & 2u) != 0u;
+
     if (ok && n_uniq > 0u) {
         uint ubase = pc.slot * 16u;
         for (uint u = 0u; u < n_uniq; ++u) {
@@ -102,10 +109,10 @@ void main() {
             IND[base + 80u + u] = (cnt << 16u) | eids[u];
         }
         if (pc.layer == 40u) {
-            // Single-token MTP layer-40 MoE + final HC + adaptive shortlist lm_head + argmax
+            // Single-token MTP layer-40 MoE (4-bit dense) + final HC (4-bit) + lm_head (4-bit or P953+P2731) + argmax
             set_ind(base,  0u, pc.D / pc.rot_in,         1u,              1u); // ts_rot_in (1 tok)
             set_ind(base,  1u, (pc.MI + 3u) / 4u,        n_uniq,          1u); // ts_gu_m2
-            set_ind(base,  2u, (pc.MI + 7u) / 8u,        1u,              1u); // sh_gua_q4
+            set_ind(base,  2u, (pc.MI + 7u) / 8u,        1u,              1u); // sh_gua_q4 (mtp stays 4-bit)
             set_ind(base,  3u, pc.MI / pc.rot_mid,       pc.topk,         1u); // ts_rot_mid (1 tok)
             set_ind(base,  4u, (pc.D + 7u) / 8u,         n_uniq,          1u); // ts_dn_m2
             set_ind(base,  5u, pc.gdn_proj_gx,           1u,              1u); // sh_down (gemvGrid(D))
@@ -124,18 +131,21 @@ void main() {
             set_ind(base, 28u, 0u,                       0u,              0u);
             set_ind(base, 29u, 0u,                       0u,              0u);
             set_ind(base, 30u, 0u,                       0u,              0u);
+            set_ind(base, 31u, head_ts ? (pc.D / 2048u) : 0u, head_ts ? 1u : 0u, 1u); // rot_mixed (1 tok for lm_head)
+            set_ind(base, 32u, 0u, 0u, 0u);
+            set_ind(base, 33u, head_ts ? pc.lm_spec_gx : 0u, head_ts ? 1u : 0u, 1u);  // p2731_rows
         } else {
             set_ind(base,  0u, pc.D / pc.rot_in,         2u,              1u); // ts_rot_in
             set_ind(base,  1u, (pc.MI + 3u) / 4u,        n_uniq,          1u); // ts_gu_m2
-            set_ind(base,  2u, (pc.MI + 7u) / 8u,        1u,              1u); // sh_gua_m2
+            set_ind(base,  2u, body_ts ? ((pc.MI + 3u) / 4u) : ((pc.MI + 7u) / 8u), 1u, 1u); // sh_gua_m2
             set_ind(base,  3u, pc.MI / pc.rot_mid,       2u * pc.topk,    1u); // ts_rot_mid
             set_ind(base,  4u, (pc.D + 7u) / 8u,         n_uniq,          1u); // ts_dn_m2
-            set_ind(base,  5u, (pc.D + 7u) / 8u,         1u,              1u); // sh_down_m2 / wout_m2
+            set_ind(base,  5u, body_ts ? ((pc.D + 3u) / 4u) : ((pc.D + 7u) / 8u), 1u, 1u); // sh_down_m2 / wout_m2
             set_ind(base,  6u, pc.D / 128u,              2u,              1u); // combine_m2
             set_ind(base,  7u, pc.S,                     2u,              1u); // hc_wb_norm_m2
-            set_ind(base,  8u, pc.LR,                    1u,              1u); // down_m2 (snM2Grid(LR) = LR in Q4 mode!)
+            set_ind(base,  8u, pc.LR,                    1u,              1u); // down_m2 (N WGs for both Q4 and P953!)
             set_ind(base,  9u, pc.S,                     1u,              1u); // inj_m2
-            set_ind(base, 10u, (pc.D + 3u) / 4u,         1u,              1u); // hc_up_m2
+            set_ind(base, 10u, body_ts ? ((pc.D + 1u) / 2u) : ((pc.D + 3u) / 4u), 1u, 1u); // hc_up_m2
             set_ind(base, 11u, pc.gdn_proj_gx,           1u,              1u); // gdn_proj_m2
             set_ind(base, 12u, pc.CH / 128u,             1u,              1u); // gdn_front_m2
             set_ind(base, 13u, pc.VH,                    1u,              1u); // gdn_recur_m2
@@ -152,21 +162,19 @@ void main() {
             set_ind(base, 24u, pc.sc_gu_gx,              n_uniq,          1u); // ts_sc_proj_m2 (mode 0)
             set_ind(base, 25u, pc.sc_dn_gx,              n_uniq,          1u); // ts_sc_proj_m2 (mode 1)
             set_ind(base, 26u, pc.lora_rank,             1u,              1u); // lora_a (M=2)
-            set_ind(base, 27u, (pc.MI + 7u) / 8u,        1u,              1u); // shared_gate_up_act_q4_m2_lora (M=2)
+            set_ind(base, 27u, body_ts ? ((pc.MI + 1u) / 2u) : ((pc.MI + 7u) / 8u), 1u, 1u); // shared_gua_*_lora (M=2)
             set_ind(base, 28u, (pc.D + 63u) / 64u,       1u,              1u); // lora_b_add out_dim=D (M=2)
             set_ind(base, 29u, (pc.VH * 128u + 63u) / 64u, 1u,            1u); // lora_b_add out_dim=VW (M=2)
             set_ind(base, 30u, pc.lora_rank,             1u,              2u); // lora_a_pair (sh_gate + sh_up, M=2)
+            // Ternary dense body rotation & P2731 special head slots (31..33)
+            set_ind(base, 31u, (body_ts || (pc.layer == 39u && head_ts)) ? (pc.D / 2048u) : 0u, 2u, 1u); // rot_mixed (B=2048, 2 tok)
+            set_ind(base, 32u, body_ts ? pc.attn_rot_gx : 0u, 2u, 1u);                                   // rot_attn_out (B=2048, 2 tok)
+            set_ind(base, 33u, (pc.layer == 39u && head_ts) ? pc.lm_spec_gx : 0u, 1u, 1u);               // p2731_rows
         }
         IND[base + 76u] = n_uniq;
     } else {
         for (uint e = 0u; e < 19u; ++e) set_ind(base, e, 0u, 0u, 0u);
-        set_ind(base, 24u, 0u, 0u, 0u);
-        set_ind(base, 25u, 0u, 0u, 0u);
-        set_ind(base, 26u, 0u, 0u, 0u);
-        set_ind(base, 27u, 0u, 0u, 0u);
-        set_ind(base, 28u, 0u, 0u, 0u);
-        set_ind(base, 29u, 0u, 0u, 0u);
-        set_ind(base, 30u, 0u, 0u, 0u);
+        for (uint e = 24u; e < 34u; ++e) set_ind(base, e, 0u, 0u, 0u);
         IND[base + 76u] = 0u;
     }
 }
