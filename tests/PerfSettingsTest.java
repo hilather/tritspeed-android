@@ -21,7 +21,17 @@ public final class PerfSettingsTest {
         testCoolModeAndReadPace();
         testLiveHeatAndReplyFooterPersistence();
         testCacheAndPinMath();
+        testTwoBitIgnoredForTernaryPacks();
         System.out.println("PerfSettingsTest ok");
+    }
+
+    private static void testTwoBitIgnoredForTernaryPacks() throws Exception {
+        java.io.File pack = java.io.File.createTempFile("experts_ts", ".bin");
+        pack.deleteOnExit();
+        check(!EngineSetup.effectiveTwoBit(false, true, pack), "2-bit must be ignored when a ternary pack is present");
+        check(!EngineSetup.effectiveTwoBit(true, true, null), "2-bit must be ignored for One-Plane");
+        check(EngineSetup.effectiveTwoBit(false, true, null), "2-bit still runs for a model folder with no pack");
+        check(!EngineSetup.effectiveTwoBit(false, false, null), "4-bit stays 4-bit");
     }
 
     private static void testPerfStatsFormatting() {

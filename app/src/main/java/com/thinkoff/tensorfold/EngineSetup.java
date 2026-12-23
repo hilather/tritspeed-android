@@ -102,7 +102,22 @@ final class EngineSetup {
 
     /** Legacy helper kept for compatibility: true when 2-bit experts are selected. */
     static boolean fastModeOn(Context c) {
-        return expertBits(c) == 2;
+        return expertBits(c) == 2 && !ternaryPackActive(c);
+    }
+
+    /**
+     * True when the active model has its own ternary expert pack on the phone (twinplane, sinkguard, One-Plane).
+     * The 2-bit setting quantises the stock NVFP4 experts at load and drops the pack, which replaces the model,
+     * so for these models the 2-bit choice is ignored and its controls are hidden. The 2-bit engine path stays
+     * for a model folder with no pack.
+     */
+    /** Pure-Java rule: 2-bit runs only when asked for, not One-Plane, and the model has no ternary pack. */
+    static boolean effectiveTwoBit(boolean isOnePlane, boolean twoBitExperts, File ternaryPack) {
+        return !isOnePlane && twoBitExperts && ternaryPack == null;
+    }
+
+    static boolean ternaryPackActive(Context c) {
+        return activeModelPackFile(c) != null;
     }
 
     // ---------- 5b: Speed & cache readout ----------
@@ -590,8 +605,10 @@ final class EngineSetup {
         File activeDir = modelDir(c);
         boolean allowHeretic = active == null ? hereticOn(c) : (active.hereticEdit && hereticOn(c));
         boolean isOnePlane = active != null && active.packKind == ModelCatalog.PackKind.ONEPLANE;
-        boolean effectiveTwoBit = !isOnePlane && twoBitExperts;
-        File packFile = effectiveTwoBit ? null : resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
+        File ternaryPack = resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
+        // A model with its own ternary pack never runs as 2-bit: that would drop the pack (see ternaryPackActive).
+        boolean effectiveTwoBit = effectiveTwoBit(isOnePlane, twoBitExperts, ternaryPack);
+        File packFile = effectiveTwoBit ? null : ternaryPack;
         boolean usePack = (packFile != null);
         boolean npu = effectiveNpuPrefill(c);
         File npuDir = npu ? npuLibDir(c) : null;
