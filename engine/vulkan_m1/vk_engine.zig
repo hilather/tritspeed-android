@@ -3662,6 +3662,15 @@ fn gdnRecurPipe() u32 {
     };
 }
 
+/// Pipeline selection for batched GDN recurrence.
+/// Under GPU prefill batching (TF_VK_GPU_PREFILL_BATCH=1), the non-batched baseline dispatches
+/// sequential 2-token gdn_recur_m2 (ignoring TF_VK_GDN_CHUNK). Always use bit-exact sequential
+/// gdn_recur_mb here so GPU batching stays bit-exact even when TF_VK_GDN_CHUNK=16/32 is set.
+fn gdnRecurPipeFor(gpu_batch: bool) u32 {
+    if (gpu_batch) return c.VK_PIPE_GDN_RECUR_MB;
+    return gdnRecurPipe();
+}
+
 /// Opt-in batched INT8 dotPacked4x8EXT ternary expert prefill path (PR 45 v2 SLM BM<=8 + fused H128 rot+quant).
 /// Controlled by TF_VK_PREFILL_MOE_IDOT=1 (or alias TF_VK_GPU_INT8_V2=1), default OFF.
 pub fn envPrefillMoeIdot() bool {
@@ -5497,7 +5506,7 @@ pub const VkQwen4Engine = struct {
                     if (batch_fb.gdn_recur) {
                         ck.?.s_fb_gdn_front_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_gfm.id, b_gdn_front.id }, 2);
                     }
-                    const recur_pipe = gdnRecurPipe();
+                    const recur_pipe = gdnRecurPipeFor(want_gpu_batch);
                     for (&layers) |*ls_g| {
                         if (ls_g.is_linear) {
                             if (ls_g.wb_w_id >= 0) {
@@ -5510,11 +5519,14 @@ pub const VkQwen4Engine = struct {
                     }
                     std.debug.print("VK_PREFILL_GDN_MB on: max_tok={d} (batched GDN conv + {s})\n", .{
                         max_t,
-                        switch (envGdnChunk()) {
-                            16 => "chunk16 WY recurrence",
-                            32 => "chunk32 WY recurrence",
-                            else => "L2-hot recurrence",
-                        },
+                        if (recur_pipe == c.VK_PIPE_GDN_RECUR_CHUNK16)
+                            "chunk16 WY recurrence"
+                        else if (recur_pipe == c.VK_PIPE_GDN_RECUR_CHUNK32)
+                            "chunk32 WY recurrence"
+                        else if (want_gpu_batch and envGdnChunk() != 0)
+                            "L2-hot pass-fused bit-exact recurrence (WY chunk skipped for GPU batch exactness)"
+                        else
+                            "L2-hot pass-fused bit-exact recurrence",
                     });
                 }
                 const want_hc_mb = envPrefillHcMb() or (want_gpu_batch and std.c.getenv("TF_VK_PREFILL_HC_MB") == null);
@@ -8926,7 +8938,6 @@ pub const VkQwen4Engine = struct {
                 };
                 const can_a23_pipe = want_a23_pipe and n_tok > 128 and ((ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending) or (!ls.is_linear and ck.qsa_mb_on));
                 if (can_a23_pipe) {
-                    const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
                     var gpu_in_flight = false;
                     errdefer if (gpu_in_flight) {
                         _ = c.tf_vk_l0_wait(vk);
@@ -8990,7 +9001,7 @@ pub const VkQwen4Engine = struct {
                         if (ls.is_linear) {
                             const pc_gf_mb: PcGdnFrontMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = stripe_bank, .x_stride = eng.PW_STRIDE, .n_tok = m, .tok_off = r0 };
                             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, (m + 7) / 8, 1);
-                            const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @as(u32, @intFromBool(eng.mc.gate == .sigmoid)) | (if (gdn_4tok) @as(u32, 2) else 0), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = stripe_bank, .x_stride = eng.PW_STRIDE, .n_tok = m, .tok_off = r0 };
+                            const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = stripe_bank, .x_stride = eng.PW_STRIDE, .n_tok = m, .tok_off = r0 };
                             c.tf_vk_l0_dispatch(vk, gdnRecurPipe(), ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
                             stripe_bank ^= @as(u32, @intCast((m / 2) & 1));
                         } else {
@@ -9038,8 +9049,7 @@ pub const VkQwen4Engine = struct {
                     c.tf_vk_l0_barrier(vk);
                     const pc_gf_mb: PcGdnFrontMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, (n_tok + 7) / 8, 1);
-                    const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
-                    const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @as(u32, @intFromBool(eng.mc.gate == .sigmoid)) | (if (gdn_4tok) @as(u32, 2) else 0), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
                     c.tf_vk_l0_dispatch(vk, gdnRecurPipe(), ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
                     eng.pos = @intCast(pos0 + (n_units - 1) * 2);
                     eng.cur_bank = bank0 ^ @as(u32, @intCast((n_units - 1) & 1));
@@ -9371,9 +9381,8 @@ pub const VkQwen4Engine = struct {
                 if (ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending and !ck.batch_fb.gdn_front and !ck.batch_fb.gdn_recur) {
                     const pc_gf_mb: PcGdnFrontMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_MB, ls.s_gdn_front_mb, &pc_gf_mb, @sizeOf(PcGdnFrontMb), eng.CH / 128, (n_tok + 7) / 8, 1);
-                    const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
-                    const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @as(u32, @intFromBool(eng.mc.gate == .sigmoid)) | (if (gdn_4tok) @as(u32, 2) else 0), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                    c.tf_vk_l0_dispatch(vk, gdnRecurPipe(), ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
+                    const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, gdnRecurPipeFor(true), ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
                     eng.pos = @intCast(pos0 + (n_units - 1) * 2);
                     eng.cur_bank = bank0 ^ @as(u32, @intCast((n_units - 1) & 1));
                 } else if (ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending and ck.batch_fb.gdn_front and !ck.batch_fb.gdn_recur) {
@@ -9392,9 +9401,8 @@ pub const VkQwen4Engine = struct {
                             if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                         }
                     }
-                    const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
-                    const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @as(u32, @intFromBool(eng.mc.gate == .sigmoid)) | (if (gdn_4tok) @as(u32, 2) else 0), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
-                    c.tf_vk_l0_dispatch(vk, gdnRecurPipe(), ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
+                    const pc_gr_mb: PcGdnRecurMb = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = bank0, .x_stride = eng.PW_STRIDE, .n_tok = n_tok };
+                    c.tf_vk_l0_dispatch(vk, gdnRecurPipeFor(true), ls.s_gdn_recur_mb, &pc_gr_mb, @sizeOf(PcGdnRecurMb), eng.VH, 1, 1);
                     eng.pos = @intCast(pos0 + (n_units - 1) * 2);
                     eng.cur_bank = bank0 ^ @as(u32, @intCast((n_units - 1) & 1));
                 } else if (ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending and !ck.batch_fb.gdn_front and ck.batch_fb.gdn_recur) {

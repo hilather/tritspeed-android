@@ -5,7 +5,7 @@
  * Tests 0-bit-diff agreement on:
  *   1. q4_gemv_sn_mb      vs q4_gemv_m2               (wproj 12352x2048, wqkv 9216x2048, wout 2048x4096, sh_down 2048x512)
  *   2. gdn_front_mb       vs gdn_front_m2             (keys=16, values=32, ch=8192, n_tok=16 & 18, bank0=0 & 1, FRONT + CONV)
- *   3. gdn_recur_mb       vs gdn_recur_m2             (keys=16, values=32, ch=8192, n_tok=16 & 18, bank0=0 & 1, OUT + live STATE)
+ *   3. gdn_recur_mb       vs gdn_recur_m2             (keys=16, values=32, ch=8192, n_tok=2,4,16,18,512, tok_off=0 & 4, bank0=0 & 1, gate_sig, norm_mid, 512+18 chain, OUT + live STATE)
  *   4. qsa_prep_mb(mb)    vs qsa_prep_mb(m2) & qsa_prep (NQ=16, NKV=2, HD=256, RD=64, pos0=0 & 137, Q + KC + VC)
  *   5. qsa_attn_mb(mb)    vs qsa_attn_mb(m2) & qsa_attn (NQ=16, NKV=2, HD=256, pos0=0 & 137, cnt=4+2 vs cnt=2 vs 1-tok)
  *   6. q4_gemv_sn64_mb    vs q4_gemv_sn_m2            (N=256, K=8192, act_mode=1)
@@ -221,8 +221,10 @@ static int test_q4_gemv(void *vk, uint32_t N, uint32_t K, uint32_t y_stride, uin
     return diffs == 0 ? 0 : 1;
 }
 
-static int test_gdn(void *vk, uint32_t n_tok, uint32_t bank0, uint32_t gate_sig, const char *label) {
+static int test_gdn_ex(void *vk, uint32_t n_tok, uint32_t tok_off, uint32_t bank0,
+                       uint32_t gate_sig, uint32_t norm_mid, int zero_init_state, const char *label) {
     const uint32_t keys = 16, values = 32, ch = 8192, x_stride = 12352, out_stride = values * 128;
+    const uint32_t tot_tok = tok_off + n_tok;
     const size_t conv_n = (size_t)2 * 3 * ch;
     const size_t state_n = (size_t)2 * values * 128 * 128;
     const uint32_t n_units = n_tok / 2;
@@ -230,40 +232,50 @@ static int test_gdn(void *vk, uint32_t n_tok, uint32_t bank0, uint32_t gate_sig,
 
     void *px_mb, *px_m2, *pconv_mb, *pconv_m2, *pcw, *pfr_mb, *pfr_m2;
     void *pst_mb, *pst_m2, *palog, *pdt, *pnorm, *pout_mb, *pout_m2, *pundo;
-    int32_t bx_mb    = tf_vk_l0_alloc(vk, (size_t)n_tok * x_stride * 2, &px_mb);
+    int32_t bx_mb    = tf_vk_l0_alloc(vk, (size_t)tot_tok * x_stride * 2, &px_mb);
     int32_t bx_m2    = tf_vk_l0_alloc(vk, (size_t)2 * x_stride * 2, &px_m2);
     int32_t bconv_mb = tf_vk_l0_alloc(vk, conv_n * 2, &pconv_mb);
     int32_t bconv_m2 = tf_vk_l0_alloc(vk, conv_n * 2, &pconv_m2);
     int32_t bcw      = tf_vk_l0_alloc(vk, (size_t)ch * 4 * 4, &pcw);
-    int32_t bfr_mb   = tf_vk_l0_alloc(vk, (size_t)n_tok * ch * 4, &pfr_mb);
+    int32_t bfr_mb   = tf_vk_l0_alloc(vk, (size_t)tot_tok * ch * 4, &pfr_mb);
     int32_t bfr_m2   = tf_vk_l0_alloc(vk, (size_t)2 * ch * 4, &pfr_m2);
     int32_t bst_mb   = tf_vk_l0_alloc(vk, state_n * 4, &pst_mb);
     int32_t bst_m2   = tf_vk_l0_alloc(vk, state_n * 4, &pst_m2);
     int32_t balog    = tf_vk_l0_alloc(vk, (size_t)values * 4, &palog);
     int32_t bdt      = tf_vk_l0_alloc(vk, (size_t)values * 4, &pdt);
     int32_t bnorm    = tf_vk_l0_alloc(vk, 128 * 4, &pnorm);
-    int32_t bout_mb  = tf_vk_l0_alloc(vk, (size_t)n_tok * out_stride * 2, &pout_mb);
+    int32_t bout_mb  = tf_vk_l0_alloc(vk, (size_t)tot_tok * out_stride * 2, &pout_mb);
     int32_t bout_m2  = tf_vk_l0_alloc(vk, (size_t)2 * out_stride * 2, &pout_m2);
     int32_t bundo    = tf_vk_l0_alloc(vk, (size_t)values * 260 * 4, &pundo);
 
-    fill_bf16((uint16_t *)px_mb, (size_t)n_tok * x_stride, -2.5f, 2.5f);
+    fill_bf16((uint16_t *)px_mb, (size_t)tot_tok * x_stride, -2.5f, 2.5f);
+    /* Exercise ap > 20.0 softplus linear branch on select heads/tokens. */
+    for (uint32_t t = tok_off; t < tot_tok; t += 7) {
+        uint16_t *xt = (uint16_t *)px_mb + (size_t)t * x_stride;
+        xt[ch + values * 129u + (t % values)] = f32_to_bf16(24.0f);
+    }
     fill_bf16((uint16_t *)pconv_mb, conv_n, -2.0f, 2.0f);
     memcpy(pconv_m2, pconv_mb, conv_n * 2);
     fill_f32((float *)pcw, (size_t)ch * 4, -0.5f, 0.5f);
-    fill_f32((float *)pst_mb, state_n, -0.25f, 0.25f);
+    if (zero_init_state) {
+        memset(pst_mb, 0, state_n * 4);
+    } else {
+        fill_f32((float *)pst_mb, state_n, -0.25f, 0.25f);
+    }
     memcpy(pst_m2, pst_mb, state_n * 4);
     fill_f32((float *)palog, values, -3.0f, 0.5f);
     fill_f32((float *)pdt, values, -1.0f, 1.0f);
     fill_f32((float *)pnorm, 128, 0.5f, 1.5f);
     memset(pundo, 0, (size_t)values * 260 * 4);
+    memset(pout_mb, 0xA5, (size_t)tot_tok * out_stride * 2);
 
     int32_t s_fmb = tf_vk_l0_make_set(vk, P_GDN_FRONT_MB, (int32_t[]){ bx_mb, bconv_mb, bcw, bfr_mb }, 4);
     int32_t s_fm2 = tf_vk_l0_make_set(vk, P_GDN_FRONT_M2, (int32_t[]){ bx_m2, bconv_m2, bcw, bfr_m2 }, 4);
     int32_t s_rmb = tf_vk_l0_make_set(vk, P_GDN_RECUR_MB, (int32_t[]){ bx_mb, bfr_mb, bst_mb, balog, bdt, bnorm, bout_mb }, 7);
     int32_t s_rm2 = tf_vk_l0_make_set(vk, P_GDN_RECUR_M2, (int32_t[]){ bx_m2, bfr_m2, bst_m2, balog, bdt, bnorm, bout_m2, bundo }, 8);
 
-    PcGdnFrontMb pc_fmb = { keys, values, 1, bank0, x_stride, n_tok, 0 };
-    PcGdnRecurMb pc_rmb = { keys, values, gate_sig, 1, 1e-6f, bank0, x_stride, n_tok, 0 };
+    PcGdnFrontMb pc_fmb = { keys, values, 1, bank0, x_stride, n_tok, tok_off };
+    PcGdnRecurMb pc_rmb = { keys, values, gate_sig, norm_mid, 1e-6f, bank0, x_stride, n_tok, tok_off };
     tf_vk_l0_begin(vk);
     tf_vk_l0_dispatch(vk, P_GDN_FRONT_MB, s_fmb, &pc_fmb, sizeof(pc_fmb), ch / 128, (n_tok + 7) / 8, 1);
     tf_vk_l0_dispatch(vk, P_GDN_RECUR_MB, s_rmb, &pc_rmb, sizeof(pc_rmb), values, 1, 1);
@@ -273,9 +285,9 @@ static int test_gdn(void *vk, uint32_t n_tok, uint32_t bank0, uint32_t gate_sig,
     uint16_t *ref_out = (uint16_t *)malloc((size_t)n_tok * out_stride * 2);
     for (uint32_t u = 0; u < n_units; ++u) {
         uint32_t cb = bank0 ^ (u & 1u);
-        memcpy(px_m2, (const uint16_t *)px_mb + (size_t)(2 * u) * x_stride, (size_t)2 * x_stride * 2);
+        memcpy(px_m2, (const uint16_t *)px_mb + (size_t)(tok_off + 2 * u) * x_stride, (size_t)2 * x_stride * 2);
         PcGdnFrontM2 pc_fm2 = { keys, values, 1, cb, x_stride };
-        PcGdnRecurM2 pc_rm2 = { keys, values, gate_sig, 1, 1e-6f, cb, x_stride, 0 };
+        PcGdnRecurM2 pc_rm2 = { keys, values, gate_sig, norm_mid, 1e-6f, cb, x_stride, 0 };
         tf_vk_l0_begin(vk);
         tf_vk_l0_dispatch(vk, P_GDN_FRONT_M2, s_fm2, &pc_fm2, sizeof(pc_fm2), ch / 128, 1, 1);
         tf_vk_l0_dispatch(vk, P_GDN_RECUR_M2, s_rm2, &pc_rm2, sizeof(pc_rm2), values, 1, 1);
@@ -286,12 +298,23 @@ static int test_gdn(void *vk, uint32_t n_tok, uint32_t bank0, uint32_t gate_sig,
 
     char tname[96];
     int fails = 0;
+    if (tok_off > 0) {
+        const uint16_t *om = (const uint16_t *)pout_mb;
+        size_t oob = 0;
+        for (size_t i = 0; i < (size_t)tok_off * out_stride; ++i) {
+            if (om[i] != 0xA5A5u) { oob++; break; }
+        }
+        if (oob > 0) {
+            fprintf(stderr, "  FAIL %-36s OOB write before tok_off=%u\n", label, tok_off);
+            fails++;
+        }
+    }
     snprintf(tname, sizeof(tname), "%s FRONT", label);
-    fails += cmp_f32(tname, (const float *)pfr_mb, ref_fr, (size_t)n_tok * ch) != 0;
+    fails += cmp_f32(tname, (const float *)pfr_mb + (size_t)tok_off * ch, ref_fr, (size_t)n_tok * ch) != 0;
     snprintf(tname, sizeof(tname), "%s CONV(2 banks)", label);
     fails += cmp_u16(tname, (const uint16_t *)pconv_mb, (const uint16_t *)pconv_m2, conv_n) != 0;
     snprintf(tname, sizeof(tname), "%s OUT", label);
-    fails += cmp_u16(tname, (const uint16_t *)pout_mb, ref_out, (size_t)n_tok * out_stride) != 0;
+    fails += cmp_u16(tname, (const uint16_t *)pout_mb + (size_t)tok_off * out_stride, ref_out, (size_t)n_tok * out_stride) != 0;
     snprintf(tname, sizeof(tname), "%s STATE[live_bank]", label);
     size_t bank_elems = (size_t)values * 128 * 128;
     fails += cmp_f32(tname, (const float *)pst_mb + alt_bank * bank_elems,
@@ -299,7 +322,94 @@ static int test_gdn(void *vk, uint32_t n_tok, uint32_t bank0, uint32_t gate_sig,
 
     free(ref_fr);
     free(ref_out);
-    if (fails == 0) printf("  PASS %-36s (n_tok=%u bank0=%u sig=%u): 0 bit diffs (FRONT+CONV+OUT+STATE)\n", label, n_tok, bank0, gate_sig);
+    if (fails == 0) printf("  PASS %-36s (n_tok=%u off=%u b=%u sig=%u nbf=%u z=%d): 0 bit diffs\n",
+                           label, n_tok, tok_off, bank0, gate_sig, norm_mid, zero_init_state);
+    return fails;
+}
+
+static int test_gdn(void *vk, uint32_t n_tok, uint32_t bank0, uint32_t gate_sig, const char *label) {
+    return test_gdn_ex(vk, n_tok, 0, bank0, gate_sig, 1, 0, label);
+}
+
+/* Multi-chunk / two-turn GDN chaining at real Sinkguard shape (512 + 18 tokens, 0 bit diffs). */
+static int test_gdn_chain(void *vk, uint32_t n1, uint32_t n2, uint32_t bank0, const char *label) {
+    const uint32_t keys = 16, values = 32, ch = 8192, x_stride = 12352, out_stride = values * 128;
+    const uint32_t max_n = n1 > n2 ? n1 : n2;
+    const size_t conv_n = (size_t)2 * 3 * ch;
+    const size_t state_n = (size_t)2 * values * 128 * 128;
+    const size_t bank_elems = (size_t)values * 128 * 128;
+
+    void *px_mb, *px_m2, *pconv_mb, *pconv_m2, *pcw, *pfr_mb, *pfr_m2;
+    void *pst_mb, *pst_m2, *palog, *pdt, *pnorm, *pout_mb, *pout_m2, *pundo;
+    int32_t bx_mb    = tf_vk_l0_alloc(vk, (size_t)max_n * x_stride * 2, &px_mb);
+    int32_t bx_m2    = tf_vk_l0_alloc(vk, (size_t)2 * x_stride * 2, &px_m2);
+    int32_t bconv_mb = tf_vk_l0_alloc(vk, conv_n * 2, &pconv_mb);
+    int32_t bconv_m2 = tf_vk_l0_alloc(vk, conv_n * 2, &pconv_m2);
+    int32_t bcw      = tf_vk_l0_alloc(vk, (size_t)ch * 4 * 4, &pcw);
+    int32_t bfr_mb   = tf_vk_l0_alloc(vk, (size_t)max_n * ch * 4, &pfr_mb);
+    int32_t bfr_m2   = tf_vk_l0_alloc(vk, (size_t)2 * ch * 4, &pfr_m2);
+    int32_t bst_mb   = tf_vk_l0_alloc(vk, state_n * 4, &pst_mb);
+    int32_t bst_m2   = tf_vk_l0_alloc(vk, state_n * 4, &pst_m2);
+    int32_t balog    = tf_vk_l0_alloc(vk, (size_t)values * 4, &palog);
+    int32_t bdt      = tf_vk_l0_alloc(vk, (size_t)values * 4, &pdt);
+    int32_t bnorm    = tf_vk_l0_alloc(vk, 128 * 4, &pnorm);
+    int32_t bout_mb  = tf_vk_l0_alloc(vk, (size_t)max_n * out_stride * 2, &pout_mb);
+    int32_t bout_m2  = tf_vk_l0_alloc(vk, (size_t)2 * out_stride * 2, &pout_m2);
+    int32_t bundo    = tf_vk_l0_alloc(vk, (size_t)values * 260 * 4, &pundo);
+
+    memset(pconv_mb, 0, conv_n * 2);
+    memset(pconv_m2, 0, conv_n * 2);
+    fill_f32((float *)pcw, (size_t)ch * 4, -0.5f, 0.5f);
+    memset(pst_mb, 0, state_n * 4);
+    memset(pst_m2, 0, state_n * 4);
+    fill_f32((float *)palog, values, -3.0f, 0.5f);
+    fill_f32((float *)pdt, values, -1.0f, 1.0f);
+    fill_f32((float *)pnorm, 128, 0.5f, 1.5f);
+    memset(pundo, 0, (size_t)values * 260 * 4);
+
+    int32_t s_fmb = tf_vk_l0_make_set(vk, P_GDN_FRONT_MB, (int32_t[]){ bx_mb, bconv_mb, bcw, bfr_mb }, 4);
+    int32_t s_fm2 = tf_vk_l0_make_set(vk, P_GDN_FRONT_M2, (int32_t[]){ bx_m2, bconv_m2, bcw, bfr_m2 }, 4);
+    int32_t s_rmb = tf_vk_l0_make_set(vk, P_GDN_RECUR_MB, (int32_t[]){ bx_mb, bfr_mb, bst_mb, balog, bdt, bnorm, bout_mb }, 7);
+    int32_t s_rm2 = tf_vk_l0_make_set(vk, P_GDN_RECUR_M2, (int32_t[]){ bx_m2, bfr_m2, bst_m2, balog, bdt, bnorm, bout_m2, bundo }, 8);
+
+    const uint32_t chunks[2] = { n1, n2 };
+    uint32_t cur_bank = bank0;
+    int fails = 0;
+    for (int ci = 0; ci < 2; ++ci) {
+        uint32_t nt = chunks[ci];
+        uint32_t nu = nt / 2;
+        fill_bf16((uint16_t *)px_mb, (size_t)nt * x_stride, -2.5f, 2.5f);
+        PcGdnFrontMb pc_fmb = { keys, values, 1, cur_bank, x_stride, nt, 0 };
+        PcGdnRecurMb pc_rmb = { keys, values, 0, 1, 1e-6f, cur_bank, x_stride, nt, 0 };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, P_GDN_FRONT_MB, s_fmb, &pc_fmb, sizeof(pc_fmb), ch / 128, (nt + 7) / 8, 1);
+        tf_vk_l0_dispatch(vk, P_GDN_RECUR_MB, s_rmb, &pc_rmb, sizeof(pc_rmb), values, 1, 1);
+        tf_vk_l0_submit_wait(vk);
+
+        uint16_t *ref_out = (uint16_t *)malloc((size_t)nt * out_stride * 2);
+        for (uint32_t u = 0; u < nu; ++u) {
+            uint32_t cb = cur_bank ^ (u & 1u);
+            memcpy(px_m2, (const uint16_t *)px_mb + (size_t)(2 * u) * x_stride, (size_t)2 * x_stride * 2);
+            PcGdnFrontM2 pc_fm2 = { keys, values, 1, cb, x_stride };
+            PcGdnRecurM2 pc_rm2 = { keys, values, 0, 1, 1e-6f, cb, x_stride, 0 };
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, P_GDN_FRONT_M2, s_fm2, &pc_fm2, sizeof(pc_fm2), ch / 128, 1, 1);
+            tf_vk_l0_dispatch(vk, P_GDN_RECUR_M2, s_rm2, &pc_rm2, sizeof(pc_rm2), values, 1, 1);
+            tf_vk_l0_submit_wait(vk);
+            memcpy(ref_out + (size_t)(2 * u) * out_stride, pout_m2, (size_t)2 * out_stride * 2);
+        }
+        cur_bank ^= (nu & 1u);
+        char tname[96];
+        snprintf(tname, sizeof(tname), "%s c%d OUT", label, ci);
+        fails += cmp_u16(tname, (const uint16_t *)pout_mb, ref_out, (size_t)nt * out_stride) != 0;
+        snprintf(tname, sizeof(tname), "%s c%d STATE[live]", label, ci);
+        fails += cmp_f32(tname, (const float *)pst_mb + cur_bank * bank_elems,
+                         (const float *)pst_m2 + cur_bank * bank_elems, bank_elems) != 0;
+        snprintf(tname, sizeof(tname), "%s c%d CONV", label, ci);
+        fails += cmp_u16(tname, (const uint16_t *)pconv_mb, (const uint16_t *)pconv_m2, conv_n) != 0;
+        free(ref_out);
+    }
+    if (fails == 0) printf("  PASS %-36s (%u+%u tok, b0=%u): 0 bit diffs (OUT+live STATE)\n", label, n1, n2, bank0);
     return fails;
 }
 
@@ -679,9 +789,23 @@ int main(void) {
     tf_vk_l0_close(vk);
 
     vk = tf_vk_l0_open(pipes, P_COUNT);
+    fails += test_gdn_ex(vk, 2,  0, 0, 0, 1, 0, "gdn_mb n2 b0 silu");
+    fails += test_gdn_ex(vk, 4,  0, 1, 1, 0, 1, "gdn_mb n4 b1 sig nbf0 z1");
     fails += test_gdn(vk, 16, 0, 0, "gdn_mb n16 b0 silu");
     fails += test_gdn(vk, 18, 1, 0, "gdn_mb n18 b1 silu");
-    fails += test_gdn(vk, 16, 1, 1, "gdn_mb n16 b1 sig");
+    fails += test_gdn_ex(vk, 16, 4, 1, 1, 1, 0, "gdn_mb n16 off4 b1 sig");
+    tf_vk_l0_close(vk);
+
+    vk = tf_vk_l0_open(pipes, P_COUNT);
+    fails += test_gdn_ex(vk, 512, 0, 0, 0, 1, 1, "gdn_mb n512 b0 silu (sinkguard)");
+    tf_vk_l0_close(vk);
+
+    vk = tf_vk_l0_open(pipes, P_COUNT);
+    fails += test_gdn_ex(vk, 512, 4, 1, 1, 0, 0, "gdn_mb n512 off4 b1 sig nbf0");
+    tf_vk_l0_close(vk);
+
+    vk = tf_vk_l0_open(pipes, P_COUNT);
+    fails += test_gdn_chain(vk, 512, 18, 0, "gdn_mb chain 512+18");
     tf_vk_l0_close(vk);
 
     vk = tf_vk_l0_open(pipes, P_COUNT);
