@@ -110,6 +110,9 @@ const c = struct {
     pub const VK_PIPE_TS_QUANT_I8_PAIRS: u32 = 93;
     pub const VK_PIPE_QSA_ATTN_CHUNK_MB_SG64: u32 = 94;
     pub const VK_PIPE_Q4_GEMV_SN64_MB: u32 = 95;
+    pub const VK_PIPE_QSA_PACK_Q_F16: u32 = 96;
+    pub const VK_PIPE_QSA_PACK_KV_F16: u32 = 97;
+    pub const VK_PIPE_QSA_ATTN_COOP_F16: u32 = 98;
 
     pub const TfVkSpv = extern struct {
         words: [*]const u32,
@@ -123,6 +126,7 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_has_idot4x8(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_has_coop_s8_body(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_has_sg64(ctx: *anyopaque) c_int;
+    pub extern "c" fn tf_vk_l0_has_coop_f16_attn(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_compile_pipe(ctx: *anyopaque, pipe_id: u32) c_int;
     pub extern "c" fn tf_vk_l0_compile_pipe_spec_u32(ctx: *anyopaque, pipe_id: u32, spec_u32: u32) c_int;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
@@ -256,6 +260,9 @@ const spv_ts_rot_f32_pairs_f32_q8 align(4) = @embedFile("shaders/spv/ts_rot_f32_
 const spv_ts_quant_i8_pairs align(4) = @embedFile("shaders/spv/ts_quant_i8_pairs.spv").*;
 const spv_qsa_attn_chunk_mb_sg64 align(4) = @embedFile("shaders/spv/qsa_attn_chunk_mb_sg64.spv").*;
 const spv_q4_gemv_sn64_mb align(4) = @embedFile("shaders/spv/q4_gemv_sn64_mb.spv").*;
+const spv_qsa_pack_q_f16 align(4) = @embedFile("shaders/spv/qsa_pack_q_f16.spv").*;
+const spv_qsa_pack_kv_f16 align(4) = @embedFile("shaders/spv/qsa_pack_kv_f16.spv").*;
+const spv_qsa_attn_coop_f16 align(4) = @embedFile("shaders/spv/qsa_attn_coop_f16.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -3319,6 +3326,7 @@ const LayerSets = struct {
     s_proj_mb: i32 = -1,
     s_wout_mb: i32 = -1,
     s_qsa_attn_chunk_mb: i32 = -1,
+    s_qsa_pack_kv_f16: i32 = -1,
     s_coop_dec_proj: i32 = -1,
     s_coop_dec_wout: i32 = -1,
 };
@@ -3428,6 +3436,9 @@ const PcMoeGusMb = extern struct { n_tiles: u32, n: u32, k: u32, w_stride: u32, 
 const PcMoeDownMb = extern struct { n_tiles: u32, n: u32, k: u32, w_stride: u32, s_stride: u32, w_off: u32, s_off: u32, half_slots: u32 };
 const PcQsaPrepMb = extern struct { nq: u32, nkv: u32, hd: u32, rd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, eps: f32, log2base: f32, tok_off: u32 = 0 };
 const PcQsaAttnMb = extern struct { nq: u32, nkv: u32, hd: u32, pos0: u32, n_tok: u32, qsa_pw: u32, scale: f32, tok_off: u32 = 0 };
+const PcQsaPackQF16 = extern struct { nq: u32, kvh: u32, g_size: u32, g_shift: u32, g_mask: u32, n_tok: u32, tok_off: u32, scale: f32 };
+const PcQsaPackKvF16 = extern struct { nkv: u32, kvh: u32, ntok_all: u32, k_scale: f32 };
+const PcQsaAttnCoopF16 = extern struct { nq: u32, kvh: u32, g_size: u32, g_shift: u32, g_mask: u32, pos0: u32, n_tok: u32, qsa_pw: u32, tok_off: u32 };
 const PcQ4QuantI8 = extern struct { k: u32, n_tok: u32, n_tok_pad: u32, _pad: u32 = 0 };
 const PcQ4DecS8 = extern struct { n: u32, k: u32, _p0: u32 = 0, _p1: u32 = 0 };
 const PcQ4CoopS8Gemm = extern struct { n: u32, k: u32, out_off: u32, y_stride: u32, n_tok: u32, pass_tok_off: u32, pass_n_tok: u32, _pad: u32 = 0 };
@@ -3731,6 +3742,16 @@ pub fn envQsaChunkMinCtx() u32 {
     return 2049;
 }
 
+/// Enable VK_KHR_cooperative_matrix f16 (64x32x16) GQA-packed FlashAttention (64 query rows x 128 KV cols,
+/// per-KV-head L2-resident scratch pack). Default OFF; implied ON when TF_VK_COOP_BODY=1 (unless TF_VK_QSA_COOP_ATTN=0).
+pub fn envQsaCoopAttn() bool {
+    if (std.c.getenv("TF_VK_QSA_COOP_ATTN")) |ep| {
+        const s = std.mem.span(ep);
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+    }
+    return envCoopBody();
+}
+
 /// INT8 activation quantization granularity for TF_VK_PREFILL_MOE_IDOT=1:
 /// 0 = per_token, 1 = per_128 (default), 2 = per_32.
 pub fn envInt8Grain() u32 {
@@ -3889,6 +3910,9 @@ const ChunkPrefill = struct {
     qsa_chunk_on: bool = false,
     qsa_chunk_pipe: u32 = c.VK_PIPE_QSA_ATTN_CHUNK_MB,
     qsa_chunk_min_ctx: u32 = 2049,
+    qsa_coop_on: bool = false,
+    s_qsa_pack_q_f16: i32 = -1,
+    s_qsa_attn_coop_f16: i32 = -1,
     coop_body_on: bool = false,
     coop_min_tok: u32 = 256,
     coop_split_2048x4096: bool = true,
@@ -4327,6 +4351,9 @@ pub const VkQwen4Engine = struct {
             spv(&spv_ts_quant_i8_pairs, 4, 24),
             spv(&spv_qsa_attn_chunk_mb_sg64, 5, 32),
             spv(&spv_q4_gemv_sn64_mb, 5, 32),
+            spv(&spv_qsa_pack_q_f16, 2, 32),
+            spv(&spv_qsa_pack_kv_f16, 4, 16),
+            spv(&spv_qsa_attn_coop_f16, 5, 36),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -5295,8 +5322,45 @@ pub const VkQwen4Engine = struct {
                             }
                         }
                     }
-                    if (use_qsa_chunk) {
-                        std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (chunk-wide 4-GQA-head x 4-tok {s} min_ctx={d})\n", .{ max_t, if (qsa_chunk_sg64) "sg64-0sh_half" else "sg32-fallback", qsa_chunk_min_ctx });
+                    if (envQsaCoopAttn()) {
+                        const g_size: u32 = if (NKV > 0 and NQ % NKV == 0) (NQ / NKV) else 0;
+                        const g_pow2 = (g_size > 0) and ((g_size & (g_size - 1)) == 0) and (g_size <= 64);
+                        if (HD != 256 or !g_pow2) {
+                            std.debug.print("VK_QSA_COOP_ATTN warn: incompatible QSA shapes (NQ={d} NKV={d} HD={d}); falling back\n", .{ NQ, NKV, HD });
+                        } else if (c.tf_vk_l0_has_coop_f16_attn(vk) == 0) {
+                            std.debug.print("VK_QSA_COOP_ATTN warn: GPU lacks VK_KHR_cooperative_matrix f16 (64x32x16 + sg64); falling back\n", .{});
+                        } else {
+                            const ok_qsa_coop = c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_PACK_Q_F16) == 0 and
+                                c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_PACK_KV_F16) == 0 and
+                                c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_ATTN_COOP_F16) == 0;
+                            if (ok_qsa_coop) {
+                                const max_q_rows_pad: usize = ((max_t * @as(usize, g_size) + 63) / 64) * 64;
+                                const max_kv_pad: usize = ((@as(usize, MAX_CTX) + 127) / 128) * 128;
+                                const sz_qp: usize = max_q_rows_pad * 256 * 2;
+                                const sz_kt: usize = max_kv_pad * 256 * 2;
+                                const sz_vp: usize = max_kv_pad * 256 * 2;
+                                const b_qp = try VkBuf.alloc(vk, sz_qp);
+                                const b_kt = try VkBuf.alloc(vk, sz_kt);
+                                const b_vp = try VkBuf.alloc(vk, sz_vp);
+                                ck.?.qsa_coop_on = true;
+                                ck.?.s_qsa_pack_q_f16 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PACK_Q_F16, &[_]i32{ b_qm.id, b_qp.id }, 2);
+                                ck.?.s_qsa_attn_coop_f16 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_COOP_F16, &[_]i32{ b_qp.id, b_hq.id, b_kt.id, b_vp.id, b_ha.id }, 5);
+                                for (&layers) |*ls_q| {
+                                    if (!ls_q.is_linear) {
+                                        ls_q.s_qsa_pack_kv_f16 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_PACK_KV_F16, &[_]i32{ ls_q.b_kc_id, ls_q.b_vc_id, b_kt.id, b_vp.id }, 4);
+                                    }
+                                }
+                                const scratch_mb = @as(f64, @floatFromInt(sz_qp + sz_kt + sz_vp)) / (1024.0 * 1024.0);
+                                std.debug.print("VK_QSA_COOP_ATTN on: max_tok={d} max_ctx_pad={d} g={d} scratch_mb={d:.2} (f16 64x32x16 GQA-64x128 per-kvh L2)\n", .{ max_t, max_kv_pad, g_size, scratch_mb });
+                            } else {
+                                std.debug.print("VK_QSA_COOP_ATTN warn: lazy coop f16 pipeline compile failed; falling back\n", .{});
+                            }
+                        }
+                    }
+                    if (ck.?.qsa_coop_on) {
+                        std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (coopMat f16 64x32x16 FlashAttn, 64x KV-reuse)\n", .{max_t});
+                    } else if (use_qsa_chunk) {
+                        std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (chunk-wide 1D 4-GQA-head x 4-tok {s} min_ctx={d})\n", .{ max_t, if (qsa_chunk_sg64) "sg64-0sh_half" else "sg32-fallback", qsa_chunk_min_ctx });
                     } else {
                         std.debug.print("VK_PREFILL_QSA_MB on: max_tok={d} (4-tok KV-reuse + subgroupAdd)\n", .{max_t});
                     }
@@ -8184,6 +8248,71 @@ pub const VkQwen4Engine = struct {
         return if (eng.ck) |k| k.max_tok else 0;
     }
 
+    fn dispatchQsaAttnMb(eng: *VkQwen4Engine, ck: *const ChunkPrefill, ls: LayerSets, pos0: u32, n_tok: u32, tok_off: u32) void {
+        const vk = eng.vk;
+        const sc: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
+        if (ck.qsa_coop_on and ls.s_qsa_pack_kv_f16 >= 0 and ck.s_qsa_pack_q_f16 >= 0 and ck.s_qsa_attn_coop_f16 >= 0) {
+            const g_size: u32 = eng.NQ / eng.NKV;
+            const g_shift: u32 = @ctz(g_size);
+            const g_mask: u32 = g_size - 1;
+            const n_q_rows_pad: u32 = ((n_tok * g_size + 63) / 64) * 64;
+            const n_m_tiles: u32 = n_q_rows_pad / 64;
+            const ntok_all: u32 = pos0 + n_tok;
+            const n_blk32: u32 = (((ntok_all + 127) / 128) * 128) / 32;
+            const half_sc: f32 = @sqrt(sc);
+            for (0..eng.NKV) |kvh_us| {
+                const kvh: u32 = @intCast(kvh_us);
+                const pc_pq: PcQsaPackQF16 = .{
+                    .nq = eng.NQ,
+                    .kvh = kvh,
+                    .g_size = g_size,
+                    .g_shift = g_shift,
+                    .g_mask = g_mask,
+                    .n_tok = n_tok,
+                    .tok_off = tok_off,
+                    .scale = half_sc,
+                };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_PACK_Q_F16, ck.s_qsa_pack_q_f16, &pc_pq, @sizeOf(PcQsaPackQF16), n_q_rows_pad, 1, 1);
+                const pc_pkv: PcQsaPackKvF16 = .{
+                    .nkv = eng.NKV,
+                    .kvh = kvh,
+                    .ntok_all = ntok_all,
+                    .k_scale = half_sc,
+                };
+                c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_QSA_PACK_KV_F16, ls.s_qsa_pack_kv_f16, &pc_pkv, @sizeOf(PcQsaPackKvF16), n_blk32, 8, 1);
+                c.tf_vk_l0_barrier(vk);
+                const pc_ac: PcQsaAttnCoopF16 = .{
+                    .nq = eng.NQ,
+                    .kvh = kvh,
+                    .g_size = g_size,
+                    .g_shift = g_shift,
+                    .g_mask = g_mask,
+                    .pos0 = pos0,
+                    .n_tok = n_tok,
+                    .qsa_pw = eng.QSA_PW,
+                    .tok_off = tok_off,
+                };
+                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_COOP_F16, ck.s_qsa_attn_coop_f16, &pc_ac, @sizeOf(PcQsaAttnCoopF16), n_m_tiles, 1, 1);
+            }
+            return;
+        }
+        const pc_qa_mb: PcQsaAttnMb = .{
+            .nq = eng.NQ,
+            .nkv = eng.NKV,
+            .hd = eng.HD,
+            .pos0 = pos0,
+            .n_tok = n_tok,
+            .qsa_pw = eng.QSA_PW,
+            .scale = sc,
+            .tok_off = tok_off,
+        };
+        if (ck.qsa_chunk_on and ls.s_qsa_attn_chunk_mb >= 0 and (pos0 + n_tok >= ck.qsa_chunk_min_ctx)) {
+            c.tf_vk_l0_dispatch(vk, ck.qsa_chunk_pipe, ls.s_qsa_attn_chunk_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ / 4, (n_tok + 3) / 4, 1);
+        } else {
+            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + 3) / 4, 1);
+        }
+    }
+
     /// Layer-major prefill of `toks` (no logits). Leaves the engine exactly where the token-major loop
     /// would: same KV / GDN / PLE state, pos, cur_bank and stepped ids; with the draft head loaded it also
     /// runs the same mtpAbsorb calls (stream 0 with the pair's second token, stream 1 with the token after
@@ -8589,6 +8718,8 @@ pub const VkQwen4Engine = struct {
         var t_a1_ns: u64 = 0;
         var t_a2_ns: u64 = 0;
         var t_a3_ns: u64 = 0;
+        var t_a3_gdn_ns: u64 = 0;
+        var t_a3_qsa_ns: u64 = 0;
         var t_a4_ns: u64 = 0;
         var t_a5_ns: u64 = 0;
         var t_b_ns: u64 = 0;
@@ -8669,7 +8800,6 @@ pub const VkQwen4Engine = struct {
                 const can_a23_pipe = want_a23_pipe and n_tok > 128 and ((ls.is_linear and ck.gdn_mb_on and !eng.gdn_pending) or (!ls.is_linear and ck.qsa_mb_on));
                 if (can_a23_pipe) {
                     const gdn_4tok = if (std.c.getenv("TF_VK_GDN_4TOK")) |v| (std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1') else false;
-                    const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
                     var gpu_in_flight = false;
                     errdefer if (gpu_in_flight) {
                         _ = c.tf_vk_l0_wait(vk);
@@ -8739,12 +8869,7 @@ pub const VkQwen4Engine = struct {
                         } else {
                             const pc_qp_mb: PcQsaPrepMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .rd = eng.RD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .eps = eng.mc.eps, .log2base = eng.log2_theta, .tok_off = r0 };
                             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP_MB, ls.s_qsa_prep_mb, &pc_qp_mb, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, m, 1);
-                            const pc_qa_mb: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = pos0 + r0, .n_tok = m, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = r0 };
-                            if (ck.qsa_chunk_on and ls.s_qsa_attn_chunk_mb >= 0 and (pos0 + r0 + m >= ck.qsa_chunk_min_ctx)) {
-                                c.tf_vk_l0_dispatch(vk, ck.qsa_chunk_pipe, ls.s_qsa_attn_chunk_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ / 4, (m + 3) / 4, 1);
-                            } else {
-                                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (m + 3) / 4, 1);
-                            }
+                            eng.dispatchQsaAttnMb(ck, ls, pos0 + r0, m, r0);
                         }
                         if (c.tf_vk_l0_submit_async(vk) != 0) {
                 return error.VkSubmitFailed;
@@ -8804,21 +8929,7 @@ pub const VkQwen4Engine = struct {
                         .log2base = eng.log2_theta,
                     };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP_MB, ls.s_qsa_prep_mb, &pc_qp_mb, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, n_tok, 1);
-                    const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
-                    const pc_qa_mb: PcQsaAttnMb = .{
-                        .nq = eng.NQ,
-                        .nkv = eng.NKV,
-                        .hd = eng.HD,
-                        .pos0 = pos0,
-                        .n_tok = n_tok,
-                        .qsa_pw = eng.QSA_PW,
-                        .scale = sc,
-                    };
-                    if (ck.qsa_chunk_on and ls.s_qsa_attn_chunk_mb >= 0 and (pos0 + n_tok >= ck.qsa_chunk_min_ctx)) {
-                        c.tf_vk_l0_dispatch(vk, ck.qsa_chunk_pipe, ls.s_qsa_attn_chunk_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ / 4, (n_tok + 3) / 4, 1);
-                    } else {
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + 3) / 4, 1);
-                    }
+                    eng.dispatchQsaAttnMb(ck, ls, pos0, n_tok, 0);
                 } else {
                     for (0..n_units) |u| {
                         eng.pos = @intCast(pos0 + u * 2);
@@ -9126,21 +9237,7 @@ pub const VkQwen4Engine = struct {
                         .log2base = eng.log2_theta,
                     };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_PREP_MB, ls.s_qsa_prep_mb, &pc_qp_mb, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, n_tok, 1);
-                    const sc = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
-                    const pc_qa_mb: PcQsaAttnMb = .{
-                        .nq = eng.NQ,
-                        .nkv = eng.NKV,
-                        .hd = eng.HD,
-                        .pos0 = pos0,
-                        .n_tok = n_tok,
-                        .qsa_pw = eng.QSA_PW,
-                        .scale = sc,
-                    };
-                    if (ck.qsa_chunk_on and ls.s_qsa_attn_chunk_mb >= 0 and (pos0 + n_tok >= ck.qsa_chunk_min_ctx)) {
-                        c.tf_vk_l0_dispatch(vk, ck.qsa_chunk_pipe, ls.s_qsa_attn_chunk_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ / 4, (n_tok + 3) / 4, 1);
-                    } else {
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + 3) / 4, 1);
-                    }
+                    eng.dispatchQsaAttnMb(ck, ls, pos0, n_tok, 0);
                 } else {
                     for (0..n_units) |u| {
                         eng.pos = @intCast(pos0 + u * 2);
@@ -9182,7 +9279,9 @@ pub const VkQwen4Engine = struct {
                     if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
                     if (do_prof) {
                         const now3 = nowNs();
-                        t_a3_ns += now3 - tp_stage;
+                        const dt_a3 = now3 - tp_stage;
+                        t_a3_ns += dt_a3;
+                        if (ls.is_linear) t_a3_gdn_ns += dt_a3 else t_a3_qsa_ns += dt_a3;
                         tp_stage = now3;
                     }
                     if (need_heretic_col) {
@@ -9885,7 +9984,7 @@ pub const VkQwen4Engine = struct {
         }
         if (do_prof) {
             const t_mtp_ns: u64 = nowNs() - t_mtp0;
-            std.debug.print("VK_PREFILL_PROF tok={d} ple={d}ms (fast={d} shards={d} uniq={d} th={d} od={d} io_sum={d}ms) a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms (b_load={d}ms b_gpu_wait={d}ms) c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
+            std.debug.print("VK_PREFILL_PROF tok={d} ple={d}ms (fast={d} shards={d} uniq={d} th={d} od={d} io_sum={d}ms) a1_gpu={d}ms a2_hmx={d}ms a3_gpu={d}ms (gdn={d}ms qsa={d}ms) a4_hmx={d}ms a5_gpu={d}ms b_io={d}ms (b_load={d}ms b_gpu_wait={d}ms) c_moe={d}ms (routed={d}ms rest={d}ms) mtp={d}ms\n", .{
                 toks.len,
                 t_ple_ns / 1_000_000,
                 @as(u32, if (can_fast_pread) 1 else 0),
@@ -9897,6 +9996,8 @@ pub const VkQwen4Engine = struct {
                 t_a1_ns / 1_000_000,
                 t_a2_ns / 1_000_000,
                 t_a3_ns / 1_000_000,
+                t_a3_gdn_ns / 1_000_000,
+                t_a3_qsa_ns / 1_000_000,
                 t_a4_ns / 1_000_000,
                 t_a5_ns / 1_000_000,
                 t_b_ns / 1_000_000,

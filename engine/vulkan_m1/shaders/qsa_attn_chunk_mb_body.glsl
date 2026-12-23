@@ -11,9 +11,10 @@
 //   3. Single exp() per token per KV position (sc > m ? exp(m-sc) : exp(sc-m)) -> 2x fewer SFU ops.
 //   4. Branchless interior fast path when cnt == 4 && base + 7 <= p0_lim (>99% of tiles at 7.5k).
 //
-// Dispatch: (NQ / 4, (n_tok + 3) / 4, 1) with 256 threads/group (local_size_x = 64, local_size_y = 4).
+// Dispatch: (NQ / 4, (n_tok + 3) / 4, 1) with 256 threads/group (1D local_size_x = 256 so gl_SubgroupInvocationID
+// is strictly linear on Adreno: 4 waves of 64 lanes, t = tid & 63, wy = tid >> 6).
 // Requires hd == 256 and (NQ / NKV) % 4 == 0.
-layout(local_size_x = 64, local_size_y = 4, local_size_z = 1) in;
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };      // [n_tok * NQ * HD]
 layout(set = 0, binding = 1) readonly buffer QkvBuf { uint16_t P[]; };    // [n_tok * qsa_pw]
@@ -38,12 +39,14 @@ shared uint shV[2][8][128]; // 8 KB (packed 2x bf16 per uint)
 shared vec4 sh_half[4][64]; // 4 KB (fallback only on subgroupSize < 64)
 #endif
 
-vec4 reduce64_v4(vec4 v_in, uint t, uint wy, bool sg64) {
+vec4 reduce64_v4(vec4 v_in, uint t, uint wy, uint sgsz) {
     precise vec4 v = v_in;
 #ifdef QSA_SG64
     v += subgroupShuffleXor(v, 32u);
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
 #else
-    if (sg64) {
+    if (sgsz >= 64u) {
         v += subgroupShuffleXor(v, 32u);
     } else {
         sh_half[wy][t] = v;
@@ -51,9 +54,23 @@ vec4 reduce64_v4(vec4 v_in, uint t, uint wy, bool sg64) {
         v += sh_half[wy][t ^ 32u];
         barrier();
     }
+    if (sgsz >= 32u) {
+        v += subgroupShuffleXor(v, 16u);
+    } else {
+        sh_half[wy][t] = v;
+        barrier();
+        v += sh_half[wy][t ^ 16u];
+        barrier();
+    }
+    if (sgsz >= 16u) {
+        v += subgroupShuffleXor(v, 8u);
+    } else {
+        sh_half[wy][t] = v;
+        barrier();
+        v += sh_half[wy][t ^ 8u];
+        barrier();
+    }
 #endif
-    v += subgroupShuffleXor(v, 16u);
-    v += subgroupShuffleXor(v, 8u);
     v += subgroupShuffleXor(v, 4u);
     v += subgroupShuffleXor(v, 2u);
     v += subgroupShuffleXor(v, 1u);
@@ -95,9 +112,9 @@ vec4 reduce64_v4(vec4 v_in, uint t, uint wy, bool sg64) {
     }
 
 void main() {
-    uint t = gl_LocalInvocationID.x;    // 0..63
-    uint wy = gl_LocalInvocationID.y;   // 0..3
-    uint tid = wy * 64u + t;            // 0..255
+    uint tid = gl_LocalInvocationID.x;  // 0..255 (1D linear -> exact subgroup lane order on Adreno!)
+    uint t = tid & 63u;                 // 0..63
+    uint wy = tid >> 6u;                // 0..3
     uint head = gl_WorkGroupID.x * 4u + wy;
     uint t0 = gl_WorkGroupID.y * 4u;
     if (t0 >= pc.n_tok) return;
@@ -105,7 +122,7 @@ void main() {
     uint kvh = (gl_WorkGroupID.x * 4u) / (pc.nq / pc.nkv);
     uint q_stride = pc.nq * pc.hd;
     uint cnt = min(4u, pc.n_tok - t0);
-    bool sg64 = (gl_SubgroupSize >= 64u);
+    uint sgsz = gl_SubgroupSize;
 
     uint d0 = t;
     uint d1 = t + 64u;
@@ -183,7 +200,7 @@ void main() {
                 precise vec4 s02 = pk0 + pk2;
                 precise vec4 s13 = pk1 + pk3;
                 precise vec4 v = s02 + s13;
-                precise vec4 dots = reduce64_v4(v, t, wy, sg64);
+                precise vec4 dots = reduce64_v4(v, t, wy, sgsz);
 
                 vec4 vv = vec4(
                     UNPACK_BF16_HALF(shV[cur][p][w0_idx], hi_half),
@@ -211,7 +228,7 @@ void main() {
                 precise vec4 s02 = pk0 + pk2;
                 precise vec4 s13 = pk1 + pk3;
                 precise vec4 v = s02 + s13;
-                precise vec4 dots = reduce64_v4(v, t, wy, sg64);
+                precise vec4 dots = reduce64_v4(v, t, wy, sgsz);
 
                 vec4 vv = vec4(
                     UNPACK_BF16_HALF(shV[cur][p][w0_idx], hi_half),

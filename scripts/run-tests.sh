@@ -281,6 +281,11 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         echo "c test tests/ts_prefill_idot_mb_test.c"
         "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc tests/ts_prefill_idot_mb_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_prefill_idot_mb_test"
         "$out/ts_prefill_idot_mb_test"
+        if [ -f engine/vulkan_m1/shaders/spv/qsa_attn_coop_f16.spv ]; then
+            echo "c test tests/qsa_attn_coop_test.c"
+            "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc tests/qsa_attn_coop_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/qsa_attn_coop_test"
+            "$out/qsa_attn_coop_test"
+        fi
     fi
 else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2

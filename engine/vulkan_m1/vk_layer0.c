@@ -66,12 +66,18 @@ static int l0_pipe_requires_coop_s8(uint32_t pipe_id) {
     return pipe_id == VK_PIPE_Q4_COOP_S8_GEMM;
 }
 
+static int l0_pipe_requires_coop_f16(uint32_t pipe_id) {
+    return pipe_id == VK_PIPE_QSA_ATTN_COOP_F16;
+}
+
 static int l0_pipe_is_lazy(uint32_t pipe_id) {
     return (pipe_id >= VK_PIPE_TS_QUANT_I8 && pipe_id <= VK_PIPE_TS_DOWN_IDOT_V2_MB_SC) ||
            (pipe_id >= VK_PIPE_Q4_QUANT_BF16_I8 && pipe_id <= VK_PIPE_Q4_COOP_S8_GEMM) ||
            pipe_id == VK_PIPE_TS_ROT_F32_PAIRS_F32_Q8 ||
            pipe_id == VK_PIPE_TS_QUANT_I8_PAIRS ||
-           pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB_SG64;
+           pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB ||
+           pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB_SG64 ||
+           (pipe_id >= VK_PIPE_QSA_PACK_Q_F16 && pipe_id <= VK_PIPE_QSA_ATTN_COOP_F16);
 }
 
 static void *l0_pipe_worker(void *arg) {
@@ -154,6 +160,7 @@ typedef struct {
     int has_idot4x8;        /* VK_KHR_shader_integer_dot_product + 4x8-bit packed signed HW accel */
     int has_coop_s8_body;   /* VK_KHR_cooperative_matrix s8x8->s32 (64x16x32 & 64x32x32) + subgroup 64 */
     uint32_t sg_size;
+    int has_coop_f16_attn;  /* VK_KHR_cooperative_matrix f16x16->f16 (64x32x16) + subgroup 64 */
     uint32_t sg_min;
     uint32_t sg_max;
     uint32_t sg_stages;
@@ -181,6 +188,11 @@ int tf_vk_l0_has_sg64(void *opaque) {
     return c->sg_size >= 64u ? 1 : 0;
 }
 
+int tf_vk_l0_has_coop_f16_attn(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->has_coop_f16_attn : 0;
+}
+
 static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
     if (!c || pipe_id >= c->pipe_count) return -1;
     VkPipe *p = &c->pipes[pipe_id];
@@ -188,6 +200,7 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
     if (!p->spv_words || p->spv_bytes == 0) return -1;
     if (!c->has_idot4x8 && l0_pipe_requires_idot4x8(pipe_id)) return -1;
     if (!c->has_coop_s8_body && l0_pipe_requires_coop_s8(pipe_id)) return -1;
+    if (!c->has_coop_f16_attn && l0_pipe_requires_coop_f16(pipe_id)) return -1;
     VkShaderModuleCreateInfo smci = {
         .sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO,
         .codeSize = p->spv_bytes,
@@ -208,6 +221,8 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
         .pData = &spec_val,
     };
     const int want_sg64 = l0_pipe_requires_coop_s8(pipe_id) ||
+                          l0_pipe_requires_coop_f16(pipe_id) ||
+                          pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB ||
                           pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB_SG64;
     const int need_sg64 = want_sg64 &&
                           c->sg_ctrl_enabled &&
@@ -399,11 +414,13 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     c->sg_ctrl_enabled = is_vk13 ? f13.subgroupSizeControl : 0u;
     c->sg_full_enabled = is_vk13 ? f13.computeFullSubgroups : 0u;
 
-    const int enable_coop = is_vk13 && has_coop_ext && coop_f.cooperativeMatrix &&
-                            ((coop_p.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) &&
-                            f12.vulkanMemoryModel && f12.shaderInt8 && f12.storageBuffer8BitAccess;
-    int has_s8_16 = 0, has_s8_32 = 0;
-    if (enable_coop && sg.subgroupSize == 64u) {
+    const int enable_coop_base = is_vk13 && has_coop_ext && coop_f.cooperativeMatrix &&
+                                 ((coop_p.cooperativeMatrixSupportedStages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) &&
+                                 f12.vulkanMemoryModel;
+    const int enable_coop_s8 = enable_coop_base && f12.shaderInt8 && f12.storageBuffer8BitAccess;
+    const int enable_coop_f16 = enable_coop_base && f12.shaderFloat16 && f11.storageBuffer16BitAccess;
+    int has_s8_16 = 0, has_s8_32 = 0, has_f16_32 = 0;
+    if ((enable_coop_s8 || enable_coop_f16) && sg.subgroupSize == 64u) {
         PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR fn_coop =
             (PFN_vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR)
             vkGetInstanceProcAddr(c->instance, "vkGetPhysicalDeviceCooperativeMatrixPropertiesKHR");
@@ -426,6 +443,14 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
                                 if (cp[i].NSize == 16) has_s8_16 = 1;
                                 if (cp[i].NSize == 32) has_s8_32 = 1;
                             }
+                            if (cp[i].scope == VK_SCOPE_SUBGROUP_KHR &&
+                                cp[i].AType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                cp[i].BType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                cp[i].CType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                cp[i].ResultType == VK_COMPONENT_TYPE_FLOAT16_KHR &&
+                                cp[i].MSize == 64 && cp[i].NSize == 32 && cp[i].KSize == 16) {
+                                has_f16_32 = 1;
+                            }
                         }
                     }
                     free(cp);
@@ -433,18 +458,21 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
             }
         }
     }
-    c->has_coop_s8_body = (enable_coop && has_s8_32) ? 1 : 0;
+    (void)has_s8_16;
+    c->has_coop_s8_body = (enable_coop_s8 && has_s8_32) ? 1 : 0;
+    c->has_coop_f16_attn = (enable_coop_f16 && has_f16_32) ? 1 : 0;
+    const int any_coop = (c->has_coop_s8_body || c->has_coop_f16_attn) ? 1 : 0;
 
     c->ts_period = props2.properties.limits.timestampPeriod;
     fprintf(stderr, "VK_CAPS device=\"%s\" api=%u.%u.%u subgroup=%u sg_ops=0x%x "
-            "s8=%u s16=%u f16=%u i8=%u idot4x8=%d coop_s8=%d bda=%u timeline=%u max_ssbo=%u max_shm=%u\n",
+            "s8=%u s16=%u f16=%u i8=%u idot4x8=%d coop_s8=%d coop_f16=%d bda=%u timeline=%u max_ssbo=%u max_shm=%u\n",
             props2.properties.deviceName,
             VK_VERSION_MAJOR(props2.properties.apiVersion),
             VK_VERSION_MINOR(props2.properties.apiVersion),
             VK_VERSION_PATCH(props2.properties.apiVersion),
             sg.subgroupSize, sg.supportedOperations,
             f12.storageBuffer8BitAccess, f11.storageBuffer16BitAccess,
-            f12.shaderFloat16, f12.shaderInt8, c->has_idot4x8, c->has_coop_s8_body,
+            f12.shaderFloat16, f12.shaderInt8, c->has_idot4x8, c->has_coop_s8_body, c->has_coop_f16_attn,
             f12.bufferDeviceAddress, f12.timelineSemaphore,
             props2.properties.limits.maxStorageBufferRange,
             props2.properties.limits.maxComputeSharedMemorySize);
@@ -467,11 +495,11 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
 
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_coop = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
-        .cooperativeMatrix = c->has_coop_s8_body ? VK_TRUE : VK_FALSE,
+        .cooperativeMatrix = any_coop ? VK_TRUE : VK_FALSE,
     };
     VkPhysicalDeviceVulkan13Features en13 = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES,
-        .pNext = c->has_coop_s8_body ? (void *)&en_coop : NULL,
+        .pNext = any_coop ? (void *)&en_coop : NULL,
         .subgroupSizeControl = f13.subgroupSizeControl,
         .computeFullSubgroups = f13.computeFullSubgroups,
         .shaderIntegerDotProduct = c->has_idot4x8 ? VK_TRUE : VK_FALSE,
@@ -511,7 +539,7 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     uint32_t dev_ext_count = 0;
     if (has_fb_ext) dev_exts[dev_ext_count++] = VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME;
     if (!is_vk13 && c->has_idot4x8) dev_exts[dev_ext_count++] = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
-    if (c->has_coop_s8_body) dev_exts[dev_ext_count++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+    if (any_coop) dev_exts[dev_ext_count++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
 
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,

@@ -61,8 +61,8 @@ compile_shaders() {
   fi
   for f in "$ROOT/vulkan_m1/shaders"/*.comp; do
     base=$(basename "$f" .comp)
-    if [ "$base" = "q4_coop_s8_gemm" ]; then
-      compile_coop_spv "$glslc_coop" "$ROOT/vulkan_m1/shaders/spv/q4_coop_s8_gemm.spv" "$f"
+    if [ "$base" = "q4_coop_s8_gemm" ] || [ "$base" = "qsa_attn_coop_f16" ]; then
+      compile_coop_spv "$glslc_coop" "$ROOT/vulkan_m1/shaders/spv/$base.spv" "$f"
     elif grep -q 'GL_EXT_integer_dot_product' "$f"; then
       "$glslc_idot" --target-env=vulkan1.2 -O "$f" -o "$ROOT/vulkan_m1/shaders/spv/$base.spv"
     else
