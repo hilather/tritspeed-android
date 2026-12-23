@@ -142,6 +142,61 @@ static void run_cmd(void *vk) {
     if (tf_vk_l0_submit_wait(vk) != 0) { fprintf(stderr, "submit_wait failed\n"); exit(1); }
 }
 
+static int cmp_dbl(const void *a, const void *b) {
+    double x = *(const double *)a, y = *(const double *)b;
+    return (x > y) - (x < y);
+}
+
+typedef struct {
+    const char *name;
+    double ref_us;
+    double fused_us;
+    uint32_t calls_per_step;
+    int sinkguard_only; /* 0 = both, 1 = twinplane (no sc), 2 = sinkguard (with sc) */
+} BenchRow;
+
+static BenchRow g_bench[16];
+static int g_nbench = 0;
+static int g_do_bench = 0;
+
+static void record_bench(const char *name, double ref_us, double fused_us, uint32_t calls, int mode) {
+    if (g_nbench < 16) {
+        g_bench[g_nbench++] = (BenchRow){ name, ref_us, fused_us, calls, mode };
+    }
+    double ratio = (ref_us > 0.0) ? (fused_us / ref_us) : 0.0;
+    double delta_ms = (fused_us - ref_us) * (double)calls / 1000.0;
+    printf("BENCH %-30s ref=%7.1f us  fused=%7.1f us  ratio=%5.2fx  (x%-2u/step: %+6.2f ms)\n",
+           name, ref_us, fused_us, ratio, calls, delta_ms);
+}
+
+#define BENCH_PAIR(NAME, CALLS, MODE, RESET_CODE, REF_CODE, FUSED_CODE) do { \
+    if (g_do_bench) { \
+        const int WARM = 8, ITERS = 31; \
+        double r_us[31], f_us[31]; \
+        for (int _it = -WARM; _it < ITERS; ++_it) { \
+            double tms[4] = {0}; \
+            int swap = (_it & 1); \
+            for (int _p = 0; _p < 2; ++_p) { \
+                int do_fused = (_p ^ swap); \
+                RESET_CODE; \
+                tf_vk_l0_begin(vk); \
+                tf_vk_l0_ts_reset(vk, 2); \
+                tf_vk_l0_ts(vk, 0); \
+                if (!do_fused) { REF_CODE; } else { FUSED_CODE; } \
+                tf_vk_l0_ts(vk, 1); \
+                run_cmd(vk); \
+                if (tf_vk_l0_ts_read(vk, 2, tms) == 0 && _it >= 0) { \
+                    if (!do_fused) r_us[_it] = tms[1] * 1000.0; \
+                    else           f_us[_it] = tms[1] * 1000.0; \
+                } \
+            } \
+        } \
+        qsort(r_us, ITERS, sizeof(double), cmp_dbl); \
+        qsort(f_us, ITERS, sizeof(double), cmp_dbl); \
+        record_bench(NAME, r_us[ITERS / 2], f_us[ITERS / 2], CALLS, MODE); \
+    } \
+} while (0)
+
 /* Fill valid packed ternary blocks (each 7 uint32s: bytes 0..25 in [0..242], bytes 26..27 = f16 scale). */
 static void fill_ternary_words(uint32_t *w, size_t n_blocks) {
     for (size_t b = 0; b < n_blocks; ++b) {
@@ -156,7 +211,11 @@ static void fill_ternary_words(uint32_t *w, size_t n_blocks) {
 
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
-    const char *spv_dir = argc > 1 ? argv[1] : "engine/vulkan_m1/shaders/spv";
+    const char *spv_dir = "engine/vulkan_m1/shaders/spv";
+    for (int i = 1; i < argc; ++i) {
+        if (strcmp(argv[i], "--bench") == 0) g_do_bench = 1;
+        else spv_dir = argv[i];
+    }
     const char *names[P_N] = {
         "q4_gemv_sn_m2.spv", "bf16_gemv_m2.spv", "hc_down_inj_q4_m2.spv",
         "gdn_front_m2.spv", "gdn_recur_m2.spv", "gdn_fused_m2.spv",
@@ -251,6 +310,16 @@ int main(int argc, char **argv) {
         check_exact("hc_down_inj_q4_m2 LOW", m_low_r, m_low_f, 2 * LR * 2);
         check_exact("hc_down_inj_q4_m2 INJ", m_inj_r, m_inj_f, 2 * INJ_S * 2);
         printf("PASS [1/12] hc_down_inj_q4_m2\n");
+        BENCH_PAIR("1. hc_down_inj_q4_m2", 80, 0,
+            {},
+            {
+                tf_vk_l0_dispatch_nb(vk, P_Q4_SN_M2, s_dn, &pc_dn, sizeof(pc_dn), LR, 1, 1);
+                tf_vk_l0_dispatch_nb(vk, P_BF16_M2, s_ij, &pc_ij, sizeof(pc_ij), S, 1, 1);
+                tf_vk_l0_barrier(vk);
+            },
+            {
+                tf_vk_l0_dispatch(vk, P_HC_DI, s_fu, &pc_fu, sizeof(pc_fu), LR + S, 1, 1);
+            });
     }
 
     /* =====================================================================
@@ -314,6 +383,20 @@ int main(int argc, char **argv) {
             check_exact("gdn_fused_m2 UNDO", m_un_r, m_un_f, undo_bytes);
         }
         printf("PASS [2/12] gdn_fused_m2 (all 8 bank/pending/gate configs)\n");
+        {
+            PcGdnFrontM2 pc_gf = { KEYS, VH, 1, 0, X_STRIDE };
+            PcGdnRecurM2 pc_gr = { KEYS, VH, 1, 1, 1e-6f, 0, X_STRIDE, 0 };
+            PcGdnFusedM2 pc_fu = { KEYS, VH, 1, 1, 1, 1e-6f, 0, X_STRIDE, 0 };
+            BENCH_PAIR("2. gdn_fused_m2", 30, 0,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_GDN_F, s_gf, &pc_gf, sizeof(pc_gf), CH / 128, 1, 1);
+                    tf_vk_l0_dispatch(vk, P_GDN_R, s_gr, &pc_gr, sizeof(pc_gr), VH, 1, 1);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_GDN_FUSED, s_fu, &pc_fu, sizeof(pc_fu), KEYS, 1, 1);
+                });
+        }
     }
 
     /* =====================================================================
@@ -322,7 +405,7 @@ int main(int argc, char **argv) {
     {
         const uint32_t NQ = 16, NKV = 2, HD = 256, RD = 64;
         const uint32_t QSA_PW = NQ * 2 * HD + 2 * NKV * HD;
-        const uint32_t MAX_CTX = 256;
+        const uint32_t MAX_CTX = 2048;
         const size_t kv_bytes = (size_t)MAX_CTX * NKV * HD * 2;
         void *m_in, *m_qn, *m_kn, *m_q, *m_kc_r, *m_vc_r, *m_o_r, *m_kc_f, *m_vc_f, *m_o_f;
         int b_in = tf_vk_l0_alloc(vk, 2 * QSA_PW * 2, &m_in);
@@ -367,6 +450,34 @@ int main(int argc, char **argv) {
             check_exact("qsa_fused_m2 VC", m_vc_r, m_vc_f, kv_bytes);
         }
         printf("PASS [3/12] qsa_fused_m2 (pos0=0, 1, 137)\n");
+        {
+            uint32_t pos0 = 200;
+            float sc = 1.0f / sqrtf((float)HD);
+            float l2b = (float)log2(1e7);
+            PcQsaPrepMb pc_p = { NQ, NKV, HD, RD, pos0, 2, QSA_PW, 1e-6f, l2b, 0 };
+            PcQsaAttnMb pc_a = { NQ, NKV, HD, pos0, 2, QSA_PW, sc, 0 };
+            PcQsaFusedM2 pc_f = { NQ, NKV, HD, RD, pos0, QSA_PW, 1e-6f, l2b, sc };
+            BENCH_PAIR("3a. qsa_fused_m2 (ctx=200)", 10, 0,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_QSA_P, s_qp, &pc_p, sizeof(pc_p), NQ + NKV, 2, 1);
+                    tf_vk_l0_dispatch(vk, P_QSA_A, s_qa, &pc_a, sizeof(pc_a), NQ, 1, 1);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_QSA_FUSED, s_fu, &pc_f, sizeof(pc_f), NQ, 1, 1);
+                });
+            pos0 = 1500;
+            pc_p.pos0 = pos0; pc_a.pos0 = pos0; pc_f.pos0 = pos0;
+            BENCH_PAIR("3b. qsa_fused_m2 (ctx=1500)", 10, 3,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_QSA_P, s_qp, &pc_p, sizeof(pc_p), NQ + NKV, 2, 1);
+                    tf_vk_l0_dispatch(vk, P_QSA_A, s_qa, &pc_a, sizeof(pc_a), NQ, 1, 1);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_QSA_FUSED, s_fu, &pc_f, sizeof(pc_f), NQ, 1, 1);
+                });
+        }
     }
 
     /* =====================================================================
@@ -416,6 +527,20 @@ int main(int argc, char **argv) {
             check_exact("moe_combine_wb_norm_m2 NORMED", m_n_r, m_n_f, ntok * W * 2);
         }
         printf("PASS [4/12] moe_combine_wb_norm_m2 (n_tok=1, 2)\n");
+        {
+            PcCombM2 pc_cb = { D, TK, WT_S };
+            PcWbNormM2 pc_wn = { D, S, 1, 1, 1e-6f, INJ_S, 0 };
+            PcMoeCombWbNormM2 pc_fu = { D, TK, WT_S, S, 1, 1e-6f, INJ_S };
+            BENCH_PAIR("4. moe_combine_wb_norm_m2", 40, 0,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_COMB_M2, s_cb, &pc_cb, sizeof(pc_cb), D / 128, 2, 1);
+                    tf_vk_l0_dispatch(vk, P_WBN_M2, s_wn, &pc_wn, sizeof(pc_wn), S, 2, 1);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_COMB_WB, s_fu, &pc_fu, sizeof(pc_fu), 2, 1, 1);
+                });
+        }
     }
 
     /* =====================================================================
@@ -466,6 +591,20 @@ int main(int argc, char **argv) {
             if (((uint32_t *)m_done)[7] != 0) { fprintf(stderr, "FAIL q4_gemv_wb_norm_m2 DONE not reset!\n"); exit(1); }
         }
         printf("PASS [5/12] q4_gemv_wb_norm_m2 (8 iters, last-WG-wins exact)\n");
+        {
+            PcQ8M2 pc_q4 = { N, K, 0, 0, S, N };
+            PcWbNormM2 pc_wn = { N, S, 1, 1, 1e-6f, INJ_S, 0 };
+            PcQ4GemvWbNormM2 pc_fu = { N, K, S, 1, 1e-6f, INJ_S, 7 };
+            BENCH_PAIR("5. q4_gemv_wb_norm_m2", 40, 0,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_Q4_M2, s_q4, &pc_q4, sizeof(pc_q4), (N + 7) / 8, 1, 1);
+                    tf_vk_l0_dispatch(vk, P_WBN_M2, s_wn, &pc_wn, sizeof(pc_wn), S, 2, 1);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_Q4_WBN, s_fu, &pc_fu, sizeof(pc_fu), (N + 7) / 8, 1, 1);
+                });
+        }
     }
 
     /* =====================================================================
@@ -589,6 +728,29 @@ int main(int argc, char **argv) {
             }
         }
         printf("PASS [6/12] router_fused_m2 (8 iters + fused flags + layer 39 + sidecar slots 24-25)\n");
+        {
+            for (uint32_t e = 0; e < 256; ++e) k2s[2 * 256 + e] = (int32_t)e;
+            PcRouterLogitsM2 pc_rl = { D, NE, RLOG_S };
+            PcRouteTopkMb pc_rt = { NE, TK, RLOG_S, PICK_S, 2, 0, 1, { 0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu } };
+            PcChainPlanM2 pc_cp = { 2, 0, TK, PICK_S, 2048, 512, 4, 128, 8192, 32, 16, 2, 256, 1544, 1152, 128, 128, 4, 16 };
+            PcRouterFusedM2 pc_rf = {
+                D, NE, RLOG_S, TK, PICK_S, 1,
+                { 0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu,0xFFFFFFFFu },
+                1, 2, 0, 42,
+                (2048u << 16) | 512u, (4u << 16) | 128u, (8192u << 16) | 32u, (16u << 16) | 2u,
+                1544u, 1152u, (128u << 16) | 128u, 0x33u, (4u << 16) | 16u
+            };
+            BENCH_PAIR("6. router_fused_m2 (+chain)", 40, 0,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_RL_M2, s_rl, &pc_rl, sizeof(pc_rl), (NE + 2) / 2, 1, 1);
+                    tf_vk_l0_dispatch(vk, P_RT_MB, s_rt, &pc_rt, sizeof(pc_rt), 2, 1, 1);
+                    tf_vk_l0_dispatch(vk, P_CPLAN, s_cp, &pc_cp, sizeof(pc_cp), 1, 1, 1);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_RFUSED, s_rf, &pc_rf, sizeof(pc_rf), (NE + 2) / 2, 1, 1);
+                });
+        }
     }
 
     /* =====================================================================
@@ -720,6 +882,38 @@ int main(int argc, char **argv) {
         }
         printf("PASS [7/12] moe_ptq_gate_up_rot_sh_m2 (1p+2p, W0..W3, u_base=0/32, do_shared=0/1)\n");
         printf("PASS [8/12] moe_ptq_down_rot_sh_m2    (1p+2p, W0..W3, u_base=0/32, do_shared=0/1)\n");
+        {
+            PcTsRot pc_ri = { D, 128, inv_s128 };
+            PcTsM2 pc_gu = { N_UNIQ, TK, MI, D };
+            PcShGua pc_sg = { MI, D };
+            PcTsRotShM2 pc_guf = { 0, 1, TK, MI, D, inv_s128 };
+            BENCH_PAIR("7. moe_gate_up_rot_sh (noSC)", 40, 1,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_ROT_BF16, s_ri, &pc_ri, sizeof(pc_ri), D / 128, 2, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_TS_GU, s_gu_r, &pc_gu, sizeof(pc_gu), (MI + 3) / 4, N_UNIQ, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_SH_GUA, s_shg, &pc_sg, sizeof(pc_sg), (MI + 7) / 8, 1, 1);
+                    tf_vk_l0_barrier(vk);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_TS_GU_RS, s_gu_f, &pc_guf, sizeof(pc_guf), (MI + 3) / 4, N_UNIQ + 1, 1);
+                });
+            PcTsRot pc_rm = { MI, 128, inv_s128 };
+            PcTsM2 pc_dn = { N_UNIQ, TK, D, MI };
+            PcQ8M2 pc_sd = { D, MI, 0, 0, 4, D };
+            PcTsRotShM2 pc_dnf = { 0, 1, TK, D, MI, inv_s128 };
+            BENCH_PAIR("8. moe_down_rot_sh (noSC)", 40, 1,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_ROT_F32, s_rm, &pc_rm, sizeof(pc_rm), MI / 128, 2 * TK, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_TS_DN, s_dn_r, &pc_dn, sizeof(pc_dn), (D + 7) / 8, N_UNIQ, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_Q4_M2, s_shd, &pc_sd, sizeof(pc_sd), (D + 7) / 8, 1, 1);
+                    tf_vk_l0_barrier(vk);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_TS_DN_RS, s_dn_f, &pc_dnf, sizeof(pc_dnf), (D + 7) / 8, N_UNIQ + 1, 1);
+                });
+        }
     }
 
     /* =====================================================================
@@ -787,6 +981,25 @@ int main(int argc, char **argv) {
             }
         }
         printf("PASS [9/12] argmax_m2 (8 iters, ties, NaN, vocab=248320/49152)\n");
+        if (g_do_bench) {
+            int32_t s_am1 = tf_vk_l0_make_set(vk, P_AM1, (int32_t[]){ b_log, b_pv_f, b_pi_f, b_pnf_f }, 4);
+            int32_t s_am2 = tf_vk_l0_make_set(vk, P_AM2, (int32_t[]){ b_pv_f, b_pi_f, b_pnf_f, b_out_f }, 4);
+            PcArgmax pc_a = { VOCAB };
+            PcArgmaxM2 pc_f = { VOCAB, 64, 80 };
+            BENCH_PAIR("9. argmax_m2 (248k x 2)", 1, 0,
+                {},
+                {
+                    tf_vk_l0_dispatch_nb(vk, P_AM1, s_am1, &pc_a, sizeof(pc_a), 256, 1, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_AM1, s_am1, &pc_a, sizeof(pc_a), 256, 1, 1);
+                    tf_vk_l0_barrier(vk);
+                    tf_vk_l0_dispatch_nb(vk, P_AM2, s_am2, &pc_a, 0, 1, 1, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_AM2, s_am2, &pc_a, 0, 1, 1, 1);
+                    tf_vk_l0_barrier(vk);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_AM_FUSED, s_fu, &pc_f, sizeof(pc_f), 256, 2, 1);
+                });
+        }
     }
 
     /* =====================================================================
@@ -972,6 +1185,82 @@ int main(int argc, char **argv) {
         printf("PASS [10/12] moe_sc_proj_rot_m2          (mode=0/1, r128/64/0 & r32/16/0, W0..W3, u_base=0/32)\n");
         printf("PASS [11/12] moe_ptq_gate_up_sc_rot_sh_m2 (1p+sc & 2p sink, W0..W3, u_base=0/32, do_shared=0/1)\n");
         printf("PASS [12/12] moe_ptq_down_sc_rot_sh_m2    (1p+sc & 2p sink, W0..W3, u_base=0/32, do_shared=0/1)\n");
+        {
+            PcTsRot pc_ri = { D, 128, inv_s128 };
+            PcScProjM2 pc_pgr = { N_UNIQ, TK, D, MI, 0 };
+            PcTsM2 pc_gu = { N_UNIQ, TK, MI, D };
+            PcShGua pc_sg = { MI, D };
+            PcScProjRotM2 pc_pgf = { 0, TK, D, MI, 0, inv_s128 };
+            PcTsRotShM2 pc_guf = { 0, 1, TK, MI, D, inv_s128 };
+            BENCH_PAIR("10a. sc_proj_rot_m2 (gu)", 40, 0,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_ROT_BF16, s_ri, &pc_ri, sizeof(pc_ri), D / 128, 2, 1);
+                    tf_vk_l0_dispatch(vk, P_SC_PROJ, s_pg_r, &pc_pgr, sizeof(pc_pgr), MAX_GU_R >> 5, N_UNIQ, 1);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_SC_PROJ_ROT, s_pg_f, &pc_pgf, sizeof(pc_pgf), MAX_GU_R >> 5, N_UNIQ, 1);
+                });
+            BENCH_PAIR("11. moe_gu_sc_rot_sh (SG)", 40, 2,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_ROT_BF16, s_ri, &pc_ri, sizeof(pc_ri), D / 128, 2, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_SC_PROJ, s_pg_r, &pc_pgr, sizeof(pc_pgr), MAX_GU_R >> 5, N_UNIQ, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_SH_GUA, s_shg, &pc_sg, sizeof(pc_sg), (MI + 7) / 8, 1, 1);
+                    tf_vk_l0_barrier(vk);
+                    tf_vk_l0_dispatch(vk, P_TS_GU_SC, s_gu_r, &pc_gu, sizeof(pc_gu), (MI + 3) / 4, N_UNIQ, 1);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_SC_PROJ_ROT, s_pg_f, &pc_pgf, sizeof(pc_pgf), MAX_GU_R >> 5, N_UNIQ, 1);
+                    tf_vk_l0_dispatch(vk, P_TS_GU_SC_RS, s_gu_f, &pc_guf, sizeof(pc_guf), (MI + 3) / 4, N_UNIQ + 1, 1);
+                });
+            PcTsRot pc_rm = { MI, 128, inv_s128 };
+            PcScProjM2 pc_pdr = { N_UNIQ, TK, MI, D, 1 };
+            PcTsM2 pc_dn = { N_UNIQ, TK, D, MI };
+            PcQ8M2 pc_sd = { D, MI, 0, 0, 4, D };
+            PcScProjRotM2 pc_pdf = { 0, TK, MI, D, 1, inv_s128 };
+            PcTsRotShM2 pc_dnf = { 0, 1, TK, D, MI, inv_s128 };
+            BENCH_PAIR("10b. sc_proj_rot_m2 (dn)", 40, 0,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_ROT_F32, s_rm, &pc_rm, sizeof(pc_rm), MI / 128, 2 * TK, 1);
+                    tf_vk_l0_dispatch(vk, P_SC_PROJ, s_pd_r, &pc_pdr, sizeof(pc_pdr), MAX_DN_R >> 1, N_UNIQ, 1);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_SC_PROJ_ROT, s_pd_f, &pc_pdf, sizeof(pc_pdf), MAX_DN_R >> 1, N_UNIQ, 1);
+                });
+            BENCH_PAIR("12. moe_dn_sc_rot_sh (SG)", 40, 2,
+                {},
+                {
+                    tf_vk_l0_dispatch(vk, P_ROT_F32, s_rm, &pc_rm, sizeof(pc_rm), MI / 128, 2 * TK, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_SC_PROJ, s_pd_r, &pc_pdr, sizeof(pc_pdr), MAX_DN_R >> 1, N_UNIQ, 1);
+                    tf_vk_l0_dispatch_nb(vk, P_Q4_M2, s_shd, &pc_sd, sizeof(pc_sd), (D + 7) / 8, 1, 1);
+                    tf_vk_l0_barrier(vk);
+                    tf_vk_l0_dispatch(vk, P_TS_DN_SC, s_dn_r, &pc_dn, sizeof(pc_dn), (D + 7) / 8, N_UNIQ, 1);
+                },
+                {
+                    tf_vk_l0_dispatch(vk, P_SC_PROJ_ROT, s_pd_f, &pc_pdf, sizeof(pc_pdf), MAX_DN_R >> 1, N_UNIQ, 1);
+                    tf_vk_l0_dispatch(vk, P_TS_DN_SC_RS, s_dn_f, &pc_dnf, sizeof(pc_dnf), (D + 7) / 8, N_UNIQ + 1, 1);
+                });
+        }
+    }
+
+    if (g_do_bench) {
+        double tp_ref = 0, tp_fus = 0, sg_ref = 0, sg_fus = 0;
+        for (int i = 0; i < g_nbench; ++i) {
+            BenchRow *r = &g_bench[i];
+            /* Exclude 10a/10b from totals since 11/12 already include sc_proj */
+            if (strncmp(r->name, "10", 2) == 0) continue;
+            double rms = r->ref_us * r->calls_per_step / 1000.0;
+            double fms = r->fused_us * r->calls_per_step / 1000.0;
+            if (r->sinkguard_only == 0 || r->sinkguard_only == 1) { tp_ref += rms; tp_fus += fms; }
+            if (r->sinkguard_only == 0 || r->sinkguard_only == 2) { sg_ref += rms; sg_fus += fms; }
+        }
+        printf("SUMMARY (40-layer M=2 step, fused kernels only):\n");
+        printf("  Twinplane (no sidecars): ref=%6.2f ms  fused=%6.2f ms  delta=%+6.2f ms (%5.2fx)\n",
+               tp_ref, tp_fus, tp_fus - tp_ref, tp_ref > 0 ? tp_fus / tp_ref : 0.0);
+        printf("  Sinkguard (w/ sidecars): ref=%6.2f ms  fused=%6.2f ms  delta=%+6.2f ms (%5.2fx)\n",
+               sg_ref, sg_fus, sg_fus - sg_ref, sg_ref > 0 ? sg_fus / sg_ref : 0.0);
     }
 
     tf_vk_l0_close(vk);

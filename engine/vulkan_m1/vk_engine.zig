@@ -3542,8 +3542,9 @@ const StepTiming = struct {
         }.f;
         const mtp_ms: f64 = if (t.mtp_calls > 0) @as(f64, @floatFromInt(t.mtp_ns)) / 1e6 / @as(f64, @floatFromInt(t.mtp_calls)) else 0.0;
         const between_ms: f64 = if (t.between_steps > 0) @as(f64, @floatFromInt(t.between_ns)) / 1e6 / @as(f64, @floatFromInt(t.between_steps)) else 0.0;
-        std.debug.print("VK_STEP_TIMING steps={d} per_step_ms total={d:.1} between={d:.1} front={d:.1} demand={d:.1} record={d:.1} gpu_wait={d:.1} (prefetch_issue={d:.1}) mtp={d:.1} (chain={d}/{d}) submits_per_step={d:.1} disp_per_step={d:.1} bar_per_step={d:.1} demand_misses_per_step={d:.1} prefetch_loads_per_step={d:.1}\n", .{
-            t.steps,                       ms(t.total_ns, n),  between_ms, ms(t.front_ns, n), ms(t.demand_ns, n), ms(t.record_ns, n),
+        const between_non_mtp_ms: f64 = @max(0.0, between_ms - mtp_ms);
+        std.debug.print("VK_STEP_TIMING steps={d} per_step_ms total={d:.1} between={d:.1} (non_mtp={d:.1}) front={d:.1} demand={d:.1} record={d:.1} gpu_wait={d:.1} (prefetch_issue={d:.1}) mtp={d:.1} (chain={d}/{d}) submits_per_step={d:.1} disp_per_step={d:.1} bar_per_step={d:.1} demand_misses_per_step={d:.1} prefetch_loads_per_step={d:.1}\n", .{
+            t.steps,                       ms(t.total_ns, n),  between_ms, between_non_mtp_ms, ms(t.front_ns, n), ms(t.demand_ns, n), ms(t.record_ns, n),
             ms(t.gpu_ns, n),               ms(t.prefetch_ns, n), mtp_ms, t.mtp_chain_hits, t.mtp_calls,
             @as(f64, @floatFromInt(t.submits)) / n,
             @as(f64, @floatFromInt(t.dispatches)) / n,
@@ -5543,9 +5544,9 @@ pub const VkQwen4Engine = struct {
                 if (!want_mtp or !q4_mode or D != 2048 or S != 4) break :blk_fd false;
                 if (std.c.getenv("TF_VK_FUSE_DECODE")) |v| {
                     const s = std.mem.span(v);
-                    if (s.len > 0 and s[0] == '0') break :blk_fd false;
+                    break :blk_fd std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
                 }
-                break :blk_fd true;
+                break :blk_fd false;
             },
             .s_dry_p0 = s_dry_p0,
             .s_dry_p1 = s_dry_p1,
