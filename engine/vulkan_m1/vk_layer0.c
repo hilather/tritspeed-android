@@ -113,7 +113,7 @@ static void *l0_pipe_worker(void *arg) {
 #define MAX_BUFS 4096
 #define MAX_SETS 8192
 #define MAX_PIPES 128
-#define MAX_SLABS 64
+#define MAX_SLABS 256
 #ifndef SLAB_BYTES
 #define SLAB_BYTES (256ull * 1024ull * 1024ull)
 #endif
@@ -280,9 +280,37 @@ static int l0_save_pipe_cache(VkCtx *c, size_t *out_saved_size) {
     return saved;
 }
 
+/* TF_VK_SLAB_AUDIT=1: print slab and dedicated allocation use (slab count, used and unused tail
+ * per slab, dedicated bytes, largest buffers). Read-only; changes nothing. */
+static void l0_slab_report(const VkCtx *c, const char *tag) {
+    const char *e = getenv("TF_VK_SLAB_AUDIT");
+    if (!c || c->ephemeral || !e || e[0] == '\0' || e[0] == '0') return;
+    unsigned long long s_total = 0, s_used = 0, d_total = 0;
+    for (uint32_t s = 0; s < c->slab_count; ++s) { s_total += c->slabs[s].size; s_used += c->slabs[s].used; }
+    uint32_t d_count = 0;
+    for (uint32_t i = 0; i < c->buf_count; ++i) if (c->bufs[i].memory) { d_total += c->bufs[i].size; d_count++; }
+    fprintf(stderr, "VK_SLAB_AUDIT %s slab_mb=%.1f slabs=%u slab_total_mib=%.2f slab_used_mib=%.2f slab_tail_mib=%.2f dedicated=%u dedicated_mib=%.2f bufs=%u\n",
+            tag, (double)c->slab_bytes / 1048576.0, c->slab_count, s_total / 1048576.0, s_used / 1048576.0,
+            (s_total - s_used) / 1048576.0, d_count, d_total / 1048576.0, c->buf_count);
+    for (uint32_t s = 0; s < c->slab_count; ++s)
+        fprintf(stderr, "VK_SLAB_AUDIT %s slab=%u type=%u used_mib=%.2f tail_mib=%.2f\n", tag, s, c->slabs[s].mem_type,
+                c->slabs[s].used / 1048576.0, (c->slabs[s].size - c->slabs[s].used) / 1048576.0);
+    uint8_t shown[MAX_BUFS] = {0};
+    for (int k = 0; k < 20; ++k) {
+        int32_t best = -1;
+        for (uint32_t i = 0; i < c->buf_count; ++i)
+            if (!shown[i] && (best < 0 || c->bufs[i].size > c->bufs[best].size)) best = (int32_t)i;
+        if (best < 0) break;
+        shown[best] = 1;
+        fprintf(stderr, "VK_SLAB_AUDIT %s big%d buf=%d mib=%.2f %s\n", tag, k, best, c->bufs[best].size / 1048576.0,
+                c->bufs[best].memory ? "dedicated" : "slab");
+    }
+}
+
 int tf_vk_l0_flush_pipe_cache(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return 0;
+    l0_slab_report(c, "open");
     const int had_lazy = (c->lazy_pipe_count > 0);
     const int was_dirty = c->pipe_cache_dirty;
     const uint64_t t0 = l0_now_ns();
@@ -457,6 +485,7 @@ static void drop_buf(VkCtx *c, VkBuf *b) {
 void tf_vk_l0_close(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return;
+    l0_slab_report(c, "close");
     if (c->device) {
         vkDeviceWaitIdle(c->device);
         if (!c->ephemeral && (c->pipe_cache_dirty || c->lazy_pipe_count > 0)) {
@@ -492,6 +521,11 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
     if (!c) return NULL;
     c->ephemeral = ephemeral;
     c->slab_bytes = ephemeral ? (16ull * 1024ull * 1024ull) : (VkDeviceSize)SLAB_BYTES;
+    if (!ephemeral) {
+        /* TF_VK_SLAB_MB=<n>: slab size override for allocation experiments (default SLAB_BYTES). */
+        const char *sm = getenv("TF_VK_SLAB_MB");
+        if (sm && sm[0]) { long v = strtol(sm, NULL, 10); if (v >= 8 && v <= 1024) c->slab_bytes = (VkDeviceSize)v * 1024ull * 1024ull; }
+    }
 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
