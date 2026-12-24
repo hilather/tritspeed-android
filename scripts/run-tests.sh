@@ -245,6 +245,7 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         engine/vulkan_m1/heretic_edit.zig \
         engine/vulkan_m1/perf_runtime.zig \
         engine/vulkan_m1/ple_decode.zig \
+        engine/vulkan_m1/q4_prepack.zig \
         engine/vulkan_m1/think_template.zig \
         engine/vulkan_m1/ts_gears.zig \
         engine/vulkan_m1/ts_pack.zig \
