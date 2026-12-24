@@ -50,3 +50,36 @@ android {
 dependencies {
     implementation 'com.tom-roush:pdfbox-android:2.0.27.0'
 }
+
+def verifyNativeLibs = tasks.register('verifyNativeLibs') {
+    group = 'verification'
+    description = 'Fails loudly if the required arm64-v8a engine libraries are missing from app/src/main/jniLibs/arm64-v8a/.'
+    doLast {
+        def allowMissing = project.findProperty('TF_ALLOW_MISSING_NATIVE_LIBS')?.toString()?.toBoolean() ?: false
+        if (allowMissing) {
+            logger.warn('TF_ALLOW_MISSING_NATIVE_LIBS=true: skipping native engine library check (APK will not load models).')
+            return
+        }
+        def jniDir = file('src/main/jniLibs/arm64-v8a')
+        def required = ['libtensorfold_vulkan.so', 'libtensorfold_chat.so']
+        def missing = required.findAll { name ->
+            def f = new File(jniDir, name)
+            !f.isFile() || f.length() <= 0L
+        }
+        if (!missing.isEmpty()) {
+            throw new GradleException(
+                "Missing required engine native libraries in ${jniDir}:\n" +
+                missing.collect { "  - ${it}" }.join('\n') + "\n\n" +
+                "app/src/main/jniLibs/ is gitignored so .so binaries are never committed.\n" +
+                "Fix one of:\n" +
+                "  1. Run 'sh scripts/build-native.sh' (or 'sh scripts/build-apk.sh' for a full one-command build).\n" +
+                "  2. Copy prebuilt libtensorfold_vulkan.so and libtensorfold_chat.so into app/src/main/jniLibs/arm64-v8a/.\n" +
+                "  3. For a non-runnable UI-only compile check, pass -PTF_ALLOW_MISSING_NATIVE_LIBS=true."
+            )
+        }
+    }
+}
+
+tasks.matching { it.name == 'mergeDebugJniLibFolders' || it.name == 'mergeReleaseJniLibFolders' }.configureEach {
+    dependsOn verifyNativeLibs
+}
