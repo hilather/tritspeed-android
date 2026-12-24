@@ -2,6 +2,7 @@ const std = @import("std");
 const tok = @import("tokenizer");
 const template = @import("template");
 const engine_mod = @import("vk_engine.zig");
+const shared_ref = @import("qwen4").shared_ref;
 const think_template = @import("think_template.zig");
 const perf = @import("perf_runtime.zig");
 
@@ -53,7 +54,7 @@ fn acquireTokAsset(a: std.mem.Allocator, io: std.Io, dir: []const u8) !*TokAsset
     for ([_][]const u8{ "chat_template.jinja", "tokenizer-compat/chat_template.jinja" }) |name| {
         const path = try std.fs.path.join(a, &.{ dir, name });
         defer a.free(path);
-        if (std.Io.Dir.cwd().readFileAlloc(io, path, a, .limited(16 << 20))) |v| {
+        if (shared_ref.readFileAlloc(a, io, path, .limited(16 << 20))) |v| {
             tmpl_text = v;
             break;
         } else |_| {}
@@ -64,10 +65,20 @@ fn acquireTokAsset(a: std.mem.Allocator, io: std.Io, dir: []const u8) !*TokAsset
     {
         const cfg_path = try std.fs.path.join(a, &.{ dir, "tokenizer_config.json" });
         defer a.free(cfg_path);
-        cfg_text = std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(16 << 20)) catch null;
+        cfg_text = shared_ref.readFileAlloc(a, io, cfg_path, .limited(16 << 20)) catch null;
     }
 
-    var tokenizer = try tok.loadTokenizer(io, a, dir);
+    var tokenizer = blk_tok: {
+        const tok_path = try std.fs.path.join(a, &.{ dir, "tokenizer.json" });
+        defer a.free(tok_path);
+        if (try shared_ref.resolvePathZ(a, tok_path)) |resolved| {
+            defer a.free(resolved);
+            const bytes = try std.Io.Dir.cwd().readFileAlloc(io, resolved, a, .limited(1 << 30));
+            defer a.free(bytes);
+            break :blk_tok try tok.parse(a, bytes);
+        }
+        break :blk_tok try tok.loadTokenizer(io, a, dir);
+    };
     errdefer tokenizer.deinit();
 
     const fresh = try a.create(TokAsset);

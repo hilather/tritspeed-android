@@ -43,6 +43,7 @@ final class ModelManagerDialog {
         void onCancelDownload();
         void onImportFolder(ModelCatalog.ModelEntry target);
         void onVerifyModel(ModelCatalog.ModelEntry target);
+        void onRescanDisk(Runnable onDone);
         void onCatalogChanged();
     }
 
@@ -203,19 +204,33 @@ final class ModelManagerDialog {
             if (dismissed[0]) return;
             cardsBox.removeAllViews();
             EngineCaps caps = host.caps();
-            List<ModelCatalog.ModelEntry> visible = ModelCatalog.visibleEntries(ctx, caps);
+            List<ModelCatalog.ModelEntry> allEntries = ModelCatalog.loadEntries(ctx);
+            List<ModelCatalog.ModelEntry> visible = ModelCatalog.visibleEntries(allEntries, caps);
             ModelCatalog.ModelEntry active = ModelCatalog.activeModel(ctx, caps);
             File ext = ctx.getExternalFilesDir(null);
             long freeBytes = availableStorageBytes(ext);
-            srcStatus.setText("Free storage: " + ModelDownloader.formatBytes(freeBytes)
-                    + (ext != null ? "\nadb push root: " + ext.getAbsolutePath() : ""));
+            SharedModelStore.StorageSummary storage = SharedModelStore.summarizeStorage(ext, allEntries);
+            StringBuilder statusSb = new StringBuilder();
+            statusSb.append("Free storage: ").append(ModelDownloader.formatBytes(freeBytes));
+            if (storage.totalRealOnDiskBytes > 0L) {
+                statusSb.append(" · Models on disk: ").append(ModelDownloader.formatBytes(storage.totalRealOnDiskBytes));
+                if (storage.totalSavedBytes > 0L) {
+                    statusSb.append(" (").append(ModelDownloader.formatBytes(storage.totalSavedBytes)).append(" saved by sharing)");
+                }
+            }
+            if (ext != null) {
+                statusSb.append("\nadb push root: ").append(ext.getAbsolutePath());
+            }
+            srcStatus.setText(statusSb.toString());
 
             for (ModelCatalog.ModelEntry entry : visible) {
                 boolean installed = ModelCatalog.isInstalled(ext, entry);
                 boolean isActive = installed && active != null && entry.id.equals(active.id);
                 boolean isDownloadingThis = entry.id.equals(DownloadService.activeModelId());
                 File dir = ModelCatalog.modelDir(ext, entry);
-                long diskBytes = installed ? ModelCatalog.installedSizeBytes(dir) : 0L;
+                SharedModelStore.ModelDiskUsage usage = installed ? storage.forModel(entry.id) : null;
+                long diskBytes = usage != null ? usage.logicalBytes : (installed ? ModelCatalog.installedSizeBytes(dir) : 0L);
+                long uniqueDiskBytes = usage != null ? usage.uniqueOnDiskBytes : diskBytes;
 
                 LinearLayout card = new LinearLayout(ctx);
                 card.setOrientation(LinearLayout.VERTICAL);
@@ -279,6 +294,22 @@ final class ModelManagerDialog {
                 metaTv.setTextSize(11.5f);
                 metaTv.setTextColor(TEXT_MUTED);
                 card.addView(metaTv);
+
+                if (installed && usage != null) {
+                    String sharedLine = usage.formatSharedLine();
+                    TextView diskTv = new TextView(ctx);
+                    if (!sharedLine.isEmpty()) {
+                        diskTv.setText("On disk: " + ModelDownloader.formatBytes(usage.uniqueOnDiskBytes)
+                                + " unique · " + sharedLine);
+                        diskTv.setTextColor(DOT_READY);
+                    } else {
+                        diskTv.setText("On disk: " + ModelDownloader.formatBytes(usage.uniqueOnDiskBytes));
+                        diskTv.setTextColor(LAVENDER);
+                    }
+                    diskTv.setTextSize(11.5f);
+                    diskTv.setPadding(0, dp(density, 2), 0, 0);
+                    card.addView(diskTv);
+                }
 
                 if (dir != null) {
                     TextView pathTv = new TextView(ctx);
@@ -441,10 +472,18 @@ final class ModelManagerDialog {
                             Toast.makeText(ctx, "Wait for generation to finish before deleting a model.", Toast.LENGTH_SHORT).show();
                             return;
                         }
+                        String delMsg;
+                        if (usage != null && usage.sharedBytes > 0L) {
+                            delMsg = "Removes " + ModelDownloader.formatBytes(uniqueDiskBytes)
+                                    + " unique to " + entry.name + " and its saved reading states. "
+                                    + usage.formatSharedLine() + " will be kept. Your chat text stays.";
+                        } else {
+                            delMsg = "Removes " + ModelDownloader.formatBytes(uniqueDiskBytes)
+                                    + " of model files and any saved reading states for this model. Your chat text stays.";
+                        }
                         new AlertDialog.Builder(ctx, android.R.style.Theme_Material_Dialog_Alert)
                                 .setTitle("Delete " + entry.name + "?")
-                                .setMessage("Removes " + ModelDownloader.formatBytes(diskBytes)
-                                        + " of model files and any saved reading states for this model. Your chat text stays.")
+                                .setMessage(delMsg)
                                 .setPositiveButton("Delete", (d2, w2) -> host.onDeleteModel(entry, () -> ui.post(() -> {
                                     host.onCatalogChanged();
                                     if (!dismissed[0]) rebuildCardsRef[0].run();
@@ -502,10 +541,21 @@ final class ModelManagerDialog {
         });
 
         rescanBtn.setOnClickListener(v -> {
+            if (host.isBusy()) {
+                Toast.makeText(ctx, "Wait for generation to finish before rescanning disk.", Toast.LENGTH_SHORT).show();
+                return;
+            }
             saveUrls(ctx, mfEdit, baseEdit, srcStatus);
-            host.onCatalogChanged();
-            rebuildCardsRef[0].run();
-            Toast.makeText(ctx, "Rescanned local model folders", Toast.LENGTH_SHORT).show();
+            rescanBtn.setEnabled(false);
+            srcStatus.setTextColor(HOTPINK);
+            srcStatus.setText("Rescanning & deduplicating local model folders…");
+            host.onRescanDisk(() -> ui.post(() -> {
+                rescanBtn.setEnabled(true);
+                if (!dismissed[0]) {
+                    srcStatus.setTextColor(TEXT_MUTED);
+                    rebuildCardsRef[0].run();
+                }
+            }));
         });
 
         rebuildCardsRef[0].run();

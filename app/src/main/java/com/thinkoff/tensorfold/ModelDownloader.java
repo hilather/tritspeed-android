@@ -128,6 +128,7 @@ final class ModelDownloader {
     private final ModelCatalog.ModelEntry catalogEntry;
     private final File destDir;
     private final Context appContext;
+    private final String baseUrlOverride;
     private final AtomicBoolean cancelled = new AtomicBoolean(false);
     private final AtomicBoolean deletePartsOnStop = new AtomicBoolean(false);
     private final AtomicBoolean running = new AtomicBoolean(false);
@@ -192,10 +193,16 @@ final class ModelDownloader {
     }
 
     ModelDownloader(Context ctx, Manifest manifest, ModelCatalog.ModelEntry catalogEntry, File destDir) {
-        this.appContext = ctx.getApplicationContext();
+        this(ctx, manifest, catalogEntry, destDir, null);
+    }
+
+    ModelDownloader(Context ctx, Manifest manifest, ModelCatalog.ModelEntry catalogEntry,
+                    File destDir, String baseUrlOverride) {
+        this.appContext = ctx == null ? null : ctx.getApplicationContext();
         this.manifest = manifest;
         this.catalogEntry = catalogEntry;
         this.destDir = destDir;
+        this.baseUrlOverride = baseUrlOverride;
     }
 
     ModelCatalog.ModelEntry getCatalogEntry() { return catalogEntry; }
@@ -394,7 +401,8 @@ final class ModelDownloader {
     static void validateFolder(String folder) throws IOException {
         if (folder == null || folder.isEmpty() || folder.startsWith(".")
                 || folder.contains("/") || folder.contains("\\")
-                || folder.contains("..") || !folder.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")) {
+                || folder.contains("..") || SharedModelStore.isReservedSharedFolder(folder)
+                || !folder.matches("[A-Za-z0-9][A-Za-z0-9._-]{0,127}")) {
             throw new IOException("Unsafe manifest folder: " + folder);
         }
     }
@@ -418,7 +426,7 @@ final class ModelDownloader {
         long done = 0;
         for (ManifestFile f : manifest.files) {
             File target = new File(destDir, f.path);
-            if (target.isFile() && target.length() == f.size) {
+            if (SharedModelStore.resolvedLength(target) == f.size) {
                 done += f.size;
             } else {
                 File part = new File(destDir, f.path + ".part");
@@ -433,8 +441,12 @@ final class ModelDownloader {
     long availableBytes() {
         File probe = destDir.exists() ? destDir : destDir.getParentFile();
         if (probe == null || !probe.exists()) return -1;
-        StatFs stat = new StatFs(probe.getAbsolutePath());
-        return stat.getAvailableBytes();
+        try {
+            StatFs stat = new StatFs(probe.getAbsolutePath());
+            return stat.getAvailableBytes();
+        } catch (Throwable ignored) {
+            return probe.getUsableSpace();
+        }
     }
 
     long remainingBytes() {
@@ -486,6 +498,12 @@ final class ModelDownloader {
     }
 
     private String resolveUrlForDownload(ManifestFile f) throws IOException {
+        if (baseUrlOverride != null && !baseUrlOverride.isEmpty()) {
+            if (catalogEntry != null) {
+                return ModelCatalog.resolveDownloadUrl(catalogEntry, f, baseUrlOverride);
+            }
+            return resolveFileUrl(manifest, f, baseUrlOverride);
+        }
         if (catalogEntry != null) {
             return ModelCatalog.resolveDownloadUrl(catalogEntry, f, ModelCatalog.effectiveBaseUrl(appContext));
         }
@@ -493,11 +511,21 @@ final class ModelDownloader {
     }
 
     private boolean isCustomSourceForDownload() {
+        if (baseUrlOverride != null && !baseUrlOverride.isEmpty()) {
+            return !ModelCatalog.isHuggingFaceHost(baseUrlOverride);
+        }
         if (catalogEntry != null) {
             String base = ModelCatalog.effectiveBaseUrl(appContext);
             return !ModelCatalog.isHuggingFaceHost(base);
         }
         return !customBaseUrl(appContext).isEmpty();
+    }
+
+    /** Package-private synchronous entry point for JVM tests. */
+    void runDownloadSync(Listener listener) {
+        cancelled.set(false);
+        deletePartsOnStop.set(false);
+        runDownload(listener);
     }
 
     private void runDownload(Listener listener) {
@@ -510,8 +538,11 @@ final class ModelDownloader {
                 listener.onError("Could not create model directory: " + destDir.getAbsolutePath());
                 return;
             }
+            File extDir = destDir.getParentFile();
             long doneBeforeStart = currentDownloadedBytes();
             long rem = remainingBytes();
+            long reusableEst = SharedModelStore.estimateReusableBytes(extDir, destDir, manifest.files);
+            long diskRem = Math.max(0L, rem - reusableEst);
             boolean expectsSafetensorsDraft = false;
             for (ManifestFile f : manifest.files) {
                 if ("model.safetensors.index.json".equals(f.path)) {
@@ -520,11 +551,12 @@ final class ModelDownloader {
                 }
             }
             if (expectsSafetensorsDraft && !DraftHeadBuilder.present(destDir)) {
-                rem += DraftHeadBuilder.expectedSize();
+                diskRem += DraftHeadBuilder.expectedSize();
             }
-            long needBytes = rem + SAFETY_MARGIN_BYTES;
+            long needBytes = diskRem + SAFETY_MARGIN_BYTES;
             if (catalogEntry != null && catalogEntry.minFreeBytes > 0L && doneBeforeStart == 0L) {
-                needBytes = Math.max(needBytes, catalogEntry.minFreeBytes);
+                long adjustedMin = Math.max(0L, catalogEntry.minFreeBytes - reusableEst);
+                needBytes = Math.max(needBytes, adjustedMin);
             }
             long avail = availableBytes();
             if (avail >= 0 && needBytes > avail) {
@@ -538,7 +570,7 @@ final class ModelDownloader {
             // Pre-sum already finished files
             for (ManifestFile f : manifest.files) {
                 File target = new File(destDir, f.path);
-                if (target.isFile() && target.length() == f.size) {
+                if (SharedModelStore.resolvedLength(target) == f.size) {
                     completedBeforeCurrent += f.size;
                 }
             }
@@ -551,7 +583,7 @@ final class ModelDownloader {
                 }
                 ManifestFile f = manifest.files.get(i);
                 File target = new File(destDir, f.path);
-                if (target.isFile() && target.length() == f.size) {
+                if (SharedModelStore.resolvedLength(target) == f.size) {
                     continue;
                 }
 
@@ -559,6 +591,44 @@ final class ModelDownloader {
                 if (parent != null && !parent.exists() && !parent.mkdirs()) {
                     listener.onError("Could not create folder: " + parent.getAbsolutePath());
                     return;
+                }
+
+                // Check the shared store (and sibling installed models) BEFORE fetching from the network.
+                if (extDir != null) {
+                    final int fileIdx1 = i + 1;
+                    final long baseDone = completedBeforeCurrent;
+                    final long[] verifiedLocal = {0L};
+                    final long[] lastReuseReport = {0L};
+                    SharedModelStore.ReuseOutcome reused = SharedModelStore.tryReuseForDownload(
+                            extDir, destDir, f, SharedModelStore.defaultLinkMode(), cancelled,
+                            delta -> {
+                                verifiedLocal[0] += delta;
+                                long now = System.currentTimeMillis();
+                                if (now - lastReuseReport[0] >= 300) {
+                                    lastReuseReport[0] = now;
+                                    listener.onProgress(baseDone + Math.min(verifiedLocal[0], f.size),
+                                            manifest.totalBytes, fileIdx1, totalFiles, f.path, 0.0,
+                                            "Verifying shared copy");
+                                }
+                            });
+                    if (reused == SharedModelStore.ReuseOutcome.CANCELLED) {
+                        listener.onPaused(currentDownloadedBytes(), manifest.totalBytes);
+                        return;
+                    }
+                    if (reused == SharedModelStore.ReuseOutcome.REUSED_SHARED
+                            || reused == SharedModelStore.ReuseOutcome.PROMOTED_SIBLING) {
+                        File part = new File(destDir, f.path + ".part");
+                        File partMeta = new File(destDir, f.path + ".part.meta");
+                        if (part.isFile()) part.delete();
+                        if (partMeta.isFile()) partMeta.delete();
+                        if (catalogEntry != null && f.path.equals(catalogEntry.packFile)) {
+                            ModelCatalog.writeVerifiedPackSha(destDir, target, f.sha256);
+                        }
+                        completedBeforeCurrent += f.size;
+                        listener.onProgress(completedBeforeCurrent, manifest.totalBytes,
+                                fileIdx1, totalFiles, f.path, 0.0, "Reused shared file");
+                        continue;
+                    }
                 }
 
                 File part = new File(destDir, f.path + ".part");
@@ -590,7 +660,7 @@ final class ModelDownloader {
                 int mismatches = 0;
                 for (int attempt = 0; !verified; attempt++) {
                     try {
-                        String net = networkProblem(appContext);
+                        String net = appContext == null ? null : networkProblem(appContext);
                         if (net != null) throw new IOException(net);
                         String streamedSha = downloadSingleFile(f, part, completedBeforeCurrent, i + 1, totalFiles, listener);
                         if (cancelled.get()) {
@@ -645,10 +715,15 @@ final class ModelDownloader {
                     }
                 }
 
-                if (target.exists()) target.delete();
-                if (!part.renameTo(target)) {
-                    listener.onError("Could not finalize file: " + f.path);
-                    return;
+                if (extDir != null) {
+                    SharedModelStore.storeVerifiedFile(extDir, part, f.sha256, f.size, target,
+                            SharedModelStore.defaultLinkMode());
+                } else {
+                    if (target.exists()) target.delete();
+                    if (!part.renameTo(target)) {
+                        listener.onError("Could not finalize file: " + f.path);
+                        return;
+                    }
                 }
                 if (catalogEntry != null && f.path.equals(catalogEntry.packFile)) {
                     ModelCatalog.writeVerifiedPackSha(destDir, target, f.sha256);
@@ -661,13 +736,21 @@ final class ModelDownloader {
             for (ManifestCopy c : manifest.copies) {
                 File src = new File(destDir, c.from);
                 File dst = new File(destDir, c.path);
-                if (src.isFile() && (!dst.isFile() || dst.length() != src.length())) {
-                    copyFile(src, dst);
+                File resolvedSrc = SharedModelStore.resolveFile(src);
+                if (resolvedSrc != null && resolvedSrc.isFile()
+                        && SharedModelStore.resolvedLength(dst) != resolvedSrc.length()) {
+                    String srcSha = extDir != null ? SharedModelStore.sharedShaForFile(extDir, src, null) : null;
+                    if (srcSha != null) {
+                        SharedModelStore.linkOrRedirect(extDir, dst, srcSha, resolvedSrc.length(),
+                                SharedModelStore.defaultLinkMode());
+                    } else {
+                        copyFile(resolvedSrc, dst);
+                    }
                 }
             }
 
             // The draft head (two tokens per pass) is built once from safetensors shards when present.
-            if (expectsSafetensorsDraft && new File(destDir, "model.safetensors.index.json").isFile()
+            if (expectsSafetensorsDraft && SharedModelStore.isPresent(new File(destDir, "model.safetensors.index.json"))
                     && !DraftHeadBuilder.present(destDir)) {
                 String src = manifest.repo.substring(manifest.repo.lastIndexOf('/') + 1);
                 boolean built;

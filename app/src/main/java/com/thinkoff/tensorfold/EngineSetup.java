@@ -402,13 +402,15 @@ final class EngineSetup {
         String packName = (entry != null && entry.packFile != null && !entry.packFile.isEmpty())
                 ? entry.packFile : TWINPLANE_PACK_NAME;
         if (modelDir != null) {
-            File local = new File(modelDir, packName);
-            if (local.isFile() && local.canRead() && local.length() > 0L) return local;
+            File local = SharedModelStore.resolveFile(new File(modelDir, packName));
+            if (local != null && local.isFile() && local.canRead() && local.length() > 0L) return local;
         }
         boolean allowFallback = (entry == null || entry.packKind == ModelCatalog.PackKind.TWINPLANE);
-        if (allowFallback && twinplaneFallbackFile != null
-                && twinplaneFallbackFile.isFile() && twinplaneFallbackFile.canRead() && twinplaneFallbackFile.length() > 0L) {
-            return twinplaneFallbackFile;
+        if (allowFallback && twinplaneFallbackFile != null) {
+            File fb = SharedModelStore.resolveFile(twinplaneFallbackFile);
+            if (fb != null && fb.isFile() && fb.canRead() && fb.length() > 0L) {
+                return fb;
+            }
         }
         return null;
     }
@@ -434,13 +436,16 @@ final class EngineSetup {
      */
     static File resolveHereticExpertsPack(File modelDir, File fallbackFile) {
         if (modelDir != null) {
-            File primary = new File(modelDir, HERETIC_EXPERTS_PACK_NAME);
-            if (primary.isFile() && primary.canRead() && primary.length() > 0L) return primary;
-            File alt = new File(modelDir, HERETIC_EXPERTS_ALT_NAME);
-            if (alt.isFile() && alt.canRead() && alt.length() > 0L) return alt;
+            File primary = SharedModelStore.resolveFile(new File(modelDir, HERETIC_EXPERTS_PACK_NAME));
+            if (primary != null && primary.isFile() && primary.canRead() && primary.length() > 0L) return primary;
+            File alt = SharedModelStore.resolveFile(new File(modelDir, HERETIC_EXPERTS_ALT_NAME));
+            if (alt != null && alt.isFile() && alt.canRead() && alt.length() > 0L) return alt;
         }
-        if (fallbackFile != null && fallbackFile.isFile() && fallbackFile.canRead() && fallbackFile.length() > 0L) {
-            return fallbackFile;
+        if (fallbackFile != null) {
+            File fb = SharedModelStore.resolveFile(fallbackFile);
+            if (fb != null && fb.isFile() && fb.canRead() && fb.length() > 0L) {
+                return fb;
+            }
         }
         return null;
     }

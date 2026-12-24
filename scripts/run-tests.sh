@@ -185,6 +185,7 @@ SRC="app/src/main/java/com/thinkoff/tensorfold"
     "$SRC/ChatStore.java" \
     "$SRC/ConnectHttp.java" \
     "$SRC/EngineSetup.java" \
+    "$SRC/SharedModelStore.java" \
     "$SRC/ModelCatalog.java" \
     "$SRC/ModelCheck.java" \
     "$SRC/ModelDownloader.java" \
@@ -209,6 +210,7 @@ SRC="app/src/main/java/com/thinkoff/tensorfold"
     tests/ConnectHttpTest.java \
     tests/ModelCatalogTest.java \
     tests/ModelCheckTest.java \
+    tests/SharedModelStoreTest.java \
     tests/NotesMemoryTest.java \
     tests/ManifestSchemaTest.java \
     tests/ThinkParserTest.java \
@@ -223,7 +225,7 @@ SRC="app/src/main/java/com/thinkoff/tensorfold"
     tests/PdfExtractionTest.java
 
 echo "=== App unit tests ==="
-for cls in SpeechTextTest RichTextTest MarkdownRenderTest AgentToolsParseTest ChatContextTest ChatListFormatTest ChatStoreTest StateStoreTest ConnectHttpTest ModelCatalogTest ModelCheckTest ManifestSchemaTest ThinkParserTest WebToolsTest PerfSettingsTest DraftHeadBuilderTest MemoryCleanerTest FilesAndScreenshotsTest ShareHelperTest LibraryTest; do
+for cls in SpeechTextTest RichTextTest MarkdownRenderTest AgentToolsParseTest ChatContextTest ChatListFormatTest ChatStoreTest StateStoreTest ConnectHttpTest ModelCatalogTest ModelCheckTest SharedModelStoreTest ManifestSchemaTest ThinkParserTest WebToolsTest PerfSettingsTest DraftHeadBuilderTest MemoryCleanerTest FilesAndScreenshotsTest ShareHelperTest LibraryTest; do
     "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" "com.thinkoff.tensorfold.$cls"
 done
 "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.HelpCatalogTest app/src/main/res/raw/help.md
@@ -248,6 +250,7 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         engine/vulkan_m1/think_template.zig \
         engine/vulkan_m1/ts_gears.zig \
         engine/vulkan_m1/ts_pack.zig \
+        engine/zig/src/core/shared_ref.zig \
         engine/zig/src/families/flashnext/ngram_geometry.zig; do
         echo "zig test $tf"
         "$ZIG" test -lc "$tf"

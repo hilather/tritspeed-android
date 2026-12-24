@@ -578,7 +578,126 @@ public final class ChatActivity extends Activity {
      * can be deleted so the download fetches only that one again.
      */
     private void runModelCheck() {
-        runModelCheck(activeModelEntry());
+        java.util.List<ModelCatalog.ModelEntry> installed = ModelCatalog.installedEntries(this, currentCaps());
+        java.util.List<ModelCatalog.ModelEntry> verifiable = new java.util.ArrayList<>();
+        for (ModelCatalog.ModelEntry e : installed) {
+            if (e.hasDownloadFiles()) verifiable.add(e);
+        }
+        if (verifiable.size() > 1) {
+            runModelCheckAll(verifiable);
+        } else {
+            runModelCheck(activeModelEntry());
+        }
+    }
+
+    private void runModelCheckAll(final java.util.List<ModelCatalog.ModelEntry> models) {
+        if (busy) {
+            Toast.makeText(this, "Wait for the current answer to finish first.", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        final File extDir = getExternalFilesDir(null);
+        if (extDir == null) {
+            Toast.makeText(this, "External storage unavailable.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        final java.util.List<ModelCatalog.ModelEntry> allEntries = ModelCatalog.loadEntries(this);
+        final java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+        busy = true;
+        updateActionButton();
+        TextView progress = new TextView(this);
+        progress.setTextColor(TEXT_SOFT);
+        progress.setTextSize(13.5f);
+        progress.setPadding(dp(20), dp(12), dp(20), dp(4));
+        progress.setText("Checking file sizes across " + models.size() + " models...");
+        AlertDialog running = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
+                .setTitle("Check installed models")
+                .setView(progress)
+                .setCancelable(false)
+                .setNegativeButton("Stop", (d, w) -> stop.set(true))
+                .show();
+        final long started = System.nanoTime();
+        final long[] lastShown = {0};
+        new Thread(() -> {
+            java.util.Map<String, String> sharedBlobHashes = new java.util.HashMap<>();
+            java.util.List<ModelCatalog.ModelEntry> checkedEntries = new java.util.ArrayList<>();
+            java.util.List<ModelCheck.Report> reports = new java.util.ArrayList<>();
+            String failed = null;
+            try {
+                for (int mi = 0; mi < models.size(); mi++) {
+                    ModelCatalog.ModelEntry entry = models.get(mi);
+                    File dir = ModelCatalog.modelDir(extDir, entry);
+                    final int modelIdx = mi + 1;
+                    final int modelCnt = models.size();
+                    final String modelName = entry.shortName;
+                    ModelCheck.Report r = ModelCheck.run(extDir, dir, entry.files, entry, allEntries,
+                            sharedBlobHashes, stop, (done, total, i, n, file) -> {
+                                long now = System.nanoTime();
+                                if (now - lastShown[0] < 250_000_000L && done < total) return;
+                                lastShown[0] = now;
+                                double secs = (now - started) / 1e9;
+                                double mbs = secs > 0 ? done / 1e6 / secs : 0;
+                                String text = String.format(java.util.Locale.US,
+                                        "Model %d of %d (%s): %s of %s (%.0f MB/s)\nFile %d of %d: %s",
+                                        modelIdx, modelCnt, modelName,
+                                        ModelDownloader.formatBytes(done), ModelDownloader.formatBytes(total),
+                                        mbs, i, n, file);
+                                onUi(() -> progress.setText(text));
+                            });
+                    checkedEntries.add(entry);
+                    reports.add(r);
+                    if (stop.get()) break;
+                }
+            } catch (Exception e) {
+                failed = e.toString();
+            }
+            final String err = failed;
+            onUi(() -> {
+                running.dismiss();
+                busy = false;
+                updateActionButton();
+                if (err != null) {
+                    showModelCheckReport(null, err, extDir);
+                    return;
+                }
+                StringBuilder combined = new StringBuilder();
+                final java.util.List<File> damagedDirs = new java.util.ArrayList<>();
+                final java.util.List<java.util.List<String>> damagedPaths = new java.util.ArrayList<>();
+                for (int i = 0; i < checkedEntries.size(); i++) {
+                    if (i > 0) combined.append("\n\n");
+                    ModelCatalog.ModelEntry e = checkedEntries.get(i);
+                    ModelCheck.Report r = reports.get(i);
+                    combined.append("=== ").append(e.name).append(" ===\n").append(r.summary());
+                    java.util.List<String> bad = r.toFetchAgain();
+                    if (!bad.isEmpty()) {
+                        damagedDirs.add(ModelCatalog.modelDir(extDir, e));
+                        damagedPaths.add(bad);
+                    }
+                }
+                final String text = combined.toString();
+                AlertDialog.Builder b = new AlertDialog.Builder(ChatActivity.this)
+                        .setTitle("Check installed models")
+                        .setMessage(text)
+                        .setNegativeButton("Close", null)
+                        .setNeutralButton("Copy", (d, w) -> {
+                            android.content.ClipboardManager clip =
+                                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                            clip.setPrimaryClip(android.content.ClipData.newPlainText(AppInfo.APP_NAME + " model check", text));
+                            Toast.makeText(ChatActivity.this, "Copied.", Toast.LENGTH_SHORT).show();
+                        });
+                if (!damagedDirs.isEmpty()) {
+                    b.setPositiveButton("Delete damaged and download again", (d, w) -> {
+                        int gone = 0;
+                        for (int i = 0; i < damagedDirs.size(); i++) {
+                            gone += ModelCheck.deleteDamagedFiles(extDir, damagedDirs.get(i), damagedPaths.get(i));
+                        }
+                        Toast.makeText(ChatActivity.this, gone + " file(s) deleted. Download them again from Models.",
+                                Toast.LENGTH_LONG).show();
+                        refreshModelCheck();
+                    });
+                }
+                b.show();
+            });
+        }, "tf-model-check").start();
     }
 
     private void runModelCheck(ModelCatalog.ModelEntry entry) {
@@ -597,13 +716,15 @@ public final class ChatActivity extends Activity {
             Toast.makeText(this, "The model file list could not be read: " + e.getMessage(), Toast.LENGTH_LONG).show();
             return;
         }
+        final File extDir = getExternalFilesDir(null);
         final File dir = entry != null
-                ? ModelCatalog.modelDir(getExternalFilesDir(null), entry)
+                ? ModelCatalog.modelDir(extDir, entry)
                 : EngineSetup.modelDir(this);
         if (dir == null) {
             Toast.makeText(this, "External storage unavailable.", Toast.LENGTH_LONG).show();
             return;
         }
+        final java.util.List<ModelCatalog.ModelEntry> allEntries = ModelCatalog.loadEntries(this);
         final java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean(false);
         busy = true;
         updateActionButton();
@@ -624,7 +745,8 @@ public final class ChatActivity extends Activity {
             ModelCheck.Report report;
             String failed = null;
             try {
-                report = ModelCheck.run(dir, manifest.files, stop, (done, total, i, n, file) -> {
+                report = ModelCheck.run(extDir, dir, manifest.files, entry, allEntries,
+                        new java.util.HashMap<>(), stop, (done, total, i, n, file) -> {
                     long now = System.nanoTime();
                     if (now - lastShown[0] < 250_000_000L && done < total) return;
                     lastShown[0] = now;
@@ -667,8 +789,7 @@ public final class ChatActivity extends Activity {
         final java.util.List<String> again = r != null ? r.toFetchAgain() : new java.util.ArrayList<>();
         if (!again.isEmpty()) {
             b.setPositiveButton("Delete and download again", (d, w) -> {
-                int gone = 0;
-                for (String path : again) if (new File(dir, path).delete()) gone++;
+                int gone = ModelCheck.deleteDamagedFiles(getExternalFilesDir(null), dir, again);
                 Toast.makeText(this, gone + " file(s) deleted. Download them again from the card, then restart the app.",
                         Toast.LENGTH_LONG).show();
                 refreshModelCheck();
@@ -1301,6 +1422,7 @@ public final class ChatActivity extends Activity {
             @Override public void onCancelDownload() { DownloadService.cancel(ChatActivity.this); }
             @Override public void onImportFolder(ModelCatalog.ModelEntry target) { launchModelFolderImport(target); }
             @Override public void onVerifyModel(ModelCatalog.ModelEntry target) { runModelCheck(target); }
+            @Override public void onRescanDisk(Runnable onDone) { rescanDiskAndDedupe(onDone); }
 
             @Override
             public void onCatalogChanged() {
@@ -1392,7 +1514,7 @@ public final class ChatActivity extends Activity {
                 modelLoadedOnce = false;
             }
             StateStore.deleteStatesForModel(filesDir, target.id);
-            long freed = ModelCatalog.deleteModelFiles(extDir, target);
+            long freed = ModelCatalog.deleteModelFiles(extDir, target, ModelCatalog.loadEntries(ChatActivity.this));
             if (deletingActive) {
                 ModelCatalog.setActiveModelId(ChatActivity.this, "");
                 ModelCatalog.ModelEntry fallback = ModelCatalog.activeModel(ChatActivity.this, currentCaps());
@@ -1409,6 +1531,65 @@ public final class ChatActivity extends Activity {
                 Toast.makeText(ChatActivity.this,
                         "Deleted " + target.name + " (" + ModelDownloader.formatBytes(freed) + " freed)",
                         Toast.LENGTH_LONG).show();
+                if (onDone != null) onDone.run();
+            });
+        });
+    }
+
+    private void rescanDiskAndDedupe(final Runnable onDone) {
+        if (busy || modelImportRunning || ModelDownloader.isAnyRunning()) {
+            Toast.makeText(this, "Wait for the active reply, download, or import to finish first.", Toast.LENGTH_SHORT).show();
+            if (onDone != null) onDone.run();
+            return;
+        }
+        final File extDir = getExternalFilesDir(null);
+        if (extDir == null) {
+            if (onDone != null) onDone.run();
+            return;
+        }
+        ioWorker.execute(() -> {
+            SharedModelStore.DedupeResult result = new SharedModelStore.DedupeResult(0, 0L, 0, 0L);
+            String err = null;
+            try {
+                // Unload idle engine before promoting/deduplicating any shards on disk.
+                java.util.concurrent.CountDownLatch unloadLatch = new java.util.concurrent.CountDownLatch(1);
+                worker.execute(() -> {
+                    try {
+                        EngineBridge.unloadEngine();
+                        modelLoadedOnce = false;
+                        lastTurnTotalPromptTokens = 0;
+                    } finally {
+                        unloadLatch.countDown();
+                    }
+                });
+                unloadLatch.await();
+                result = SharedModelStore.rescanAndDedupe(extDir, ModelCatalog.loadEntries(ChatActivity.this),
+                        SharedModelStore.defaultLinkMode(), null);
+            } catch (Exception e) {
+                err = e.getMessage();
+            }
+            final SharedModelStore.DedupeResult res = result;
+            final String failErr = err;
+            onUi(() -> {
+                if (destroyed) return;
+                updateActiveModelViews();
+                refreshModelCheck();
+                updateActionButton();
+                if (failErr != null) {
+                    Toast.makeText(ChatActivity.this, "Rescan failed: " + failErr, Toast.LENGTH_LONG).show();
+                } else if (res.filesDeduped > 0) {
+                    Toast.makeText(ChatActivity.this,
+                            "Rescanned disk: deduplicated " + res.filesDeduped + " file(s) ("
+                                    + ModelDownloader.formatBytes(res.bytesSaved) + " saved)",
+                            Toast.LENGTH_LONG).show();
+                } else if (res.blobsPruned > 0) {
+                    Toast.makeText(ChatActivity.this,
+                            "Rescanned disk: freed " + ModelDownloader.formatBytes(res.bytesPruned)
+                                    + " of unused shared files",
+                            Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(ChatActivity.this, "Rescanned local model folders", Toast.LENGTH_SHORT).show();
+                }
                 if (onDone != null) onDone.run();
             });
         });
@@ -1469,24 +1650,30 @@ public final class ChatActivity extends Activity {
                 }
                 String rootDocId = android.provider.DocumentsContract.getTreeDocumentId(treeUri);
                 // 1. Measure source bytes and check free space before touching existing files or engine state.
+                // Files whose manifest sha256 already exists in the shared store can be stream-verified
+                // without duplicating their bytes onto disk.
                 long[] totalSourceBytes = {0L};
-                measureSafTreeBytes(treeUri, rootDocId, "", totalSourceBytes);
+                long[] reusableFromShared = {0L};
+                measureSafTreeBytes(treeUri, rootDocId, "", totalSourceBytes, manifestByPath, extDir, reusableFromShared);
                 long freeBytes = extDir.getUsableSpace();
-                long requiredBytes = totalSourceBytes[0] + (512L * 1024L * 1024L);
+                long netBytes = Math.max(0L, totalSourceBytes[0] - reusableFromShared[0]);
+                long requiredBytes = netBytes + (512L * 1024L * 1024L);
                 if (freeBytes < requiredBytes) {
                     throw new java.io.IOException("Not enough free storage (need "
                             + ModelDownloader.formatBytes(requiredBytes) + ", have "
                             + ModelDownloader.formatBytes(freeBytes) + ")");
                 }
 
-                // 2. Copy into staging folder, verifying SHA-256 for any file listed in the manifest.
+                // 2. Copy into staging folder, verifying SHA-256 and deduplicating against the shared store.
                 deleteTreeQuietly(stagingDir);
                 if (!stagingDir.mkdirs()) {
                     throw new java.io.IOException("Could not create staging folder: " + stagingDir.getName());
                 }
                 int[] count = {0};
+                long[] dedupedBytes = {0L};
                 String[] verifiedPackSha = {null};
-                copySafTreeToDir(treeUri, rootDocId, stagingDir, "", count, manifestByPath, target.packFile, verifiedPackSha);
+                copySafTreeToDir(treeUri, rootDocId, extDir, stagingDir, "", count, dedupedBytes,
+                        manifestByPath, target.packFile, verifiedPackSha);
                 if (count[0] <= 0) {
                     throw new java.io.IOException("Selected folder contained no files.");
                 }
@@ -1524,6 +1711,13 @@ public final class ChatActivity extends Activity {
                 // atomically swap stagingDir -> destDir, and delete backup only after swap succeeds.
                 ModelCatalog.commitStagedImport(extDir, target, stagingDir, verifiedPackSha[0]);
 
+                // 6. Dedupe remaining files in destDir against any sibling installed model folders
+                // (verifying full SHA-256, never trusting size alone) and prune any orphaned shared blobs.
+                SharedModelStore.DedupeResult postDedupe = SharedModelStore.dedupeModelDirectory(
+                        extDir, destDir, SharedModelStore.defaultLinkMode(), null);
+                SharedModelStore.pruneUnreferencedBlobs(extDir, ModelCatalog.loadEntries(ChatActivity.this));
+                final long totalSharedSaved = dedupedBytes[0] + postDedupe.bytesSaved;
+
                 boolean installed = ModelCatalog.isInstalled(extDir, target);
                 if (installed && ModelCatalog.savedActiveModelId(ChatActivity.this).isEmpty()) {
                     ModelCatalog.setActiveModelId(ChatActivity.this, target.id);
@@ -1535,8 +1729,11 @@ public final class ChatActivity extends Activity {
                     refreshModelCheck();
                     updateActionButton();
                     setStatus(installed ? ("Imported " + target.name) : readyStatusText(), DOT_READY, false);
+                    String sharedNote = totalSharedSaved > 0L
+                            ? (" (" + ModelDownloader.formatBytes(totalSharedSaved) + " shared)")
+                            : "";
                     Toast.makeText(ChatActivity.this,
-                            "Imported " + count[0] + " files for " + target.name,
+                            "Imported " + count[0] + " files for " + target.name + sharedNote,
                             Toast.LENGTH_LONG).show();
                 });
             } catch (Exception e) {
@@ -1555,7 +1752,9 @@ public final class ChatActivity extends Activity {
         });
     }
 
-    private void measureSafTreeBytes(Uri treeUri, String parentDocId, String relPrefix, long[] totalBytes) throws Exception {
+    private void measureSafTreeBytes(Uri treeUri, String parentDocId, String relPrefix, long[] totalBytes,
+                                     java.util.Map<String, ModelDownloader.ManifestFile> manifestByPath,
+                                     File extDir, long[] reusableFromShared) throws Exception {
         Uri childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
         String[] cols = {
                 android.provider.DocumentsContract.Document.COLUMN_DOCUMENT_ID,
@@ -1576,15 +1775,27 @@ public final class ChatActivity extends Activity {
                 String rel = relPrefix.isEmpty() ? name : (relPrefix + "/" + name);
                 ModelDownloader.validateRelativePath(rel);
                 if (android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
-                    measureSafTreeBytes(treeUri, docId, rel, totalBytes);
+                    measureSafTreeBytes(treeUri, docId, rel, totalBytes, manifestByPath, extDir, reusableFromShared);
                 } else {
                     totalBytes[0] += size;
+                    if (manifestByPath != null && extDir != null) {
+                        ModelDownloader.ManifestFile mf = manifestByPath.get(rel);
+                        if (mf != null && mf.size > 0L) {
+                            try {
+                                File blob = SharedModelStore.blobFile(extDir, mf.sha256);
+                                if (blob.isFile() && blob.length() == mf.size) {
+                                    reusableFromShared[0] += Math.min(size, mf.size);
+                                }
+                            } catch (Exception ignored) {}
+                        }
+                    }
                 }
             }
         }
     }
 
-    private void copySafTreeToDir(Uri treeUri, String parentDocId, File destRoot, String relPrefix, int[] copied,
+    private void copySafTreeToDir(Uri treeUri, String parentDocId, File extDir, File destRoot, String relPrefix,
+                                  int[] copied, long[] dedupedBytes,
                                   java.util.Map<String, ModelDownloader.ManifestFile> manifestByPath,
                                   String packFileRel, String[] verifiedPackSha) throws Exception {
         Uri childrenUri = android.provider.DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocId);
@@ -1607,40 +1818,83 @@ public final class ChatActivity extends Activity {
                 if (android.provider.DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
                     File sub = new File(destRoot, rel);
                     if (!sub.exists()) sub.mkdirs();
-                    copySafTreeToDir(treeUri, docId, destRoot, rel, copied, manifestByPath, packFileRel, verifiedPackSha);
+                    copySafTreeToDir(treeUri, docId, extDir, destRoot, rel, copied, dedupedBytes,
+                            manifestByPath, packFileRel, verifiedPackSha);
                 } else {
                     Uri fileUri = android.provider.DocumentsContract.buildDocumentUriUsingTree(treeUri, docId);
                     File dst = new File(destRoot, rel);
                     File parent = dst.getParentFile();
                     if (parent != null && !parent.exists()) parent.mkdirs();
                     ModelDownloader.ManifestFile mf = manifestByPath != null ? manifestByPath.get(rel) : null;
-                    java.security.MessageDigest md = mf != null ? java.security.MessageDigest.getInstance("SHA-256") : null;
-                    long written = 0L;
-                    try (java.io.InputStream in = getContentResolver().openInputStream(fileUri);
-                         java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
-                        if (in == null) continue;
-                        byte[] buf = new byte[256 * 1024];
-                        int n;
-                        while ((n = in.read(buf)) != -1) {
-                            out.write(buf, 0, n);
-                            if (md != null) md.update(buf, 0, n);
-                            written += n;
+
+                    // Fast path: if manifest pins sha256 and a verified shared blob already exists, stream-hash
+                    // the imported file without writing a multi-GB duplicate copy to disk.
+                    boolean linkedDirectly = false;
+                    if (mf != null && extDir != null) {
+                        Boolean sharedBlobOk = SharedModelStore.verifySharedBlob(extDir, mf.sha256, mf.size, null, null);
+                        if (Boolean.TRUE.equals(sharedBlobOk)) {
+                            java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                            long readBytes = 0L;
+                            try (java.io.InputStream in = getContentResolver().openInputStream(fileUri)) {
+                                if (in == null) continue;
+                                byte[] buf = new byte[256 * 1024];
+                                int n;
+                                while ((n = in.read(buf)) != -1) {
+                                    md.update(buf, 0, n);
+                                    readBytes += n;
+                                }
+                            }
+                            if (mf.size > 0L && readBytes != mf.size) {
+                                throw new java.io.IOException("Size mismatch for " + rel + " (expected "
+                                        + mf.size + ", got " + readBytes + ")");
+                            }
+                            String gotSha = ModelCheck.hex(md.digest());
+                            if (!gotSha.equalsIgnoreCase(mf.sha256)) {
+                                throw new java.io.IOException("Checksum mismatch for " + rel);
+                            }
+                            SharedModelStore.linkOrRedirect(extDir, dst, gotSha, readBytes,
+                                    SharedModelStore.defaultLinkMode());
+                            if (packFileRel != null && packFileRel.equals(rel) && verifiedPackSha != null && verifiedPackSha.length > 0) {
+                                verifiedPackSha[0] = gotSha;
+                            }
+                            if (dedupedBytes != null) dedupedBytes[0] += readBytes;
+                            linkedDirectly = true;
                         }
                     }
-                    if (mf != null) {
-                        if (mf.size > 0L && written != mf.size) {
-                            throw new java.io.IOException("Size mismatch for " + rel + " (expected "
-                                    + mf.size + ", got " + written + ")");
+
+                    if (!linkedDirectly) {
+                        java.security.MessageDigest md = java.security.MessageDigest.getInstance("SHA-256");
+                        long written = 0L;
+                        try (java.io.InputStream in = getContentResolver().openInputStream(fileUri);
+                             java.io.FileOutputStream out = new java.io.FileOutputStream(dst)) {
+                            if (in == null) continue;
+                            byte[] buf = new byte[256 * 1024];
+                            int n;
+                            while ((n = in.read(buf)) != -1) {
+                                out.write(buf, 0, n);
+                                md.update(buf, 0, n);
+                                written += n;
+                            }
                         }
-                        byte[] d = md.digest();
-                        StringBuilder hex = new StringBuilder(64);
-                        for (byte b : d) hex.append(String.format(java.util.Locale.US, "%02x", b & 0xff));
-                        String gotSha = hex.toString();
-                        if (!gotSha.equalsIgnoreCase(mf.sha256)) {
-                            throw new java.io.IOException("Checksum mismatch for " + rel);
+                        String gotSha = ModelCheck.hex(md.digest());
+                        if (mf != null) {
+                            if (mf.size > 0L && written != mf.size) {
+                                throw new java.io.IOException("Size mismatch for " + rel + " (expected "
+                                        + mf.size + ", got " + written + ")");
+                            }
+                            if (!gotSha.equalsIgnoreCase(mf.sha256)) {
+                                throw new java.io.IOException("Checksum mismatch for " + rel);
+                            }
+                            if (packFileRel != null && packFileRel.equals(rel) && verifiedPackSha != null && verifiedPackSha.length > 0) {
+                                verifiedPackSha[0] = gotSha;
+                            }
                         }
-                        if (packFileRel != null && packFileRel.equals(rel) && verifiedPackSha != null && verifiedPackSha.length > 0) {
-                            verifiedPackSha[0] = gotSha;
+                        // If a verified blob with this exact SHA-256 already exists in the shared store, dedupe now.
+                        if (extDir != null && written > 0L
+                                && Boolean.TRUE.equals(SharedModelStore.verifySharedBlob(extDir, gotSha, written, null, null))) {
+                            SharedModelStore.linkOrRedirect(extDir, dst, gotSha, written,
+                                    SharedModelStore.defaultLinkMode());
+                            if (dedupedBytes != null) dedupedBytes[0] += written;
                         }
                     }
                     copied[0]++;

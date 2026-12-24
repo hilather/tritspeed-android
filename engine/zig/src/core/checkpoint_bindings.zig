@@ -1,13 +1,14 @@
 //! A checkpoint index assigns each selected tensor to its actual mapped shard, before any tensor bytes are used.
 const std = @import("std");
 const st = @import("safetensors.zig");
+const shared_ref = @import("shared_ref.zig");
 
 pub fn validate(a: std.mem.Allocator, io: std.Io, dir: []const u8, paths: []const [:0]u8, files: []const st.File, prefixes: []const []const u8) !void {
     var arena = std.heap.ArenaAllocator.init(a);
     defer arena.deinit();
     const scratch = arena.allocator();
     const path = try std.fs.path.join(scratch, &.{ dir, "model.safetensors.index.json" });
-    const text = std.Io.Dir.cwd().readFileAlloc(io, path, scratch, .limited(st.index.max_bytes)) catch |err|
+    const text = shared_ref.readFileAlloc(scratch, io, path, .limited(st.index.max_bytes)) catch |err|
         return if (err == error.FileNotFound) {} else err;
     const names = try scratch.alloc([]const u8, paths.len);
     for (paths, names) |p, *n| n.* = p[dir.len + 1 ..];

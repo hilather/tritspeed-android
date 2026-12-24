@@ -3,6 +3,7 @@
 const std = @import("std");
 pub const mapped_tables = @import("mapped_tables.zig");
 const Io = std.Io;
+const shared_ref = @import("shared_ref.zig");
 pub const index = @import("checkpoint_index.zig");
 /// Rows a lookup reads from a mapped tensor, advised to the OS ahead of the reads (see mapped_rows.zig).
 pub const mapped_rows = @import("mapped_rows.zig");
@@ -198,7 +199,10 @@ pub const Metadata = struct {
     arena: std.heap.ArenaAllocator,
 
     pub fn read(gpa: std.mem.Allocator, io: Io, path: []const u8) !Metadata {
-        const file = try Io.Dir.cwd().openFile(io, path, .{});
+        const resolved = try shared_ref.resolvePathZ(gpa, path);
+        defer if (resolved) |r| gpa.free(r);
+        const eff_path: []const u8 = if (resolved) |r| r else path;
+        const file = try Io.Dir.cwd().openFile(io, eff_path, .{});
         defer file.close(io);
         const size = std.math.cast(usize, try file.length(io)) orelse return error.BadSafetensors;
         var prefix: [8]u8 = undefined;
@@ -250,7 +254,10 @@ pub const File = struct {
     }
     /// The file with only names under `prefixes` indexed (an empty list: every name).
     pub fn openPrefixes(gpa: std.mem.Allocator, io: Io, path: []const u8, prefixes: []const []const u8) !File {
-        return openHandlePrefixes(gpa, io, try Io.Dir.cwd().openFile(io, path, .{}), path, prefixes);
+        const resolved = try shared_ref.resolvePathZ(gpa, path);
+        defer if (resolved) |r| gpa.free(r);
+        const eff_path: []const u8 = if (resolved) |r| r else path;
+        return openHandlePrefixes(gpa, io, try Io.Dir.cwd().openFile(io, eff_path, .{}), eff_path, prefixes);
     }
 
     /// As `openPrefixes`, taking ownership of an already-opened descriptor (`label` recorded in `.path`).
@@ -298,7 +305,10 @@ pub const File = struct {
     /// The file with every name indexed and nothing mapped, for an address space smaller than the file.
     pub fn openLazy(gpa: std.mem.Allocator, io: Io, path: []const u8) !File {
         if (comptime !Lazy.supported) return error.LazyMapsUnsupported;
-        var file = try Io.Dir.cwd().openFile(io, path, .{});
+        const resolved = try shared_ref.resolvePathZ(gpa, path);
+        defer if (resolved) |r| gpa.free(r);
+        const eff_path: []const u8 = if (resolved) |r| r else path;
+        var file = try Io.Dir.cwd().openFile(io, eff_path, .{});
         errdefer file.close(io);
         const len = std.math.cast(usize, try file.length(io)) orelse return error.BadSafetensors;
         if (len < 8) return error.BadSafetensors;
@@ -310,7 +320,7 @@ pub const File = struct {
         const text = try arena.allocator().alloc(u8, header_len);
         if (try file.readPositionalAll(io, text, 8) != text.len) return error.BadSafetensors;
         const names = try parseHeader(arena.allocator(), text, len - 8 - header_len);
-        const own = try arena.allocator().dupeSentinel(u8, path, 0);
+        const own = try arena.allocator().dupeSentinel(u8, eff_path, 0);
         const lazy = try arena.allocator().create(Lazy);
         lazy.* = .{};
         lazy.clock = &lazy.ticks;

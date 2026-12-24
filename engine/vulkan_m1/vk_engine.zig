@@ -3,6 +3,7 @@ const builtin = @import("builtin");
 const qwen4 = @import("qwen4");
 const cfg = qwen4.config;
 const reader_mod = qwen4.reader;
+const shared_ref = qwen4.shared_ref;
 const tensor_bytes = @import("tensor_bytes.zig");
 const ngram = @import("hybrid_ngram");
 const ple_decode = @import("ple_decode.zig");
@@ -561,8 +562,12 @@ const TsPackInfo = struct {
 };
 
 fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPackInfo {
-    const ep = std.c.getenv("TF_VK_TS_PACK") orelse return null;
-    if (std.mem.span(ep).len == 0) return null;
+    const ep_raw = std.c.getenv("TF_VK_TS_PACK") orelse return null;
+    const ep_slice = std.mem.span(ep_raw);
+    if (ep_slice.len == 0) return null;
+    const ep_resolved = shared_ref.resolvePathZ(a, ep_slice) catch null;
+    defer if (ep_resolved) |res_path| a.free(res_path);
+    const ep: [*:0]const u8 = if (ep_resolved) |res_path| res_path.ptr else ep_raw;
     const fd = std.c.open(ep, .{ .ACCMODE = .RDONLY });
     if (fd < 0) {
         std.debug.print("VK_TS_PACK open failed: {s}\n", .{std.mem.span(ep)});
@@ -1040,7 +1045,10 @@ const ExpertCache = struct {
             const sc_path = std.fmt.allocPrintSentinel(a, "{s}/mtp_experts_nvfp4.safetensors", .{dir}, 0) catch null;
             defer if (sc_path) |p| a.free(p);
             if (sc_path) |p| {
-                const bfd = std.c.open(p.ptr, .{ .ACCMODE = .RDONLY });
+                const sc_res = shared_ref.resolvePathZ(a, p) catch null;
+                defer if (sc_res) |res_path| a.free(res_path);
+                const eff_p: [*:0]const u8 = if (sc_res) |res_path| res_path.ptr else p.ptr;
+                const bfd = std.c.open(eff_p, .{ .ACCMODE = .RDONLY });
                 if (bfd >= 0) {
                     var hdr_len_buf: [8]u8 = undefined;
                     if (preadAll(bfd, &hdr_len_buf, 0)) {
@@ -1051,7 +1059,7 @@ const ExpertCache = struct {
                         ec.buf_fds[fi] = bfd;
                         ec.mtp_sidecar_fd = bfd;
                         if (want_odirect) {
-                            const dfd = openDirect(p.ptr);
+                            const dfd = openDirect(eff_p);
                             if (dfd >= 0) {
                                 ec.dir_fds[fi] = dfd;
                                 ec.use_odirect[fi] = true;
@@ -3959,7 +3967,7 @@ pub const VkQwen4Engine = struct {
         var p: cfg.Problem = .{};
         const cfg_path = try std.fs.path.join(a, &.{ dir, "config.json" });
         defer a.free(cfg_path);
-        const cfg_txt = try std.Io.Dir.cwd().readFileAlloc(io, cfg_path, a, .limited(1 << 24));
+        const cfg_txt = try shared_ref.readFileAlloc(a, io, cfg_path, .limited(1 << 24));
         defer a.free(cfg_txt);
         var mc = try cfg.parse(a, cfg_txt, &p);
         errdefer mc.deinit();
@@ -4065,7 +4073,10 @@ pub const VkQwen4Engine = struct {
             }
             const sc_path = std.fmt.allocPrintSentinel(a, "{s}/mtp_experts_nvfp4.safetensors", .{dir}, 0) catch break :blk false;
             defer a.free(sc_path);
-            const fd = std.c.open(sc_path.ptr, .{ .ACCMODE = .RDONLY });
+            const sc_res = shared_ref.resolvePathZ(a, sc_path) catch null;
+            defer if (sc_res) |res_path| a.free(res_path);
+            const eff_sc: [*:0]const u8 = if (sc_res) |res_path| res_path.ptr else sc_path.ptr;
+            const fd = std.c.open(eff_sc, .{ .ACCMODE = .RDONLY });
             if (fd >= 0) {
                 _ = std.c.close(fd);
                 break :blk true;
@@ -5128,7 +5139,10 @@ pub const VkQwen4Engine = struct {
         if (std.c.getenv("TF_VK_HERETIC_EDIT")) |hp| {
             const hpath = std.mem.span(hp);
             if (hpath.len > 0) {
-                var hpack = try heretic.loadFile(a, hpath);
+                const h_res = shared_ref.resolvePathZ(a, hpath) catch null;
+                defer if (h_res) |res_path| a.free(res_path);
+                const eff_hpath: []const u8 = if (h_res) |res_path| res_path else hpath;
+                var hpack = try heretic.loadFile(a, eff_hpath);
                 errdefer hpack.deinit(a);
                 if (hpack.hdr.n_embd != D or hpack.hdr.n_expert != NE) return error.HereticShapeMismatch;
                 if (std.c.getenv("TF_VK_HERETIC_EXPERTS_ONLY")) |ev| {

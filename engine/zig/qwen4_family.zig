@@ -6,6 +6,7 @@ pub const Problem = family.Problem;
 pub const graph = family.graph;
 pub const weights = family.weights;
 pub const reader = family.reader;
+pub const shared_ref = @import("core").shared_ref;
 test {
     _ = family;
 }

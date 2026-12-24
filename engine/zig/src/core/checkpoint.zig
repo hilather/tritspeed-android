@@ -3,6 +3,7 @@
 const std = @import("std");
 const Io = std.Io;
 const st = @import("safetensors.zig");
+const shared_ref = @import("shared_ref.zig");
 const index_format = @import("checkpoint_index.zig");
 const prefetching = @import("checkpoint_prefetch.zig");
 
@@ -24,7 +25,7 @@ pub fn shardFiles(gpa: std.mem.Allocator, io: Io, dir: []const u8) ![][:0]u8 {
     }
     const index = try std.fs.path.join(gpa, &.{ dir, "model.safetensors.index.json" });
     defer gpa.free(index);
-    if (Io.Dir.cwd().readFileAlloc(io, index, gpa, .limited(1 << 26))) |text| {
+    if (shared_ref.readFileAlloc(gpa, io, index, .limited(1 << 26))) |text| {
         defer gpa.free(text);
         const parsed = try std.json.parseFromSlice(std.json.Value, gpa, text, .{});
         defer parsed.deinit();
@@ -568,5 +569,45 @@ test "a checkpoint whose index names shards in a folder opens and reads them" {
     var ck = try Checkpoint.openModel(gpa, io, dir);
     defer ck.close();
     _ = try ck.get("a");
+    try std.testing.expectEqual(@as(usize, 0), ck.unused());
+}
+
+test "a checkpoint whose index and shards are TF_SHARED_REF_V1 redirects opens and resolves to shared blobs" {
+    const io = std.testing.io;
+    const gpa = std.testing.allocator;
+    var tmp = std.testing.tmpDir(.{});
+    defer tmp.cleanup();
+
+    const idx_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    const shard_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+    const idx_body = "{\"weight_map\":{\"a\":\"model-00001-of-00001.safetensors\"}}";
+    const image = try testImage(gpa, "a", 16);
+    defer gpa.free(image);
+    for (image[image.len - 16 ..], 0..) |*b, i| b.* = @truncate(0xA0 + i);
+
+    try tmp.dir.createDirPath(io, "shared/sha256/11");
+    try tmp.dir.createDirPath(io, "shared/sha256/22");
+    try tmp.dir.createDirPath(io, "OnePlane");
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/sha256/11/" ++ idx_sha, .data = idx_body });
+    try tmp.dir.writeFile(io, .{ .sub_path = "shared/sha256/22/" ++ shard_sha, .data = image });
+
+    const idx_ref = try std.fmt.allocPrint(gpa, "TF_SHARED_REF_V1\nsha256={s}\nsize={d}\ntarget=../shared/sha256/11/{s}\n", .{ idx_sha, idx_body.len, idx_sha });
+    defer gpa.free(idx_ref);
+    const shard_ref = try std.fmt.allocPrint(gpa, "TF_SHARED_REF_V1\nsha256={s}\nsize={d}\ntarget=../shared/sha256/22/{s}\n", .{ shard_sha, image.len, shard_sha });
+    defer gpa.free(shard_ref);
+
+    try tmp.dir.writeFile(io, .{ .sub_path = "OnePlane/model.safetensors.index.json", .data = idx_ref });
+    try tmp.dir.writeFile(io, .{ .sub_path = "OnePlane/model-00001-of-00001.safetensors", .data = shard_ref });
+
+    const root = try tmp.dir.realPathFileAlloc(io, ".", gpa);
+    defer gpa.free(root);
+    const model_dir = try std.fs.path.join(gpa, &.{ root, "OnePlane" });
+    defer gpa.free(model_dir);
+
+    var ck = try Checkpoint.openModel(gpa, io, model_dir);
+    defer ck.close();
+    const t = try ck.get("a");
+    try std.testing.expectEqualSlices(u8, image[image.len - 16 ..], t.bytes);
+    try std.testing.expect(std.mem.endsWith(u8, ck.files.items[0].path, "/shared/sha256/22/" ++ shard_sha));
     try std.testing.expectEqual(@as(usize, 0), ck.unused());
 }

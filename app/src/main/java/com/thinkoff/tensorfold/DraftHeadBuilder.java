@@ -60,8 +60,8 @@ final class DraftHeadBuilder {
      * exact quantized payload size, regardless of the checkpoint name recorded in __metadata__.
      */
     static boolean present(File modelDir) {
-        File f = new File(modelDir, FILE_NAME);
-        if (!f.isFile()) return false;
+        File f = SharedModelStore.resolveFile(new File(modelDir, FILE_NAME));
+        if (f == null || !f.isFile()) return false;
         long len = f.length();
         if (len <= 8L + EXPECTED_DATA_BYTES) return false;
         try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
@@ -89,9 +89,9 @@ final class DraftHeadBuilder {
     }
 
     static boolean build(File modelDir, File outDir, String sourceName, Progress progress) throws Exception {
-        JSONObject idx = readJson(new File(modelDir, "model.safetensors.index.json")).getJSONObject("weight_map");
-        File shGu = new File(modelDir, idx.getString(K_GU));
-        File shDn = new File(modelDir, idx.getString(K_DN));
+        JSONObject idx = readJson(SharedModelStore.resolveFile(new File(modelDir, "model.safetensors.index.json"))).getJSONObject("weight_map");
+        File shGu = SharedModelStore.resolveFile(new File(modelDir, idx.getString(K_GU)));
+        File shDn = SharedModelStore.resolveFile(new File(modelDir, idx.getString(K_DN)));
         Header hGu = readHeader(shGu);
         Header hDn = readHeader(shDn);
         JSONObject iGu = hGu.json.getJSONObject(K_GU);

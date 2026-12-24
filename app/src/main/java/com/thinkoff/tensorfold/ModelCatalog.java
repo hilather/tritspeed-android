@@ -706,32 +706,31 @@ final class ModelCatalog {
 
     static boolean isInstalledDir(File dir, ModelEntry entry) {
         if (entry == null || dir == null || !dir.isDirectory() || !dir.canRead() || !dir.canExecute()) return false;
-        File cfg = new File(dir, "config.json");
-        File tok = new File(dir, "tokenizer.json");
-        if (!cfg.isFile() || cfg.length() <= 0L || !tok.isFile() || tok.length() <= 0L) return false;
+        if (SharedModelStore.resolvedLength(new File(dir, "config.json")) <= 0L
+                || SharedModelStore.resolvedLength(new File(dir, "tokenizer.json")) <= 0L) return false;
 
         if (entry.hasDownloadFiles()) {
             ModelCheck.Report sizes = ModelCheck.sizes(dir, entry.files);
             return sizes.count(ModelCheck.State.MISSING) == 0 && sizes.count(ModelCheck.State.WRONG_SIZE) == 0;
         }
-        File pack = new File(dir, entry.packFile);
-        if (pack.isFile() && pack.length() > 0L) return true;
+        if (SharedModelStore.resolvedLength(new File(dir, entry.packFile)) > 0L) return true;
         if (entry.packKind == PackKind.TWINPLANE) {
-            File idx = new File(dir, "model.safetensors.index.json");
-            File last = new File(dir, "model-00011-of-00011.safetensors");
-            return idx.isFile() && idx.length() > 0L && last.isFile() && last.length() > 0L;
+            return SharedModelStore.resolvedLength(new File(dir, "model.safetensors.index.json")) > 0L
+                    && SharedModelStore.resolvedLength(new File(dir, "model-00011-of-00011.safetensors")) > 0L;
         }
         return false;
     }
 
     /** Records a SHA-256 verified pack file's identity (name, size, mtime, and 64 KiB head/tail sample). */
     static void writeVerifiedPackSha(File modelDir, File packFile, String sha256) {
-        if (modelDir == null || packFile == null || !packFile.isFile() || sha256 == null || sha256.isEmpty()) return;
+        if (modelDir == null || packFile == null || sha256 == null || sha256.isEmpty()) return;
+        File resolved = SharedModelStore.resolveFile(packFile);
+        if (resolved == null || !resolved.isFile()) return;
         try {
             File marker = new File(modelDir, VERIFIED_PACK_MARKER);
-            String sample = fastFileFingerprint(packFile);
-            String body = packFile.getName() + "\n" + packFile.length() + "\n"
-                    + packFile.lastModified() + "\n" + sha256.trim().toLowerCase(Locale.US)
+            String sample = fastFileFingerprint(resolved, packFile.getName());
+            String body = packFile.getName() + "\n" + resolved.length() + "\n"
+                    + resolved.lastModified() + "\n" + sha256.trim().toLowerCase(Locale.US)
                     + "\n" + sample;
             Files.write(marker.toPath(), body.getBytes(StandardCharsets.UTF_8));
         } catch (Exception ignored) {}
@@ -739,7 +738,9 @@ final class ModelCatalog {
 
     /** Returns the verified SHA-256 only if the on-disk packFile matches name, size, mtime, and 64 KiB head/tail sample. */
     static String readVerifiedPackSha(File modelDir, File packFile) {
-        if (modelDir == null || packFile == null || !packFile.isFile()) return "";
+        if (modelDir == null || packFile == null) return "";
+        File resolved = SharedModelStore.resolveFile(packFile);
+        if (resolved == null || !resolved.isFile()) return "";
         File marker = new File(modelDir, VERIFIED_PACK_MARKER);
         if (!marker.isFile()) return "";
         try {
@@ -747,12 +748,12 @@ final class ModelCatalog {
             String[] lines = raw.split("\n", -1);
             if (lines.length < 5) return "";
             if (!packFile.getName().equals(lines[0])) return "";
-            if (packFile.length() != Long.parseLong(lines[1])) return "";
-            if (packFile.lastModified() != Long.parseLong(lines[2])) return "";
+            if (resolved.length() != Long.parseLong(lines[1])) return "";
+            if (resolved.lastModified() != Long.parseLong(lines[2])) return "";
             String sha = lines[3].trim().toLowerCase(Locale.US);
             if (!sha.matches("[0-9a-f]{64}")) return "";
             String recordedSample = lines[4].trim();
-            if (recordedSample.isEmpty() || !recordedSample.equals(fastFileFingerprint(packFile))) return "";
+            if (recordedSample.isEmpty() || !recordedSample.equals(fastFileFingerprint(resolved, packFile.getName()))) return "";
             return sha;
         } catch (Exception ignored) {
             return "";
@@ -769,17 +770,24 @@ final class ModelCatalog {
         if (entry == null) return "none";
         if (modelDir != null && modelDir.isDirectory()) {
             File pack = new File(modelDir, entry.packFile);
-            if (pack.isFile() && pack.length() > 0L) {
+            File resolvedPack = SharedModelStore.resolveFile(pack);
+            if (resolvedPack != null && resolvedPack.isFile() && resolvedPack.length() > 0L) {
                 String verifiedSha = readVerifiedPackSha(modelDir, pack);
                 if (!verifiedSha.isEmpty()) {
                     return verifiedSha.substring(0, 16);
                 }
-                return fastFileFingerprint(pack);
+                return fastFileFingerprint(resolvedPack, pack.getName());
             }
             File idx = new File(modelDir, "model.safetensors.index.json");
-            if (idx.isFile() && idx.length() > 0L) return fastFileFingerprint(idx);
+            File resolvedIdx = SharedModelStore.resolveFile(idx);
+            if (resolvedIdx != null && resolvedIdx.isFile() && resolvedIdx.length() > 0L) {
+                return fastFileFingerprint(resolvedIdx, idx.getName());
+            }
             File cfg = new File(modelDir, "config.json");
-            if (cfg.isFile() && cfg.length() > 0L) return fastFileFingerprint(cfg);
+            File resolvedCfg = SharedModelStore.resolveFile(cfg);
+            if (resolvedCfg != null && resolvedCfg.isFile() && resolvedCfg.length() > 0L) {
+                return fastFileFingerprint(resolvedCfg, cfg.getName());
+            }
         }
         String manifestSha = entry.manifestPackSha256();
         if (!manifestSha.isEmpty()) {
@@ -788,11 +796,11 @@ final class ModelCatalog {
         return "absent";
     }
 
-    private static String fastFileFingerprint(File f) {
+    private static String fastFileFingerprint(File f, String logicalName) {
         try {
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             long len = f.length();
-            md.update((f.getName() + ":" + len + ":").getBytes(StandardCharsets.UTF_8));
+            md.update((logicalName + ":" + len + ":").getBytes(StandardCharsets.UTF_8));
             byte[] buf = new byte[HASH_SAMPLE_BYTES];
             try (RandomAccessFile raf = new RandomAccessFile(f, "r")) {
                 int head = raf.read(buf, 0, (int) Math.min(len, HASH_SAMPLE_BYTES));
@@ -862,7 +870,10 @@ final class ModelCatalog {
 
     static long installedSizeBytes(File dir) {
         if (dir == null || !dir.exists()) return 0L;
-        if (dir.isFile()) return dir.length();
+        if (dir.isFile()) {
+            long resolved = SharedModelStore.resolvedLength(dir);
+            return resolved > 0L ? resolved : dir.length();
+        }
         long sum = 0L;
         File[] kids = dir.listFiles();
         if (kids != null) {
@@ -872,9 +883,19 @@ final class ModelCatalog {
     }
 
     static long deleteModelFiles(File extFilesDir, ModelEntry entry) {
+        return deleteModelFiles(extFilesDir, entry, Collections.emptyList());
+    }
+
+    /**
+     * Deletes {@code entry}'s model folder and prunes any blobs in {@link SharedModelStore} that are
+     * no longer referenced by any remaining installed model's manifest or live folder.
+     * Returns actual on-disk bytes freed (private bytes removed + unreferenced shared blobs pruned).
+     */
+    static long deleteModelFiles(File extFilesDir, ModelEntry entry, List<ModelEntry> allEntries) {
         if (extFilesDir == null || entry == null) return 0L;
         try {
             ModelDownloader.validateFolder(entry.folder);
+            if (SharedModelStore.isReservedSharedFolder(entry.folder)) return 0L;
             File dir = modelDir(extFilesDir, entry);
             if (dir == null || !dir.exists()) return 0L;
             File canonExt = extFilesDir.getCanonicalFile();
@@ -882,22 +903,53 @@ final class ModelCatalog {
             if (canonExt.equals(canonDir) || !canonExt.equals(canonDir.getParentFile())) {
                 return 0L;
             }
-            long bytes = installedSizeBytes(canonDir);
+            long privateBytes = privateNonSharedBytes(canonExt, canonDir);
             deleteRecursively(canonDir);
-            return bytes;
+
+            List<ModelEntry> remaining = new ArrayList<>();
+            if (allEntries != null) {
+                for (ModelEntry other : allEntries) {
+                    if (other != null && !entry.id.equals(other.id)) remaining.add(other);
+                }
+            }
+            long[] pruned = SharedModelStore.pruneUnreferencedBlobs(canonExt, remaining);
+            return privateBytes + pruned[1];
         } catch (IOException e) {
             return 0L;
         }
     }
 
-    private static boolean hasNonEmptyInEither(File primary, File fallback, String relPath) {
-        if (primary != null) {
-            File f = new File(primary, relPath);
-            if (f.isFile() && f.length() > 0L) return true;
+    private static long privateNonSharedBytes(File extFilesDir, File modelDir) {
+        java.util.Map<String, File> sharedBlobs = SharedModelStore.indexSharedBlobs(extFilesDir);
+        long sum = 0L;
+        return sumPrivateBytesRec(modelDir, sharedBlobs, sum);
+    }
+
+    private static long sumPrivateBytesRec(File f, java.util.Map<String, File> sharedBlobs, long acc) {
+        if (f == null || !f.exists()) return acc;
+        if (f.isFile()) {
+            if (SharedModelStore.readRedirect(f) != null) return acc;
+            long len = f.length();
+            for (File blob : sharedBlobs.values()) {
+                if (blob.length() == len && SharedModelStore.isSameFileQuietly(f, blob)) {
+                    return acc;
+                }
+            }
+            return acc + len;
         }
-        if (fallback != null) {
-            File f = new File(fallback, relPath);
-            if (f.isFile() && f.length() > 0L) return true;
+        File[] kids = f.listFiles();
+        if (kids != null) {
+            for (File k : kids) acc = sumPrivateBytesRec(k, sharedBlobs, acc);
+        }
+        return acc;
+    }
+
+    private static boolean hasNonEmptyInEither(File primary, File fallback, String relPath) {
+        if (primary != null && SharedModelStore.resolvedLength(new File(primary, relPath)) > 0L) {
+            return true;
+        }
+        if (fallback != null && SharedModelStore.resolvedLength(new File(fallback, relPath)) > 0L) {
+            return true;
         }
         return false;
     }
@@ -914,7 +966,7 @@ final class ModelCatalog {
             for (ModelDownloader.ManifestFile mf : entry.files) {
                 File f = new File(stagingDir, mf.path);
                 if (!f.exists() && existingDir != null) f = new File(existingDir, mf.path);
-                if (!f.isFile() || f.length() != mf.size) return false;
+                if (SharedModelStore.resolvedLength(f) != mf.size) return false;
             }
             return true;
         }
