@@ -449,6 +449,17 @@ final class EngineSetup {
         return resolveHereticExpertsPack(modelDir(c), new File(HERETIC_EXPERTS_FALLBACK_PATH));
     }
 
+    /** File name of an optional router replacement in the model folder (a router retrained for a pruned pack). */
+    static final String ROUTER_OVERRIDE_FILE = "router_override.safetensors";
+
+    /** The model folder's router replacement, or null when the folder has none. */
+    static File routerOverrideFile(Context c) {
+        File d = modelDir(c);
+        if (d == null) return null;
+        File f = new File(d, ROUTER_OVERRIDE_FILE);
+        return f.isFile() ? f : null;
+    }
+
     /** The Heretic expert edit, on by default; it only takes effect when the pack file is present. */
     static boolean hereticOn(Context c) {
         return prefs(c).getBoolean(PREF_HERETIC, true);
@@ -656,6 +667,9 @@ final class EngineSetup {
                 Os.setenv("TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
                 Os.setenv("TF_VK_PREFILL_MB", (effectiveTwoBit || npu) ? "1" : "0", true);
             }
+            File routerOverride = usePack ? routerOverrideFile(c) : null;
+            if (routerOverride != null) Os.setenv("TF_VK_ROUTER_OVERRIDE", routerOverride.getAbsolutePath(), true);
+            else Os.unsetenv("TF_VK_ROUTER_OVERRIDE");
             Os.setenv("TF_VK_MTP", draft ? "1" : "0", true);
 
             if (effectiveTwoBit && packOn(c)) Os.setenv("TF_VK_Q2_PACK", "1", true);

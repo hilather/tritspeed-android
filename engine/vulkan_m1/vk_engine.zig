@@ -7,6 +7,7 @@ const tensor_bytes = @import("tensor_bytes.zig");
 const ngram = @import("hybrid_ngram");
 const ple_decode = @import("ple_decode.zig");
 const ts_pack = @import("ts_pack.zig");
+const router_override = @import("router_override.zig");
 const heretic = @import("heretic_edit.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
@@ -4200,6 +4201,19 @@ pub const VkQwen4Engine = struct {
         const ple_heads = (mc.ngram - 1) * mc.ngram_heads;
         const ple_info = try ple_decode.detectFormatAndScale(&r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", mc.ple_dim / ple_heads);
 
+        // Optional router replacement (e.g. a router retrained for a pruned pack); a set but unreadable file fails the open.
+        var router_ov: ?router_override.RouterOverride = null;
+        if (std.c.getenv("TF_VK_ROUTER_OVERRIDE")) |rp| {
+            router_ov = router_override.RouterOverride.open(a, std.mem.span(rp)) catch |err| {
+                std.debug.print("VK_ROUTER_OVERRIDE open failed: {s} ({s})\n", .{ std.mem.span(rp), @errorName(err) });
+                return err;
+            };
+        }
+        defer if (router_ov) |*ro| {
+            std.debug.print("VK_ROUTER_OVERRIDE layers_replaced={d}\n", .{ro.n_layers_found});
+            ro.deinit();
+        };
+
         var layers: [40]LayerSets = undefined;
         var nb: [200]u8 = undefined;
         for (0..mc.layers) |L| {
@@ -4405,7 +4419,16 @@ pub const VkQwen4Engine = struct {
             const md = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.input_mix_weight_down.weight", .{L}), LR, W, load_scratch, q4_mode);
             const mu = try loadDenseHcUp(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.input_mix_weight_up.weight", .{L}), S, D, LR, load_scratch, q4_mode);
             const mi = try loadBf16(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp_hyper_connection.block_inject_weight.weight", .{L}), S * W, load_scratch);
-            const wr = try loadBf16(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.gate.weight", .{L}), NE * D, load_scratch);
+            const wr = blk_wr: {
+                if (router_ov) |*ro| {
+                    if (ro.has(L)) {
+                        const b = try VkBuf.alloc(vk, NE * D * 2);
+                        _ = try ro.layerBf16(a, L, NE, D, b.asU16()[0 .. NE * D]);
+                        break :blk_wr b;
+                    }
+                }
+                break :blk_wr try loadBf16(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.gate.weight", .{L}), NE * D, load_scratch);
+            };
             const wg = try loadBf16(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert_gate.weight", .{L}), D, load_scratch);
             const sg = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert.gate_proj.weight", .{L}), MI, D, load_scratch, q4_mode);
             const su = try loadDenseChunked(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.mlp.shared_expert.up_proj.weight", .{L}), MI, D, load_scratch, q4_mode);
