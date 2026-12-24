@@ -28,11 +28,22 @@ layout(push_constant) uniform PC {
 } pc;
 
 float xor_reduce16(float v) {
-    v += subgroupShuffleXor(v, 8u);
-    v += subgroupShuffleXor(v, 4u);
-    v += subgroupShuffleXor(v, 2u);
-    v += subgroupShuffleXor(v, 1u);
-    return v;
+    precise float r = v;
+    r += subgroupShuffleXor(r, 8u);
+    r += subgroupShuffleXor(r, 4u);
+    r += subgroupShuffleXor(r, 2u);
+    r += subgroupShuffleXor(r, 1u);
+    return r;
+}
+
+float mb_xor_reduce32(float v) {
+    precise float r = v;
+    r += subgroupShuffleXor(r, 16u);
+    r += subgroupShuffleXor(r, 8u);
+    r += subgroupShuffleXor(r, 4u);
+    r += subgroupShuffleXor(r, 2u);
+    r += subgroupShuffleXor(r, 1u);
+    return r;
 }
 
 void dot4_1r_m4(vec4 w0, uint xb0, uint xb1, uint xb2, uint xb3, uint xo, inout vec4 s0) {
@@ -85,7 +96,10 @@ void dot4_2r_m8(vec4 w0, vec4 w1,
 
 void store_val(uint tok, uint row, float v, float f_streams) {
     uint16_t va = to_bf16(v);
-    if (pc.act_mode == 1u) va = to_bf16(tf_silu(cut(bf(va) / f_streams)));
+    if (pc.act_mode == 1u) {
+        precise float q = bf(va) / f_streams;
+        va = to_bf16(tf_silu(cut(q)));
+    }
     Y[tok * pc.y_stride + pc.out_offset + row] = va;
 }
 
@@ -123,11 +137,12 @@ void main() {
             uint sub    = tid >> 4u;
             uint lane16 = tid & 15u;
             uint row    = gl_WorkGroupID.x * 4u + sub;
-            if (row >= pc.n) return;
+            bool valid  = (row < pc.n);
+            uint row_s  = valid ? row : 0u;
 
-            uvec4 wa = W_A[row * row_u4 + lane16];
-            uint  wb = W_B[row * row_u32 + wb_off + lane16];
-            vec2 sp = unpackHalf2x16(W_B[row * row_u32 + sc_off]);
+            uvec4 wa = W_A[row_s * row_u4 + lane16];
+            uint  wb = W_B[row_s * row_u32 + wb_off + lane16];
+            vec2 sp = unpackHalf2x16(W_B[row_s * row_u32 + sc_off]);
             float d = (lane16 >= 8u) ? sp.y : sp.x;
             vec4 sa = vec4(0.0), sb = vec4(0.0);
             dot4_1r_m8(p953_dec4(wa.x, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_512(lane16, 0u), sa, sb);
@@ -139,14 +154,14 @@ void main() {
             dot4_1r_m8(p953_dec4(wb, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_512(lane16, 6u), sa, sb);
             uint hi10 = p953_hi10(wa, wb);
             dot4_1r_m8(p953_dec4_split(wb, 20, 25, hi10, 0, 5), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_512(lane16, 7u), sa, sb);
-            sa = fma(sa, vec4(d), vec4(0.0));
-            sb = fma(sb, vec4(d), vec4(0.0));
+            precise vec4 psa = fma(sa, vec4(d), vec4(0.0));
+            precise vec4 psb = fma(sb, vec4(d), vec4(0.0));
 
-            float r0 = xor_reduce16(sa.x), r1 = xor_reduce16(sa.y);
-            float r2 = xor_reduce16(sa.z), r3 = xor_reduce16(sa.w);
-            float r4 = xor_reduce16(sb.x), r5 = xor_reduce16(sb.y);
-            float r6 = xor_reduce16(sb.z), r7 = xor_reduce16(sb.w);
-            if (lane16 == 0u) {
+            float r0 = xor_reduce16(psa.x), r1 = xor_reduce16(psa.y);
+            float r2 = xor_reduce16(psa.z), r3 = xor_reduce16(psa.w);
+            float r4 = xor_reduce16(psb.x), r5 = xor_reduce16(psb.y);
+            float r6 = xor_reduce16(psb.z), r7 = xor_reduce16(psb.w);
+            if (valid && lane16 == 0u) {
                 store_val(tok0 + 0u, row, r0, f_streams);
                 if (cnt >= 2u) store_val(tok0 + 1u, row, r1, f_streams);
                 if (cnt >= 3u) store_val(tok0 + 2u, row, r2, f_streams);
@@ -162,21 +177,22 @@ void main() {
         uint hw   = gl_LocalInvocationID.x >> 5u;
         uint lane = gl_LocalInvocationID.x & 31u;
         uint c0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
-        if (c0 >= pc.n) return;
+        bool valid = (c0 < pc.n);
+        uint c0_s = valid ? c0 : 0u;
 
-        bool has1 = (c0 + 1u < pc.n);
-        uint c1 = has1 ? (c0 + 1u) : c0;
+        bool has1 = valid && (c0 + 1u < pc.n);
+        uint c1 = has1 ? (c0 + 1u) : c0_s;
         uint K32 = pc.k >> 5u;
         uint lgrp = lane >> 3u;
         uint lgrp_w = lgrp >> 1u;
         bool lgrp_hi = (lgrp & 1u) != 0u;
 
-        uint wa0 = c0 * row_u4,  wa1 = c1 * row_u4;
-        uint wb0 = c0 * row_u32 + wb_off, wb1 = c1 * row_u32 + wb_off;
-        uint sc0 = c0 * row_u32 + sc_off, sc1 = c1 * row_u32 + sc_off;
+        uint wa0 = c0_s * row_u4,  wa1 = c1 * row_u4;
+        uint wb0 = c0_s * row_u32 + wb_off, wb1 = c1 * row_u32 + wb_off;
+        uint sc0 = c0_s * row_u32 + sc_off, sc1 = c1 * row_u32 + sc_off;
 
-        vec4 acc0_a = vec4(0.0), acc0_b = vec4(0.0);
-        vec4 acc1_a = vec4(0.0), acc1_b = vec4(0.0);
+        precise vec4 acc0_a = vec4(0.0), acc0_b = vec4(0.0);
+        precise vec4 acc1_a = vec4(0.0), acc1_b = vec4(0.0);
 
         for (uint base = 0u; base < K32; base += 32u) {
             uint wi = base + lane;
@@ -201,16 +217,16 @@ void main() {
             }
         }
 
-        float r0_0 = xor_reduce32(acc0_a.x), r1_0 = has1 ? xor_reduce32(acc1_a.x) : 0.0;
-        float r0_1 = xor_reduce32(acc0_a.y), r1_1 = has1 ? xor_reduce32(acc1_a.y) : 0.0;
-        float r0_2 = xor_reduce32(acc0_a.z), r1_2 = has1 ? xor_reduce32(acc1_a.z) : 0.0;
-        float r0_3 = xor_reduce32(acc0_a.w), r1_3 = has1 ? xor_reduce32(acc1_a.w) : 0.0;
-        float r0_4 = xor_reduce32(acc0_b.x), r1_4 = has1 ? xor_reduce32(acc1_b.x) : 0.0;
-        float r0_5 = xor_reduce32(acc0_b.y), r1_5 = has1 ? xor_reduce32(acc1_b.y) : 0.0;
-        float r0_6 = xor_reduce32(acc0_b.z), r1_6 = has1 ? xor_reduce32(acc1_b.z) : 0.0;
-        float r0_7 = xor_reduce32(acc0_b.w), r1_7 = has1 ? xor_reduce32(acc1_b.w) : 0.0;
+        float r0_0 = mb_xor_reduce32(acc0_a.x), r1_0 = mb_xor_reduce32(acc1_a.x);
+        float r0_1 = mb_xor_reduce32(acc0_a.y), r1_1 = mb_xor_reduce32(acc1_a.y);
+        float r0_2 = mb_xor_reduce32(acc0_a.z), r1_2 = mb_xor_reduce32(acc1_a.z);
+        float r0_3 = mb_xor_reduce32(acc0_a.w), r1_3 = mb_xor_reduce32(acc1_a.w);
+        float r0_4 = mb_xor_reduce32(acc0_b.x), r1_4 = mb_xor_reduce32(acc1_b.x);
+        float r0_5 = mb_xor_reduce32(acc0_b.y), r1_5 = mb_xor_reduce32(acc1_b.y);
+        float r0_6 = mb_xor_reduce32(acc0_b.z), r1_6 = mb_xor_reduce32(acc1_b.z);
+        float r0_7 = mb_xor_reduce32(acc0_b.w), r1_7 = mb_xor_reduce32(acc1_b.w);
 
-        if (lane == 0u) {
+        if (valid && lane == 0u) {
             store_pair_m(tok0 + 0u, c0, c1, has1, r0_0, r1_0, f_streams);
             if (cnt >= 2u) store_pair_m(tok0 + 1u, c0, c1, has1, r0_1, r1_1, f_streams);
             if (cnt >= 3u) store_pair_m(tok0 + 2u, c0, c1, has1, r0_2, r1_2, f_streams);
@@ -239,12 +255,13 @@ void main() {
         uint sub    = tid >> 4u;
         uint lane16 = tid & 15u;
         uint row    = gl_WorkGroupID.x * 4u + sub;
-        if (row >= pc.n) return;
+        bool valid  = (row < pc.n);
+        uint row_s  = valid ? row : 0u;
 
         uint xi = lane16 << 3u;
-        uvec4 wa = W_A[row * row_u4 + lane16];
-        uint  wb = W_B[row * row_u32 + wb_off + lane16];
-        vec2 sp = unpackHalf2x16(W_B[row * row_u32 + sc_off]);
+        uvec4 wa = W_A[row_s * row_u4 + lane16];
+        uint  wb = W_B[row_s * row_u32 + wb_off + lane16];
+        vec2 sp = unpackHalf2x16(W_B[row_s * row_u32 + sc_off]);
         float d = (lane16 >= 8u) ? sp.y : sp.x;
         vec4 s = vec4(0.0);
         dot4_1r_m4(p953_dec4(wa.x, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 0u, s);
@@ -256,11 +273,11 @@ void main() {
         dot4_1r_m4(p953_dec4(wb, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 6u, s);
         uint hi10 = p953_hi10(wa, wb);
         dot4_1r_m4(p953_dec4_split(wb, 20, 25, hi10, 0, 5), xb0, xb1, xb2, xb3, xi + 7u, s);
-        s = fma(s, vec4(d), vec4(0.0));
+        precise vec4 ps = fma(s, vec4(d), vec4(0.0));
 
-        float r0 = xor_reduce16(s.x), r1 = xor_reduce16(s.y);
-        float r2 = xor_reduce16(s.z), r3 = xor_reduce16(s.w);
-        if (lane16 == 0u) {
+        float r0 = xor_reduce16(ps.x), r1 = xor_reduce16(ps.y);
+        float r2 = xor_reduce16(ps.z), r3 = xor_reduce16(ps.w);
+        if (valid && lane16 == 0u) {
             store_val(tok0 + 0u, row, r0, f_streams);
             if (cnt >= 2u) store_val(tok0 + 1u, row, r1, f_streams);
             if (cnt >= 3u) store_val(tok0 + 2u, row, r2, f_streams);
@@ -272,20 +289,21 @@ void main() {
     uint hw   = gl_LocalInvocationID.x >> 5u;
     uint lane = gl_LocalInvocationID.x & 31u;
     uint c0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
-    if (c0 >= pc.n) return;
+    bool valid = (c0 < pc.n);
+    uint c0_s = valid ? c0 : 0u;
 
-    bool has1 = (c0 + 1u < pc.n);
-    uint c1 = has1 ? (c0 + 1u) : c0;
+    bool has1 = valid && (c0 + 1u < pc.n);
+    uint c1 = has1 ? (c0 + 1u) : c0_s;
     uint K32 = pc.k >> 5u;
     uint lgrp = lane >> 3u;
     uint lgrp_w = lgrp >> 1u;
     bool lgrp_hi = (lgrp & 1u) != 0u;
 
-    uint wa0 = c0 * row_u4,  wa1 = c1 * row_u4;
-    uint wb0 = c0 * row_u32 + wb_off, wb1 = c1 * row_u32 + wb_off;
-    uint sc0 = c0 * row_u32 + sc_off, sc1 = c1 * row_u32 + sc_off;
+    uint wa0 = c0_s * row_u4,  wa1 = c1 * row_u4;
+    uint wb0 = c0_s * row_u32 + wb_off, wb1 = c1 * row_u32 + wb_off;
+    uint sc0 = c0_s * row_u32 + sc_off, sc1 = c1 * row_u32 + sc_off;
 
-    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
+    precise vec4 acc0 = vec4(0.0), acc1 = vec4(0.0);
 
     for (uint base = 0u; base < K32; base += 32u) {
         uint wi = base + lane;
@@ -311,12 +329,12 @@ void main() {
         }
     }
 
-    float r0_0 = xor_reduce32(acc0.x), r1_0 = has1 ? xor_reduce32(acc1.x) : 0.0;
-    float r0_1 = xor_reduce32(acc0.y), r1_1 = has1 ? xor_reduce32(acc1.y) : 0.0;
-    float r0_2 = xor_reduce32(acc0.z), r1_2 = has1 ? xor_reduce32(acc1.z) : 0.0;
-    float r0_3 = xor_reduce32(acc0.w), r1_3 = has1 ? xor_reduce32(acc1.w) : 0.0;
+    float r0_0 = mb_xor_reduce32(acc0.x), r1_0 = mb_xor_reduce32(acc1.x);
+    float r0_1 = mb_xor_reduce32(acc0.y), r1_1 = mb_xor_reduce32(acc1.y);
+    float r0_2 = mb_xor_reduce32(acc0.z), r1_2 = mb_xor_reduce32(acc1.z);
+    float r0_3 = mb_xor_reduce32(acc0.w), r1_3 = mb_xor_reduce32(acc1.w);
 
-    if (lane == 0u) {
+    if (valid && lane == 0u) {
         store_pair_m(tok0 + 0u, c0, c1, has1, r0_0, r1_0, f_streams);
         if (cnt >= 2u) store_pair_m(tok0 + 1u, c0, c1, has1, r0_1, r1_1, f_streams);
         if (cnt >= 3u) store_pair_m(tok0 + 2u, c0, c1, has1, r0_2, r1_2, f_streams);

@@ -4,8 +4,8 @@
 
 // Batched multi-token pre-rotated HC up (5-bit P953) + hcMix (4 streams -> [2048]).
 // P953_FAST == 0 (default): 4 tokens/WG, linear X4 layout. Grid: ((hidden + 7) / 8, (n_tok + 3) / 4, 1).
-// P953_FAST != 0: 8 tokens/WG (2x fewer weight loads & unpack ALU), 2-stream/pass loop with 256B sh_mix[8][8]
-//   (0 WG barriers, 0 Function arrays!) + coalesced [blk][k][chunk] X4 layout.
+// P953_FAST != 0: 8 tokens/WG (2x fewer weight loads & unpack ALU), 2-pass unrolled register-only
+//   accumulation (0 SLM, 0 WG barriers, 0 Function arrays!) + coalesced [blk][k][chunk] X4 layout.
 //   Grid: ((hidden + 7) / 8, (n_tok + 7) / 8, 1). Requires K % 256 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,13 +25,12 @@ layout(push_constant) uniform PC {
     uint tok_off;
 } pc;
 
-shared float sh_mix[8][8];
-
 float xor_reduce8(float v) {
-    v += subgroupShuffleXor(v, 4u);
-    v += subgroupShuffleXor(v, 2u);
-    v += subgroupShuffleXor(v, 1u);
-    return v;
+    precise float r = v;
+    r += subgroupShuffleXor(r, 4u);
+    r += subgroupShuffleXor(r, 2u);
+    r += subgroupShuffleXor(r, 1u);
+    return r;
 }
 
 void dot4_2r_m4(vec4 w0, vec4 w1,
@@ -97,23 +96,34 @@ void accum32_2r_m8_coal(uvec4 w0a, uint w0b, float d0,
     dot4_2r_m8(p953_dec4(w0b, 0, 5, 10, 15), p953_dec4(w1b, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_256(wi, 6u), s0a, s0b, s1a, s1b);
     uint h0 = p953_hi10(w0a, w0b), h1 = p953_hi10(w1a, w1b);
     dot4_2r_m8(p953_dec4_split(w0b, 20, 25, h0, 0, 5), p953_dec4_split(w1b, 20, 25, h1, 0, 5), xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, p953_xoff_256(wi, 7u), s0a, s0b, s1a, s1b);
-    acc0_a = fma(s0a, vec4(d0), acc0_a);
-    acc0_b = fma(s0b, vec4(d0), acc0_b);
-    acc1_a = fma(s1a, vec4(d1), acc1_a);
-    acc1_b = fma(s1b, vec4(d1), acc1_b);
+    precise vec4 p0a = fma(s0a, vec4(d0), acc0_a);
+    precise vec4 p0b = fma(s0b, vec4(d0), acc0_b);
+    precise vec4 p1a = fma(s1a, vec4(d1), acc1_a);
+    precise vec4 p1b = fma(s1b, vec4(d1), acc1_b);
+    acc0_a = p0a;
+    acc0_b = p0b;
+    acc1_a = p1a;
+    acc1_b = p1b;
 }
 
-void emit_mix_tok(uint p, uint sub, uint t, uint tok, uint j, uint W_norm,
-                  uint ca, uint cb, float va, float vb, float f_streams) {
+float mix_pass1(uint tok, uint W_norm, uint c0, uint c1, float v0, float v1) {
     uint nb = tok * W_norm;
-    float a0 = cut(cut(tf_sigmoid(bf(to_bf16(va)))) * bf(NORMED[nb + ca]));
-    float a1 = cut(cut(tf_sigmoid(bf(to_bf16(vb)))) * bf(NORMED[nb + cb]));
-    if (p == 0u) {
-        sh_mix[sub][t] = a0 + a1;
-    } else {
-        float m = (sh_mix[sub][t] + a0) + a1;
-        MIXED[tok * pc.hidden + j] = to_bf16(m / f_streams);
-    }
+    precise float t0 = cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+    precise float t1 = cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
+    precise float m = t0 + t1;
+    return m;
+}
+
+void mix_pass2_store(uint tok, uint j, uint W_norm, uint c2, uint c3,
+                     float m_in, float v2, float v3, float f_streams) {
+    uint nb = tok * W_norm;
+    precise float m = m_in;
+    precise float t2 = cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
+    precise float t3 = cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
+    m = m + t2;
+    m = m + t3;
+    precise float q = m / f_streams;
+    MIXED[tok * pc.hidden + j] = to_bf16(q);
 }
 
 void main() {
@@ -121,20 +131,22 @@ void main() {
     uint sub   = tid >> 3u;
     uint lane8 = tid & 7u;
     uint j     = gl_WorkGroupID.x * 8u + sub;
+    bool valid = (j < pc.hidden);
+    uint j_s   = valid ? j : 0u;
     uint K4 = pc.k >> 2u;
     uint row_bytes = p953_row_bytes(pc.k);
     uint row_u4  = row_bytes >> 4u;
     uint row_u32 = row_bytes >> 2u;
     uint wb_off  = pc.k >> 3u;
     uint sc_off  = wb_off + (pc.k >> 5u);
-    uint r0 = j * 4u;
+    uint r0 = j_s * 4u;
     uint nb256 = pc.k >> 8u;
     uint W_norm = pc.streams * pc.hidden;
     float f_streams = float(pc.streams);
 
     if (P953_FAST != 0u) {
         uint loc0 = gl_WorkGroupID.y * 8u;
-        if (j >= pc.hidden || loc0 >= pc.n_tok) return;
+        if (loc0 >= pc.n_tok) return;
         uint n_loc = min(8u, pc.n_tok - loc0);
         uint tok0 = pc.tok_off + loc0;
 
@@ -147,47 +159,82 @@ void main() {
         uint xb6 = (tok0 + min(6u, n_loc - 1u)) * K4;
         uint xb7 = (tok0 + min(7u, n_loc - 1u)) * K4;
 
-        for (uint p = 0u; p < 2u; ++p) {
-            uint rs0 = r0 + p * 2u;
-            uint rs1 = rs0 + 1u;
-            vec4 t0_a = vec4(0.0), t0_b = vec4(0.0);
-            vec4 t1_a = vec4(0.0), t1_b = vec4(0.0);
-            for (uint g = 0u; g < nb256; ++g) {
-                uint wi = (g << 3u) + lane8;
-                uint sg = g >> 1u;
-                bool hi = (g & 1u) != 0u;
-                vec2 sp0 = unpackHalf2x16(W_B[rs0 * row_u32 + sc_off + sg]);
-                vec2 sp1 = unpackHalf2x16(W_B[rs1 * row_u32 + sc_off + sg]);
-                accum32_2r_m8_coal(W_A[rs0 * row_u4 + wi], W_B[rs0 * row_u32 + wb_off + wi], hi ? sp0.y : sp0.x,
-                                   W_A[rs1 * row_u4 + wi], W_B[rs1 * row_u32 + wb_off + wi], hi ? sp1.y : sp1.x,
-                                   wi, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, t0_a, t0_b, t1_a, t1_b);
-            }
-            float a0 = xor_reduce8(t0_a.x), b0 = xor_reduce8(t1_a.x);
-            float a1 = xor_reduce8(t0_a.y), b1 = xor_reduce8(t1_a.y);
-            float a2 = xor_reduce8(t0_a.z), b2 = xor_reduce8(t1_a.z);
-            float a3 = xor_reduce8(t0_a.w), b3 = xor_reduce8(t1_a.w);
-            float a4 = xor_reduce8(t0_b.x), b4 = xor_reduce8(t1_b.x);
-            float a5 = xor_reduce8(t0_b.y), b5 = xor_reduce8(t1_b.y);
-            float a6 = xor_reduce8(t0_b.z), b6 = xor_reduce8(t1_b.z);
-            float a7 = xor_reduce8(t0_b.w), b7 = xor_reduce8(t1_b.w);
-            if (lane8 == 0u) {
-                uint ca = (p * 2u) * pc.hidden + j;
-                uint cb = ca + pc.hidden;
-                emit_mix_tok(p, sub, 0u, tok0 + 0u, j, W_norm, ca, cb, a0, b0, f_streams);
-                if (n_loc >= 2u) emit_mix_tok(p, sub, 1u, tok0 + 1u, j, W_norm, ca, cb, a1, b1, f_streams);
-                if (n_loc >= 3u) emit_mix_tok(p, sub, 2u, tok0 + 2u, j, W_norm, ca, cb, a2, b2, f_streams);
-                if (n_loc >= 4u) emit_mix_tok(p, sub, 3u, tok0 + 3u, j, W_norm, ca, cb, a3, b3, f_streams);
-                if (n_loc >= 5u) emit_mix_tok(p, sub, 4u, tok0 + 4u, j, W_norm, ca, cb, a4, b4, f_streams);
-                if (n_loc >= 6u) emit_mix_tok(p, sub, 5u, tok0 + 5u, j, W_norm, ca, cb, a5, b5, f_streams);
-                if (n_loc >= 7u) emit_mix_tok(p, sub, 6u, tok0 + 6u, j, W_norm, ca, cb, a6, b6, f_streams);
-                if (n_loc >= 8u) emit_mix_tok(p, sub, 7u, tok0 + 7u, j, W_norm, ca, cb, a7, b7, f_streams);
-            }
+        // Pass 1: streams 0 & 1 -> registers m0..m7 (0 SLM, 0 barriers, exact left-to-right 0.0 + a0 + a1)
+        vec4 t0_a = vec4(0.0), t0_b = vec4(0.0);
+        vec4 t1_a = vec4(0.0), t1_b = vec4(0.0);
+        for (uint g = 0u; g < nb256; ++g) {
+            uint wi = (g << 3u) + lane8;
+            uint sg = g >> 1u;
+            bool hi = (g & 1u) != 0u;
+            vec2 sp0 = unpackHalf2x16(W_B[(r0 + 0u) * row_u32 + sc_off + sg]);
+            vec2 sp1 = unpackHalf2x16(W_B[(r0 + 1u) * row_u32 + sc_off + sg]);
+            accum32_2r_m8_coal(W_A[(r0 + 0u) * row_u4 + wi], W_B[(r0 + 0u) * row_u32 + wb_off + wi], hi ? sp0.y : sp0.x,
+                               W_A[(r0 + 1u) * row_u4 + wi], W_B[(r0 + 1u) * row_u32 + wb_off + wi], hi ? sp1.y : sp1.x,
+                               wi, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, t0_a, t0_b, t1_a, t1_b);
+        }
+        float a0 = xor_reduce8(t0_a.x), b0 = xor_reduce8(t1_a.x);
+        float a1 = xor_reduce8(t0_a.y), b1 = xor_reduce8(t1_a.y);
+        float a2 = xor_reduce8(t0_a.z), b2 = xor_reduce8(t1_a.z);
+        float a3 = xor_reduce8(t0_a.w), b3 = xor_reduce8(t1_a.w);
+        float a4 = xor_reduce8(t0_b.x), b4 = xor_reduce8(t1_b.x);
+        float a5 = xor_reduce8(t0_b.y), b5 = xor_reduce8(t1_b.y);
+        float a6 = xor_reduce8(t0_b.z), b6 = xor_reduce8(t1_b.z);
+        float a7 = xor_reduce8(t0_b.w), b7 = xor_reduce8(t1_b.w);
+
+        float m0 = 0.0, m1 = 0.0, m2 = 0.0, m3 = 0.0;
+        float m4 = 0.0, m5 = 0.0, m6 = 0.0, m7 = 0.0;
+        if (valid && lane8 == 0u) {
+            uint c0 = j;
+            uint c1 = pc.hidden + j;
+            m0 = mix_pass1(tok0 + 0u, W_norm, c0, c1, a0, b0);
+            if (n_loc >= 2u) m1 = mix_pass1(tok0 + 1u, W_norm, c0, c1, a1, b1);
+            if (n_loc >= 3u) m2 = mix_pass1(tok0 + 2u, W_norm, c0, c1, a2, b2);
+            if (n_loc >= 4u) m3 = mix_pass1(tok0 + 3u, W_norm, c0, c1, a3, b3);
+            if (n_loc >= 5u) m4 = mix_pass1(tok0 + 4u, W_norm, c0, c1, a4, b4);
+            if (n_loc >= 6u) m5 = mix_pass1(tok0 + 5u, W_norm, c0, c1, a5, b5);
+            if (n_loc >= 7u) m6 = mix_pass1(tok0 + 6u, W_norm, c0, c1, a6, b6);
+            if (n_loc >= 8u) m7 = mix_pass1(tok0 + 7u, W_norm, c0, c1, a7, b7);
+        }
+
+        // Pass 2: streams 2 & 3 -> accumulate into m0..m7 and store MIXED
+        t0_a = vec4(0.0); t0_b = vec4(0.0);
+        t1_a = vec4(0.0); t1_b = vec4(0.0);
+        for (uint g = 0u; g < nb256; ++g) {
+            uint wi = (g << 3u) + lane8;
+            uint sg = g >> 1u;
+            bool hi = (g & 1u) != 0u;
+            vec2 sp2 = unpackHalf2x16(W_B[(r0 + 2u) * row_u32 + sc_off + sg]);
+            vec2 sp3 = unpackHalf2x16(W_B[(r0 + 3u) * row_u32 + sc_off + sg]);
+            accum32_2r_m8_coal(W_A[(r0 + 2u) * row_u4 + wi], W_B[(r0 + 2u) * row_u32 + wb_off + wi], hi ? sp2.y : sp2.x,
+                               W_A[(r0 + 3u) * row_u4 + wi], W_B[(r0 + 3u) * row_u32 + wb_off + wi], hi ? sp3.y : sp3.x,
+                               wi, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, t0_a, t0_b, t1_a, t1_b);
+        }
+        a0 = xor_reduce8(t0_a.x); b0 = xor_reduce8(t1_a.x);
+        a1 = xor_reduce8(t0_a.y); b1 = xor_reduce8(t1_a.y);
+        a2 = xor_reduce8(t0_a.z); b2 = xor_reduce8(t1_a.z);
+        a3 = xor_reduce8(t0_a.w); b3 = xor_reduce8(t1_a.w);
+        a4 = xor_reduce8(t0_b.x); b4 = xor_reduce8(t1_b.x);
+        a5 = xor_reduce8(t0_b.y); b5 = xor_reduce8(t1_b.y);
+        a6 = xor_reduce8(t0_b.z); b6 = xor_reduce8(t1_b.z);
+        a7 = xor_reduce8(t0_b.w); b7 = xor_reduce8(t1_b.w);
+
+        if (valid && lane8 == 0u) {
+            uint c2 = 2u * pc.hidden + j;
+            uint c3 = 3u * pc.hidden + j;
+            mix_pass2_store(tok0 + 0u, j, W_norm, c2, c3, m0, a0, b0, f_streams);
+            if (n_loc >= 2u) mix_pass2_store(tok0 + 1u, j, W_norm, c2, c3, m1, a1, b1, f_streams);
+            if (n_loc >= 3u) mix_pass2_store(tok0 + 2u, j, W_norm, c2, c3, m2, a2, b2, f_streams);
+            if (n_loc >= 4u) mix_pass2_store(tok0 + 3u, j, W_norm, c2, c3, m3, a3, b3, f_streams);
+            if (n_loc >= 5u) mix_pass2_store(tok0 + 4u, j, W_norm, c2, c3, m4, a4, b4, f_streams);
+            if (n_loc >= 6u) mix_pass2_store(tok0 + 5u, j, W_norm, c2, c3, m5, a5, b5, f_streams);
+            if (n_loc >= 7u) mix_pass2_store(tok0 + 6u, j, W_norm, c2, c3, m6, a6, b6, f_streams);
+            if (n_loc >= 8u) mix_pass2_store(tok0 + 7u, j, W_norm, c2, c3, m7, a7, b7, f_streams);
         }
         return;
     }
 
     uint loc0 = gl_WorkGroupID.y * 4u;
-    if (j >= pc.hidden || loc0 >= pc.n_tok) return;
+    if (loc0 >= pc.n_tok) return;
     uint n_loc = min(4u, pc.n_tok - loc0);
     uint tok0 = pc.tok_off + loc0;
 
@@ -195,7 +242,7 @@ void main() {
     uint xb1 = (tok0 + min(1u, n_loc - 1u)) * K4;
     uint xb2 = (tok0 + min(2u, n_loc - 1u)) * K4;
     uint xb3 = (tok0 + min(3u, n_loc - 1u)) * K4;
-    uint c0 = j, c1 = pc.hidden + j, c2 = 2u * pc.hidden + j, c3 = 3u * pc.hidden + j;
+    uint c0 = j_s, c1 = pc.hidden + j_s, c2 = 2u * pc.hidden + j_s, c3 = 3u * pc.hidden + j_s;
 
     vec4 t0 = vec4(0.0), t1 = vec4(0.0), t2 = vec4(0.0), t3 = vec4(0.0);
     for (uint g = 0u; g < nb256; ++g) {
@@ -216,50 +263,50 @@ void main() {
 
     {
         float v0 = xor_reduce8(t0.x), v1 = xor_reduce8(t1.x), v2 = xor_reduce8(t2.x), v3 = xor_reduce8(t3.x);
-        if (lane8 == 0u) {
+        if (valid && lane8 == 0u) {
             uint nb = tok0 * W_norm;
-            float m = 0.0;
-            m += cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+            precise float m = cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
             m += cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
             m += cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
             m += cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
-            MIXED[tok0 * pc.hidden + j] = to_bf16(m / f_streams);
+            precise float q = m / f_streams;
+            MIXED[tok0 * pc.hidden + j] = to_bf16(q);
         }
     }
     if (n_loc >= 2u) {
         float v0 = xor_reduce8(t0.y), v1 = xor_reduce8(t1.y), v2 = xor_reduce8(t2.y), v3 = xor_reduce8(t3.y);
-        if (lane8 == 0u) {
+        if (valid && lane8 == 0u) {
             uint tm = tok0 + 1u; uint nb = tm * W_norm;
-            float m = 0.0;
-            m += cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+            precise float m = cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
             m += cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
             m += cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
             m += cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
-            MIXED[tm * pc.hidden + j] = to_bf16(m / f_streams);
+            precise float q = m / f_streams;
+            MIXED[tm * pc.hidden + j] = to_bf16(q);
         }
     }
     if (n_loc >= 3u) {
         float v0 = xor_reduce8(t0.z), v1 = xor_reduce8(t1.z), v2 = xor_reduce8(t2.z), v3 = xor_reduce8(t3.z);
-        if (lane8 == 0u) {
+        if (valid && lane8 == 0u) {
             uint tm = tok0 + 2u; uint nb = tm * W_norm;
-            float m = 0.0;
-            m += cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+            precise float m = cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
             m += cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
             m += cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
             m += cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
-            MIXED[tm * pc.hidden + j] = to_bf16(m / f_streams);
+            precise float q = m / f_streams;
+            MIXED[tm * pc.hidden + j] = to_bf16(q);
         }
     }
     if (n_loc >= 4u) {
         float v0 = xor_reduce8(t0.w), v1 = xor_reduce8(t1.w), v2 = xor_reduce8(t2.w), v3 = xor_reduce8(t3.w);
-        if (lane8 == 0u) {
+        if (valid && lane8 == 0u) {
             uint tm = tok0 + 3u; uint nb = tm * W_norm;
-            float m = 0.0;
-            m += cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
+            precise float m = cut(cut(tf_sigmoid(bf(to_bf16(v0)))) * bf(NORMED[nb + c0]));
             m += cut(cut(tf_sigmoid(bf(to_bf16(v1)))) * bf(NORMED[nb + c1]));
             m += cut(cut(tf_sigmoid(bf(to_bf16(v2)))) * bf(NORMED[nb + c2]));
             m += cut(cut(tf_sigmoid(bf(to_bf16(v3)))) * bf(NORMED[nb + c3]));
-            MIXED[tm * pc.hidden + j] = to_bf16(m / f_streams);
+            precise float q = m / f_streams;
+            MIXED[tm * pc.hidden + j] = to_bf16(q);
         }
     }
 }

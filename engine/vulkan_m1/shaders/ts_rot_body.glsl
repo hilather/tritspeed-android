@@ -165,13 +165,37 @@ void main() {
         uint i0 = t << 2u;
 #ifdef P953_COAL_OUT
         uint base4 = base >> 2u;
-        vec4 v = load4_signed(base4 + t, t);
+        precise vec4 v = load4_signed(base4 + t, t);
+        precise float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+        v = vec4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+        for (uint s = 1u; s <= 16u; s <<= 1u) {
+            vec4 p = subgroupShuffleXor(v, s);
+            v = ((t & s) == 0u) ? (v + p) : (p - v);
+        }
+        if (gl_SubgroupSize >= 64u) {
+            vec4 p = subgroupShuffleXor(v, 32u);
+            v = ((t & 32u) == 0u) ? (v + p) : (p - v);
+        } else {
+            buf[i0 + 0u] = v.x; buf[i0 + 1u] = v.y; buf[i0 + 2u] = v.z; buf[i0 + 3u] = v.w;
+            barrier();
+            uint po = (t ^ 32u) << 2u;
+            vec4 p = vec4(buf[po + 0u], buf[po + 1u], buf[po + 2u], buf[po + 3u]);
+            v = ((t & 32u) == 0u) ? (v + p) : (p - v);
+            barrier();
+        }
+        precise vec4 vs = v * pc.inv_sqrt_n;
+        // Subgroup-size-independent bank-conflict-free padded SLM transpose -> 100% coalesced 256B stores.
+        uint sp_w = buf_pad(i0);
+        buf[sp_w + 0u] = vs.x; buf[sp_w + 1u] = vs.y; buf[sp_w + 2u] = vs.z; buf[sp_w + 3u] = vs.w;
+        barrier();
+        uint src = ((t & 7u) << 3u) | (t >> 3u);
+        uint sp_r = buf_pad(src << 2u);
+        OUT4[base4 + t] = vec4(buf[sp_r + 0u], buf[sp_r + 1u], buf[sp_r + 2u], buf[sp_r + 3u]);
 #else
         vec4 v = vec4(LOAD(base + i0 + 0u) * float(SIGNS[i0 + 0u]),
                       LOAD(base + i0 + 1u) * float(SIGNS[i0 + 1u]),
                       LOAD(base + i0 + 2u) * float(SIGNS[i0 + 2u]),
                       LOAD(base + i0 + 3u) * float(SIGNS[i0 + 3u]));
-#endif
         float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
         v = vec4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
         for (uint s = 1u; s <= 16u; s <<= 1u) {
@@ -189,17 +213,6 @@ void main() {
             v = ((t & 32u) == 0u) ? (v + p) : (p - v);
         }
         v *= pc.inv_sqrt_n;
-#ifdef P953_COAL_OUT
-        if (gl_SubgroupSize >= 64u) {
-            // 0-SLM, 0-barrier 64-lane transpose -> 100% contiguous 256B coalesced stores!
-            uint src = ((t & 7u) << 3u) | (t >> 3u);
-            OUT4[base4 + t] = subgroupShuffle(v, src);
-        } else {
-            uint chunk = t >> 3u;
-            uint kk = t & 7u;
-            OUT4[base4 + (kk << 3u) + chunk] = v;
-        }
-#else
         OUT[base + i0 + 0u] = v.x;
         OUT[base + i0 + 1u] = v.y;
         OUT[base + i0 + 2u] = v.z;
