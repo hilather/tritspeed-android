@@ -945,6 +945,7 @@ public final class ChatActivity extends Activity {
     }
 
     private String welcomeSpecText() {
+        if (EngineSetup.ternaryPackActive(this)) return "35B MoE · ternary experts · On-device Vulkan";
         return "35B MoE · NVFP4 · On-device Vulkan\n" + (fastModeOn()
                 ? "Fast mode is on: 2-bit experts, faster and a little less exact. Exact mode is in Settings."
                 : "Exact mode is on. Fast mode (faster, a little less exact) is in Settings.");
@@ -3512,7 +3513,7 @@ public final class ChatActivity extends Activity {
         String folder = EngineSetup.modelFolder(this);
         boolean isOnePlane = active != null && active.packKind == ModelCatalog.PackKind.ONEPLANE;
         boolean effectiveTwoBit = !isOnePlane && fastModeOn();
-        int expBits = isOnePlane ? 4 : EngineSetup.expertBits(this);
+        int expBits = effectiveTwoBit ? 2 : 4;
         boolean top6 = EngineSetup.top6(this);
         boolean draft = EngineSetup.draftingOn(this);
         File tsPack = effectiveTwoBit ? null : EngineSetup.activeModelPackFile(this);
@@ -6173,6 +6174,14 @@ public final class ChatActivity extends Activity {
         packBox.setEnabled(EngineSetup.expertBits(this) == 2);
         packBox.setPadding(0, dp(6), 0, dp(4));
         fields.addView(packBox);
+        // Ternary-pack models ignore the 2-bit choice (EngineSetup.ternaryPackActive), so hide its controls.
+        final boolean ternaryModel = EngineSetup.ternaryPackActive(this);
+        if (ternaryModel) {
+            expLbl.setVisibility(View.GONE);
+            expSpinner.setVisibility(View.GONE);
+            fastPresetBtn.setVisibility(View.GONE);
+            packBox.setVisibility(View.GONE);
+        }
         expSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
             @Override public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
                 packBox.setEnabled(expValues[pos] == 2);
@@ -6839,13 +6848,13 @@ public final class ChatActivity extends Activity {
             }
 
             int ms = (int) Math.round(seconds * 1000);
-            int chosenExpBits = expValues[expSpinner.getSelectedItemPosition()];
+            int chosenExpBits = ternaryModel ? EngineSetup.expertBits(this) : expValues[expSpinner.getSelectedItemPosition()];
             int chosenMaxCtx = ctxValues[ctxSpinner.getSelectedItemPosition()];
             String chosenPromptDev = promptValues[promptDevSpinner.getSelectedItemPosition()];
             String chosenDrafter = hasDraftFile ? draftValues[draftSpinner.getSelectedItemPosition()] : curDrafter;
             String chosenPace = paceValues[paceSpinner.getSelectedItemPosition()];
             int chosenFixedTps = Pace.MIN_FIXED_TPS + paceSeek.getProgress();
-            boolean fastMode = (chosenExpBits == 2);
+            boolean fastMode = (chosenExpBits == 2) && !ternaryModel;
             boolean chosenNpuEff = npuAvail && EngineSetup.PROMPT_NPU.equals(chosenPromptDev);
             int chosenKvExtra = ContextWindow.extraKvMb(chosenMaxCtx, currentCaps().kvBytesPerToken);
             int effectiveSafeMax = Math.max(EngineSetup.MIN_CACHE_MB,
@@ -6981,7 +6990,7 @@ public final class ChatActivity extends Activity {
                 clearChat();
             }
             setStatus("Settings saved · window " + ContextWindow.formatCount(activeWindow())
-                    + " tokens · " + chosenExpBits + "-bit experts", DOT_READY, false);
+                    + " tokens · " + (ternaryModel ? "ternary" : chosenExpBits + "-bit") + " experts", DOT_READY, false);
             if (pack != packWas) {
                 getPreferences(0).edit().putBoolean("q2_pack", pack).apply();
                 if (!pack && modelDir != null) {
