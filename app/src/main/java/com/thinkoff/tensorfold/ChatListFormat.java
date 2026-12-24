@@ -28,10 +28,22 @@ final class ChatListFormat {
 
     private static final DateTimeFormatter SAME_YEAR_FMT = DateTimeFormatter.ofPattern("MMM d", Locale.US);
     private static final DateTimeFormatter OTHER_YEAR_FMT = DateTimeFormatter.ofPattern("MMM d, yyyy", Locale.US);
-    private static final Pattern CODE_FENCE = Pattern.compile("```[a-zA-Z0-9_+.-]*");
+    private static final Pattern THINK_BLOCK = Pattern.compile("(?is)<think>.*?</think>");
+    private static final Pattern THINK_UNCLOSED = Pattern.compile("(?is)<think>.*$");
+    private static final Pattern CODE_FENCE_LINE = Pattern.compile("(?m)^[ \\t]*(?:`{3,}|~{3,})[^\\n]*$");
+    private static final Pattern CODE_FENCE_INLINE = Pattern.compile("(?:`{3,}|~{3,})[a-zA-Z0-9_+.-]*");
+    private static final Pattern TABLE_SEP_ROW = Pattern.compile(
+            "^[ \\t]*\\|?[ \\t]*:?-{2,}:?[ \\t]*(?:\\|[ \\t]*:?-{2,}:?[ \\t]*)+\\|?[ \\t]*$"
+                    + "|^[ \\t]*\\|[ \\t]*:?-{2,}:?[ \\t]*\\|[ \\t]*$");
+    private static final Pattern HORIZONTAL_RULE = Pattern.compile("^[ \\t]*(?:[-*_][ \\t]*){3,}$");
+    private static final Pattern MD_IMAGE = Pattern.compile("!\\[([^\\]]*)]\\([^)]+\\)");
     private static final Pattern MD_LINK = Pattern.compile("\\[([^\\]]+)]\\([^)]+\\)");
-    private static final Pattern HEADING_PREFIX = Pattern.compile("(?m)^\\s{0,3}#{1,6}\\s+");
-    private static final Pattern LIST_BULLET = Pattern.compile("(?m)^\\s*[-*+]\\s+");
+    private static final Pattern HEADING_PREFIX = Pattern.compile("(?m)^[ \\t]{0,3}#{1,6}[ \\t]+");
+    private static final Pattern HEADING_SUFFIX = Pattern.compile("(?m)[ \\t]+#+[ \\t]*$");
+    private static final Pattern BLOCKQUOTE_PREFIX = Pattern.compile("(?m)^[ \\t]*>+[ \\t]?");
+    private static final Pattern LIST_BULLET = Pattern.compile("(?m)^[ \\t]*[-*+][ \\t]+");
+    private static final Pattern ITALIC_STAR = Pattern.compile("(?<!\\*)\\*(?!\\s)([^*\n]+?)(?<!\\s)\\*(?!\\*)");
+    private static final Pattern ITALIC_UNDER = Pattern.compile("(?<![\\p{L}\\p{N}_])_(?!\\s)([^_\n]+?)(?<!\\s)_(?![\\p{L}\\p{N}_])");
     private static final Pattern WHITESPACE = Pattern.compile("\\s+");
 
     enum DateGroup {
@@ -345,12 +357,56 @@ final class ChatListFormat {
 
     static String cleanMarkdownForPreview(String raw) {
         if (raw == null || raw.isEmpty()) return "";
-        String s = CODE_FENCE.matcher(raw).replaceAll(" ");
+        String s = THINK_BLOCK.matcher(raw).replaceAll(" ");
+        s = THINK_UNCLOSED.matcher(s).replaceAll(" ");
+        s = CODE_FENCE_LINE.matcher(s).replaceAll("");
+        s = CODE_FENCE_INLINE.matcher(s).replaceAll(" ");
+
+        // Strip markdown table separator rows and table pipes line by line so cells stay readable.
+        String[] lines = s.split("\\r?\\n", -1);
+        StringBuilder sb = new StringBuilder(s.length());
+        for (String line : lines) {
+            if (TABLE_SEP_ROW.matcher(line).matches() || HORIZONTAL_RULE.matcher(line).matches()) {
+                continue;
+            }
+            if (line.indexOf('|') >= 0) {
+                String cleanedRow = cleanTableRow(line);
+                if (!cleanedRow.isEmpty()) {
+                    if (sb.length() > 0) sb.append('\n');
+                    sb.append(cleanedRow);
+                }
+            } else {
+                if (sb.length() > 0) sb.append('\n');
+                sb.append(line);
+            }
+        }
+        s = sb.toString();
+
+        s = MD_IMAGE.matcher(s).replaceAll("$1");
         s = MD_LINK.matcher(s).replaceAll("$1");
         s = HEADING_PREFIX.matcher(s).replaceAll("");
+        s = HEADING_SUFFIX.matcher(s).replaceAll("");
+        s = BLOCKQUOTE_PREFIX.matcher(s).replaceAll("");
         s = LIST_BULLET.matcher(s).replaceAll("");
-        s = s.replace("**", "").replace("__", "").replace("`", "");
+        s = s.replace("***", "").replace("___", "")
+                .replace("**", "").replace("__", "")
+                .replace("~~", "").replace("`", "");
+        s = ITALIC_STAR.matcher(s).replaceAll("$1");
+        s = ITALIC_UNDER.matcher(s).replaceAll("$1");
         return normalizeOneLine(s);
+    }
+
+    private static String cleanTableRow(String line) {
+        String unescaped = line.replace("\\|", "\u0000");
+        String[] cells = unescaped.split("\\|", -1);
+        StringBuilder out = new StringBuilder();
+        for (String rawCell : cells) {
+            String cell = rawCell.replace('\u0000', ' ').trim();
+            if (cell.isEmpty()) continue;
+            if (out.length() > 0) out.append(" · ");
+            out.append(cell);
+        }
+        return out.toString();
     }
 
     static String ellipsize(String s, int maxChars) {

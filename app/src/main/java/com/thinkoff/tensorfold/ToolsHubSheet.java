@@ -11,7 +11,6 @@ import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
 import android.widget.FrameLayout;
-import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -122,36 +121,36 @@ final class ToolsHubSheet {
         phoneTop.addView(toolsSw);
         phoneCard.addView(phoneTop);
 
-        // 5 tool chips (Timer, Alarm, Calendar, Messages, Notes)
-        HorizontalScrollView chipScroll = new HorizontalScrollView(activity);
-        chipScroll.setHorizontalScrollBarEnabled(false);
-        LinearLayout chipRow = new LinearLayout(activity);
-        chipRow.setOrientation(LinearLayout.HORIZONTAL);
-        String[] toolChips = {"⏱ Timer", "⏰ Alarm", "📅 Calendar", "💬 Messages", "📝 Notes"};
-        for (int i = 0; i < toolChips.length; i++) {
+        // 5 wrapping monochrome tool chips (Timer, Alarm, Calendar, Messages, Notes) — zero horizontal clipping
+        PhosphorTheme.FlowLayout chipFlow = new PhosphorTheme.FlowLayout(activity, 8, 8);
+        String[] toolNames = {"Timer", "Alarm", "Calendar", "Messages", "Notes"};
+        int[] toolIcons = {
+                R.drawable.ic_phosphor_timer,
+                R.drawable.ic_phosphor_alarm,
+                R.drawable.ic_phosphor_calendar,
+                R.drawable.ic_phosphor_message,
+                R.drawable.ic_phosphor_note
+        };
+        for (int i = 0; i < toolNames.length; i++) {
             final int idx = i;
-            TextView chip = PhosphorTheme.pill(activity, toolChips[i],
-                    PhosphorTheme.TEXT_SOFT, PhosphorTheme.SURFACE_GHOST, PhosphorTheme.BORDER_HAIRLINE);
-            chip.setPadding(PhosphorTheme.dp(activity, 11), PhosphorTheme.dp(activity, 6),
-                    PhosphorTheme.dp(activity, 11), PhosphorTheme.dp(activity, 6));
+            LinearLayout chip = PhosphorTheme.vectorChip(activity, toolIcons[i], toolNames[i],
+                    PhosphorTheme.INDIGO_TINT, PhosphorTheme.TEXT_SOFT,
+                    PhosphorTheme.SURFACE_GHOST, PhosphorTheme.BORDER_HAIRLINE);
             chip.setOnClickListener(v -> {
                 if (idx == 4) {
                     showSavedNotesSheet();
                 } else {
-                    Toast.makeText(activity, "Ask tritspeed in chat to use " + toolChips[idx].substring(2).trim(),
+                    Toast.makeText(activity, "Ask tritspeed in chat to use " + toolNames[idx],
                             Toast.LENGTH_SHORT).show();
                 }
             });
-            LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
-            if (i > 0) clp.setMarginStart(PhosphorTheme.dp(activity, 6));
-            chipRow.addView(chip, clp);
+            chipFlow.addView(chip, new ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
-        chipScroll.addView(chipRow);
         LinearLayout.LayoutParams cslp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         cslp.topMargin = PhosphorTheme.dp(activity, 11);
-        phoneCard.addView(chipScroll, cslp);
+        phoneCard.addView(chipFlow, cslp);
         body.addView(phoneCard, spaced(0, 14));
 
         // --- 2. Web Lookups Card ---
@@ -165,25 +164,20 @@ final class ToolsHubSheet {
                 webSw));
         webCard.addView(innerDivider());
 
-        // Provider picker row
+        // Provider picker row (bordered value pill + monochrome chevron-down)
         final String[] provValues = {WebTools.PROVIDER_DDG, WebTools.PROVIDER_WIKI, WebTools.PROVIDER_SEARXNG, WebTools.PROVIDER_BRAVE};
         final String[] provNames = {"DuckDuckGo (keyless)", "Wikipedia API (keyless)", "SearXNG (self-hosted)", "Brave Search API (key)"};
         LinearLayout provRow = new LinearLayout(activity);
         provRow.setOrientation(LinearLayout.HORIZONTAL);
         provRow.setGravity(Gravity.CENTER_VERTICAL);
         provRow.setPadding(0, PhosphorTheme.dp(activity, 10), 0, PhosphorTheme.dp(activity, 10));
-        LinearLayout provLeft = new LinearLayout(activity);
-        provLeft.setOrientation(LinearLayout.VERTICAL);
-        provLeft.addView(rowTitle("Search provider"));
-        providerVal = rowSub(WebTools.providerDisplayName(WebTools.provider(activity)));
-        providerVal.setTextColor(PhosphorTheme.INDIGO_LIGHT);
-        provLeft.addView(providerVal);
-        provRow.addView(provLeft, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView chev = new TextView(activity);
-        chev.setText("▾");
-        chev.setTextSize(14f);
-        chev.setTextColor(PhosphorTheme.TEXT_MUTED);
-        provRow.addView(chev);
+        TextView provTitle = rowTitle("Search provider");
+        LinearLayout.LayoutParams ptlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        ptlp.setMarginEnd(PhosphorTheme.dp(activity, 10));
+        provRow.addView(provTitle, ptlp);
+        providerVal = new TextView(activity);
+        providerVal.setText(WebTools.providerDisplayName(WebTools.provider(activity)));
+        provRow.addView(PhosphorTheme.pickerValuePill(activity, providerVal));
         provRow.setOnClickListener(v -> {
             String cur = WebTools.provider(activity);
             int sel = 0;
@@ -473,8 +467,9 @@ final class ToolsHubSheet {
                     fRow.setBackground(PhosphorTheme.rounded(activity, PhosphorTheme.SURFACE_ROW, 12,
                             PhosphorTheme.BORDER_SUBTLE, 1));
                     TextView name = new TextView(activity);
-                    name.setText("📁 " + fi.name);
+                    name.setText(fi.name);
                     name.setTextSize(12.5f);
+                    name.setTypeface(null, Typeface.BOLD);
                     name.setTextColor(PhosphorTheme.TEXT_BODY);
                     fRow.addView(name, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
                     TextView rm = new TextView(activity);

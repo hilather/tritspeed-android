@@ -357,6 +357,29 @@ final class EngineSetup {
     }
 
     /**
+     * True when free memory meets the full-speed target at the displayed 0.1 GB precision,
+     * so the memory card never tells the user "6.8 GB free / needs 6.8 GB free; close apps".
+     */
+    static boolean hasEnoughMemForFullSpeed(long availMb, long wantMb) {
+        if (availMb >= wantMb) return true;
+        long availTenths = Math.round(availMb * 10.0 / 1024.0);
+        long wantTenths = Math.round(wantMb * 10.0 / 1024.0);
+        return availTenths >= wantTenths;
+    }
+
+    /** Formats the Home memory card text plainly, advising to close apps only when below the full-speed need. */
+    static String formatMemoryCard(long availMb, long totalMb, int window, int kvBytesPerToken) {
+        long wantMb = memWantMb(window, kvBytesPerToken);
+        boolean ok = hasEnoughMemForFullSpeed(availMb, wantMb);
+        String detail = ok
+                ? "Enough memory for full speed"
+                : String.format(Locale.US, "Needs %.1f GB free for full speed — close other apps for a bigger cache",
+                        wantMb / 1024.0);
+        return String.format(Locale.US, "Memory: %.1f GB free of %.1f GB (window %s)\n%s",
+                availMb / 1024.0, totalMb / 1024.0, ContextWindow.formatCount(window), detail);
+    }
+
+    /**
      * Pure-Java safe slider upper bound for Section 5e:
      * MemAvailable - 1.5 GB margin - drafterMb - npuMb (900 MB when NPU prefill is on) - extraReserveMb (KV/vision),
      * capped at 3584 MB on 12 GB phones with NPU and never above engine's 5458 MB clamp.

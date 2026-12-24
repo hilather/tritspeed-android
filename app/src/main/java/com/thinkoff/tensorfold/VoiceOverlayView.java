@@ -41,7 +41,7 @@ final class VoiceOverlayView extends LinearLayout {
     private final TextView stateLabel;
     private final TextView captionView;
     private final TextView metaPill;
-    private final TextView muteCircle;
+    private final ImageView muteCircle;
     private final TextView muteLabel;
     private final TextView centerCircle;
     private final TextView centerLabel;
@@ -61,7 +61,8 @@ final class VoiceOverlayView extends LinearLayout {
                 PhosphorTheme.dp(c, 16), PhosphorTheme.dp(c, 8));
         topBar.setMinimumHeight(PhosphorTheme.dp(c, 48));
 
-        TextView back = PhosphorTheme.circleIconBtn(c, "←", 32);
+        ImageView back = PhosphorTheme.circleVectorBtn(c, R.drawable.ic_phosphor_back, 34, 18,
+                PhosphorTheme.TEXT_PRIMARY, 0x16FFFFFF, PhosphorTheme.BORDER_HAIRLINE);
         back.setContentDescription("End hands-free voice");
         back.setOnClickListener(v -> host.onVoiceEnd());
         topBar.addView(back);
@@ -143,9 +144,10 @@ final class VoiceOverlayView extends LinearLayout {
         deck.setPadding(PhosphorTheme.dp(c, 18), PhosphorTheme.dp(c, 14),
                 PhosphorTheme.dp(c, 18), PhosphorTheme.dp(c, 14));
 
-        // Mute button
+        // Mute button (monochrome vector mic)
         LinearLayout muteCol = deckButtonCol(c);
-        muteCircle = deckCircle(c, "🎙", 46, 0x14FFFFFF, 0x1AFFFFFF, PhosphorTheme.TEXT_PRIMARY);
+        muteCircle = PhosphorTheme.circleVectorBtn(c, R.drawable.ic_phosphor_mic, 46, 20,
+                PhosphorTheme.TEXT_PRIMARY, 0x14FFFFFF, 0x1AFFFFFF);
         muteLabel = deckLabel(c, "Mute", 0xFFA5ACC9);
         muteCol.addView(muteCircle);
         muteCol.addView(muteLabel, labelTopMargin(c));
@@ -270,11 +272,13 @@ final class VoiceOverlayView extends LinearLayout {
             stateLabel.setText("● MUTED");
             stateLabel.setTextColor(PhosphorTheme.AMBER);
             muteCircle.setBackground(PhosphorTheme.circle(PhosphorTheme.AMBER_BG, PhosphorTheme.AMBER_BORDER, 1));
+            muteCircle.setImageTintList(android.content.res.ColorStateList.valueOf(PhosphorTheme.AMBER));
             muteLabel.setText("Unmute");
             muteLabel.setTextColor(PhosphorTheme.AMBER);
             centerLabel.setText("Resume");
         } else {
             muteCircle.setBackground(PhosphorTheme.circle(0x14FFFFFF, 0x1AFFFFFF, 1));
+            muteCircle.setImageTintList(android.content.res.ColorStateList.valueOf(PhosphorTheme.TEXT_PRIMARY));
             muteLabel.setText("Mute");
             muteLabel.setTextColor(0xFFA5ACC9);
             if (SpeechLoop.PHASE_THINKING.equals(p)) {

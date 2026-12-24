@@ -392,19 +392,30 @@ final class ChatListDialog {
                     : PhosphorTheme.rounded(ctx, PhosphorTheme.SURFACE_ROW, 16,
                             isExpanded ? PhosphorTheme.INDIGO_BORDER : PhosphorTheme.BORDER_SUBTLE, 1));
 
-            // Top row: optional pin glyph + bold title + relative time + overflow toggle
+            // Top row: bold title + optional PINNED badge + relative time + overflow toggle
             LinearLayout topRow = new LinearLayout(ctx);
             topRow.setOrientation(LinearLayout.HORIZONTAL);
             topRow.setGravity(Gravity.CENTER_VERTICAL);
 
             TextView titleView = new TextView(ctx);
-            titleView.setText((chat.pinned ? "📌 " : "") + chat.title);
+            titleView.setText(chat.title);
             titleView.setTextSize(14.5f);
             titleView.setTypeface(null, Typeface.BOLD);
             titleView.setTextColor(isCurrent ? PhosphorTheme.TEXT_PRIMARY : PhosphorTheme.TEXT_BODY);
             titleView.setSingleLine(true);
             titleView.setEllipsize(TextUtils.TruncateAt.END);
             topRow.addView(titleView, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            if (chat.pinned) {
+                TextView pinBadge = PhosphorTheme.pillIndigo(ctx, "PINNED");
+                pinBadge.setTextSize(9f);
+                pinBadge.setPadding(PhosphorTheme.dp(ctx, 7), PhosphorTheme.dp(ctx, 2),
+                        PhosphorTheme.dp(ctx, 7), PhosphorTheme.dp(ctx, 2));
+                LinearLayout.LayoutParams pblp = new LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+                pblp.setMarginStart(PhosphorTheme.dp(ctx, 6));
+                topRow.addView(pinBadge, pblp);
+            }
 
             TextView timeView = new TextView(ctx);
             timeView.setText(ChatListFormat.formatRelativeTime(chat.updated, nowMs, zone));
@@ -459,8 +470,8 @@ final class ChatListDialog {
                 mrLp.topMargin = PhosphorTheme.dp(ctx, 6);
                 if (showDoc) {
                     TextView docBadge = chat.hasRememberedDoc
-                            ? PhosphorTheme.pillEmerald(ctx, "📄 Remembered")
-                            : PhosphorTheme.pillIndigo(ctx, "📎 Document");
+                            ? PhosphorTheme.pillEmerald(ctx, "Remembered")
+                            : PhosphorTheme.pillIndigo(ctx, "Document");
                     docBadge.setTextSize(10f);
                     LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
                             ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -468,7 +479,7 @@ final class ChatListDialog {
                     markerRow.addView(docBadge, dlp);
                 }
                 if (chat.hasWebLookups) {
-                    TextView webBadge = PhosphorTheme.pillIndigo(ctx, "🌐 Web");
+                    TextView webBadge = PhosphorTheme.pillIndigo(ctx, "Web");
                     webBadge.setTextSize(10f);
                     markerRow.addView(webBadge);
                 }

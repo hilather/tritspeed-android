@@ -63,6 +63,7 @@ final class SettingsSheet {
 
     static final class SaveResult {
         final boolean fastMode;
+        final boolean ternaryModel;
         final int chosenExpBits;
         final int chosenMaxCtx;
         final int prevMaxCtx;
@@ -75,10 +76,11 @@ final class SettingsSheet {
         final boolean packEnabled;
         final String modelDir;
 
-        SaveResult(boolean fastMode, int chosenExpBits, int chosenMaxCtx, int prevMaxCtx,
+        SaveResult(boolean fastMode, boolean ternaryModel, int chosenExpBits, int chosenMaxCtx, int prevMaxCtx,
                    int newStateCapMb, int prevStateCapMb, boolean chatChanged, boolean engineEnvChanged,
                    boolean serverToggledOn, boolean packChanged, boolean packEnabled, String modelDir) {
             this.fastMode = fastMode;
+            this.ternaryModel = ternaryModel;
             this.chosenExpBits = chosenExpBits;
             this.chosenMaxCtx = chosenMaxCtx;
             this.prevMaxCtx = prevMaxCtx;
@@ -182,7 +184,8 @@ final class SettingsSheet {
         tEngine.addView(PhosphorTheme.sectionKicker(activity, "Precision, Prefill & Context"), spaced(0, 8));
         LinearLayout precCard = glassBox();
 
-        // Expert precision (4-bit / 2-bit)
+        // Expert precision (4-bit / 2-bit) — hidden for ternary-pack models (EngineSetup.ternaryPackActive)
+        final boolean ternaryModel = EngineSetup.ternaryPackActive(activity);
         final int[] expValues = {4, 2};
         final String[] expNames = {"4-bit experts (default)", "2-bit experts (faster)"};
         final int[] expIdx = {EngineSetup.expertBits(activity) == 2 ? 1 : 0};
@@ -193,17 +196,19 @@ final class SettingsSheet {
                 activity, EngineSetup.packOn(activity), false);
         packSw.setEnabled(expValues[expIdx[0]] == 2);
 
-        precCard.addView(pickerRow("Answer quality", expValView, () ->
+        LinearLayout expRow = pickerRow("Answer quality", expValView, () ->
                 PhosphorTheme.showOptionSheet(activity, "Answer quality", expNames,
                         new String[]{"Best answers, recommended", "Faster but slightly less accurate"},
                         expIdx[0], which -> {
                             expIdx[0] = which;
                             expValView.setText(expNames[which]);
                             packSw.setEnabled(expValues[which] == 2);
-                        })));
-        precCard.addView(innerDivider());
+                        }));
+        View expDiv = innerDivider();
+        precCard.addView(expRow);
+        precCard.addView(expDiv);
 
-        // Prompt reading device
+        // Prompt reading device (matches main: EngineSetup.npuSupported checks for libhmx_prefill_skel.so)
         final String[] promptValues = npuAvail
                 ? new String[]{EngineSetup.PROMPT_AUTO, EngineSetup.PROMPT_GPU, EngineSetup.PROMPT_NPU}
                 : new String[]{EngineSetup.PROMPT_AUTO, EngineSetup.PROMPT_GPU};
@@ -216,7 +221,7 @@ final class SettingsSheet {
         final TextView promptValView = rowSub(promptNames[promptIdx[0]]);
         promptValView.setTextColor(PhosphorTheme.INDIGO_LIGHT);
 
-        precCard.addView(pickerRow("Prompt reading" + (npuAvail ? "" : " (GPU only)"), promptValView, () ->
+        precCard.addView(pickerRow("Prompt reading" + (npuAvail ? " (writing replies always runs on GPU)" : " (GPU only on this phone)"), promptValView, () ->
                 PhosphorTheme.showOptionSheet(activity, "Prompt reading device", promptNames, null, promptIdx[0], which -> {
                     promptIdx[0] = which;
                     promptValView.setText(promptNames[which]);
@@ -224,10 +229,11 @@ final class SettingsSheet {
         precCard.addView(innerDivider());
 
         // 2-bit faster loading pack + Fast mode preset button
-        precCard.addView(switchRow(
+        LinearLayout packRow = switchRow(
                 "Faster loading for 2-bit mode",
                 "Extra 10.4 GB packed file (needs 12 GB free; off deletes it)",
-                packSw));
+                packSw);
+        precCard.addView(packRow);
 
         TextView fastPresetBtn = PhosphorTheme.ghostButton(activity,
                 "Apply Fast mode preset (2-bit" + (npuAvail ? " + NPU)" : ")"));
@@ -249,7 +255,16 @@ final class SettingsSheet {
         fplp.topMargin = PhosphorTheme.dp(activity, 6);
         fplp.bottomMargin = PhosphorTheme.dp(activity, 6);
         precCard.addView(fastPresetBtn, fplp);
-        precCard.addView(innerDivider());
+        View packDiv = innerDivider();
+        precCard.addView(packDiv);
+
+        if (ternaryModel) {
+            expRow.setVisibility(View.GONE);
+            expDiv.setVisibility(View.GONE);
+            packRow.setVisibility(View.GONE);
+            fastPresetBtn.setVisibility(View.GONE);
+            packDiv.setVisibility(View.GONE);
+        }
 
         // Context window selector + live KV hint
         final int[] ctxValues = ContextWindow.CHOICES;
@@ -383,12 +398,13 @@ final class SettingsSheet {
                 EngineSetup.safeMaxCacheMb(memInfo[1], memInfo[0], 0, curNpuEff, curKvExtra));
         final int curCachePref = EngineSetup.cacheMbForModel(activity, activeModel);
         final int manifestRecCache = activeModel != null ? activeModel.recommendedCacheMb : 0;
+        final int effectiveAutoCache = Math.min(autoCacheVal, safeMaxCache);
 
         final PhosphorTheme.PhosphorSwitch cacheAutoSw = new PhosphorTheme.PhosphorSwitch(
                 activity, curCachePref == 0, false);
         memCard.addView(switchRow(
                 "Auto model memory (" + host.activeModelShortName() + ")",
-                "Auto " + autoCacheVal + " MB"
+                "Auto " + effectiveAutoCache + " MB"
                         + (manifestRecCache > 0 ? (" · manifest rec. " + manifestRecCache + " MB") : "")
                         + " · safe max " + safeMaxCache + " MB",
                 cacheAutoSw));
@@ -520,8 +536,9 @@ final class SettingsSheet {
             });
         }));
 
-        TextView testVoiceBtn = PhosphorTheme.ghostButton(activity, "🔊 Test voice");
-        testVoiceBtn.setTextSize(12f);
+        LinearLayout testVoiceBtn = PhosphorTheme.vectorChip(activity, R.drawable.ic_phosphor_speaker, "Test voice",
+                PhosphorTheme.INDIGO_TINT, PhosphorTheme.TEXT_SOFT,
+                PhosphorTheme.SURFACE_GHOST, 0x1AFFFFFF);
         testVoiceBtn.setPadding(PhosphorTheme.dp(activity, 14), PhosphorTheme.dp(activity, 8),
                 PhosphorTheme.dp(activity, 14), PhosphorTheme.dp(activity, 8));
         testVoiceBtn.setOnClickListener(v -> {
@@ -713,7 +730,7 @@ final class SettingsSheet {
                     libFoldersBox.removeAllViews();
                     for (final LibraryIndex.FolderInfo fi : folders) {
                         TextView fRow = new TextView(activity);
-                        fRow.setText("📁 " + fi.name + "  ·  tap to remove");
+                        fRow.setText(fi.name + "  ·  tap to remove");
                         fRow.setTextColor(PhosphorTheme.TEXT_SECONDARY);
                         fRow.setTextSize(12f);
                         fRow.setPadding(PhosphorTheme.dp(activity, 4), PhosphorTheme.dp(activity, 5), 0, PhosphorTheme.dp(activity, 5));
@@ -999,13 +1016,13 @@ final class SettingsSheet {
             int cacheMb = cacheAutoSw.isChecked()
                     ? 0
                     : Math.min(safeMaxCache, EngineSetup.MIN_CACHE_MB + cacheSeek.getProgress() * 64);
-            int chosenExpBits = expValues[expIdx[0]];
+            int chosenExpBits = ternaryModel ? EngineSetup.expertBits(activity) : expValues[expIdx[0]];
             int chosenMaxCtx = ctxValues[ctxIdx[0]];
             String chosenPromptDev = promptValues[promptIdx[0]];
             String chosenDrafter = hasDraftFile ? draftValues[draftIdx[0]] : curDrafter;
             String chosenPace = paceValues[paceIdx[0]];
             int chosenFixedTps = Pace.MIN_FIXED_TPS + paceSeek.getProgress();
-            boolean fastMode = (chosenExpBits == 2);
+            boolean fastMode = (chosenExpBits == 2) && !ternaryModel;
             boolean chosenNpuEff = npuAvail && EngineSetup.PROMPT_NPU.equals(chosenPromptDev);
             int chosenKvExtra = ContextWindow.extraKvMb(chosenMaxCtx, kvBpt);
             int effectiveSafeMax = Math.max(EngineSetup.MIN_CACHE_MB,
@@ -1016,7 +1033,7 @@ final class SettingsSheet {
             }
 
             boolean packWas = EngineSetup.packOn(activity);
-            boolean pack = packSw.isChecked();
+            boolean pack = ternaryModel ? packWas : packSw.isChecked();
             String modelDir = EngineSetup.modelPath(activity);
             if (pack && !packWas) {
                 long free = modelDir == null ? 0 : new File(modelDir).getUsableSpace();
@@ -1122,7 +1139,7 @@ final class SettingsSheet {
             }
 
             SaveResult res = new SaveResult(
-                    fastMode, chosenExpBits, chosenMaxCtx, curMaxCtx,
+                    fastMode, ternaryModel, chosenExpBits, chosenMaxCtx, curMaxCtx,
                     newStateCapMb, curStateCapMb, chatChanged, engineEnvChanged,
                     serverToggledOn, pack != packWas, pack, modelDir);
             dismiss();
@@ -1183,17 +1200,12 @@ final class SettingsSheet {
         LinearLayout row = new LinearLayout(activity);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(0, PhosphorTheme.dp(activity, 6), 0, PhosphorTheme.dp(activity, 6));
-        LinearLayout col = new LinearLayout(activity);
-        col.setOrientation(LinearLayout.VERTICAL);
-        col.addView(rowTitle(title));
-        col.addView(valueView);
-        row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
-        TextView chev = new TextView(activity);
-        chev.setText("▾");
-        chev.setTextSize(14f);
-        chev.setTextColor(PhosphorTheme.TEXT_MUTED);
-        row.addView(chev);
+        row.setPadding(0, PhosphorTheme.dp(activity, 7), 0, PhosphorTheme.dp(activity, 7));
+        TextView titleView = rowTitle(title);
+        LinearLayout.LayoutParams tlp = new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f);
+        tlp.setMarginEnd(PhosphorTheme.dp(activity, 10));
+        row.addView(titleView, tlp);
+        row.addView(PhosphorTheme.pickerValuePill(activity, valueView));
         row.setOnClickListener(v -> onPick.run());
         return row;
     }

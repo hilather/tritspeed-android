@@ -101,6 +101,35 @@ public final class ChatListFormatTest {
         check("Attached: report.pdf".equals(ChatListFormat.previewOf(attLast)),
                 "attachment preview fallback: " + ChatListFormat.previewOf(attLast));
         check("".equals(ChatListFormat.previewOf(new JSONArray())), "empty bubbles -> empty preview");
+
+        // Table pipes, separator rows, think blocks, emphasis, headings, blockquotes, and tilde fences
+        String tableMd = "<think>Let me look up planet distances.\nCheck units carefully.</think>\n"
+                + "### Solar System ###\n"
+                + "| Planet | Mean diameter | Mean distance from the Sun |\n"
+                + "|---|:---:|---:|\n"
+                + "| **Mercury** | 4,879 km | *57.9M km* |\n"
+                + "| _Venus_ | ~~12,100~~ 12,104 km | 108.2M km |\n";
+        String tablePrev = ChatListFormat.cleanMarkdownForPreview(tableMd);
+        check(!tablePrev.contains("|") && !tablePrev.contains("---") && !tablePrev.contains("<think>")
+                        && !tablePrev.contains("Check units") && !tablePrev.contains("###")
+                        && !tablePrev.contains("**") && !tablePrev.contains("*57.9M")
+                        && !tablePrev.contains("_Venus_") && !tablePrev.contains("~~"),
+                "table preview must strip markdown & think blocks: " + tablePrev);
+        check(tablePrev.contains("Solar System") && tablePrev.contains("Planet")
+                        && tablePrev.contains("Mean diameter") && tablePrev.contains("Mean distance from the Sun")
+                        && tablePrev.contains("Mercury") && tablePrev.contains("57.9M km")
+                        && tablePrev.contains("Venus"),
+                "table preview must keep plain text content: " + tablePrev);
+
+        // Unclosed think block, tilde code fence, blockquote, and snake_case preservation
+        String miscMd = "> _Note:_ call `run_model_step` soon.\n~~~bash\necho ok\n~~~\n<think>unclosed reasoning";
+        String miscPrev = ChatListFormat.cleanMarkdownForPreview(miscMd);
+        check(!miscPrev.contains(">") && !miscPrev.contains("~~~") && !miscPrev.contains("`")
+                        && !miscPrev.contains("<think>") && !miscPrev.contains("unclosed reasoning")
+                        && !miscPrev.contains("_Note:_"),
+                "misc preview must strip fences, quotes, emphasis, unclosed think: " + miscPrev);
+        check(miscPrev.contains("Note: call run_model_step soon.") && miscPrev.contains("echo ok"),
+                "misc preview must preserve snake_case and text: " + miscPrev);
     }
 
     private static void testRelativeTimeAndDateGroups() {

@@ -797,6 +797,7 @@ public final class ChatActivity extends Activity {
     private LinearLayout welcomeContainer;
     private LinearLayout errorCardContainer;
 
+    private LinearLayout statusRow;
     private View statusDot;
     private TextView statusText;
     private ProgressBar statusSpinner;
@@ -876,7 +877,7 @@ public final class ChatActivity extends Activity {
 
     private LinearLayout composerBox;
     private EditText input;
-    private TextView attachBtn;
+    private ImageView attachBtn;
     private LinearLayout attachmentChipBar;
     private ImageView attachmentChipThumb;
     private TextView attachmentChipLabel;
@@ -886,7 +887,7 @@ public final class ChatActivity extends Activity {
     private TextView canvasToggleBtn;
     private TextView settingsBtn;
     private TextView thinkChipBtn;
-    private TextView voiceBtn;
+    private ImageView voiceBtn;
     private TextView actionBtn;
     private String dictationPrefix = "";
     private int nextBubbleSpeakId = 0;
@@ -1013,6 +1014,7 @@ public final class ChatActivity extends Activity {
     /** The welcome screen's mode line; rewritten when Settings changes the mode. */
     private TextView welcomeSpec;
     private TextView memReadout;
+    private TextView memSubReadout;
     private volatile boolean destroyed;
 
     /**
@@ -1074,9 +1076,9 @@ public final class ChatActivity extends Activity {
 
     private String effortChipLabel(String eff) {
         switch (EngineSetup.normalizeEffort(eff)) {
-            case EngineSetup.EFFORT_LOW: return "Think: Lo";
-            case EngineSetup.EFFORT_HIGH: return "Think: Hi";
-            case EngineSetup.EFFORT_XHIGH: return "Think: XH";
+            case EngineSetup.EFFORT_LOW: return "Think: Low";
+            case EngineSetup.EFFORT_HIGH: return "Think: High";
+            case EngineSetup.EFFORT_XHIGH: return "Think: XHigh";
             default: return "Think: Off";
         }
     }
@@ -1990,7 +1992,8 @@ public final class ChatActivity extends Activity {
         canvasTopBar.setMinimumHeight(dp(48));
         canvasTopBar.setVisibility(View.GONE);
 
-        TextView exitCanvasBtn = PhosphorTheme.circleIconBtn(this, "←", 32);
+        ImageView exitCanvasBtn = PhosphorTheme.circleVectorBtn(this, R.drawable.ic_phosphor_back, 34, 18,
+                PhosphorTheme.TEXT_PRIMARY, 0x16FFFFFF, PhosphorTheme.BORDER_HAIRLINE);
         exitCanvasBtn.setContentDescription("Exit Canvas");
         exitCanvasBtn.setOnClickListener(v -> {
             if (canvasFullscreen) {
@@ -2244,34 +2247,35 @@ public final class ChatActivity extends Activity {
         wrapper.setOrientation(LinearLayout.VERTICAL);
         wrapper.setBackgroundColor(PhosphorTheme.BG_CANVAS);
 
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackgroundColor(PhosphorTheme.BG_CANVAS);
-        row.setPadding(dp(16), dp(4), dp(16), dp(4));
+        statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        statusRow.setBackgroundColor(PhosphorTheme.BG_CANVAS);
+        statusRow.setPadding(dp(16), dp(4), dp(16), dp(4));
+        statusRow.setVisibility(View.GONE);
 
         statusDot = new View(this);
         statusDot.setBackground(circle(DOT_READY, 0, 0));
         LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6), dp(6));
         dotLp.setMarginEnd(dp(7));
-        row.addView(statusDot, dotLp);
+        statusRow.addView(statusDot, dotLp);
 
         statusSpinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
         statusSpinner.setIndeterminateTintList(ColorStateList.valueOf(PhosphorTheme.INDIGO_SOFT));
         statusSpinner.setVisibility(View.GONE);
         LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(dp(13), dp(13));
         spinLp.setMarginEnd(dp(6));
-        row.addView(statusSpinner, spinLp);
+        statusRow.addView(statusSpinner, spinLp);
 
         statusText = new TextView(this);
         statusText.setTextSize(10.5f);
         statusText.setTypeface(Typeface.MONOSPACE);
         statusText.setTextColor(TEXT_MUTED);
         statusText.setMaxLines(2);
-        row.addView(statusText, new LinearLayout.LayoutParams(
+        statusRow.addView(statusText, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        wrapper.addView(row, new LinearLayout.LayoutParams(
+        wrapper.addView(statusRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // Thin Section 5b speed & cache readout line beneath status line (hidden when "Show speed details" is off)
@@ -2457,40 +2461,24 @@ public final class ChatActivity extends Activity {
         chipBarLp.bottomMargin = dp(6);
         dock.addView(attachmentChipBar, chipBarLp);
 
-        // Row 2: Composer row inside dock
+        // Row 2: Two-row spacious composer inside dock (full-width prompt above bottom-anchored controls)
         composerBox = new LinearLayout(this);
-        composerBox.setOrientation(LinearLayout.HORIZONTAL);
-        composerBox.setGravity(Gravity.BOTTOM);
-        composerBox.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_INPUT, 20,
+        composerBox.setOrientation(LinearLayout.VERTICAL);
+        composerBox.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_INPUT, 22,
                 PhosphorTheme.BORDER_HAIRLINE, 1));
-        composerBox.setPadding(dp(5), dp(4), dp(5), dp(4));
-
-        // Paperclip button
-        attachBtn = new TextView(this);
-        attachBtn.setText("📎");
-        attachBtn.setTextSize(15f);
-        attachBtn.setGravity(Gravity.CENTER);
-        attachBtn.setBackground(circle(0x10FFFFFF, PhosphorTheme.BORDER_HAIRLINE, 1));
-        attachBtn.setContentDescription("Attach file or screenshot");
-        attachBtn.setOnClickListener(v -> {
-            if (busy) return;
-            onAttachButtonClicked();
-        });
-        LinearLayout.LayoutParams attLp = new LinearLayout.LayoutParams(dp(34), dp(34));
-        attLp.setMargins(0, dp(3), dp(6), dp(3));
-        composerBox.addView(attachBtn, attLp);
+        composerBox.setPadding(dp(12), dp(10), dp(10), dp(8));
 
         input = new EditText(this);
         input.setHint("Ask " + activeModelShortName() + "…");
         input.setTextColor(Color.WHITE);
         input.setHintTextColor(TEXT_DIM);
-        input.setTextSize(15f);
+        input.setTextSize(15.5f);
         input.setBackground(null);
         input.setMinLines(1);
-        input.setMaxLines(5);
-        input.setPadding(dp(2), dp(7), dp(4), dp(7));
+        input.setMaxLines(6);
+        input.setPadding(dp(2), dp(2), dp(2), dp(8));
         input.setOnFocusChangeListener((v, hasFocus) -> composerBox.setBackground(
-                PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_INPUT, 20,
+                PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_INPUT, 22,
                         hasFocus ? PhosphorTheme.INDIGO_BORDER : PhosphorTheme.BORDER_HAIRLINE, 1)));
         input.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
@@ -2513,33 +2501,51 @@ public final class ChatActivity extends Activity {
             });
         }
         composerBox.addView(input, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // Bottom control row inside composer: [Attach] [Think: ...] <spacer> [Mic] [Send/Stop]
+        LinearLayout composerControls = new LinearLayout(this);
+        composerControls.setOrientation(LinearLayout.HORIZONTAL);
+        composerControls.setGravity(Gravity.CENTER_VERTICAL);
+
+        attachBtn = PhosphorTheme.circleVectorBtn(this, R.drawable.ic_phosphor_attach, 34, 18,
+                PhosphorTheme.TEXT_SOFT, 0x10FFFFFF, PhosphorTheme.BORDER_HAIRLINE);
+        attachBtn.setContentDescription("Attach file or screenshot");
+        attachBtn.setOnClickListener(v -> {
+            if (busy) return;
+            onAttachButtonClicked();
+        });
+        LinearLayout.LayoutParams attLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        attLp.setMarginEnd(dp(8));
+        composerControls.addView(attachBtn, attLp);
 
         thinkChipBtn = new TextView(this);
         thinkChipBtn.setText(effortChipLabel(reasoningEffort));
-        thinkChipBtn.setTextSize(10.5f);
-        thinkChipBtn.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        thinkChipBtn.setTextSize(11.5f);
+        thinkChipBtn.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        thinkChipBtn.setSingleLine(true);
+        thinkChipBtn.setMaxLines(1);
+        thinkChipBtn.setEllipsize(null);
         thinkChipBtn.setGravity(Gravity.CENTER);
-        thinkChipBtn.setPadding(dp(8), dp(6), dp(8), dp(6));
+        thinkChipBtn.setPadding(dp(11), dp(6), dp(11), dp(6));
         thinkChipBtn.setOnClickListener(v -> cycleReasoningEffort());
         LinearLayout.LayoutParams thinkLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        thinkLp.setMargins(dp(2), dp(5), dp(4), dp(5));
-        composerBox.addView(thinkChipBtn, thinkLp);
+        composerControls.addView(thinkChipBtn, thinkLp);
+
+        composerControls.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
 
         // Tap-to-dictate mic icon (preserves Item 7 dictation into composer)
-        voiceBtn = new TextView(this);
-        voiceBtn.setText("🎙");
-        voiceBtn.setTextSize(14f);
-        voiceBtn.setGravity(Gravity.CENTER);
+        voiceBtn = PhosphorTheme.circleVectorBtn(this, R.drawable.ic_phosphor_mic, 34, 18,
+                PhosphorTheme.INDIGO_TINT, 0x10FFFFFF, PhosphorTheme.BORDER_HAIRLINE);
         voiceBtn.setContentDescription("Dictate message");
         voiceBtn.setOnClickListener(v -> {
             if (busy) return;
             voice.toggleDictate();
         });
         LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(dp(34), dp(34));
-        micLp.setMargins(dp(2), dp(3), dp(5), dp(3));
-        composerBox.addView(voiceBtn, micLp);
+        micLp.setMarginEnd(dp(8));
+        composerControls.addView(voiceBtn, micLp);
 
         actionBtn = new TextView(this);
         actionBtn.setTextSize(16);
@@ -2559,8 +2565,10 @@ public final class ChatActivity extends Activity {
             }
         });
         LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(dp(34), dp(34));
-        actLp.setMargins(0, dp(3), 0, dp(3));
-        composerBox.addView(actionBtn, actLp);
+        composerControls.addView(actionBtn, actLp);
+
+        composerBox.addView(composerControls, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         dock.addView(composerBox, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
@@ -2714,13 +2722,17 @@ public final class ChatActivity extends Activity {
         badgeLp.bottomMargin = dp(12);
         welcomeContainer.addView(logoBadge, badgeLp);
 
-        // Brand hero title
+        // Brand hero title (explicitly centered)
         TextView brand = new TextView(this);
         brand.setText(AppInfo.APP_NAME);
         brand.setTextSize(26f);
         brand.setTypeface(null, Typeface.BOLD);
         brand.setTextColor(PhosphorTheme.TEXT_PRIMARY);
-        welcomeContainer.addView(brand);
+        brand.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        brandLp.gravity = Gravity.CENTER_HORIZONTAL;
+        welcomeContainer.addView(brand, brandLp);
 
         // Active model pill
         TextView modelTitle = PhosphorTheme.pillIndigo(this, activeModelDisplayName());
@@ -2730,6 +2742,7 @@ public final class ChatActivity extends Activity {
         welcomeModelTitle = modelTitle;
         LinearLayout.LayoutParams mtlp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mtlp.gravity = Gravity.CENTER_HORIZONTAL;
         mtlp.topMargin = dp(8);
         welcomeContainer.addView(modelTitle, mtlp);
 
@@ -2743,22 +2756,37 @@ public final class ChatActivity extends Activity {
         spec.setLineSpacing(dp(2), 1f);
         LinearLayout.LayoutParams specLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        specLp.gravity = Gravity.CENTER_HORIZONTAL;
         specLp.topMargin = dp(8);
         specLp.bottomMargin = dp(16);
         welcomeContainer.addView(spec, specLp);
 
-        // Smoked-glass RAM headroom card + Free RAM pill
+        // Smoked-glass RAM headroom card (bold headline + muted sans body + Free RAM pill)
         LinearLayout memRow = new LinearLayout(this);
         memRow.setOrientation(LinearLayout.HORIZONTAL);
         memRow.setGravity(Gravity.CENTER_VERTICAL);
         memRow.setBackground(PhosphorTheme.glassCard(this, 18));
         memRow.setPadding(dp(14), dp(11), dp(12), dp(11));
+
+        LinearLayout memTextCol = new LinearLayout(this);
+        memTextCol.setOrientation(LinearLayout.VERTICAL);
         memReadout = new TextView(this);
-        memReadout.setTextSize(11.5f);
-        memReadout.setTypeface(Typeface.MONOSPACE);
-        memReadout.setTextColor(TEXT_SOFT);
-        memRow.addView(memReadout, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        TextView memBtn = PhosphorTheme.pillIndigo(this, "Free memory");
+        memReadout.setTextSize(13f);
+        memReadout.setTypeface(null, Typeface.BOLD);
+        memReadout.setTextColor(PhosphorTheme.EMERALD);
+        memTextCol.addView(memReadout);
+
+        memSubReadout = new TextView(this);
+        memSubReadout.setTextSize(11.5f);
+        memSubReadout.setTextColor(PhosphorTheme.TEXT_MUTED);
+        memSubReadout.setLineSpacing(dp(1), 1f);
+        LinearLayout.LayoutParams mslp2 = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mslp2.topMargin = dp(2);
+        memTextCol.addView(memSubReadout, mslp2);
+        memRow.addView(memTextCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView memBtn = PhosphorTheme.pillIndigo(this, "Free RAM");
         memBtn.setPadding(dp(11), dp(6), dp(11), dp(6));
         memBtn.setOnClickListener(v -> openMemoryCleaner());
         LinearLayout.LayoutParams mblp = new LinearLayout.LayoutParams(
@@ -2867,6 +2895,7 @@ public final class ChatActivity extends Activity {
     }
 
     private boolean refreshModelCheck() {
+        if (welcomeSpec != null) welcomeSpec.setText(welcomeSpecText());
         String err = checkModelFiles();
         errorCardContainer.removeAllViews();
         if (err != null) {
@@ -2909,8 +2938,8 @@ public final class ChatActivity extends Activity {
                     mCard.setPadding(dp(12), dp(10), dp(12), dp(10));
 
                     TextView mn = new TextView(this);
-                    mn.setText(entry.name + " · " + entry.packKind.label
-                            + (entry.totalBytes > 0 ? (" · " + ModelDownloader.formatBytes(entry.totalBytes)) : ""));
+                    mn.setText(entry.name + " · " + entry.packKind.label + " · "
+                            + ModelCatalog.formatSizeSummary(ModelCatalog.modelDir(getExternalFilesDir(null), entry), entry));
                     mn.setTextSize(13.5f);
                     mn.setTypeface(null, Typeface.BOLD);
                     mn.setTextColor(Color.WHITE);
@@ -3019,9 +3048,19 @@ public final class ChatActivity extends Activity {
     }
 
     private void setStatus(String text, int dotColor, boolean spinning) {
-        statusText.setText(text);
+        boolean isIdleReady = !spinning && dotColor != DOT_ERROR
+                && (text == null || text.isEmpty() || text.startsWith("Ready"));
+        if (statusRow != null) {
+            statusRow.setVisibility(isIdleReady ? View.GONE : View.VISIBLE);
+        }
+        statusText.setText(text == null ? "" : text);
         statusDot.setBackground(circle(dotColor, 0, 0));
         statusSpinner.setVisibility(spinning ? View.VISIBLE : View.GONE);
+    }
+
+    private void hideIdleStatusStrip() {
+        if (statusRow != null) statusRow.setVisibility(View.GONE);
+        if (statusSpinner != null) statusSpinner.setVisibility(View.GONE);
     }
 
     private void updateActionButton() {
@@ -3049,12 +3088,12 @@ public final class ChatActivity extends Activity {
 
     private void updateVoiceButton(boolean dictatingNow) {
         if (dictatingNow) {
-            voiceBtn.setText("■");
-            voiceBtn.setTextColor(Color.WHITE);
+            voiceBtn.setImageResource(R.drawable.ic_phosphor_stop);
+            voiceBtn.setImageTintList(ColorStateList.valueOf(Color.WHITE));
             voiceBtn.setBackground(circle(PhosphorTheme.EMERALD_SOLID, PhosphorTheme.EMERALD_BORDER, 1));
         } else {
-            voiceBtn.setText("🎙");
-            voiceBtn.setTextColor(!busy ? PhosphorTheme.TEXT_SOFT : TEXT_DIM);
+            voiceBtn.setImageResource(R.drawable.ic_phosphor_mic);
+            voiceBtn.setImageTintList(ColorStateList.valueOf(!busy ? PhosphorTheme.INDIGO_TINT : TEXT_DIM));
             voiceBtn.setBackground(circle(0x10FFFFFF, PhosphorTheme.BORDER_HAIRLINE, 1));
         }
         voiceBtn.setEnabled(!busy || dictatingNow);
@@ -3152,12 +3191,13 @@ public final class ChatActivity extends Activity {
                     PhosphorTheme.INDIGO_BORDER, 1));
             splitDivider.setVisibility(canvasFullscreen ? View.GONE : View.VISIBLE);
             canvasPane.setVisibility(View.VISIBLE);
+            if (welcomeContainer != null) welcomeContainer.setVisibility(View.GONE);
             setCanvasCodeMode(canvasCodeMode);
             layoutSplit();
             try {
                 Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(currentReplyTokens()), true);
             } catch (Exception ignored) {}
-            setStatus(isPortrait() ? "Canvas Studio on · drag handle to resize" : "Canvas Studio on (side-by-side)", HOTPINK, false);
+            hideIdleStatusStrip();
         } else {
             canvasToggleBtn.setText("Canvas");
             canvasToggleBtn.setTextColor(TEXT_MUTED);
@@ -3165,6 +3205,9 @@ public final class ChatActivity extends Activity {
                     PhosphorTheme.BORDER_HAIRLINE, 1));
             splitDivider.setVisibility(View.GONE);
             canvasPane.setVisibility(View.GONE);
+            if (welcomeContainer != null && messages != null && messages.getChildCount() == 0) {
+                welcomeContainer.setVisibility(View.VISIBLE);
+            }
             setCanvasCodeMode(false);
             try {
                 Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(currentReplyTokens()), true);
@@ -3292,6 +3335,11 @@ public final class ChatActivity extends Activity {
         }
 
         if (text != null && !text.isEmpty()) {
+            final String copyable = text;
+            View.OnLongClickListener msgLongClick = view -> {
+                showMessageActionsSheet(copyable);
+                return true;
+            };
             TextView v = new TextView(this);
             v.setText(text);
             v.setTextSize(15.5f);
@@ -3299,6 +3347,9 @@ public final class ChatActivity extends Activity {
             v.setBackground(PhosphorTheme.userBubble(this));
             v.setPadding(dp(15), dp(11), dp(15), dp(11));
             v.setTextIsSelectable(true);
+            v.setLongClickable(true);
+            v.setOnLongClickListener(msgLongClick);
+            col.setOnLongClickListener(msgLongClick);
             col.addView(v, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         }
@@ -3498,7 +3549,7 @@ public final class ChatActivity extends Activity {
                 finalDecodeTps, peakTemp, activeModelShortName());
     }
 
-    /** Updates the header status line at end of reply with both read and write speeds. */
+    /** Updates the status strip at end of reply: keeps thermal-pause warnings visible, hides idle telemetry. */
     private void setReplyFinishedStatus(PerfStats.ReplyStats stats) {
         if (stoppedTooHot) {
             setStatus(Pace.PAUSED_TOO_HOT, DOT_ERROR, false);
@@ -3506,13 +3557,46 @@ public final class ChatActivity extends Activity {
         }
         String status = PerfStats.formatReplyStatus(stats);
         setStatus(status.isEmpty() ? readyStatusText() : status, DOT_READY, false);
+        hideIdleStatusStrip();
     }
+    private void showMessageActionsSheet(String rawText) {
+        if (rawText == null || rawText.trim().isEmpty()) return;
+        PhosphorTheme.showOptionSheet(
+                this,
+                "Message",
+                new String[]{"Copy", "Share"},
+                null,
+                -1,
+                which -> {
+                    if (which == 0) {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText("Message", rawText));
+                            Toast.makeText(this, "Message copied", Toast.LENGTH_SHORT).show();
+                        }
+                    } else if (which == 1) {
+                        Intent send = new Intent(Intent.ACTION_SEND);
+                        send.setType("text/plain");
+                        send.putExtra(Intent.EXTRA_TEXT, rawText);
+                        try {
+                            startActivity(Intent.createChooser(send, "Share message"));
+                        } catch (Exception e) {
+                            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                            if (cm != null) {
+                                cm.setPrimaryClip(ClipData.newPlainText("Message", rawText));
+                                Toast.makeText(this, "Message copied", Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                    }
+                });
+    }
+
     private static final class AssistantBubble {
         final String speakId;
         final TextView body;
         final LinearLayout richBody;
         final ProgressBar spinner;
-        final TextView speakBtn;
+        final ImageView speakBtn;
         final LinearLayout thinkBox;
         final TextView thinkHeader;
         final TextView thinkBody;
@@ -3522,13 +3606,16 @@ public final class ChatActivity extends Activity {
         final View heatDot;
         final TextView heatText;
         final TextView footerView;
+        final View.OnLongClickListener messageLongClick;
         boolean thinkExpanded;
         String speakText = "";
+        String rawText = "";
 
-        AssistantBubble(String speakId, TextView body, LinearLayout richBody, ProgressBar spinner, TextView speakBtn,
+        AssistantBubble(String speakId, TextView body, LinearLayout richBody, ProgressBar spinner, ImageView speakBtn,
                         LinearLayout thinkBox, TextView thinkHeader, TextView thinkBody,
                         LinearLayout stepsBox, LinearLayout sourcesBox,
-                        LinearLayout heatRow, View heatDot, TextView heatText, TextView footerView) {
+                        LinearLayout heatRow, View heatDot, TextView heatText, TextView footerView,
+                        View.OnLongClickListener messageLongClick) {
             this.speakId = speakId;
             this.body = body;
             this.richBody = richBody;
@@ -3543,6 +3630,13 @@ public final class ChatActivity extends Activity {
             this.heatDot = heatDot;
             this.heatText = heatText;
             this.footerView = footerView;
+            this.messageLongClick = messageLongClick;
+        }
+
+        String copyableText() {
+            if (rawText != null && !rawText.trim().isEmpty()) return rawText;
+            if (speakText != null && !speakText.trim().isEmpty()) return speakText;
+            return "";
         }
 
         void setFooter(String footer) {
@@ -3572,8 +3666,8 @@ public final class ChatActivity extends Activity {
         }
 
         void setSpeaking(boolean speaking) {
-            speakBtn.setText(speaking ? "⏹" : "🔊");
-            speakBtn.setTextColor(speaking ? HOTPINK : TEXT_MUTED);
+            speakBtn.setImageResource(speaking ? R.drawable.ic_phosphor_stop : R.drawable.ic_phosphor_speaker);
+            speakBtn.setImageTintList(ColorStateList.valueOf(speaking ? HOTPINK : TEXT_MUTED));
         }
 
         void setThinking(String thinking, int tokens) {
@@ -3596,10 +3690,11 @@ public final class ChatActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.START);
 
+        // Unboxed full-width assistant response on true-black #000000 canvas so prose and Markdown tables span the full viewport
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(PhosphorTheme.glassCard(this, 18));
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
+        card.setBackground(null);
+        card.setPadding(0, dp(4), 0, dp(6));
 
         // Header: logo + active model name + spinning indicator + speak action
         LinearLayout header = new LinearLayout(this);
@@ -3628,14 +3723,14 @@ public final class ChatActivity extends Activity {
         View spacer = new View(this);
         header.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
-        TextView speakBtn = new TextView(this);
-        speakBtn.setText("🔊");
-        speakBtn.setTextSize(13f);
-        speakBtn.setTextColor(TEXT_MUTED);
-        speakBtn.setPadding(dp(8), dp(2), dp(4), dp(2));
+        ImageView speakBtn = new ImageView(this);
+        speakBtn.setImageResource(R.drawable.ic_phosphor_speaker);
+        speakBtn.setImageTintList(ColorStateList.valueOf(TEXT_MUTED));
+        speakBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        speakBtn.setPadding(dp(7), dp(5), dp(5), dp(5));
         speakBtn.setContentDescription("Read answer aloud");
         speakBtn.setVisibility(View.GONE);
-        header.addView(speakBtn);
+        header.addView(speakBtn, new LinearLayout.LayoutParams(dp(30), dp(28)));
 
         card.addView(header);
 
@@ -3742,19 +3837,34 @@ public final class ChatActivity extends Activity {
 
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        cardLp.rightMargin = dp(24);
         row.addView(card, cardLp);
 
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rowLp.bottomMargin = dp(12);
+        rowLp.bottomMargin = dp(18);
         messages.addView(row, rowLp);
         scrollToBottom(true);
 
         final String speakId = "msg-" + (++nextBubbleSpeakId);
+        final AssistantBubble[] bubbleRef = new AssistantBubble[1];
+        View.OnLongClickListener msgLongClick = v -> {
+            AssistantBubble b = bubbleRef[0];
+            String textToCopy = b != null ? b.copyableText() : "";
+            if (textToCopy.isEmpty()) return false;
+            showMessageActionsSheet(textToCopy);
+            return true;
+        };
+        card.setOnLongClickListener(msgLongClick);
+        header.setOnLongClickListener(msgLongClick);
+        body.setLongClickable(true);
+        body.setOnLongClickListener(msgLongClick);
+        richBody.setOnLongClickListener(msgLongClick);
+        footerView.setOnLongClickListener(msgLongClick);
+
         AssistantBubble bubble = new AssistantBubble(speakId, body, richBody, spinner, speakBtn,
                 thinkBox, thinkHeader, thinkBody, stepsBox, sourcesBox,
-                heatRow, heatDot, heatText, footerView);
+                heatRow, heatDot, heatText, footerView, msgLongClick);
+        bubbleRef[0] = bubble;
         speakableBubbles.put(speakId, bubble);
         speakBtn.setOnClickListener(v -> {
             if (busy) return;
@@ -3875,6 +3985,7 @@ public final class ChatActivity extends Activity {
     /** Renders an assistant bubble's markdown body incrementally (streaming or final). */
     private void renderAssistantAnswer(AssistantBubble reply, String text,
                                        java.util.List<WebSecurity.Source> sources, boolean finished) {
+        reply.rawText = text == null ? "" : text;
         if (text == null || text.trim().isEmpty()) {
             reply.showPlainBody();
             reply.body.setTextColor(TEXT_MUTED);
@@ -3882,7 +3993,7 @@ public final class ChatActivity extends Activity {
             return;
         }
         reply.showRichBody();
-        answerRenderer.render(reply.richBody, text, sources, finished);
+        answerRenderer.render(reply.richBody, text, sources, finished, reply.messageLongClick);
     }
 
     /** A finished reply drawn the way generate() leaves it: no spinner, rendered answer, thinking box, steps, sources & footer. */
@@ -4425,7 +4536,7 @@ public final class ChatActivity extends Activity {
         canvasEmptyHint.setVisibility(canvasCodeMode ? View.GONE : View.VISIBLE);
         destroyMessageWebViews();
         messages.removeAllViews();
-        welcomeContainer.setVisibility(View.VISIBLE);
+        welcomeContainer.setVisibility(canvasMode ? View.GONE : View.VISIBLE);
         updateRememberedBanner(false);
         lastTurnTotalPromptTokens = 0;
         lastSavedStatePromptTokens = 0;
@@ -6439,7 +6550,7 @@ public final class ChatActivity extends Activity {
                     clearChat();
                 }
                 setStatus("Settings saved · window " + ContextWindow.formatCount(activeWindow())
-                        + " tokens · " + res.chosenExpBits + "-bit experts", DOT_READY, false);
+                        + " tokens · " + (res.ternaryModel ? "ternary" : res.chosenExpBits + "-bit") + " experts", DOT_READY, false);
                 if (res.packChanged) {
                     getPreferences(0).edit().putBoolean("q2_pack", res.packEnabled).apply();
                     if (!res.packEnabled && res.modelDir != null) {
@@ -6512,14 +6623,24 @@ public final class ChatActivity extends Activity {
         am.getMemoryInfo(mi);
         long availMb = mi.availMem / (1024L * 1024L);
         long totalMb = mi.totalMem / (1024L * 1024L);
-        long wantMb = EngineSetup.memWantMb(activeWindow(), currentCaps().kvBytesPerToken);
-        boolean ok = availMb >= wantMb;
-        memReadout.setText(String.format(java.util.Locale.US,
-                "Memory: %.1f GB free of %.1f GB (window %s)\n%s",
-                availMb / 1024.0, totalMb / 1024.0, ContextWindow.formatCount(activeWindow()),
-                ok ? "Enough for full speed" : String.format(java.util.Locale.US,
-                        "Full speed wants %.1f GB free; close apps for a bigger cache", wantMb / 1024.0)));
-        memReadout.setTextColor(ok ? DOT_READY : 0xFFFFC14D);
+        int window = activeWindow();
+        int kvBpt = currentCaps().kvBytesPerToken;
+        long wantMb = EngineSetup.memWantMb(window, kvBpt);
+        boolean ok = EngineSetup.hasEnoughMemForFullSpeed(availMb, wantMb);
+        String cardText = EngineSetup.formatMemoryCard(availMb, totalMb, window, kvBpt);
+        if (memSubReadout != null) {
+            int nl = cardText.indexOf('\n');
+            if (nl >= 0) {
+                memReadout.setText(cardText.substring(0, nl));
+                memSubReadout.setText(cardText.substring(nl + 1));
+            } else {
+                memReadout.setText(cardText);
+                memSubReadout.setText("");
+            }
+        } else {
+            memReadout.setText(cardText);
+        }
+        memReadout.setTextColor(ok ? PhosphorTheme.EMERALD : PhosphorTheme.AMBER);
     }
 
     /** Android 14+ lets an app close only its own processes, so this opens the phone's memory cleaner

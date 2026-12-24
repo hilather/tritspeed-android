@@ -86,8 +86,7 @@ final class ModelManagerDialog {
             String cacheNote = e.recommendedCacheMb > 0
                     ? ("cache " + e.recommendedCacheMb + " MB")
                     : "auto cache";
-            long diskBytes = ModelCatalog.installedSizeBytes(ModelCatalog.modelDir(ext, e));
-            String sz = diskBytes > 0 ? ModelDownloader.formatBytes(diskBytes) : e.packKind.label;
+            String sz = ModelCatalog.formatSizeSummary(ModelCatalog.modelDir(ext, e), e);
             subs[i] = e.packKind.label + " · " + sz + " · " + cacheNote;
         }
 
@@ -210,17 +209,21 @@ final class ModelManagerDialog {
             if (am == null) return;
             ActivityManager.MemoryInfo mi = new ActivityManager.MemoryInfo();
             am.getMemoryInfo(mi);
-            double availGb = mi.availMem / (1024.0 * 1024.0 * 1024.0);
+            long availMb = mi.availMem / (1024L * 1024L);
+            double availGb = availMb / 1024.0;
             double totalGb = Math.max(1.0, mi.totalMem / (1024.0 * 1024.0 * 1024.0));
             EngineCaps curCaps = host.caps();
-            double idealGb = EngineSetup.memWantMb(host.activeWindow(),
-                    curCaps != null ? curCaps.kvBytesPerToken : 0) / 1024.0;
-            boolean plenty = availGb >= idealGb;
+            long wantMb = EngineSetup.memWantMb(host.activeWindow(),
+                    curCaps != null ? curCaps.kvBytesPerToken : 0);
+            double idealGb = wantMb / 1024.0;
+            boolean plenty = EngineSetup.hasEnoughMemForFullSpeed(availMb, wantMb);
             ramTitle.setTextColor(plenty ? PhosphorTheme.EMERALD
                     : (availGb >= 4.0 ? PhosphorTheme.AMBER : PhosphorTheme.DANGER_TEXT));
             ramTitle.setText(String.format(Locale.US, "RAM %.1f / %.1f GB free", availGb, totalGb));
-            ramSub.setText(String.format(Locale.US, "Window %,d · %.1f GB ideal for full cache",
-                    host.activeWindow(), idealGb));
+            ramSub.setText(plenty
+                    ? String.format(Locale.US, "Window %,d · enough memory for full speed", host.activeWindow())
+                    : String.format(Locale.US, "Window %,d · needs %.1f GB free for full speed",
+                            host.activeWindow(), idealGb));
             final float frac = (float) Math.max(0.06, Math.min(1.0, availGb / totalGb));
             ramTrack.post(() -> {
                 int w = ramTrack.getWidth();
@@ -462,10 +465,8 @@ final class ModelManagerDialog {
                     card.addView(descTv);
                 }
 
-                // Metadata details (pack kind, size, recommended cache MB, Heretic, min free, file count)
-                String sizePart = entry.totalBytes > 0L
-                        ? ModelDownloader.formatBytes(entry.totalBytes)
-                        : (diskBytes > 0L ? ModelDownloader.formatBytes(diskBytes) : "size from manifest");
+                // Metadata details (pack kind, shared folder/pack size summary, recommended cache MB, Heretic, min free, file count)
+                String sizePart = ModelCatalog.formatSizeSummary(dir, entry);
                 String cachePart = entry.recommendedCacheMb > 0
                         ? ("cache " + entry.recommendedCacheMb + " MB")
                         : "auto cache";

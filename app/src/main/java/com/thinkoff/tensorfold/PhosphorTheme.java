@@ -3,6 +3,7 @@ package com.thinkoff.tensorfold;
 import android.app.Activity;
 import android.app.Dialog;
 import android.content.Context;
+import android.content.res.ColorStateList;
 import android.graphics.Color;
 import android.graphics.Typeface;
 import android.graphics.drawable.ColorDrawable;
@@ -17,6 +18,7 @@ import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.widget.FrameLayout;
+import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -280,6 +282,137 @@ final class PhosphorTheme {
         return tv;
     }
 
+    /** Crisp monochrome vector icon inside a circular glass button. */
+    static ImageView circleVectorBtn(Context c, int drawableRes, int sizeDp, int iconDp,
+                                     int tintColor, int bgFill, int borderColor) {
+        ImageView iv = new ImageView(c);
+        iv.setImageResource(drawableRes);
+        iv.setImageTintList(ColorStateList.valueOf(tintColor));
+        iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        int pad = Math.max(0, (dp(c, sizeDp) - dp(c, iconDp)) / 2);
+        iv.setPadding(pad, pad, pad, pad);
+        iv.setBackground(circle(bgFill, borderColor, borderColor != 0 ? 1 : 0));
+        iv.setLayoutParams(new LinearLayout.LayoutParams(dp(c, sizeDp), dp(c, sizeDp)));
+        return iv;
+    }
+
+    /** Monochrome vector icon + bold text pill chip (replaces mixed color emojis). */
+    static LinearLayout vectorChip(Context c, int drawableRes, String text, int iconTint, int textColor,
+                                   int bgColor, int borderColor) {
+        LinearLayout chip = new LinearLayout(c);
+        chip.setOrientation(LinearLayout.HORIZONTAL);
+        chip.setGravity(Gravity.CENTER_VERTICAL);
+        chip.setPadding(dp(c, 11), dp(c, 6), dp(c, 12), dp(c, 6));
+        chip.setBackground(rounded(c, bgColor, 99, borderColor, 1));
+
+        ImageView icon = new ImageView(c);
+        icon.setImageResource(drawableRes);
+        icon.setImageTintList(ColorStateList.valueOf(iconTint));
+        LinearLayout.LayoutParams ilp = new LinearLayout.LayoutParams(dp(c, 14), dp(c, 14));
+        ilp.setMarginEnd(dp(c, 6));
+        chip.addView(icon, ilp);
+
+        TextView tv = new TextView(c);
+        tv.setText(text);
+        tv.setTextSize(11.5f);
+        tv.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        tv.setTextColor(textColor);
+        tv.setSingleLine(true);
+        chip.addView(tv);
+        return chip;
+    }
+
+    /** Bordered smoked-glass value selector pill with crisp monochrome chevron-down icon. */
+    static LinearLayout pickerValuePill(Context c, TextView valueView) {
+        LinearLayout pill = new LinearLayout(c);
+        pill.setOrientation(LinearLayout.HORIZONTAL);
+        pill.setGravity(Gravity.CENTER_VERTICAL);
+        pill.setPadding(dp(c, 11), dp(c, 6), dp(c, 9), dp(c, 6));
+        pill.setBackground(rounded(c, SURFACE_GHOST, 99, BORDER_STRONG, 1));
+
+        valueView.setTextSize(12f);
+        valueView.setTypeface(null, Typeface.BOLD);
+        valueView.setTextColor(INDIGO_TINT);
+        valueView.setSingleLine(true);
+        valueView.setEllipsize(TextUtils.TruncateAt.END);
+        valueView.setMaxWidth(dp(c, 165));
+        pill.addView(valueView);
+
+        ImageView chev = new ImageView(c);
+        chev.setImageResource(R.drawable.ic_phosphor_chevron_down);
+        chev.setImageTintList(ColorStateList.valueOf(INDIGO_LIGHT));
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(dp(c, 14), dp(c, 14));
+        clp.setMarginStart(dp(c, 5));
+        pill.addView(chev, clp);
+        return pill;
+    }
+
+    /** Pure-Android wrapping FlowLayout for multi-row chip groups (zero clipping on narrow screens). */
+    static final class FlowLayout extends ViewGroup {
+        private final int hGap;
+        private final int vGap;
+
+        FlowLayout(Context c, int hGapDp, int vGapDp) {
+            super(c);
+            this.hGap = dp(c, hGapDp);
+            this.vGap = dp(c, vGapDp);
+        }
+
+        @Override
+        protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
+            int maxWidth = MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.UNSPECIFIED
+                    ? Integer.MAX_VALUE : MeasureSpec.getSize(widthMeasureSpec);
+            int availW = Math.max(0, maxWidth - getPaddingLeft() - getPaddingRight());
+            int x = 0, y = 0, rowH = 0, maxRowW = 0;
+            int childWSpec = MeasureSpec.makeMeasureSpec(availW, MeasureSpec.AT_MOST);
+            int childHSpec = MeasureSpec.makeMeasureSpec(0, MeasureSpec.UNSPECIFIED);
+            for (int i = 0; i < getChildCount(); i++) {
+                View child = getChildAt(i);
+                if (child.getVisibility() == GONE) continue;
+                child.measure(childWSpec, childHSpec);
+                int cw = child.getMeasuredWidth();
+                int ch = child.getMeasuredHeight();
+                if (x > 0 && x + hGap + cw > availW) {
+                    maxRowW = Math.max(maxRowW, x);
+                    x = 0;
+                    y += rowH + vGap;
+                    rowH = 0;
+                }
+                if (x > 0) x += hGap;
+                x += cw;
+                rowH = Math.max(rowH, ch);
+            }
+            maxRowW = Math.max(maxRowW, x);
+            int totalH = y + rowH + getPaddingTop() + getPaddingBottom();
+            int totalW = MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.EXACTLY
+                    ? maxWidth : Math.min(maxWidth, maxRowW + getPaddingLeft() + getPaddingRight());
+            setMeasuredDimension(totalW, resolveSize(totalH, heightMeasureSpec));
+        }
+
+        @Override
+        protected void onLayout(boolean changed, int l, int t, int r, int b) {
+            int availW = (r - l) - getPaddingLeft() - getPaddingRight();
+            int x = getPaddingLeft();
+            int y = getPaddingTop();
+            int rowH = 0;
+            for (int i = 0; i < getChildCount(); i++) {
+                View child = getChildAt(i);
+                if (child.getVisibility() == GONE) continue;
+                int cw = child.getMeasuredWidth();
+                int ch = child.getMeasuredHeight();
+                if (x > getPaddingLeft() && (x - getPaddingLeft()) + hGap + cw > availW) {
+                    x = getPaddingLeft();
+                    y += rowH + vGap;
+                    rowH = 0;
+                }
+                if (x > getPaddingLeft()) x += hGap;
+                child.layout(x, y, x + cw, y + ch);
+                x += cw;
+                rowH = Math.max(rowH, ch);
+            }
+        }
+    }
+
     static View divider(Context c) {
         View v = new View(c);
         v.setBackgroundColor(BORDER_SUBTLE);
@@ -287,7 +420,7 @@ final class PhosphorTheme {
         return v;
     }
 
-    /** Crisp 48dp Phosphor OLED top bar with circular ← back button, bold title, and optional right badge/views. */
+    /** Crisp 48dp Phosphor OLED top bar with circular vector back button, bold title, and optional right badge/views. */
     static LinearLayout buildScreenTopBar(Context c, String title, Runnable onBack, View rightView) {
         LinearLayout bar = new LinearLayout(c);
         bar.setOrientation(LinearLayout.HORIZONTAL);
@@ -296,7 +429,9 @@ final class PhosphorTheme {
         bar.setPadding(dp(c, 16), dp(c, 8), dp(c, 16), dp(c, 8));
         bar.setMinimumHeight(dp(c, 48));
 
-        TextView back = circleIconBtn(c, "←", 32);
+        ImageView back = circleVectorBtn(c, R.drawable.ic_phosphor_back, 34, 18,
+                TEXT_PRIMARY, 0x16FFFFFF, BORDER_HAIRLINE);
+        back.setContentDescription("Back");
         back.setOnClickListener(v -> { if (onBack != null) onBack.run(); });
         bar.addView(back);
 
@@ -372,12 +507,15 @@ final class PhosphorTheme {
         public void setEnabled(boolean en) {
             super.setEnabled(en);
             this.enabled = en;
-            setAlpha(en ? 1f : 0.42f);
+            applyVisual(false);
         }
 
         private void applyVisual(boolean animate) {
-            int track = checked ? onColor : 0x1FFFFFFF;
-            setBackground(rounded(getContext(), track, 99, 0, 0));
+            int track = !enabled ? 0x16FFFFFF : (checked ? onColor : 0x1FFFFFFF);
+            int knobColor = enabled ? TEXT_PRIMARY : 0x66FFFFFF;
+            setBackground(rounded(getContext(), track, 99, !enabled ? BORDER_SUBTLE : 0, !enabled ? 1 : 0));
+            knob.setBackground(circle(knobColor, 0, 0));
+            setAlpha(enabled ? 1f : 0.65f);
             float tx = checked ? dp(getContext(), 16) : 0f;
             if (animate) {
                 knob.animate().translationX(tx).setDuration(140).start();
