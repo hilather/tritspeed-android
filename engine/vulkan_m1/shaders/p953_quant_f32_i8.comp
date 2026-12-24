@@ -8,6 +8,8 @@
 // Dispatch: (K / 64, n_tok_pad, 1) with 64 threads/WG. Requires K % 64 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint COAL_X = 0u;
+
 layout(set = 0, binding = 0) readonly buffer XBuf   { float  X[]; };     // [n_tok, K] FP32 rotated
 layout(set = 0, binding = 1) writeonly buffer XQBuf { int8_t XQ[]; };    // [n_tok_pad, K] SINT8
 layout(set = 0, binding = 2) writeonly buffer ScBuf { float  XSC[]; };   // [n_tok_pad, K/64] FP32
@@ -39,7 +41,15 @@ void main() {
         return;
     }
 
-    float v = X[idx];
+    uint e = g * 64u + t;
+    float v;
+    if (COAL_X != 0u) {
+        uint xi = e >> 2u;
+        uint c_xi = (xi & ~511u) | ((xi & 7u) << 6u) | ((xi >> 3u) & 63u);
+        v = X[tok * pc.k + ((c_xi << 2u) | (e & 3u))];
+    } else {
+        v = X[idx];
+    }
     sh_max[t] = abs(v);
     barrier();
 

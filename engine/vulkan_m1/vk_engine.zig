@@ -156,6 +156,8 @@ const c = struct {
     pub const VK_PIPE_HC_WB_NORM_ROT_LORA: u32 = 136;
     pub const VK_PIPE_P953_GEMV_M2_LORA: u32 = 137;
     pub const VK_PIPE_SHARED_GUA_P953_M2_LORA: u32 = 138;
+    pub const VK_PIPE_TS_ROT_BF16_COAL: u32 = 139;
+    pub const VK_PIPE_HC_UP_MIX_P953_M2_SG64: u32 = 140;
 
     pub const TfVkSpv = batch_selftest.TfVkSpv;
 
@@ -344,6 +346,8 @@ const spv_shared_gua_p953_lora align(4) = @embedFile("shaders/spv/shared_gate_up
 const spv_hc_wb_norm_rot_lora align(4) = @embedFile("shaders/spv/hc_wb_norm_rot_lora.spv").*;
 const spv_p953_gemv_m2_lora align(4) = @embedFile("shaders/spv/p953_gemv_m2_lora.spv").*;
 const spv_shared_gua_p953_m2_lora align(4) = @embedFile("shaders/spv/shared_gate_up_act_p953_m2_lora.spv").*;
+const spv_ts_rot_bf16_coal align(4) = @embedFile("shaders/spv/ts_rot_bf16_coal.spv").*;
+const spv_hc_up_mix_p953_m2_sg64 align(4) = @embedFile("shaders/spv/hc_up_mix_p953_m2_sg64.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -3771,10 +3775,12 @@ const LayerSets = struct {
     s_attn_down_mb: i32 = -1,
     s_attn_inj_mb: i32 = -1,
     s_attn_up_mb: i32 = -1,
+    s_attn_up_sg64: i32 = -1,
     s_mlp_wbnorm_mb: i32 = -1,
     s_mlp_down_mb: i32 = -1,
     s_mlp_inj_mb: i32 = -1,
     s_mlp_up_mb: i32 = -1,
+    s_mlp_up_sg64: i32 = -1,
     s_router_logits_mb: i32 = -1,
     wb_w_id: i32 = -1,
     wb_s_id: i32 = -1,
@@ -4976,11 +4982,14 @@ pub const VkQwen4Engine = struct {
     // Ternary dense body state (TF_VK_TERNARY_BODY=<body_ts.bin>; all off/unused when unset).
     body_on: bool = false,
     body_all_ts: bool = false,
+    p953_fast: bool = true,
+    p953_fused_up_m2: bool = false,
     ts_final_down: bool = false,
     ts_final_up: bool = false,
     ts_lm_head: bool = false,
     lm_spec_count: u32 = 0,
     s_lm_head_spec: i32 = -1,
+    s_final_up_sg64: i32 = -1,
     s_body_rot_ple: i32 = -1,
     s_body_rot_mixed: i32 = -1,
     s_body_rot_gdn_out: i32 = -1,
@@ -5196,6 +5205,8 @@ pub const VkQwen4Engine = struct {
             spv(&spv_hc_wb_norm_rot_lora, 9, 40),
             spv(&spv_p953_gemv_m2_lora, 6, 44),
             spv(&spv_shared_gua_p953_m2_lora, 8, 32),
+            spv(&spv_ts_rot_bf16_coal, 3, 12),
+            spv(&spv_hc_up_mix_p953_m2_sg64, 6, 12),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -5326,6 +5337,15 @@ pub const VkQwen4Engine = struct {
         // Optional full-ternary dense body (TF_VK_TERNARY_BODY=<body_ts.bin>).
         // Without it, every path stays 100% identical to baseline.
         // With it, NPU prefill (TF_VK_HMX_PREFILL=1) is refused at engine open because HMX packs 4-bit only.
+        // TF_VK_P953_FAST (default 1): coalesced [blk][k][chunk] X4 + BM=8 prefill + 8r/WG M=2 + 0-barrier sg64 fused hc_up M=2.
+        const p953_fast: bool = blk_pf: {
+            const ev = std.c.getenv("TF_VK_P953_FAST") orelse break :blk_pf true;
+            const s = std.mem.span(ev);
+            break :blk_pf (s.len == 0 or s[0] != '0');
+        };
+        const p953_fast_u32: u32 = if (p953_fast) 1 else 0;
+        const body_rot_pipe: u32 = if (p953_fast) c.VK_PIPE_TS_ROT_BF16_COAL else c.VK_PIPE_TS_ROT_BF16;
+        var p953_fused_up_m2: bool = false;
         var body_pack_opt: ?ts_body.BodyPack = null;
         defer if (body_pack_opt) |*bp| bp.close();
         if (std.c.getenv("TF_VK_TERNARY_BODY")) |tb_env| {
@@ -5336,11 +5356,31 @@ pub const VkQwen4Engine = struct {
                     return error.TernaryBodyHmxUnsupported;
                 }
                 body_pack_opt = try ts_body.BodyPack.open(a, tb_env);
+                if (p953_fast) {
+                    if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_TS_ROT_BF16_COAL) != 0) return error.VkPipeCompileFailed;
+                    if (want_mtp and c.tf_vk_l0_has_sg64(vk) != 0 and c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_HC_UP_MIX_P953_M2_SG64) == 0) {
+                        p953_fused_up_m2 = true;
+                    }
+                }
                 var p_id: u32 = c.VK_PIPE_P953_GEMV;
                 while (p_id <= c.VK_PIPE_P953_GEMV_ROT512_MB) : (p_id += 1) {
-                    if (c.tf_vk_l0_compile_pipe(vk, p_id) != 0) return error.VkPipeCompileFailed;
+                    const has_fast_spec = (p_id != c.VK_PIPE_HC_UP_MIX_P953 and
+                        p_id != c.VK_PIPE_P953_GEMV_ROT512 and
+                        p_id != c.VK_PIPE_P953_GEMV_ROT512_M2 and
+                        p_id != c.VK_PIPE_P953_GEMV_ROT512_MB);
+                    const rc = if (has_fast_spec)
+                        c.tf_vk_l0_compile_pipe_spec_u32(vk, p_id, p953_fast_u32)
+                    else
+                        c.tf_vk_l0_compile_pipe(vk, p_id);
+                    if (rc != 0) return error.VkPipeCompileFailed;
                 }
-                std.debug.print("VK_TERNARY_BODY loaded: {s} ({d} matrices, {d} sign vectors)\n", .{ tb_s, body_pack_opt.?.hdr.n_matrices, body_pack_opt.?.hdr.n_signs });
+                std.debug.print("VK_TERNARY_BODY loaded: {s} ({d} matrices, {d} sign vectors, fast={d}, fused_up_sg64={d})\n", .{
+                    tb_s,
+                    body_pack_opt.?.hdr.n_matrices,
+                    body_pack_opt.?.hdr.n_signs,
+                    p953_fast_u32,
+                    @intFromBool(p953_fused_up_m2),
+                });
             }
         }
         const body_pack_ptr: ?*const ts_body.BodyPack = if (body_pack_opt) |*bp| bp else null;
@@ -5563,12 +5603,12 @@ pub const VkQwen4Engine = struct {
             b_body_rot_qsa_out = try VkBuf.alloc(vk, m4_mult * NQ * HD * 4);
             b_body_rot_sh_act = try VkBuf.alloc(vk, m4_mult * MI * 4);
             b_body_rot_low = try VkBuf.alloc(vk, m4_mult * LR * 4);
-            s_body_rot_ple = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_ple_emb.id, body_sign_2048_id, b_body_rot_ple.id }, 3);
-            s_body_rot_mixed = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mixed.id, body_sign_2048_id, b_body_rot_mixed.id }, 3);
-            s_body_rot_gdn_out = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_gdn_out.id, body_sign_2048_id, b_body_rot_gdn_out.id }, 3);
-            s_body_rot_qsa_out = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_qsa_out.id, body_sign_2048_id, b_body_rot_qsa_out.id }, 3);
-            s_body_rot_sh_act = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_sh_act.id, body_sign_512_id, b_body_rot_sh_act.id }, 3);
-            s_body_rot_low = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_low.id, body_sign_256_id, b_body_rot_low.id }, 3);
+            s_body_rot_ple = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_ple_emb.id, body_sign_2048_id, b_body_rot_ple.id }, 3);
+            s_body_rot_mixed = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_mixed.id, body_sign_2048_id, b_body_rot_mixed.id }, 3);
+            s_body_rot_gdn_out = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_gdn_out.id, body_sign_2048_id, b_body_rot_gdn_out.id }, 3);
+            s_body_rot_qsa_out = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_qsa_out.id, body_sign_2048_id, b_body_rot_qsa_out.id }, 3);
+            s_body_rot_sh_act = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_sh_act.id, body_sign_512_id, b_body_rot_sh_act.id }, 3);
+            s_body_rot_low = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_low.id, body_sign_256_id, b_body_rot_low.id }, 3);
         }
 
         const want_body_check: bool = blk_bc: {
@@ -5666,6 +5706,9 @@ pub const VkQwen4Engine = struct {
             ls.s_attn_down = makeDenseSet(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, if (want_mtp) c.VK_PIPE_P953_GEMV_SN_M2 else c.VK_PIPE_P953_GEMV_SN, b_normed.id, b_body_rot_normed.id, ad, b_low.id);
             ls.s_attn_inj = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_BF16_GEMV_M2 else c.VK_PIPE_BF16_GEMV, &[_]i32{ b_normed.id, ai.id, b_inj.id }, 3);
             ls.s_attn_up = makeHcUpSet(vk, if (want_mtp) p_hc_up_m2 else p_hc_up, if (want_mtp) c.VK_PIPE_HC_UP_MIX_P953_M2 else c.VK_PIPE_HC_UP_MIX_P953, b_low.id, b_body_rot_low.id, body_sign_256_id, au, b_normed.id, b_mixed.id);
+            if (p953_fused_up_m2 and au.is_ts) {
+                ls.s_attn_up_sg64 = makeHcUpSet(vk, p_hc_up_m2, c.VK_PIPE_HC_UP_MIX_P953_M2_SG64, b_low.id, b_body_rot_low.id, body_sign_256_id, au, b_normed.id, b_mixed.id);
+            }
             if (want_mtp) {
                 const o_an = [_]u64{ W * 2, D * 2, INJ_STRIDE_B, 0, W * 2 };
                 const r_an = [_]u64{ W * 2, D * 2, INJ_STRIDE_B, 0, W * 2 };
@@ -5923,6 +5966,9 @@ pub const VkQwen4Engine = struct {
             ls.s_mlp_down = makeDenseSet(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, if (want_mtp) c.VK_PIPE_P953_GEMV_SN_M2 else c.VK_PIPE_P953_GEMV_SN, b_normed.id, b_body_rot_normed.id, md, b_low.id);
             ls.s_mlp_inj = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_BF16_GEMV_M2 else c.VK_PIPE_BF16_GEMV, &[_]i32{ b_normed.id, mi.id, b_inj.id }, 3);
             ls.s_mlp_up = makeHcUpSet(vk, if (want_mtp) p_hc_up_m2 else p_hc_up, if (want_mtp) c.VK_PIPE_HC_UP_MIX_P953_M2 else c.VK_PIPE_HC_UP_MIX_P953, b_low.id, b_body_rot_low.id, body_sign_256_id, mu, b_normed.id, b_mixed.id);
+            if (p953_fused_up_m2 and mu.is_ts) {
+                ls.s_mlp_up_sg64 = makeHcUpSet(vk, p_hc_up_m2, c.VK_PIPE_HC_UP_MIX_P953_M2_SG64, b_low.id, b_body_rot_low.id, body_sign_256_id, mu, b_normed.id, b_mixed.id);
+            }
             ls.s_router_logits = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_ROUTER_LOGITS_M2 else c.VK_PIPE_ROUTER_LOGITS, &[_]i32{ b_mixed.id, wr.id, wg.id, b_rlog.id }, 4);
             wr_ids[L] = wr.id;
             wg_ids[L] = wg.id;
@@ -6343,8 +6389,8 @@ pub const VkQwen4Engine = struct {
                     const b_rmb = try VkBuf.alloc(vk, max_t * W * 4);
                     b_rot_mb_id = b_rmb.id;
                     ck.?.b_body_rot_mb = b_rmb;
-                    ck.?.s_body_rot_mixed_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_hm.id, body_sign_2048_id, b_rmb.id }, 3);
-                    ck.?.s_body_rot_attn_out_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_ha.id, body_sign_2048_id, b_rmb.id }, 3);
+                    ck.?.s_body_rot_mixed_mb = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_hm.id, body_sign_2048_id, b_rmb.id }, 3);
+                    ck.?.s_body_rot_attn_out_mb = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_ha.id, body_sign_2048_id, b_rmb.id }, 3);
                 }
                 const batch_fb = if (want_gpu_batch) envBatchFallback() else BatchFallback{};
                 ck.?.batch_fb = batch_fb;
@@ -6617,8 +6663,8 @@ pub const VkQwen4Engine = struct {
                     ck.?.b_wts_mb = b_mwt;
                     ck.?.s_route_topk_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_ROUTE_TOPK_MB, &[_]i32{ b_mrl.id, b_mpk.id, b_mwt.id }, 3);
                     if (body_on and b_rot_mb_id >= 0) {
-                        ck.?.s_body_rot_mlp_mixed_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mmx.id, body_sign_2048_id, b_rot_mb_id }, 3);
-                        ck.?.s_body_rot_hc_low_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_hcl.id, body_sign_256_id, b_rot_mb_id }, 3);
+                        ck.?.s_body_rot_mlp_mixed_mb = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_mmx.id, body_sign_2048_id, b_rot_mb_id }, 3);
+                        ck.?.s_body_rot_hc_low_mb = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_hcl.id, body_sign_256_id, b_rot_mb_id }, 3);
                     }
                     for (0..mc.layers) |Li| {
                         layers[Li].s_attn_norm_mb = makeHcWbNormSet(vk, true, layers[Li].ts_attn_down, ck_h.id, b_hb.id, b_hi.id, an_ids[Li], b_hcn.id, body_sign_2048_id, b_rot_mb_id);
@@ -6654,7 +6700,7 @@ pub const VkQwen4Engine = struct {
                         std.debug.print("VK_COOP_BODY warn: GPU lacks VK_KHR_cooperative_matrix s8 (64x32x32 + sg64); falling back to MB GEMV\n", .{});
                     } else {
                         const ok_p953_coop = !body_on or (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_DECODE_S8) == 0 and
-                            c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_QUANT_F32_I8) == 0);
+                            c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_P953_QUANT_F32_I8, p953_fast_u32) == 0);
                         const ok_coop = ok_p953_coop and
                             c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_Q4_QUANT_BF16_I8) == 0 and
                             c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_Q4_DECODE_S8) == 0 and
@@ -6827,7 +6873,7 @@ pub const VkQwen4Engine = struct {
                     ck.?.b_sh_act_mb = b_sact;
                     ck.?.b_sh_out_mb = b_sout;
                     if (body_on and ck.?.gpu_body_mb) {
-                        ck.?.s_body_rot_sh_act_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_sact.id, body_sign_512_id, ck.?.b_body_rot_mb.id }, 3);
+                        ck.?.s_body_rot_sh_act_mb = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_sact.id, body_sign_512_id, ck.?.b_body_rot_mb.id }, 3);
                     }
                     ck.?.s_combine_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_MOE_COMBINE_M2, &[_]i32{ b_my.id, ck.?.b_wts_mb.id, b_sout.id }, 3);
                     ck.?.s_wb_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_WRITEBACK_M2, &[_]i32{ ck_h.id, b_sout.id, ck.?.b_mlp_inj_mb.id }, 3);
@@ -6972,11 +7018,17 @@ pub const VkQwen4Engine = struct {
             .s_lm_head = makeDenseSet(vk, if (want_mtp) p_lm_m2 else p_lm, if (want_mtp) c.VK_PIPE_P953_GEMV_M2 else c.VK_PIPE_P953_GEMV, b_mixed.id, b_body_rot_mixed.id, w_lm, b_logits.id),
             .body_on = body_on,
             .body_all_ts = body_all_ts,
+            .p953_fast = p953_fast,
+            .p953_fused_up_m2 = p953_fused_up_m2,
             .ts_final_down = fn_down.is_ts,
             .ts_final_up = fn_up.is_ts,
             .ts_lm_head = w_lm.is_ts,
             .lm_spec_count = w_lm.spec_count,
             .s_lm_head_spec = s_lm_head_spec,
+            .s_final_up_sg64 = if (p953_fused_up_m2 and fn_up.is_ts)
+                makeHcUpSet(vk, p_hc_up_m2, c.VK_PIPE_HC_UP_MIX_P953_M2_SG64, b_low.id, b_body_rot_low.id, body_sign_256_id, fn_up, b_normed.id, b_mixed.id)
+            else
+                -1,
             .s_body_rot_ple = s_body_rot_ple,
             .s_body_rot_mixed = s_body_rot_mixed,
             .s_body_rot_gdn_out = s_body_rot_gdn_out,
@@ -7191,13 +7243,14 @@ pub const VkQwen4Engine = struct {
                     return error.VkPipeCompileFailed;
                 }
                 if (body_on) {
-                    if (c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_SHARED_GUA_P953_LORA, spec_bf16) != 0) {
+                    const spec_p953_lora: u32 = spec_bf16 | (if (p953_fast) @as(u32, 2) else 0);
+                    if (c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_SHARED_GUA_P953_LORA, spec_p953_lora) != 0) {
                         return error.VkPipeCompileFailed;
                     }
                     if (want_mtp) {
-                        if (c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_HC_WB_NORM_ROT_LORA, spec_bf16) != 0 or
-                            c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_P953_GEMV_M2_LORA, spec_bf16) != 0 or
-                            c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_SHARED_GUA_P953_M2_LORA, spec_bf16) != 0)
+                        if (c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_HC_WB_NORM_ROT_LORA, spec_p953_lora) != 0 or
+                            c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_P953_GEMV_M2_LORA, spec_p953_lora) != 0 or
+                            c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_SHARED_GUA_P953_M2_LORA, spec_p953_lora) != 0)
                         {
                             return error.VkPipeCompileFailed;
                         }
@@ -7412,7 +7465,7 @@ pub const VkQwen4Engine = struct {
             }
         }
         if (body_on and want_mtp and eng.lora_state == null and s_body_rot_sh_act >= 0) {
-            if (c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_P953_GEMV_M2_LORA, 0) != 0) return error.VkPipeCompileFailed;
+            if (c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_P953_GEMV_M2_LORA, if (p953_fast) 2 else 0) != 0) return error.VkPipeCompileFailed;
             _ = c.tf_vk_l0_flush_pipe_cache(vk);
         }
         const t_wp0: u64 = if (prof_open) nowNs() else 0;
@@ -7466,7 +7519,7 @@ pub const VkQwen4Engine = struct {
                 "ple", "hc_down", "hc_up", "gdn_in", "gdn_out", "attn_qkv", "attn_o", "sh_gua", "sh_down", "lm_head_p953", "lm_head_p2731",
             };
             var m1_stats: BodyCheckStats = .{};
-            const s_rot_2048 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_normed.id, body_sign_2048_id, b_body_rot_normed.id }, 3);
+            const s_rot_2048 = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_normed.id, body_sign_2048_id, b_body_rot_normed.id }, 3);
             var x_f32: [8192]f32 = undefined;
             var x_rot: [8192]f32 = undefined;
             var nrm_f32: [8192]f32 = undefined;
@@ -7497,7 +7550,7 @@ pub const VkQwen4Engine = struct {
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_P953, s_chk, &pc_u, @sizeOf(PcUpMix), (D + 1) / 2, 1, 1);
                 } else if (rec.cat == 7) {
                     const pr: PcTsRot = .{ .len = rec.cols, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_2048, &pr, @sizeOf(PcTsRot), rec.cols / 2048, 1, 1);
+                    c.tf_vk_l0_dispatch(vk, body_rot_pipe, s_rot_2048, &pr, @sizeOf(PcTsRot), rec.cols / 2048, 1, 1);
                     const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_SHARED_GUA_P953, &[_]i32{ b_body_rot_normed.id, rec.w_buf.id, rec.w_buf.id, rec.mate_w_buf.id, rec.mate_w_buf.id, b_logits.id }, 6);
                     const pc_g: PcShGua = .{ .n = rec.rows, .k = rec.cols };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_P953, s_chk, &pc_g, @sizeOf(PcShGua), (rec.rows + 3) / 4, 1, 1);
@@ -7507,7 +7560,7 @@ pub const VkQwen4Engine = struct {
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_P953_GEMV_ROT512, s_chk, &pc_q, @sizeOf(PcQ8), (rec.rows + 3) / 4, 1, 1);
                 } else {
                     const pr: PcTsRot = .{ .len = rec.cols, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_2048, &pr, @sizeOf(PcTsRot), rec.cols / 2048, 1, 1);
+                    c.tf_vk_l0_dispatch(vk, body_rot_pipe, s_rot_2048, &pr, @sizeOf(PcTsRot), rec.cols / 2048, 1, 1);
                     const p_m1: u32 = if (rec.cat == 1) c.VK_PIPE_P953_GEMV_SN else c.VK_PIPE_P953_GEMV;
                     const gx_m1: u32 = if (rec.cat == 1) rec.rows else (rec.rows + 3) / 4;
                     const s_chk = c.tf_vk_l0_make_set(vk, p_m1, &[_]i32{ b_body_rot_normed.id, rec.w_buf.id, rec.w_buf.id, b_logits.id }, 4);
@@ -7553,9 +7606,9 @@ pub const VkQwen4Engine = struct {
                 const b_mb_rot = try VkBuf.alloc(vk, MB_T * W * 4);
                 const b_mb_nrm = try VkBuf.alloc(vk, MB_T * W * 2);
                 const b_mb_y = try VkBuf.alloc(vk, MB_T * 16384 * 2);
-                const s_rot_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mb_x.id, body_sign_2048_id, b_mb_rot.id }, 3);
-                const s_rot_mb_512 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mb_x.id, body_sign_512_id, b_mb_rot.id }, 3);
-                const s_rot_mb_256 = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mb_x.id, body_sign_256_id, b_mb_rot.id }, 3);
+                const s_rot_mb = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_mb_x.id, body_sign_2048_id, b_mb_rot.id }, 3);
+                const s_rot_mb_512 = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_mb_x.id, body_sign_512_id, b_mb_rot.id }, 3);
+                const s_rot_mb_256 = c.tf_vk_l0_make_set(vk, body_rot_pipe, &[_]i32{ b_mb_x.id, body_sign_256_id, b_mb_rot.id }, 3);
                 const mb_x_bf = b_mb_x.asU16();
                 const mb_nrm_bf = b_mb_nrm.asU16();
                 const mb_y_bf = b_mb_y.asU16();
@@ -7594,31 +7647,32 @@ pub const VkQwen4Engine = struct {
 
                     const y_dst_id: i32 = if (is_lm) b_logits.id else b_mb_y.id;
                     const y_dst_bf: []u16 = if (is_lm) y_bf else mb_y_bf;
+                    const mb_gy: u32 = if (p953_fast) (@as(u32, @intCast(nt)) + 7) / 8 else (@as(u32, @intCast(nt)) + 3) / 4;
                     if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     if (rec.cat == 2) {
                         const pr: PcTsRot = .{ .len = rec.cols, .n = 256, .inv_sqrt_n = 1.0 / 16.0 };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_mb_256, &pr, @sizeOf(PcTsRot), rec.cols / 256, @intCast(nt), 1);
+                        c.tf_vk_l0_dispatch(vk, body_rot_pipe, s_rot_mb_256, &pr, @sizeOf(PcTsRot), rec.cols / 256, @intCast(nt), 1);
                         const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_P953_MB, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, b_mb_nrm.id, y_dst_id }, 5);
                         const pc_u: PcUpMixMb = .{ .hidden = D, .streams = S, .k = rec.cols, .n_tok = @intCast(nt) };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_P953_MB, s_chk, &pc_u, @sizeOf(PcUpMixMb), (D + 7) / 8, (@as(u32, @intCast(nt)) + 3) / 4, 1);
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_P953_MB, s_chk, &pc_u, @sizeOf(PcUpMixMb), (D + 7) / 8, mb_gy, 1);
                     } else if (rec.cat == 7) {
                         const pr: PcTsRot = .{ .len = rec.cols, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_mb, &pr, @sizeOf(PcTsRot), rec.cols / 2048, @intCast(nt), 1);
+                        c.tf_vk_l0_dispatch(vk, body_rot_pipe, s_rot_mb, &pr, @sizeOf(PcTsRot), rec.cols / 2048, @intCast(nt), 1);
                         const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_SHARED_GUA_P953_MB, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, rec.mate_w_buf.id, rec.mate_w_buf.id, y_dst_id }, 6);
                         const pc_g: PcShGuaMb = .{ .n = rec.rows, .k = rec.cols, .n_tok = @intCast(nt) };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_P953_MB, s_chk, &pc_g, @sizeOf(PcShGuaMb), (rec.rows + 1) / 2, (@as(u32, @intCast(nt)) + 3) / 4, 1);
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_P953_MB, s_chk, &pc_g, @sizeOf(PcShGuaMb), (rec.rows + 1) / 2, mb_gy, 1);
                     } else if (rec.cat == 8) {
                         const pr: PcTsRot = .{ .len = rec.cols, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_mb_512, &pr, @sizeOf(PcTsRot), rec.cols / 512, @intCast(nt), 1);
+                        c.tf_vk_l0_dispatch(vk, body_rot_pipe, s_rot_mb_512, &pr, @sizeOf(PcTsRot), rec.cols / 512, @intCast(nt), 1);
                         const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, y_dst_id }, 4);
                         const pc_q: PcQ4SnMb = .{ .n = rec.rows, .k = rec.cols, .out_off = 0, .act = rec.act_mode, .streams = S, .y_stride = rec.rows, .n_tok = @intCast(nt) };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_P953_GEMV_MB, s_chk, &pc_q, @sizeOf(PcQ4SnMb), (rec.rows + 3) / 4, (@as(u32, @intCast(nt)) + 3) / 4, 1);
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_P953_GEMV_MB, s_chk, &pc_q, @sizeOf(PcQ4SnMb), (rec.rows + 3) / 4, mb_gy, 1);
                     } else {
                         const pr: PcTsRot = .{ .len = rec.cols, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_mb, &pr, @sizeOf(PcTsRot), rec.cols / 2048, @intCast(nt), 1);
+                        c.tf_vk_l0_dispatch(vk, body_rot_pipe, s_rot_mb, &pr, @sizeOf(PcTsRot), rec.cols / 2048, @intCast(nt), 1);
                         const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_MB, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, y_dst_id }, 4);
                         const pc_q: PcQ4SnMb = .{ .n = rec.rows, .k = rec.cols, .out_off = 0, .act = rec.act_mode, .streams = S, .y_stride = rec.rows, .n_tok = @intCast(nt) };
-                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_P953_GEMV_MB, s_chk, &pc_q, @sizeOf(PcQ4SnMb), (rec.rows + 3) / 4, (@as(u32, @intCast(nt)) + 3) / 4, 1);
+                        c.tf_vk_l0_dispatch(vk, c.VK_PIPE_P953_GEMV_MB, s_chk, &pc_q, @sizeOf(PcQ4SnMb), (rec.rows + 3) / 4, mb_gy, 1);
                         if (is_lm and rec.spec_count > 0) {
                             const s_sp = c.tf_vk_l0_make_set(vk, c.VK_PIPE_P2731_ROWS, &[_]i32{ b_mb_rot.id, rec.spec_w_buf.?.id, rec.spec_ids_buf.?.id, y_dst_id }, 4);
                             const pc_sp: PcP2731 = .{ .n_spec = rec.spec_count, .k = rec.cols, .y_stride = rec.rows, .n_tok = @intCast(nt), .max_row = rec.rows };
@@ -7654,7 +7708,7 @@ pub const VkQwen4Engine = struct {
                     if (!coop_checked and (rec.cat == 4 or rec.cat == 6 or (live_coop_avail and (rec.cat == 3 or rec.cat == 5))) and (rec.rows % 32 == 0) and (rec.cols % 256 == 0) and rec.rows <= 16384) {
                         coop_checked = true;
                         if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_DECODE_S8) == 0 and
-                            c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_QUANT_F32_I8) == 0)
+                            c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_P953_QUANT_F32_I8, p953_fast_u32) == 0)
                         {
                             const cn: usize = rec.rows;
                             const ck_cols: usize = rec.cols;
@@ -7771,30 +7825,37 @@ pub const VkQwen4Engine = struct {
 
                         const y_dst_id: i32 = if (is_lm) b_logits.id else b_mb_y.id;
                         const y_dst_bf: []u16 = if (is_lm) y_bf else mb_y_bf;
+                        const m2_row_gx: u32 = if (p953_fast) (rec.rows + 7) / 8 else (rec.rows + 3) / 4;
                         if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                         if (rec.cat == 2) {
-                            const pr: PcTsRot = .{ .len = rec.cols, .n = 256, .inv_sqrt_n = 1.0 / 16.0 };
-                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_mb_256, &pr, @sizeOf(PcTsRot), rec.cols / 256, 2, 1);
-                            const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_P953_M2, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, b_mb_nrm.id, y_dst_id }, 5);
-                            const pc_u: PcUpMix = .{ .hidden = D, .streams = S, .k = rec.cols };
-                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_P953_M2, s_chk, &pc_u, @sizeOf(PcUpMix), (D + 7) / 8, 1, 1);
+                            if (p953_fused_up_m2) {
+                                const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_P953_M2_SG64, &[_]i32{ b_mb_x.id, rec.w_buf.id, rec.w_buf.id, b_mb_nrm.id, body_sign_256_id, y_dst_id }, 6);
+                                const pc_u: PcUpMix = .{ .hidden = D, .streams = S, .k = rec.cols };
+                                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_P953_M2_SG64, s_chk, &pc_u, @sizeOf(PcUpMix), (D + 7) / 8, 1, 1);
+                            } else {
+                                const pr: PcTsRot = .{ .len = rec.cols, .n = 256, .inv_sqrt_n = 1.0 / 16.0 };
+                                c.tf_vk_l0_dispatch(vk, body_rot_pipe, s_rot_mb_256, &pr, @sizeOf(PcTsRot), rec.cols / 256, 2, 1);
+                                const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_P953_M2, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, b_mb_nrm.id, y_dst_id }, 5);
+                                const pc_u: PcUpMix = .{ .hidden = D, .streams = S, .k = rec.cols };
+                                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_HC_UP_MIX_P953_M2, s_chk, &pc_u, @sizeOf(PcUpMix), (D + 7) / 8, 1, 1);
+                            }
                         } else if (rec.cat == 7) {
                             const pr: PcTsRot = .{ .len = rec.cols, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_mb, &pr, @sizeOf(PcTsRot), rec.cols / 2048, 2, 1);
+                            c.tf_vk_l0_dispatch(vk, body_rot_pipe, s_rot_mb, &pr, @sizeOf(PcTsRot), rec.cols / 2048, 2, 1);
                             const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_SHARED_GUA_P953_M2, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, rec.mate_w_buf.id, rec.mate_w_buf.id, y_dst_id }, 6);
                             const pc_g: PcShGua = .{ .n = rec.rows, .k = rec.cols };
                             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_P953_M2, s_chk, &pc_g, @sizeOf(PcShGua), (rec.rows + 3) / 4, 1, 1);
                         } else if (rec.cat == 8) {
                             const pr: PcTsRot = .{ .len = rec.cols, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
-                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_mb_512, &pr, @sizeOf(PcTsRot), rec.cols / 512, 2, 1);
+                            c.tf_vk_l0_dispatch(vk, body_rot_pipe, s_rot_mb_512, &pr, @sizeOf(PcTsRot), rec.cols / 512, 2, 1);
                             const s_chk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_P953_GEMV_M2_LORA, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, y_dst_id, rec.w_buf.id, b_mb_rot.id }, 6);
                             const pc_sd: PcQ4M2Lora = .{ .n = rec.rows, .k = rec.cols, .out_off = 0, .act = 0, .streams = S, .y_stride = rec.rows, .rank = 0, .b_off = lora.ABSENT_OFF, .h_off = 0, .lora_y0 = 0, .lora_y1 = 0 };
-                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_P953_GEMV_M2_LORA, s_chk, &pc_sd, @sizeOf(PcQ4M2Lora), (rec.rows + 3) / 4, 1, 1);
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_P953_GEMV_M2_LORA, s_chk, &pc_sd, @sizeOf(PcQ4M2Lora), m2_row_gx, 1, 1);
                         } else {
                             const pr: PcTsRot = .{ .len = rec.cols, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, s_rot_mb, &pr, @sizeOf(PcTsRot), rec.cols / 2048, 2, 1);
+                            c.tf_vk_l0_dispatch(vk, body_rot_pipe, s_rot_mb, &pr, @sizeOf(PcTsRot), rec.cols / 2048, 2, 1);
                             const p_m2: u32 = if (rec.cat == 1) c.VK_PIPE_P953_GEMV_SN_M2 else c.VK_PIPE_P953_GEMV_M2;
-                            const gx_m2: u32 = if (rec.cat == 1) rec.rows else (rec.rows + 3) / 4;
+                            const gx_m2: u32 = if (rec.cat == 1) rec.rows else m2_row_gx;
                             const s_chk = c.tf_vk_l0_make_set(vk, p_m2, &[_]i32{ b_mb_rot.id, rec.w_buf.id, rec.w_buf.id, y_dst_id }, 4);
                             const pc_q: PcQ8M2 = .{ .n = rec.rows, .k = rec.cols, .out_off = 0, .act = rec.act_mode, .streams = S, .y_stride = rec.rows };
                             c.tf_vk_l0_dispatch(vk, p_m2, s_chk, &pc_q, @sizeOf(PcQ8M2), gx_m2, 1, 1);
@@ -8063,18 +8124,34 @@ pub const VkQwen4Engine = struct {
         return if (eng.q4_mode) (n + 7) / 8 else (n + 15) / 16;
     }
 
+    inline fn p953M2Grid(eng: *const VkQwen4Engine, n: u32) u32 {
+        return if (eng.p953_fast) (n + 7) / 8 else (n + 3) / 4;
+    }
+
+    inline fn p953MbTokGrid(eng: *const VkQwen4Engine, n_tok: u32) u32 {
+        return if (eng.p953_fast) (n_tok + 7) / 8 else (n_tok + 3) / 4;
+    }
+
+    inline fn bodyRotPipe(eng: *const VkQwen4Engine) u32 {
+        return if (eng.p953_fast) c.VK_PIPE_TS_ROT_BF16_COAL else c.VK_PIPE_TS_ROT_BF16;
+    }
+
     inline fn lmGrid(eng: *const VkQwen4Engine, n: u32) u32 {
         return if (eng.ts_lm_head) (n + 3) / 4 else if (eng.q4_lm) (n + 7) / 8 else (n + 15) / 16;
     }
 
+    inline fn lmGridM2(eng: *const VkQwen4Engine, n: u32) u32 {
+        return if (eng.ts_lm_head) eng.p953M2Grid(n) else if (eng.q4_lm) (n + 7) / 8 else (n + 15) / 16;
+    }
+
     inline fn bodyRot(eng: *VkQwen4Engine, set_id: i32, len: u32, blk: u32, vectors: u32) void {
         const pr: PcTsRot = .{ .len = len, .n = blk, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(blk))) };
-        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_TS_ROT_BF16, set_id, &pr, @sizeOf(PcTsRot), len / blk, vectors, 1);
+        c.tf_vk_l0_dispatch(eng.vk, eng.bodyRotPipe(), set_id, &pr, @sizeOf(PcTsRot), len / blk, vectors, 1);
     }
 
     inline fn bodyRotNb(eng: *VkQwen4Engine, set_id: i32, len: u32, blk: u32, vectors: u32) void {
         const pr: PcTsRot = .{ .len = len, .n = blk, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(blk))) };
-        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_TS_ROT_BF16, set_id, &pr, @sizeOf(PcTsRot), len / blk, vectors, 1);
+        c.tf_vk_l0_dispatch_nb(eng.vk, eng.bodyRotPipe(), set_id, &pr, @sizeOf(PcTsRot), len / blk, vectors, 1);
     }
 
     inline fn dispatchHcWbNormM1(eng: *VkQwen4Engine, is_rot: bool, set_id: i32, do_wb: u32) void {
@@ -8121,7 +8198,7 @@ pub const VkQwen4Engine = struct {
             if (is_sn and (k % 256 == 0)) {
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV_SN_M2, set_id, &pc, @sizeOf(PcQ8M2), n, 1, 1);
             } else {
-                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV_M2, set_id, &pc, @sizeOf(PcQ8M2), (n + 3) / 4, 1, 1);
+                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV_M2, set_id, &pc, @sizeOf(PcQ8M2), eng.p953M2Grid(n), 1, 1);
             }
         } else {
             if (is_sn) {
@@ -8140,7 +8217,8 @@ pub const VkQwen4Engine = struct {
     inline fn dispatchDenseMbNb(eng: *VkQwen4Engine, is_ts: bool, set_id: i32, n: u32, k: u32, out_off: u32, act: u32, y_stride: u32, n_tok: u32) void {
         const pc: PcQ4SnMb = .{ .n = n, .k = k, .out_off = out_off, .act = act, .streams = eng.S, .y_stride = y_stride, .n_tok = n_tok };
         const pipe: u32 = if (is_ts) c.VK_PIPE_P953_GEMV_MB else c.VK_PIPE_Q4_GEMV_SN_MB;
-        c.tf_vk_l0_dispatch_nb(eng.vk, pipe, set_id, &pc, @sizeOf(PcQ4SnMb), (n + 3) / 4, (n_tok + 3) / 4, 1);
+        const gy: u32 = if (is_ts) eng.p953MbTokGrid(n_tok) else (n_tok + 3) / 4;
+        c.tf_vk_l0_dispatch_nb(eng.vk, pipe, set_id, &pc, @sizeOf(PcQ4SnMb), (n + 3) / 4, gy, 1);
     }
 
     inline fn dispatchDenseMb(eng: *VkQwen4Engine, is_ts: bool, set_id: i32, n: u32, k: u32, out_off: u32, act: u32, y_stride: u32, n_tok: u32) void {
@@ -8203,11 +8281,15 @@ pub const VkQwen4Engine = struct {
         }
     }
 
-    inline fn dispatchHcUpM2(eng: *VkQwen4Engine, is_ts: bool, set_id: i32, set_t1: i32) void {
+    inline fn dispatchHcUpM2(eng: *VkQwen4Engine, is_ts: bool, set_id: i32, set_sg64: i32, set_t1: i32) void {
         const pc: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
         if (is_ts) {
-            eng.bodyRot(eng.s_body_rot_low, eng.LR, 256, 2);
-            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_P953_M2, set_id, &pc, @sizeOf(PcUpMix), (eng.D + 7) / 8, 1, 1);
+            if (eng.p953_fused_up_m2 and set_sg64 >= 0) {
+                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_P953_M2_SG64, set_sg64, &pc, @sizeOf(PcUpMix), (eng.D + 7) / 8, 1, 1);
+            } else {
+                eng.bodyRot(eng.s_body_rot_low, eng.LR, 256, 2);
+                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_P953_M2, set_id, &pc, @sizeOf(PcUpMix), (eng.D + 7) / 8, 1, 1);
+            }
         } else if (eng.q4_mode) {
             c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_Q4_M2, set_id, &pc, @sizeOf(PcUpMix), (eng.D + 3) / 4, 1, 1);
         } else {
@@ -8221,7 +8303,7 @@ pub const VkQwen4Engine = struct {
         const pc: PcUpMixMb = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR, .n_tok = n_tok };
         if (is_ts) {
             eng.bodyRot(rot_set, eng.LR, 256, n_tok);
-            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_P953_MB, set_id, &pc, @sizeOf(PcUpMixMb), (eng.D + 7) / 8, (n_tok + 3) / 4, 1);
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_P953_MB, set_id, &pc, @sizeOf(PcUpMixMb), (eng.D + 7) / 8, eng.p953MbTokGrid(n_tok), 1);
         } else {
             c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_HC_UP_MIX_Q4_MB, set_id, &pc, @sizeOf(PcUpMixMb), (eng.D + 3) / 4, (n_tok + 3) / 4, 1);
         }
@@ -8251,7 +8333,7 @@ pub const VkQwen4Engine = struct {
     inline fn dispatchShGuaMbNb(eng: *VkQwen4Engine, is_ts: bool, set_id: i32, n_tok: u32) void {
         const pc: PcShGuaMb = .{ .n = eng.MI, .k = eng.D, .n_tok = n_tok };
         if (is_ts) {
-            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_P953_MB, set_id, &pc, @sizeOf(PcShGuaMb), (eng.MI + 1) / 2, (n_tok + 3) / 4, 1);
+            c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_P953_MB, set_id, &pc, @sizeOf(PcShGuaMb), (eng.MI + 1) / 2, eng.p953MbTokGrid(n_tok), 1);
         } else {
             c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_MB, set_id, &pc, @sizeOf(PcShGuaMb), (eng.MI + 3) / 4, (n_tok + 3) / 4, 1);
         }
@@ -8285,14 +8367,14 @@ pub const VkQwen4Engine = struct {
         if (eng.ts_lm_head) {
             eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
             const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
-            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_P953_GEMV_M2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), (eng.VOCAB + 3) / 4, 1, 1);
+            c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_P953_GEMV_M2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), eng.p953M2Grid(eng.VOCAB), 1, 1);
             if (eng.lm_spec_count > 0 and eng.s_lm_head_spec >= 0) {
                 const pc_sp: PcP2731 = .{ .n_spec = eng.lm_spec_count, .k = eng.D, .y_stride = eng.VOCAB, .n_tok = 2, .max_row = eng.VOCAB };
                 c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_P2731_ROWS, eng.s_lm_head_spec, &pc_sp, @sizeOf(PcP2731), (eng.lm_spec_count + 1) / 2, 1, 1);
             }
         } else {
             const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
-            c.tf_vk_l0_dispatch(eng.vk, eng.p_lm_m2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), eng.lmGrid(eng.VOCAB), 1, 1);
+            c.tf_vk_l0_dispatch(eng.vk, eng.p_lm_m2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), eng.lmGridM2(eng.VOCAB), 1, 1);
         }
     }
 
@@ -9049,7 +9131,12 @@ pub const VkQwen4Engine = struct {
                     (eng.MI + 3) / 4
                 else
                     (eng.MI + 7) / 8;
-                const g_y: u32 = if (ls.ts_sh_gua or eng.q4_mode) (n_tok + 3) / 4 else n_tok;
+                const g_y: u32 = if (ls.ts_sh_gua)
+                    eng.p953MbTokGrid(n_tok)
+                else if (eng.q4_mode)
+                    (n_tok + 3) / 4
+                else
+                    n_tok;
                 if (barrier_after)
                     c.tf_vk_l0_dispatch(vk, pipe, set_gua, &pc_sgl, @sizeOf(PcShGuaLora), gx, g_y, 1)
                 else
@@ -9223,7 +9310,7 @@ pub const VkQwen4Engine = struct {
                             .lora_y0 = 0,
                             .lora_y1 = eng.D,
                         };
-                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV_M2_LORA, ls.s_sh_down_m2_lora, &pc_sdl, @sizeOf(PcQ4M2Lora), (eng.D + 3) / 4, 1, 1);
+                        c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV_M2_LORA, ls.s_sh_down_m2_lora, &pc_sdl, @sizeOf(PcQ4M2Lora), eng.p953M2Grid(eng.D), 1, 1);
                         if (loraTimingOn(eng)) lora_timing.fused_b += 1;
                         return true;
                     }
@@ -9243,7 +9330,7 @@ pub const VkQwen4Engine = struct {
                     .lora_y0 = 0,
                     .lora_y1 = eng.D,
                 };
-                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV_M2_LORA, ls.s_sh_down_p953_pre, &pc_sdl, @sizeOf(PcQ4M2Lora), (eng.D + 3) / 4, 1, 1);
+                c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_P953_GEMV_M2_LORA, ls.s_sh_down_p953_pre, &pc_sdl, @sizeOf(PcQ4M2Lora), eng.p953M2Grid(eng.D), 1, 1);
                 return false;
             }
         }
@@ -10367,7 +10454,7 @@ pub const VkQwen4Engine = struct {
         const pc_ai: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_attn_inj, &pc_ai, @sizeOf(PcBf16M2), eng.S, 1, 1);
         c.tf_vk_l0_barrier(vk);
-        eng.dispatchHcUpM2(ls.ts_attn_up, ls.s_attn_up, ls.s_attn_up_t1);
+        eng.dispatchHcUpM2(ls.ts_attn_up, ls.s_attn_up, ls.s_attn_up_sg64, ls.s_attn_up_t1);
 
         // Only inside stepPair's per-layer buffers, whose pool was reset in the same buffer (gp_front_armed).
         const gp = eng.gp_front_armed;
@@ -10470,7 +10557,7 @@ pub const VkQwen4Engine = struct {
         const pc_mi: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_mlp_inj, &pc_mi, @sizeOf(PcBf16M2), eng.S, 1, 1);
         c.tf_vk_l0_barrier(vk);
-        eng.dispatchHcUpM2(ls.ts_mlp_up, ls.s_mlp_up, ls.s_mlp_up_t1);
+        eng.dispatchHcUpM2(ls.ts_mlp_up, ls.s_mlp_up, ls.s_mlp_up_sg64, ls.s_mlp_up_t1);
         if (gp) c.tf_vk_l0_ts(vk, 6);
         const pc_rl_m2: PcRouterLogitsM2 = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4 };
         const r_wg: u32 = (eng.NE + 2) / 2;
@@ -10509,10 +10596,12 @@ pub const VkQwen4Engine = struct {
         const ibuf = eng.b_ind_chain.id;
         const sb: u64 = @as(u64, slot) * 640;
         const body_ts = eng.body_all_ts;
+        const fused_up_m2 = body_ts and eng.p953_fused_up_m2 and ls_next.s_attn_up_sg64 >= 0 and ls_next.s_mlp_up_sg64 >= 0;
+        const p_body_rot: u32 = eng.bodyRotPipe();
         const p_dense_m2: u32 = if (body_ts) c.VK_PIPE_P953_GEMV_M2 else eng.p_gemv_m2;
         const p_dense_sn_m2: u32 = if (body_ts) c.VK_PIPE_P953_GEMV_SN_M2 else eng.p_gemv_sn_m2;
         const p_norm_m2: u32 = if (body_ts) c.VK_PIPE_HC_WB_NORM_ROT else c.VK_PIPE_HC_WB_NORM_M2;
-        const p_hc_up_m2: u32 = if (body_ts) c.VK_PIPE_HC_UP_MIX_P953_M2 else c.VK_PIPE_HC_UP_MIX_Q4_M2;
+        const p_hc_up_m2: u32 = if (body_ts) (if (fused_up_m2) c.VK_PIPE_HC_UP_MIX_P953_M2_SG64 else c.VK_PIPE_HC_UP_MIX_P953_M2) else c.VK_PIPE_HC_UP_MIX_Q4_M2;
         const attn_out_dim: u32 = if (ls_next.is_linear) eng.VW else eng.NQ * eng.HD;
 
         // Ensure route_topk_m2 of Lc finished writing b_picks before ts_chain_plan_m2 reads it.
@@ -10532,14 +10621,16 @@ pub const VkQwen4Engine = struct {
             .NQ = eng.NQ,
             .NKV = eng.NKV,
             .NE = eng.NE,
-            .gdn_proj_gx = if (body_ts) (eng.CH + eng.VW + 2 * eng.VH + 3) / 4 else eng.gemvGrid(eng.CH + eng.VW + 2 * eng.VH),
-            .qsa_qkv_gx = if (body_ts) (eng.QSA_PW + 3) / 4 else eng.gemvGrid(eng.QSA_PW),
+            .gdn_proj_gx = if (body_ts) eng.p953M2Grid(eng.CH + eng.VW + 2 * eng.VH) else eng.gemvGrid(eng.CH + eng.VW + 2 * eng.VH),
+            .qsa_qkv_gx = if (body_ts) eng.p953M2Grid(eng.QSA_PW) else eng.gemvGrid(eng.QSA_PW),
             .rot_in = eng.ts_rot_in,
             .rot_mid = eng.ts_rot_mid,
             .sc_gu_gx = if (sc_l) eng.ts_max_gu_rank >> 5 else 0,
             .sc_dn_gx = if (sc_l) eng.ts_max_dn_rank >> 1 else 0,
             .lora_rank = if (eng.lora_state) |*lst| lst.adapter.max_rank else 0,
-            .body_flags = if (body_ts) 1 else 0,
+            .body_flags = (if (body_ts) @as(u32, 1) else 0) |
+                (if (body_ts and eng.p953_fast) @as(u32, 4) else 0) |
+                (if (fused_up_m2) @as(u32, 8) else 0),
             .lm_spec_gx = 0,
             .attn_rot_gx = attn_out_dim / 2048,
         };
@@ -10553,7 +10644,7 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), ibuf, sb + 0 * 16);
             if (body_ts) {
                 const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
+                c.tf_vk_l0_dispatch_ind_nb(vk, p_body_rot, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
             }
             c.tf_vk_l0_barrier(vk);
             const pp_gu: PcScProjM2 = .{ .n_uniq = 16, .topk = eng.TK, .k = eng.D, .other_dim = eng.MI, .mode = 0 };
@@ -10568,7 +10659,7 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), ibuf, sb + 0 * 16);
             if (body_ts) {
                 const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
+                c.tf_vk_l0_dispatch_ind_nb(vk, p_body_rot, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
             }
             c.tf_vk_l0_barrier(vk);
             if (sc_l) {
@@ -10585,7 +10676,7 @@ pub const VkQwen4Engine = struct {
         if (sc_l and eng.ts_max_dn_rank > 0) {
             if (body_ts and eng.s_body_rot_sh_act >= 0) {
                 const pr_sh: PcTsRot = .{ .len = eng.MI, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
-                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_sh_act, &pr_sh, @sizeOf(PcTsRot), ibuf, sb + 34 * 16);
+                c.tf_vk_l0_dispatch_ind_nb(vk, p_body_rot, eng.s_body_rot_sh_act, &pr_sh, @sizeOf(PcTsRot), ibuf, sb + 34 * 16);
             }
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, sb + 3 * 16);
             const pp_dn: PcScProjM2 = .{ .n_uniq = 16, .topk = eng.TK, .k = eng.MI, .other_dim = eng.D, .mode = 1 };
@@ -10598,7 +10689,7 @@ pub const VkQwen4Engine = struct {
         } else {
             if (body_ts and eng.s_body_rot_sh_act >= 0) {
                 const pr_sh: PcTsRot = .{ .len = eng.MI, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
-                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_sh_act, &pr_sh, @sizeOf(PcTsRot), ibuf, sb + 34 * 16);
+                c.tf_vk_l0_dispatch_ind_nb(vk, p_body_rot, eng.s_body_rot_sh_act, &pr_sh, @sizeOf(PcTsRot), ibuf, sb + 34 * 16);
             }
             eng.dispatchLoraShDownAIndNb(ls, ibuf, sb);
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, sb + 3 * 16);
@@ -10621,19 +10712,19 @@ pub const VkQwen4Engine = struct {
         const pc_ai: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls_next.s_attn_inj, &pc_ai, @sizeOf(PcBf16M2), ibuf, sb + 9 * 16);
         c.tf_vk_l0_barrier(vk);
-        if (body_ts) {
+        if (body_ts and !fused_up_m2) {
             const pr_l: PcTsRot = .{ .len = eng.LR, .n = 256, .inv_sqrt_n = 1.0 / 16.0 };
-            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_low, &pr_l, @sizeOf(PcTsRot), ibuf, sb + 35 * 16);
+            c.tf_vk_l0_dispatch_ind(vk, p_body_rot, eng.s_body_rot_low, &pr_l, @sizeOf(PcTsRot), ibuf, sb + 35 * 16);
         }
         const pc_au: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-        c.tf_vk_l0_dispatch_ind(vk, p_hc_up_m2, ls_next.s_attn_up, &pc_au, @sizeOf(PcUpMix), ibuf, sb + 10 * 16);
+        c.tf_vk_l0_dispatch_ind(vk, p_hc_up_m2, if (fused_up_m2) ls_next.s_attn_up_sg64 else ls_next.s_attn_up, &pc_au, @sizeOf(PcUpMix), ibuf, sb + 10 * 16);
 
         const fuse_wbn_next = eng.canFuseLoraWbnormM2(ls_next);
         if (ls_next.is_linear) {
             eng.dispatchLoraInProjZAIndNb(ls_next, ibuf, sb);
             if (body_ts) {
                 const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
+                c.tf_vk_l0_dispatch_ind(vk, p_body_rot, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
             }
             const n_proj = eng.CH + eng.VW + 2 * eng.VH;
             const pc_proj: PcQ8M2 = .{ .n = n_proj, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.PW_STRIDE };
@@ -10645,17 +10736,17 @@ pub const VkQwen4Engine = struct {
             eng.dispatchLoraAttnOutAIndNb(ls_next, ibuf, sb);
             if (body_ts) {
                 const pr_a: PcTsRot = .{ .len = eng.VW, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_gdn_out, &pr_a, @sizeOf(PcTsRot), ibuf, sb + 32 * 16);
+                c.tf_vk_l0_dispatch_ind(vk, p_body_rot, eng.s_body_rot_gdn_out, &pr_a, @sizeOf(PcTsRot), ibuf, sb + 32 * 16);
             }
             const pc_wo: PcQ8M2 = .{ .n = eng.D, .k = eng.VW, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-            c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_m2, ls_next.s_wout, &pc_wo, @sizeOf(PcQ8M2), ibuf, sb + 5 * 16);
+            c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_m2, ls_next.s_wout, &pc_wo, @sizeOf(PcQ8M2), ibuf, sb + 36 * 16);
             c.tf_vk_l0_barrier(vk);
             if (!fuse_wbn_next) eng.dispatchLoraAttnOutBInd(ls_next, ibuf, sb);
             eng.dispatchHereticAttnProjInd(ls_next, ibuf, sb + 18 * 16);
         } else {
             if (body_ts) {
                 const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
+                c.tf_vk_l0_dispatch_ind(vk, p_body_rot, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
             }
             const pc_qkv: PcQ8M2 = .{ .n = eng.QSA_PW, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW };
             c.tf_vk_l0_dispatch_ind(vk, p_dense_m2, ls_next.s_qsa_qkv, &pc_qkv, @sizeOf(PcQ8M2), ibuf, sb + 14 * 16);
@@ -10667,10 +10758,10 @@ pub const VkQwen4Engine = struct {
             eng.dispatchLoraAttnOutAIndNb(ls_next, ibuf, sb);
             if (body_ts) {
                 const pr_a: PcTsRot = .{ .len = eng.NQ * eng.HD, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_qsa_out, &pr_a, @sizeOf(PcTsRot), ibuf, sb + 32 * 16);
+                c.tf_vk_l0_dispatch_ind(vk, p_body_rot, eng.s_body_rot_qsa_out, &pr_a, @sizeOf(PcTsRot), ibuf, sb + 32 * 16);
             }
             const pc_wo: PcQ8M2 = .{ .n = eng.D, .k = eng.NQ * eng.HD, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.D };
-            c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_m2, ls_next.s_wout, &pc_wo, @sizeOf(PcQ8M2), ibuf, sb + 5 * 16);
+            c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_m2, ls_next.s_wout, &pc_wo, @sizeOf(PcQ8M2), ibuf, sb + 36 * 16);
             c.tf_vk_l0_barrier(vk);
             if (!fuse_wbn_next) eng.dispatchLoraAttnOutBInd(ls_next, ibuf, sb);
             eng.dispatchHereticAttnProjInd(ls_next, ibuf, sb + 18 * 16);
@@ -10682,12 +10773,12 @@ pub const VkQwen4Engine = struct {
         const pc_mi: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls_next.s_mlp_inj, &pc_mi, @sizeOf(PcBf16M2), ibuf, sb + 9 * 16);
         c.tf_vk_l0_barrier(vk);
-        if (body_ts) {
+        if (body_ts and !fused_up_m2) {
             const pr_l: PcTsRot = .{ .len = eng.LR, .n = 256, .inv_sqrt_n = 1.0 / 16.0 };
-            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_low, &pr_l, @sizeOf(PcTsRot), ibuf, sb + 35 * 16);
+            c.tf_vk_l0_dispatch_ind(vk, p_body_rot, eng.s_body_rot_low, &pr_l, @sizeOf(PcTsRot), ibuf, sb + 35 * 16);
         }
         const pc_mu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-        c.tf_vk_l0_dispatch_ind(vk, p_hc_up_m2, ls_next.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), ibuf, sb + 10 * 16);
+        c.tf_vk_l0_dispatch_ind(vk, p_hc_up_m2, if (fused_up_m2) ls_next.s_mlp_up_sg64 else ls_next.s_mlp_up, &pc_mu, @sizeOf(PcUpMix), ibuf, sb + 10 * 16);
 
         const pc_rl_m2: PcRouterLogitsM2 = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4 };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls_next.s_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), ibuf, sb + 17 * 16);
@@ -10713,9 +10804,11 @@ pub const VkQwen4Engine = struct {
         const sb: u64 = @as(u64, slot) * 640;
         const body_ts = eng.body_all_ts;
         const head_ts = eng.ts_lm_head;
+        const fused_up_m2 = body_ts and eng.p953_fused_up_m2 and eng.s_final_up_sg64 >= 0;
+        const p_body_rot: u32 = eng.bodyRotPipe();
         const p_dense_sn_m2: u32 = if (body_ts) c.VK_PIPE_P953_GEMV_SN_M2 else eng.p_gemv_sn_m2;
         const p_norm_m2: u32 = if (body_ts) c.VK_PIPE_HC_WB_NORM_ROT else c.VK_PIPE_HC_WB_NORM_M2;
-        const p_hc_up_m2: u32 = if (body_ts) c.VK_PIPE_HC_UP_MIX_P953_M2 else c.VK_PIPE_HC_UP_MIX_Q4_M2;
+        const p_hc_up_m2: u32 = if (body_ts) (if (fused_up_m2) c.VK_PIPE_HC_UP_MIX_P953_M2_SG64 else c.VK_PIPE_HC_UP_MIX_P953_M2) else c.VK_PIPE_HC_UP_MIX_Q4_M2;
         const p_lm_m2: u32 = if (head_ts) c.VK_PIPE_P953_GEMV_M2 else eng.p_lm_m2;
 
         c.tf_vk_l0_barrier(vk);
@@ -10735,14 +10828,17 @@ pub const VkQwen4Engine = struct {
             .NQ = eng.NQ,
             .NKV = eng.NKV,
             .NE = eng.NE,
-            .gdn_proj_gx = if (body_ts) (eng.CH + eng.VW + 2 * eng.VH + 3) / 4 else eng.gemvGrid(eng.CH + eng.VW + 2 * eng.VH),
-            .qsa_qkv_gx = eng.lmGrid(eng.VOCAB),
+            .gdn_proj_gx = if (body_ts) eng.p953M2Grid(eng.CH + eng.VW + 2 * eng.VH) else eng.gemvGrid(eng.CH + eng.VW + 2 * eng.VH),
+            .qsa_qkv_gx = eng.lmGridM2(eng.VOCAB),
             .rot_in = eng.ts_rot_in,
             .rot_mid = eng.ts_rot_mid,
             .sc_gu_gx = if (sc_l) eng.ts_max_gu_rank >> 5 else 0,
             .sc_dn_gx = if (sc_l) eng.ts_max_dn_rank >> 1 else 0,
             .lora_rank = if (eng.lora_state) |*lst| lst.adapter.max_rank else 0,
-            .body_flags = (if (body_ts) @as(u32, 1) else 0) | (if (head_ts) @as(u32, 2) else 0),
+            .body_flags = (if (body_ts) @as(u32, 1) else 0) |
+                (if (head_ts) @as(u32, 2) else 0) |
+                (if (body_ts and eng.p953_fast) @as(u32, 4) else 0) |
+                (if (fused_up_m2) @as(u32, 8) else 0),
             .lm_spec_gx = (eng.lm_spec_count + 1) / 2,
             .attn_rot_gx = 0,
         };
@@ -10755,7 +10851,7 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), ibuf, sb + 0 * 16);
             if (body_ts) {
                 const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
+                c.tf_vk_l0_dispatch_ind_nb(vk, p_body_rot, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
             }
             c.tf_vk_l0_barrier(vk);
             const pp_gu: PcScProjM2 = .{ .n_uniq = 16, .topk = eng.TK, .k = eng.D, .other_dim = eng.MI, .mode = 0 };
@@ -10770,7 +10866,7 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), ibuf, sb + 0 * 16);
             if (body_ts) {
                 const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
+                c.tf_vk_l0_dispatch_ind_nb(vk, p_body_rot, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
             }
             c.tf_vk_l0_barrier(vk);
             if (sc_l) {
@@ -10787,7 +10883,7 @@ pub const VkQwen4Engine = struct {
         if (sc_l and eng.ts_max_dn_rank > 0) {
             if (body_ts and eng.s_body_rot_sh_act >= 0) {
                 const pr_sh: PcTsRot = .{ .len = eng.MI, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
-                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_sh_act, &pr_sh, @sizeOf(PcTsRot), ibuf, sb + 34 * 16);
+                c.tf_vk_l0_dispatch_ind_nb(vk, p_body_rot, eng.s_body_rot_sh_act, &pr_sh, @sizeOf(PcTsRot), ibuf, sb + 34 * 16);
             }
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, sb + 3 * 16);
             const pp_dn: PcScProjM2 = .{ .n_uniq = 16, .topk = eng.TK, .k = eng.MI, .other_dim = eng.D, .mode = 1 };
@@ -10800,7 +10896,7 @@ pub const VkQwen4Engine = struct {
         } else {
             if (body_ts and eng.s_body_rot_sh_act >= 0) {
                 const pr_sh: PcTsRot = .{ .len = eng.MI, .n = 512, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 512.0)) };
-                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_sh_act, &pr_sh, @sizeOf(PcTsRot), ibuf, sb + 34 * 16);
+                c.tf_vk_l0_dispatch_ind_nb(vk, p_body_rot, eng.s_body_rot_sh_act, &pr_sh, @sizeOf(PcTsRot), ibuf, sb + 34 * 16);
             }
             eng.dispatchLoraShDownAIndNb(ls, ibuf, sb);
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, sb + 3 * 16);
@@ -10820,15 +10916,15 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch_ind(vk, p_norm_m2, eng.s_final_norm, &pc_fn, @sizeOf(PcWbNormM2), ibuf, sb + 7 * 16);
         const pc_fd: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
         c.tf_vk_l0_dispatch_ind(vk, p_dense_sn_m2, eng.s_final_down, &pc_fd, @sizeOf(PcQ8M2), ibuf, sb + 8 * 16);
-        if (body_ts) {
+        if (body_ts and !fused_up_m2) {
             const pr_l: PcTsRot = .{ .len = eng.LR, .n = 256, .inv_sqrt_n = 1.0 / 16.0 };
-            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_low, &pr_l, @sizeOf(PcTsRot), ibuf, sb + 35 * 16);
+            c.tf_vk_l0_dispatch_ind(vk, p_body_rot, eng.s_body_rot_low, &pr_l, @sizeOf(PcTsRot), ibuf, sb + 35 * 16);
         }
         const pc_fu: PcUpMix = .{ .hidden = eng.D, .streams = eng.S, .k = eng.LR };
-        c.tf_vk_l0_dispatch_ind(vk, p_hc_up_m2, eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), ibuf, sb + 10 * 16);
+        c.tf_vk_l0_dispatch_ind(vk, p_hc_up_m2, if (fused_up_m2) eng.s_final_up_sg64 else eng.s_final_up, &pc_fu, @sizeOf(PcUpMix), ibuf, sb + 10 * 16);
         if (head_ts) {
             const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
+            c.tf_vk_l0_dispatch_ind(vk, p_body_rot, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
         }
         const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
         c.tf_vk_l0_dispatch_ind(vk, p_lm_m2, eng.s_lm_head, &pc_lm, @sizeOf(PcQ8M2), ibuf, sb + 14 * 16);
@@ -11191,7 +11287,7 @@ pub const VkQwen4Engine = struct {
             } else if (want_logits) {
                 eng.dispatchHcWbNormM2(eng.ts_final_down, eng.s_final_norm, if (fuse_wb) 1 else 0, 2);
                 eng.dispatchDenseM2(eng.ts_final_down, true, eng.s_final_down, eng.LR, eng.W, 0, 1, eng.LR);
-                eng.dispatchHcUpM2(eng.ts_final_up, eng.s_final_up, eng.s_final_up_t1);
+                eng.dispatchHcUpM2(eng.ts_final_up, eng.s_final_up, eng.s_final_up_sg64, eng.s_final_up_t1);
                 eng.dispatchLmHeadM2();
                 if (dry_n0 > 0 or dry_n1 > 0) {
                     if (dry_n0 > 0) {
@@ -12699,7 +12795,7 @@ pub const VkQwen4Engine = struct {
                     eng.dispatchHcWbNormM2(ls.ts_attn_down, ls.s_attn_norm_mb, 0, n_tok);
                     const pc_ad: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = n_tok };
                     if (ls.ts_attn_down) {
-                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_P953_GEMV_MB, ls.s_attn_down_mb, &pc_ad, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, (n_tok + 3) / 4, 1);
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_P953_GEMV_MB, ls.s_attn_down_mb, &pc_ad, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, eng.p953MbTokGrid(n_tok), 1);
                     } else {
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN64_MB, ls.s_attn_down_mb, &pc_ad, @sizeOf(PcQ4SnMb), eng.LR, (n_tok + 3) / 4, 1);
                     }
@@ -12730,7 +12826,7 @@ pub const VkQwen4Engine = struct {
                         const pc_ai: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_attn_inj, &pc_ai, @sizeOf(PcBf16M2), eng.S, 1, 1);
                         c.tf_vk_l0_barrier(vk);
-                        eng.dispatchHcUpM2(ls.ts_attn_up, ls.s_attn_up, ls.s_attn_up_t1);
+                        eng.dispatchHcUpM2(ls.ts_attn_up, ls.s_attn_up, ls.s_attn_up_sg64, ls.s_attn_up_t1);
                         eng.copyBytes(ck.s_snap_h, 0, u * ck.snap_stride, ck.h_bytes);
                         eng.copyBytes(ck.s_hmx_inj_out, 0, u * ck.sz_inj, ck.sz_inj);
                         eng.copyBytes(ck.s_hmx_mixed_out, 0, u * ck.sz_mixed, ck.sz_mixed);
@@ -13023,7 +13119,7 @@ pub const VkQwen4Engine = struct {
                     eng.dispatchHcWbNormM2(ls.ts_mlp_down, ls.s_mlp_wbnorm_mb, 1, n_tok);
                     const pc_md: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = n_tok };
                     if (ls.ts_mlp_down) {
-                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_P953_GEMV_MB, ls.s_mlp_down_mb, &pc_md, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, (n_tok + 3) / 4, 1);
+                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_P953_GEMV_MB, ls.s_mlp_down_mb, &pc_md, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, eng.p953MbTokGrid(n_tok), 1);
                     } else {
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN64_MB, ls.s_mlp_down_mb, &pc_md, @sizeOf(PcQ4SnMb), eng.LR, (n_tok + 3) / 4, 1);
                     }
@@ -13052,7 +13148,7 @@ pub const VkQwen4Engine = struct {
                         const pc_mi: PcBf16M2 = .{ .n = eng.S, .k = eng.W, .act = 2, .streams = eng.S, .y_stride = INJ_STRIDE_B / 2 };
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_BF16_GEMV_M2, ls.s_mlp_inj, &pc_mi, @sizeOf(PcBf16M2), eng.S, 1, 1);
                         c.tf_vk_l0_barrier(vk);
-                        eng.dispatchHcUpM2(ls.ts_mlp_up, ls.s_mlp_up, ls.s_mlp_up_t1);
+                        eng.dispatchHcUpM2(ls.ts_mlp_up, ls.s_mlp_up, ls.s_mlp_up_sg64, ls.s_mlp_up_t1);
                         const pc_rl_m2: PcRouterLogitsM2 = .{ .k = eng.D, .experts = eng.NE, .out_stride = RLOG_STRIDE_B / 4 };
                         const r_wg: u32 = (eng.NE + 2) / 2;
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_ROUTER_LOGITS_M2, ls.s_router_logits, &pc_rl_m2, @sizeOf(PcRouterLogitsM2), r_wg, 1, 1);
@@ -14032,7 +14128,7 @@ pub const VkQwen4Engine = struct {
         c.tf_vk_l0_dispatch_ind(vk, eng.p_hc_up, ms.s_final_up, &pc_fu, @sizeOf(PcUpMix), ibuf, 9 * 16);
         if (head_ts) {
             const pr_m: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
-            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, 31 * 16);
+            c.tf_vk_l0_dispatch_ind(vk, eng.bodyRotPipe(), eng.s_body_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, 31 * 16);
         }
         const pc_lm: PcQ8 = .{ .n = draft_v, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S };
         c.tf_vk_l0_dispatch_ind(vk, if (head_ts) c.VK_PIPE_P953_GEMV else eng.p_lm, ms.s_lm_head, &pc_lm, @sizeOf(PcQ8), ibuf, 10 * 16);

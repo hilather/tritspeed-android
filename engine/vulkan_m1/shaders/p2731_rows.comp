@@ -8,6 +8,8 @@
 // Dispatch: ((n_spec + 1) / 2, 1, 1) with 64 threads/group. Requires K % 128 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
+layout(constant_id = 0) const uint P953_FAST = 0u;
+
 layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
 layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
 layout(set = 0, binding = 2) readonly buffer IdxBuf { uint ROW_IDS[]; };
@@ -77,7 +79,10 @@ void main() {
 
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
     for (uint blk = 0u; blk < nb; ++blk) {
-        uint xi = (blk << 5u) + lane;
+        uint lin_xi = (blk << 5u) + lane;
+        uint xi = (P953_FAST != 0u)
+            ? ((lin_xi & ~511u) | ((lin_xi & 7u) << 6u) | ((lin_xi >> 3u) & 63u))
+            : lin_xi;
         uint b0 = r0 + blk * 28u;
         vec4 t0 = lane_trits_swar(W[b0 + m.word], m);
         vec4 t1 = lane_trits_swar(W[b0 + 7u + m.word], m);

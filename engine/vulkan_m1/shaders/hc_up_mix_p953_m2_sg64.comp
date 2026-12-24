@@ -1,0 +1,205 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// 0-Barrier, 0-SLM 64-lane Subgroup Fused M=2 B=256 FWHT + HC up (5-bit P953) + hcMix!
+// Requires gl_SubgroupSize == 64 (compiled with VK_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE=64).
+// Eliminates ALL 81 standalone 2-WG ts_rot_bf16(B=256) dispatches + 81 full GPU pipeline barriers/step
+// (and 512 dispatches/barriers in Layer-1 PLE A1+A5) on Adreno 840!
+// Bit-for-bit identical (0-bit diff) to ts_rot_bf16(B=256) + hc_up_mix_p953_m2.
+// Dispatch: ((hidden + 7) / 8, 1, 1) with 64 threads/group. Requires K % 256 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LowBuf  { uvec2 LOW4[]; };    // [2 * (K/4)] packed 4x bf16
+layout(set = 0, binding = 1) readonly buffer WABuf   { uvec4 W_A[]; };     // aliased to W (16B/elem)
+layout(set = 0, binding = 2) readonly buffer WBBuf   { uint W_B[]; };      // aliased to W (4B/elem)
+layout(set = 0, binding = 3) readonly buffer NormBuf { uint16_t NORMED[]; };
+layout(set = 0, binding = 4) readonly buffer SignBuf { uint SIGNS4[]; };   // [64] packed 4x int8
+layout(set = 0, binding = 5) writeonly buffer MixBuf { uint16_t MIXED[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden;   // 2048
+    uint streams;  // 4
+    uint k;        // 256
+} pc;
+
+float xor_reduce8(float v) {
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+vec4 unpack4_bf16_signed(uvec2 raw, uint sg) {
+    uint u0 = ((raw.x & 0xffffu) << 16u) ^ ((sg & 0x80u) << 24u);
+    uint u1 = (raw.x & 0xffff0000u)      ^ ((sg & 0x8000u) << 16u);
+    uint u2 = ((raw.y & 0xffffu) << 16u) ^ ((sg & 0x800000u) << 8u);
+    uint u3 = (raw.y & 0xffff0000u)      ^ (sg & 0x80000000u);
+    return vec4(uintBitsToFloat(u0), uintBitsToFloat(u1), uintBitsToFloat(u2), uintBitsToFloat(u3));
+}
+
+// Exact 256-point FWHT across 64 lanes x 4 floats (0 SLM, 0 barriers, bit-exact with ts_rot_body.glsl).
+vec4 fwht256_sg64(uint tid, vec4 v) {
+    float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
+    v = vec4(a0 + a2, a1 + a3, a0 - a2, a1 - a3);
+    for (uint s = 1u; s <= 32u; s <<= 1u) {
+        vec4 p = subgroupShuffleXor(v, s);
+        v = ((tid & s) == 0u) ? (v + p) : (p - v);
+    }
+    return v * 0.0625;
+}
+
+void accum32_2s_shfl(uvec4 wa0, uint wb0, float d0,
+                     uvec4 wa1, uint wb1, float d1,
+                     vec4 r0_val, vec4 r1_val, uint base_lane,
+                     inout float t0_0, inout float t0_1,
+                     inout float t1_0, inout float t1_1) {
+    float s0a = 0.0, s0b = 0.0, s1a = 0.0, s1b = 0.0;
+    vec4 a, b, w;
+
+    a = subgroupShuffle(r0_val, base_lane + 0u); b = subgroupShuffle(r1_val, base_lane + 0u);
+    w = p953_dec4(wa0.x, 0, 5, 10, 15); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+    w = p953_dec4(wa1.x, 0, 5, 10, 15); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+
+    a = subgroupShuffle(r0_val, base_lane + 1u); b = subgroupShuffle(r1_val, base_lane + 1u);
+    w = p953_dec4_split(wa0.x, 20, 25, wa0.y, 0, 5); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+    w = p953_dec4_split(wa1.x, 20, 25, wa1.y, 0, 5); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+
+    a = subgroupShuffle(r0_val, base_lane + 2u); b = subgroupShuffle(r1_val, base_lane + 2u);
+    w = p953_dec4(wa0.y, 10, 15, 20, 25); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+    w = p953_dec4(wa1.y, 10, 15, 20, 25); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+
+    a = subgroupShuffle(r0_val, base_lane + 3u); b = subgroupShuffle(r1_val, base_lane + 3u);
+    w = p953_dec4(wa0.z, 0, 5, 10, 15); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+    w = p953_dec4(wa1.z, 0, 5, 10, 15); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+
+    a = subgroupShuffle(r0_val, base_lane + 4u); b = subgroupShuffle(r1_val, base_lane + 4u);
+    w = p953_dec4_split(wa0.z, 20, 25, wa0.w, 0, 5); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+    w = p953_dec4_split(wa1.z, 20, 25, wa1.w, 0, 5); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+
+    a = subgroupShuffle(r0_val, base_lane + 5u); b = subgroupShuffle(r1_val, base_lane + 5u);
+    w = p953_dec4(wa0.w, 10, 15, 20, 25); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+    w = p953_dec4(wa1.w, 10, 15, 20, 25); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+
+    a = subgroupShuffle(r0_val, base_lane + 6u); b = subgroupShuffle(r1_val, base_lane + 6u);
+    w = p953_dec4(wb0, 0, 5, 10, 15); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+    w = p953_dec4(wb1, 0, 5, 10, 15); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+
+    uint h0 = p953_hi10(wa0, wb0), h1 = p953_hi10(wa1, wb1);
+    a = subgroupShuffle(r0_val, base_lane + 7u); b = subgroupShuffle(r1_val, base_lane + 7u);
+    w = p953_dec4_split(wb0, 20, 25, h0, 0, 5); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+    w = p953_dec4_split(wb1, 20, 25, h1, 0, 5); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+
+    t0_0 = fma(s0a, d0, t0_0); t0_1 = fma(s0b, d0, t0_1);
+    t1_0 = fma(s1a, d1, t1_0); t1_1 = fma(s1b, d1, t1_1);
+}
+
+void main() {
+    uint tid   = gl_LocalInvocationID.x;
+    uint sub   = tid >> 3u;  // 0..7 (8 outputs/WG)
+    uint lane8 = tid & 7u;   // 0..7 (8 lanes x 32 weights = 256)
+    uint j     = gl_WorkGroupID.x * 8u + sub;
+    bool valid = (j < pc.hidden);
+    uint j_safe = valid ? j : 0u;
+
+    uint K4 = pc.k >> 2u;
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint row_u4  = row_bytes >> 4u;
+    uint row_u32 = row_bytes >> 2u;
+    uint wb_off  = pc.k >> 3u;
+    uint sc_off  = wb_off + (pc.k >> 5u);
+    uint r0 = j_safe * 4u;
+    uint nb256 = pc.k >> 8u;
+    uint base_lane = lane8 << 3u;
+    uint W_norm = pc.streams * pc.hidden;
+    uint c0 = j_safe, c1 = pc.hidden + j_safe, c2 = 2u * pc.hidden + j_safe, c3 = 3u * pc.hidden + j_safe;
+    uint sg_word = SIGNS4[tid];
+
+    if (nb256 == 1u) {
+        // Hot path (K == 256): compute FWHT256 ONCE in registers, 2-stream/pass (~36 VGPRs, 0 SLM, 0 barriers!)
+        vec4 r0_val = fwht256_sg64(tid, unpack4_bf16_signed(LOW4[tid], sg_word));
+        vec4 r1_val = fwht256_sg64(tid, unpack4_bf16_signed(LOW4[K4 + tid], sg_word));
+
+        // Pass 1: streams 0 & 1
+        float t0_0 = 0.0, t0_1 = 0.0, t1_0 = 0.0, t1_1 = 0.0;
+        float d0 = unpackHalf2x16(W_B[(r0 + 0u) * row_u32 + sc_off]).x;
+        float d1 = unpackHalf2x16(W_B[(r0 + 1u) * row_u32 + sc_off]).x;
+        accum32_2s_shfl(W_A[(r0 + 0u) * row_u4 + lane8], W_B[(r0 + 0u) * row_u32 + wb_off + lane8], d0,
+                        W_A[(r0 + 1u) * row_u4 + lane8], W_B[(r0 + 1u) * row_u32 + wb_off + lane8], d1,
+                        r0_val, r1_val, base_lane, t0_0, t0_1, t1_0, t1_1);
+        t0_0 = xor_reduce8(t0_0); t1_0 = xor_reduce8(t1_0);
+        t0_1 = xor_reduce8(t0_1); t1_1 = xor_reduce8(t1_1);
+
+        float m0 = 0.0, m1 = 0.0;
+        if (valid && lane8 == 0u) {
+            m0 += cut(cut(tf_sigmoid(bf(to_bf16(t0_0)))) * bf(NORMED[c0]));
+            m0 += cut(cut(tf_sigmoid(bf(to_bf16(t1_0)))) * bf(NORMED[c1]));
+            m1 += cut(cut(tf_sigmoid(bf(to_bf16(t0_1)))) * bf(NORMED[W_norm + c0]));
+            m1 += cut(cut(tf_sigmoid(bf(to_bf16(t1_1)))) * bf(NORMED[W_norm + c1]));
+        }
+
+        // Pass 2: streams 2 & 3
+        float t2_0 = 0.0, t2_1 = 0.0, t3_0 = 0.0, t3_1 = 0.0;
+        float d2 = unpackHalf2x16(W_B[(r0 + 2u) * row_u32 + sc_off]).x;
+        float d3 = unpackHalf2x16(W_B[(r0 + 3u) * row_u32 + sc_off]).x;
+        accum32_2s_shfl(W_A[(r0 + 2u) * row_u4 + lane8], W_B[(r0 + 2u) * row_u32 + wb_off + lane8], d2,
+                        W_A[(r0 + 3u) * row_u4 + lane8], W_B[(r0 + 3u) * row_u32 + wb_off + lane8], d3,
+                        r0_val, r1_val, base_lane, t2_0, t2_1, t3_0, t3_1);
+        t2_0 = xor_reduce8(t2_0); t3_0 = xor_reduce8(t3_0);
+        t2_1 = xor_reduce8(t2_1); t3_1 = xor_reduce8(t3_1);
+
+        if (valid && lane8 == 0u) {
+            float f_streams = float(pc.streams);
+            m0 += cut(cut(tf_sigmoid(bf(to_bf16(t2_0)))) * bf(NORMED[c2]));
+            m0 += cut(cut(tf_sigmoid(bf(to_bf16(t3_0)))) * bf(NORMED[c3]));
+            MIXED[j] = to_bf16(m0 / f_streams);
+
+            m1 += cut(cut(tf_sigmoid(bf(to_bf16(t2_1)))) * bf(NORMED[W_norm + c2]));
+            m1 += cut(cut(tf_sigmoid(bf(to_bf16(t3_1)))) * bf(NORMED[W_norm + c3]));
+            MIXED[pc.hidden + j] = to_bf16(m1 / f_streams);
+        }
+        return;
+    }
+
+    // General K % 256 == 0 fallback (nb256 > 1)
+    float t0_0 = 0.0, t0_1 = 0.0, t1_0 = 0.0, t1_1 = 0.0;
+    float t2_0 = 0.0, t2_1 = 0.0, t3_0 = 0.0, t3_1 = 0.0;
+    for (uint g = 0u; g < nb256; ++g) {
+        uint g4 = g << 6u;
+        vec4 r0_val = fwht256_sg64(tid, unpack4_bf16_signed(LOW4[g4 + tid], sg_word));
+        vec4 r1_val = fwht256_sg64(tid, unpack4_bf16_signed(LOW4[K4 + g4 + tid], sg_word));
+        uint wi = (g << 3u) + lane8;
+        uint sg = g >> 1u;
+        bool hi = (g & 1u) != 0u;
+        vec2 sp0 = unpackHalf2x16(W_B[(r0 + 0u) * row_u32 + sc_off + sg]);
+        vec2 sp1 = unpackHalf2x16(W_B[(r0 + 1u) * row_u32 + sc_off + sg]);
+        accum32_2s_shfl(W_A[(r0 + 0u) * row_u4 + wi], W_B[(r0 + 0u) * row_u32 + wb_off + wi], hi ? sp0.y : sp0.x,
+                        W_A[(r0 + 1u) * row_u4 + wi], W_B[(r0 + 1u) * row_u32 + wb_off + wi], hi ? sp1.y : sp1.x,
+                        r0_val, r1_val, base_lane, t0_0, t0_1, t1_0, t1_1);
+        vec2 sp2 = unpackHalf2x16(W_B[(r0 + 2u) * row_u32 + sc_off + sg]);
+        vec2 sp3 = unpackHalf2x16(W_B[(r0 + 3u) * row_u32 + sc_off + sg]);
+        accum32_2s_shfl(W_A[(r0 + 2u) * row_u4 + wi], W_B[(r0 + 2u) * row_u32 + wb_off + wi], hi ? sp2.y : sp2.x,
+                        W_A[(r0 + 3u) * row_u4 + wi], W_B[(r0 + 3u) * row_u32 + wb_off + wi], hi ? sp3.y : sp3.x,
+                        r0_val, r1_val, base_lane, t2_0, t2_1, t3_0, t3_1);
+    }
+    t0_0 = xor_reduce8(t0_0); t1_0 = xor_reduce8(t1_0); t2_0 = xor_reduce8(t2_0); t3_0 = xor_reduce8(t3_0);
+    t0_1 = xor_reduce8(t0_1); t1_1 = xor_reduce8(t1_1); t2_1 = xor_reduce8(t2_1); t3_1 = xor_reduce8(t3_1);
+
+    if (valid && lane8 == 0u) {
+        float f_streams = float(pc.streams);
+        float m0 = 0.0;
+        m0 += cut(cut(tf_sigmoid(bf(to_bf16(t0_0)))) * bf(NORMED[c0]));
+        m0 += cut(cut(tf_sigmoid(bf(to_bf16(t1_0)))) * bf(NORMED[c1]));
+        m0 += cut(cut(tf_sigmoid(bf(to_bf16(t2_0)))) * bf(NORMED[c2]));
+        m0 += cut(cut(tf_sigmoid(bf(to_bf16(t3_0)))) * bf(NORMED[c3]));
+        MIXED[j] = to_bf16(m0 / f_streams);
+
+        float m1 = 0.0;
+        m1 += cut(cut(tf_sigmoid(bf(to_bf16(t0_1)))) * bf(NORMED[W_norm + c0]));
+        m1 += cut(cut(tf_sigmoid(bf(to_bf16(t1_1)))) * bf(NORMED[W_norm + c1]));
+        m1 += cut(cut(tf_sigmoid(bf(to_bf16(t2_1)))) * bf(NORMED[W_norm + c2]));
+        m1 += cut(cut(tf_sigmoid(bf(to_bf16(t3_1)))) * bf(NORMED[W_norm + c3]));
+        MIXED[pc.hidden + j] = to_bf16(m1 / f_streams);
+    }
+}

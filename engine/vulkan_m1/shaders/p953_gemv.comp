@@ -4,9 +4,11 @@
 
 // Batch-1 (M=1) Dense P953 (5-bit packed, g=256 fp16 scale) GEMV — low-VGPR streamed-X winner.
 // 2 half-waves x 32 lanes x 2 rows/half-wave = 4 rows/WG, 32 weights/lane (uvec4 W_A + uint W_B).
-// Streams 1 vec4 X at a time shared across c0 & c1 (4 X VGPRs vs 12) + integer +-17 decode.
+// P953_FAST != 0 uses coalesced [blk][k][chunk] X4 layout (B=2048).
 // Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group. Requires K % 256 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint P953_FAST = 0u;
 
 layout(set = 0, binding = 0) readonly buffer XBuf  { vec4 X4[]; };    // [K/4] rotated F32
 layout(set = 0, binding = 1) readonly buffer WABuf { uvec4 W_A[]; };  // aliased to W (16B/elem)
@@ -21,42 +23,46 @@ layout(push_constant) uniform PC {
     uint streams;
 } pc;
 
+uint xoff_2048(uint wi, uint kk) {
+    return (P953_FAST != 0u) ? p953_xoff_2048(wi, kk) : ((wi << 3u) + kk);
+}
+
 void accum32_2r_m1(uvec4 w0a, uint w0b, float d0,
                    uvec4 w1a, uint w1b, float d1,
-                   uint xi, inout float t0, inout float t1) {
+                   uint wi, inout float t0, inout float t1) {
     float a0 = 0.0, a1 = 0.0;
     vec4 x;
 
-    x = X4[xi + 0u];
+    x = X4[xoff_2048(wi, 0u)];
     a0 = p953_dot4_fma(p953_dec4(w0a.x, 0, 5, 10, 15), x, a0);
     a1 = p953_dot4_fma(p953_dec4(w1a.x, 0, 5, 10, 15), x, a1);
 
-    x = X4[xi + 1u];
+    x = X4[xoff_2048(wi, 1u)];
     a0 = p953_dot4_fma(p953_dec4_split(w0a.x, 20, 25, w0a.y, 0, 5), x, a0);
     a1 = p953_dot4_fma(p953_dec4_split(w1a.x, 20, 25, w1a.y, 0, 5), x, a1);
 
-    x = X4[xi + 2u];
+    x = X4[xoff_2048(wi, 2u)];
     a0 = p953_dot4_fma(p953_dec4(w0a.y, 10, 15, 20, 25), x, a0);
     a1 = p953_dot4_fma(p953_dec4(w1a.y, 10, 15, 20, 25), x, a1);
 
-    x = X4[xi + 3u];
+    x = X4[xoff_2048(wi, 3u)];
     a0 = p953_dot4_fma(p953_dec4(w0a.z, 0, 5, 10, 15), x, a0);
     a1 = p953_dot4_fma(p953_dec4(w1a.z, 0, 5, 10, 15), x, a1);
 
-    x = X4[xi + 4u];
+    x = X4[xoff_2048(wi, 4u)];
     a0 = p953_dot4_fma(p953_dec4_split(w0a.z, 20, 25, w0a.w, 0, 5), x, a0);
     a1 = p953_dot4_fma(p953_dec4_split(w1a.z, 20, 25, w1a.w, 0, 5), x, a1);
 
-    x = X4[xi + 5u];
+    x = X4[xoff_2048(wi, 5u)];
     a0 = p953_dot4_fma(p953_dec4(w0a.w, 10, 15, 20, 25), x, a0);
     a1 = p953_dot4_fma(p953_dec4(w1a.w, 10, 15, 20, 25), x, a1);
 
-    x = X4[xi + 6u];
+    x = X4[xoff_2048(wi, 6u)];
     a0 = p953_dot4_fma(p953_dec4(w0b, 0, 5, 10, 15), x, a0);
     a1 = p953_dot4_fma(p953_dec4(w1b, 0, 5, 10, 15), x, a1);
 
     uint h0 = p953_hi10(w0a, w0b), h1 = p953_hi10(w1a, w1b);
-    x = X4[xi + 7u];
+    x = X4[xoff_2048(wi, 7u)];
     a0 = p953_dot4_fma(p953_dec4_split(w0b, 20, 25, h0, 0, 5), x, a0);
     a1 = p953_dot4_fma(p953_dec4_split(w1b, 20, 25, h1, 0, 5), x, a1);
 
@@ -95,7 +101,7 @@ void main() {
         vec2 s1p = unpackHalf2x16(W_B[sc1 + sci]);
         accum32_2r_m1(W_A[wa0 + wi], W_B[wb0 + wi], lgrp_hi ? s0p.y : s0p.x,
                       W_A[wa1 + wi], W_B[wb1 + wi], lgrp_hi ? s1p.y : s1p.x,
-                      wi << 3u, t0, t1);
+                      wi, t0, t1);
     }
 
     uint tail = (pc.k & 1023u) >> 5u;
@@ -106,7 +112,7 @@ void main() {
         vec2 s1p = unpackHalf2x16(W_B[sc1 + sci]);
         accum32_2r_m1(W_A[wa0 + wi], W_B[wb0 + wi], lgrp_hi ? s0p.y : s0p.x,
                       W_A[wa1 + wi], W_B[wb1 + wi], lgrp_hi ? s1p.y : s1p.x,
-                      wi << 3u, t0, t1);
+                      wi, t0, t1);
     }
 
     t0 = xor_reduce32(t0);
