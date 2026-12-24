@@ -1,0 +1,110 @@
+#version 450
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_8bit_storage : require
+#include "common.glsl"
+
+// Pass 2 of decode-once scratch coop s8 Q4 dense body:
+// PURE VK_KHR_cooperative_matrix s8x8->s32 GEMM directly from plain StorageBuffers!
+// - coopMatLoad of BOTH mA (XQ[M, K] RowMajor) and mB (W_KN[K, N] RowMajor) straight from StorageBuffers!
+// - ZERO weight decode, ZERO shB scatter, ZERO inner barriers, ZERO OpUDiv, ZERO OpPhi of coopmat!
+// - 1 live mC (64x32 = 32 VGPRs) -> 100% immune to Adreno dual-mC bug and register spill.
+// - M-major L2-swizzled dispatch: ((pass_n_tok + 63) / 64, (N + 31) / 32, 1) with 64 threads/WG.
+// - Supports pass_tok_off / pass_n_tok so 512-token chunks on 2048x4096 can run as two 256-token passes
+//   sharing the SAME single Pass 1 decode buffer!
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XQBuf   { int8_t   XQ[]; };    // [pad64(n_tok), K] RowMajor
+layout(set = 0, binding = 1) readonly buffer XScBuf  { float    XSC[]; };   // [pad64(n_tok), K/64]
+layout(set = 0, binding = 2) readonly buffer XSmBuf  { float    XSUM[]; };  // [pad64(n_tok), K/64]
+layout(set = 0, binding = 3) readonly buffer WKnBuf  { int8_t   W_KN[]; };  // [K, N] RowMajor
+layout(set = 0, binding = 4) readonly buffer WScBuf  { float    W_SC[]; };  // [K/64, N] RowMajor
+layout(set = 0, binding = 5) readonly buffer WBiBuf  { float    W_BI8[]; }; // [K/64, N] RowMajor
+layout(set = 0, binding = 6) writeonly buffer YBuf   { uint16_t Y[]; };     // [n_tok, y_stride] BF16
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint y_stride;
+    uint n_tok;        // total valid tokens in chunk
+    uint pass_tok_off; // starting token within this pass (0 or 256)
+    uint pass_n_tok;   // number of tokens in this pass (<= 256 or n_tok)
+    uint _pad;
+} pc;
+
+shared float shWsc[32];
+shared float shWbi8[32];
+shared float shXsc[64];
+shared float shXsum[64];
+shared int   shC[64 * 32];
+shared float shAcc[64 * 32];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    // M-major L2-swizzled grid: all M tiles share the same narrow W_KN column strip in L2!
+    uint loc_tok0 = gl_WorkGroupID.x * 64u;
+    uint row0 = gl_WorkGroupID.y * 32u;
+    if (loc_tok0 >= pc.pass_n_tok || row0 >= pc.n) return;
+
+    uint tok0 = pc.pass_tok_off + loc_tok0;
+    if (tok0 >= pc.n_tok) return;
+
+    uint ng = pc.k >> 6u;
+    for (uint i = t; i < 2048u; i += 64u) shAcc[i] = 0.0;
+    barrier();
+
+    for (uint g = 0u; g < ng; ++g) {
+        uint k0 = g << 6u;
+
+        // 2 back-to-back unrolled MMAs (K=64): ZERO loop, ZERO shB, ZERO inner barriers, pure SSA!
+        coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator> mC =
+            coopmat<int, gl_ScopeSubgroup, 64, 32, gl_MatrixUseAccumulator>(0);
+        {
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 32, gl_MatrixUseB> mB0;
+            coopMatLoad(mB0, W_KN, k0 * pc.n + row0, pc.n, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<int8_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseA> mA0;
+            coopMatLoad(mA0, XQ, tok0 * pc.k + k0, pc.k, gl_CooperativeMatrixLayoutRowMajor);
+            mC = coopMatMulAdd(mA0, mB0, mC);
+        }
+        {
+            uint kk = k0 + 32u;
+            coopmat<int8_t, gl_ScopeSubgroup, 32, 32, gl_MatrixUseB> mB1;
+            coopMatLoad(mB1, W_KN, kk * pc.n + row0, pc.n, gl_CooperativeMatrixLayoutRowMajor);
+            coopmat<int8_t, gl_ScopeSubgroup, 64, 32, gl_MatrixUseA> mA1;
+            coopMatLoad(mA1, XQ, tok0 * pc.k + kk, pc.k, gl_CooperativeMatrixLayoutRowMajor);
+            mC = coopMatMulAdd(mA1, mB1, mC);
+        }
+
+        uint tidx = min(tok0 + t, pc.n_tok - 1u);
+        uint x_gi = tidx * ng + g;
+        bool valid_t = (tok0 + t < pc.n_tok);
+        shXsc[t] = valid_t ? XSC[x_gi] : 0.0;
+        shXsum[t] = valid_t ? XSUM[x_gi] : 0.0;
+        if (t < 32u) {
+            uint w_gi = g * pc.n + min(row0 + t, pc.n - 1u);
+            shWsc[t] = W_SC[w_gi];
+            shWbi8[t] = W_BI8[w_gi];
+        }
+
+        coopMatStore(mC, shC, 0, 32u, gl_CooperativeMatrixLayoutRowMajor);
+        barrier();
+        for (uint i = t; i < 2048u; i += 64u) {
+            uint m = i >> 5u;
+            uint rl = i & 31u;
+            shAcc[i] = fma(float(shC[i]), shWsc[rl] * shXsc[m], fma(shWbi8[rl], shXsum[m], shAcc[i]));
+        }
+        barrier();
+    }
+
+    uint tok_end = min(pc.n_tok, pc.pass_tok_off + pc.pass_n_tok);
+    for (uint i = t; i < 2048u; i += 64u) {
+        uint m = i >> 5u;
+        uint rl = i & 31u;
+        uint tm = tok0 + m;
+        if (tm < tok_end && row0 + rl < pc.n) {
+            Y[tm * pc.y_stride + pc.out_offset + row0 + rl] = to_bf16(shAcc[i]);
+        }
+    }
+}

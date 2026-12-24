@@ -1,0 +1,169 @@
+#version 450
+#include "common.glsl"
+
+// Batched dual LoRA A-projection sharing input X (e.g. shared_expert gate_proj + up_proj) in 1 dispatch!
+// gl_WorkGroupID.z == 0 computes projection 0 (a_off0 -> h_off0, rank0);
+// gl_WorkGroupID.z == 1 computes projection 1 (a_off1 -> h_off1, rank1).
+// Bit-for-bit identical (0-bit diff) to running two separate lora_a dispatches, with 1 dispatch and 2x WG occupancy.
+// Dispatch: (max(rank0, rank1), (n_tok + 3) / 4, 2) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint LORA_BF16 = 0u;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec2 X4[]; }; // packed 4x bf16 (64-bit)
+layout(set = 0, binding = 1) readonly buffer ABuf { uvec4 A4[]; }; // packed 4x f32 or 8x bf16 (128-bit)
+layout(set = 0, binding = 2) writeonly buffer HBuf { float H[]; };
+
+layout(push_constant) uniform PC {
+    uint k;         // input dimension (multiple of 4; e.g. D=2048)
+    uint rank0;     // rank of projection 0 (0 if absent)
+    uint rank1;     // rank of projection 1 (0 if absent)
+    uint a_off0;    // element offset of A0 (0xFFFFFFFFu if absent; multiple of 8)
+    uint a_off1;    // element offset of A1 (0xFFFFFFFFu if absent; multiple of 8)
+    uint h_off0;    // float offset of H0
+    uint h_off1;    // float offset of H1
+    uint x_stride;  // element stride between tokens in X[] (multiple of 4)
+    uint n_tok;     // number of tokens
+    uint tok_off;   // starting token index in X[]
+    float scale;    // effective_scale
+} pc;
+
+shared float sh[128]; // 4 tokens * 32 upper-half lanes
+
+vec4 load_a4(uint elem_idx) {
+    if (LORA_BF16 != 0u) {
+        uvec4 pk = A4[elem_idx >> 3u];
+        uvec2 h2 = ((elem_idx & 4u) == 0u) ? pk.xy : pk.zw;
+        return vec4(
+            uintBitsToFloat((h2.x & 0xffffu) << 16u),
+            uintBitsToFloat(h2.x & 0xffff0000u),
+            uintBitsToFloat((h2.y & 0xffffu) << 16u),
+            uintBitsToFloat(h2.y & 0xffff0000u)
+        );
+    }
+    return uintBitsToFloat(A4[elem_idx >> 2u]);
+}
+
+void main() {
+    uint which = gl_WorkGroupID.z;
+    uint rank = (which == 0u) ? pc.rank0 : pc.rank1;
+    uint a_off = (which == 0u) ? pc.a_off0 : pc.a_off1;
+    uint h_off = (which == 0u) ? pc.h_off0 : pc.h_off1;
+
+    uint r = gl_WorkGroupID.x;
+    uint loc0 = gl_WorkGroupID.y * 4u;
+    uint tid = gl_LocalInvocationID.x; // 0..63
+    if (a_off == 0xffffffffu || r >= rank || loc0 >= pc.n_tok) return;
+
+    uint cnt = min(4u, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
+    uint a_row = a_off + r * pc.k;
+
+    float s0 = 0.0;
+    float s1 = 0.0;
+    float s2 = 0.0;
+    float s3 = 0.0;
+
+    uint xs4 = pc.x_stride >> 2u;
+    uint xb0 = (tok0 + 0u) * xs4;
+    uint xb1 = (tok0 + 1u) * xs4;
+    uint xb2 = (tok0 + 2u) * xs4;
+    uint xb3 = (tok0 + 3u) * xs4;
+
+    uint k4 = pc.k >> 2u;
+    if (cnt == 4u) {
+        for (uint i4 = tid; i4 < k4; i4 += 64u) {
+            vec4 w = load_a4(a_row + (i4 << 2u));
+
+            uvec2 x0 = X4[xb0 + i4];
+            s0 = fma(w.w, uintBitsToFloat(x0.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x0.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x0.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x0.x & 0xffffu) << 16u), s0))));
+
+            uvec2 x1 = X4[xb1 + i4];
+            s1 = fma(w.w, uintBitsToFloat(x1.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x1.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x1.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x1.x & 0xffffu) << 16u), s1))));
+
+            uvec2 x2 = X4[xb2 + i4];
+            s2 = fma(w.w, uintBitsToFloat(x2.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x2.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x2.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x2.x & 0xffffu) << 16u), s2))));
+
+            uvec2 x3 = X4[xb3 + i4];
+            s3 = fma(w.w, uintBitsToFloat(x3.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x3.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x3.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x3.x & 0xffffu) << 16u), s3))));
+        }
+    } else if (cnt == 2u) {
+        for (uint i4 = tid; i4 < k4; i4 += 64u) {
+            vec4 w = load_a4(a_row + (i4 << 2u));
+
+            uvec2 x0 = X4[xb0 + i4];
+            s0 = fma(w.w, uintBitsToFloat(x0.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x0.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x0.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x0.x & 0xffffu) << 16u), s0))));
+
+            uvec2 x1 = X4[xb1 + i4];
+            s1 = fma(w.w, uintBitsToFloat(x1.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x1.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x1.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x1.x & 0xffffu) << 16u), s1))));
+        }
+    } else {
+        for (uint i4 = tid; i4 < k4; i4 += 64u) {
+            vec4 w = load_a4(a_row + (i4 << 2u));
+
+            uvec2 x0 = X4[xb0 + i4];
+            s0 = fma(w.w, uintBitsToFloat(x0.y & 0xffff0000u),
+                 fma(w.z, uintBitsToFloat((x0.y & 0xffffu) << 16u),
+                 fma(w.y, uintBitsToFloat(x0.x & 0xffff0000u),
+                 fma(w.x, uintBitsToFloat((x0.x & 0xffffu) << 16u), s0))));
+
+            if (cnt >= 3u) {
+                uvec2 x1 = X4[xb1 + i4];
+                s1 = fma(w.w, uintBitsToFloat(x1.y & 0xffff0000u),
+                     fma(w.z, uintBitsToFloat((x1.y & 0xffffu) << 16u),
+                     fma(w.y, uintBitsToFloat(x1.x & 0xffff0000u),
+                     fma(w.x, uintBitsToFloat((x1.x & 0xffffu) << 16u), s1))));
+
+                uvec2 x2 = X4[xb2 + i4];
+                s2 = fma(w.w, uintBitsToFloat(x2.y & 0xffff0000u),
+                     fma(w.z, uintBitsToFloat((x2.y & 0xffffu) << 16u),
+                     fma(w.y, uintBitsToFloat(x2.x & 0xffff0000u),
+                     fma(w.x, uintBitsToFloat((x2.x & 0xffffu) << 16u), s2))));
+            }
+        }
+    }
+
+    if (tid >= 32u) {
+        sh[0u * 32u + (tid - 32u)] = s0;
+        if (cnt > 1u) sh[1u * 32u + (tid - 32u)] = s1;
+        if (cnt > 2u) sh[2u * 32u + (tid - 32u)] = s2;
+        if (cnt > 3u) sh[3u * 32u + (tid - 32u)] = s3;
+    }
+    barrier();
+
+    if (tid < 32u) {
+        s0 += sh[0u * 32u + tid];
+        if (cnt > 1u) s1 += sh[1u * 32u + tid];
+        if (cnt > 2u) s2 += sh[2u * 32u + tid];
+        if (cnt > 3u) s3 += sh[3u * 32u + tid];
+    }
+    s0 = xor_reduce32(s0);
+    if (cnt > 1u) s1 = xor_reduce32(s1);
+    if (cnt > 2u) s2 = xor_reduce32(s2);
+    if (cnt > 3u) s3 = xor_reduce32(s3);
+
+    if (tid == 0u) {
+        H[h_off + (loc0 + 0u) * rank + r] = s0 * pc.scale;
+        if (cnt > 1u) H[h_off + (loc0 + 1u) * rank + r] = s1 * pc.scale;
+        if (cnt > 2u) H[h_off + (loc0 + 2u) * rank + r] = s2 * pc.scale;
+        if (cnt > 3u) H[h_off + (loc0 + 3u) * rank + r] = s3 * pc.scale;
+    }
+}

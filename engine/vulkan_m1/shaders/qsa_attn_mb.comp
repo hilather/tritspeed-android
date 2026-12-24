@@ -3,7 +3,7 @@
 #include "common.glsl"
 
 // Batched QSA causal attention (up to 4 query tokens per workgroup, 4x KV reuse) + sigmoid output gate.
-// 100% bit-exact binary-tree reduction order with qsa_attn.comp.
+// 100% bit-exact binary-tree reduction order + NoContraction (precise) with qsa_attn.comp and qsa_attn_chunk_mb.
 // 64 threads/group (1 full Adreno 840 wave), each lane holds 4 head dims (d, d+64, d+128, d+192):
 //   - On 64-lane Adreno: ZERO shared memory and ZERO barriers in the entire KV loop!
 // Dispatch: (NQ, (n_tok + 3) / 4, 1) with 64 threads/group. Requires hd == 256.
@@ -28,7 +28,8 @@ layout(push_constant) uniform PC {
 
 shared vec4 sh_half[64];
 
-vec4 reduce64_v4(vec4 v, uint t, bool sg64) {
+vec4 reduce64_v4(vec4 v_in, uint t, bool sg64) {
+    precise vec4 v = v_in;
     if (sg64) {
         v += subgroupShuffleXor(v, 32u);
     } else {
@@ -45,7 +46,8 @@ vec4 reduce64_v4(vec4 v, uint t, bool sg64) {
     return v;
 }
 
-vec2 reduce64_v2(vec2 v, uint t, bool sg64) {
+vec2 reduce64_v2(vec2 v_in, uint t, bool sg64) {
+    precise vec2 v = v_in;
     if (sg64) {
         v += subgroupShuffleXor(v, 32u);
     } else {
@@ -61,6 +63,23 @@ vec2 reduce64_v2(vec2 v, uint t, bool sg64) {
     v += subgroupShuffleXor(v, 1u);
     return v;
 }
+
+#define QSA_MB_ONLINE_STEP(DOT_VAL, M_VAR, L_VAR, ACC_VAR)                          \
+    {                                                                               \
+        precise float sc = (DOT_VAL) * pc.scale;                                    \
+        precise float al, pr;                                                       \
+        if (sc > (M_VAR)) {                                                         \
+            al = exp((M_VAR) - sc);                                                 \
+            pr = 1.0;                                                               \
+            (M_VAR) = sc;                                                           \
+        } else {                                                                    \
+            al = 1.0;                                                               \
+            pr = exp(sc - (M_VAR));                                                 \
+        }                                                                           \
+        precise vec4 pv = pr * vv;                                                  \
+        (ACC_VAR) = fma((ACC_VAR), vec4(al), pv);                                   \
+        (L_VAR) = fma((L_VAR), al, pr);                                             \
+    }
 
 void main() {
     uint t = gl_LocalInvocationID.x; // 0..63
@@ -89,10 +108,10 @@ void main() {
         vec2 q2 = vec2(bf(Q[qb0 + d2]), bf(Q[qb1 + d2]));
         vec2 q3 = vec2(bf(Q[qb0 + d3]), bf(Q[qb1 + d3]));
 
-        float m0 = -3.402823466e38, l0 = 0.0;
-        float m1 = -3.402823466e38, l1 = 0.0;
-        vec4 acc0 = vec4(0.0);
-        vec4 acc1 = vec4(0.0);
+        float m0 = -3.402823466e38; precise float l0 = 0.0;
+        float m1 = -3.402823466e38; precise float l1 = 0.0;
+        precise vec4 acc0 = vec4(0.0);
+        precise vec4 acc1 = vec4(0.0);
         uint p0_lim = pc.pos0 + t0;
         uint ntok_max = p0_lim + 2u;
 
@@ -102,29 +121,19 @@ void main() {
             float k1 = bf(KC[kv_base + d1]);
             float k2 = bf(KC[kv_base + d2]);
             float k3 = bf(KC[kv_base + d3]);
-            vec2 v = (q0 * k0 + q2 * k2) + (q1 * k1 + q3 * k3);
-            vec2 dots = reduce64_v2(v, t, sg64);
+            precise vec2 pk0 = q0 * k0;
+            precise vec2 pk2 = q2 * k2;
+            precise vec2 pk1 = q1 * k1;
+            precise vec2 pk3 = q3 * k3;
+            precise vec2 s02 = pk0 + pk2;
+            precise vec2 s13 = pk1 + pk3;
+            precise vec2 v = s02 + s13;
+            precise vec2 dots = reduce64_v2(v, t, sg64);
 
             vec4 vv = vec4(bf(VC[kv_base + d0]), bf(VC[kv_base + d1]),
                            bf(VC[kv_base + d2]), bf(VC[kv_base + d3]));
-            if (pos <= p0_lim) {
-                float sc = dots.x * pc.scale;
-                float mn = max(m0, sc);
-                float al = exp(m0 - mn);
-                float p = exp(sc - mn);
-                acc0 = fma(acc0, vec4(al), p * vv);
-                l0 = fma(l0, al, p);
-                m0 = mn;
-            }
-            {
-                float sc = dots.y * pc.scale;
-                float mn = max(m1, sc);
-                float al = exp(m1 - mn);
-                float p = exp(sc - mn);
-                acc1 = fma(acc1, vec4(al), p * vv);
-                l1 = fma(l1, al, p);
-                m1 = mn;
-            }
+            if (pos <= p0_lim) { QSA_MB_ONLINE_STEP(dots.x, m0, l0, acc0) }
+            { QSA_MB_ONLINE_STEP(dots.y, m1, l1, acc1) }
         }
 
         uint g_base0 = g0 * pc.qsa_pw + head * 2u * pc.hd + pc.hd;
@@ -159,10 +168,10 @@ void main() {
     vec4 q2 = vec4(bf(Q[qb0 + d2]), (cnt > 1u) ? bf(Q[qb1 + d2]) : 0.0, (cnt > 2u) ? bf(Q[qb2 + d2]) : 0.0, (cnt > 3u) ? bf(Q[qb3 + d2]) : 0.0);
     vec4 q3 = vec4(bf(Q[qb0 + d3]), (cnt > 1u) ? bf(Q[qb1 + d3]) : 0.0, (cnt > 2u) ? bf(Q[qb2 + d3]) : 0.0, (cnt > 3u) ? bf(Q[qb3 + d3]) : 0.0);
 
-    float m0 = -3.402823466e38, l0 = 0.0; vec4 acc0 = vec4(0.0);
-    float m1 = -3.402823466e38, l1 = 0.0; vec4 acc1 = vec4(0.0);
-    float m2 = -3.402823466e38, l2 = 0.0; vec4 acc2 = vec4(0.0);
-    float m3 = -3.402823466e38, l3 = 0.0; vec4 acc3 = vec4(0.0);
+    float m0 = -3.402823466e38; precise float l0 = 0.0; precise vec4 acc0 = vec4(0.0);
+    float m1 = -3.402823466e38; precise float l1 = 0.0; precise vec4 acc1 = vec4(0.0);
+    float m2 = -3.402823466e38; precise float l2 = 0.0; precise vec4 acc2 = vec4(0.0);
+    float m3 = -3.402823466e38; precise float l3 = 0.0; precise vec4 acc3 = vec4(0.0);
 
     uint p0_lim = pc.pos0 + t0;
     uint p1_lim = pc.pos0 + t1;
@@ -170,52 +179,73 @@ void main() {
     uint p3_lim = pc.pos0 + t3;
     uint ntok_max = pc.pos0 + t0 + cnt;
 
-    for (uint pos = 0u; pos < ntok_max; ++pos) {
-        uint kv_base = (pos * pc.nkv + kvh) * pc.hd;
-        float k0 = bf(KC[kv_base + d0]);
-        float k1 = bf(KC[kv_base + d1]);
-        float k2 = bf(KC[kv_base + d2]);
-        float k3 = bf(KC[kv_base + d3]);
-        vec4 v = (q0 * k0 + q2 * k2) + (q1 * k1 + q3 * k3);
-        vec4 dots = reduce64_v4(v, t, sg64);
+    if (cnt == 4u) {
+        // Branchless interior loop: all 4 tokens are strictly causal for pos <= p0_lim.
+        for (uint pos = 0u; pos <= p0_lim; ++pos) {
+            uint kv_base = (pos * pc.nkv + kvh) * pc.hd;
+            float k0 = bf(KC[kv_base + d0]);
+            float k1 = bf(KC[kv_base + d1]);
+            float k2 = bf(KC[kv_base + d2]);
+            float k3 = bf(KC[kv_base + d3]);
+            precise vec4 pk0 = q0 * k0;
+            precise vec4 pk2 = q2 * k2;
+            precise vec4 pk1 = q1 * k1;
+            precise vec4 pk3 = q3 * k3;
+            precise vec4 s02 = pk0 + pk2;
+            precise vec4 s13 = pk1 + pk3;
+            precise vec4 v = s02 + s13;
+            precise vec4 dots = reduce64_v4(v, t, sg64);
 
-        vec4 vv = vec4(bf(VC[kv_base + d0]), bf(VC[kv_base + d1]),
-                       bf(VC[kv_base + d2]), bf(VC[kv_base + d3]));
-        if (pos <= p0_lim) {
-            float sc = dots.x * pc.scale;
-            float mn = max(m0, sc);
-            float al = exp(m0 - mn);
-            float p = exp(sc - mn);
-            acc0 = fma(acc0, vec4(al), p * vv);
-            l0 = fma(l0, al, p);
-            m0 = mn;
+            vec4 vv = vec4(bf(VC[kv_base + d0]), bf(VC[kv_base + d1]),
+                           bf(VC[kv_base + d2]), bf(VC[kv_base + d3]));
+            QSA_MB_ONLINE_STEP(dots.x, m0, l0, acc0)
+            QSA_MB_ONLINE_STEP(dots.y, m1, l1, acc1)
+            QSA_MB_ONLINE_STEP(dots.z, m2, l2, acc2)
+            QSA_MB_ONLINE_STEP(dots.w, m3, l3, acc3)
         }
-        if (cnt > 1u && pos <= p1_lim) {
-            float sc = dots.y * pc.scale;
-            float mn = max(m1, sc);
-            float al = exp(m1 - mn);
-            float p = exp(sc - mn);
-            acc1 = fma(acc1, vec4(al), p * vv);
-            l1 = fma(l1, al, p);
-            m1 = mn;
+        // Final 3 causal triangle positions (p0_lim + 1 .. p0_lim + 3).
+        for (uint pos = p0_lim + 1u; pos < ntok_max; ++pos) {
+            uint kv_base = (pos * pc.nkv + kvh) * pc.hd;
+            float k0 = bf(KC[kv_base + d0]);
+            float k1 = bf(KC[kv_base + d1]);
+            float k2 = bf(KC[kv_base + d2]);
+            float k3 = bf(KC[kv_base + d3]);
+            precise vec4 pk0 = q0 * k0;
+            precise vec4 pk2 = q2 * k2;
+            precise vec4 pk1 = q1 * k1;
+            precise vec4 pk3 = q3 * k3;
+            precise vec4 s02 = pk0 + pk2;
+            precise vec4 s13 = pk1 + pk3;
+            precise vec4 v = s02 + s13;
+            precise vec4 dots = reduce64_v4(v, t, sg64);
+
+            vec4 vv = vec4(bf(VC[kv_base + d0]), bf(VC[kv_base + d1]),
+                           bf(VC[kv_base + d2]), bf(VC[kv_base + d3]));
+            if (pos <= p1_lim) { QSA_MB_ONLINE_STEP(dots.y, m1, l1, acc1) }
+            if (pos <= p2_lim) { QSA_MB_ONLINE_STEP(dots.z, m2, l2, acc2) }
+            { QSA_MB_ONLINE_STEP(dots.w, m3, l3, acc3) }
         }
-        if (cnt > 2u && pos <= p2_lim) {
-            float sc = dots.z * pc.scale;
-            float mn = max(m2, sc);
-            float al = exp(m2 - mn);
-            float p = exp(sc - mn);
-            acc2 = fma(acc2, vec4(al), p * vv);
-            l2 = fma(l2, al, p);
-            m2 = mn;
-        }
-        if (cnt > 3u && pos <= p3_lim) {
-            float sc = dots.w * pc.scale;
-            float mn = max(m3, sc);
-            float al = exp(m3 - mn);
-            float p = exp(sc - mn);
-            acc3 = fma(acc3, vec4(al), p * vv);
-            l3 = fma(l3, al, p);
-            m3 = mn;
+    } else {
+        for (uint pos = 0u; pos < ntok_max; ++pos) {
+            uint kv_base = (pos * pc.nkv + kvh) * pc.hd;
+            float k0 = bf(KC[kv_base + d0]);
+            float k1 = bf(KC[kv_base + d1]);
+            float k2 = bf(KC[kv_base + d2]);
+            float k3 = bf(KC[kv_base + d3]);
+            precise vec4 pk0 = q0 * k0;
+            precise vec4 pk2 = q2 * k2;
+            precise vec4 pk1 = q1 * k1;
+            precise vec4 pk3 = q3 * k3;
+            precise vec4 s02 = pk0 + pk2;
+            precise vec4 s13 = pk1 + pk3;
+            precise vec4 v = s02 + s13;
+            precise vec4 dots = reduce64_v4(v, t, sg64);
+
+            vec4 vv = vec4(bf(VC[kv_base + d0]), bf(VC[kv_base + d1]),
+                           bf(VC[kv_base + d2]), bf(VC[kv_base + d3]));
+            if (pos <= p0_lim) { QSA_MB_ONLINE_STEP(dots.x, m0, l0, acc0) }
+            if (cnt > 1u && pos <= p1_lim) { QSA_MB_ONLINE_STEP(dots.y, m1, l1, acc1) }
+            if (cnt > 2u && pos <= p2_lim) { QSA_MB_ONLINE_STEP(dots.z, m2, l2, acc2) }
         }
     }
 

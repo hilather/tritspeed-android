@@ -1,0 +1,57 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+// Pass 2 of CoopMat f16 chunk attention: pack ONE KV head (kvh) from BF16 [pos, nkv, 256] into
+// coopMat-ready RowMajor FP16 scratch buffers (stride = 32, zero bank/stride skips, L2-warm for attn):
+//   - K_T[blk32, d, j]:       [n_blk32, 256, 32] FP16 RowMajor (transposed per 32-pos block for Q@K^T)
+//   - V_P[blk32, dtile, j, dl]: [n_blk32, 8, 32, 32] FP16 RowMajor (32-dim tiled for P@V)
+// Zero-pads positions >= ntok_all (up to n_blk32 * 32, a multiple of 128).
+// Dispatch: (n_blk32, 8, 1) with 256 threads/WG (each WG packs one 32-pos x 32-dim tile).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer KcBuf { uint16_t KC[]; };     // [max_ctx * nkv * 256] BF16
+layout(set = 0, binding = 1) readonly buffer VcBuf { uint16_t VC[]; };     // [max_ctx * nkv * 256] BF16
+layout(set = 0, binding = 2) writeonly buffer KtBuf { float16_t K_T[]; };  // [n_blk32 * 256 * 32] FP16
+layout(set = 0, binding = 3) writeonly buffer VpBuf { float16_t V_P[]; };  // [n_blk32 * 8 * 32 * 32] FP16
+
+layout(push_constant) uniform PC {
+    uint nkv;      // 2
+    uint kvh;      // 0..nkv-1
+    uint ntok_all; // pos0 + n_tok (valid KV positions)
+    float k_scale; // sqrt(1 / sqrt(256)) = 0.25 (exact exponent shift, balances dynamic range with Q)
+} pc;
+
+shared float16_t shK[32][33]; // +1 col padding for bank-conflict-free 32x32 transpose
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint r0 = tid >> 5u;               // 0..7
+    uint c = tid & 31u;                // 0..31
+    uint blk32 = gl_WorkGroupID.x;
+    uint dtile = gl_WorkGroupID.y;     // 0..7
+    uint pos_base = blk32 * 32u;
+    uint d_base = dtile * 32u;
+    uint vp_base = (blk32 * 8u + dtile) * 1024u;
+
+    for (uint s = 0u; s < 4u; ++s) {
+        uint j = s * 8u + r0;
+        uint pos = pos_base + j;
+        if (pos < pc.ntok_all) {
+            uint kv_idx = (pos * pc.nkv + pc.kvh) * 256u + d_base + c;
+            shK[j][c] = float16_t(bf(KC[kv_idx]) * pc.k_scale);
+            V_P[vp_base + j * 32u + c] = float16_t(bf(VC[kv_idx]));
+        } else {
+            shK[j][c] = float16_t(0.0);
+            V_P[vp_base + j * 32u + c] = float16_t(0.0);
+        }
+    }
+    barrier();
+
+    uint kt_base = (blk32 * 256u + d_base) * 32u;
+    for (uint s = 0u; s < 4u; ++s) {
+        uint dl = s * 8u + r0;
+        K_T[kt_base + dl * 32u + c] = shK[c][dl];
+    }
+}

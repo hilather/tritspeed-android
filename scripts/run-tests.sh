@@ -243,18 +243,69 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     for tf in \
         engine/vulkan_m1/dry.zig \
         engine/vulkan_m1/heretic_edit.zig \
+        engine/vulkan_m1/lora_adapter.zig \
         engine/vulkan_m1/perf_runtime.zig \
         engine/vulkan_m1/ple_decode.zig \
         engine/vulkan_m1/think_template.zig \
         engine/vulkan_m1/ts_gears.zig \
+        engine/vulkan_m1/router_override.zig \
         engine/vulkan_m1/ts_pack.zig \
+        engine/vulkan_m1/ts_sidecar.zig \
+        engine/vulkan_m1/vk_batch_selftest.zig \
         engine/zig/src/families/flashnext/ngram_geometry.zig; do
         echo "zig test $tf"
         "$ZIG" test -lc "$tf"
     done
+    if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy" >/dev/null 2>&1; then
+        echo "cross-language sidecar pack test (build_sinkguard_pack.py -> ts_sidecar.zig)"
+        sc_dir="$out/ts_sidecar_selftest"
+        rm -rf "$sc_dir"
+        python3 scripts/build_sinkguard_pack.py --self-test "$sc_dir"
+        TS_SIDECAR_TEST_DIR="$sc_dir" "$ZIG" test -lc engine/vulkan_m1/ts_sidecar.zig
+        rm -rf "$sc_dir"
+    fi
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
     "$out/vk_pipe_cache_test"
+    if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_idot_v2_mb.spv ] && [ -f /usr/lib/libvulkan.so -o -f /usr/lib/x86_64-linux-gnu/libvulkan.so.1 -o -f /usr/lib/libvulkan.so.1 ]; then
+        vk_inc=""
+        if [ ! -f /usr/include/vulkan/vulkan.h ]; then
+            for cand in "${VULKAN_INCLUDE_DIR:-}" "$HOME/.local/opt/android-sdk/ndk/27.2.12479018/toolchains/llvm/prebuilt/linux-x86_64/sysroot/usr/include"; do
+                if [ -n "$cand" ] && [ -f "$cand/vulkan/vulkan.h" ]; then
+                    mkdir -p "$out/vk_inc"
+                    ln -sfn "$cand/vulkan" "$out/vk_inc/vulkan"
+                    if [ -d "$cand/vk_video" ]; then ln -sfn "$cand/vk_video" "$out/vk_inc/vk_video"; fi
+                    vk_inc="-I$out/vk_inc"
+                    break
+                fi
+            done
+        fi
+        vk_env=""
+        if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
+            vk_env="VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json"
+        fi
+        echo "c test tests/ts_prefill_idot_mb_test.c"
+        "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc tests/ts_prefill_idot_mb_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_prefill_idot_mb_test"
+        env $vk_env "$out/ts_prefill_idot_mb_test"
+        if [ -f engine/vulkan_m1/shaders/spv/qsa_attn_coop_f16.spv ]; then
+            echo "c test tests/qsa_attn_coop_test.c"
+            "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc tests/qsa_attn_coop_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/qsa_attn_coop_test"
+            env $vk_env "$out/qsa_attn_coop_test"
+            echo "c test tests/vk_lazy_pipe_cache_test.c"
+            "$ZIG" cc -O2 -Wall -Wextra -Werror -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc tests/vk_lazy_pipe_cache_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/vk_lazy_pipe_cache_test"
+            env $vk_env "$out/vk_lazy_pipe_cache_test"
+        fi
+        if [ -f engine/vulkan_m1/shaders/spv/q4_gemv_sn_mb.spv ] && [ -f tests/batch_bitexact_test.c ]; then
+            echo "c test tests/batch_bitexact_test.c"
+            "$ZIG" cc -O2 -DSLAB_BYTES='(128ull*1024ull*1024ull)' $vk_inc tests/batch_bitexact_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/batch_bitexact_test"
+            env $vk_env "$out/batch_bitexact_test"
+        fi
+        if [ -f engine/vulkan_m1/shaders/spv/lora_a.spv ] && [ -f tests/lora_host_test.c ]; then
+            echo "c test tests/lora_host_test.c"
+            "$ZIG" cc -O2 -Wall -Wextra -Werror -DSLAB_BYTES='(128ull*1024ull*1024ull)' $vk_inc tests/lora_host_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/lora_host_test"
+            env $vk_env "$out/lora_host_test"
+        fi
+    fi
 else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2
     exit 1
