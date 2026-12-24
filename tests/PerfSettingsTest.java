@@ -22,7 +22,23 @@ public final class PerfSettingsTest {
         testLiveHeatAndReplyFooterPersistence();
         testCacheAndPinMath();
         testTwoBitIgnoredForTernaryPacks();
+        testMemoryCardReadout();
         System.out.println("PerfSettingsTest ok");
+    }
+
+    private static void testMemoryCardReadout() {
+        long wantMb = EngineSetup.memWantMb(4096, 0); // 6958 MB -> 6.8 GB
+        // 6920 MB also formats as 6.8 GB: must report enough memory, never "6.8 GB free ... Needs 6.8 GB free"
+        check(EngineSetup.hasEnoughMemForFullSpeed(6920, wantMb), "6.8 GB rounded must satisfy 6.8 GB need");
+        String metCard = EngineSetup.formatMemoryCard(6920, 11059, 4096, 0);
+        check(metCard.contains("Enough memory for full speed") && !metCard.contains("close other apps"),
+                "met card should say enough memory: " + metCard);
+
+        // Clearly below need (6.0 GB < 6.8 GB): must show close-apps advice with distinct numbers
+        check(!EngineSetup.hasEnoughMemForFullSpeed(6144, wantMb), "6.0 GB must be below 6.8 GB need");
+        String lowCard = EngineSetup.formatMemoryCard(6144, 11059, 4096, 0);
+        check(lowCard.contains("6.0 GB free") && lowCard.contains("6.8 GB free") && lowCard.contains("close other apps"),
+                "low card should show clear deficit advice: " + lowCard);
     }
 
     private static void testTwoBitIgnoredForTernaryPacks() throws Exception {

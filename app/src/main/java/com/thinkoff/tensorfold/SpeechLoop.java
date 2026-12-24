@@ -35,6 +35,11 @@ import java.util.function.Consumer;
  */
 final class SpeechLoop {
     static final int MICROPHONE_REQUEST = 41;
+    static final String PHASE_LISTENING = "LISTENING";
+    static final String PHASE_RECOGNIZING = "RECOGNIZING";
+    static final String PHASE_THINKING = "THINKING";
+    static final String PHASE_SPEAKING = "SPEAKING";
+    static final String PHASE_MUTED = "MUTED";
 
     static final class VoiceOption {
         final String name;
@@ -56,6 +61,12 @@ final class SpeechLoop {
         void voiceActive(boolean active);
         /** Notifies UI which answer bubble (by ID, or null if none) is currently being read aloud. */
         void speakingMessageChanged(String messageId);
+        /** Live partial transcript during hands-free listening (for the OLED voice overlay). */
+        default void partialTranscript(String text) {}
+        /** Live microphone RMS dB during hands-free listening (drives the waveform orb). */
+        default void voiceRms(float rms) {}
+        /** Live phase transition (LISTENING / RECOGNIZING / THINKING / SPEAKING / MUTED). */
+        default void voicePhase(String phase) {}
     }
 
     private enum PendingMicAction { NONE, HANDS_FREE, DICTATE }
@@ -78,6 +89,8 @@ final class SpeechLoop {
     private boolean ttsInitializing;
     private boolean ttsNotifyOnFailure;
     private boolean destroyed;
+    private boolean muted;
+    private String lastPartial = "";
     private PendingMicAction pendingMicAction = PendingMicAction.NONE;
 
     private int silenceMillis = 1500;
@@ -103,7 +116,58 @@ final class SpeechLoop {
     /** True if the user left hands-free switched on (survives backgrounding/Settings/rotation). */
     boolean handsFreeDesired() { return handsFreeDesired; }
     boolean dictating() { return dictating; }
+    boolean muted() { return muted; }
+    float speechRate() { return speechRate; }
     String speakingMessageId() { return speakingMessageId; }
+
+    /** Mutes or unmutes hands-free listening while keeping the OLED voice overlay open. */
+    void setMuted(boolean m) {
+        if (muted == m) return;
+        muted = m;
+        if (muted) {
+            main.removeCallbacks(listenTask);
+            disposeRecognizer();
+            host.voicePhase(PHASE_MUTED);
+            host.voiceStatus("Voice muted");
+        } else if (handsFreeActive && foreground && !generating && pending == 0 && !destroyed) {
+            lastSpeechActivityMs = SystemClock.elapsedRealtime();
+            host.voicePhase(PHASE_LISTENING);
+            listenLater();
+        }
+    }
+
+    /** Primary center-deck action: unmute, interrupt TTS, or commit current spoken utterance immediately. */
+    void tapCenterAction() {
+        if (!handsFreeActive) return;
+        if (muted) {
+            setMuted(false);
+            return;
+        }
+        if (pending > 0) {
+            speechEpoch++;
+            pending = 0;
+            if (tts != null) {
+                try { tts.stop(); } catch (Exception ignored) {}
+            }
+            if (!generating) {
+                lastSpeechActivityMs = SystemClock.elapsedRealtime();
+                host.voicePhase(PHASE_LISTENING);
+                listenLater();
+            }
+            return;
+        }
+        if (recognizer != null) {
+            try { recognizer.stopListening(); } catch (Exception ignored) {}
+            if (!lastPartial.isEmpty()) {
+                String commit = lastPartial;
+                lastPartial = "";
+                disposeRecognizer();
+                lastSpeechActivityMs = SystemClock.elapsedRealtime();
+                host.voicePhase(PHASE_THINKING);
+                host.transcript(commit);
+            }
+        }
+    }
 
     void silenceMillis(int value) { silenceMillis = Math.max(500, Math.min(5000, value)); }
 
@@ -298,8 +362,11 @@ final class SpeechLoop {
         stopSpeakerPlayback();
         handsFreeDesired = true;
         handsFreeActive = true;
+        muted = false;
+        lastPartial = "";
         lastSpeechActivityMs = SystemClock.elapsedRealtime();
         host.voiceActive(true);
+        host.voicePhase(PHASE_LISTENING);
         if (activity.checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
             pendingMicAction = PendingMicAction.HANDS_FREE;
             activity.requestPermissions(new String[]{Manifest.permission.RECORD_AUDIO}, MICROPHONE_REQUEST);
@@ -616,7 +683,7 @@ final class SpeechLoop {
 
     private void listenLater() {
         main.removeCallbacks(listenTask);
-        if (handsFreeActive && foreground && ttsReady && !generating && pending == 0) {
+        if (handsFreeActive && foreground && ttsReady && !generating && pending == 0 && !muted) {
             armIdleTimer();
             main.postDelayed(listenTask, 650);
         }
@@ -624,32 +691,47 @@ final class SpeechLoop {
 
     private void listenHandsFree() {
         if (Build.VERSION.SDK_INT < 31) { failHandsFree("On-device voice requires Android 12 or later."); return; }
-        if (!handsFreeActive || !foreground || generating || pending != 0 || destroyed) return;
+        if (!handsFreeActive || !foreground || generating || pending != 0 || destroyed || muted) return;
         if (SystemClock.elapsedRealtime() - lastSpeechActivityMs >= SpeechText.IDLE_TIMEOUT_MS) {
             failHandsFree("Voice paused: no speech for 2 minutes");
             return;
         }
         disposeRecognizer();
+        lastPartial = "";
         final int epoch = recognitionEpoch;
         try {
             recognizer = SpeechRecognizer.createOnDeviceSpeechRecognizer(activity);
             recognizer.setRecognitionListener(new RecognitionListener() {
-                private boolean valid() { return epoch == recognitionEpoch && handsFreeActive && foreground && !destroyed; }
-                public void onReadyForSpeech(Bundle b) { if (valid()) host.voiceStatus("Listening… tap Hands-free to pause"); }
+                private boolean valid() { return epoch == recognitionEpoch && handsFreeActive && foreground && !destroyed && !muted; }
+                public void onReadyForSpeech(Bundle b) {
+                    if (valid()) {
+                        host.voicePhase(PHASE_LISTENING);
+                        host.voiceStatus("Listening… tap Hands-free to pause");
+                    }
+                }
                 public void onBeginningOfSpeech() {
                     if (valid()) {
                         lastSpeechActivityMs = SystemClock.elapsedRealtime();
                         armIdleTimer();
                     }
                 }
-                public void onRmsChanged(float rms) {}
+                public void onRmsChanged(float rms) {
+                    if (valid()) host.voiceRms(rms);
+                }
                 public void onBufferReceived(byte[] bytes) {}
-                public void onEndOfSpeech() { if (valid()) host.voiceStatus("Recognizing on device…"); }
+                public void onEndOfSpeech() {
+                    if (valid()) {
+                        host.voicePhase(PHASE_RECOGNIZING);
+                        host.voiceStatus("Recognizing on device…");
+                    }
+                }
                 public void onPartialResults(Bundle b) {
                     if (!valid() || b == null) return;
                     ArrayList<String> list = b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION);
                     if (list != null && !list.isEmpty() && !list.get(0).trim().isEmpty()) {
                         lastSpeechActivityMs = SystemClock.elapsedRealtime();
+                        lastPartial = list.get(0).trim();
+                        host.partialTranscript(lastPartial);
                     }
                 }
                 public void onEvent(int type, Bundle b) {}
@@ -670,11 +752,13 @@ final class SpeechLoop {
                     if (!valid()) return;
                     ArrayList<String> results = b != null ? b.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION) : null;
                     disposeRecognizer();
+                    lastPartial = "";
                     if (results == null || results.isEmpty() || results.get(0).trim().isEmpty()) {
                         listenLater();
                         return;
                     }
                     lastSpeechActivityMs = SystemClock.elapsedRealtime();
+                    host.voicePhase(PHASE_THINKING);
                     host.transcript(results.get(0).trim());
                 }
             });
@@ -682,6 +766,7 @@ final class SpeechLoop {
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM);
             intent.putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault().toLanguageTag());
             intent.putExtra(RecognizerIntent.EXTRA_PREFER_OFFLINE, true);
+            intent.putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true);
             intent.putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 1);
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, (long) silenceMillis);
             intent.putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, (long) silenceMillis);
@@ -717,6 +802,7 @@ final class SpeechLoop {
             pending = 0;
             if (tts != null) tts.stop();
         }
+        if (handsFreeActive) host.voicePhase(PHASE_THINKING);
     }
 
     /** Announces `"Searching the web"` once per turn in hands-free mode without pausing the loop. */
@@ -759,6 +845,7 @@ final class SpeechLoop {
         for (String segment : segments) {
             for (String chunk : SpeechText.chunks(segment, TextToSpeech.getMaxSpeechInputLength() - 1)) {
                 pending++;
+                host.voicePhase(PHASE_SPEAKING);
                 host.voiceStatus(statusMsg);
                 String id = speechEpoch + ":" + (++utteranceNumber);
                 if (tts.speak(chunk, TextToSpeech.QUEUE_ADD, null, id) == TextToSpeech.ERROR) {
@@ -806,8 +893,13 @@ final class SpeechLoop {
         if (pending > 0) pending--;
         if (pending == 0) {
             lastSpeechActivityMs = SystemClock.elapsedRealtime();
-            if (generating) host.voiceStatus("Thinking on device…");
-            else listenLater();
+            if (generating) {
+                host.voicePhase(PHASE_THINKING);
+                host.voiceStatus("Thinking on device…");
+            } else {
+                host.voicePhase(muted ? PHASE_MUTED : PHASE_LISTENING);
+                listenLater();
+            }
         }
     }
 
@@ -838,6 +930,8 @@ final class SpeechLoop {
     private void stopHandsFree(boolean clearDesired) {
         if (clearDesired) handsFreeDesired = false;
         handsFreeActive = false;
+        muted = false;
+        lastPartial = "";
         if (pendingMicAction == PendingMicAction.HANDS_FREE) pendingMicAction = PendingMicAction.NONE;
         main.removeCallbacks(listenTask);
         main.removeCallbacks(idleTimeoutTask);
