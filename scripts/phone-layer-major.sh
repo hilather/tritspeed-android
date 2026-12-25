@@ -11,7 +11,7 @@
 #     sh scripts/phone-layer-major.sh
 # Optional env overrides:
 #   ADB=adb  TS_PACK=$MODEL_DIR/experts_ts.bin  HERETIC_EDIT=  CACHE_MB=
-#   HMX=0    MAX_CTX=8192  MAX_TOKENS=16  COOL_WAIT_S=60  MAX_TEMP_C=37
+#   HMX=0    ADSP_LIBRARY_PATH=  MAX_CTX=8192  MAX_TOKENS=16  COOL_WAIT_S=60  MAX_TEMP_C=37
 #   P2K_JSON=/path/to/p2k.json  P48K_JSON=/path/to/p48k.json  OUT_DIR=/tmp/lm-bench
 set -eu
 
@@ -22,6 +22,7 @@ TS_PACK="${TS_PACK:-}"
 HERETIC_EDIT="${HERETIC_EDIT:-}"
 CACHE_MB="${CACHE_MB:-}"
 HMX="${HMX:-0}"
+ADSP_LIBRARY_PATH="${ADSP_LIBRARY_PATH:-$DEVICE_BIN_DIR;/vendor/lib/rfsa/dsp/sdk;/vendor/lib/rfsa/adsp}"
 MAX_CTX="${MAX_CTX:-8192}"
 MAX_TOKENS="${MAX_TOKENS:-16}"
 COOL_WAIT_S="${COOL_WAIT_S:-60}"
@@ -95,7 +96,11 @@ read_skin_temp_d10() {
       esac
     done
     if [ -z "$best" ]; then
-      best=$(dumpsys battery 2>/dev/null | awk "/temperature:/ {print \$2; exit}")
+      best=$(dumpsys battery 2>/dev/null | while read k v rest; do
+        case "$k" in
+          temperature:) printf "%s\n" "$v"; break ;;
+        esac
+      done)
     fi
     printf "%s\n" "${best:-0}"
   ' | tr -d '\r\n'
@@ -142,6 +147,9 @@ run_one() {
   t_start_d10=$(read_skin_temp_d10)
 
   env_str="TF_VK_MAX_CTX=$MAX_CTX TF_VK_CHAT_MAX_TOKENS=$MAX_TOKENS TF_VK_PREFILL_CHUNK=512 TF_VK_PREFILL_MOE_MB=1 TF_VK_PREFILL_MB=1 TF_VK_HMX_PREFILL=$HMX TF_VK_LOGITS_SHA=1 TF_VK_PROFILE=1 TF_VK_PREFILL_LAYER_MAJOR=$lm_val"
+  if [ "$HMX" != "0" ]; then
+    env_str="$env_str ADSP_LIBRARY_PATH='$ADSP_LIBRARY_PATH'"
+  fi
   if [ -n "$TS_PACK" ]; then
     env_str="$env_str TF_VK_TS_PACK='$TS_PACK'"
   fi
@@ -153,6 +161,7 @@ run_one() {
   fi
 
   # Launch on device and sample VmHWM (peak RSS kB) and peak skin temp while running.
+  # Pure POSIX shell parsing on device (Android toybox does not ship awk).
   "$ADB" shell "
     PROMPT_STR=\$(cat '$dev_json')
     LD_LIBRARY_PATH='$DEVICE_BIN_DIR' $env_str '$DEVICE_BIN_DIR/fold8-vk-chat' '$MODEL_DIR' \"\$PROMPT_STR\" >'$dev_log' 2>&1 &
@@ -160,10 +169,18 @@ run_one() {
     peak_hwm_kb=0
     peak_temp_d10=0
     while kill -0 \"\$pid\" 2>/dev/null; do
-      hwm=\$(awk '/^VmHWM:/ {print \$2; exit}' \"/proc/\$pid/status\" 2>/dev/null || echo 0)
+      hwm=0
+      if [ -r \"/proc/\$pid/status\" ]; then
+        while read k v rest; do
+          case \"\$k\" in
+            VmHWM:) hwm=\"\$v\"; break ;;
+          esac
+        done < \"/proc/\$pid/status\" 2>/dev/null || true
+      fi
       if [ \"\${hwm:-0}\" -gt \"\$peak_hwm_kb\" ] 2>/dev/null; then
         peak_hwm_kb=\$hwm
       fi
+      cur_t=\"\"
       for z in /sys/class/thermal/thermal_zone*; do
         zt=\$(cat \"\$z/type\" 2>/dev/null || true)
         case \"\$zt\" in
@@ -171,13 +188,23 @@ run_one() {
             zv=\$(cat \"\$z/temp\" 2>/dev/null || true)
             if [ -n \"\$zv\" ]; then
               if [ \"\$zv\" -gt 1000 ] 2>/dev/null; then zv=\$((zv / 100)); fi
-              if [ \"\$zv\" -gt \"\$peak_temp_d10\" ] 2>/dev/null; then peak_temp_d10=\$zv; fi
+              cur_t=\"\$zv\"
               case \"\$zt\" in *skin*|*SKIN*) break ;; esac
             fi
             ;;
         esac
       done
-      sleep 0.5
+      if [ -z \"\$cur_t\" ]; then
+        cur_t=\$(dumpsys battery 2>/dev/null | while read k v rest; do
+          case \"\$k\" in
+            temperature:) printf '%s\n' \"\$v\"; break ;;
+          esac
+        done)
+      fi
+      if [ \"\${cur_t:-0}\" -gt \"\$peak_temp_d10\" ] 2>/dev/null; then
+        peak_temp_d10=\$cur_t
+      fi
+      sleep 1
     done
     wait \"\$pid\"
     rc=\$?
@@ -189,9 +216,12 @@ run_one() {
   mon_line=$("$ADB" shell "cat '$dev_mon'" | tr -d '\r\n')
   t_end_d10=$(read_skin_temp_d10)
 
+  ready_line=$(grep "VK_ENGINE_READY " "$log_file" | tail -n 1 || true)
   prof_line=$(grep "VK_CHAT_PROFILE " "$log_file" | tail -n 1 || true)
   done_line=$(grep "VK_CHAT_DONE " "$log_file" | tail -n 1 || true)
 
+  actual_hmx=$(extract_kv "$ready_line" "hmx_prefill")
+  actual_lm=$(extract_kv "$prof_line" "prefill_lm")
   pf_toks=$(extract_kv "$prof_line" "prefill_tokens")
   pf_ms=$(extract_kv "$prof_line" "prefill_ms")
   pf_tps=$(extract_kv "$prof_line" "prefill_tps")
@@ -202,13 +232,25 @@ run_one() {
   if [ -z "$t_peak_d10" ] || [ "$t_peak_d10" -eq 0 ] 2>/dev/null; then
     t_peak_d10="$t_end_d10"
   fi
+  if [ -n "$actual_hmx" ] && [ "$actual_hmx" != "$HMX" ]; then
+    echo "WARNING: requested HMX=$HMX but VK_ENGINE_READY reported hmx_prefill=$actual_hmx (check libhmx_prefill_skel.so / ADSP_LIBRARY_PATH)" >&2
+  fi
+  if [ -n "$actual_lm" ] && [ "$actual_lm" != "$lm_val" ]; then
+    echo "WARNING: requested TF_VK_PREFILL_LAYER_MAJOR=$lm_val but VK_CHAT_PROFILE reported prefill_lm=$actual_lm" >&2
+  fi
   peak_rss_mb=$(awk -v kb="${hwm_kb:-0}" 'BEGIN { printf "%.1f", kb / 1024.0 }')
   skin_start=$(fmt_d10 "$t_start_d10")
   skin_peak=$(fmt_d10 "$t_peak_d10")
   skin_end=$(fmt_d10 "$t_end_d10")
 
-  if [ -z "$base_sha" ]; then
-    sha_cmp="BASE"
+  if [ "$lm_label" = "off" ]; then
+    if [ -n "$logits_sha" ]; then
+      sha_cmp="BASE"
+    else
+      sha_cmp="MISSING"
+    fi
+  elif [ -z "$base_sha" ] || [ -z "$logits_sha" ]; then
+    sha_cmp="MISSING"
   elif [ "$logits_sha" = "$base_sha" ]; then
     sha_cmp="MATCH"
   else
@@ -216,7 +258,7 @@ run_one() {
   fi
 
   printf 'SUMMARY doc=%s lm=%s hmx=%s tokens=%s prefill_ms=%s prefill_tps=%s flash_loads=%s peak_rss_mb=%s skin_c=%s/%s/%s logits_sha=%s sha_vs_512=%s\n' \
-    "$doc_label" "$lm_label" "$HMX" "${pf_toks:-?}" "${pf_ms:-?}" "${pf_tps:-?}" \
+    "$doc_label" "$lm_label" "${actual_hmx:-$HMX}" "${pf_toks:-?}" "${pf_ms:-?}" "${pf_tps:-?}" \
     "${fl_loads:-?}" "$peak_rss_mb" "$skin_start" "$skin_peak" "$skin_end" \
     "${logits_sha:-?}" "$sha_cmp"
 
@@ -224,6 +266,7 @@ run_one() {
 }
 
 LAST_SHA=""
+run_idx=0
 for doc in p2k p48k; do
   if [ "$doc" = "p2k" ]; then
     djson="$DEV_WORK/p2k.json"
@@ -237,11 +280,14 @@ for doc in p2k p48k; do
     else
       lm_val="$mode"
     fi
+    run_idx=$((run_idx + 1))
     run_one "$doc" "$djson" "$mode" "$lm_val" "$base_sha"
     if [ "$mode" = "off" ]; then
       base_sha="$LAST_SHA"
     fi
-    wait_cool
+    if [ "$run_idx" -lt 6 ]; then
+      wait_cool
+    fi
   done
 done
 
