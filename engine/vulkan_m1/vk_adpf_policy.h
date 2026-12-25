@@ -403,11 +403,17 @@ static inline void tf_adpf_policy_step_paced(TfAdpfPolicy *p, int64_t step_wall_
     int64_t want_target = p->current_target_ns;
     if (p->explicit_target_ns > 0) {
         want_target = tf_adpf_clamp_i64(p->explicit_target_ns, 20000000LL, 1000000000LL);
-    } else if (pace_tps > 0.1f && tokens_emitted > 0) {
-        double paced = ((double)tokens_emitted * 1e9) / (double)pace_tps;
-        want_target = tf_adpf_clamp_i64((int64_t)paced, MIN_TARGET_NS, 500000000LL);
-    } else if (paced_target_ns > 0) {
-        want_target = tf_adpf_clamp_i64(paced_target_ns, MIN_TARGET_NS, 600000000LL);
+    } else if ((isfinite(pace_tps) && pace_tps > 0.1f && tokens_emitted > 0) || paced_target_ns > 0) {
+        int64_t tps_target = 0;
+        if (isfinite(pace_tps) && pace_tps > 0.1f && tokens_emitted > 0) {
+            double paced = ((double)tokens_emitted * 1e9) / (double)pace_tps;
+            if (paced > 500000000.0) paced = 500000000.0;
+            tps_target = tf_adpf_clamp_i64((int64_t)paced, MIN_TARGET_NS, 500000000LL);
+        }
+        int64_t p_target = (paced_target_ns > 0)
+                ? tf_adpf_clamp_i64(paced_target_ns, MIN_TARGET_NS, 600000000LL)
+                : 0;
+        want_target = (p_target > tps_target) ? p_target : tps_target;
     } else if (p->steps_seen >= 4 && p->ema_step_ns > 0.0) {
         double factor = p->is_warm ? 1.05 : 0.92;
         want_target = tf_adpf_clamp_i64((int64_t)(p->ema_step_ns * factor), MIN_TARGET_NS, MAX_TARGET_NS);

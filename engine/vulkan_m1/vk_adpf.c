@@ -2,6 +2,7 @@
 #include "vk_adpf.h"
 #include "vk_adpf_policy.h"
 
+#include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <math.h>
@@ -42,7 +43,7 @@ typedef ASessionCreationConfig *(*FnCfgCreate)(void);
 typedef void (*FnCfgRelease)(ASessionCreationConfig *);
 typedef int (*FnCfgSetTids)(ASessionCreationConfig *, const pid_t *, size_t);
 typedef int (*FnCfgSetTarget)(ASessionCreationConfig *, int64_t);
-typedef void (*FnCfgSetGraphics)(ASessionCreationConfig *, bool);
+typedef int (*FnCfgSetGraphics)(ASessionCreationConfig *, bool);
 typedef int (*FnCreateSessionCfg)(APerformanceHintManager *, ASessionCreationConfig *, APerformanceHintSession **);
 
 /* Thermal manager (API 30/31+). */
@@ -150,9 +151,15 @@ static void adpf_discover_temp_zone(const char *override_spec, char *out_path, s
             }
             return;
         }
-        for (int z = 0; z < 100; ++z) {
+        DIR *dir = opendir("/sys/class/thermal");
+        if (!dir) return;
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (strncmp(ent->d_name, "thermal_zone", 12) != 0) continue;
+            if (strlen(ent->d_name) > 48) continue;
             char tpath[128], vpath[128], ztype[128];
-            snprintf(tpath, sizeof(tpath), "/sys/class/thermal/thermal_zone%d/type", z);
+            int tn = snprintf(tpath, sizeof(tpath), "/sys/class/thermal/%s/type", ent->d_name);
+            if (tn <= 0 || (size_t)tn >= sizeof(tpath)) continue;
             FILE *tf = fopen(tpath, "r");
             if (!tf) continue;
             ztype[0] = '\0';
@@ -162,13 +169,16 @@ static void adpf_discover_temp_zone(const char *override_spec, char *out_path, s
             }
             fclose(tf);
             if (!tf_ascii_contains_ci(ztype, override_spec)) continue;
-            snprintf(vpath, sizeof(vpath), "/sys/class/thermal/thermal_zone%d/temp", z);
+            int vn = snprintf(vpath, sizeof(vpath), "/sys/class/thermal/%s/temp", ent->d_name);
+            if (vn <= 0 || (size_t)vn >= sizeof(vpath) || (size_t)vn >= out_cap) continue;
             if (adpf_read_sysfs_temp_c(vpath, &sample)) {
-                snprintf(out_path, out_cap, "%s", vpath);
-                snprintf(out_name, name_cap, "%s", ztype);
+                memcpy(out_path, vpath, (size_t)vn + 1);
+                snprintf(out_name, name_cap, "%.*s", (int)(name_cap > 0 ? name_cap - 1 : 0), ztype);
+                closedir(dir);
                 return;
             }
         }
+        closedir(dir);
         return;
     }
 
@@ -179,37 +189,49 @@ static void adpf_discover_temp_zone(const char *override_spec, char *out_path, s
     char best_path[128] = "";
     char best_type[128] = "";
 
-    for (int z = 0; z < 100; ++z) {
-        char tpath[128], vpath[128], ztype[128];
-        snprintf(tpath, sizeof(tpath), "/sys/class/thermal/thermal_zone%d/type", z);
-        FILE *tf = fopen(tpath, "r");
-        if (!tf) continue;
-        ztype[0] = '\0';
-        if (fgets(ztype, sizeof(ztype), tf)) {
-            size_t len = strlen(ztype);
-            while (len > 0 && (ztype[len - 1] == '\n' || ztype[len - 1] == '\r')) ztype[--len] = '\0';
-        }
-        fclose(tf);
-        int prio = 999;
-        for (int p = 0; p < (int)(sizeof(kPriorities) / sizeof(kPriorities[0])); ++p) {
-            if (tf_ascii_contains_ci(ztype, kPriorities[p])) {
-                prio = p;
-                break;
+    DIR *dir = opendir("/sys/class/thermal");
+    if (dir) {
+        struct dirent *ent;
+        while ((ent = readdir(dir)) != NULL) {
+            if (strncmp(ent->d_name, "thermal_zone", 12) != 0) continue;
+            if (strlen(ent->d_name) > 48) continue;
+            char tpath[128], vpath[128], ztype[128];
+            int tn = snprintf(tpath, sizeof(tpath), "/sys/class/thermal/%s/type", ent->d_name);
+            if (tn <= 0 || (size_t)tn >= sizeof(tpath)) continue;
+            FILE *tf = fopen(tpath, "r");
+            if (!tf) continue;
+            ztype[0] = '\0';
+            if (fgets(ztype, sizeof(ztype), tf)) {
+                size_t len = strlen(ztype);
+                while (len > 0 && (ztype[len - 1] == '\n' || ztype[len - 1] == '\r')) ztype[--len] = '\0';
+            }
+            fclose(tf);
+            int prio = 999;
+            for (int p = 0; p < (int)(sizeof(kPriorities) / sizeof(kPriorities[0])); ++p) {
+                if (tf_ascii_contains_ci(ztype, kPriorities[p])) {
+                    prio = p;
+                    break;
+                }
+            }
+            if (prio >= best_prio) continue;
+            int vn = snprintf(vpath, sizeof(vpath), "/sys/class/thermal/%s/temp", ent->d_name);
+            if (vn <= 0 || (size_t)vn >= sizeof(vpath) || (size_t)vn >= sizeof(best_path)) continue;
+            if (adpf_read_sysfs_temp_c(vpath, &sample) && sample <= 75.0f) {
+                best_prio = prio;
+                memcpy(best_path, vpath, (size_t)vn + 1);
+                snprintf(best_type, sizeof(best_type), "%.*s", (int)(sizeof(best_type) - 1), ztype);
+                if (best_prio == 0) break;
             }
         }
-        if (prio >= best_prio) continue;
-        snprintf(vpath, sizeof(vpath), "/sys/class/thermal/thermal_zone%d/temp", z);
-        if (adpf_read_sysfs_temp_c(vpath, &sample) && sample <= 75.0f) {
-            best_prio = prio;
-            snprintf(best_path, sizeof(best_path), "%s", vpath);
-            snprintf(best_type, sizeof(best_type), "%s", ztype);
-            if (best_prio == 0) break;
-        }
+        closedir(dir);
     }
 
     if (best_path[0]) {
         snprintf(out_path, out_cap, "%s", best_path);
         snprintf(out_name, name_cap, "%s", best_type);
+    } else if (adpf_read_sysfs_temp_c("/sys/class/power_supply/battery/temp", &sample) && sample <= 75.0f) {
+        snprintf(out_path, out_cap, "%s", "/sys/class/power_supply/battery/temp");
+        snprintf(out_name, name_cap, "battery_ps");
     }
 }
 
@@ -354,6 +376,7 @@ struct TfVkAdpfSession {
     float cur_temp_c;
     float peak_temp_c;
     uint64_t last_thermal_ns;
+    uint64_t last_headroom_ns;
     uint64_t last_report_ns;
     uint64_t last_step_sleep_ns;
     uint64_t total_sleep_ns;
@@ -422,10 +445,11 @@ static void adpf_apply_decisions(TfVkAdpfSession *s, const TfAdpfDecision *dec) 
     }
 }
 
-static void adpf_poll_thermal(TfVkAdpfSession *s, uint64_t now_ns) {
+static void adpf_poll_thermal(TfVkAdpfSession *s, uint64_t now_ns, int force_status_temp) {
     /* Never poll AThermal_getThermalHeadroom faster than 1 Hz (Android returns NaN if polled too fast). */
     const uint64_t POLL_NS = 2000000000ULL;
-    if (s->last_thermal_ns != 0 && now_ns >= s->last_thermal_ns && (now_ns - s->last_thermal_ns) < POLL_NS) {
+    if (!force_status_temp && s->last_thermal_ns != 0 &&
+        now_ns >= s->last_thermal_ns && (now_ns - s->last_thermal_ns) < POLL_NS) {
         return;
     }
     s->last_thermal_ns = now_ns;
@@ -437,7 +461,10 @@ static void adpf_poll_thermal(TfVkAdpfSession *s, uint64_t now_ns) {
                 if (s->cur_thermal > s->max_thermal) s->max_thermal = s->cur_thermal;
             }
         }
-        if (g_rt.thermal_headroom) {
+        if (g_rt.thermal_headroom &&
+            (s->last_headroom_ns == 0 || now_ns < s->last_headroom_ns ||
+             (now_ns - s->last_headroom_ns) >= POLL_NS)) {
+            s->last_headroom_ns = now_ns;
             float hr = g_rt.thermal_headroom(g_rt.thermal_mgr, 10);
             if (isfinite(hr) && hr >= 0.0f) s->cur_headroom = hr;
         }
@@ -506,9 +533,12 @@ TfVkAdpfSession *tf_vk_adpf_begin(const int32_t *extra_tids, size_t extra_count)
     int64_t explicit_target_ns = cfg.explicit_target_ns;
     const char *tgt_env = getenv("TF_VK_ADPF_TARGET_MS");
     if (tgt_env && tgt_env[0]) {
-        double ms = strtod(tgt_env, NULL);
-        if (ms >= 20.0 && ms <= 1000.0) explicit_target_ns = (int64_t)(ms * 1e6);
-        else if (ms == 0.0) explicit_target_ns = 0;
+        char *end = NULL;
+        double ms = strtod(tgt_env, &end);
+        if (end != tgt_env && isfinite(ms)) {
+            if (ms >= 20.0 && ms <= 1000.0) explicit_target_ns = (int64_t)(ms * 1e6);
+            else if (ms == 0.0) explicit_target_ns = 0;
+        }
     }
 
     const char *io_spec = getenv("TF_VK_PIN_IO");
@@ -528,8 +558,15 @@ TfVkAdpfSession *tf_vk_adpf_begin(const int32_t *extra_tids, size_t extra_count)
 
     float target_temp_c = (float)adpf_env_double("TF_VK_PACE_TARGET_TEMP_C", (double)cfg.target_temp_c);
     float target_hr = (float)adpf_env_double("TF_VK_PACE_TARGET_HEADROOM", (double)cfg.target_headroom);
-    int64_t max_sleep_ns = (int64_t)(adpf_env_double("TF_VK_PACE_MAX_SLEEP_MS", (double)cfg.max_sleep_ns / 1e6) * 1e6);
-    int64_t max_read_ns = (int64_t)(adpf_env_double("TF_VK_PACE_MAX_READ_SLEEP_MS", (double)cfg.max_read_pause_ns / 1e6) * 1e6);
+    double max_sleep_ms = adpf_env_double("TF_VK_PACE_MAX_SLEEP_MS", (double)cfg.max_sleep_ns / 1e6);
+    if (max_sleep_ms < 0.0) max_sleep_ms = 0.0;
+    if (max_sleep_ms > 1000.0) max_sleep_ms = 1000.0;
+    int64_t max_sleep_ns = (int64_t)(max_sleep_ms * 1e6);
+
+    double max_read_ms = adpf_env_double("TF_VK_PACE_MAX_READ_SLEEP_MS", (double)cfg.max_read_pause_ns / 1e6);
+    if (max_read_ms < -1.0) max_read_ms = -1.0;
+    if (max_read_ms > 5000.0) max_read_ms = 5000.0;
+    int64_t max_read_ns = (max_read_ms < 0.0) ? -1LL : (int64_t)(max_read_ms * 1e6);
 
     tf_thermal_pacer_init(&s->pacer, thermal_pace_on, fixed_sleep_ns, fixed_target_ns, fixed_read_pause_ns,
                           target_temp_c, target_hr, max_sleep_ns, max_read_ns);
@@ -635,7 +672,7 @@ uint64_t tf_vk_adpf_report_prefill_chunk(TfVkAdpfSession *s,
     (void)tokens_in_chunk;
     if (!s) return 0;
     uint64_t now_ns = adpf_mono_ns();
-    adpf_poll_thermal(s, now_ns);
+    adpf_poll_thermal(s, now_ns, 0);
 
     TfAdpfDecision dec;
     tf_adpf_policy_thermal_only(&s->policy, s->cur_thermal, s->cur_headroom, &dec);
@@ -656,7 +693,7 @@ void tf_vk_adpf_report_step(TfVkAdpfSession *s,
                             float pace_tps) {
     if (!s || step_wall_ns <= 0) return;
     uint64_t now_ns = adpf_mono_ns();
-    adpf_poll_thermal(s, now_ns);
+    adpf_poll_thermal(s, now_ns, 0);
 
     uint64_t sleep_ns = tf_thermal_pacer_step(&s->pacer, step_wall_ns, s->cur_thermal,
                                               s->cur_headroom, s->cur_temp_c, now_ns);
@@ -715,9 +752,8 @@ uint64_t tf_vk_adpf_step_sleep_ns(TfVkAdpfSession *s) {
 
 void tf_vk_adpf_end(TfVkAdpfSession *s) {
     if (!s) return;
-    /* One final thermal poll so short runs record final/peak temp cleanly. */
-    s->last_thermal_ns = 0;
-    adpf_poll_thermal(s, adpf_mono_ns());
+    /* One final thermal poll so short runs record final/peak temp cleanly without violating headroom 1 Hz rate limit. */
+    adpf_poll_thermal(s, adpf_mono_ns(), 1);
 
     if (s->wd && g_rt.wd_release) {
         g_rt.wd_release(s->wd);

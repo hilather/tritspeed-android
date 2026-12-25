@@ -129,6 +129,19 @@ int main(void) {
     CHECK(dec.target_ns == 180000000LL, "paced target couples into ADPF target duration");
     CHECK(dec.should_update_target == 1, "paced target shift triggers ADPF update");
 
+    /* When both pace_tps and paced_target_ns are active, ADPF uses the slower (larger) target */
+    t += 3000000000ULL;
+    tf_adpf_policy_step_paced(&eff_pol, 80000000LL, 2, 12.0f, 260000000LL, 2, 0.88f, t, &dec);
+    CHECK(dec.target_ns == 260000000LL, "slower paced_target_ns wins over faster pace_tps");
+    t += 3000000000ULL;
+    tf_adpf_policy_step_paced(&eff_pol, 80000000LL, 2, 6.0f, 180000000LL, 2, 0.88f, t, &dec);
+    CHECK(dec.target_ns >= 330000000LL && dec.target_ns <= 340000000LL, "slower pace_tps wins over faster paced_target_ns");
+
+    /* Non-finite pace_tps (INFINITY/NaN) is ignored safely instead of clamping to 40 ms */
+    t += 3000000000ULL;
+    tf_adpf_policy_step_paced(&eff_pol, 80000000LL, 2, INFINITY, 200000000LL, 0, 0.50f, t, &dec);
+    CHECK(dec.target_ns == 200000000LL, "INFINITY pace_tps ignored in favor of paced_target_ns");
+
     /* 9. Sustained-clock preset parsing & defaults */
     CHECK(tf_adpf_parse_sustained_preset(NULL) == TF_SUSTAINED_OFF, "preset null -> off");
     CHECK(tf_adpf_parse_sustained_preset("off") == TF_SUSTAINED_OFF, "preset off");
