@@ -27,6 +27,17 @@ final class EngineBridge {
     /** True while any chat or ConnectServer generation holds the native engine lock. */
     static boolean isBusy() { return LOCK.isLocked(); }
 
+    /** True when the calling thread currently holds the native engine lock (re-entrant safe). */
+    static boolean isHeldByCurrentThread() { return LOCK.isHeldByCurrentThread(); }
+
+    /** Starts native stderr capture to {@code logPath} and Android logcat (idempotent, no-op on older .so). */
+    static void initEngineLog(String logPath) {
+        if (!loaded || logPath == null || logPath.isEmpty()) return;
+        try {
+            initEngineLogNative(logPath);
+        } catch (UnsatisfiedLinkError ignored) {}
+    }
+
     /** Non-colliding sentinel returned when the engine binary does not export state save/load symbols. */
     static final long ERR_UNSUPPORTED = Long.MIN_VALUE;
     /** Returned by {@link #saveState(String, String)} when another caller displaced the live engine state. */
@@ -103,6 +114,7 @@ final class EngineBridge {
         cachedCapsModel = null;
         cachedCaps = null;
         activeStateChatId = null;
+        EngineSetup.clearPendingReload();
         if (!loaded) return;
         LOCK.lock();
         try {
@@ -303,4 +315,5 @@ final class EngineBridge {
     private static native long saveStateNative(String path);
     private static native long loadStateNative(String path);
     private static native long stateLoadStatusNative();
+    private static native void initEngineLogNative(String path);
 }

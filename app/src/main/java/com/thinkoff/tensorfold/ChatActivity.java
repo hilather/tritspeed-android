@@ -1,7 +1,7 @@
 package com.thinkoff.tensorfold;
 
 import android.app.Activity;
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Intent;
@@ -28,7 +28,9 @@ import android.text.InputType;
 import android.text.TextWatcher;
 import android.view.ContentInfo;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
+import android.view.ViewGroup;
 import android.view.Window;
 import android.view.WindowManager;
 import android.webkit.WebSettings;
@@ -36,6 +38,7 @@ import android.webkit.WebView;
 import android.widget.Button;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.ImageView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
@@ -56,23 +59,23 @@ import java.util.regex.Pattern;
 
 public final class ChatActivity extends Activity {
 
-    // LocalFrontier / TensorFold dark theme (matching iPhone TFTheme)
+    // Phosphor OLED design system tokens (True #000000 OLED canvas + electric indigo & emerald)
     private static final boolean APP_DARK_THEME = ChatListFormat.Palette.APP_DARK_THEME;
-    private static final int BG = 0xFF08080C;
-    private static final int SURFACE = 0xFF15151E;
-    private static final int SURFACE_RAISED = 0xFF1E1E2B;
-    private static final int BORDER = 0x17FFFFFF;
-    private static final int BORDER_STRONG = 0x29FFFFFF;
-    private static final int MAGENTA = 0xFFFF00FF;
-    private static final int HOTPINK = 0xFFFF69B4;
-    private static final int LAVENDER = 0xFFE6B8FF;
-    private static final int DEEP_MAGENTA = 0xFFC71585;
-    private static final int PURPLE = 0xFF7C28B9;
-    private static final int TEXT_SOFT = 0xFFD2D0DC;
-    private static final int TEXT_MUTED = 0xFF9894A8;
-    private static final int TEXT_DIM = 0xFF656178;
-    private static final int DOT_READY = 0xFF4CD985;
-    private static final int DOT_ERROR = 0xFFFF5252;
+    private static final int BG = PhosphorTheme.BG_CANVAS;
+    private static final int SURFACE = PhosphorTheme.SURFACE_CARD;
+    private static final int SURFACE_RAISED = 0xFF161926;
+    private static final int BORDER = PhosphorTheme.BORDER_HAIRLINE;
+    private static final int BORDER_STRONG = PhosphorTheme.BORDER_STRONG;
+    private static final int MAGENTA = PhosphorTheme.INDIGO;
+    private static final int HOTPINK = PhosphorTheme.INDIGO_SOFT;
+    private static final int LAVENDER = PhosphorTheme.INDIGO_TINT;
+    private static final int DEEP_MAGENTA = PhosphorTheme.INDIGO_DARK;
+    private static final int PURPLE = PhosphorTheme.INDIGO;
+    private static final int TEXT_SOFT = PhosphorTheme.TEXT_BODY;
+    private static final int TEXT_MUTED = PhosphorTheme.TEXT_SECONDARY;
+    private static final int TEXT_DIM = PhosphorTheme.TEXT_DIM;
+    private static final int DOT_READY = PhosphorTheme.EMERALD;
+    private static final int DOT_ERROR = PhosphorTheme.DANGER;
 
     private static final String MODEL_DISPLAY = "Qwen4-35B-A3B Heretic";
     private static final String CANVAS_SYSTEM =
@@ -202,7 +205,74 @@ public final class ChatActivity extends Activity {
                         Pace.currentThermalLabel(this), Pace.isThermalAvailable(this)) + "\n"
                 + "GPU self-check: " + verdict
                 + (getPreferences(0).getBoolean(GPU_CHECK_OVERRIDE, false) ? " (Try anyway on)" : "") + "\n"
-                + "Self-check answer (expected to contain Helsinki): " + answer + "\n";
+                + "Self-check answer (expected to contain Helsinki): " + answer + "\n"
+                + formatAdvancedDiagnosticsBlock();
+    }
+
+    private String formatAdvancedDiagnosticsBlock() {
+        String advLines = AdvancedOptions.formatNonDefaultLines(
+                getPreferences(0), EngineSetup.modelDir(this), getFilesDir());
+        if (advLines.isEmpty()) return "";
+        return "Advanced settings:\n" + advLines + "\n";
+    }
+
+    private void shareLastEngineLog() {
+        worker.execute(() -> {
+            StringBuilder sb = new StringBuilder();
+            sb.append(AppInfo.APP_NAME).append(" engine log\n");
+            String advLines = AdvancedOptions.formatNonDefaultLines(
+                    getPreferences(0), EngineSetup.modelDir(this), getFilesDir());
+            if (!advLines.isEmpty()) {
+                sb.append("--- Advanced overrides ---\n").append(advLines).append("\n");
+            }
+            sb.append("--- Engine output ---\n");
+            boolean gotFile = false;
+            File logFile = new File(getFilesDir(), "last_engine.log");
+            if (logFile.isFile() && logFile.length() > 0L) {
+                try {
+                    byte[] raw = java.nio.file.Files.readAllBytes(logFile.toPath());
+                    int maxChars = 128 * 1024;
+                    int start = Math.max(0, raw.length - maxChars);
+                    sb.append(new String(raw, start, raw.length - start, StandardCharsets.UTF_8));
+                    gotFile = true;
+                } catch (Exception ignored) {}
+            }
+            if (!gotFile) {
+                try {
+                    Process p = new ProcessBuilder("logcat", "-d", "-v", "time",
+                            "--pid=" + android.os.Process.myPid()).redirectErrorStream(true).start();
+                    try (java.io.BufferedReader br = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        int lines = 0;
+                        while ((line = br.readLine()) != null && lines < 800) {
+                            if (line.contains("tritspeed") || line.contains("VK_") || line.contains("ADV_ENV")) {
+                                sb.append(line).append('\n');
+                                lines++;
+                            }
+                        }
+                    }
+                    p.waitFor();
+                } catch (Exception ignored) {}
+            }
+            final String text = sb.toString();
+            onUi(() -> {
+                if (destroyed) return;
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("text/plain");
+                send.putExtra(Intent.EXTRA_SUBJECT, AppInfo.APP_NAME + " engine log");
+                send.putExtra(Intent.EXTRA_TEXT, text);
+                try {
+                    startActivity(Intent.createChooser(send, "Share last engine log"));
+                } catch (Exception e) {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText(AppInfo.APP_NAME + " engine log", text));
+                        Toast.makeText(ChatActivity.this, "Engine log copied to clipboard.", Toast.LENGTH_LONG).show();
+                    }
+                }
+            });
+        });
     }
 
     /** Settings > Server address and key: what another device on the same Wi-Fi needs. */
@@ -220,39 +290,87 @@ public final class ChatActivity extends Activity {
                 + "Only devices on this Wi-Fi are answered, never the mobile network or the internet. "
                 + "If the phone gets too hot it says busy until it cools down.\n\nTry it:\n" + example;
         android.content.ClipboardManager clip = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Server mode")
-                .setMessage(message)
-                .setPositiveButton("Copy key", (d, w) -> clip.setPrimaryClip(android.content.ClipData.newPlainText("key", key)))
-                .setNeutralButton("New key", (d, w) -> {
+        PhosphorTheme.showMessageSheet(
+                this,
+                "Wi-Fi Server mode",
+                message,
+                null,
+                true,
+                PhosphorTheme.SheetAction.primary("Copy key", () -> {
+                    clip.setPrimaryClip(android.content.ClipData.newPlainText("key", key));
+                    Toast.makeText(this, "API key copied", Toast.LENGTH_SHORT).show();
+                }),
+                PhosphorTheme.SheetAction.ghost("Copy curl example", () -> {
+                    clip.setPrimaryClip(android.content.ClipData.newPlainText("example", example));
+                    Toast.makeText(this, "Example copied", Toast.LENGTH_SHORT).show();
+                }),
+                PhosphorTheme.SheetAction.danger("Rotate key", () -> {
                     ServerMode.newKey(this);
                     Toast.makeText(this, "New key made: devices using the old one are refused", Toast.LENGTH_SHORT).show();
-                })
-                .setNegativeButton("Copy example", (d, w) -> clip.setPrimaryClip(android.content.ClipData.newPlainText("example", example)))
-                .show();
+                }));
     }
 
-    /** Settings > Connected apps: the apps given access through TensorFold Connect; tick one to remove its access. */
+    /** Settings > Connected apps: the apps given access through TensorFold Connect; toggle to remove access. */
     private void showConnectedApps() {
         java.util.List<String> pkgs = ConnectGrants.packages(this);
-        AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Connected apps");
         if (pkgs.isEmpty()) {
-            b.setMessage("No app has asked for access yet. Apps that use " + AppInfo.APP_NAME + " Connect ask here first, and "
-                    + "you choose Allow or Don't allow.").setPositiveButton("OK", null).show();
+            PhosphorTheme.showMessageSheet(
+                    this,
+                    "Connected apps",
+                    "No app has asked for access yet. Apps that use " + AppInfo.APP_NAME + " Connect ask here first, and "
+                            + "you choose Allow or Don't allow.",
+                    null,
+                    true,
+                    PhosphorTheme.SheetAction.primary("OK", null));
             return;
         }
-        String[] names = new String[pkgs.size()];
-        boolean[] remove = new boolean[pkgs.size()];
-        for (int i = 0; i < names.length; i++) names[i] = ConnectGrants.label(this, pkgs.get(i)) + "\n" + pkgs.get(i);
-        b.setMultiChoiceItems(names, remove, (d, which, checked) -> remove[which] = checked)
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Remove access", (d, w) -> {
+        final boolean[] remove = new boolean[pkgs.size()];
+        LinearLayout listBox = new LinearLayout(this);
+        listBox.setOrientation(LinearLayout.VERTICAL);
+        for (int i = 0; i < pkgs.size(); i++) {
+            final int idx = i;
+            String pkg = pkgs.get(i);
+            LinearLayout row = new LinearLayout(this);
+            row.setOrientation(LinearLayout.HORIZONTAL);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), dp(10), dp(12), dp(10));
+            row.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_ROW, 14,
+                    PhosphorTheme.BORDER_SUBTLE, 1));
+            LinearLayout col = new LinearLayout(this);
+            col.setOrientation(LinearLayout.VERTICAL);
+            TextView lbl = new TextView(this);
+            lbl.setText(ConnectGrants.label(this, pkg));
+            lbl.setTextSize(13.5f);
+            lbl.setTypeface(null, Typeface.BOLD);
+            lbl.setTextColor(PhosphorTheme.TEXT_PRIMARY);
+            col.addView(lbl);
+            TextView sub = new TextView(this);
+            sub.setText(pkg);
+            sub.setTextSize(11f);
+            sub.setTypeface(Typeface.MONOSPACE);
+            sub.setTextColor(PhosphorTheme.TEXT_MUTED);
+            col.addView(sub);
+            row.addView(col, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            PhosphorTheme.PhosphorSwitch sw = new PhosphorTheme.PhosphorSwitch(this, false, false);
+            sw.setOnToggleListener(checked -> remove[idx] = checked);
+            row.addView(sw);
+            LinearLayout.LayoutParams rlp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            rlp.bottomMargin = dp(7);
+            listBox.addView(row, rlp);
+        }
+        PhosphorTheme.showMessageSheet(
+                this,
+                "Connected apps",
+                "Toggle apps below to revoke their local access.",
+                listBox,
+                true,
+                PhosphorTheme.SheetAction.ghost("Cancel", null),
+                PhosphorTheme.SheetAction.danger("Remove access", () -> {
                     int n = 0;
                     for (int i = 0; i < remove.length; i++) if (remove[i]) { ConnectGrants.revoke(this, pkgs.get(i)); n++; }
                     if (n > 0) Toast.makeText(this, "Access removed for " + n + (n == 1 ? " app" : " apps"), Toast.LENGTH_SHORT).show();
-                })
-                .show();
+                }));
     }
 
     private void copyDiagnostics() {
@@ -278,42 +396,49 @@ public final class ChatActivity extends Activity {
         final java.util.List<HelpCatalog.Card> visibleCards = HelpCatalog.filterVisible(
                 HelpCatalog.parse(rawMd), currentCaps());
 
+        final Dialog[] dlgRef = new Dialog[1];
+
+        LinearLayout screen = new LinearLayout(this);
+        screen.setOrientation(LinearLayout.VERTICAL);
+        screen.setBackgroundColor(PhosphorTheme.BG_CANVAS);
+
+        TextView countPill = PhosphorTheme.pillEmerald(this, visibleCards.size() + " offline");
+        screen.addView(PhosphorTheme.buildScreenTopBar(this, "What tritspeed can do", () -> {
+            if (dlgRef[0] != null) dlgRef[0].dismiss();
+        }, countPill));
+        screen.addView(PhosphorTheme.divider(this));
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setPadding(dp(16), dp(12), dp(16), dp(6));
+        root.setPadding(dp(16), dp(12), dp(16), dp(8));
 
         EditText filterInput = new EditText(this);
         filterInput.setHint("Search features (e.g. voice, PDF, cool)…");
-        filterInput.setTextColor(Color.WHITE);
-        filterInput.setHintTextColor(TEXT_DIM);
+        filterInput.setTextColor(PhosphorTheme.TEXT_PRIMARY);
+        filterInput.setHintTextColor(PhosphorTheme.TEXT_DIM);
         filterInput.setTextSize(13.5f);
         filterInput.setSingleLine(true);
-        filterInput.setPadding(dp(12), dp(8), dp(12), dp(8));
-        filterInput.setBackground(rounded(SURFACE_RAISED, 12, BORDER_STRONG, 1));
+        filterInput.setPadding(dp(13), dp(10), dp(13), dp(10));
+        filterInput.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_INPUT, 14,
+                PhosphorTheme.BORDER_HAIRLINE, 1));
         LinearLayout.LayoutParams flp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        flp.bottomMargin = dp(10);
+        flp.bottomMargin = dp(12);
         root.addView(filterInput, flp);
 
-        final ScrollView sv = new ScrollView(this) {
-            @Override
-            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-                int maxH = Math.min(dp(460), (int) (getResources().getDisplayMetrics().heightPixels * 0.55f));
-                int clampedH = View.MeasureSpec.makeMeasureSpec(Math.max(dp(160), maxH), View.MeasureSpec.AT_MOST);
-                super.onMeasure(widthMeasureSpec, clampedH);
-            }
-        };
+        final ScrollView sv = new ScrollView(this);
+        sv.setVerticalScrollBarEnabled(false);
         final LinearLayout list = new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         sv.addView(list, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
         root.addView(sv, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         final TextView emptyView = new TextView(this);
         emptyView.setTextColor(TEXT_MUTED);
         emptyView.setTextSize(13f);
-        emptyView.setPadding(dp(4), dp(12), dp(4), dp(12));
+        emptyView.setPadding(dp(4), dp(16), dp(4), dp(16));
         emptyView.setVisibility(View.GONE);
         list.addView(emptyView);
 
@@ -322,14 +447,14 @@ public final class ChatActivity extends Activity {
         for (HelpCatalog.Card card : visibleCards) {
             LinearLayout box = new LinearLayout(this);
             box.setOrientation(LinearLayout.VERTICAL);
-            box.setBackground(rounded(SURFACE_RAISED, 14, BORDER, 1));
-            box.setPadding(dp(12), dp(10), dp(12), dp(10));
+            box.setBackground(PhosphorTheme.glassCard(this, 18));
+            box.setPadding(dp(14), dp(12), dp(14), dp(12));
 
             TextView title = new TextView(this);
             title.setText(card.title);
             title.setTextSize(15f);
             title.setTypeface(null, Typeface.BOLD);
-            title.setTextColor(Color.WHITE);
+            title.setTextColor(PhosphorTheme.TEXT_PRIMARY);
             box.addView(title);
 
             TextView body = new TextView(this);
@@ -337,7 +462,7 @@ public final class ChatActivity extends Activity {
             body.setTextSize(13.5f);
             body.setTextColor(TEXT_SOFT);
             body.setLineSpacing(dp(2), 1.0f);
-            body.setPadding(0, dp(4), 0, dp(4));
+            body.setPadding(0, dp(5), 0, dp(5));
             box.addView(body);
 
             if (!card.where.isEmpty()) {
@@ -352,7 +477,7 @@ public final class ChatActivity extends Activity {
                 TextView ev = new TextView(this);
                 ev.setText(styled("**Example:** " + card.example));
                 ev.setTextSize(12.5f);
-                ev.setTextColor(HOTPINK);
+                ev.setTextColor(PhosphorTheme.EMERALD);
                 ev.setPadding(0, dp(2), 0, 0);
                 box.addView(ev);
             }
@@ -367,7 +492,7 @@ public final class ChatActivity extends Activity {
 
             LinearLayout.LayoutParams blp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            blp.bottomMargin = dp(8);
+            blp.bottomMargin = dp(10);
             list.addView(box, blp);
             cardViews.add(box);
         }
@@ -401,11 +526,11 @@ public final class ChatActivity extends Activity {
             public void afterTextChanged(Editable s) { applyFilter.accept(s.toString()); }
         });
 
-        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Help: what this app can do")
-                .setView(root)
-                .setPositiveButton("Close", null)
-                .show();
+        screen.addView(root, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
+        Dialog helpDlg = PhosphorTheme.createFullScreenDialog(this, screen);
+        dlgRef[0] = helpDlg;
+        helpDlg.show();
     }
 
     private void showAboutDialog() {
@@ -419,16 +544,18 @@ public final class ChatActivity extends Activity {
             mf = ModelDownloader.loadManifest(this);
         } catch (Exception ignored) {}
         String text = AppInfo.aboutText(version, mf);
-        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("About " + AppInfo.APP_NAME)
-                .setMessage(text)
-                .setPositiveButton("OK", null)
-                .setNeutralButton("Copy source link", (d, w) -> {
+        PhosphorTheme.showMessageSheet(
+                this,
+                "About " + AppInfo.APP_NAME,
+                text,
+                null,
+                true,
+                PhosphorTheme.SheetAction.ghost("Copy source link", () -> {
                     android.content.ClipboardManager clip = (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
                     clip.setPrimaryClip(android.content.ClipData.newPlainText("Source URL", AppInfo.SOURCE_URL));
                     Toast.makeText(this, "Source URL copied.", Toast.LENGTH_SHORT).show();
-                })
-                .show();
+                }),
+                PhosphorTheme.SheetAction.primary("OK", null));
     }
 
     private String gpuCheckKey() {
@@ -556,17 +683,19 @@ public final class ChatActivity extends Activity {
                     updateActionButton();
                     setStatus("Ready", TEXT_MUTED, false);
                     String text = report.toString();
-                    new AlertDialog.Builder(this)
-                            .setTitle("Driver test")
-                            .setMessage(text)
-                            .setPositiveButton("Copy", (d, w) -> {
+                    PhosphorTheme.showMessageSheet(
+                            this,
+                            "Driver test",
+                            text,
+                            null,
+                            true,
+                            PhosphorTheme.SheetAction.ghost("Close", null),
+                            PhosphorTheme.SheetAction.primary("Copy", () -> {
                                 android.content.ClipboardManager clip =
                                         (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
                                 clip.setPrimaryClip(android.content.ClipData.newPlainText(AppInfo.APP_NAME + " driver test", text));
                                 Toast.makeText(this, "Copied. Paste it into your GitHub issue.", Toast.LENGTH_LONG).show();
-                            })
-                            .setNegativeButton("Close", null)
-                            .show();
+                            }));
                 });
             }
         });
@@ -609,15 +738,17 @@ public final class ChatActivity extends Activity {
         updateActionButton();
         TextView progress = new TextView(this);
         progress.setTextColor(TEXT_SOFT);
-        progress.setTextSize(13.5f);
-        progress.setPadding(dp(20), dp(12), dp(20), dp(4));
-        progress.setText("Checking file sizes...");
-        AlertDialog running = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Check installed model")
-                .setView(progress)
-                .setCancelable(false)
-                .setNegativeButton("Stop", (d, w) -> stop.set(true))
-                .show();
+        progress.setTextSize(13f);
+        progress.setTypeface(Typeface.MONOSPACE);
+        progress.setPadding(dp(4), dp(4), dp(4), dp(4));
+        progress.setText("Checking file sizes…");
+        Dialog running = PhosphorTheme.showMessageSheet(
+                this,
+                "Check installed model",
+                null,
+                progress,
+                false,
+                PhosphorTheme.SheetAction.danger("Stop", () -> stop.set(true)));
         final long started = System.nanoTime();
         final long[] lastShown = {0};
         new Thread(() -> {
@@ -654,29 +785,33 @@ public final class ChatActivity extends Activity {
 
     private void showModelCheckReport(ModelCheck.Report r, String err, File dir) {
         String text = r != null ? r.summary() : "The check failed: " + err;
-        AlertDialog.Builder b = new AlertDialog.Builder(this)
-                .setTitle("Check installed model")
-                .setMessage(text)
-                .setNegativeButton("Close", null)
-                .setNeutralButton("Copy", (d, w) -> {
-                    android.content.ClipboardManager clip =
-                            (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
-                    clip.setPrimaryClip(android.content.ClipData.newPlainText(AppInfo.APP_NAME + " model check", text));
-                    Toast.makeText(this, "Copied.", Toast.LENGTH_SHORT).show();
-                });
+        java.util.List<PhosphorTheme.SheetAction> acts = new java.util.ArrayList<>();
         final java.util.List<String> again = r != null ? r.toFetchAgain() : new java.util.ArrayList<>();
         if (!again.isEmpty()) {
-            b.setPositiveButton("Delete and download again", (d, w) -> {
+            acts.add(PhosphorTheme.SheetAction.danger("Delete and download again", () -> {
                 int gone = 0;
                 for (String path : again) if (new File(dir, path).delete()) gone++;
                 Toast.makeText(this, gone + " file(s) deleted. Download them again from the card, then restart the app.",
                         Toast.LENGTH_LONG).show();
                 refreshModelCheck();
-            });
+            }));
         } else if (r != null && r.count(ModelCheck.State.MISSING) > 0) {
-            b.setPositiveButton("Download", (d, w) -> refreshModelCheck());
+            acts.add(PhosphorTheme.SheetAction.primary("Download", this::refreshModelCheck));
         }
-        b.show();
+        acts.add(PhosphorTheme.SheetAction.ghost("Copy", () -> {
+            android.content.ClipboardManager clip =
+                    (android.content.ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            clip.setPrimaryClip(android.content.ClipData.newPlainText(AppInfo.APP_NAME + " model check", text));
+            Toast.makeText(this, "Copied.", Toast.LENGTH_SHORT).show();
+        }));
+        acts.add(PhosphorTheme.SheetAction.ghost("Close", null));
+        PhosphorTheme.showMessageSheet(
+                this,
+                "Check installed model",
+                text,
+                null,
+                true,
+                acts.toArray(new PhosphorTheme.SheetAction[0]));
     }
 
     private static String socName() {
@@ -692,15 +827,17 @@ public final class ChatActivity extends Activity {
                 + AppInfo.APP_NAME + " is based on LocalFrontier (tested on Galaxy Z Fold8 and Galaxy S26 Ultra); "
                 + "another phone's GPU driver can give different results even with the same chip. Tap Copy details to save diagnostics.");
         setStatus("GPU not supported yet", DOT_ERROR, false);
-        new AlertDialog.Builder(this)
-                .setTitle("GPU not supported yet")
-                .setMessage("The start-up check failed on this phone (" + socName() + "), so answers would be "
-                        + "wrong. You can still try, but expect garbage.")
-                .setPositiveButton("OK", null)
-                .setNeutralButton("Copy details", (d, w) -> copyDiagnostics())
-                .setNegativeButton("Try anyway", (d, w) ->
-                        getPreferences(0).edit().putBoolean(GPU_CHECK_OVERRIDE, true).apply())
-                .show();
+        PhosphorTheme.showMessageSheet(
+                this,
+                "GPU not supported yet",
+                "The start-up check failed on this phone (" + socName() + "), so answers would be "
+                        + "wrong. You can still try, but expect garbage.",
+                null,
+                true,
+                PhosphorTheme.SheetAction.primary("OK", null),
+                PhosphorTheme.SheetAction.ghost("Copy details", this::copyDiagnostics),
+                PhosphorTheme.SheetAction.danger("Try anyway", () ->
+                        getPreferences(0).edit().putBoolean(GPU_CHECK_OVERRIDE, true).apply()));
     }
 
     private LinearLayout splitRow;
@@ -709,12 +846,25 @@ public final class ChatActivity extends Activity {
     private LinearLayout canvasPane;
     private WebView canvasWebView;
     private TextView canvasEmptyHint;
+    private ScrollView canvasCodeScroll;
+    private TextView canvasCodeView;
+    private LinearLayout normalTopBar;
+    private LinearLayout canvasTopBar;
+    private TextView statusPillTop;
+    private PhosphorTheme.SegmentedControl canvasModeSeg;
+    private TextView canvasFullscreenBtn;
+    private VoiceOverlayView voiceOverlay;
+    private boolean voiceOverlayHiddenForText = false;
+    private boolean canvasCodeMode = false;
+    private boolean canvasFullscreen = false;
+    private float canvasSplitWeight = 0.52f;
 
     private ScrollView scroll;
     private LinearLayout messages;
     private LinearLayout welcomeContainer;
     private LinearLayout errorCardContainer;
 
+    private LinearLayout statusRow;
     private View statusDot;
     private TextView statusText;
     private ProgressBar statusSpinner;
@@ -794,7 +944,7 @@ public final class ChatActivity extends Activity {
 
     private LinearLayout composerBox;
     private EditText input;
-    private TextView attachBtn;
+    private ImageView attachBtn;
     private LinearLayout attachmentChipBar;
     private ImageView attachmentChipThumb;
     private TextView attachmentChipLabel;
@@ -804,7 +954,7 @@ public final class ChatActivity extends Activity {
     private TextView canvasToggleBtn;
     private TextView settingsBtn;
     private TextView thinkChipBtn;
-    private TextView voiceBtn;
+    private ImageView voiceBtn;
     private TextView actionBtn;
     private String dictationPrefix = "";
     private int nextBubbleSpeakId = 0;
@@ -896,9 +1046,9 @@ public final class ChatActivity extends Activity {
     private Drawable userGradient(int radiusDp) {
         GradientDrawable d = new GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                new int[]{DEEP_MAGENTA, PURPLE});
+                new int[]{PhosphorTheme.INDIGO_DARK, PhosphorTheme.INDIGO});
         d.setCornerRadius(dp(radiusDp));
-        d.setStroke(1, 0x24FFFFFF);
+        d.setStroke(1, 0x33FFFFFF);
         return d;
     }
 
@@ -913,7 +1063,7 @@ public final class ChatActivity extends Activity {
     private Drawable circleGradient() {
         GradientDrawable d = new GradientDrawable(
                 GradientDrawable.Orientation.TL_BR,
-                new int[]{DEEP_MAGENTA, PURPLE});
+                new int[]{PhosphorTheme.INDIGO_DARK, PhosphorTheme.INDIGO});
         d.setShape(GradientDrawable.OVAL);
         return d;
     }
@@ -931,6 +1081,7 @@ public final class ChatActivity extends Activity {
     /** The welcome screen's mode line; rewritten when Settings changes the mode. */
     private TextView welcomeSpec;
     private TextView memReadout;
+    private TextView memSubReadout;
     private volatile boolean destroyed;
 
     /**
@@ -945,6 +1096,7 @@ public final class ChatActivity extends Activity {
     }
 
     private String welcomeSpecText() {
+        if (EngineSetup.ternaryPackActive(this)) return "35B MoE · ternary experts · On-device Vulkan";
         return "35B MoE · NVFP4 · On-device Vulkan\n" + (fastModeOn()
                 ? "Fast mode is on: 2-bit experts, faster and a little less exact. Exact mode is in Settings."
                 : "Exact mode is on. Fast mode (faster, a little less exact) is in Settings.");
@@ -1018,8 +1170,10 @@ public final class ChatActivity extends Activity {
         if (thinkChipBtn == null) return;
         boolean on = !EngineSetup.EFFORT_OFF.equals(reasoningEffort);
         thinkChipBtn.setText(effortChipLabel(reasoningEffort));
-        thinkChipBtn.setTextColor(on ? Color.WHITE : TEXT_MUTED);
-        thinkChipBtn.setBackground(on ? userGradient(14) : rounded(SURFACE_RAISED, 14, BORDER, 1));
+        thinkChipBtn.setTextColor(on ? PhosphorTheme.INDIGO_TINT : TEXT_MUTED);
+        thinkChipBtn.setBackground(PhosphorTheme.rounded(this,
+                on ? PhosphorTheme.INDIGO_BG : PhosphorTheme.SURFACE_ROW, 99,
+                on ? PhosphorTheme.INDIGO_BORDER : PhosphorTheme.BORDER_HAIRLINE, 1));
     }
 
     @Override
@@ -1027,8 +1181,8 @@ public final class ChatActivity extends Activity {
         super.onCreate(b);
 
         Window w = getWindow();
-        w.setStatusBarColor(BG);
-        w.setNavigationBarColor(BG);
+        w.setStatusBarColor(PhosphorTheme.BG_CANVAS);
+        w.setNavigationBarColor(PhosphorTheme.BG_CANVAS);
 
         // Launch flag for testing over adb: am start ... --ez top6 true|false (saved like the settings checkbox).
         if (getIntent() != null && getIntent().hasExtra("top6")) {
@@ -1040,43 +1194,32 @@ public final class ChatActivity extends Activity {
         reasoningEffort = EngineSetup.defaultReasoningEffort(this);
         applyEngineEnv(fastModeOn());
 
+        FrameLayout outerRoot = new FrameLayout(this);
+        outerRoot.setBackgroundColor(PhosphorTheme.BG_CANVAS);
+        PhosphorTheme.applySystemBarInsets(outerRoot, true);
+
         LinearLayout root = new LinearLayout(this);
         root.setOrientation(LinearLayout.VERTICAL);
-        root.setBackgroundColor(BG);
-        root.setOnApplyWindowInsetsListener((v, insets) -> {
-            if (android.os.Build.VERSION.SDK_INT >= 30) {
-                android.graphics.Insets sys = insets.getInsets(
-                        android.view.WindowInsets.Type.systemBars()
-                                | android.view.WindowInsets.Type.ime()
-                                | android.view.WindowInsets.Type.displayCutout());
-                v.setPadding(sys.left, sys.top, sys.right, sys.bottom);
-            } else {
-                v.setPadding(
-                        insets.getSystemWindowInsetLeft(),
-                        insets.getSystemWindowInsetTop(),
-                        insets.getSystemWindowInsetRight(),
-                        insets.getSystemWindowInsetBottom());
-            }
-            return insets;
-        });
-        setContentView(root);
+        root.setBackgroundColor(PhosphorTheme.BG_CANVAS);
+        outerRoot.addView(root, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
-        // 1. Top Navigation Bar
+        // 1. Top Navigation Bar (switches between normal 48dp OLED bar and Live Canvas Studio bar)
         root.addView(buildTopBar(), new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         View topHairline = new View(this);
-        topHairline.setBackgroundColor(BORDER);
+        topHairline.setBackgroundColor(PhosphorTheme.BORDER_SUBTLE);
         root.addView(topHairline, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 1));
 
-        // 2. Main Body: Horizontal split (vertical divider) — Chat on left, Live Canvas on right
+        // 2. Main Body: Chat + Live Canvas Studio (vertical split in portrait, side-by-side in landscape)
         splitRow = new LinearLayout(this);
         splitRow.setOrientation(LinearLayout.HORIZONTAL);
         root.addView(splitRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        // Left pane: Chat (Scroll + Telemetry + Composer)
+        // Chat pane: Scroll + Telemetry + Floating Bottom-Thumb Glass Dock
         chatPane = new LinearLayout(this);
         chatPane.setOrientation(LinearLayout.VERTICAL);
         splitRow.addView(chatPane, new LinearLayout.LayoutParams(
@@ -1088,7 +1231,7 @@ public final class ChatActivity extends Activity {
 
         LinearLayout scrollContent = new LinearLayout(this);
         scrollContent.setOrientation(LinearLayout.VERTICAL);
-        scrollContent.setPadding(dp(14), dp(14), dp(14), dp(12));
+        scrollContent.setPadding(dp(16), dp(12), dp(16), dp(12));
         scroll.addView(scrollContent, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
 
@@ -1110,22 +1253,66 @@ public final class ChatActivity extends Activity {
         chatPane.addView(buildTelemetryBar(), new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // Composer bar
+        // Floating smoked-glass bottom-thumb dock (Mode pills + Composer)
         chatPane.addView(buildComposerBar(), new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // Vertical divider + Right pane: Live Canvas WebView (hidden until Canvas toggled ON)
-        splitDivider = new View(this);
-        splitDivider.setBackgroundColor(BORDER_STRONG);
+        // Draggable split handle + Live Canvas Studio pane (hidden until Canvas toggled ON)
+        splitDivider = buildSplitDragHandle();
         splitDivider.setVisibility(View.GONE);
         splitRow.addView(splitDivider, new LinearLayout.LayoutParams(
-                dp(1), LinearLayout.LayoutParams.MATCH_PARENT));
+                dp(18), LinearLayout.LayoutParams.MATCH_PARENT));
 
         canvasPane = buildCanvasPane();
         canvasPane.setVisibility(View.GONE);
         splitRow.addView(canvasPane, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.MATCH_PARENT, 1f));
         layoutSplit();
+
+        // Full-screen pure-black Hands-free Voice OLED overlay
+        voiceOverlay = new VoiceOverlayView(this, new VoiceOverlayView.Host() {
+            @Override public void onVoiceMuteToggle() {
+                if (voice != null && voice.active()) {
+                    voice.setMuted(!voice.muted());
+                    voiceOverlay.setPhase(voice.muted() ? SpeechLoop.PHASE_MUTED : SpeechLoop.PHASE_LISTENING, voice.muted());
+                }
+            }
+            @Override public void onVoiceCenterTap() {
+                if (busy) {
+                    stoppedByUser = true;
+                    WebTools.cancelActive();
+                    java.util.concurrent.CountDownLatch l = activeConfirmLatch;
+                    if (l != null) l.countDown();
+                    EngineBridge.stop();
+                    setStatus("Stopping…", HOTPINK, true);
+                } else if (voice != null) {
+                    voice.tapCenterAction();
+                }
+            }
+            @Override public void onVoiceTextView() {
+                voiceOverlayHiddenForText = true;
+                voiceOverlay.stopAnimating();
+                voiceOverlay.setVisibility(View.GONE);
+            }
+            @Override public void onVoiceEnd() {
+                voiceOverlayHiddenForText = false;
+                if (voice != null) voice.stop();
+                voiceOverlay.stopAnimating();
+                voiceOverlay.setVisibility(View.GONE);
+            }
+            @Override public void onVoiceCycleRate() {
+                float cur = voice != null ? voice.speechRate() : SpeechText.DEFAULT_SPEECH_RATE;
+                float next = cur < 1.0f ? 1.0f : (cur < 1.2f ? 1.2f : (cur < 1.4f ? 1.4f : 0.8f));
+                getPreferences(0).edit().putFloat("voice_speech_rate", next).apply();
+                if (voice != null) voice.speechRate(next);
+                voiceOverlay.refreshThermalAndMeta();
+            }
+        });
+        voiceOverlay.setVisibility(View.GONE);
+        outerRoot.addView(voiceOverlay, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        setContentView(outerRoot);
 
         // Setup rendered answers & voice loop (Item 7: dictation, hands-free loop, per-answer speaker button)
         answerRenderer = new AnswerRenderer(this, new AnswerRenderer.LinkOpener() {
@@ -1138,8 +1325,30 @@ public final class ChatActivity extends Activity {
         });
         voice = new SpeechLoop(this, new SpeechLoop.Host() {
             public void transcript(String text) {
+                if (voiceOverlay != null) {
+                    voiceOverlay.setCaption(text, true);
+                    voiceOverlay.setPhase(SpeechLoop.PHASE_THINKING, false);
+                }
                 input.setText(text);
                 submit();
+            }
+
+            public void partialTranscript(String text) {
+                if (voiceOverlay != null && voiceOverlay.getVisibility() == View.VISIBLE) {
+                    voiceOverlay.setCaption(text, true);
+                }
+            }
+
+            public void voiceRms(float rms) {
+                if (voiceOverlay != null && voiceOverlay.getVisibility() == View.VISIBLE) {
+                    voiceOverlay.onRms(rms);
+                }
+            }
+
+            public void voicePhase(String phase) {
+                if (voiceOverlay != null) {
+                    voiceOverlay.setPhase(phase, voice != null && voice.muted());
+                }
             }
 
             public void dictationText(String text, boolean finalResult) {
@@ -1164,8 +1373,19 @@ public final class ChatActivity extends Activity {
             public void voiceActive(boolean active) {
                 if (active) {
                     getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    if (voiceOverlay != null && !voiceOverlayHiddenForText) {
+                        voiceOverlay.setVisibility(View.VISIBLE);
+                        voiceOverlay.setCaption("", false);
+                        voiceOverlay.setPhase(SpeechLoop.PHASE_LISTENING, false);
+                        voiceOverlay.startAnimating();
+                    }
                 } else {
                     getWindow().clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+                    voiceOverlayHiddenForText = false;
+                    if (voiceOverlay != null) {
+                        voiceOverlay.stopAnimating();
+                        voiceOverlay.setVisibility(View.GONE);
+                    }
                 }
                 updateHandsFreeButton(active);
                 updateActionButton();
@@ -1190,6 +1410,8 @@ public final class ChatActivity extends Activity {
         updateNewChatButton();
         updateVoiceButton(false);
         updateHandsFreeButton(false);
+        refreshTopStatusPill();
+        refreshChatsCountBadge();
         if (b != null && b.getBoolean(STATE_HANDS_FREE, false) && EngineBridge.ready()) {
             voice.restoreHandsFreeDesired(true);
         }
@@ -1209,6 +1431,27 @@ public final class ChatActivity extends Activity {
         // Sweep orphaned .tfs.tmp files on worker (serialized with state saves so an active temp file is never touched).
         worker.execute(() -> StateStore.sweepOrphanedTemps(getFilesDir()));
         if (b == null) handleIncomingShareIntent(getIntent());
+    }
+
+    @Override
+    public void onBackPressed() {
+        if (voiceOverlay != null && voiceOverlay.getVisibility() == View.VISIBLE) {
+            voiceOverlayHiddenForText = false;
+            if (voice != null) voice.stop();
+            voiceOverlay.stopAnimating();
+            voiceOverlay.setVisibility(View.GONE);
+            return;
+        }
+        if (canvasFullscreen) {
+            setCanvasFullscreen(false);
+            return;
+        }
+        if (canvasMode && !busy) {
+            toggleCanvasMode();
+            saveChat();
+            return;
+        }
+        super.onBackPressed();
     }
 
     @Override
@@ -1256,10 +1499,11 @@ public final class ChatActivity extends Activity {
 
     private void updateActiveModelViews() {
         String name = activeModelDisplayName();
-        if (headerModelTitle != null) headerModelTitle.setText(name + " ▾");
+        String shortName = activeModelShortName();
+        if (headerModelTitle != null) headerModelTitle.setText(shortName + " ▾");
         if (welcomeModelTitle != null) welcomeModelTitle.setText(name);
         if (welcomeSpec != null) welcomeSpec.setText(welcomeSpecText());
-        if (input != null) input.setHint("Message " + name + "...");
+        if (input != null) input.setHint("Ask " + shortName + "…");
     }
 
     private ModelManagerDialog.Host modelManagerHost() {
@@ -1267,6 +1511,8 @@ public final class ChatActivity extends Activity {
             @Override public EngineCaps caps() { return currentCaps(); }
             @Override public boolean isBusy() { return busy; }
             @Override public java.util.concurrent.ExecutorService ioExecutor() { return ioWorker; }
+            @Override public int activeWindow() { return ChatActivity.this.activeWindow(); }
+            @Override public void onFreeRam() { openMemoryCleaner(); }
 
             @Override
             public void onSwitchModel(ModelCatalog.ModelEntry target) {
@@ -1346,7 +1592,7 @@ public final class ChatActivity extends Activity {
             EngineBridge.unloadEngine();
             ModelCatalog.setActiveModelId(ChatActivity.this, target.id);
             File targetDir = ModelCatalog.modelDir(extDir, target);
-            String packHash = ModelCatalog.computePackHash(targetDir, target);
+            String packHash = statePackHashFor(targetDir, target);
             final boolean hasSavedForTarget = openChatId != null
                     && StateStore.hasState(filesDir, openChatId, target.id, packHash);
             modelLoadedOnce = false;
@@ -1734,174 +1980,369 @@ public final class ChatActivity extends Activity {
     }
 
     private View buildTopBar() {
-        LinearLayout bar = new LinearLayout(this);
-        bar.setOrientation(LinearLayout.HORIZONTAL);
-        bar.setGravity(Gravity.CENTER_VERTICAL);
-        bar.setBackgroundColor(0xEB08080C);
-        bar.setPadding(dp(12), dp(12), dp(12), dp(10));
+        FrameLayout container = new FrameLayout(this);
+        container.setBackgroundColor(PhosphorTheme.BG_CANVAS);
 
-        // Left: New chat pill
-        newChatBtn = new TextView(this);
-        newChatBtn.setText("+ New");
-        newChatBtn.setTextSize(13);
-        newChatBtn.setTypeface(null, Typeface.BOLD);
-        newChatBtn.setTextColor(LAVENDER);
-        newChatBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        newChatBtn.setBackground(rounded(SURFACE, 14, BORDER, 1));
-        newChatBtn.setOnClickListener(v -> clearChat());
-        bar.addView(newChatBtn);
+        // --- 1. Minimal 48dp Phosphor OLED Home/Chat Top Bar ---
+        normalTopBar = new LinearLayout(this);
+        normalTopBar.setOrientation(LinearLayout.HORIZONTAL);
+        normalTopBar.setGravity(Gravity.CENTER_VERTICAL);
+        normalTopBar.setBackgroundColor(PhosphorTheme.BG_CANVAS);
+        normalTopBar.setPadding(dp(14), dp(8), dp(14), dp(8));
+        normalTopBar.setMinimumHeight(dp(48));
 
-        chatsBtn = new TextView(this);
-        chatsBtn.setText("Chats");
-        chatsBtn.setTextSize(13);
-        chatsBtn.setTypeface(null, Typeface.BOLD);
-        chatsBtn.setTextColor(LAVENDER);
-        chatsBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        chatsBtn.setBackground(rounded(SURFACE, 14, BORDER, 1));
-        chatsBtn.setOnClickListener(v -> showChats());
-        LinearLayout.LayoutParams chatsLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        chatsLp.setMargins(dp(6), 0, 0, 0);
-        bar.addView(chatsBtn, chatsLp);
-
-        // Center: model title + app name and mark
-        LinearLayout titleCol = new LinearLayout(this);
-        titleCol.setOrientation(LinearLayout.VERTICAL);
-        titleCol.setGravity(Gravity.CENTER_HORIZONTAL);
-        LinearLayout.LayoutParams centerLp = new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        centerLp.setMargins(dp(8), 0, dp(8), 0);
-
-        TextView title = new TextView(this);
-        title.setText(activeModelDisplayName() + " ▾");
-        title.setTextSize(15);
-        title.setTypeface(null, Typeface.BOLD);
-        title.setTextColor(Color.WHITE);
-        title.setSingleLine(true);
-        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        headerModelTitle = title;
-        titleCol.addView(title);
-        titleCol.setClickable(true);
-        titleCol.setFocusable(true);
-        titleCol.setOnClickListener(v -> ModelManagerDialog.showQuickSwitcher(this, modelManagerHost()));
-
-        LinearLayout subRow = new LinearLayout(this);
-        subRow.setOrientation(LinearLayout.HORIZONTAL);
-        subRow.setGravity(Gravity.CENTER_VERTICAL);
+        // Left: Model pill ([Mark activeModelShortName ▾]) -> quick switcher
+        LinearLayout modelPill = new LinearLayout(this);
+        modelPill.setOrientation(LinearLayout.HORIZONTAL);
+        modelPill.setGravity(Gravity.CENTER_VERTICAL);
+        modelPill.setPadding(dp(9), dp(6), dp(10), dp(6));
+        modelPill.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_ROW, 99,
+                PhosphorTheme.BORDER_HAIRLINE, 1));
+        modelPill.setClickable(true);
+        modelPill.setFocusable(true);
+        modelPill.setOnClickListener(v -> ModelManagerDialog.showQuickSwitcher(this, modelManagerHost()));
 
         ImageView smallLogo = new ImageView(this);
         smallLogo.setImageResource(R.drawable.tritspeed_mark);
-        subRow.addView(smallLogo, new LinearLayout.LayoutParams(dp(13), dp(13)));
+        LinearLayout.LayoutParams sllp = new LinearLayout.LayoutParams(dp(16), dp(16));
+        sllp.setMarginEnd(dp(7));
+        modelPill.addView(smallLogo, sllp);
 
-        TextView sub = new TextView(this);
-        sub.setText(" " + AppInfo.APP_NAME + " · on-device");
-        sub.setTextSize(10.5f);
-        sub.setTextColor(TEXT_MUTED);
-        sub.setSingleLine(true);
-        sub.setEllipsize(android.text.TextUtils.TruncateAt.END);
-        subRow.addView(sub);
+        TextView title = new TextView(this);
+        title.setText(activeModelShortName() + " ▾");
+        title.setTextSize(13.5f);
+        title.setTypeface(null, Typeface.BOLD);
+        title.setTextColor(PhosphorTheme.TEXT_PRIMARY);
+        title.setSingleLine(true);
+        title.setEllipsize(android.text.TextUtils.TruncateAt.END);
+        headerModelTitle = title;
+        modelPill.addView(title);
+        LinearLayout.LayoutParams mplp = new LinearLayout.LayoutParams(
+                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        mplp.setMarginEnd(dp(8));
+        normalTopBar.addView(modelPill, mplp);
 
-        titleCol.addView(subRow);
-        bar.addView(titleCol, centerLp);
-
-        // Right: Hands-free toggle + Canvas split toggle + Settings (Cool toggle lives in the status strip)
-        handsFreeBtn = new TextView(this);
-        handsFreeBtn.setText("Hands-free");
-        handsFreeBtn.setTextSize(11.5f);
-        handsFreeBtn.setTypeface(null, Typeface.BOLD);
-        handsFreeBtn.setTextColor(TEXT_MUTED);
-        handsFreeBtn.setPadding(dp(9), dp(6), dp(9), dp(6));
-        handsFreeBtn.setBackground(rounded(SURFACE, 14, BORDER, 1));
-        handsFreeBtn.setOnClickListener(v -> {
-            if (!EngineBridge.ready()) return;
-            if (busy && !voice.active() && !voice.handsFreeDesired()) {
-                Toast.makeText(this, "Wait for the current task to finish before starting Hands-free.", Toast.LENGTH_SHORT).show();
-                return;
-            }
-            voice.toggleHandsFree();
-        });
-        LinearLayout.LayoutParams hfLp = new LinearLayout.LayoutParams(
+        // Right: [LOCAL / WEB / °C] status pill -> Tools & Connect Hub
+        statusPillTop = PhosphorTheme.pillEmerald(this, "LOCAL");
+        statusPillTop.setOnClickListener(v -> showToolsHub());
+        LinearLayout.LayoutParams stplp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        hfLp.setMarginEnd(dp(6));
-        bar.addView(handsFreeBtn, hfLp);
-        canvasToggleBtn = new TextView(this);
-        canvasToggleBtn.setText("Canvas");
-        canvasToggleBtn.setTextSize(12);
-        canvasToggleBtn.setTypeface(null, Typeface.BOLD);
-        canvasToggleBtn.setTextColor(TEXT_MUTED);
-        canvasToggleBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        canvasToggleBtn.setBackground(rounded(SURFACE, 14, BORDER, 1));
-        canvasToggleBtn.setOnClickListener(v -> {
-            toggleCanvasMode();
-            saveChat();
-        });
-        LinearLayout.LayoutParams canvasLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        canvasLp.setMarginEnd(dp(6));
-        bar.addView(canvasToggleBtn, canvasLp);
+        stplp.setMarginEnd(dp(8));
+        normalTopBar.addView(statusPillTop, stplp);
 
-        settingsBtn = new TextView(this);
-        settingsBtn.setText("···");
-        settingsBtn.setTextSize(15);
+        // [+] New chat circle button
+        newChatBtn = PhosphorTheme.circleIconBtn(this, "+", 32);
+        newChatBtn.setTextSize(18f);
+        newChatBtn.setContentDescription("New chat");
+        newChatBtn.setOnClickListener(v -> clearChat());
+        LinearLayout.LayoutParams nclp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        nclp.setMarginEnd(dp(6));
+        normalTopBar.addView(newChatBtn, nclp);
+
+        // [···] Overflow sheet (Models / Tools & Connect / Settings / Help / Diagnostics / About)
+        settingsBtn = PhosphorTheme.circleIconBtn(this, "···", 32);
+        settingsBtn.setTextSize(15f);
         settingsBtn.setTypeface(null, Typeface.BOLD);
-        settingsBtn.setTextColor(LAVENDER);
-        settingsBtn.setGravity(Gravity.CENTER);
-        settingsBtn.setBackground(rounded(SURFACE, 14, BORDER, 1));
-        settingsBtn.setOnClickListener(v -> showVoiceSettings());
-        bar.addView(settingsBtn, new LinearLayout.LayoutParams(dp(34), dp(30)));
+        settingsBtn.setContentDescription("More options");
+        settingsBtn.setOnClickListener(v -> showOverflowMenu());
+        normalTopBar.addView(settingsBtn);
 
-        return bar;
+        container.addView(normalTopBar, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+
+        // --- 2. Live HTML Canvas Studio Top Bar (← | Preview|Code | ↻ | ↗ | ⛶) ---
+        canvasTopBar = new LinearLayout(this);
+        canvasTopBar.setOrientation(LinearLayout.HORIZONTAL);
+        canvasTopBar.setGravity(Gravity.CENTER_VERTICAL);
+        canvasTopBar.setBackgroundColor(PhosphorTheme.BG_CANVAS);
+        canvasTopBar.setPadding(dp(14), dp(8), dp(14), dp(8));
+        canvasTopBar.setMinimumHeight(dp(48));
+        canvasTopBar.setVisibility(View.GONE);
+
+        ImageView exitCanvasBtn = PhosphorTheme.circleVectorBtn(this, R.drawable.ic_phosphor_back, 34, 18,
+                PhosphorTheme.TEXT_PRIMARY, 0x16FFFFFF, PhosphorTheme.BORDER_HAIRLINE);
+        exitCanvasBtn.setContentDescription("Exit Canvas");
+        exitCanvasBtn.setOnClickListener(v -> {
+            if (canvasFullscreen) {
+                setCanvasFullscreen(false);
+            } else {
+                toggleCanvasMode();
+                saveChat();
+            }
+        });
+        canvasTopBar.addView(exitCanvasBtn);
+
+        canvasModeSeg = new PhosphorTheme.SegmentedControl(
+                this, new String[]{"Preview", "Code"}, 0, false, true);
+        canvasModeSeg.setOnSelectListener(idx -> setCanvasCodeMode(idx == 1));
+        LinearLayout.LayoutParams cslp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cslp.setMarginStart(dp(10));
+        canvasTopBar.addView(canvasModeSeg, cslp);
+
+        canvasTopBar.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView reloadBtn = PhosphorTheme.circleIconBtn(this, "↻", 32);
+        reloadBtn.setContentDescription("Reload Canvas");
+        reloadBtn.setOnClickListener(v -> {
+            if (lastCanvasHtml != null) loadCanvasHtml(lastCanvasHtml);
+            else Toast.makeText(this, "No HTML page loaded yet", Toast.LENGTH_SHORT).show();
+        });
+        canvasTopBar.addView(reloadBtn);
+
+        TextView shareBtn = PhosphorTheme.circleIconBtn(this, "↗", 32);
+        shareBtn.setContentDescription("Share HTML");
+        shareBtn.setOnClickListener(v -> shareCanvasHtml());
+        LinearLayout.LayoutParams shlp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        shlp.setMarginStart(dp(6));
+        canvasTopBar.addView(shareBtn, shlp);
+
+        canvasFullscreenBtn = PhosphorTheme.circleIconBtn(this, "⛶", 32);
+        canvasFullscreenBtn.setContentDescription("Toggle Canvas fullscreen");
+        canvasFullscreenBtn.setOnClickListener(v -> setCanvasFullscreen(!canvasFullscreen));
+        LinearLayout.LayoutParams fslp = new LinearLayout.LayoutParams(dp(32), dp(32));
+        fslp.setMarginStart(dp(6));
+        canvasTopBar.addView(canvasFullscreenBtn, fslp);
+
+        container.addView(canvasTopBar, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+
+        return container;
+    }
+
+    private void showOverflowMenu() {
+        String[] labels = {
+                "Models (" + activeModelShortName() + ")",
+                "Tools & Connect",
+                "Settings",
+                "Help: what tritspeed can do offline",
+                "Copy diagnostics",
+                "About " + AppInfo.APP_NAME + " & Licences"
+        };
+        String[] subs = {
+                "Switch, download, import or verify local models",
+                "Phone actions, Web lookups, Local Library & Wi-Fi Server",
+                "Engine, Voice, Privacy & Server tabs",
+                "Searchable offline guide",
+                "App, chip & GPU telemetry (no chat text)",
+                "AGPL-3.0 source & model attributions"
+        };
+        PhosphorTheme.showOptionSheet(this, AppInfo.APP_NAME, labels, subs, -1, which -> {
+            switch (which) {
+                case 0: ModelManagerDialog.show(this, modelManagerHost()); break;
+                case 1: showToolsHub(); break;
+                case 2: showVoiceSettings(0); break;
+                case 3: showHelpDialog(); break;
+                case 4: copyDiagnostics(); break;
+                case 5: showAboutDialog(); break;
+            }
+        });
+    }
+
+    private void showToolsHub() {
+        if (busy) {
+            Toast.makeText(this, "Wait for generation to finish before changing tools", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        new ToolsHubSheet(this, new ToolsHubSheet.Host() {
+            @Override public boolean isBusy() { return busy; }
+            @Override public ExecutorService libraryWorker() { return libraryWorker; }
+            @Override public void onToolsSettingsChanged(boolean promptResetNeeded) {
+                refreshTopStatusPill();
+                if (promptResetNeeded) {
+                    applyEngineEnv(fastModeOn());
+                    clearChat();
+                }
+            }
+            @Override public void onAddLibraryFolder() { launchLibraryFolderPicker(); }
+            @Override public void onReindexLibrary() { runLibraryReindexNow(); }
+            @Override public void onForgetSavedDocuments(Runnable onDone) { forgetAllSavedDocuments(onDone); }
+            @Override public void onOpenConnectedApps() { showConnectedApps(); }
+            @Override public void onOpenServerInfo() { showServerInfo(); }
+            @Override public void onOpenFullSettings(int tabIndex) { showVoiceSettings(tabIndex); }
+        }).show();
+    }
+
+    private void refreshTopStatusPill() {
+        if (statusPillTop == null) return;
+        boolean webOn = WebTools.enabled(this);
+        boolean cool = EngineSetup.coolMode(this);
+        Float temp = Pace.batteryTempC(this);
+        if (temp != null && temp >= 44.0f) {
+            statusPillTop.setText(String.format(java.util.Locale.US, "%.0f°C", temp));
+            statusPillTop.setTextColor(PhosphorTheme.DANGER_TEXT);
+            statusPillTop.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.DANGER_BG, 99, PhosphorTheme.DANGER_BORDER, 1));
+        } else if (webOn) {
+            statusPillTop.setText(temp != null
+                    ? String.format(java.util.Locale.US, "WEB · %.0f°C", temp)
+                    : "WEB");
+            statusPillTop.setTextColor(PhosphorTheme.INDIGO_TINT);
+            statusPillTop.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.INDIGO_BG, 99, PhosphorTheme.INDIGO_BORDER, 1));
+        } else if (cool && temp != null) {
+            statusPillTop.setText(String.format(java.util.Locale.US, "%.0f°C · Cool", temp));
+            statusPillTop.setTextColor(PhosphorTheme.EMERALD);
+            statusPillTop.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.EMERALD_BG, 99, PhosphorTheme.EMERALD_BORDER, 1));
+        } else {
+            statusPillTop.setText(temp != null
+                    ? String.format(java.util.Locale.US, "LOCAL · %.0f°C", temp)
+                    : "LOCAL");
+            statusPillTop.setTextColor(PhosphorTheme.EMERALD);
+            statusPillTop.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.EMERALD_BG, 99, PhosphorTheme.EMERALD_BORDER, 1));
+        }
+    }
+
+    private void refreshChatsCountBadge() {
+        if (chatsBtn == null) return;
+        final File filesDir = getFilesDir();
+        ioWorker.execute(() -> {
+            int n = ChatStore.list(filesDir).size();
+            onUi(() -> {
+                if (chatsBtn != null) chatsBtn.setText(n > 0 ? ("Chats (" + n + ")") : "Chats");
+            });
+        });
+    }
+
+    private void shareCanvasHtml() {
+        if (lastCanvasHtml == null || lastCanvasHtml.trim().isEmpty()) {
+            Toast.makeText(this, "No HTML page to share yet", Toast.LENGTH_SHORT).show();
+            return;
+        }
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType("text/plain");
+        send.putExtra(Intent.EXTRA_SUBJECT, "tritspeed Canvas HTML");
+        send.putExtra(Intent.EXTRA_TEXT, lastCanvasHtml);
+        try {
+            startActivity(Intent.createChooser(send, "Share Canvas HTML"));
+        } catch (Exception e) {
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("Canvas HTML", lastCanvasHtml));
+                Toast.makeText(this, "Canvas HTML copied to clipboard", Toast.LENGTH_SHORT).show();
+            }
+        }
+    }
+
+    private void setCanvasCodeMode(boolean code) {
+        canvasCodeMode = code;
+        if (canvasModeSeg != null && canvasModeSeg.getSelected() != (code ? 1 : 0)) {
+            canvasModeSeg.setSelected(code ? 1 : 0, false);
+        }
+        if (canvasWebView != null) canvasWebView.setVisibility(code ? View.GONE : View.VISIBLE);
+        if (canvasCodeScroll != null) {
+            canvasCodeScroll.setVisibility(code ? View.VISIBLE : View.GONE);
+            if (code && canvasCodeView != null) {
+                if (lastCanvasHtml == null || lastCanvasHtml.trim().isEmpty()) {
+                    canvasCodeView.setText("<!-- Ask tritspeed to build an HTML/Canvas page -->");
+                } else {
+                    canvasCodeView.setText(styled("```html\n" + lastCanvasHtml + "\n```"));
+                }
+            }
+        }
+        if (canvasEmptyHint != null) {
+            canvasEmptyHint.setVisibility((!code && lastCanvasHtml == null) ? View.VISIBLE : View.GONE);
+        }
+    }
+
+    private void setCanvasFullscreen(boolean full) {
+        canvasFullscreen = full;
+        if (canvasFullscreenBtn != null) {
+            canvasFullscreenBtn.setText(full ? "↙" : "⛶");
+            canvasFullscreenBtn.setTextColor(full ? PhosphorTheme.INDIGO_TINT : PhosphorTheme.TEXT_SOFT);
+            canvasFullscreenBtn.setBackground(PhosphorTheme.circle(
+                    full ? PhosphorTheme.INDIGO_BG : 0x10FFFFFF,
+                    full ? PhosphorTheme.INDIGO_BORDER : 0, full ? 1 : 0));
+        }
+        if (chatPane != null) chatPane.setVisibility(full ? View.GONE : View.VISIBLE);
+        if (splitDivider != null) splitDivider.setVisibility((canvasMode && !full) ? View.VISIBLE : View.GONE);
+        if (canvasPane != null && canvasMode) {
+            layoutSplit();
+        }
+    }
+
+    private View buildSplitDragHandle() {
+        FrameLayout handleWrap = new FrameLayout(this);
+        handleWrap.setBackgroundColor(PhosphorTheme.BG_CANVAS);
+        View pill = new View(this);
+        pill.setBackground(PhosphorTheme.rounded(this, 0x38FFFFFF, 99, 0, 0));
+        pill.setTag("drag_pill");
+        FrameLayout.LayoutParams plp = new FrameLayout.LayoutParams(dp(40), dp(4), Gravity.CENTER);
+        handleWrap.addView(pill, plp);
+        handleWrap.setOnTouchListener(new View.OnTouchListener() {
+            private float startPos;
+            private float startWeight;
+            @Override
+            public boolean onTouch(View v, MotionEvent ev) {
+                boolean portrait = isPortrait();
+                int total = portrait ? splitRow.getHeight() : splitRow.getWidth();
+                if (total <= 0) return false;
+                switch (ev.getActionMasked()) {
+                    case MotionEvent.ACTION_DOWN:
+                        startPos = portrait ? ev.getRawY() : ev.getRawX();
+                        startWeight = canvasSplitWeight;
+                        return true;
+                    case MotionEvent.ACTION_MOVE:
+                        float cur = portrait ? ev.getRawY() : ev.getRawX();
+                        float delta = (cur - startPos) / (float) total;
+                        float next = portrait ? (startWeight + delta) : (startWeight - delta);
+                        canvasSplitWeight = Math.max(0.25f, Math.min(0.78f, next));
+                        applySplitWeights();
+                        return true;
+                    case MotionEvent.ACTION_UP:
+                    case MotionEvent.ACTION_CANCEL:
+                        return true;
+                }
+                return false;
+            }
+        });
+        return handleWrap;
+    }
+
+    private void applySplitWeights() {
+        if (canvasPane == null || chatPane == null) return;
+        LinearLayout.LayoutParams cp = (LinearLayout.LayoutParams) canvasPane.getLayoutParams();
+        LinearLayout.LayoutParams chp = (LinearLayout.LayoutParams) chatPane.getLayoutParams();
+        if (cp != null && chp != null) {
+            cp.weight = canvasFullscreen ? 1f : canvasSplitWeight;
+            chp.weight = canvasFullscreen ? 0f : (1f - canvasSplitWeight);
+            canvasPane.setLayoutParams(cp);
+            chatPane.setLayoutParams(chp);
+        }
     }
 
     private View buildTelemetryBar() {
         LinearLayout wrapper = new LinearLayout(this);
         wrapper.setOrientation(LinearLayout.VERTICAL);
+        wrapper.setBackgroundColor(PhosphorTheme.BG_CANVAS);
 
-        View hairline = new View(this);
-        hairline.setBackgroundColor(BORDER);
-        wrapper.addView(hairline, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, 1));
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setBackgroundColor(0xD115151E);
-        row.setPadding(dp(12), dp(6), dp(12), dp(6));
+        statusRow = new LinearLayout(this);
+        statusRow.setOrientation(LinearLayout.HORIZONTAL);
+        statusRow.setGravity(Gravity.CENTER_VERTICAL);
+        statusRow.setBackgroundColor(PhosphorTheme.BG_CANVAS);
+        statusRow.setPadding(dp(16), dp(4), dp(16), dp(4));
+        statusRow.setVisibility(View.GONE);
 
         statusDot = new View(this);
         statusDot.setBackground(circle(DOT_READY, 0, 0));
-        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(7), dp(7));
-        dotLp.setMarginEnd(dp(8));
-        row.addView(statusDot, dotLp);
+        LinearLayout.LayoutParams dotLp = new LinearLayout.LayoutParams(dp(6), dp(6));
+        dotLp.setMarginEnd(dp(7));
+        statusRow.addView(statusDot, dotLp);
 
         statusSpinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
-        statusSpinner.setIndeterminateTintList(ColorStateList.valueOf(HOTPINK));
+        statusSpinner.setIndeterminateTintList(ColorStateList.valueOf(PhosphorTheme.INDIGO_SOFT));
         statusSpinner.setVisibility(View.GONE);
-        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(dp(14), dp(14));
-        spinLp.setMarginEnd(dp(7));
-        row.addView(statusSpinner, spinLp);
+        LinearLayout.LayoutParams spinLp = new LinearLayout.LayoutParams(dp(13), dp(13));
+        spinLp.setMarginEnd(dp(6));
+        statusRow.addView(statusSpinner, spinLp);
 
         statusText = new TextView(this);
-        statusText.setTextSize(11);
+        statusText.setTextSize(10.5f);
         statusText.setTypeface(Typeface.MONOSPACE);
         statusText.setTextColor(TEXT_MUTED);
         statusText.setMaxLines(2);
-        row.addView(statusText, new LinearLayout.LayoutParams(
+        statusRow.addView(statusText, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        // Item 8: One-tap Cool mode switch in the chat header strip (shows visible "❄ Cool" chip while on)
-        coolModeBtn = new TextView(this);
-        coolModeBtn.setTextSize(11f);
-        coolModeBtn.setTypeface(null, Typeface.BOLD);
-        coolModeBtn.setPadding(dp(9), dp(4), dp(9), dp(4));
-        coolModeBtn.setOnClickListener(v -> toggleCoolMode());
-        LinearLayout.LayoutParams coolLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        coolLp.setMarginStart(dp(8));
-        row.addView(coolModeBtn, coolLp);
-        updateCoolModeButton();
-
-        wrapper.addView(row, new LinearLayout.LayoutParams(
+        wrapper.addView(statusRow, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
         // Thin Section 5b speed & cache readout line beneath status line (hidden when "Show speed details" is off)
@@ -1909,30 +2350,33 @@ public final class ChatActivity extends Activity {
         speedReadoutView.setTextSize(10.5f);
         speedReadoutView.setTypeface(Typeface.MONOSPACE);
         speedReadoutView.setTextColor(TEXT_DIM);
-        speedReadoutView.setBackgroundColor(0xD1111119);
-        speedReadoutView.setPadding(dp(27), 0, dp(12), dp(5));
+        speedReadoutView.setBackgroundColor(PhosphorTheme.BG_CANVAS);
+        speedReadoutView.setPadding(dp(29), 0, dp(16), dp(4));
         speedReadoutView.setMaxLines(2);
         speedReadoutView.setVisibility(View.GONE);
         wrapper.addView(speedReadoutView, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // Remembered-document state banner (shown when a saved reading state is ready for this chat)
+        // Remembered-document emerald smoked-glass banner
         rememberedBanner = new TextView(this);
         rememberedBanner.setText("📄 Document remembered, no re-read needed");
         rememberedBanner.setTextSize(11f);
         rememberedBanner.setTypeface(null, Typeface.BOLD);
-        rememberedBanner.setTextColor(DOT_READY);
-        rememberedBanner.setBackgroundColor(0xD1111A16);
-        rememberedBanner.setPadding(dp(14), dp(4), dp(12), dp(5));
+        rememberedBanner.setTextColor(PhosphorTheme.EMERALD);
+        rememberedBanner.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.EMERALD_BG, 12,
+                PhosphorTheme.EMERALD_BORDER, 1));
+        rememberedBanner.setPadding(dp(12), dp(6), dp(12), dp(6));
         rememberedBanner.setVisibility(View.GONE);
-        wrapper.addView(rememberedBanner, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams rblp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        rblp.setMargins(dp(14), dp(2), dp(14), dp(4));
+        wrapper.addView(rememberedBanner, rblp);
 
-        // Inline follow-up web search confirmation bar (shown in tainted turns before sending a search query)
+        // Inline follow-up web search confirmation bar
         searchConfirmBar = new LinearLayout(this);
         searchConfirmBar.setOrientation(LinearLayout.HORIZONTAL);
         searchConfirmBar.setGravity(Gravity.CENTER_VERTICAL);
-        searchConfirmBar.setBackgroundColor(0xF520172B);
+        searchConfirmBar.setBackground(PhosphorTheme.glassCard(this, 16));
         searchConfirmBar.setPadding(dp(12), dp(8), dp(10), dp(8));
         searchConfirmBar.setVisibility(View.GONE);
 
@@ -1943,45 +2387,114 @@ public final class ChatActivity extends Activity {
         searchConfirmBar.addView(searchConfirmText, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
-        searchConfirmSkipBtn = new TextView(this);
-        searchConfirmSkipBtn.setText("Skip");
-        searchConfirmSkipBtn.setTextSize(12);
-        searchConfirmSkipBtn.setTextColor(TEXT_SOFT);
-        searchConfirmSkipBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        searchConfirmSkipBtn.setBackground(rounded(SURFACE_RAISED, 12, BORDER_STRONG, 1));
+        searchConfirmSkipBtn = PhosphorTheme.ghostButton(this, "Skip");
+        searchConfirmSkipBtn.setTextSize(11.5f);
+        searchConfirmSkipBtn.setPadding(dp(11), dp(6), dp(11), dp(6));
         LinearLayout.LayoutParams skipLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         skipLp.setMarginStart(dp(8));
         searchConfirmBar.addView(searchConfirmSkipBtn, skipLp);
 
-        searchConfirmSendBtn = new TextView(this);
-        searchConfirmSendBtn.setText("Send");
-        searchConfirmSendBtn.setTextSize(12);
-        searchConfirmSendBtn.setTypeface(null, Typeface.BOLD);
-        searchConfirmSendBtn.setTextColor(Color.WHITE);
-        searchConfirmSendBtn.setPadding(dp(12), dp(6), dp(12), dp(6));
-        searchConfirmSendBtn.setBackground(userGradient(12));
+        searchConfirmSendBtn = PhosphorTheme.primaryButton(this, "Send");
+        searchConfirmSendBtn.setTextSize(11.5f);
+        searchConfirmSendBtn.setPadding(dp(13), dp(6), dp(13), dp(6));
         LinearLayout.LayoutParams sendLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         sendLp.setMarginStart(dp(6));
         searchConfirmBar.addView(searchConfirmSendBtn, sendLp);
 
-        wrapper.addView(searchConfirmBar, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        LinearLayout.LayoutParams scblp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        scblp.setMargins(dp(14), dp(2), dp(14), dp(4));
+        wrapper.addView(searchConfirmBar, scblp);
         return wrapper;
     }
 
     private View buildComposerBar() {
         LinearLayout outer = new LinearLayout(this);
         outer.setOrientation(LinearLayout.VERTICAL);
-        outer.setBackgroundColor(0xF208080C);
-        outer.setPadding(dp(12), dp(8), dp(12), dp(10));
+        outer.setBackgroundColor(PhosphorTheme.BG_CANVAS);
+        outer.setPadding(dp(12), dp(4), dp(12), dp(10));
+
+        // Floating 26dp smoked-glass bottom-thumb dock
+        LinearLayout dock = new LinearLayout(this);
+        dock.setOrientation(LinearLayout.VERTICAL);
+        dock.setBackground(PhosphorTheme.glassCard(this, PhosphorTheme.SURFACE_GLASS_STRONG, 26,
+                PhosphorTheme.BORDER_STRONG, PhosphorTheme.BORDER_SPECULAR));
+        dock.setPadding(dp(10), dp(8), dp(10), dp(8));
+
+        // Row 1: Thumb-first Mode Dock (Chats | Canvas | Voice | Cool)
+        HorizontalScrollView modeScroll = new HorizontalScrollView(this);
+        modeScroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout modeRow = new LinearLayout(this);
+        modeRow.setOrientation(LinearLayout.HORIZONTAL);
+        modeRow.setGravity(Gravity.CENTER_VERTICAL);
+
+        chatsBtn = PhosphorTheme.pill(this, "Chats", PhosphorTheme.TEXT_SOFT,
+                PhosphorTheme.SURFACE_ROW, PhosphorTheme.BORDER_HAIRLINE);
+        chatsBtn.setPadding(dp(11), dp(5), dp(11), dp(5));
+        chatsBtn.setOnClickListener(v -> showChats());
+        modeRow.addView(chatsBtn);
+
+        canvasToggleBtn = PhosphorTheme.pill(this, "Canvas", PhosphorTheme.TEXT_MUTED,
+                PhosphorTheme.SURFACE_ROW, PhosphorTheme.BORDER_HAIRLINE);
+        canvasToggleBtn.setPadding(dp(11), dp(5), dp(11), dp(5));
+        canvasToggleBtn.setOnClickListener(v -> {
+            toggleCanvasMode();
+            saveChat();
+        });
+        LinearLayout.LayoutParams ctlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        ctlp.setMarginStart(dp(6));
+        modeRow.addView(canvasToggleBtn, ctlp);
+
+        handsFreeBtn = PhosphorTheme.pill(this, "Voice", PhosphorTheme.TEXT_MUTED,
+                PhosphorTheme.SURFACE_ROW, PhosphorTheme.BORDER_HAIRLINE);
+        handsFreeBtn.setPadding(dp(11), dp(5), dp(11), dp(5));
+        handsFreeBtn.setOnClickListener(v -> {
+            if (!EngineBridge.ready()) return;
+            if (voice.active() && voiceOverlayHiddenForText) {
+                voiceOverlayHiddenForText = false;
+                if (voiceOverlay != null) {
+                    voiceOverlay.setVisibility(View.VISIBLE);
+                    voiceOverlay.startAnimating();
+                }
+                return;
+            }
+            if (busy && !voice.active() && !voice.handsFreeDesired()) {
+                Toast.makeText(this, "Wait for the current task to finish before starting Voice.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            voiceOverlayHiddenForText = false;
+            voice.toggleHandsFree();
+        });
+        LinearLayout.LayoutParams hflp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        hflp.setMarginStart(dp(6));
+        modeRow.addView(handsFreeBtn, hflp);
+
+        coolModeBtn = PhosphorTheme.pill(this, "Cool", PhosphorTheme.TEXT_MUTED,
+                PhosphorTheme.SURFACE_ROW, PhosphorTheme.BORDER_HAIRLINE);
+        coolModeBtn.setPadding(dp(11), dp(5), dp(11), dp(5));
+        coolModeBtn.setOnClickListener(v -> toggleCoolMode());
+        LinearLayout.LayoutParams cmlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        cmlp.setMarginStart(dp(6));
+        modeRow.addView(coolModeBtn, cmlp);
+        updateCoolModeButton();
+
+        modeScroll.addView(modeRow);
+        LinearLayout.LayoutParams mslp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mslp.bottomMargin = dp(7);
+        dock.addView(modeScroll, mslp);
 
         // Pending file / screenshot attachment chip bar (hidden until something is attached)
         attachmentChipBar = new LinearLayout(this);
         attachmentChipBar.setOrientation(LinearLayout.HORIZONTAL);
         attachmentChipBar.setGravity(Gravity.CENTER_VERTICAL);
-        attachmentChipBar.setBackground(rounded(SURFACE_RAISED, 14, BORDER_STRONG, 1));
+        attachmentChipBar.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_INPUT, 14,
+                PhosphorTheme.INDIGO_BORDER, 1));
         attachmentChipBar.setPadding(dp(10), dp(6), dp(8), dp(6));
         attachmentChipBar.setVisibility(View.GONE);
 
@@ -1993,8 +2506,8 @@ public final class ChatActivity extends Activity {
         attachmentChipBar.addView(attachmentChipThumb, thumbLp);
 
         attachmentChipLabel = new TextView(this);
-        attachmentChipLabel.setTextColor(LAVENDER);
-        attachmentChipLabel.setTextSize(12.5f);
+        attachmentChipLabel.setTextColor(PhosphorTheme.INDIGO_TINT);
+        attachmentChipLabel.setTextSize(12f);
         attachmentChipLabel.setSingleLine(true);
         attachmentChipLabel.setEllipsize(android.text.TextUtils.TruncateAt.MIDDLE);
         attachmentChipLabel.setOnClickListener(v -> previewPendingAttachment());
@@ -2013,40 +2526,27 @@ public final class ChatActivity extends Activity {
         LinearLayout.LayoutParams chipBarLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         chipBarLp.bottomMargin = dp(6);
-        outer.addView(attachmentChipBar, chipBarLp);
+        dock.addView(attachmentChipBar, chipBarLp);
 
+        // Row 2: Two-row spacious composer inside dock (full-width prompt above bottom-anchored controls)
         composerBox = new LinearLayout(this);
-        composerBox.setOrientation(LinearLayout.HORIZONTAL);
-        composerBox.setGravity(Gravity.BOTTOM);
-        composerBox.setBackground(rounded(SURFACE, 22, BORDER, 1));
-        composerBox.setPadding(dp(6), dp(4), dp(6), dp(4));
-
-        // Paperclip button left of the message box (Section 2.1 / 4.1)
-        attachBtn = new TextView(this);
-        attachBtn.setText("📎");
-        attachBtn.setTextSize(16f);
-        attachBtn.setGravity(Gravity.CENTER);
-        attachBtn.setBackground(circle(SURFACE_RAISED, BORDER, 1));
-        attachBtn.setContentDescription("Attach file or screenshot");
-        attachBtn.setOnClickListener(v -> {
-            if (busy) return;
-            onAttachButtonClicked();
-        });
-        LinearLayout.LayoutParams attLp = new LinearLayout.LayoutParams(dp(36), dp(36));
-        attLp.setMargins(0, dp(3), dp(8), dp(3));
-        composerBox.addView(attachBtn, attLp);
+        composerBox.setOrientation(LinearLayout.VERTICAL);
+        composerBox.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_INPUT, 22,
+                PhosphorTheme.BORDER_HAIRLINE, 1));
+        composerBox.setPadding(dp(12), dp(10), dp(10), dp(8));
 
         input = new EditText(this);
-        input.setHint("Message " + MODEL_DISPLAY + "...");
+        input.setHint("Ask " + activeModelShortName() + "…");
         input.setTextColor(Color.WHITE);
         input.setHintTextColor(TEXT_DIM);
         input.setTextSize(15.5f);
         input.setBackground(null);
         input.setMinLines(1);
-        input.setMaxLines(5);
-        input.setPadding(0, dp(8), dp(6), dp(8));
+        input.setMaxLines(6);
+        input.setPadding(dp(2), dp(2), dp(2), dp(8));
         input.setOnFocusChangeListener((v, hasFocus) -> composerBox.setBackground(
-                rounded(SURFACE, 22, hasFocus ? 0x8CFF69B4 : BORDER, 1)));
+                PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_INPUT, 22,
+                        hasFocus ? PhosphorTheme.INDIGO_BORDER : PhosphorTheme.BORDER_HAIRLINE, 1)));
         input.addTextChangedListener(new TextWatcher() {
             public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
             public void onTextChanged(CharSequence s, int start, int before, int count) {}
@@ -2068,32 +2568,51 @@ public final class ChatActivity extends Activity {
             });
         }
         composerBox.addView(input, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        // Bottom control row inside composer: [Attach] [Think: ...] <spacer> [Mic] [Send/Stop]
+        LinearLayout composerControls = new LinearLayout(this);
+        composerControls.setOrientation(LinearLayout.HORIZONTAL);
+        composerControls.setGravity(Gravity.CENTER_VERTICAL);
+
+        attachBtn = PhosphorTheme.circleVectorBtn(this, R.drawable.ic_phosphor_attach, 34, 18,
+                PhosphorTheme.TEXT_SOFT, 0x10FFFFFF, PhosphorTheme.BORDER_HAIRLINE);
+        attachBtn.setContentDescription("Attach file or screenshot");
+        attachBtn.setOnClickListener(v -> {
+            if (busy) return;
+            onAttachButtonClicked();
+        });
+        LinearLayout.LayoutParams attLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        attLp.setMarginEnd(dp(8));
+        composerControls.addView(attachBtn, attLp);
 
         thinkChipBtn = new TextView(this);
         thinkChipBtn.setText(effortChipLabel(reasoningEffort));
-        thinkChipBtn.setTextSize(11f);
-        thinkChipBtn.setTypeface(null, Typeface.BOLD);
+        thinkChipBtn.setTextSize(11.5f);
+        thinkChipBtn.setTypeface(Typeface.SANS_SERIF, Typeface.BOLD);
+        thinkChipBtn.setSingleLine(true);
+        thinkChipBtn.setMaxLines(1);
+        thinkChipBtn.setEllipsize(null);
         thinkChipBtn.setGravity(Gravity.CENTER);
-        thinkChipBtn.setPadding(dp(9), dp(7), dp(9), dp(7));
+        thinkChipBtn.setPadding(dp(11), dp(6), dp(11), dp(6));
         thinkChipBtn.setOnClickListener(v -> cycleReasoningEffort());
         LinearLayout.LayoutParams thinkLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        thinkLp.setMargins(dp(2), dp(4), dp(5), dp(4));
-        composerBox.addView(thinkChipBtn, thinkLp);
+        composerControls.addView(thinkChipBtn, thinkLp);
 
-        voiceBtn = new TextView(this);
-        voiceBtn.setText("Mic");
-        voiceBtn.setTextSize(11.5f);
-        voiceBtn.setTypeface(null, Typeface.BOLD);
-        voiceBtn.setGravity(Gravity.CENTER);
+        composerControls.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        // Tap-to-dictate mic icon (preserves Item 7 dictation into composer)
+        voiceBtn = PhosphorTheme.circleVectorBtn(this, R.drawable.ic_phosphor_mic, 34, 18,
+                PhosphorTheme.INDIGO_TINT, 0x10FFFFFF, PhosphorTheme.BORDER_HAIRLINE);
+        voiceBtn.setContentDescription("Dictate message");
         voiceBtn.setOnClickListener(v -> {
             if (busy) return;
             voice.toggleDictate();
         });
-        LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(dp(36), dp(36));
-        micLp.setMargins(dp(2), dp(3), dp(6), dp(3));
-        composerBox.addView(voiceBtn, micLp);
+        LinearLayout.LayoutParams micLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        micLp.setMarginEnd(dp(8));
+        composerControls.addView(voiceBtn, micLp);
 
         actionBtn = new TextView(this);
         actionBtn.setTextSize(16);
@@ -2112,11 +2631,15 @@ public final class ChatActivity extends Activity {
                 submit();
             }
         });
-        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(dp(36), dp(36));
-        actLp.setMargins(0, dp(3), 0, dp(3));
-        composerBox.addView(actionBtn, actLp);
+        LinearLayout.LayoutParams actLp = new LinearLayout.LayoutParams(dp(34), dp(34));
+        composerControls.addView(actionBtn, actLp);
 
-        outer.addView(composerBox, new LinearLayout.LayoutParams(
+        composerBox.addView(composerControls, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+
+        dock.addView(composerBox, new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
+        outer.addView(dock, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         return outer;
     }
@@ -2124,42 +2647,19 @@ public final class ChatActivity extends Activity {
     private LinearLayout buildCanvasPane() {
         LinearLayout pane = new LinearLayout(this);
         pane.setOrientation(LinearLayout.VERTICAL);
-        pane.setBackgroundColor(0xFF07060D);
+        pane.setBackgroundColor(PhosphorTheme.BG_CANVAS);
+        pane.setPadding(dp(12), dp(8), dp(12), dp(4));
 
-        LinearLayout header = new LinearLayout(this);
-        header.setOrientation(LinearLayout.HORIZONTAL);
-        header.setGravity(Gravity.CENTER_VERTICAL);
-        header.setBackgroundColor(SURFACE);
-        header.setPadding(dp(12), dp(8), dp(10), dp(8));
-
-        TextView label = new TextView(this);
-        label.setText("Live Canvas");
-        label.setTextSize(13);
-        label.setTypeface(null, Typeface.BOLD);
-        label.setTextColor(LAVENDER);
-        header.addView(label, new LinearLayout.LayoutParams(
-                0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        TextView reload = new TextView(this);
-        reload.setText("Reload");
-        reload.setTextSize(11.5f);
-        reload.setTextColor(TEXT_SOFT);
-        reload.setPadding(dp(8), dp(4), dp(8), dp(4));
-        reload.setBackground(rounded(SURFACE_RAISED, 10, BORDER, 1));
-        reload.setOnClickListener(v -> {
-            if (lastCanvasHtml != null) loadCanvasHtml(lastCanvasHtml);
-        });
-        header.addView(reload);
-
-        pane.addView(header, new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
-
-        FrameLayout frame = new FrameLayout(this);
-        pane.addView(frame, new LinearLayout.LayoutParams(
+        // 22dp rounded OLED Canvas Stage (#0D1020 -> #07080F)
+        FrameLayout stage = new FrameLayout(this);
+        stage.setBackground(PhosphorTheme.canvasStageBg(this, 22));
+        stage.setClipToOutline(true);
+        stage.setPadding(dp(1), dp(1), dp(1), dp(1));
+        pane.addView(stage, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f));
 
         canvasWebView = new WebView(this);
-        canvasWebView.setBackgroundColor(0xFF07060D);
+        canvasWebView.setBackgroundColor(PhosphorTheme.STAGE_BOTTOM);
         WebSettings ws = canvasWebView.getSettings();
         ws.setJavaScriptEnabled(true);
         ws.setAllowFileAccess(false);
@@ -2197,7 +2697,43 @@ public final class ChatActivity extends Activity {
         watchCanvasSize();
         ws.setUseWideViewPort(true);
         ws.setLoadWithOverviewMode(true);
-        frame.addView(canvasWebView, new FrameLayout.LayoutParams(
+        stage.addView(canvasWebView, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
+
+        // Code view (shown when Preview | Code toggled to Code)
+        canvasCodeScroll = new ScrollView(this);
+        canvasCodeScroll.setBackgroundColor(PhosphorTheme.STAGE_BOTTOM);
+        canvasCodeScroll.setVisibility(View.GONE);
+        LinearLayout codeWrap = new LinearLayout(this);
+        codeWrap.setOrientation(LinearLayout.VERTICAL);
+        codeWrap.setPadding(dp(12), dp(10), dp(12), dp(14));
+
+        LinearLayout codeHeader = new LinearLayout(this);
+        codeHeader.setOrientation(LinearLayout.HORIZONTAL);
+        codeHeader.setGravity(Gravity.CENTER_VERTICAL);
+        TextView codeTag = PhosphorTheme.sectionKicker(this, "HTML / JS SOURCE");
+        codeHeader.addView(codeTag, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView copyHtmlBtn = PhosphorTheme.pillIndigo(this, "Copy HTML");
+        copyHtmlBtn.setOnClickListener(v -> {
+            if (lastCanvasHtml == null || lastCanvasHtml.isEmpty()) return;
+            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("Canvas HTML", lastCanvasHtml));
+                Toast.makeText(this, "HTML copied", Toast.LENGTH_SHORT).show();
+            }
+        });
+        codeHeader.addView(copyHtmlBtn);
+        codeWrap.addView(codeHeader);
+
+        canvasCodeView = new TextView(this);
+        canvasCodeView.setTypeface(Typeface.MONOSPACE);
+        canvasCodeView.setTextSize(12f);
+        canvasCodeView.setTextColor(PhosphorTheme.TEXT_BODY);
+        canvasCodeView.setTextIsSelectable(true);
+        canvasCodeView.setPadding(0, dp(8), 0, dp(8));
+        codeWrap.addView(canvasCodeView);
+        canvasCodeScroll.addView(codeWrap);
+        stage.addView(canvasCodeScroll, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         canvasEmptyHint = new TextView(this);
@@ -2206,13 +2742,13 @@ public final class ChatActivity extends Activity {
         canvasEmptyHint.setTextSize(13.5f);
         canvasEmptyHint.setGravity(Gravity.CENTER);
         canvasEmptyHint.setPadding(dp(24), dp(24), dp(24), dp(24));
-        frame.addView(canvasEmptyHint, new FrameLayout.LayoutParams(
+        stage.addView(canvasEmptyHint, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.MATCH_PARENT));
 
         canvasErrorBar = new LinearLayout(this);
         canvasErrorBar.setOrientation(LinearLayout.HORIZONTAL);
         canvasErrorBar.setGravity(Gravity.CENTER_VERTICAL);
-        canvasErrorBar.setBackgroundColor(0xF01A1420);
+        canvasErrorBar.setBackgroundColor(0xF0141620);
         canvasErrorBar.setPadding(dp(12), dp(8), dp(10), dp(8));
         canvasErrorBar.setVisibility(View.GONE);
         canvasErrorText = new TextView(this);
@@ -2222,19 +2758,15 @@ public final class ChatActivity extends Activity {
         canvasErrorText.setEllipsize(android.text.TextUtils.TruncateAt.END);
         canvasErrorBar.addView(canvasErrorText, new LinearLayout.LayoutParams(
                 0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        TextView fix = new TextView(this);
-        fix.setText("Fix it");
-        fix.setTextSize(12.5f);
-        fix.setTypeface(null, Typeface.BOLD);
-        fix.setTextColor(Color.WHITE);
+        TextView fix = PhosphorTheme.primaryButton(this, "Fix it");
+        fix.setTextSize(12f);
         fix.setPadding(dp(12), dp(6), dp(12), dp(6));
-        fix.setBackground(userGradient(12));
         fix.setOnClickListener(v -> fixCanvasError());
         LinearLayout.LayoutParams fixLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
         fixLp.setMarginStart(dp(10));
         canvasErrorBar.addView(fix, fixLp);
-        frame.addView(canvasErrorBar, new FrameLayout.LayoutParams(
+        stage.addView(canvasErrorBar, new FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT, Gravity.BOTTOM));
 
         return pane;
@@ -2242,113 +2774,97 @@ public final class ChatActivity extends Activity {
 
     private void buildWelcomeView() {
         welcomeContainer.removeAllViews();
+        welcomeContainer.setBackground(PhosphorTheme.homeRadialBackdrop());
 
-        // Logo badge
+        // Luminous 64dp Phosphor OLED orb with tritspeed mark
         FrameLayout logoBadge = new FrameLayout(this);
-        logoBadge.setBackground(circle(SURFACE, 0x59FF69B4, dp(1)));
+        logoBadge.setBackground(PhosphorTheme.homeOrbBg(this));
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.tritspeed_mark);
-        FrameLayout.LayoutParams logoLp = new FrameLayout.LayoutParams(dp(44), dp(44));
+        FrameLayout.LayoutParams logoLp = new FrameLayout.LayoutParams(dp(38), dp(38));
         logoLp.gravity = Gravity.CENTER;
         logoBadge.addView(logo, logoLp);
-        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(dp(66), dp(66));
-        badgeLp.topMargin = dp(18);
+        LinearLayout.LayoutParams badgeLp = new LinearLayout.LayoutParams(dp(64), dp(64));
+        badgeLp.topMargin = dp(20);
         badgeLp.bottomMargin = dp(12);
         welcomeContainer.addView(logoBadge, badgeLp);
 
-        // Model Title
-        TextView modelTitle = new TextView(this);
-        modelTitle.setText(activeModelDisplayName());
-        modelTitle.setTextSize(22);
-        modelTitle.setTypeface(null, Typeface.BOLD);
-        modelTitle.setTextColor(Color.WHITE);
-        welcomeModelTitle = modelTitle;
-        welcomeContainer.addView(modelTitle);
-
-        // Engine attribution pill
-        LinearLayout pill = new LinearLayout(this);
-        pill.setOrientation(LinearLayout.HORIZONTAL);
-        pill.setGravity(Gravity.CENTER_VERTICAL);
-        pill.setBackground(rounded(SURFACE_RAISED, 18, 0x52FF69B4, 1));
-        pill.setPadding(dp(12), dp(5), dp(12), dp(5));
-
-        ImageView pillLogo = new ImageView(this);
-        pillLogo.setImageResource(R.drawable.tritspeed_mark);
-        pill.addView(pillLogo, new LinearLayout.LayoutParams(dp(14), dp(14)));
-
-        TextView pillText = new TextView(this);
-        pillText.setText("  " + AppInfo.APP_NAME + " · runs entirely on this phone  ");
-        pillText.setTextSize(12);
-        pillText.setTypeface(null, Typeface.BOLD);
-        pillText.setTextColor(LAVENDER);
-        pill.addView(pillText);
-
-        LinearLayout.LayoutParams pillLp = new LinearLayout.LayoutParams(
+        // Brand hero title (explicitly centered)
+        TextView brand = new TextView(this);
+        brand.setText(AppInfo.APP_NAME);
+        brand.setTextSize(26f);
+        brand.setTypeface(null, Typeface.BOLD);
+        brand.setTextColor(PhosphorTheme.TEXT_PRIMARY);
+        brand.setGravity(Gravity.CENTER_HORIZONTAL);
+        LinearLayout.LayoutParams brandLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        pillLp.topMargin = dp(8);
-        welcomeContainer.addView(pill, pillLp);
+        brandLp.gravity = Gravity.CENTER_HORIZONTAL;
+        welcomeContainer.addView(brand, brandLp);
 
-        // Subtitle
+        // Active model pill
+        TextView modelTitle = PhosphorTheme.pillIndigo(this, activeModelDisplayName());
+        modelTitle.setTextSize(11.5f);
+        modelTitle.setPadding(dp(12), dp(5), dp(12), dp(5));
+        modelTitle.setOnClickListener(v -> ModelManagerDialog.showQuickSwitcher(this, modelManagerHost()));
+        welcomeModelTitle = modelTitle;
+        LinearLayout.LayoutParams mtlp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mtlp.gravity = Gravity.CENTER_HORIZONTAL;
+        mtlp.topMargin = dp(8);
+        welcomeContainer.addView(modelTitle, mtlp);
+
+        // Subtitle spec line
         TextView spec = new TextView(this);
         spec.setText(welcomeSpecText());
         welcomeSpec = spec;
         spec.setGravity(Gravity.CENTER);
         spec.setTextSize(12);
         spec.setTextColor(TEXT_MUTED);
+        spec.setLineSpacing(dp(2), 1f);
         LinearLayout.LayoutParams specLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        specLp.topMargin = dp(6);
+        specLp.gravity = Gravity.CENTER_HORIZONTAL;
+        specLp.topMargin = dp(8);
         specLp.bottomMargin = dp(16);
         welcomeContainer.addView(spec, specLp);
 
-        // Memory readout and "Free memory" (opens the phone's own memory cleaner; apps cannot close other apps).
+        // Smoked-glass RAM headroom card (bold headline + muted sans body + Free RAM pill)
         LinearLayout memRow = new LinearLayout(this);
         memRow.setOrientation(LinearLayout.HORIZONTAL);
         memRow.setGravity(Gravity.CENTER_VERTICAL);
-        memRow.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
-        memRow.setPadding(dp(12), dp(8), dp(8), dp(8));
+        memRow.setBackground(PhosphorTheme.glassCard(this, 18));
+        memRow.setPadding(dp(14), dp(11), dp(12), dp(11));
+
+        LinearLayout memTextCol = new LinearLayout(this);
+        memTextCol.setOrientation(LinearLayout.VERTICAL);
         memReadout = new TextView(this);
-        memReadout.setTextSize(12);
-        memReadout.setTextColor(TEXT_SOFT);
-        memRow.addView(memReadout, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        TextView memBtn = new TextView(this);
-        memBtn.setText("Free memory");
-        memBtn.setTextSize(12);
-        memBtn.setTypeface(null, Typeface.BOLD);
-        memBtn.setTextColor(LAVENDER);
-        memBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        memBtn.setBackground(rounded(SURFACE, 10, BORDER_STRONG, 1));
+        memReadout.setTextSize(13f);
+        memReadout.setTypeface(null, Typeface.BOLD);
+        memReadout.setTextColor(PhosphorTheme.EMERALD);
+        memTextCol.addView(memReadout);
+
+        memSubReadout = new TextView(this);
+        memSubReadout.setTextSize(11.5f);
+        memSubReadout.setTextColor(PhosphorTheme.TEXT_MUTED);
+        memSubReadout.setLineSpacing(dp(1), 1f);
+        LinearLayout.LayoutParams mslp2 = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mslp2.topMargin = dp(2);
+        memTextCol.addView(memSubReadout, mslp2);
+        memRow.addView(memTextCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView memBtn = PhosphorTheme.pillIndigo(this, "Free RAM");
+        memBtn.setPadding(dp(11), dp(6), dp(11), dp(6));
         memBtn.setOnClickListener(v -> openMemoryCleaner());
-        memRow.addView(memBtn);
+        LinearLayout.LayoutParams mblp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        mblp.setMarginStart(dp(8));
+        memRow.addView(memBtn, mblp);
         LinearLayout.LayoutParams memLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        memLp.bottomMargin = dp(8);
+        memLp.bottomMargin = dp(10);
         welcomeContainer.addView(memRow, memLp);
         refreshMemReadout();
-
-        // Start-screen Help entry (1 tap to "Help: what this app can do")
-        LinearLayout helpRow = new LinearLayout(this);
-        helpRow.setOrientation(LinearLayout.HORIZONTAL);
-        helpRow.setGravity(Gravity.CENTER_VERTICAL);
-        helpRow.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
-        helpRow.setPadding(dp(12), dp(9), dp(12), dp(9));
-        TextView helpLbl = new TextView(this);
-        helpLbl.setText("Help: what this app can do");
-        helpLbl.setTextSize(12.5f);
-        helpLbl.setTypeface(null, Typeface.BOLD);
-        helpLbl.setTextColor(LAVENDER);
-        helpRow.addView(helpLbl, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-        TextView helpArrow = new TextView(this);
-        helpArrow.setText("→");
-        helpArrow.setTextSize(14f);
-        helpArrow.setTypeface(null, Typeface.BOLD);
-        helpArrow.setTextColor(HOTPINK);
-        helpRow.addView(helpArrow);
-        helpRow.setOnClickListener(v -> showHelpDialog());
-        LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        helpLp.bottomMargin = dp(12);
-        welcomeContainer.addView(helpRow, helpLp);
 
         // Error card container (shown when model is missing / unreadable)
         errorCardContainer = new LinearLayout(this);
@@ -2356,25 +2872,25 @@ public final class ChatActivity extends Activity {
         welcomeContainer.addView(errorCardContainer, new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT));
 
-        // Starter prompt cards
+        // 3 Starter prompt smoked-glass cards
         LinearLayout starters = new LinearLayout(this);
         starters.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams startersLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        startersLp.topMargin = dp(4);
+        startersLp.topMargin = dp(2);
         welcomeContainer.addView(starters, startersLp);
 
         for (String prompt : STARTER_PROMPTS) {
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.HORIZONTAL);
             card.setGravity(Gravity.CENTER_VERTICAL);
-            card.setBackground(rounded(SURFACE, 14, BORDER, 1));
-            card.setPadding(dp(14), dp(12), dp(14), dp(12));
+            card.setBackground(PhosphorTheme.glassCard(this, 18));
+            card.setPadding(dp(14), dp(13), dp(14), dp(13));
 
             TextView t = new TextView(this);
             t.setText(prompt);
-            t.setTextSize(14);
-            t.setTextColor(TEXT_SOFT);
+            t.setTextSize(13.5f);
+            t.setTextColor(PhosphorTheme.TEXT_BODY);
             card.addView(t, new LinearLayout.LayoutParams(
                     0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
 
@@ -2382,7 +2898,7 @@ public final class ChatActivity extends Activity {
             arrow.setText("↗");
             arrow.setTextSize(14);
             arrow.setTypeface(null, Typeface.BOLD);
-            arrow.setTextColor(HOTPINK);
+            arrow.setTextColor(PhosphorTheme.INDIGO_SOFT);
             arrow.setPadding(dp(10), 0, 0, 0);
             card.addView(arrow);
 
@@ -2397,6 +2913,30 @@ public final class ChatActivity extends Activity {
             cardLp.bottomMargin = dp(8);
             starters.addView(card, cardLp);
         }
+
+        // Indigo-tinted offline Help card
+        LinearLayout helpRow = new LinearLayout(this);
+        helpRow.setOrientation(LinearLayout.HORIZONTAL);
+        helpRow.setGravity(Gravity.CENTER_VERTICAL);
+        helpRow.setBackground(PhosphorTheme.activeIndigoCard(this, 18));
+        helpRow.setPadding(dp(14), dp(12), dp(14), dp(12));
+        TextView helpLbl = new TextView(this);
+        helpLbl.setText("Help: what " + AppInfo.APP_NAME + " can do offline");
+        helpLbl.setTextSize(13f);
+        helpLbl.setTypeface(null, Typeface.BOLD);
+        helpLbl.setTextColor(PhosphorTheme.INDIGO_TINT);
+        helpRow.addView(helpLbl, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+        TextView helpArrow = new TextView(this);
+        helpArrow.setText("→");
+        helpArrow.setTextSize(14f);
+        helpArrow.setTypeface(null, Typeface.BOLD);
+        helpArrow.setTextColor(PhosphorTheme.INDIGO_SOFT);
+        helpRow.addView(helpArrow);
+        helpRow.setOnClickListener(v -> showHelpDialog());
+        LinearLayout.LayoutParams helpLp = new LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
+        helpLp.bottomMargin = dp(10);
+        welcomeContainer.addView(helpRow, helpLp);
     }
 
     private String checkModelFiles() {
@@ -2422,6 +2962,7 @@ public final class ChatActivity extends Activity {
     }
 
     private boolean refreshModelCheck() {
+        if (welcomeSpec != null) welcomeSpec.setText(welcomeSpecText());
         String err = checkModelFiles();
         errorCardContainer.removeAllViews();
         if (err != null) {
@@ -2429,7 +2970,7 @@ public final class ChatActivity extends Activity {
             LinearLayout card = new LinearLayout(this);
             card.setOrientation(LinearLayout.VERTICAL);
             card.setGravity(Gravity.CENTER_HORIZONTAL);
-            card.setBackground(rounded(SURFACE, 16, canDownload ? 0x59FF00FF : 0x59FF5252, dp(1)));
+            card.setBackground(PhosphorTheme.glassCard(this, 18));
             card.setPadding(dp(16), dp(14), dp(16), dp(14));
 
             TextView title = new TextView(this);
@@ -2464,8 +3005,8 @@ public final class ChatActivity extends Activity {
                     mCard.setPadding(dp(12), dp(10), dp(12), dp(10));
 
                     TextView mn = new TextView(this);
-                    mn.setText(entry.name + " · " + entry.packKind.label
-                            + (entry.totalBytes > 0 ? (" · " + ModelDownloader.formatBytes(entry.totalBytes)) : ""));
+                    mn.setText(entry.name + " · " + entry.packKind.label + " · "
+                            + ModelCatalog.formatSizeSummary(ModelCatalog.modelDir(getExternalFilesDir(null), entry), entry));
                     mn.setTextSize(13.5f);
                     mn.setTypeface(null, Typeface.BOLD);
                     mn.setTextColor(Color.WHITE);
@@ -2574,9 +3115,19 @@ public final class ChatActivity extends Activity {
     }
 
     private void setStatus(String text, int dotColor, boolean spinning) {
-        statusText.setText(text);
+        boolean isIdleReady = !spinning && dotColor != DOT_ERROR
+                && (text == null || text.isEmpty() || text.startsWith("Ready"));
+        if (statusRow != null) {
+            statusRow.setVisibility(isIdleReady ? View.GONE : View.VISIBLE);
+        }
+        statusText.setText(text == null ? "" : text);
         statusDot.setBackground(circle(dotColor, 0, 0));
         statusSpinner.setVisibility(spinning ? View.VISIBLE : View.GONE);
+    }
+
+    private void hideIdleStatusStrip() {
+        if (statusRow != null) statusRow.setVisibility(View.GONE);
+        if (statusSpinner != null) statusSpinner.setVisibility(View.GONE);
     }
 
     private void updateActionButton() {
@@ -2587,7 +3138,7 @@ public final class ChatActivity extends Activity {
         if (busy) {
             actionBtn.setText("■");
             actionBtn.setTextColor(Color.WHITE);
-            actionBtn.setBackground(circle(DEEP_MAGENTA, 0x55FF00FF, 1));
+            actionBtn.setBackground(circle(PhosphorTheme.DANGER, PhosphorTheme.DANGER_BORDER, 1));
             actionBtn.setEnabled(true);
             return;
         }
@@ -2595,20 +3146,22 @@ public final class ChatActivity extends Activity {
         boolean hasAttachment = !pendingDocs.isEmpty() || !pendingImages.isEmpty();
         boolean canSend = EngineBridge.ready() && (hasText || hasAttachment);
         actionBtn.setText("↑");
-        actionBtn.setTextColor(canSend ? Color.WHITE : TEXT_DIM);
-        actionBtn.setBackground(canSend ? circleGradient() : circle(SURFACE_RAISED, BORDER, 1));
+        actionBtn.setTextColor(canSend ? PhosphorTheme.BG_CANVAS : TEXT_DIM);
+        actionBtn.setBackground(canSend
+                ? circle(PhosphorTheme.TEXT_PRIMARY, 0, 0)
+                : circle(0x10FFFFFF, PhosphorTheme.BORDER_HAIRLINE, 1));
         actionBtn.setEnabled(canSend);
     }
 
     private void updateVoiceButton(boolean dictatingNow) {
         if (dictatingNow) {
-            voiceBtn.setText("Stop");
-            voiceBtn.setTextColor(Color.WHITE);
-            voiceBtn.setBackground(circle(HOTPINK, 0x88FFFFFF, 1));
+            voiceBtn.setImageResource(R.drawable.ic_phosphor_stop);
+            voiceBtn.setImageTintList(ColorStateList.valueOf(Color.WHITE));
+            voiceBtn.setBackground(circle(PhosphorTheme.EMERALD_SOLID, PhosphorTheme.EMERALD_BORDER, 1));
         } else {
-            voiceBtn.setText("Mic");
-            voiceBtn.setTextColor(!busy ? LAVENDER : TEXT_DIM);
-            voiceBtn.setBackground(circle(SURFACE_RAISED, BORDER, 1));
+            voiceBtn.setImageResource(R.drawable.ic_phosphor_mic);
+            voiceBtn.setImageTintList(ColorStateList.valueOf(!busy ? PhosphorTheme.INDIGO_TINT : TEXT_DIM));
+            voiceBtn.setBackground(circle(0x10FFFFFF, PhosphorTheme.BORDER_HAIRLINE, 1));
         }
         voiceBtn.setEnabled(!busy || dictatingNow);
     }
@@ -2616,13 +3169,15 @@ public final class ChatActivity extends Activity {
     private void updateHandsFreeButton(boolean active) {
         if (handsFreeBtn == null) return;
         if (active) {
-            handsFreeBtn.setText("Hands-free ●");
-            handsFreeBtn.setTextColor(Color.WHITE);
-            handsFreeBtn.setBackground(rounded(HOTPINK, 14, 0x88FFFFFF, 1));
+            handsFreeBtn.setText("● Voice");
+            handsFreeBtn.setTextColor(PhosphorTheme.EMERALD);
+            handsFreeBtn.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.EMERALD_BG, 99,
+                    PhosphorTheme.EMERALD_BORDER, 1));
         } else {
-            handsFreeBtn.setText("Hands-free");
-            handsFreeBtn.setTextColor(EngineBridge.ready() ? LAVENDER : TEXT_DIM);
-            handsFreeBtn.setBackground(rounded(SURFACE, 14, BORDER, 1));
+            handsFreeBtn.setText("Voice");
+            handsFreeBtn.setTextColor(EngineBridge.ready() ? PhosphorTheme.TEXT_MUTED : TEXT_DIM);
+            handsFreeBtn.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_ROW, 99,
+                    PhosphorTheme.BORDER_HAIRLINE, 1));
         }
         handsFreeBtn.setEnabled(EngineBridge.ready());
     }
@@ -2630,11 +3185,12 @@ public final class ChatActivity extends Activity {
     private void updateNewChatButton() {
         boolean enabled = !busy && messages.getChildCount() > 0;
         newChatBtn.setEnabled(enabled);
-        newChatBtn.setAlpha(enabled ? 1f : 0.45f);
+        newChatBtn.setAlpha(enabled ? 1f : 0.35f);
         if (chatsBtn != null) {
             chatsBtn.setEnabled(!busy);
             chatsBtn.setAlpha(!busy ? 1f : 0.45f);
         }
+        refreshChatsCountBadge();
     }
 
     private boolean isPortrait() {
@@ -2643,30 +3199,36 @@ public final class ChatActivity extends Activity {
     }
 
     /**
-     * Canvas split: in portrait the page sits on top and the chat below (side by side was too narrow on the S26,
-     * petrus 13 Dec); in landscape the chat is left and the page right. The activity handles rotation itself, so
-     * this runs again from onConfigurationChanged. Re-adding the views keeps the web view's page.
+     * Canvas split: in portrait the page sits on top and the chat below (with a draggable split handle);
+     * in landscape the chat is left and the page right. Re-adding the views keeps the web view's page.
      */
     private void layoutSplit() {
         if (splitRow == null || chatPane == null || canvasPane == null) return;
         boolean portrait = isPortrait();
         splitRow.removeAllViews();
+        View dragPill = splitDivider.findViewWithTag("drag_pill");
         if (portrait) {
             splitRow.setOrientation(LinearLayout.VERTICAL);
+            if (dragPill != null) {
+                dragPill.setLayoutParams(new FrameLayout.LayoutParams(dp(40), dp(4), Gravity.CENTER));
+            }
             splitRow.addView(canvasPane, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.46f));
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, canvasFullscreen ? 1f : canvasSplitWeight));
             splitRow.addView(splitDivider, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, dp(1)));
+                    LinearLayout.LayoutParams.MATCH_PARENT, dp(20)));
             splitRow.addView(chatPane, new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.MATCH_PARENT, 0, 0.54f));
+                    LinearLayout.LayoutParams.MATCH_PARENT, 0, canvasFullscreen ? 0f : (1f - canvasSplitWeight)));
         } else {
             splitRow.setOrientation(LinearLayout.HORIZONTAL);
+            if (dragPill != null) {
+                dragPill.setLayoutParams(new FrameLayout.LayoutParams(dp(4), dp(40), Gravity.CENTER));
+            }
             splitRow.addView(chatPane, new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.MATCH_PARENT, 0.42f));
+                    0, LinearLayout.LayoutParams.MATCH_PARENT, canvasFullscreen ? 0f : (1f - canvasSplitWeight)));
             splitRow.addView(splitDivider, new LinearLayout.LayoutParams(
-                    dp(1), LinearLayout.LayoutParams.MATCH_PARENT));
+                    dp(18), LinearLayout.LayoutParams.MATCH_PARENT));
             splitRow.addView(canvasPane, new LinearLayout.LayoutParams(
-                    0, LinearLayout.LayoutParams.MATCH_PARENT, 0.58f));
+                    0, LinearLayout.LayoutParams.MATCH_PARENT, canvasFullscreen ? 1f : canvasSplitWeight));
         }
     }
 
@@ -2683,22 +3245,37 @@ public final class ChatActivity extends Activity {
             return;
         }
         canvasMode = !canvasMode;
+        if (!canvasMode && canvasFullscreen) {
+            canvasFullscreen = false;
+            if (chatPane != null) chatPane.setVisibility(View.VISIBLE);
+        }
+        if (normalTopBar != null) normalTopBar.setVisibility(canvasMode ? View.GONE : View.VISIBLE);
+        if (canvasTopBar != null) canvasTopBar.setVisibility(canvasMode ? View.VISIBLE : View.GONE);
         if (canvasMode) {
-            canvasToggleBtn.setText("Canvas ✓");
-            canvasToggleBtn.setTextColor(Color.WHITE);
-            canvasToggleBtn.setBackground(userGradient(14));
-            splitDivider.setVisibility(View.VISIBLE);
+            canvasToggleBtn.setText("Canvas ●");
+            canvasToggleBtn.setTextColor(PhosphorTheme.INDIGO_TINT);
+            canvasToggleBtn.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.INDIGO_BG, 99,
+                    PhosphorTheme.INDIGO_BORDER, 1));
+            splitDivider.setVisibility(canvasFullscreen ? View.GONE : View.VISIBLE);
             canvasPane.setVisibility(View.VISIBLE);
+            if (welcomeContainer != null) welcomeContainer.setVisibility(View.GONE);
+            setCanvasCodeMode(canvasCodeMode);
+            layoutSplit();
             try {
                 Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(currentReplyTokens()), true);
             } catch (Exception ignored) {}
-            setStatus(isPortrait() ? "Canvas on (page on top, chat below)" : "Canvas on (chat left, page right)", HOTPINK, false);
+            hideIdleStatusStrip();
         } else {
             canvasToggleBtn.setText("Canvas");
             canvasToggleBtn.setTextColor(TEXT_MUTED);
-            canvasToggleBtn.setBackground(rounded(SURFACE, 14, BORDER, 1));
+            canvasToggleBtn.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_ROW, 99,
+                    PhosphorTheme.BORDER_HAIRLINE, 1));
             splitDivider.setVisibility(View.GONE);
             canvasPane.setVisibility(View.GONE);
+            if (welcomeContainer != null && messages != null && messages.getChildCount() == 0) {
+                welcomeContainer.setVisibility(View.VISIBLE);
+            }
+            setCanvasCodeMode(false);
             try {
                 Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(currentReplyTokens()), true);
             } catch (Exception ignored) {}
@@ -2825,13 +3402,21 @@ public final class ChatActivity extends Activity {
         }
 
         if (text != null && !text.isEmpty()) {
+            final String copyable = text;
+            View.OnLongClickListener msgLongClick = view -> {
+                showMessageActionsSheet(copyable);
+                return true;
+            };
             TextView v = new TextView(this);
             v.setText(text);
             v.setTextSize(15.5f);
             v.setTextColor(Color.WHITE);
-            v.setBackground(userGradient(18));
-            v.setPadding(dp(14), dp(10), dp(14), dp(10));
+            v.setBackground(PhosphorTheme.userBubble(this));
+            v.setPadding(dp(15), dp(11), dp(15), dp(11));
             v.setTextIsSelectable(true);
+            v.setLongClickable(true);
+            v.setOnLongClickListener(msgLongClick);
+            col.setOnLongClickListener(msgLongClick);
             col.addView(v, new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT));
         }
@@ -2879,13 +3464,13 @@ public final class ChatActivity extends Activity {
                 case CODE_BLOCK:
                     sb.setSpan(new android.text.style.TypefaceSpan("monospace"), run.start, run.end, flags);
                     sb.setSpan(new android.text.style.RelativeSizeSpan(0.86f), run.start, run.end, flags);
-                    sb.setSpan(new android.text.style.BackgroundColorSpan(0xFF0C0C13), run.start, run.end, flags);
-                    sb.setSpan(new android.text.style.ForegroundColorSpan(0xFFECECEC), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.BackgroundColorSpan(0xFF0A0C14), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.ForegroundColorSpan(0xFFF0F2FF), run.start, run.end, flags);
                     break;
                 case CODE_INLINE:
                     sb.setSpan(new android.text.style.TypefaceSpan("monospace"), run.start, run.end, flags);
-                    sb.setSpan(new android.text.style.BackgroundColorSpan(0x26FFFFFF), run.start, run.end, flags);
-                    sb.setSpan(new android.text.style.ForegroundColorSpan(0xFFFFB3E6), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.BackgroundColorSpan(0x286366F1), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.ForegroundColorSpan(PhosphorTheme.INDIGO_TINT), run.start, run.end, flags);
                     break;
                 case BOLD:
                     sb.setSpan(new android.text.style.StyleSpan(Typeface.BOLD), run.start, run.end, flags);
@@ -2898,17 +3483,17 @@ public final class ChatActivity extends Activity {
                     break;
                 case COMMENT:
                     sb.setSpan(new android.text.style.StyleSpan(Typeface.ITALIC), run.start, run.end, flags);
-                    sb.setSpan(new android.text.style.ForegroundColorSpan(0xFF8C8C8C), run.start, run.end, flags);
+                    sb.setSpan(new android.text.style.ForegroundColorSpan(0xFF7E85A3), run.start, run.end, flags);
                     break;
                 default:
                     int color;
                     switch (run.kind) {
-                        case KEYWORD: color = 0xFFE040FB; break;
-                        case STRING: color = 0xFFB2FF59; break;
-                        case NUMBER: color = 0xFFFF9800; break;
-                        case TAG: color = 0xFFFF4F9A; break;
-                        case ATTRIBUTE: color = 0xFFFFD740; break;
-                        default: color = 0xFFFF80AB; break;   // FUNCTION
+                        case KEYWORD: color = 0xFFA5B4FC; break;
+                        case STRING: color = 0xFF34D399; break;
+                        case NUMBER: color = 0xFFFBBF24; break;
+                        case TAG: color = 0xFF818CF8; break;
+                        case ATTRIBUTE: color = 0xFFC7D2FE; break;
+                        default: color = 0xFF67E8F9; break;   // FUNCTION
                     }
                     sb.setSpan(new android.text.style.ForegroundColorSpan(color), run.start, run.end, flags);
             }
@@ -2965,6 +3550,8 @@ public final class ChatActivity extends Activity {
         boolean next = !EngineSetup.coolMode(this);
         EngineSetup.setCoolMode(this, next);
         updateCoolModeButton();
+        refreshTopStatusPill();
+        if (voiceOverlay != null) voiceOverlay.refreshThermalAndMeta();
         // If turning Cool on mid-reply, switch the live Pace.Monitor atomically (no poller race).
         Pace.Monitor pm = activePaceMonitor;
         if (next && pm != null) {
@@ -2981,12 +3568,14 @@ public final class ChatActivity extends Activity {
         boolean on = EngineSetup.coolMode(this);
         if (on) {
             coolModeBtn.setText("❄ Cool");
-            coolModeBtn.setTextColor(0xFF0A1A14);
-            coolModeBtn.setBackground(rounded(0xFF4ADE80, 14, 0x88FFFFFF, 1));
+            coolModeBtn.setTextColor(PhosphorTheme.EMERALD);
+            coolModeBtn.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.EMERALD_BG, 99,
+                    PhosphorTheme.EMERALD_BORDER, 1));
         } else {
             coolModeBtn.setText("Cool");
             coolModeBtn.setTextColor(TEXT_MUTED);
-            coolModeBtn.setBackground(rounded(SURFACE, 14, BORDER, 1));
+            coolModeBtn.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.SURFACE_ROW, 99,
+                    PhosphorTheme.BORDER_HAIRLINE, 1));
         }
     }
 
@@ -3027,7 +3616,7 @@ public final class ChatActivity extends Activity {
                 finalDecodeTps, peakTemp, activeModelShortName());
     }
 
-    /** Updates the header status line at end of reply with both read and write speeds. */
+    /** Updates the status strip at end of reply: keeps thermal-pause warnings visible, hides idle telemetry. */
     private void setReplyFinishedStatus(PerfStats.ReplyStats stats) {
         if (stoppedTooHot) {
             setStatus(Pace.PAUSED_TOO_HOT, DOT_ERROR, false);
@@ -3035,13 +3624,46 @@ public final class ChatActivity extends Activity {
         }
         String status = PerfStats.formatReplyStatus(stats);
         setStatus(status.isEmpty() ? readyStatusText() : status, DOT_READY, false);
+        hideIdleStatusStrip();
     }
+    private void showMessageActionsSheet(String rawText) {
+        if (rawText == null || rawText.trim().isEmpty()) return;
+        PhosphorTheme.showOptionSheet(
+                this,
+                "Message",
+                new String[]{"Copy", "Share"},
+                null,
+                -1,
+                which -> {
+                    if (which == 0) {
+                        ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                        if (cm != null) {
+                            cm.setPrimaryClip(ClipData.newPlainText("Message", rawText));
+                            Toast.makeText(this, "Message copied", Toast.LENGTH_SHORT).show();
+                        }
+                    } else if (which == 1) {
+                        Intent send = new Intent(Intent.ACTION_SEND);
+                        send.setType("text/plain");
+                        send.putExtra(Intent.EXTRA_TEXT, rawText);
+                        try {
+                            startActivity(Intent.createChooser(send, "Share message"));
+                        } catch (Exception e) {
+                            ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                            if (cm != null) {
+                                cm.setPrimaryClip(ClipData.newPlainText("Message", rawText));
+                                Toast.makeText(this, "Message copied", Toast.LENGTH_SHORT).show();
+                            }
+                        }
+                    }
+                });
+    }
+
     private static final class AssistantBubble {
         final String speakId;
         final TextView body;
         final LinearLayout richBody;
         final ProgressBar spinner;
-        final TextView speakBtn;
+        final ImageView speakBtn;
         final LinearLayout thinkBox;
         final TextView thinkHeader;
         final TextView thinkBody;
@@ -3051,13 +3673,16 @@ public final class ChatActivity extends Activity {
         final View heatDot;
         final TextView heatText;
         final TextView footerView;
+        final View.OnLongClickListener messageLongClick;
         boolean thinkExpanded;
         String speakText = "";
+        String rawText = "";
 
-        AssistantBubble(String speakId, TextView body, LinearLayout richBody, ProgressBar spinner, TextView speakBtn,
+        AssistantBubble(String speakId, TextView body, LinearLayout richBody, ProgressBar spinner, ImageView speakBtn,
                         LinearLayout thinkBox, TextView thinkHeader, TextView thinkBody,
                         LinearLayout stepsBox, LinearLayout sourcesBox,
-                        LinearLayout heatRow, View heatDot, TextView heatText, TextView footerView) {
+                        LinearLayout heatRow, View heatDot, TextView heatText, TextView footerView,
+                        View.OnLongClickListener messageLongClick) {
             this.speakId = speakId;
             this.body = body;
             this.richBody = richBody;
@@ -3072,6 +3697,13 @@ public final class ChatActivity extends Activity {
             this.heatDot = heatDot;
             this.heatText = heatText;
             this.footerView = footerView;
+            this.messageLongClick = messageLongClick;
+        }
+
+        String copyableText() {
+            if (rawText != null && !rawText.trim().isEmpty()) return rawText;
+            if (speakText != null && !speakText.trim().isEmpty()) return speakText;
+            return "";
         }
 
         void setFooter(String footer) {
@@ -3101,8 +3733,8 @@ public final class ChatActivity extends Activity {
         }
 
         void setSpeaking(boolean speaking) {
-            speakBtn.setText(speaking ? "⏹" : "🔊");
-            speakBtn.setTextColor(speaking ? HOTPINK : TEXT_MUTED);
+            speakBtn.setImageResource(speaking ? R.drawable.ic_phosphor_stop : R.drawable.ic_phosphor_speaker);
+            speakBtn.setImageTintList(ColorStateList.valueOf(speaking ? HOTPINK : TEXT_MUTED));
         }
 
         void setThinking(String thinking, int tokens) {
@@ -3111,8 +3743,8 @@ public final class ChatActivity extends Activity {
                 return;
             }
             thinkBox.setVisibility(View.VISIBLE);
-            thinkHeader.setText("Thinking (" + tokens + (tokens == 1 ? " token" : " tokens") + ") "
-                    + (thinkExpanded ? "▾" : "▸"));
+            thinkHeader.setText("✦ Thought for " + tokens + (tokens == 1 ? " token" : " tokens") + " · "
+                    + (thinkExpanded ? "Hide ▴" : "Show ▾"));
             thinkBody.setText(thinking);
             thinkBody.setVisibility(thinkExpanded ? View.VISIBLE : View.GONE);
         }
@@ -3125,12 +3757,13 @@ public final class ChatActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.START);
 
+        // Unboxed full-width assistant response on true-black #000000 canvas so prose and Markdown tables span the full viewport
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
-        card.setBackground(rounded(SURFACE, 18, BORDER, 1));
-        card.setPadding(dp(14), dp(11), dp(14), dp(12));
+        card.setBackground(null);
+        card.setPadding(0, dp(4), 0, dp(6));
 
-        // Header: logo + model name + spinning indicator
+        // Header: logo + active model name + spinning indicator + speak action
         LinearLayout header = new LinearLayout(this);
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
@@ -3138,18 +3771,18 @@ public final class ChatActivity extends Activity {
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.tritspeed_mark);
         LinearLayout.LayoutParams logoLp = new LinearLayout.LayoutParams(dp(15), dp(15));
-        logoLp.setMarginEnd(dp(6));
+        logoLp.setMarginEnd(dp(7));
         header.addView(logo, logoLp);
 
         TextView name = new TextView(this);
-        name.setText(MODEL_DISPLAY);
+        name.setText(activeModelShortName());
         name.setTextSize(11.5f);
         name.setTypeface(null, Typeface.BOLD);
-        name.setTextColor(0xE6E6B8FF);
+        name.setTextColor(PhosphorTheme.INDIGO_TINT);
         header.addView(name);
 
         ProgressBar spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
-        spinner.setIndeterminateTintList(ColorStateList.valueOf(HOTPINK));
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(PhosphorTheme.INDIGO_SOFT));
         LinearLayout.LayoutParams spLp = new LinearLayout.LayoutParams(dp(14), dp(14));
         spLp.setMarginStart(dp(8));
         header.addView(spinner, spLp);
@@ -3157,28 +3790,29 @@ public final class ChatActivity extends Activity {
         View spacer = new View(this);
         header.addView(spacer, new LinearLayout.LayoutParams(0, 1, 1f));
 
-        TextView speakBtn = new TextView(this);
-        speakBtn.setText("🔊");
-        speakBtn.setTextSize(13f);
-        speakBtn.setTextColor(TEXT_MUTED);
-        speakBtn.setPadding(dp(8), dp(2), dp(4), dp(2));
+        ImageView speakBtn = new ImageView(this);
+        speakBtn.setImageResource(R.drawable.ic_phosphor_speaker);
+        speakBtn.setImageTintList(ColorStateList.valueOf(TEXT_MUTED));
+        speakBtn.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
+        speakBtn.setPadding(dp(7), dp(5), dp(5), dp(5));
         speakBtn.setContentDescription("Read answer aloud");
         speakBtn.setVisibility(View.GONE);
-        header.addView(speakBtn);
+        header.addView(speakBtn, new LinearLayout.LayoutParams(dp(30), dp(28)));
 
         card.addView(header);
 
-        // Collapsible thinking box (hidden unless the model produces <think>...</think>)
+        // Collapsible thinking box (Phosphor indigo pill)
         LinearLayout thinkBox = new LinearLayout(this);
         thinkBox.setOrientation(LinearLayout.VERTICAL);
-        thinkBox.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
-        thinkBox.setPadding(dp(10), dp(7), dp(10), dp(7));
+        thinkBox.setBackground(PhosphorTheme.rounded(this, PhosphorTheme.INDIGO_BG_SOFT, 14,
+                PhosphorTheme.INDIGO_BORDER, 1));
+        thinkBox.setPadding(dp(11), dp(7), dp(11), dp(7));
         thinkBox.setVisibility(View.GONE);
 
         TextView thinkHeader = new TextView(this);
-        thinkHeader.setTextSize(12f);
-        thinkHeader.setTypeface(null, Typeface.BOLD);
-        thinkHeader.setTextColor(LAVENDER);
+        thinkHeader.setTextSize(11.5f);
+        thinkHeader.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        thinkHeader.setTextColor(PhosphorTheme.INDIGO_TINT);
         thinkBox.addView(thinkHeader);
 
         TextView thinkBody = new TextView(this);
@@ -3270,19 +3904,34 @@ public final class ChatActivity extends Activity {
 
         LinearLayout.LayoutParams cardLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        cardLp.rightMargin = dp(24);
         row.addView(card, cardLp);
 
         LinearLayout.LayoutParams rowLp = new LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        rowLp.bottomMargin = dp(12);
+        rowLp.bottomMargin = dp(18);
         messages.addView(row, rowLp);
         scrollToBottom(true);
 
         final String speakId = "msg-" + (++nextBubbleSpeakId);
+        final AssistantBubble[] bubbleRef = new AssistantBubble[1];
+        View.OnLongClickListener msgLongClick = v -> {
+            AssistantBubble b = bubbleRef[0];
+            String textToCopy = b != null ? b.copyableText() : "";
+            if (textToCopy.isEmpty()) return false;
+            showMessageActionsSheet(textToCopy);
+            return true;
+        };
+        card.setOnLongClickListener(msgLongClick);
+        header.setOnLongClickListener(msgLongClick);
+        body.setLongClickable(true);
+        body.setOnLongClickListener(msgLongClick);
+        richBody.setOnLongClickListener(msgLongClick);
+        footerView.setOnLongClickListener(msgLongClick);
+
         AssistantBubble bubble = new AssistantBubble(speakId, body, richBody, spinner, speakBtn,
                 thinkBox, thinkHeader, thinkBody, stepsBox, sourcesBox,
-                heatRow, heatDot, heatText, footerView);
+                heatRow, heatDot, heatText, footerView, msgLongClick);
+        bubbleRef[0] = bubble;
         speakableBubbles.put(speakId, bubble);
         speakBtn.setOnClickListener(v -> {
             if (busy) return;
@@ -3292,8 +3941,10 @@ public final class ChatActivity extends Activity {
             bubble.thinkExpanded = !bubble.thinkExpanded;
             thinkBody.setVisibility(bubble.thinkExpanded ? View.VISIBLE : View.GONE);
             String cur = thinkHeader.getText().toString();
-            if (cur.endsWith("▸") || cur.endsWith("▾")) {
-                thinkHeader.setText(cur.substring(0, cur.length() - 1) + (bubble.thinkExpanded ? "▾" : "▸"));
+            if (cur.endsWith("Show ▾")) {
+                thinkHeader.setText(cur.substring(0, cur.length() - 6) + "Hide ▴");
+            } else if (cur.endsWith("Hide ▴")) {
+                thinkHeader.setText(cur.substring(0, cur.length() - 6) + "Show ▾");
             }
         });
         return bubble;
@@ -3401,6 +4052,7 @@ public final class ChatActivity extends Activity {
     /** Renders an assistant bubble's markdown body incrementally (streaming or final). */
     private void renderAssistantAnswer(AssistantBubble reply, String text,
                                        java.util.List<WebSecurity.Source> sources, boolean finished) {
+        reply.rawText = text == null ? "" : text;
         if (text == null || text.trim().isEmpty()) {
             reply.showPlainBody();
             reply.body.setTextColor(TEXT_MUTED);
@@ -3408,7 +4060,7 @@ public final class ChatActivity extends Activity {
             return;
         }
         reply.showRichBody();
-        answerRenderer.render(reply.richBody, text, sources, finished);
+        answerRenderer.render(reply.richBody, text, sources, finished, reply.messageLongClick);
     }
 
     /** A finished reply drawn the way generate() leaves it: no spinner, rendered answer, thinking box, steps, sources & footer. */
@@ -3488,7 +4140,10 @@ public final class ChatActivity extends Activity {
         if (rememberedBanner != null) {
             rememberedBanner.setText(text);
             rememberedBanner.setTextColor(color);
-            rememberedBanner.setBackgroundColor(bgColor);
+            boolean isEmerald = (color == DOT_READY || color == PhosphorTheme.EMERALD);
+            rememberedBanner.setBackground(PhosphorTheme.rounded(this,
+                    isEmerald ? PhosphorTheme.EMERALD_BG : PhosphorTheme.SURFACE_ROW, 12,
+                    isEmerald ? PhosphorTheme.EMERALD_BORDER : PhosphorTheme.BORDER_HAIRLINE, 1));
             rememberedBanner.setVisibility(View.VISIBLE);
         }
     }
@@ -3505,6 +4160,12 @@ public final class ChatActivity extends Activity {
         showRememberedBanner("Re-reading this chat from the start", TEXT_MUTED, 0xD118141E);
     }
 
+    private String statePackHashFor(File dir, ModelCatalog.ModelEntry entry) {
+        String base = ModelCatalog.computePackHash(dir, entry);
+        String advAnsHash = AdvancedOptions.answerChangeHash(getPreferences(0), dir, getFilesDir());
+        return AdvancedOptions.foldAnswerHashIntoPackHash(base, advAnsHash);
+    }
+
     private String stateModelPackFingerprint() {
         ModelCatalog.ModelEntry active = activeModelEntry();
         File activeDir = EngineSetup.modelDir(this);
@@ -3512,7 +4173,7 @@ public final class ChatActivity extends Activity {
         String folder = EngineSetup.modelFolder(this);
         boolean isOnePlane = active != null && active.packKind == ModelCatalog.PackKind.ONEPLANE;
         boolean effectiveTwoBit = !isOnePlane && fastModeOn();
-        int expBits = isOnePlane ? 4 : EngineSetup.expertBits(this);
+        int expBits = effectiveTwoBit ? 2 : 4;
         boolean top6 = EngineSetup.top6(this);
         boolean draft = EngineSetup.draftingOn(this);
         File tsPack = effectiveTwoBit ? null : EngineSetup.activeModelPackFile(this);
@@ -3521,6 +4182,11 @@ public final class ChatActivity extends Activity {
                 && (active == null || active.hereticEdit))
                 ? EngineSetup.hereticExpertsPackFile(this) : null;
         String hereticPath = hereticPack != null ? hereticPack.getAbsolutePath() : "";
+        File bodyPack = EngineSetup.resolveTernaryBodyPack(active, activeDir);
+        String bodyPath = bodyPack != null ? bodyPack.getAbsolutePath() : "";
+        File loraPack = EngineSetup.resolveLoraAdapter(active, activeDir);
+        String loraPath = loraPack != null ? loraPack.getAbsolutePath() : "";
+        String advAnsHash = AdvancedOptions.answerChangeHash(getPreferences(0), activeDir, getFilesDir());
         boolean q2Pack = effectiveTwoBit && EngineSetup.packOn(this);
         int pinPct = (EngineSetup.pinEnabled(this) && EngineSetup.pinPct(this) > 0)
                 ? EngineSetup.pinPct(this) : 0;
@@ -3528,7 +4194,8 @@ public final class ChatActivity extends Activity {
         String heatPath = mDir != null ? new File(mDir, "expert_heat.bin").getAbsolutePath() : "";
         return modelKey + "/" + folder + "/q" + expBits + "/k" + (top6 ? 6 : 8) + "/mtp=" + (draft ? 1 : 0)
                 + "/q2=" + (q2Pack ? 1 : 0) + "/pin=" + pinPct
-                + "/ts=" + tsPath + "/heretic=" + hereticPath + "/heat=" + heatPath;
+                + "/ts=" + tsPath + "/heretic=" + hereticPath + "/body=" + bodyPath
+                + "/lora=" + loraPath + "/adv=" + advAnsHash + "/heat=" + heatPath;
     }
 
     private String stateEngineBuildFingerprint() {
@@ -3561,7 +4228,7 @@ public final class ChatActivity extends Activity {
         final EngineCaps caps = currentCaps();
         final ModelCatalog.ModelEntry active = activeModelEntry();
         final String activeId = active != null ? active.id : "";
-        final String activePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), active);
+        final String activePackHash = statePackHashFor(EngineSetup.modelDir(this), active);
         if (!caps.stateSave || id == null || !StateStore.hasState(getFilesDir(), id, activeId, activePackHash)) {
             lastSavedStatePromptTokens = 0;
             updateRememberedBanner(false);
@@ -3649,7 +4316,7 @@ public final class ChatActivity extends Activity {
         final File filesDir = getFilesDir();
         final ModelCatalog.ModelEntry active = activeModelEntry();
         final String activeId = active != null ? active.id : "";
-        final String activePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), active);
+        final String activePackHash = statePackHashFor(EngineSetup.modelDir(this), active);
         final int capMb = StateStore.normalizeCapMb(getPreferences(0).getInt(StateStore.PREF_CAP_MB, StateStore.DEFAULT_CAP_MB));
         boolean hasExisting = StateStore.hasState(filesDir, id, activeId, activePackHash);
         if (!StateStore.shouldSaveAfterReply(promptTokens, lastSavedStatePromptTokens, hasExisting,
@@ -3670,7 +4337,7 @@ public final class ChatActivity extends Activity {
         final File filesDir = getFilesDir();
         final ModelCatalog.ModelEntry active = activeModelEntry();
         final String activeId = active != null ? active.id : "";
-        final String activePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), active);
+        final String activePackHash = statePackHashFor(EngineSetup.modelDir(this), active);
         final int capMb = StateStore.normalizeCapMb(getPreferences(0).getInt(StateStore.PREF_CAP_MB, StateStore.DEFAULT_CAP_MB));
         boolean hasExisting = StateStore.hasState(filesDir, id, activeId, activePackHash);
         if (!StateStore.shouldSaveOnLeave(promptTokens, lastSavedStatePromptTokens, hasExisting,
@@ -3688,7 +4355,7 @@ public final class ChatActivity extends Activity {
         final int saveGen = stateClearGen.get();
         final ModelCatalog.ModelEntry active = activeModelEntry();
         final String activeId = active != null ? active.id : "";
-        final String activePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), active);
+        final String activePackHash = statePackHashFor(EngineSetup.modelDir(this), active);
         final String modelPack = stateModelPackFingerprint();
         final String engineBuild = stateEngineBuildFingerprint();
         final int win = activeWindow();
@@ -3735,22 +4402,28 @@ public final class ChatActivity extends Activity {
         if (!WebTools.enabled(this)) return;
         p.edit().putBoolean(WebTools.PREF_NOTICE_SHOWN, true).apply();
         String prov = WebTools.providerDisplayName(WebTools.provider(this));
-        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Web lookups are on")
-                .setMessage("When the model looks something up, only your search words and the web page addresses "
+        PhosphorTheme.showMessageSheet(
+                this,
+                "Web lookups are on",
+                "When the model looks something up, only your search words and the web page addresses "
                         + "are sent to " + prov + " (and the pages opened). Chat history, saved notes, and your name "
-                        + "are never sent.\n\nYou can turn web lookups off or change providers anytime in Settings.")
-                .setPositiveButton("Keep on", null)
-                .setNegativeButton("Turn off", (d, w) -> {
+                        + "are never sent.\n\nYou can turn web lookups off or change providers anytime in Tools or Settings.",
+                null,
+                true,
+                PhosphorTheme.SheetAction.ghost("Turn off", () -> {
                     p.edit().putBoolean(WebTools.PREF_ENABLED, false).apply();
+                    refreshTopStatusPill();
                     Toast.makeText(this, "Web lookups turned off. Running fully offline.", Toast.LENGTH_SHORT).show();
-                })
-                .show();
+                }),
+                PhosphorTheme.SheetAction.primary("Keep on", null));
     }
 
     private void loadCanvasHtml(String html) {
         html = closeCutPage(html);   // also covers a page saved before the closing-tag fix
         lastCanvasHtml = html;
+        if (canvasCodeMode && canvasCodeView != null) {
+            canvasCodeView.setText(styled("```html\n" + html + "\n```"));
+        }
         canvasEmptyHint.setVisibility(View.GONE);
         canvasError = null;
         if (canvasErrorBar != null) canvasErrorBar.setVisibility(View.GONE);
@@ -3935,11 +4608,14 @@ public final class ChatActivity extends Activity {
         // into the new chat's file, and the "no HTML page" hint never shows because a page seems to exist.
         lastCanvasHtml = null;
         canvasWebView.loadUrl("about:blank");
+        if (canvasCodeView != null) {
+            canvasCodeView.setText("<!-- Ask tritspeed to build an HTML/Canvas page -->");
+        }
         canvasEmptyHint.setText(CANVAS_HINT);
-        canvasEmptyHint.setVisibility(View.VISIBLE);
+        canvasEmptyHint.setVisibility(canvasCodeMode ? View.GONE : View.VISIBLE);
         destroyMessageWebViews();
         messages.removeAllViews();
-        welcomeContainer.setVisibility(View.VISIBLE);
+        welcomeContainer.setVisibility(canvasMode ? View.GONE : View.VISIBLE);
         updateRememberedBanner(false);
         lastTurnTotalPromptTokens = 0;
         lastSavedStatePromptTokens = 0;
@@ -3962,14 +4638,11 @@ public final class ChatActivity extends Activity {
                 "Attach image from device",
                 "Paste screenshot from clipboard"
         };
-        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Attach")
-                .setItems(items, (d, which) -> {
-                    if (which == 0) launchDocumentPicker(false);
-                    else if (which == 1) launchImagePicker();
-                    else openScreenshotPasteScreen(null);
-                })
-                .show();
+        PhosphorTheme.showOptionSheet(this, "Attach", items, null, -1, which -> {
+            if (which == 0) launchDocumentPicker(false);
+            else if (which == 1) launchImagePicker();
+            else openScreenshotPasteScreen(null);
+        });
     }
 
     private void launchDocumentPicker(boolean includeImages) {
@@ -4244,18 +4917,19 @@ public final class ChatActivity extends Activity {
         String currentTitle = ChatStore.titleOf(bubbles);
         String[] choices = {"New chat (default)", "Add to: " + currentTitle};
         final boolean[] chosen = {false};
-        AlertDialog dlg = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Share to " + AppInfo.APP_NAME)
-                .setItems(choices, (d, which) -> {
+        Dialog dlg = PhosphorTheme.showOptionSheet(
+                this,
+                "Share to " + AppInfo.APP_NAME,
+                choices,
+                null,
+                0,
+                which -> {
                     chosen[0] = true;
                     applyLoadedShare(loaded, which == 0);
-                })
-                .setNegativeButton("Cancel", null)
-                .create();
+                });
         dlg.setOnDismissListener(d -> {
             if (!chosen[0]) loaded.cleanupImages(getApplicationContext());
         });
-        dlg.show();
     }
 
     private void applyLoadedShare(LoadedShare loaded, boolean startNewChat) {
@@ -4326,18 +5000,22 @@ public final class ChatActivity extends Activity {
         String msg = ContextWindow.buildOverLimitMessage(
                 AppInfo.APP_NAME, !pendingDocs.isEmpty(), totalTok, win, targetWin,
                 EngineSetup.maxCtx(this), caps.maxCtxLimit, waitSecs);
-        AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Shared item is longer than the model can see right now.")
-                .setMessage(msg)
-                .setNegativeButton("Keep " + ContextWindow.formatCount(win), null);
+        java.util.List<PhosphorTheme.SheetAction> acts = new java.util.ArrayList<>();
+        acts.add(PhosphorTheme.SheetAction.ghost("Keep " + ContextWindow.formatCount(win), null));
         if (targetWin > 0) {
-            b.setPositiveButton("Raise window to " + ContextWindow.formatCount(targetWin), (d, w) -> {
+            acts.add(PhosphorTheme.SheetAction.primary("Raise window to " + ContextWindow.formatCount(targetWin), () -> {
                 chatWindowOverride = targetWin;
                 refreshMemReadout();
                 setStatus(readyStatusText(), DOT_READY, false);
-            });
+            }));
         }
-        b.show();
+        PhosphorTheme.showMessageSheet(
+                this,
+                "Shared item is longer than the model can see right now.",
+                msg,
+                null,
+                true,
+                acts.toArray(new PhosphorTheme.SheetAction[0]));
     }
 
     private String queryDisplayName(Uri uri) {
@@ -4432,21 +5110,25 @@ public final class ChatActivity extends Activity {
 
     private void showScannedPdfDialog(final Uri uri, final DocumentAttachment.Extracted ext, final int docTokens) {
         EngineCaps caps = currentCaps();
-        AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Scanned PDF detected")
-                .setMessage(ext.fileName + " (" + ext.pageCount + (ext.pageCount == 1 ? " page" : " pages")
+        java.util.List<PhosphorTheme.SheetAction> acts = new java.util.ArrayList<>();
+        if (caps.vision) {
+            acts.add(PhosphorTheme.SheetAction.primary("Send page 1 as image", () -> renderScannedPdfPageAsImage(uri, ext.fileName)));
+        }
+        if (!ext.text.trim().isEmpty()) {
+            acts.add(PhosphorTheme.SheetAction.ghost("Attach text anyway", () -> setPendingDocument(ext, docTokens)));
+        }
+        acts.add(PhosphorTheme.SheetAction.ghost("Cancel", null));
+        PhosphorTheme.showMessageSheet(
+                this,
+                "Scanned PDF detected",
+                ext.fileName + " (" + ext.pageCount + (ext.pageCount == 1 ? " page" : " pages")
                         + ") appears to be a scanned document with almost no selectable text."
                         + (caps.vision
                         ? "\n\nYou can send page 1 as an image so the model can read it visually."
-                        : "\n\nSending scanned PDF pages as images will be available once image support is enabled in the engine."))
-                .setNegativeButton("Cancel", null);
-        if (caps.vision) {
-            b.setPositiveButton("Send page 1 as image", (d, w) -> renderScannedPdfPageAsImage(uri, ext.fileName));
-        }
-        if (!ext.text.trim().isEmpty()) {
-            b.setNeutralButton("Attach text anyway", (d, w) -> setPendingDocument(ext, docTokens));
-        }
-        b.show();
+                        : "\n\nSending scanned PDF pages as images will be available once image support is enabled in the engine."),
+                null,
+                true,
+                acts.toArray(new PhosphorTheme.SheetAction[0]));
     }
 
     private void renderScannedPdfPageAsImage(final Uri uri, final String pdfName) {
@@ -4597,23 +5279,25 @@ public final class ChatActivity extends Activity {
         refreshPreview.run();
 
         final boolean[] committed = {false};
-        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Screenshot")
-                .setView(root)
-                .setPositiveButton("Attach", (d, w) -> {
+        Dialog dialog = PhosphorTheme.showMessageSheet(
+                this,
+                "Screenshot",
+                null,
+                root,
+                true,
+                PhosphorTheme.SheetAction.primary("Attach", () -> {
                     committed[0] = true;
                     if (shown[0] != null) setPendingImage(shown[0]);
-                })
-                .setNeutralButton("Remove", (d, w) -> {
+                }),
+                PhosphorTheme.SheetAction.danger("Remove", () -> {
                     committed[0] = true;
                     if (shown[0] != null && !pendingImages.contains(shown[0])) {
                         ImageAttachment.deleteRgbFile(shown[0].rgbPath);
                         ImageAttachment.deleteThumbnail(this, shown[0].thumbPath);
                     }
                     clearPendingAttachment(true);
-                })
-                .setNegativeButton("Close", null)
-                .create();
+                }),
+                PhosphorTheme.SheetAction.ghost("Close", null));
 
         dialog.setOnDismissListener(d -> {
             if (!committed[0] && shown[0] != null && !pendingImages.contains(shown[0])) {
@@ -4654,8 +5338,6 @@ public final class ChatActivity extends Activity {
             dialog.dismiss();
             launchImagePicker();
         });
-
-        dialog.show();
     }
 
     private Uri findClipboardImageUri() {
@@ -4762,12 +5444,14 @@ public final class ChatActivity extends Activity {
                     summary.append('\n');
                 }
             }
-            new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                    .setTitle("Attached items")
-                    .setMessage(summary.toString().trim())
-                    .setNeutralButton("Clear all", (d, w) -> clearPendingAttachment(true))
-                    .setPositiveButton("Close", null)
-                    .show();
+            PhosphorTheme.showMessageSheet(
+                    this,
+                    "Attached items",
+                    summary.toString().trim(),
+                    null,
+                    true,
+                    PhosphorTheme.SheetAction.danger("Clear all", () -> clearPendingAttachment(true)),
+                    PhosphorTheme.SheetAction.primary("Close", null));
             return;
         }
         if (!pendingDocs.isEmpty()) {
@@ -4784,25 +5468,17 @@ public final class ChatActivity extends Activity {
     }
 
     private void showDocumentPreviewDialog(String fileName, int pages, int tokens, String text) {
-        ScrollView sv = new ScrollView(this);
-        sv.setPadding(dp(16), dp(12), dp(16), dp(12));
-        TextView tv = new TextView(this);
         String shown = text == null ? "" : text;
         if (shown.length() > 30000) {
             shown = shown.substring(0, 30000) + "\n\n… [preview truncated; full text is attached]";
         }
-        tv.setText(shown.isEmpty() ? "(empty file)" : shown);
-        tv.setTextColor(TEXT_SOFT);
-        tv.setTextSize(12.5f);
-        tv.setTypeface(Typeface.MONOSPACE);
-        tv.setTextIsSelectable(true);
-        sv.addView(tv);
-
-        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle(DocumentAttachment.chipLabel(fileName, pages, tokens))
-                .setView(sv)
-                .setPositiveButton("Close", null)
-                .show();
+        PhosphorTheme.showMessageSheet(
+                this,
+                DocumentAttachment.chipLabel(fileName, pages, tokens),
+                shown.isEmpty() ? "(empty file)" : shown,
+                null,
+                true,
+                PhosphorTheme.SheetAction.primary("Close", null));
     }
 
     private void showImageThumbnailDialog(File thumbFile, int w, int h, int tokens) {
@@ -4811,13 +5487,16 @@ public final class ChatActivity extends Activity {
         ImageView iv = new ImageView(this);
         iv.setImageBitmap(bmp);
         iv.setAdjustViewBounds(true);
-        iv.setPadding(dp(12), dp(12), dp(12), dp(12));
-        new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle(String.format(java.util.Locale.US, "Image · %d×%d · ~%s tokens",
-                        w, h, ContextWindow.formatCount(tokens)))
-                .setView(iv)
-                .setPositiveButton("Close", null)
-                .show();
+        iv.setMaxHeight(dp(360));
+        iv.setPadding(dp(4), dp(4), dp(4), dp(4));
+        PhosphorTheme.showMessageSheet(
+                this,
+                String.format(java.util.Locale.US, "Image · %d×%d · ~%s tokens",
+                        w, h, ContextWindow.formatCount(tokens)),
+                null,
+                iv,
+                true,
+                PhosphorTheme.SheetAction.primary("Close", null));
     }
 
     private void submit() {
@@ -4940,25 +5619,16 @@ public final class ChatActivity extends Activity {
                 AppInfo.APP_NAME, hasDocs, promptTokens, currentWin, targetWin, settingWin,
                 caps.maxCtxLimit, waitSecs);
 
-        AlertDialog.Builder b = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle(title)
-                .setMessage(msg)
-                .setNegativeButton("Cancel", (d, w) -> {
-                    if (voice != null) voice.resumeListeningIfActive();
-                })
-                .setOnCancelListener(d -> {
-                    if (voice != null) voice.resumeListeningIfActive();
-                });
-
+        java.util.List<PhosphorTheme.SheetAction> acts = new java.util.ArrayList<>();
         if (targetWin > 0) {
-            b.setPositiveButton("Raise the window and read it", (d, w) -> {
+            acts.add(PhosphorTheme.SheetAction.primary("Raise the window and read it", () -> {
                 chatWindowOverride = targetWin;
                 refreshMemReadout();
                 commitAndSend(prompt, docs, docTokens, imgs, sharedSrc, tools, webOn, promptTokens, waitSecs);
-            });
+            }));
         }
         if (hasDocs) {
-            b.setNeutralButton("Use only the first part", (d, w) -> {
+            acts.add(PhosphorTheme.SheetAction.ghost("Use only the first part", () -> {
                 int minReply = ContextWindow.minReplyRoom(thinkingOn);
                 String combinedRaw = ShareHelper.joinRawDocuments(docs);
                 int fallbackDocEst = Math.max(1, ContextWindow.estimateTokensFallback(combinedRaw));
@@ -4987,9 +5657,21 @@ public final class ChatActivity extends Activity {
                         ? ContextWindow.estimateWaitSeconds(newPromptTokens, speed, false) : 0L;
                 commitAndSend(prompt, java.util.Collections.singletonList(trimmedDoc), trimmedTok, imgs,
                         sharedSrc, tools, webOn, newPromptTokens, est);
-            });
+            }));
         }
-        b.show();
+        acts.add(PhosphorTheme.SheetAction.ghost("Cancel", () -> {
+            if (voice != null) voice.resumeListeningIfActive();
+        }));
+        Dialog dlg = PhosphorTheme.showMessageSheet(
+                this,
+                title,
+                msg,
+                null,
+                true,
+                acts.toArray(new PhosphorTheme.SheetAction[0]));
+        dlg.setOnCancelListener(d -> {
+            if (voice != null) voice.resumeListeningIfActive();
+        });
     }
 
     private void commitAndSend(String prompt, java.util.List<DocumentAttachment.Extracted> docs, int docTokens,
@@ -5111,14 +5793,15 @@ public final class ChatActivity extends Activity {
             final java.util.concurrent.CountDownLatch latch = new java.util.concurrent.CountDownLatch(1);
             activeConfirmLatch = latch;
             onUi(() -> {
-                AlertDialog dlg = new AlertDialog.Builder(ChatActivity.this, android.R.style.Theme_Material_Dialog_Alert)
-                        .setTitle("Confirm " + c.name)
-                        .setMessage(summary)
-                        .setPositiveButton("Allow", (d, w) -> { allowed[0] = true; latch.countDown(); })
-                        .setNegativeButton("Decline", (d, w) -> { allowed[0] = false; latch.countDown(); })
-                        .setOnCancelListener(d -> { allowed[0] = false; latch.countDown(); })
-                        .create();
-                dlg.show();
+                Dialog dlg = PhosphorTheme.showMessageSheet(
+                        ChatActivity.this,
+                        "Confirm " + c.name,
+                        summary,
+                        null,
+                        true,
+                        PhosphorTheme.SheetAction.ghost("Decline", () -> { allowed[0] = false; latch.countDown(); }),
+                        PhosphorTheme.SheetAction.primary("Allow", () -> { allowed[0] = true; latch.countDown(); }));
+                dlg.setOnDismissListener(d -> latch.countDown());
             });
             try {
                 latch.await();
@@ -5338,7 +6021,7 @@ public final class ChatActivity extends Activity {
                     final boolean canStateSave = currentCaps().stateSave;
                     final ModelCatalog.ModelEntry activeForState = activeModelEntry();
                     final String stateModelId = activeForState != null ? activeForState.id : "";
-                    final String statePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), activeForState);
+                    final String statePackHash = statePackHashFor(EngineSetup.modelDir(this), activeForState);
                     final String stateModelPack = stateModelPackFingerprint();
                     final String stateEngineBuild = stateEngineBuildFingerprint();
                     EngineBridge.generate(modelPath, formatted, stateChatId, () -> {
@@ -5429,6 +6112,15 @@ public final class ChatActivity extends Activity {
                                 renderAssistantAnswer(reply, shown, null, false);
                             }
                             voice.generationText(shown);
+                            if (voiceOverlay != null && voiceOverlay.getVisibility() == View.VISIBLE) {
+                                String spokenPreview = SpeechText.forSpeech(shown, false).trim();
+                                if (!spokenPreview.isEmpty()) {
+                                    if (spokenPreview.length() > 140) {
+                                        spokenPreview = "…" + spokenPreview.substring(spokenPreview.length() - 140).trim();
+                                    }
+                                    voiceOverlay.setCaption(spokenPreview, false);
+                                }
+                            }
                             double secs = (System.nanoTime() - firstTokenNano) / 1e9;
                             double tps = secs > 0.05 ? Math.max(0, count[0] - 1) / secs : 0;
                             setStatus(String.format("Generating · %d tok · %.1f tok/s", count[0], tps), MAGENTA, true);
@@ -5823,6 +6515,17 @@ public final class ChatActivity extends Activity {
                         stateClearGen.incrementAndGet();
                         ChatStore.delete(filesDir, id);
                         if (id.equals(chatId)) clearChat();
+                        refreshChatsCountBadge();
+                    }
+
+                    @Override
+                    public void onNewChat() {
+                        clearChat();
+                    }
+
+                    @Override
+                    public boolean onTogglePin(String id, boolean pinned) {
+                        return ChatStore.setPinned(filesDir, id, pinned);
                     }
                 });
             });
@@ -5848,1205 +6551,102 @@ public final class ChatActivity extends Activity {
         while (a.length() > Math.max(0, length)) a.remove(a.length() - 1);
     }
 
+    private void forgetAllSavedDocuments(Runnable onDone) {
+        stateClearGen.incrementAndGet();
+        lastSavedStatePromptTokens = 0;
+        pendingDeferredStateChatId = null;
+        pendingDeferredStateModelId = "";
+        pendingDeferredStatePackHash = "";
+        EngineBridge.reset();
+        updateRememberedBanner(false);
+        final File appFilesDir = getFilesDir();
+        ioWorker.execute(() -> {
+            long freed = StateStore.clearAll(appFilesDir);
+            onUi(() -> {
+                Toast.makeText(this, "Cleared saved documents (" + StateStore.formatSize(freed) + " freed)",
+                        Toast.LENGTH_SHORT).show();
+                if (onDone != null) onDone.run();
+            });
+        });
+    }
+
     private void showVoiceSettings() {
+        showVoiceSettings(0);
+    }
+
+    private void showVoiceSettings(int initialTab) {
         if (busy) {
             Toast.makeText(this, "Wait for generation to finish before changing settings", Toast.LENGTH_SHORT).show();
             return;
         }
-        voice.pauseForSettings();
-
-        ScrollView scroller = new ScrollView(this);
-        LinearLayout fields = new LinearLayout(this);
-        fields.setOrientation(LinearLayout.VERTICAL);
-        fields.setPadding(dp(20), dp(14), dp(20), dp(10));
-        scroller.addView(fields);
-
-        android.content.SharedPreferences prefs = getPreferences(0);
-        boolean customSys = prefs.getBoolean("system_text_custom", false);
-        final String currentDefaultSys = defaultSystemInstruction();
-
-        TextView info = new TextView(this);
-        info.setText("System instruction (leave unchanged to follow Web lookups mode; saving starts a new chat)");
-        info.setTextColor(TEXT_SOFT);
-        info.setTextSize(13);
-        fields.addView(info);
-
-        EditText system = new EditText(this);
-        system.setMinLines(2);
-        system.setTextColor(Color.WHITE);
-        system.setFilters(new InputFilter[]{new InputFilter.LengthFilter(2000)});
-        system.setText(customSys ? prefs.getString("system_text", currentDefaultSys) : currentDefaultSys);
-        fields.addView(system);
-
-        TextView label = new TextView(this);
-        label.setText("Voice silence before sending, seconds (0.5–5.0)");
-        label.setTextColor(TEXT_SOFT);
-        label.setTextSize(13);
-        label.setPadding(0, dp(12), 0, 0);
-        fields.addView(label);
-
-        EditText silence = new EditText(this);
-        silence.setTextColor(Color.WHITE);
-        silence.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
-        silence.setText(String.valueOf(prefs.getInt("voice_silence_ms", 1500) / 1000.0));
-        fields.addView(silence);
-
-        // --- Item 7: Voice settings (short spoken answers, speaking rate, offline voice picker, Test voice) ---
-        final boolean prevShortSpoken = shortSpokenAnswers();
-        android.widget.CheckBox shortSpokenBox = new android.widget.CheckBox(this);
-        shortSpokenBox.setText("Short spoken answers (1–2 sentences while hands-free is on)");
-        shortSpokenBox.setTextColor(LAVENDER);
-        shortSpokenBox.setTextSize(13f);
-        shortSpokenBox.setChecked(prevShortSpoken);
-        shortSpokenBox.setPadding(0, dp(6), 0, dp(4));
-        fields.addView(shortSpokenBox);
-
-        final float curRate = SpeechText.clampSpeechRate(prefs.getFloat("voice_speech_rate", SpeechText.DEFAULT_SPEECH_RATE));
-        final int curRateStep = Math.max(0, Math.min(8, Math.round((curRate - 0.7f) * 10f)));
-        TextView rateLbl = new TextView(this);
-        rateLbl.setText(String.format(java.util.Locale.US, "Speaking rate: %.1f× (0.7×–1.5×)", 0.7f + curRateStep * 0.1f));
-        rateLbl.setTextColor(TEXT_SOFT);
-        rateLbl.setTextSize(12.5f);
-        rateLbl.setPadding(0, dp(4), 0, 0);
-        fields.addView(rateLbl);
-
-        final android.widget.SeekBar rateSeek = new android.widget.SeekBar(this);
-        rateSeek.setMax(8);
-        rateSeek.setProgress(curRateStep);
-        rateSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(android.widget.SeekBar sb, int p, boolean user) {
-                rateLbl.setText(String.format(java.util.Locale.US, "Speaking rate: %.1f× (0.7×–1.5×)", 0.7f + p * 0.1f));
-            }
-            @Override public void onStartTrackingTouch(android.widget.SeekBar sb) {}
-            @Override public void onStopTrackingTouch(android.widget.SeekBar sb) {}
-        });
-        fields.addView(rateSeek);
-
-        TextView voicePickLbl = new TextView(this);
-        voicePickLbl.setText("Offline voice (device language only; never uses network voices)");
-        voicePickLbl.setTextColor(TEXT_SOFT);
-        voicePickLbl.setTextSize(12.5f);
-        voicePickLbl.setPadding(0, dp(6), 0, dp(2));
-        fields.addView(voicePickLbl);
-
-        final String curVoiceName = prefs.getString("voice_tts_name", "");
-        final java.util.List<String> voiceNamesList = new java.util.ArrayList<>();
-        final java.util.List<String> voiceLabelsList = new java.util.ArrayList<>();
-        voiceNamesList.add("");
-        voiceLabelsList.add("System default (offline)");
-        final android.widget.ArrayAdapter<String> voiceAdapter = new android.widget.ArrayAdapter<>(
-                this, android.R.layout.simple_spinner_dropdown_item, voiceLabelsList);
-        final android.widget.Spinner voiceSpinner = new android.widget.Spinner(this);
-        voiceSpinner.setAdapter(voiceAdapter);
-        fields.addView(voiceSpinner);
-
-        TextView testVoiceBtn = new TextView(this);
-        testVoiceBtn.setText("🔊 Test voice");
-        testVoiceBtn.setTextColor(HOTPINK);
-        testVoiceBtn.setTextSize(12.5f);
-        testVoiceBtn.setTypeface(null, Typeface.BOLD);
-        testVoiceBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        testVoiceBtn.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
-        testVoiceBtn.setOnClickListener(v -> {
-            float previewRate = 0.7f + rateSeek.getProgress() * 0.1f;
-            int pos = voiceSpinner.getSelectedItemPosition();
-            String previewName = (pos >= 0 && pos < voiceNamesList.size()) ? voiceNamesList.get(pos) : "";
-            voice.testVoice(previewRate, previewName);
-        });
-        LinearLayout.LayoutParams tvLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        tvLp.topMargin = dp(4);
-        fields.addView(testVoiceBtn, tvLp);
-
-        voice.queryOfflineVoices(opts -> {
-            voiceNamesList.clear();
-            voiceLabelsList.clear();
-            voiceNamesList.add("");
-            voiceLabelsList.add(opts.isEmpty() ? "No offline voice installed for this language" : "System default (offline)");
-            int selectedIdx = 0;
-            for (SpeechLoop.VoiceOption opt : opts) {
-                voiceNamesList.add(opt.name);
-                voiceLabelsList.add(opt.label);
-                if (opt.name.equals(curVoiceName)) selectedIdx = voiceNamesList.size() - 1;
-            }
-            voiceAdapter.notifyDataSetChanged();
-            voiceSpinner.setSelection(selectedIdx);
-        });
-
-        // --- Default thinking effort ---
-        TextView effLabel = new TextView(this);
-        effLabel.setText("Default thinking effort for new chats (Off recommended on phone; thinking takes minutes)");
-        effLabel.setTextColor(LAVENDER);
-        effLabel.setTextSize(13);
-        effLabel.setPadding(0, dp(12), 0, dp(4));
-        fields.addView(effLabel);
-
-        final String[] effortValues = {EngineSetup.EFFORT_OFF, EngineSetup.EFFORT_LOW, EngineSetup.EFFORT_HIGH, EngineSetup.EFFORT_XHIGH};
-        final String[] effortNames = {"Off", "Low", "High", "XHigh"};
-        android.widget.Spinner effortSpinner = new android.widget.Spinner(this);
-        effortSpinner.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, effortNames));
-        String curDefEff = EngineSetup.defaultReasoningEffort(this);
-        for (int i = 0; i < effortValues.length; i++) if (effortValues[i].equals(curDefEff)) effortSpinner.setSelection(i);
-        fields.addView(effortSpinner);
-
-        // --- Section 3.1: Conversation length the model can see (window) ---
-        TextView ctxLbl = new TextView(this);
-        ctxLbl.setText("Conversation length the model can see (window; larger windows use more memory and take longer to read)");
-        ctxLbl.setTextColor(LAVENDER);
-        ctxLbl.setTextSize(13);
-        ctxLbl.setPadding(0, dp(12), 0, dp(4));
-        fields.addView(ctxLbl);
-
-        final int[] ctxValues = ContextWindow.CHOICES;
-        final java.util.List<String> ctxLabels = ContextWindow.settingLabels();
-        final String[] ctxNames = ctxLabels.toArray(new String[0]);
-        android.widget.Spinner ctxSpinner = new android.widget.Spinner(this);
-        ctxSpinner.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, ctxNames));
-        final int curMaxCtx = EngineSetup.maxCtx(this);
-        for (int i = 0; i < ctxValues.length; i++) if (ctxValues[i] == curMaxCtx) ctxSpinner.setSelection(i);
-        fields.addView(ctxSpinner);
-
-        final int kvBpt = currentCaps().kvBytesPerToken;
-        final TextView ctxHint = new TextView(this);
-        ctxHint.setTextColor(TEXT_MUTED);
-        ctxHint.setTextSize(12);
-        ctxHint.setPadding(0, dp(2), 0, dp(4));
-        final java.util.function.IntConsumer updateCtxHint = winVal -> {
-            int kvMb = ContextWindow.kvCacheMb(winVal, kvBpt);
-            int extraMb = ContextWindow.extraKvMb(winVal, kvBpt);
-            ctxHint.setText(extraMb > 0
-                    ? String.format(java.util.Locale.US, "Window memory: %d MB (%d MB less for model cache)", kvMb, extraMb)
-                    : String.format(java.util.Locale.US, "Window memory: %d MB (standard)", kvMb));
-        };
-        updateCtxHint.accept(curMaxCtx);
-        ctxSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
-                updateCtxHint.accept(ctxValues[pos]);
-            }
-            @Override public void onNothingSelected(android.widget.AdapterView<?> p) {}
-        });
-        fields.addView(ctxHint);
-
-        // --- Section 5: Performance & Heat ---
-        TextView perfHdr = new TextView(this);
-        perfHdr.setText("Performance & heat");
-        perfHdr.setTextColor(MAGENTA);
-        perfHdr.setTextSize(14);
-        perfHdr.setTypeface(null, Typeface.BOLD);
-        perfHdr.setPadding(0, dp(14), 0, dp(4));
-        fields.addView(perfHdr);
-
-        // 5b: Speed & cache readout
-        android.widget.CheckBox speedBox = new android.widget.CheckBox(this);
-        speedBox.setText("Show speed details while it writes (tokens per second, how often guesses land, memory hits, prompt speed, temperature)");
-        speedBox.setTextColor(LAVENDER);
-        speedBox.setTextSize(13.5f);
-        speedBox.setChecked(EngineSetup.showSpeedDetails(this));
-        speedBox.setPadding(0, dp(4), 0, dp(4));
-        fields.addView(speedBox);
-
-        // 5a: Pace cap (Off / Auto / Fixed 4..15 tok/s)
-        TextView paceLbl = new TextView(this);
-        paceLbl.setText("Speed limit to keep the phone cool (Auto slows down when the phone gets warm and pauses when it gets hot)");
-        paceLbl.setTextColor(TEXT_SOFT);
-        paceLbl.setTextSize(12.5f);
-        paceLbl.setPadding(0, dp(8), 0, dp(2));
-        fields.addView(paceLbl);
-
-        final String[] paceValues = {Pace.MODE_AUTO, Pace.MODE_OFF, Pace.MODE_FIXED};
-        final String[] paceNames = {"Auto (default)", "Off (full speed)", "Fixed tok/s"};
-        android.widget.Spinner paceSpinner = new android.widget.Spinner(this);
-        paceSpinner.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, paceNames));
-        String curPace = EngineSetup.paceMode(this);
-        for (int i = 0; i < paceValues.length; i++) if (paceValues[i].equals(curPace)) paceSpinner.setSelection(i);
-        fields.addView(paceSpinner);
-
-        final int curFixedTps = EngineSetup.paceFixedTps(this);
-        LinearLayout paceFixedRow = new LinearLayout(this);
-        paceFixedRow.setOrientation(LinearLayout.VERTICAL);
-        paceFixedRow.setVisibility(Pace.MODE_FIXED.equals(curPace) ? View.VISIBLE : View.GONE);
-        TextView paceFixedLbl = new TextView(this);
-        final String paceRange = " (" + Pace.MIN_FIXED_TPS + "–" + Pace.MAX_FIXED_TPS + ")";
-        paceFixedLbl.setText("Fixed speed limit: " + curFixedTps + " tok/s" + paceRange);
-        paceFixedLbl.setTextColor(TEXT_SOFT);
-        paceFixedLbl.setTextSize(12);
-        paceFixedRow.addView(paceFixedLbl);
-        android.widget.SeekBar paceSeek = new android.widget.SeekBar(this);
-        paceSeek.setMax(Pace.MAX_FIXED_TPS - Pace.MIN_FIXED_TPS);
-        paceSeek.setProgress(curFixedTps - Pace.MIN_FIXED_TPS);
-        paceSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(android.widget.SeekBar sb, int p, boolean user) {
-                paceFixedLbl.setText("Fixed speed limit: " + (Pace.MIN_FIXED_TPS + p) + " tok/s" + paceRange);
-            }
-            @Override public void onStartTrackingTouch(android.widget.SeekBar sb) {}
-            @Override public void onStopTrackingTouch(android.widget.SeekBar sb) {}
-        });
-        paceFixedRow.addView(paceSeek);
-        fields.addView(paceFixedRow);
-        paceSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
-                paceFixedRow.setVisibility(Pace.MODE_FIXED.equals(paceValues[pos]) ? View.VISIBLE : View.GONE);
-            }
-            @Override public void onNothingSelected(android.widget.AdapterView<?> p) {}
-        });
-
-        // 5c: Drafting (Built-in / Off, or Build draft head if sidecar missing)
-        TextView draftLbl = new TextView(this);
-        draftLbl.setText("Guess ahead (writes two tokens per step when the guess is right; the answers are the same)");
-        draftLbl.setTextColor(TEXT_SOFT);
-        draftLbl.setTextSize(12.5f);
-        draftLbl.setPadding(0, dp(10), 0, dp(2));
-        fields.addView(draftLbl);
-
-        final boolean hasDraftFile = EngineSetup.draftHeadPresent(this);
-        final String[] draftValues = {EngineSetup.DRAFTER_BUILTIN, EngineSetup.DRAFTER_NONE};
-        final String[] draftNames = {"Built-in draft head (default)", "Off"};
-        android.widget.Spinner draftSpinner = new android.widget.Spinner(this);
-        draftSpinner.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, draftNames));
-        String curDrafter = EngineSetup.drafter(this);
-        for (int i = 0; i < draftValues.length; i++) if (draftValues[i].equals(curDrafter)) draftSpinner.setSelection(i);
-        if (hasDraftFile) {
-            fields.addView(draftSpinner);
-        } else {
-            TextView buildDraftBtn = new TextView(this);
-            buildDraftBtn.setText("Build the guess-ahead helper (0.45 GB, a few minutes)");
-            buildDraftBtn.setTextColor(MAGENTA);
-            buildDraftBtn.setTextSize(13.5f);
-            buildDraftBtn.setPadding(0, dp(4), 0, dp(4));
-            buildDraftBtn.setTag("build_draft_head");
-            fields.addView(buildDraftBtn);
-        }
-
-        // 5d: Expert precision (4-bit / 2-bit) & Prompt reading device (Auto / GPU / NPU) + Fast mode preset
-        TextView expLbl = new TextView(this);
-        expLbl.setText("Answer quality (4-bit: best answers, recommended; 2-bit: faster but less accurate)");
-        expLbl.setTextColor(TEXT_SOFT);
-        expLbl.setTextSize(12.5f);
-        expLbl.setPadding(0, dp(10), 0, dp(2));
-        fields.addView(expLbl);
-
-        final int[] expValues = {4, 2};
-        final String[] expNames = {"4-bit experts (default)", "2-bit experts (faster)"};
-        android.widget.Spinner expSpinner = new android.widget.Spinner(this);
-        expSpinner.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, expNames));
-        expSpinner.setSelection(EngineSetup.expertBits(this) == 2 ? 1 : 0);
-        fields.addView(expSpinner);
-
-        final boolean npuAvail = EngineSetup.npuSupported(this);
-        final String[] promptValues = npuAvail
-                ? new String[]{EngineSetup.PROMPT_AUTO, EngineSetup.PROMPT_GPU, EngineSetup.PROMPT_NPU}
-                : new String[]{EngineSetup.PROMPT_AUTO, EngineSetup.PROMPT_GPU};
-        final String[] promptNames = npuAvail
-                ? new String[]{"Auto (GPU, default)", "GPU (Vulkan)", "NPU (Hexagon v81, experimental)"}
-                : new String[]{"Auto (GPU)", "GPU (Vulkan)"};
-
-        TextView promptDevLbl = new TextView(this);
-        promptDevLbl.setText("Prompt reading" + (npuAvail ? " (writing replies always runs on GPU)" : " (GPU only on this phone)"));
-        promptDevLbl.setTextColor(TEXT_SOFT);
-        promptDevLbl.setTextSize(12.5f);
-        promptDevLbl.setPadding(0, dp(8), 0, dp(2));
-        fields.addView(promptDevLbl);
-
-        android.widget.Spinner promptDevSpinner = new android.widget.Spinner(this);
-        promptDevSpinner.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, promptNames));
-        String curPromptDev = EngineSetup.promptDevice(this);
-        for (int i = 0; i < promptValues.length; i++) if (promptValues[i].equals(curPromptDev)) promptDevSpinner.setSelection(i);
-        fields.addView(promptDevSpinner);
-
-        TextView fastPresetBtn = new TextView(this);
-        fastPresetBtn.setText("Apply Fast mode preset (2-bit experts" + (npuAvail ? " + NPU prompt reading)" : ")"));
-        fastPresetBtn.setTextColor(LAVENDER);
-        fastPresetBtn.setTextSize(12.5f);
-        fastPresetBtn.setTypeface(null, Typeface.BOLD);
-        fastPresetBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        fastPresetBtn.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
-        LinearLayout.LayoutParams fpLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        fpLp.topMargin = dp(6);
-        fields.addView(fastPresetBtn, fpLp);
-
-        android.widget.CheckBox packBox = new android.widget.CheckBox(this);
-        packBox.setText("Faster loading for 2-bit mode (an extra 10.4 GB file next to the model, needs 12 GB free; turning off deletes it)");
-        packBox.setTextColor(LAVENDER);
-        packBox.setTextSize(13f);
-        packBox.setChecked(EngineSetup.packOn(this));
-        packBox.setEnabled(EngineSetup.expertBits(this) == 2);
-        packBox.setPadding(0, dp(6), 0, dp(4));
-        fields.addView(packBox);
-        expSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
-                packBox.setEnabled(expValues[pos] == 2);
-            }
-            @Override public void onNothingSelected(android.widget.AdapterView<?> p) {}
-        });
-        fastPresetBtn.setOnClickListener(v -> {
-            expSpinner.setSelection(1);
-            if (npuAvail) promptDevSpinner.setSelection(2);
-            packBox.setEnabled(true);
-            Toast.makeText(this, "Fast mode preset selected — tap Save to apply", Toast.LENGTH_SHORT).show();
-        });
-
-        // 5e: Expert cache slider (per-model Auto / 256..safeMax; defaults to manifest recommendedCacheMb) + Pinning
-        final ModelCatalog.ModelEntry activeModelForSettings = activeModelEntry();
-        final long[] memInfo = EngineSetup.readMemInfoMb();
-        final boolean curNpuEff = EngineSetup.effectiveNpuPrefill(this);
-        final int curKvExtra = ContextWindow.extraKvMb(curMaxCtx, currentCaps().kvBytesPerToken);
-        final int autoCacheVal = EngineSetup.autoCacheMb(memInfo[1], memInfo[0], true, curNpuEff, curKvExtra);
-        final int safeMaxCache = Math.max(EngineSetup.MIN_CACHE_MB, EngineSetup.safeMaxCacheMb(memInfo[1], memInfo[0], 0, curNpuEff, curKvExtra));
-        final int curCachePref = EngineSetup.cacheMbForModel(this, activeModelForSettings);
-        final int manifestRecCache = activeModelForSettings != null ? activeModelForSettings.recommendedCacheMb : 0;
-
-        android.widget.CheckBox cacheAutoBox = new android.widget.CheckBox(this);
-        cacheAutoBox.setText("Model memory (" + activeModelShortName() + "): Auto (currently " + autoCacheVal + " MB"
-                + (manifestRecCache > 0 ? ("; manifest rec. " + manifestRecCache + " MB") : "")
-                + "; safe max " + safeMaxCache + " MB)");
-        cacheAutoBox.setTextColor(LAVENDER);
-        cacheAutoBox.setTextSize(13.5f);
-        cacheAutoBox.setChecked(curCachePref == 0);
-        cacheAutoBox.setPadding(0, dp(10), 0, dp(2));
-        fields.addView(cacheAutoBox);
-
-        final int initSliderVal = curCachePref == 0
-                ? Math.min(autoCacheVal, safeMaxCache)
-                : Math.max(EngineSetup.MIN_CACHE_MB, Math.min(curCachePref, safeMaxCache));
-        TextView cacheSliderLbl = new TextView(this);
-        cacheSliderLbl.setText("Model memory, set by hand: " + initSliderVal + " MB (256–" + safeMaxCache + " MB)");
-        cacheSliderLbl.setTextColor(TEXT_SOFT);
-        cacheSliderLbl.setTextSize(12);
-        cacheSliderLbl.setVisibility(curCachePref == 0 ? View.GONE : View.VISIBLE);
-        fields.addView(cacheSliderLbl);
-
-        final int sliderSteps = Math.max(1, (safeMaxCache - EngineSetup.MIN_CACHE_MB) / 64);
-        android.widget.SeekBar cacheSeek = new android.widget.SeekBar(this);
-        cacheSeek.setMax(sliderSteps);
-        cacheSeek.setProgress(Math.min(sliderSteps, Math.max(0, (initSliderVal - EngineSetup.MIN_CACHE_MB) / 64)));
-        cacheSeek.setVisibility(curCachePref == 0 ? View.GONE : View.VISIBLE);
-        cacheSeek.setOnSeekBarChangeListener(new android.widget.SeekBar.OnSeekBarChangeListener() {
-            @Override public void onProgressChanged(android.widget.SeekBar sb, int p, boolean user) {
-                int mb = Math.min(safeMaxCache, EngineSetup.MIN_CACHE_MB + p * 64);
-                cacheSliderLbl.setText("Model memory, set by hand: " + mb + " MB (256–" + safeMaxCache + " MB)");
-            }
-            @Override public void onStartTrackingTouch(android.widget.SeekBar sb) {}
-            @Override public void onStopTrackingTouch(android.widget.SeekBar sb) {}
-        });
-        fields.addView(cacheSeek);
-        cacheAutoBox.setOnCheckedChangeListener((cb, isAuto) -> {
-            cacheSliderLbl.setVisibility(isAuto ? View.GONE : View.VISIBLE);
-            cacheSeek.setVisibility(isAuto ? View.GONE : View.VISIBLE);
-        });
-
-        android.widget.CheckBox pinBox = new android.widget.CheckBox(this);
-        pinBox.setText("Always keep the most-used parts of the model in memory (off by default)");
-        pinBox.setTextColor(LAVENDER);
-        pinBox.setTextSize(13f);
-        pinBox.setChecked(EngineSetup.pinEnabled(this));
-        pinBox.setPadding(0, dp(8), 0, dp(2));
-        fields.addView(pinBox);
-
-        TextView pinPctLbl = new TextView(this);
-        pinPctLbl.setText("Share of model memory kept for them, % (0–80, default 50)");
-        pinPctLbl.setTextColor(TEXT_SOFT);
-        pinPctLbl.setTextSize(12);
-        pinPctLbl.setPadding(dp(12), dp(2), 0, 0);
-        fields.addView(pinPctLbl);
-
-        EditText pinPctEdit = new EditText(this);
-        pinPctEdit.setTextColor(Color.WHITE);
-        pinPctEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
-        pinPctEdit.setText(String.valueOf(EngineSetup.pinPct(this)));
-        fields.addView(pinPctEdit);
-
-        android.widget.CheckBox hereticBox = new android.widget.CheckBox(this);
-        boolean hereticFile = EngineSetup.hereticExpertsPackFile(this) != null;
-        hereticBox.setText("Remove refusals (answers questions the original model turns down; on by default"
-                + (hereticFile ? ")" : "; needs the refusal-removal file, heretic_experts.tshe, in the model folder)"));
-        hereticBox.setTextColor(LAVENDER);
-        hereticBox.setTextSize(13f);
-        hereticBox.setChecked(EngineSetup.hereticOn(this));
-        hereticBox.setPadding(0, dp(8), 0, dp(2));
-        fields.addView(hereticBox);
-
-        android.widget.CheckBox top6Box = new android.widget.CheckBox(this);
-        top6Box.setText("Faster, slightly less exact answers: use 6 of the model's 8 specialist parts for each token (off by default)");
-        top6Box.setTextColor(LAVENDER);
-        top6Box.setTextSize(13f);
-        top6Box.setChecked(EngineSetup.top6(this));
-        top6Box.setPadding(0, dp(8), 0, dp(2));
-        fields.addView(top6Box);
-
-        // --- DRY repetition sampler ---
-        android.widget.CheckBox dryBox = new android.widget.CheckBox(this);
-        dryBox.setText("Stop repeating phrases in long answers (off by default)");
-        dryBox.setTextColor(LAVENDER);
-        dryBox.setTextSize(13.5f);
-        dryBox.setChecked(EngineSetup.dryEnabled(this));
-        dryBox.setPadding(0, dp(12), 0, dp(4));
-        fields.addView(dryBox);
-
-        LinearLayout dryRow = new LinearLayout(this);
-        dryRow.setOrientation(LinearLayout.HORIZONTAL);
-        LinearLayout dryMultCol = new LinearLayout(this);
-        dryMultCol.setOrientation(LinearLayout.VERTICAL);
-        TextView dryMultLbl = new TextView(this);
-        dryMultLbl.setText("How strongly to stop repeats (0.0–2.0)");
-        dryMultLbl.setTextColor(TEXT_SOFT);
-        dryMultLbl.setTextSize(12);
-        dryMultCol.addView(dryMultLbl);
-        EditText dryMultEdit = new EditText(this);
-        dryMultEdit.setTextColor(Color.WHITE);
-        dryMultEdit.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
-        dryMultEdit.setText(String.format(java.util.Locale.US, "%.2f", EngineSetup.dryMultiplier(this)));
-        dryMultCol.addView(dryMultEdit);
-        dryRow.addView(dryMultCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
-
-        LinearLayout dryAllowCol = new LinearLayout(this);
-        dryAllowCol.setOrientation(LinearLayout.VERTICAL);
-        TextView dryAllowLbl = new TextView(this);
-        dryAllowLbl.setText("Repeated tokens allowed before it steps in (2–64)");
-        dryAllowLbl.setTextColor(TEXT_SOFT);
-        dryAllowLbl.setTextSize(12);
-        dryAllowCol.addView(dryAllowLbl);
-        EditText dryAllowEdit = new EditText(this);
-        dryAllowEdit.setTextColor(Color.WHITE);
-        dryAllowEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
-        dryAllowEdit.setText(String.valueOf(EngineSetup.dryAllowedLength(this)));
-        dryAllowCol.addView(dryAllowEdit);
-        LinearLayout.LayoutParams daLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
-        daLp.setMarginStart(dp(10));
-        dryRow.addView(dryAllowCol, daLp);
-        fields.addView(dryRow);
-
-        // --- Tools & Web lookups ---
-        android.widget.CheckBox toolsBox = new android.widget.CheckBox(this);
-        toolsBox.setText("Tools: timer, alarm, calendar, messages, notes (adds about 140 tokens to the first prompt of a chat)");
-        toolsBox.setTextColor(LAVENDER);
-        toolsBox.setTextSize(13.5f);
-        toolsBox.setChecked(prefs.getBoolean(AgentTools.PREF, true));
-        toolsBox.setPadding(0, dp(12), 0, dp(4));
-        fields.addView(toolsBox);
-
-        final String[] provValues = {WebTools.PROVIDER_DDG, WebTools.PROVIDER_WIKI, WebTools.PROVIDER_SEARXNG, WebTools.PROVIDER_BRAVE};
-        final String[] provNames = {"DuckDuckGo (default, keyless)", "Wikipedia API (keyless)", "SearXNG (self-hosted URL)", "Brave Search API (key)"};
-        String curProv = WebTools.provider(this);
-
-        android.widget.CheckBox webBox = new android.widget.CheckBox(this);
-        webBox.setText("Web lookups (search and read pages; sends your search words to " + WebTools.providerDisplayName(curProv) + ")");
-        webBox.setTextColor(LAVENDER);
-        webBox.setTextSize(13.5f);
-        webBox.setChecked(WebTools.enabledPref(this));
-        webBox.setEnabled(toolsBox.isChecked());
-        webBox.setPadding(dp(12), dp(6), 0, dp(4));
-        fields.addView(webBox);
-
-        android.widget.CheckBox autoFetchBox = new android.widget.CheckBox(this);
-        autoFetchBox.setText("Auto-read top 2 search results in one turn (adds ~20–30 s reading per search; off by default)");
-        autoFetchBox.setTextColor(TEXT_SOFT);
-        autoFetchBox.setTextSize(13f);
-        autoFetchBox.setChecked(WebTools.autoFetchTop(this));
-        autoFetchBox.setEnabled(toolsBox.isChecked() && webBox.isChecked());
-        autoFetchBox.setPadding(dp(24), dp(4), 0, dp(2));
-        fields.addView(autoFetchBox);
-
-        android.widget.CheckBox wifiOnlyBox = new android.widget.CheckBox(this);
-        wifiOnlyBox.setText("Limit web lookups to Wi-Fi only");
-        wifiOnlyBox.setTextColor(TEXT_SOFT);
-        wifiOnlyBox.setTextSize(13f);
-        wifiOnlyBox.setChecked(WebTools.wifiOnly(this));
-        wifiOnlyBox.setEnabled(toolsBox.isChecked() && webBox.isChecked());
-        wifiOnlyBox.setPadding(dp(24), dp(2), 0, dp(2));
-        fields.addView(wifiOnlyBox);
-
-        android.widget.CheckBox webStrictBox = new android.widget.CheckBox(this);
-        webStrictBox.setText("Strict mode after web lookups (asks before every later search; turns off notes, library and Canvas while web text is in memory)");
-        webStrictBox.setTextColor(TEXT_SOFT);
-        webStrictBox.setTextSize(13f);
-        webStrictBox.setChecked(WebTools.strictAfterLookup(this));
-        webStrictBox.setEnabled(toolsBox.isChecked() && webBox.isChecked());
-        webStrictBox.setPadding(dp(24), dp(2), 0, dp(4));
-        fields.addView(webStrictBox);
-
-        Runnable syncWebSubChecks = () -> {
-            boolean subOn = toolsBox.isChecked() && webBox.isChecked();
-            autoFetchBox.setEnabled(subOn);
-            wifiOnlyBox.setEnabled(subOn);
-            webStrictBox.setEnabled(subOn);
-        };
-        toolsBox.setOnCheckedChangeListener((cb, on) -> {
-            webBox.setEnabled(on);
-            syncWebSubChecks.run();
-        });
-        webBox.setOnCheckedChangeListener((cb, on) -> syncWebSubChecks.run());
-
-        TextView provLabel = new TextView(this);
-        provLabel.setText("Search provider");
-        provLabel.setTextColor(TEXT_SOFT);
-        provLabel.setTextSize(12.5f);
-        provLabel.setPadding(dp(12), dp(6), 0, 0);
-        fields.addView(provLabel);
-
-        android.widget.Spinner provSpinner = new android.widget.Spinner(this);
-        provSpinner.setAdapter(new android.widget.ArrayAdapter<>(this, android.R.layout.simple_spinner_dropdown_item, provNames));
-        for (int i = 0; i < provValues.length; i++) if (provValues[i].equals(curProv)) provSpinner.setSelection(i);
-        fields.addView(provSpinner);
-        provSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
-            @Override public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
-                webBox.setText("Web lookups (search and read pages; sends your search words to "
-                        + WebTools.providerDisplayName(provValues[pos]) + ")");
-            }
-            @Override public void onNothingSelected(android.widget.AdapterView<?> p) {}
-        });
-
-        TextView webCharsLabel = new TextView(this);
-        webCharsLabel.setText("Max web page characters per fetch (default 4000; 500–16000)");
-        webCharsLabel.setTextColor(TEXT_SOFT);
-        webCharsLabel.setTextSize(12.5f);
-        webCharsLabel.setPadding(dp(12), dp(8), 0, 0);
-        fields.addView(webCharsLabel);
-
-        EditText webCharsEdit = new EditText(this);
-        webCharsEdit.setTextColor(Color.WHITE);
-        webCharsEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
-        webCharsEdit.setText(String.valueOf(WebTools.maxFetchChars(this)));
-        fields.addView(webCharsEdit);
-
-        TextView searxLabel = new TextView(this);
-        searxLabel.setText("SearXNG base URL (only for SearXNG provider, e.g. https://search.example.com)");
-        searxLabel.setTextColor(TEXT_SOFT);
-        searxLabel.setTextSize(12.5f);
-        searxLabel.setPadding(dp(12), dp(6), 0, 0);
-        fields.addView(searxLabel);
-
-        EditText searxEdit = new EditText(this);
-        searxEdit.setTextColor(Color.WHITE);
-        searxEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        searxEdit.setText(WebTools.searxngUrl(this));
-        fields.addView(searxEdit);
-
-        TextView braveLabel = new TextView(this);
-        braveLabel.setText("Brave Search API key (stored encrypted in AndroidKeyStore; leave blank to keep existing"
-                + (SecurePrefs.hasSecret(this, SecurePrefs.KEY_BRAVE_API) ? " — key saved)" : ")"));
-        braveLabel.setTextColor(TEXT_SOFT);
-        braveLabel.setTextSize(12.5f);
-        braveLabel.setPadding(dp(12), dp(6), 0, 0);
-        fields.addView(braveLabel);
-
-        EditText braveEdit = new EditText(this);
-        braveEdit.setTextColor(Color.WHITE);
-        braveEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
-        braveEdit.setHint(SecurePrefs.hasSecret(this, SecurePrefs.KEY_BRAVE_API) ? "•••••••• (saved)" : "Optional Brave API key");
-        braveEdit.setHintTextColor(TEXT_DIM);
-        fields.addView(braveEdit);
-
-        // --- Your library (Local folder FTS5 search, Item 4) ---
-        TextView libHdr = new TextView(this);
-        libHdr.setText("Your library (local folder search)");
-        libHdr.setTextColor(MAGENTA);
-        libHdr.setTextSize(14);
-        libHdr.setTypeface(null, Typeface.BOLD);
-        libHdr.setPadding(0, dp(14), 0, dp(4));
-        fields.addView(libHdr);
-
-        final TextView libSummary = new TextView(this);
-        libSummary.setText("Loading library…");
-        libSummary.setTextColor(TEXT_SOFT);
-        libSummary.setTextSize(12.5f);
-        fields.addView(libSummary);
-
-        final LinearLayout libFoldersBox = new LinearLayout(this);
-        libFoldersBox.setOrientation(LinearLayout.VERTICAL);
-        fields.addView(libFoldersBox);
-
-        LinearLayout libBtnRow = new LinearLayout(this);
-        libBtnRow.setOrientation(LinearLayout.HORIZONTAL);
-        libBtnRow.setPadding(0, dp(6), 0, dp(4));
-
-        TextView addFolderBtn = new TextView(this);
-        addFolderBtn.setText("+ Add folder");
-        addFolderBtn.setTextColor(LAVENDER);
-        addFolderBtn.setTextSize(12.5f);
-        addFolderBtn.setTypeface(null, Typeface.BOLD);
-        addFolderBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        addFolderBtn.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
-        addFolderBtn.setTag("lib_add_folder");
-        libBtnRow.addView(addFolderBtn);
-
-        final TextView reindexBtn = new TextView(this);
-        reindexBtn.setText("Re-index now");
-        reindexBtn.setTextColor(TEXT_DIM);
-        reindexBtn.setTextSize(12.5f);
-        reindexBtn.setTypeface(null, Typeface.BOLD);
-        reindexBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-        reindexBtn.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
-        reindexBtn.setTag("lib_reindex_now");
-        reindexBtn.setEnabled(false);
-        LinearLayout.LayoutParams riLp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        riLp.setMarginStart(dp(8));
-        libBtnRow.addView(reindexBtn, riLp);
-        fields.addView(libBtnRow);
-
-        // Load LibraryIndex stats & folder list asynchronously off the UI thread.
-        final Runnable[] refreshLibSectionUi = new Runnable[1];
-        refreshLibSectionUi[0] = () -> {
-            final android.content.Context appCtx = getApplicationContext();
-            libraryWorker.execute(() -> {
-                final LibraryIndex.Stats st = LibraryIndex.stats(appCtx);
-                final java.util.List<LibraryIndex.FolderInfo> folders = LibraryIndex.listFolders(appCtx);
-                final String sz = st.dbBytes < 1024L * 1024L
-                        ? String.format(java.util.Locale.US, "%.0f KB", st.dbBytes / 1024.0)
-                        : String.format(java.util.Locale.US, "%.1f MB", st.dbBytes / (1024.0 * 1024.0));
-                final String text = folders.isEmpty()
-                        ? "No folder added yet. Pick a folder of PDFs, Markdown or text files to index on this phone."
-                        : String.format(java.util.Locale.US, "%d %s · %d files · %d passages · %s",
-                                folders.size(), folders.size() == 1 ? "folder" : "folders",
-                                st.fileCount, st.passageCount, sz);
-                onUi(() -> {
-                    libSummary.setText(text);
-                    reindexBtn.setEnabled(!folders.isEmpty());
-                    reindexBtn.setTextColor(folders.isEmpty() ? TEXT_DIM : HOTPINK);
-                    libFoldersBox.removeAllViews();
-                    for (final LibraryIndex.FolderInfo fi : folders) {
-                        TextView fRow = new TextView(ChatActivity.this);
-                        fRow.setText("📁 " + fi.name + "  (tap to remove)");
-                        fRow.setTextColor(TEXT_MUTED);
-                        fRow.setTextSize(12.5f);
-                        fRow.setPadding(dp(8), dp(4), 0, dp(2));
-                        fRow.setTag("lib_folder_" + fi.treeUri);
-                        fRow.setOnClickListener(v -> {
-                            new AlertDialog.Builder(ChatActivity.this, android.R.style.Theme_Material_Dialog_Alert)
-                                    .setTitle("Remove library folder?")
-                                    .setMessage("Remove \"" + fi.name + "\" from the search index? Your files on disk are not touched.")
-                                    .setPositiveButton("Remove", (d2, w2) -> {
-                                        fRow.setVisibility(View.GONE);
-                                        libraryWorker.execute(() -> {
-                                            LibraryIndex.removeFolder(appCtx, fi.treeUri);
-                                            onUi(() -> {
-                                                refreshLibSectionUi[0].run();
-                                                Toast.makeText(ChatActivity.this, "Removed from library index", Toast.LENGTH_SHORT).show();
-                                            });
-                                        });
-                                    })
-                                    .setNegativeButton("Cancel", null)
-                                    .show();
-                        });
-                        libFoldersBox.addView(fRow);
+        new SettingsSheet(this, new SettingsSheet.Host() {
+            @Override public EngineCaps currentCaps() { return ChatActivity.this.currentCaps(); }
+            @Override public ModelCatalog.ModelEntry activeModelEntry() { return ChatActivity.this.activeModelEntry(); }
+            @Override public String activeModelDisplayName() { return ChatActivity.this.activeModelDisplayName(); }
+            @Override public String activeModelShortName() { return ChatActivity.this.activeModelShortName(); }
+            @Override public String defaultSystemInstruction() { return ChatActivity.this.defaultSystemInstruction(); }
+            @Override public boolean shortSpokenAnswers() { return ChatActivity.this.shortSpokenAnswers(); }
+            @Override public SpeechLoop voiceLoop() { return voice; }
+            @Override public ExecutorService libraryWorker() { return libraryWorker; }
+            @Override public void onCopyDiagnostics() { copyDiagnostics(); }
+            @Override public void onOpenModels() { ModelManagerDialog.show(ChatActivity.this, modelManagerHost()); }
+            @Override public void onOpenModelCheck() { runModelCheck(); }
+            @Override public void onRunDriverTest() { runDriverTest(); }
+            @Override public void onBuildDraftHead() { buildDraftHeadFromSettings(); }
+            @Override public void onAddLibraryFolder() { launchLibraryFolderPicker(); }
+            @Override public void onReindexLibrary() { runLibraryReindexNow(); }
+            @Override public void onForgetSavedDocuments(Runnable onDone) { forgetAllSavedDocuments(onDone); }
+            @Override public void onOpenConnectedApps() { showConnectedApps(); }
+            @Override public void onOpenServerInfo() { showServerInfo(); }
+            @Override public void onOpenHelp() { showHelpDialog(); }
+            @Override public void onOpenAbout() { showAboutDialog(); }
+            @Override public void onShareEngineLog() { shareLastEngineLog(); }
+
+            @Override
+            public void onSettingsSaved(SettingsSheet.SaveResult res) {
+                if (messages.getChildCount() == 0) refreshModelCheck();
+                if (res.serverToggledOn) showServerInfo();
+                final String protectedChatId = chatId;
+                if (res.newStateCapMb < res.prevStateCapMb) {
+                    ioWorker.execute(() -> StateStore.evictToCap(getFilesDir(),
+                            StateStore.capBytesFromMb(res.newStateCapMb), protectedChatId));
+                }
+                if (res.chosenMaxCtx != res.prevMaxCtx) {
+                    chatWindowOverride = 0;
+                }
+                if (res.chosenMaxCtx != res.prevMaxCtx || res.engineEnvChanged) {
+                    EngineBridge.markActiveStateChatId(null);
+                    updateRememberedBanner(false);
+                }
+                updateCoolModeButton();
+                refreshTopStatusPill();
+                if (voiceOverlay != null) voiceOverlay.refreshThermalAndMeta();
+                updateSpeedReadout(lastPerfStats);
+                refreshMemReadout();
+                if (welcomeSpec != null) welcomeSpec.setText(welcomeSpecText());
+                if (res.engineEnvChanged && !res.chatChanged) applyEngineEnv(res.fastMode);
+                if (res.chatChanged) {
+                    applyEngineEnv(res.fastMode);
+                    clearChat();
+                }
+                if (res.advOpenChanged) {
+                    worker.execute(EngineBridge::unloadEngine);
+                }
+                setStatus("Settings saved · window " + ContextWindow.formatCount(activeWindow())
+                        + " tokens · " + (res.ternaryModel ? "ternary" : res.chosenExpBits + "-bit") + " experts", DOT_READY, false);
+                if (res.packChanged) {
+                    getPreferences(0).edit().putBoolean("q2_pack", res.packEnabled).apply();
+                    if (!res.packEnabled && res.modelDir != null) {
+                        new java.io.File(res.modelDir, "experts_q2.bin").delete();
+                        new java.io.File(res.modelDir, "experts_q2.bin.tmp").delete();
                     }
-                });
-            });
-        };
-        refreshLibSectionUi[0].run();
-
-        android.widget.CheckBox libraryBox = new android.widget.CheckBox(this);
-        libraryBox.setText("Allow the model to search your library (off hides search_library from the model)");
-        libraryBox.setTextColor(LAVENDER);
-        libraryBox.setTextSize(13f);
-        libraryBox.setChecked(LibraryIndex.enabledPref(this));
-        libraryBox.setEnabled(toolsBox.isChecked());
-        libraryBox.setPadding(0, dp(4), 0, dp(4));
-        fields.addView(libraryBox);
-        toolsBox.setOnCheckedChangeListener((cb, on) -> {
-            webBox.setEnabled(on);
-            syncWebSubChecks.run();
-            libraryBox.setEnabled(on);
-        });
-
-        // --- Remembered documents (saved reading state storage, Item 2) ---
-        final boolean stateSaveSupported = currentCaps().stateSave;
-        final int savedStateCount = StateStore.count(getFilesDir());
-        final long savedStateBytes = StateStore.totalBytes(getFilesDir());
-        final int curStateCapMb = StateStore.normalizeCapMb(prefs.getInt(StateStore.PREF_CAP_MB, StateStore.DEFAULT_CAP_MB));
-        final android.widget.Spinner stateCapSpinner = new android.widget.Spinner(this);
-        stateCapSpinner.setAdapter(new android.widget.ArrayAdapter<>(
-                this, android.R.layout.simple_spinner_dropdown_item, StateStore.capChoiceLabels()));
-        for (int i = 0; i < StateStore.CAP_MB_CHOICES.length; i++) {
-            if (StateStore.CAP_MB_CHOICES[i] == curStateCapMb) stateCapSpinner.setSelection(i);
-        }
-        if (stateSaveSupported || savedStateCount > 0) {
-            TextView stateHdr = new TextView(this);
-            stateHdr.setText("Remembered documents (saved reading state)");
-            stateHdr.setTextColor(MAGENTA);
-            stateHdr.setTextSize(14);
-            stateHdr.setTypeface(null, Typeface.BOLD);
-            stateHdr.setPadding(0, dp(14), 0, dp(4));
-            fields.addView(stateHdr);
-
-            final TextView stateInfo = new TextView(this);
-            stateInfo.setText(savedStateCount == 0
-                    ? "No saved documents yet (chats over 1,000 tokens save automatically)"
-                    : String.format(java.util.Locale.US, "%d saved %s · %s used (oldest evicted first)",
-                            savedStateCount, savedStateCount == 1 ? "document" : "documents",
-                            StateStore.formatSize(savedStateBytes)));
-            stateInfo.setTextColor(TEXT_SOFT);
-            stateInfo.setTextSize(12.5f);
-            fields.addView(stateInfo);
-
-            TextView stateCapLbl = new TextView(this);
-            stateCapLbl.setText("Storage cap for remembered documents");
-            stateCapLbl.setTextColor(TEXT_SOFT);
-            stateCapLbl.setTextSize(12.5f);
-            stateCapLbl.setPadding(0, dp(6), 0, dp(2));
-            fields.addView(stateCapLbl);
-            fields.addView(stateCapSpinner);
-
-            TextView forgetStatesBtn = new TextView(this);
-            forgetStatesBtn.setText("Forget saved documents");
-            forgetStatesBtn.setTextColor(savedStateCount > 0 ? HOTPINK : TEXT_DIM);
-            forgetStatesBtn.setTextSize(12.5f);
-            forgetStatesBtn.setTypeface(null, Typeface.BOLD);
-            forgetStatesBtn.setPadding(dp(10), dp(6), dp(10), dp(6));
-            forgetStatesBtn.setBackground(rounded(SURFACE_RAISED, 12, BORDER, 1));
-            forgetStatesBtn.setEnabled(savedStateCount > 0);
-            forgetStatesBtn.setOnClickListener(v -> {
-                stateClearGen.incrementAndGet();
-                lastSavedStatePromptTokens = 0;
-                pendingDeferredStateChatId = null;
-                pendingDeferredStateModelId = "";
-                pendingDeferredStatePackHash = "";
-                EngineBridge.reset();
-                updateRememberedBanner(false);
-                forgetStatesBtn.setEnabled(false);
-                forgetStatesBtn.setTextColor(TEXT_DIM);
-                stateInfo.setText("Clearing saved documents…");
-                final File appFilesDir = getFilesDir();
-                ioWorker.execute(() -> {
-                    long freed = StateStore.clearAll(appFilesDir);
-                    onUi(() -> {
-                        stateInfo.setText("No saved documents yet");
-                        Toast.makeText(this, "Cleared saved documents (" + StateStore.formatSize(freed) + " freed)",
-                                Toast.LENGTH_SHORT).show();
-                    });
-                });
-            });
-            LinearLayout.LayoutParams fsLp = new LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-            fsLp.topMargin = dp(6);
-            fields.addView(forgetStatesBtn, fsLp);
-        }
-
-        // --- Models manager (download, import, switch) ---
-        TextView modelsRow = new TextView(this);
-        modelsRow.setText("Models (active: " + activeModelDisplayName() + ") — download, import, or switch");
-        modelsRow.setTextColor(MAGENTA);
-        modelsRow.setTypeface(null, Typeface.BOLD);
-        modelsRow.setTextSize(14f);
-        modelsRow.setPadding(0, dp(14), 0, dp(4));
-        modelsRow.setTag("models_manager");
-        fields.addView(modelsRow);
-
-        // --- Advanced: Custom local-network model download URL ---
-        TextView customModelLbl = new TextView(this);
-        customModelLbl.setText("Advanced: Custom model download URL (allows local/LAN IPs, e.g. http://192.168.1.50:8000/Qwen4-35B-A3B-Heretic-NVFP4; leave blank for Hugging Face. Files are always SHA-256 verified.)");
-        customModelLbl.setTextColor(TEXT_SOFT);
-        customModelLbl.setTextSize(12.5f);
-        customModelLbl.setPadding(0, dp(14), 0, dp(2));
-        fields.addView(customModelLbl);
-
-        EditText customModelEdit = new EditText(this);
-        customModelEdit.setTextColor(Color.WHITE);
-        customModelEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        customModelEdit.setHint("Blank = Hugging Face (default)");
-        customModelEdit.setHintTextColor(TEXT_DIM);
-        customModelEdit.setText(ModelDownloader.customBaseUrl(this));
-        fields.addView(customModelEdit);
-
-        // --- Model check, Driver test, Connect, Server, About ---
-        TextView modelCheck = new TextView(this);
-        modelCheck.setText("Check the model files (sizes at once, then a full check of every file: several minutes)");
-        modelCheck.setTextColor(MAGENTA);
-        modelCheck.setTextSize(13.5f);
-        modelCheck.setPadding(0, dp(14), 0, dp(4));
-        modelCheck.setTag("model_check");
-        fields.addView(modelCheck);
-
-        if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) != 0) {
-            TextView driverTest = new TextView(this);
-            driverTest.setText("Run graphics driver test (a few minutes; for phones whose graphics check fails)");
-            driverTest.setTextColor(MAGENTA);
-            driverTest.setTextSize(13.5f);
-            driverTest.setPadding(0, dp(10), 0, dp(4));
-            driverTest.setTag("driver_test");
-            fields.addView(driverTest);
-        }
-
-        int connected = ConnectGrants.packages(this).size();
-        TextView connectRow = new TextView(this);
-        connectRow.setText("Connected apps (" + connected + "): apps on this phone allowed to use the model");
-        connectRow.setTextColor(MAGENTA);
-        connectRow.setTextSize(13.5f);
-        connectRow.setPadding(0, dp(12), 0, dp(4));
-        connectRow.setTag("connected_apps");
-        fields.addView(connectRow);
-
-        android.widget.CheckBox serverBox = new android.widget.CheckBox(this);
-        serverBox.setText("Server mode: other devices on your Wi-Fi can use the model with a key (runs in the "
-                + "background with a notification; best on the charger)");
-        serverBox.setTextColor(LAVENDER);
-        serverBox.setTextSize(13.5f);
-        serverBox.setChecked(ServerMode.on(this));
-        serverBox.setPadding(0, dp(8), 0, dp(4));
-        fields.addView(serverBox);
-
-        TextView serverRow = new TextView(this);
-        serverRow.setText("Server address and key");
-        serverRow.setTextColor(MAGENTA);
-        serverRow.setTextSize(13.5f);
-        serverRow.setPadding(0, dp(4), 0, dp(4));
-        serverRow.setTag("server_info");
-        fields.addView(serverRow);
-
-        TextView helpSettingsRow = new TextView(this);
-        helpSettingsRow.setText("Help: what this app can do");
-        helpSettingsRow.setTextColor(MAGENTA);
-        helpSettingsRow.setTextSize(13.5f);
-        helpSettingsRow.setTypeface(null, Typeface.BOLD);
-        helpSettingsRow.setPadding(0, dp(12), 0, dp(4));
-        helpSettingsRow.setTag("help_info");
-        fields.addView(helpSettingsRow);
-
-        TextView aboutRow = new TextView(this);
-        aboutRow.setText("About " + AppInfo.APP_NAME + " & Licences (AGPL-3.0 source & model attributions)");
-        aboutRow.setTextColor(MAGENTA);
-        aboutRow.setTextSize(13.5f);
-        aboutRow.setPadding(0, dp(12), 0, dp(6));
-        aboutRow.setTag("about_info");
-        fields.addView(aboutRow);
-
-        AlertDialog dialog = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Settings")
-                .setView(scroller)
-                .setNeutralButton("Copy diagnostics", (d, w) -> copyDiagnostics())
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Save", null)
-                .create();
-
-        fields.findViewWithTag("server_info").setOnClickListener(v -> {
-            dialog.dismiss();
-            showServerInfo();
-        });
-        fields.findViewWithTag("connected_apps").setOnClickListener(v -> {
-            dialog.dismiss();
-            showConnectedApps();
-        });
-        fields.findViewWithTag("models_manager").setOnClickListener(v -> {
-            dialog.dismiss();
-            ModelManagerDialog.show(this, modelManagerHost());
-        });
-        fields.findViewWithTag("model_check").setOnClickListener(v -> {
-            dialog.dismiss();
-            runModelCheck();
-        });
-        fields.findViewWithTag("help_info").setOnClickListener(v -> {
-            // Keep Settings dialog open underneath so unsaved edits are preserved when closing Help.
-            showHelpDialog();
-        });
-        fields.findViewWithTag("about_info").setOnClickListener(v -> {
-            dialog.dismiss();
-            showAboutDialog();
-        });
-        View buildDraftRow = fields.findViewWithTag("build_draft_head");
-        if (buildDraftRow != null) buildDraftRow.setOnClickListener(v -> {
-            dialog.dismiss();
-            buildDraftHeadFromSettings();
-        });
-        View driverTestRow = fields.findViewWithTag("driver_test");
-        if (driverTestRow != null) driverTestRow.setOnClickListener(v -> {
-            dialog.dismiss();
-            runDriverTest();
-        });
-        View libAddBtn = fields.findViewWithTag("lib_add_folder");
-        if (libAddBtn != null) libAddBtn.setOnClickListener(v -> {
-            dialog.dismiss();
-            launchLibraryFolderPicker();
-        });
-        View libReindexBtn = fields.findViewWithTag("lib_reindex_now");
-        if (libReindexBtn != null) libReindexBtn.setOnClickListener(v -> {
-            dialog.dismiss();
-            runLibraryReindexNow();
-        });
-        dialog.setOnShowListener(d -> dialog.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            double seconds;
-            try {
-                seconds = Double.parseDouble(silence.getText().toString().replace(',', '.'));
-            } catch (NumberFormatException e) {
-                silence.setError("Enter 0.5 to 5.0 seconds");
-                return;
-            }
-            if (!Double.isFinite(seconds) || seconds < 0.5 || seconds > 5) {
-                silence.setError("Enter 0.5 to 5.0 seconds");
-                return;
-            }
-            int cacheMb = cacheAutoBox.isChecked()
-                    ? 0
-                    : Math.min(safeMaxCache, EngineSetup.MIN_CACHE_MB + cacheSeek.getProgress() * 64);
-            int pinPct;
-            try {
-                pinPct = Integer.parseInt(pinPctEdit.getText().toString().trim());
-            } catch (NumberFormatException e) {
-                pinPctEdit.setError("Enter 0 to 80");
-                return;
-            }
-            if (pinPct < 0 || pinPct > EngineSetup.MAX_PIN_PCT) {
-                pinPctEdit.setError("Enter 0 to 80");
-                return;
-            }
-            double dryMult;
-            try {
-                dryMult = Double.parseDouble(dryMultEdit.getText().toString().replace(',', '.').trim());
-            } catch (NumberFormatException e) {
-                dryMultEdit.setError("Enter 0.0 to 2.0");
-                return;
-            }
-            if (!Double.isFinite(dryMult) || dryMult < EngineSetup.MIN_DRY_MULT || dryMult > EngineSetup.MAX_DRY_MULT) {
-                dryMultEdit.setError("Enter 0.0 to 2.0");
-                return;
-            }
-            int dryAllowed;
-            try {
-                dryAllowed = Integer.parseInt(dryAllowEdit.getText().toString().trim());
-            } catch (NumberFormatException e) {
-                dryAllowEdit.setError("Enter 2 to 64");
-                return;
-            }
-            if (dryAllowed < EngineSetup.MIN_DRY_ALLOWED || dryAllowed > EngineSetup.MAX_DRY_ALLOWED) {
-                dryAllowEdit.setError("Enter 2 to 64");
-                return;
-            }
-            int webMaxChars;
-            try {
-                webMaxChars = Integer.parseInt(webCharsEdit.getText().toString().trim());
-            } catch (NumberFormatException e) {
-                webCharsEdit.setError("Enter " + WebTools.MIN_MAX_CHARS + " to " + WebTools.MAX_MAX_CHARS);
-                return;
-            }
-            if (webMaxChars < WebTools.MIN_MAX_CHARS || webMaxChars > WebTools.MAX_MAX_CHARS) {
-                webCharsEdit.setError("Enter " + WebTools.MIN_MAX_CHARS + " to " + WebTools.MAX_MAX_CHARS);
-                return;
-            }
-            String chosenProv = provValues[provSpinner.getSelectedItemPosition()];
-            String searxVal = searxEdit.getText().toString().trim();
-            if (WebTools.PROVIDER_SEARXNG.equals(chosenProv) && webBox.isChecked() && toolsBox.isChecked()) {
-                String serr = WebSecurity.validateSearxngBaseUrl(searxVal);
-                if (serr != null) {
-                    searxEdit.setError(serr);
-                    return;
+                    Toast.makeText(ChatActivity.this, res.packEnabled
+                            ? "Packed experts are built the next time " + AppInfo.APP_NAME + " starts."
+                            : "Packed experts are off from the next time " + AppInfo.APP_NAME + " starts.",
+                            Toast.LENGTH_LONG).show();
                 }
             }
-            String customModelVal = customModelEdit.getText().toString().trim();
-            String customModelErr = ModelDownloader.validateCustomBaseUrl(customModelVal);
-            if (customModelErr != null) {
-                customModelEdit.setError(customModelErr);
-                return;
-            }
-
-            int ms = (int) Math.round(seconds * 1000);
-            int chosenExpBits = expValues[expSpinner.getSelectedItemPosition()];
-            int chosenMaxCtx = ctxValues[ctxSpinner.getSelectedItemPosition()];
-            String chosenPromptDev = promptValues[promptDevSpinner.getSelectedItemPosition()];
-            String chosenDrafter = hasDraftFile ? draftValues[draftSpinner.getSelectedItemPosition()] : curDrafter;
-            String chosenPace = paceValues[paceSpinner.getSelectedItemPosition()];
-            int chosenFixedTps = Pace.MIN_FIXED_TPS + paceSeek.getProgress();
-            boolean fastMode = (chosenExpBits == 2);
-            boolean chosenNpuEff = npuAvail && EngineSetup.PROMPT_NPU.equals(chosenPromptDev);
-            int chosenKvExtra = ContextWindow.extraKvMb(chosenMaxCtx, currentCaps().kvBytesPerToken);
-            int effectiveSafeMax = Math.max(EngineSetup.MIN_CACHE_MB,
-                    EngineSetup.safeMaxCacheMb(memInfo[1], memInfo[0], 0, chosenNpuEff, chosenKvExtra));
-            if (cacheMb > 0) {
-                // Keep a previously saved higher preference intact when live MemAvailable is temporarily low
-                // because our own engine is loaded; the engine clamps safely against /proc/meminfo at open time.
-                int saveCap = Math.min(EngineSetup.MAX_CACHE_MB, Math.max(effectiveSafeMax, curCachePref));
-                cacheMb = Math.min(cacheMb, saveCap);
-            }
-            // Only change/delete experts_q2.bin when the user explicitly toggles packBox (never delete on 4-bit switch).
-            boolean packWas = EngineSetup.packOn(this), pack = packBox.isChecked();
-            String modelDir = EngineSetup.modelPath(this);
-            if (pack && !packWas) {
-                long free = modelDir == null ? 0 : new java.io.File(modelDir).getUsableSpace();
-                if (free < EngineSetup.PACK_FREE_BYTES) {
-                    packBox.setError("Needs 12 GB free");
-                    Toast.makeText(this, "Packed experts need 12 GB of free storage; this phone has "
-                            + (free >> 30) + " GB free.", Toast.LENGTH_LONG).show();
-                    return;
-                }
-            }
-            String sysEntered = system.getText().toString();
-            boolean sysEdited = !sysEntered.equals(currentDefaultSys);
-            String chosenDefEff = effortValues[effortSpinner.getSelectedItemPosition()];
-
-            android.content.SharedPreferences prev = getPreferences(0);
-            boolean prevTools = prev.getBoolean(AgentTools.PREF, true);
-            boolean prevWeb = WebTools.enabledPref(this);
-            boolean prevLibrary = LibraryIndex.enabledPref(this);
-            int prevExpBits = EngineSetup.expertBits(this);
-            String prevPromptDev = EngineSetup.promptDevice(this);
-            boolean placementOrPrecisionChanged = chosenExpBits != prevExpBits || !chosenPromptDev.equals(prevPromptDev);
-            boolean chatChanged = (sysEdited && !sysEntered.equals(prev.getString("system_text", currentDefaultSys)))
-                    || (!sysEdited && prev.getBoolean("system_text_custom", false))
-                    || placementOrPrecisionChanged
-                    || toolsBox.isChecked() != prevTools
-                    || webBox.isChecked() != prevWeb
-                    || libraryBox.isChecked() != prevLibrary;
-            boolean engineEnvChanged = cacheMb != EngineSetup.cacheMbPref(this)
-                    || chosenMaxCtx != EngineSetup.maxCtx(this)
-                    || !chosenDrafter.equals(EngineSetup.drafter(this))
-                    || pinBox.isChecked() != EngineSetup.pinEnabled(this)
-                    || pinPct != EngineSetup.pinPct(this)
-                    || top6Box.isChecked() != EngineSetup.top6(this)
-                    || hereticBox.isChecked() != EngineSetup.hereticOn(this)
-                    || dryBox.isChecked() != EngineSetup.dryEnabled(this)
-                    || Math.abs(dryMult - EngineSetup.dryMultiplier(this)) > 1e-4
-                    || dryAllowed != EngineSetup.dryAllowedLength(this);
-
-            int stateCapPos = stateCapSpinner.getSelectedItemPosition();
-            int newStateCapMb = (stateCapPos >= 0 && stateCapPos < StateStore.CAP_MB_CHOICES.length)
-                    ? StateStore.CAP_MB_CHOICES[stateCapPos] : curStateCapMb;
-
-            float chosenRate = SpeechText.clampSpeechRate(0.7f + rateSeek.getProgress() * 0.1f);
-            int vPos = voiceSpinner.getSelectedItemPosition();
-            String chosenVoiceName = (vPos >= 0 && vPos < voiceNamesList.size()) ? voiceNamesList.get(vPos) : curVoiceName;
-            boolean chosenShortSpoken = shortSpokenBox.isChecked();
-            android.content.SharedPreferences.Editor ed = getPreferences(0).edit()
-                    .putBoolean("system_text_custom", sysEdited)
-                    .putString("system_text", sysEntered)
-                    .putInt("voice_silence_ms", ms)
-                    .putBoolean("voice_short_answers", chosenShortSpoken)
-                    .putFloat("voice_speech_rate", chosenRate)
-                    .putString("voice_tts_name", chosenVoiceName)
-                    .putBoolean("fast_mode_q2", fastMode)
-                    .putInt(EngineSetup.PREF_EXPERT_BITS, chosenExpBits)
-                    .putInt(EngineSetup.PREF_MAX_CTX, chosenMaxCtx)
-                    .putInt(StateStore.PREF_CAP_MB, newStateCapMb)
-                    .putString(EngineSetup.PREF_PROMPT_DEVICE, chosenPromptDev)
-                    .putString(EngineSetup.PREF_DRAFTER, chosenDrafter)
-                    .putBoolean(EngineSetup.PREF_SHOW_SPEED, speedBox.isChecked())
-                    .putString(EngineSetup.PREF_PACE_MODE, chosenPace)
-                    .putInt(EngineSetup.PREF_PACE_FIXED_TPS, chosenFixedTps)
-                    .putInt(EngineSetup.PREF_CACHE_MB, cacheMb)
-                    .putBoolean(EngineSetup.PREF_PIN_ENABLED, pinBox.isChecked())
-                    .putInt(EngineSetup.PREF_PIN_PCT, pinPct)
-                    .putBoolean(EngineSetup.PREF_TOP6, top6Box.isChecked())
-                    .putBoolean(EngineSetup.PREF_HERETIC, hereticBox.isChecked())
-                    .putString(EngineSetup.PREF_DEFAULT_EFFORT, chosenDefEff)
-                    .putBoolean(EngineSetup.PREF_DRY_ENABLED, dryBox.isChecked())
-                    .putFloat(EngineSetup.PREF_DRY_MULT, (float) dryMult)
-                    .putInt(EngineSetup.PREF_DRY_ALLOWED, dryAllowed)
-                    .putBoolean(AgentTools.PREF, toolsBox.isChecked())
-                    .putBoolean(LibraryIndex.PREF_ENABLED, libraryBox.isChecked())
-                    .putBoolean(WebTools.PREF_ENABLED, webBox.isChecked())
-                    .putBoolean(WebTools.PREF_AUTO_FETCH_TOP, autoFetchBox.isChecked())
-                    .putBoolean(WebTools.PREF_WIFI_ONLY, wifiOnlyBox.isChecked())
-                    .putBoolean(WebTools.PREF_STRICT_AFTER_LOOKUP, webStrictBox.isChecked())
-                    .putString(WebTools.PREF_PROVIDER, chosenProv)
-                    .putInt(WebTools.PREF_MAX_CHARS, webMaxChars)
-                    .putString(WebTools.PREF_SEARXNG_URL, searxVal);
-            ed.apply();
-
-            if (activeModelForSettings != null) {
-                EngineSetup.setCacheMbForModel(this, activeModelForSettings.id, cacheMb);
-            }
-            if (placementOrPrecisionChanged) {
-                EngineSetup.invalidateGpuCheck(this);
-            }
-
-            ModelDownloader.setCustomBaseUrl(this, customModelVal);
-            String braveEntered = braveEdit.getText().toString().trim();
-            if (!braveEntered.isEmpty()) {
-                SecurePrefs.putSecret(this, SecurePrefs.KEY_BRAVE_API, braveEntered);
-            }
-            if (messages.getChildCount() == 0) refreshModelCheck();
-
-            voice.silenceMillis(ms);
-            voice.speechRate(chosenRate);
-            voice.preferredVoiceName(chosenVoiceName);
-            if (serverBox.isChecked() != ServerMode.on(this)) {
-                ServerMode.setOn(this, serverBox.isChecked());
-                if (serverBox.isChecked()) showServerInfo();
-            }
-            final String protectedChatId = chatId;
-            if (newStateCapMb < curStateCapMb) {
-                ioWorker.execute(() -> StateStore.evictToCap(getFilesDir(), StateStore.capBytesFromMb(newStateCapMb), protectedChatId));
-            }
-            if (chosenMaxCtx != curMaxCtx) {
-                chatWindowOverride = 0;
-            }
-            if (chosenMaxCtx != curMaxCtx || engineEnvChanged) {
-                EngineBridge.markActiveStateChatId(null);
-                updateRememberedBanner(false);
-            }
-            updateSpeedReadout(lastPerfStats);
-            refreshMemReadout();
-            if (welcomeSpec != null) welcomeSpec.setText(welcomeSpecText());
-            if (engineEnvChanged && !chatChanged) applyEngineEnv(fastMode);
-            if (chatChanged) {
-                applyEngineEnv(fastMode);
-                clearChat();
-            }
-            setStatus("Settings saved · window " + ContextWindow.formatCount(activeWindow())
-                    + " tokens · " + chosenExpBits + "-bit experts", DOT_READY, false);
-            if (pack != packWas) {
-                getPreferences(0).edit().putBoolean("q2_pack", pack).apply();
-                if (!pack && modelDir != null) {
-                    new java.io.File(modelDir, "experts_q2.bin").delete();
-                    new java.io.File(modelDir, "experts_q2.bin.tmp").delete();
-                }
-                Toast.makeText(this, pack ? "Packed experts are built the next time " + AppInfo.APP_NAME + " starts."
-                        : "Packed experts are off from the next time " + AppInfo.APP_NAME + " starts.", Toast.LENGTH_LONG).show();
-            }
-            dialog.dismiss();
-        }));
-        dialog.setOnDismissListener(d -> voice.resumeAfterSettings());
-        dialog.show();
-    }
-
-    private void showCustomModelUrlDialog(Runnable onSaved) {
-        LinearLayout box = new LinearLayout(this);
-        box.setOrientation(LinearLayout.VERTICAL);
-        box.setPadding(dp(20), dp(14), dp(20), dp(6));
-
-        TextView desc = new TextView(this);
-        desc.setText("Serve your model folder on your local network (for example:\n"
-                + "python3 -m http.server 8000 --directory /path/to/model)\n"
-                + "and enter its base URL below (local IPs and http:// are allowed). "
-                + "Every file is still verified against its pinned SHA-256 checksum.");
-        desc.setTextColor(TEXT_SOFT);
-        desc.setTextSize(12.5f);
-        box.addView(desc);
-
-        EditText urlEdit = new EditText(this);
-        urlEdit.setTextColor(Color.WHITE);
-        urlEdit.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        urlEdit.setHint("http://192.168.1.50:8000");
-        urlEdit.setHintTextColor(TEXT_DIM);
-        urlEdit.setText(ModelDownloader.customBaseUrl(this));
-        LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
-        lp.topMargin = dp(10);
-        box.addView(urlEdit, lp);
-
-        AlertDialog d = new AlertDialog.Builder(this, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle("Custom model download URL")
-                .setView(box)
-                .setNeutralButton("Use Hugging Face", (dlg, w) -> {
-                    ModelDownloader.setCustomBaseUrl(this, "");
-                    Toast.makeText(this, "Download source reset to Hugging Face", Toast.LENGTH_SHORT).show();
-                    if (onSaved != null) onSaved.run();
-                })
-                .setNegativeButton("Cancel", null)
-                .setPositiveButton("Save", null)
-                .create();
-        d.setOnShowListener(dlg -> d.getButton(AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
-            String raw = urlEdit.getText().toString().trim();
-            String err = ModelDownloader.validateCustomBaseUrl(raw);
-            if (err != null) {
-                urlEdit.setError(err);
-                return;
-            }
-            ModelDownloader.setCustomBaseUrl(this, raw);
-            Toast.makeText(this, raw.isEmpty() ? "Download source set to Hugging Face"
-                    : "Download source set to " + ModelDownloader.normalizeBaseUrl(raw), Toast.LENGTH_LONG).show();
-            d.dismiss();
-            if (onSaved != null) onSaved.run();
-        }));
-        d.show();
+        }).show(initialTab);
     }
 
     private void buildDraftHeadFromSettings() {
@@ -7091,6 +6691,8 @@ public final class ChatActivity extends Activity {
         super.onResume();
         if (!busy && messages.getChildCount() == 0) refreshModelCheck();
         refreshMemReadout();
+        refreshTopStatusPill();
+        refreshChatsCountBadge();
         if (voice != null) voice.foreground();
     }
 
@@ -7104,14 +6706,24 @@ public final class ChatActivity extends Activity {
         am.getMemoryInfo(mi);
         long availMb = mi.availMem / (1024L * 1024L);
         long totalMb = mi.totalMem / (1024L * 1024L);
-        long wantMb = EngineSetup.memWantMb(activeWindow(), currentCaps().kvBytesPerToken);
-        boolean ok = availMb >= wantMb;
-        memReadout.setText(String.format(java.util.Locale.US,
-                "Memory: %.1f GB free of %.1f GB (window %s)\n%s",
-                availMb / 1024.0, totalMb / 1024.0, ContextWindow.formatCount(activeWindow()),
-                ok ? "Enough for full speed" : String.format(java.util.Locale.US,
-                        "Full speed wants %.1f GB free; close apps for a bigger cache", wantMb / 1024.0)));
-        memReadout.setTextColor(ok ? DOT_READY : 0xFFFFC14D);
+        int window = activeWindow();
+        int kvBpt = currentCaps().kvBytesPerToken;
+        long wantMb = EngineSetup.memWantMb(window, kvBpt);
+        boolean ok = EngineSetup.hasEnoughMemForFullSpeed(availMb, wantMb);
+        String cardText = EngineSetup.formatMemoryCard(availMb, totalMb, window, kvBpt);
+        if (memSubReadout != null) {
+            int nl = cardText.indexOf('\n');
+            if (nl >= 0) {
+                memReadout.setText(cardText.substring(0, nl));
+                memSubReadout.setText(cardText.substring(nl + 1));
+            } else {
+                memReadout.setText(cardText);
+                memSubReadout.setText("");
+            }
+        } else {
+            memReadout.setText(cardText);
+        }
+        memReadout.setTextColor(ok ? PhosphorTheme.EMERALD : PhosphorTheme.AMBER);
     }
 
     /** Android 14+ lets an app close only its own processes, so this opens the phone's memory cleaner
@@ -7188,7 +6800,9 @@ public final class ChatActivity extends Activity {
     @Override
     public void onDestroy() {
         destroyed = true;
+        if (voiceOverlay != null) voiceOverlay.stopAnimating();
         destroyMessageWebViews();
+        if (canvasWebView != null) AnswerRenderer.destroyWebViewsIn(canvasWebView);
         uiHandler.removeCallbacks(elapsedTicker);
         uiHandler.removeCallbacks(speedTicker);
         Pace.Monitor pm = activePaceMonitor;

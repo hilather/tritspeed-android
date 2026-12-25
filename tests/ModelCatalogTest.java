@@ -48,7 +48,34 @@ public final class ModelCatalogTest {
         testStateKeyingPreservedAcrossSwitchAndModelDelete();
         testCachedManifestLoadEntries();
         testActiveModelInSpeedFooter();
+        testFormatSizeSummaryConsistency();
         System.out.println("ModelCatalogTest ok");
+    }
+
+    private static void testFormatSizeSummaryConsistency() throws Exception {
+        List<ModelCatalog.ModelEntry> defaults = ModelCatalog.defaultEntries();
+        ModelCatalog.ModelEntry twin = ModelCatalog.findById(defaults, ModelCatalog.ID_TWINPLANE);
+        // Not installed -> clearly labels experts estimate
+        String uninstalled = ModelCatalog.formatSizeSummary(null, twin);
+        check(uninstalled.contains("13.00 GB") && uninstalled.contains("experts"),
+                "uninstalled default should label experts estimate: " + uninstalled);
+
+        // Installed with both pack file and extra model files (e.g. dense weights) -> shows folder + experts
+        File tmpDir = Files.createTempDirectory("tf-size-test").toFile();
+        try {
+            File pack = new File(tmpDir, twin.packFile);
+            Files.write(pack.toPath(), new byte[1024]);
+            File dense = new File(tmpDir, "model-00001-of-00011.safetensors");
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(dense, "rw")) {
+                raf.setLength(300L * 1024L * 1024L);
+            }
+            String installed = ModelCatalog.formatSizeSummary(tmpDir, twin);
+            check(installed.contains("folder") && installed.contains("experts"),
+                    "installed model with dense weights should label both folder and experts: " + installed);
+        } finally {
+            for (File f : tmpDir.listFiles()) f.delete();
+            tmpDir.delete();
+        }
     }
 
     private static void testDefaultsAndCapsGating() {
@@ -389,6 +416,44 @@ public final class ModelCatalogTest {
                     "catalog entry with bodyFile resolves body_ts.bin in model dir");
             check(EngineSetup.resolveTernaryBodyPack(ternaryBodyModel, new File(ext, "empty")) == null,
                     "catalog entry with bodyFile returns null when absent from model dir");
+
+            // Attention adapter (Finding 1): manifest loraFile resolves exact file; default model auto-detects standard adapter names
+            File loraFile = new File(oneDir, "sinkguard_attn_lora.safetensors");
+            Files.write(loraFile.toPath(), new byte[]{4, 3, 2, 1});
+            ModelCatalog.ModelEntry loraModel = new ModelCatalog.ModelEntry(
+                    "qwen4-lora", "Qwen4 LoRA", "LoRA", "",
+                    "Qwen4-LoRA", ModelCatalog.PackKind.TWINPLANE, ModelCatalog.PACK_TWINPLANE,
+                    EngineSetup.TERNARY_BODY_PACK_NAME, "sinkguard_attn_lora.safetensors",
+                    true, 0, 0L, 0L, "", "", "", "Apache-2.0", null, null);
+            check(loraFile.equals(EngineSetup.resolveLoraAdapter(loraModel, oneDir)),
+                    "catalog entry with loraFile resolves exact adapter file");
+            check(EngineSetup.resolveLoraAdapter(loraModel, new File(ext, "empty")) == null,
+                    "catalog entry with loraFile returns null when file missing");
+            check(EngineSetup.resolveLoraAdapter(twin, oneDir) == null,
+                    "custom-named adapter not auto-picked without manifest loraFile");
+            File stdLora = new File(oneDir, EngineSetup.LORA_ADAPTER_NAME);
+            Files.write(stdLora.toPath(), new byte[]{9, 8, 7, 6});
+            check(stdLora.equals(EngineSetup.resolveLoraAdapter(twin, oneDir)),
+                    "standard lora_adapter.safetensors auto-detected when present in model dir");
+            check(loraFile.equals(EngineSetup.resolveLoraAdapter(loraModel, oneDir)),
+                    "manifest loraFile takes precedence over standard adapter name");
+            // Catalog JSON parsing of loraFile (valid & traversal rejected)
+            String loraJson = "{\"schema\":1,\"models\":[{\"id\":\"sg-lora\",\"name\":\"SG\",\"folder\":\"SG\","
+                    + "\"packKind\":\"twinplane\",\"packFile\":\"experts_ts.bin\","
+                    + "\"bodyFile\":\"body_ts.bin\",\"loraFile\":\"sinkguard_attn_lora.safetensors\"}]}";
+            List<ModelCatalog.ModelEntry> parsedLora = ModelCatalog.parseCatalogJson(loraJson);
+            check(parsedLora.size() == 1 && "sinkguard_attn_lora.safetensors".equals(parsedLora.get(0).loraFile),
+                    "parseCatalogJson must parse loraFile");
+            boolean badLoraRejected = false;
+            try {
+                ModelCatalog.parseCatalogJson("{\"schema\":1,\"models\":[{\"id\":\"bad\",\"name\":\"Bad\",\"folder\":\"Bad\","
+                        + "\"packKind\":\"twinplane\",\"packFile\":\"experts_ts.bin\",\"loraFile\":\"../evil.safetensors\"}]}");
+            } catch (Exception expected) {
+                badLoraRejected = true;
+            }
+            check(badLoraRejected, "parseCatalogJson must reject traversal in loraFile");
+            stdLora.delete();
+            loraFile.delete();
 
             // Per-model cache resolution (manifest default vs user override)
             check(EngineSetup.resolveModelCacheMb(-1, 5300) == 5300, "one-plane uses manifest 5300 MB");

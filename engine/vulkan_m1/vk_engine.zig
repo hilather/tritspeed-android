@@ -5047,6 +5047,12 @@ pub const VkQwen4Engine = struct {
     }
 
     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, max_ctx_in: u32) !*VkQwen4Engine {
+        // Re-read cached diagnostic env switches on every engine reopen so toggles take effect without app restart.
+        step_timing_on = -1;
+        gpu_prof_on = -1;
+        profile_on = -1;
+        if (route_trace_fd >= 0) _ = std.c.close(route_trace_fd);
+        route_trace_fd = -2;
         const prof_open = blk_po: {
             if (std.c.getenv("TF_VK_PROFILE")) |ep| {
                 const s = std.mem.span(ep);
