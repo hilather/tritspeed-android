@@ -1,4 +1,5 @@
 #include "vk_layer0.h"
+#include "vk_alloc_plan.h"
 #include "vk_pipe_cache.h"
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -9,6 +10,7 @@
 #include <time.h>
 #include <sched.h>
 #include <pthread.h>
+#include <unistd.h>
 
 static uint64_t l0_now_ns(void) {
     struct timespec ts;
@@ -116,9 +118,9 @@ static void *l0_pipe_worker(void *arg) {
 #define MAX_BUFS 4096
 #define MAX_SETS 8192
 #define MAX_PIPES 160
-#define MAX_SLABS 64
+#define MAX_SLABS TF_VK_MAX_SLABS
 #ifndef SLAB_BYTES
-#define SLAB_BYTES (256ull * 1024ull * 1024ull)
+#define SLAB_BYTES TF_VK_DEFAULT_SLAB_BYTES
 #endif
 
 typedef struct {
@@ -131,9 +133,12 @@ typedef struct {
 
 typedef struct {
     VkBuffer buffer;
-    VkDeviceMemory memory; // non-null only for dedicated (> SLAB_BYTES) allocations
+    VkDeviceMemory memory; // non-null only for dedicated or imported allocations
     void *mapped;
     VkDeviceSize size;
+    VkDeviceSize alloc_size;
+    int32_t slab_idx;      // >= 0 if sub-allocated from slabs[slab_idx], -1 if dedicated/imported
+    uint8_t external_mapped; // 1 if `mapped` is owned externally (DMA-BUF import); skip vkUnmapMemory
 } VkBuf;
 
 typedef struct {
@@ -186,8 +191,11 @@ typedef struct {
     uint32_t sg_ctrl_enabled;
     uint32_t sg_full_enabled;
     int has_dyn_ssbo;
+    int has_dmabuf_import;
+    PFN_vkGetMemoryFdPropertiesKHR fn_get_mem_fd_props;
     uint64_t min_ssbo_align;
     VkDeviceSize slab_bytes;
+    VkDeviceSize dedicated_min;
     int ephemeral;
     /* Persistent pipeline cache metadata (shared by eager and lazy pipeline compiles). */
     char pipe_cache_dir[1024];
@@ -234,6 +242,11 @@ int tf_vk_l0_has_coop_f16_attn(void *opaque) {
 int tf_vk_l0_has_dyn_ssbo(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     return c ? c->has_dyn_ssbo : 0;
+}
+
+int tf_vk_l0_has_dmabuf_import(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->has_dmabuf_import : 0;
 }
 
 uint64_t tf_vk_l0_min_ssbo_align(void *opaque) {
@@ -283,9 +296,98 @@ static int l0_save_pipe_cache(VkCtx *c, size_t *out_saved_size) {
     return saved;
 }
 
+/* TF_VK_SLAB_AUDIT=1: print slab and dedicated allocation use (slab count, used and unused tail
+ * per slab, dedicated bytes, largest buffers). Read-only; changes nothing. */
+static void l0_slab_report(const VkCtx *c, const char *tag) {
+    const char *e = getenv("TF_VK_SLAB_AUDIT");
+    if (!c || c->ephemeral || !e || e[0] == '\0' || e[0] == '0') return;
+    const double mib = 1048576.0;
+    unsigned long long s_total = 0, s_used = 0, d_total = 0;
+    for (uint32_t s = 0; s < c->slab_count; ++s) { s_total += c->slabs[s].size; s_used += c->slabs[s].used; }
+    uint32_t d_count = 0, live_bufs = 0;
+    TfVkAllocRec top20[20];
+    uint32_t n_top = 0;
+    for (uint32_t i = 0; i < c->buf_count; ++i) {
+        if (c->bufs[i].buffer == VK_NULL_HANDLE) continue;
+        live_bufs++;
+        TfVkAllocRec rec = {
+            .buf_id = (int32_t)i,
+            .req_bytes = c->bufs[i].size,
+            .alloc_bytes = c->bufs[i].alloc_size ? c->bufs[i].alloc_size : c->bufs[i].size,
+            .slab_idx = c->bufs[i].slab_idx,
+        };
+        tf_vk_alloc_top_k_push(&rec, top20, &n_top, 20);
+        if (c->bufs[i].memory) { d_total += rec.alloc_bytes; d_count++; }
+    }
+    fprintf(stderr, "VK_SLAB_AUDIT %s slab_mb=%.1f ded_min_mb=%.1f slabs=%u slab_total_mib=%.2f slab_used_mib=%.2f slab_tail_mib=%.2f dedicated=%u dedicated_mib=%.2f total_mib=%.2f bufs=%u\n",
+            tag, (double)c->slab_bytes / mib, (double)c->dedicated_min / mib, c->slab_count,
+            s_total / mib, s_used / mib, (s_total - s_used) / mib,
+            d_count, d_total / mib, (s_total + d_total) / mib, live_bufs);
+    for (uint32_t s = 0; s < c->slab_count; ++s) {
+        fprintf(stderr, "VK_SLAB_AUDIT %s slab=%u type=%u used_mib=%.2f tail_mib=%.2f\n", tag, s, c->slabs[s].mem_type,
+                c->slabs[s].used / mib, (c->slabs[s].size - c->slabs[s].used) / mib);
+    }
+    for (uint32_t k = 0; k < n_top; ++k) {
+        fprintf(stderr, "VK_SLAB_AUDIT %s big%u buf=%d mib=%.2f %s\n", tag, k, top20[k].buf_id,
+                (double)top20[k].alloc_bytes / mib, top20[k].slab_idx < 0 ? "dedicated" : "slab");
+    }
+}
+
+void tf_vk_l0_audit_allocs(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return;
+    const double mib = 1048576.0;
+    uint64_t slab_alloc_total = 0, slab_used_total = 0;
+    for (uint32_t s = 0; s < c->slab_count; ++s) {
+        slab_alloc_total += c->slabs[s].size;
+        slab_used_total += c->slabs[s].used;
+    }
+    uint64_t slab_slack_total = slab_alloc_total - slab_used_total;
+    uint32_t ded_count = 0, live_bufs = 0;
+    uint64_t ded_bytes = 0;
+    TfVkAllocRec top20[20];
+    uint32_t n_top = 0;
+    for (uint32_t i = 0; i < c->buf_count; ++i) {
+        if (c->bufs[i].buffer == VK_NULL_HANDLE) continue;
+        live_bufs++;
+        TfVkAllocRec rec = {
+            .buf_id = (int32_t)i,
+            .req_bytes = c->bufs[i].size,
+            .alloc_bytes = c->bufs[i].alloc_size ? c->bufs[i].alloc_size : c->bufs[i].size,
+            .slab_idx = c->bufs[i].slab_idx,
+        };
+        tf_vk_alloc_top_k_push(&rec, top20, &n_top, 20);
+        if (c->bufs[i].slab_idx < 0) {
+            ded_count++;
+            ded_bytes += rec.alloc_bytes;
+        }
+    }
+    uint64_t total_alloc = slab_alloc_total + ded_bytes;
+    fprintf(stderr,
+            "VK_ALLOC_AUDIT slabs=%u slab_mb=%.1f dedicated_min_mb=%.1f "
+            "slab_alloc=%llu (%.2f MiB) slab_used=%llu (%.2f MiB) slab_slack=%llu (%.2f MiB) "
+            "dedicated_count=%u dedicated_bytes=%llu (%.2f MiB) "
+            "total_alloc=%llu (%.2f MiB) bufs=%u\n",
+            c->slab_count, (double)c->slab_bytes / mib, (double)c->dedicated_min / mib,
+            (unsigned long long)slab_alloc_total, (double)slab_alloc_total / mib,
+            (unsigned long long)slab_used_total, (double)slab_used_total / mib,
+            (unsigned long long)slab_slack_total, (double)slab_slack_total / mib,
+            ded_count, (unsigned long long)ded_bytes, (double)ded_bytes / mib,
+            (unsigned long long)total_alloc, (double)total_alloc / mib,
+            live_bufs);
+    for (uint32_t i = 0; i < n_top; ++i) {
+        fprintf(stderr,
+                "VK_ALLOC_AUDIT top20[%u] buf_id=%d req=%.2f MiB alloc=%.2f MiB where=%s%d\n",
+                i, top20[i].buf_id, (double)top20[i].req_bytes / mib, (double)top20[i].alloc_bytes / mib,
+                top20[i].slab_idx < 0 ? "dedicated" : "slab",
+                top20[i].slab_idx < 0 ? 0 : top20[i].slab_idx);
+    }
+}
+
 int tf_vk_l0_flush_pipe_cache(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return 0;
+    l0_slab_report(c, "open");
     const int had_lazy = (c->lazy_pipe_count > 0);
     const int was_dirty = c->pipe_cache_dirty;
     const uint64_t t0 = l0_now_ns();
@@ -451,7 +553,7 @@ int tf_vk_l0_begin(void *opaque);
 int tf_vk_l0_submit_wait(void *opaque);
 
 static void drop_buf(VkCtx *c, VkBuf *b) {
-    if (b->memory && b->mapped) vkUnmapMemory(c->device, b->memory);
+    if (b->memory && b->mapped && !b->external_mapped) vkUnmapMemory(c->device, b->memory);
     if (b->buffer) vkDestroyBuffer(c->device, b->buffer, NULL);
     if (b->memory) vkFreeMemory(c->device, b->memory, NULL);
     memset(b, 0, sizeof(*b));
@@ -460,6 +562,7 @@ static void drop_buf(VkCtx *c, VkBuf *b) {
 void tf_vk_l0_close(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return;
+    l0_slab_report(c, "close");
     if (c->device) {
         vkDeviceWaitIdle(c->device);
         if (!c->ephemeral && (c->pipe_cache_dirty || c->lazy_pipe_count > 0)) {
@@ -495,6 +598,12 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
     if (!c) return NULL;
     c->ephemeral = ephemeral;
     c->slab_bytes = ephemeral ? (16ull * 1024ull * 1024ull) : (VkDeviceSize)SLAB_BYTES;
+    c->dedicated_min = ephemeral ? (16ull * 1024ull * 1024ull) : (VkDeviceSize)TF_VK_DEFAULT_DEDICATED_MIN;
+    if (!ephemeral) {
+        c->slab_bytes = (VkDeviceSize)tf_vk_alloc_parse_mb(getenv("TF_VK_SLAB_MB"), (uint64_t)SLAB_BYTES, 8ull, 1024ull);
+        c->dedicated_min = (VkDeviceSize)tf_vk_alloc_parse_mb(getenv("TF_VK_DEDICATED_MIN_MB"), (uint64_t)TF_VK_DEFAULT_DEDICATED_MIN, 4ull, 1024ull);
+        if (c->dedicated_min > c->slab_bytes) c->dedicated_min = c->slab_bytes;
+    }
 
     VkApplicationInfo app = {
         .sType = VK_STRUCTURE_TYPE_APPLICATION_INFO,
@@ -707,11 +816,18 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
         .pQueuePriorities = &prio,
     };
     const int has_fb_ext = l0_has_device_ext(c->phys, VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME);
-    const char *dev_exts[4];
+    const int has_ext_mem_fd = l0_has_device_ext(c->phys, VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME);
+    const int has_ext_dmabuf = l0_has_device_ext(c->phys, VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME);
+    const int enable_dmabuf = (has_ext_mem_fd && has_ext_dmabuf) ? 1 : 0;
+    const char *dev_exts[8];
     uint32_t dev_ext_count = 0;
     if (has_fb_ext) dev_exts[dev_ext_count++] = VK_EXT_PIPELINE_CREATION_FEEDBACK_EXTENSION_NAME;
     if (!is_vk13 && c->has_idot4x8) dev_exts[dev_ext_count++] = VK_KHR_SHADER_INTEGER_DOT_PRODUCT_EXTENSION_NAME;
     if (any_coop) dev_exts[dev_ext_count++] = VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME;
+    if (enable_dmabuf) {
+        dev_exts[dev_ext_count++] = VK_KHR_EXTERNAL_MEMORY_FD_EXTENSION_NAME;
+        dev_exts[dev_ext_count++] = VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME;
+    }
 
     VkDeviceCreateInfo dci = {
         .sType = VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
@@ -723,6 +839,14 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
     };
     CHECK(vkCreateDevice(c->phys, &dci, NULL, &c->device));
     vkGetDeviceQueue(c->device, c->family, 0, &c->queue);
+    if (enable_dmabuf) {
+        c->fn_get_mem_fd_props = (PFN_vkGetMemoryFdPropertiesKHR)vkGetDeviceProcAddr(c->device, "vkGetMemoryFdPropertiesKHR");
+        c->has_dmabuf_import = (c->fn_get_mem_fd_props != NULL) ? 1 : 0;
+    }
+    if (!ephemeral) {
+        fprintf(stderr, "VK_DMABUF_CAP ext_mem_fd=%d ext_dmabuf=%d import_ready=%d\n",
+                has_ext_mem_fd, has_ext_dmabuf, c->has_dmabuf_import);
+    }
 
     VkDescriptorPoolSize dps[2] = {
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MAX_SETS * 12 },
@@ -1057,10 +1181,20 @@ void *tf_vk_l0_open_ephemeral(const TfVkSpv *pipes, uint32_t pipe_count) {
     return l0_open_internal(pipes, pipe_count, 1);
 }
 
-int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
-    VkCtx *c = (VkCtx *)opaque;
-    if (!c || c->buf_count >= MAX_BUFS || bytes == 0) return -1;
+static int32_t l0_find_free_buf_slot(VkCtx *c) {
+    for (uint32_t i = 0; i < c->buf_count; ++i) {
+        if (c->bufs[i].buffer == VK_NULL_HANDLE) return (int32_t)i;
+    }
+    if (c->buf_count >= MAX_BUFS) return -1;
+    return (int32_t)c->buf_count;
+}
+
+static int32_t alloc_buf_impl(VkCtx *c, size_t bytes, void **out_mapped, int force_dedicated) {
+    if (!c || bytes == 0) return -1;
+    int32_t slot = l0_find_free_buf_slot(c);
+    if (slot < 0) return -1;
     VkBuf b = {0};
+    b.slab_idx = -1;
     VkBufferCreateInfo bci = {
         .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
         .size = bytes,
@@ -1087,38 +1221,52 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         }
     }
     if (idx == UINT32_MAX) { drop_buf(c, &b); return -1; }
-    if (mr.size < c->slab_bytes) {
-        VkDeviceSize align = mr.alignment < 256 ? 256 : mr.alignment;
-        int32_t sidx = -1;
+
+    int route = TF_VK_ALLOC_DEDICATED;
+    int32_t sidx = -1;
+    uint64_t off_u64 = 0;
+    if (!force_dedicated) {
+        uint64_t s_used[MAX_SLABS];
+        uint64_t s_size[MAX_SLABS];
+        uint32_t s_type[MAX_SLABS];
         for (uint32_t s = 0; s < c->slab_count; ++s) {
-            if (c->slabs[s].mem_type != idx) continue;
-            VkDeviceSize off = (c->slabs[s].used + align - 1) & ~(align - 1);
-            if (off + mr.size <= c->slabs[s].size) { sidx = (int32_t)s; break; }
+            s_used[s] = c->slabs[s].used;
+            s_size[s] = c->slabs[s].size;
+            s_type[s] = c->slabs[s].mem_type;
         }
-        if (sidx < 0) {
-            if (c->slab_count >= MAX_SLABS) { drop_buf(c, &b); return -1; }
-            VkSlab sl = {0};
-            sl.size = c->slab_bytes;
-            sl.mem_type = idx;
-            VkMemoryAllocateInfo mai = {
-                .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
-                .allocationSize = sl.size,
-                .memoryTypeIndex = idx,
-            };
-            if (vkAllocateMemory(c->device, &mai, NULL, &sl.memory) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
-            if (vkMapMemory(c->device, sl.memory, 0, sl.size, 0, (void **)&sl.mapped) != VK_SUCCESS) {
-                vkFreeMemory(c->device, sl.memory, NULL);
-                drop_buf(c, &b);
-                return -1;
-            }
-            sidx = (int32_t)c->slab_count++;
-            c->slabs[sidx] = sl;
+        route = tf_vk_alloc_route(
+            s_used, s_size, s_type, c->slab_count, MAX_SLABS,
+            c->slab_bytes, c->dedicated_min, idx, mr.size, mr.alignment,
+            &sidx, &off_u64);
+    }
+
+    if (route == TF_VK_ALLOC_NEW_SLAB) {
+        VkSlab sl = {0};
+        sl.size = c->slab_bytes;
+        sl.mem_type = idx;
+        VkMemoryAllocateInfo mai = {
+            .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+            .allocationSize = sl.size,
+            .memoryTypeIndex = idx,
+        };
+        if (vkAllocateMemory(c->device, &mai, NULL, &sl.memory) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
+        if (vkMapMemory(c->device, sl.memory, 0, sl.size, 0, (void **)&sl.mapped) != VK_SUCCESS) {
+            vkFreeMemory(c->device, sl.memory, NULL);
+            drop_buf(c, &b);
+            return -1;
         }
+        sidx = (int32_t)c->slab_count++;
+        c->slabs[sidx] = sl;
+        off_u64 = 0;
+    }
+
+    if (route == TF_VK_ALLOC_EXISTING_SLAB || route == TF_VK_ALLOC_NEW_SLAB) {
         VkSlab *sl = &c->slabs[sidx];
-        VkDeviceSize off = (sl->used + align - 1) & ~(align - 1);
+        VkDeviceSize off = (VkDeviceSize)off_u64;
         if (vkBindBufferMemory(c->device, b.buffer, sl->memory, off) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
         b.mapped = sl->mapped + off;
         b.memory = VK_NULL_HANDLE;
+        b.slab_idx = sidx;
         sl->used = off + mr.size;
     } else {
         VkMemoryAllocateInfo mai = {
@@ -1129,12 +1277,179 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         if (vkAllocateMemory(c->device, &mai, NULL, &b.memory) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
         if (vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
         if (vkMapMemory(c->device, b.memory, 0, bytes, 0, &b.mapped) != VK_SUCCESS) { drop_buf(c, &b); return -1; }
+        b.slab_idx = -1;
     }
     b.size = bytes;
-    int32_t id = (int32_t)c->buf_count++;
-    c->bufs[id] = b;
+    b.alloc_size = mr.size;
+    if ((uint32_t)slot == c->buf_count) c->buf_count++;
+    c->bufs[slot] = b;
     if (out_mapped) *out_mapped = b.mapped;
-    return id;
+    return slot;
+}
+
+int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
+    return alloc_buf_impl((VkCtx *)opaque, bytes, out_mapped, 0);
+}
+
+int32_t tf_vk_l0_alloc_dedicated(void *opaque, size_t bytes, void **out_mapped) {
+    return alloc_buf_impl((VkCtx *)opaque, bytes, out_mapped, 1);
+}
+
+int32_t tf_vk_l0_import_dmabuf(void *opaque, int dma_fd, size_t bytes, void *cpu_mapped) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || dma_fd < 0 || bytes == 0 || !cpu_mapped) return -1;
+    if (!c->has_dmabuf_import || !c->fn_get_mem_fd_props) {
+        fprintf(stderr, "VK_HMX_ARENA: Vulkan device lacks VK_EXT_external_memory_dma_buf\n");
+        return -1;
+    }
+    int32_t slot = l0_find_free_buf_slot(c);
+    if (slot < 0) return -1;
+
+    VkBuf b = {0};
+    b.slab_idx = -1;
+    b.external_mapped = 1;
+    VkExternalMemoryBufferCreateInfo embci = {
+        .sType = VK_STRUCTURE_TYPE_EXTERNAL_MEMORY_BUFFER_CREATE_INFO,
+        .handleTypes = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+    };
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .pNext = &embci,
+        .size = bytes,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    };
+    if (vkCreateBuffer(c->device, &bci, NULL, &b.buffer) != VK_SUCCESS) {
+        fprintf(stderr, "VK_HMX_ARENA: vkCreateBuffer(DMA_BUF, %zu B) failed\n", bytes);
+        return -1;
+    }
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(c->device, b.buffer, &mr);
+    if (mr.size > bytes) {
+        fprintf(stderr, "VK_HMX_ARENA: buffer mr.size=%llu > dmabuf bytes=%zu\n",
+                (unsigned long long)mr.size, bytes);
+        drop_buf(c, &b);
+        return -1;
+    }
+    VkMemoryFdPropertiesKHR fdp = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_FD_PROPERTIES_KHR,
+    };
+    VkResult fd_res = c->fn_get_mem_fd_props(c->device, VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT, dma_fd, &fdp);
+    if (fd_res != VK_SUCCESS) {
+        fprintf(stderr, "VK_HMX_ARENA: vkGetMemoryFdPropertiesKHR failed res=%d\n", (int)fd_res);
+        drop_buf(c, &b);
+        return -1;
+    }
+    uint32_t valid_bits = mr.memoryTypeBits & fdp.memoryTypeBits;
+    const VkMemoryPropertyFlags coh = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    uint32_t idx = UINT32_MAX;
+    int is_coherent = 0;
+    /* Prefer DEVICE_LOCAL | HOST_VISIBLE | HOST_COHERENT, then HOST_VISIBLE | HOST_COHERENT. */
+    for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+        if ((valid_bits & (1u << i)) &&
+            ((c->mem_props.memoryTypes[i].propertyFlags & (coh | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) ==
+             (coh | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))) {
+            idx = i; is_coherent = 1; break;
+        }
+    }
+    if (idx == UINT32_MAX) {
+        for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+            if ((valid_bits & (1u << i)) && ((c->mem_props.memoryTypes[i].propertyFlags & coh) == coh)) {
+                idx = i; is_coherent = 1; break;
+            }
+        }
+    }
+    if (idx == UINT32_MAX) {
+        const char *allow_nc = getenv("TF_VK_HMX_ARENA_ALLOW_NONCOHERENT");
+        if (allow_nc && allow_nc[0] != '\0' && allow_nc[0] != '0') {
+            for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+                if ((valid_bits & (1u << i)) &&
+                    (c->mem_props.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) {
+                    idx = i; break;
+                }
+            }
+            if (idx == UINT32_MAX) {
+                for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+                    if (valid_bits & (1u << i)) { idx = i; break; }
+                }
+            }
+        }
+    }
+    if (idx == UINT32_MAX) {
+        fprintf(stderr, "VK_HMX_ARENA: no compatible HOST_COHERENT memoryType (mr=0x%x fd=0x%x)\n",
+                mr.memoryTypeBits, fdp.memoryTypeBits);
+        drop_buf(c, &b);
+        return -1;
+    }
+
+    /* Vulkan takes ownership of the fd on successful vkAllocateMemory; dup() keeps caller's rpcmem fd alive. */
+    int import_fd = dup(dma_fd);
+    if (import_fd < 0) {
+        fprintf(stderr, "VK_HMX_ARENA: dup(dma_fd) failed\n");
+        drop_buf(c, &b);
+        return -1;
+    }
+    VkMemoryDedicatedAllocateInfo dai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO,
+        .buffer = b.buffer,
+    };
+    VkImportMemoryFdInfoKHR imfi = {
+        .sType = VK_STRUCTURE_TYPE_IMPORT_MEMORY_FD_INFO_KHR,
+        .pNext = &dai,
+        .handleType = VK_EXTERNAL_MEMORY_HANDLE_TYPE_DMA_BUF_BIT_EXT,
+        .fd = import_fd,
+    };
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .pNext = &imfi,
+        .allocationSize = bytes,
+        .memoryTypeIndex = idx,
+    };
+    VkResult ares = vkAllocateMemory(c->device, &mai, NULL, &b.memory);
+    if (ares != VK_SUCCESS) {
+        close(import_fd);
+        fprintf(stderr, "VK_HMX_ARENA: vkAllocateMemory(import DMA_BUF, %zu B, mtype=%u) failed res=%d\n",
+                bytes, idx, (int)ares);
+        drop_buf(c, &b);
+        return -1;
+    }
+    if (vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS) {
+        fprintf(stderr, "VK_HMX_ARENA: vkBindBufferMemory(DMA_BUF) failed\n");
+        drop_buf(c, &b);
+        return -1;
+    }
+    b.mapped = cpu_mapped;
+    b.size = bytes;
+    b.alloc_size = bytes;
+    if ((uint32_t)slot == c->buf_count) c->buf_count++;
+    c->bufs[slot] = b;
+    fprintf(stderr, "VK_HMX_ARENA: imported DMA-BUF fd=%d bytes=%.2f MiB mtype=%u coherent=%d buf_id=%d\n",
+            dma_fd, (double)bytes / 1048576.0, idx, is_coherent, slot);
+    return slot;
+}
+
+void tf_vk_l0_free_buf(void *opaque, int32_t buf_id) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || buf_id < 0 || (uint32_t)buf_id >= c->buf_count) return;
+    if (c->bufs[buf_id].buffer == VK_NULL_HANDLE) return;
+    vkDeviceWaitIdle(c->device);
+    drop_buf(c, &c->bufs[buf_id]);
+}
+
+int tf_vk_l0_update_set_buf(void *opaque, int32_t set_id, uint32_t binding, int32_t buf_id) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || set_id < 0 || (uint32_t)set_id >= c->set_count) return -1;
+    if (buf_id < 0 || (uint32_t)buf_id >= c->buf_count || c->bufs[buf_id].buffer == VK_NULL_HANDLE) return -1;
+    VkDescriptorBufferInfo info = { c->bufs[buf_id].buffer, 0, c->bufs[buf_id].size };
+    VkWriteDescriptorSet write = {
+        .sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET,
+        .dstSet = c->sets[set_id],
+        .dstBinding = binding,
+        .descriptorCount = 1,
+        .descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+        .pBufferInfo = &info,
+    };
+    vkUpdateDescriptorSets(c->device, 1, &write, 0, NULL);
+    return 0;
 }
 
 int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,

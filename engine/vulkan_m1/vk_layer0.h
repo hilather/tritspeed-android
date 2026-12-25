@@ -162,6 +162,7 @@ int tf_vk_l0_has_coop_s8_body(void *ctx);
 int tf_vk_l0_has_sg64(void *ctx);
 int tf_vk_l0_has_coop_f16_attn(void *ctx);
 int tf_vk_l0_has_dyn_ssbo(void *ctx);
+int tf_vk_l0_has_dmabuf_import(void *ctx);
 uint64_t tf_vk_l0_min_ssbo_align(void *ctx);
 /* Compile a lazy compute pipeline without specialization constants. Returns 0 on success. */
 int tf_vk_l0_compile_pipe(void *ctx, uint32_t pipe_id);
@@ -173,11 +174,22 @@ int tf_vk_l0_flush_pipe_cache(void *ctx);
 
 /* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT storage buffer. Returns handle >= 0 or -1. */
 int32_t tf_vk_l0_alloc(void *ctx, size_t bytes, void **out_mapped);
+/* Allocate a dedicated VkDeviceMemory buffer (can be freed cleanly back to the OS via tf_vk_l0_free_buf). */
+int32_t tf_vk_l0_alloc_dedicated(void *ctx, size_t bytes, void **out_mapped);
+/* Import an external Linux DMA-BUF fd (e.g. from Qualcomm rpcmem_to_fd) as a storage buffer.
+ * Duplicates dma_fd internally so caller retains ownership of dma_fd and cpu_mapped. Returns handle >= 0 or -1. */
+int32_t tf_vk_l0_import_dmabuf(void *ctx, int dma_fd, size_t bytes, void *cpu_mapped);
+/* Wait for GPU idle and release a dedicated or imported buffer's memory back to the OS. */
+void tf_vk_l0_free_buf(void *ctx, int32_t buf_id);
+/* Print slab / dedicated / top-20 buffer allocation audit to stderr. */
+void tf_vk_l0_audit_allocs(void *ctx);
 
 /* Allocate and write a descriptor set once at init. Returns set_id >= 0 or -1. */
 int32_t tf_vk_l0_make_set(void *ctx, uint32_t pipe_id, const int32_t *buf_ids, uint32_t count);
 int32_t tf_vk_l0_make_set_ranged(void *ctx, uint32_t pipe_id, const int32_t *buf_ids,
                                  const uint64_t *offsets, const uint64_t *ranges, uint32_t count);
+/* Rebind a single storage-buffer binding in an existing descriptor set (caller must ensure GPU idle). */
+int tf_vk_l0_update_set_buf(void *ctx, int32_t set_id, uint32_t binding, int32_t buf_id);
 
 int tf_vk_l0_begin(void *ctx);
 int tf_vk_l0_begin_aux(void *ctx);
