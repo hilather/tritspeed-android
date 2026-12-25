@@ -139,6 +139,25 @@ int tf_vk_l0_tl_submit(void *ctx, uint32_t batch_count, uint64_t *out_base_cpu, 
 int tf_vk_l0_tl_wait_gpu(void *ctx, uint64_t value);
 int tf_vk_l0_tl_signal_cpu(void *ctx, uint64_t value);
 int tf_vk_l0_tl_finish(void *ctx);
+
+typedef struct TfVkHostTiming {
+    uint64_t begin_ns;
+    uint64_t rec_ns;
+    uint64_t end_ns;
+    uint64_t submit_ns;
+    uint64_t wait_ns;
+    uint64_t aux_ns;
+    uint64_t submits;
+    uint64_t aux_submits;
+    uint64_t set_binds_skipped;
+} TfVkHostTiming;
+
+int tf_vk_l0_host_timing_enabled(void *ctx);
+void tf_vk_l0_host_timing_reset(void *ctx);
+void tf_vk_l0_host_timing_get(void *ctx, TfVkHostTiming *out);
+int tf_vk_pin_big_core(int role);
+int tf_vk_cpu_tier_sample(int *out_cpu, int *out_is_prime);
+
 int tf_vk_thermal_status(void);
 void tf_vk_install_sigusr1_noop(void);
 uint32_t tf_vk_sigusr1_count(void);
