@@ -5075,7 +5075,7 @@ pub const VkQwen4Engine = struct {
     s_lm_rescore_forced: i32 = -1,
     // Optional on-phone shortlist recall audit (TF_VK_HEAD_SHORTLIST_AUDIT=1; default off).
     sl_audit_on: bool = false,
-    b_sl_audit_logits: VkBuf = .{ .id = -1, .ptr = undefined, .size = 0 },
+    b_sl_audit_logits: VkBuf = .{ .id = -1, .ptr = undefined, .len = 0 },
     s_lm_head_audit_m1: i32 = -1,
     s_lm_head_audit_m2: i32 = -1,
     s_lm_head_audit_spec: i32 = -1,
@@ -6171,7 +6171,7 @@ pub const VkQwen4Engine = struct {
         var s_lm_rescore: i32 = -1;
         var s_lm_rescore_forced: i32 = -1;
         var sl_audit_on: bool = false;
-        var b_sl_audit_logits: VkBuf = .{ .id = -1, .ptr = undefined, .size = 0 };
+        var b_sl_audit_logits: VkBuf = .{ .id = -1, .ptr = undefined, .len = 0 };
         var s_lm_head_audit_m1: i32 = -1;
         var s_lm_head_audit_m2: i32 = -1;
         var s_lm_head_audit_spec: i32 = -1;
@@ -8733,7 +8733,7 @@ pub const VkQwen4Engine = struct {
     fn auditShortlistHead(eng: *VkQwen4Engine, n_tok: u32, id0: u32, id1: u32) !void {
         if (!eng.sl_audit_on or !eng.headShortlistActive(eng.VOCAB) or eng.b_sl_audit_logits.id < 0 or n_tok == 0) return;
         const vk = eng.vk;
-        c.tf_vk_l0_begin(vk);
+        if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
         if (eng.ts_lm_head) {
             if (n_tok >= 2 and eng.s_lm_head_audit_m2 >= 0) {
                 const pc_lm: PcQ8M2 = .{ .n = eng.VOCAB, .k = eng.D, .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.VOCAB };
