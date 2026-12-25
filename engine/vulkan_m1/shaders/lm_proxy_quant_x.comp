@@ -1,0 +1,73 @@
+#version 450
+#include "common.glsl"
+
+// Per-token symmetric INT8 quantizer + exact int32 element sum for SIGN1 idot4x8 head proxy.
+// Reads already-rotated FP32 hidden state X[(tok_off + tok) * K ..] and outputs:
+//   XQ4[(tok_off + tok) * (K/4) + i] : 4 packed signed int8s in [-127, 127]
+//   XSUM[tok_off + tok]              : exact int32 sum of the K quantized int8 values
+//
+// Dispatch: (1, n_tok, 1) with 64 threads/group (~4 microseconds for K=2048, M=2).
+// Requires K % 256 == 0. Portable across 32-lane (NVIDIA) and 64-lane (Adreno 840) subgroups.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf    { vec4 X4[]; };
+layout(set = 0, binding = 1) writeonly buffer XQBuf  { int XQ4[]; };
+layout(set = 0, binding = 2) writeonly buffer SumBuf { int XSUM[]; };
+
+layout(push_constant) uniform PC {
+    uint k;       // hidden dim D (multiple of 256)
+    uint tok_off; // starting token index
+} pc;
+
+shared float sh_max[64];
+shared int   sh_sum[64];
+
+int quant127(float x) {
+    if (isnan(x)) return 0;
+    return clamp(int(roundEven(x)), -127, 127);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint tok = pc.tok_off + gl_WorkGroupID.y;
+    uint k4 = pc.k >> 2u;
+    uint base = tok * k4;
+
+    float amax = 0.0;
+    for (uint i = tid; i < k4; i += 64u) {
+        vec4 v = abs(X4[base + i]);
+        amax = max(amax, max(max(v.x, v.y), max(v.z, v.w)));
+    }
+    sh_max[tid] = amax;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) sh_max[tid] = max(sh_max[tid], sh_max[tid + s]);
+        barrier();
+    }
+    float gmax = sh_max[0];
+    float inv_sc = (gmax > 1e-30) ? (127.0 / gmax) : 0.0;
+
+    int lsum = 0;
+    for (uint i = tid; i < k4; i += 64u) {
+        vec4 v = X4[base + i] * inv_sc;
+        int q0 = quant127(v.x);
+        int q1 = quant127(v.y);
+        int q2 = quant127(v.z);
+        int q3 = quant127(v.w);
+        lsum += (q0 + q1) + (q2 + q3);
+        uint packed = (uint(q0) & 0xFFu)
+                    | ((uint(q1) & 0xFFu) << 8u)
+                    | ((uint(q2) & 0xFFu) << 16u)
+                    | ((uint(q3) & 0xFFu) << 24u);
+        XQ4[base + i] = int(packed);
+    }
+    sh_sum[tid] = lsum;
+    barrier();
+    for (uint s = 32u; s > 0u; s >>= 1u) {
+        if (tid < s) sh_sum[tid] += sh_sum[tid + s];
+        barrier();
+    }
+    if (tid == 0u) {
+        XSUM[tok] = sh_sum[0];
+    }
+}

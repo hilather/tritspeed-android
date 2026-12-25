@@ -1,18 +1,20 @@
 #!/usr/bin/env bash
-# Phone benchmark + bit-identity + 50-item trivia spot check for two-stage output head (TF_VK_HEAD_SHORTLIST=N).
+# Phone benchmark + bit-identity + long-thinking recall audit for two-stage output head (PR 65 round 2).
 #
-# Runs on an adb-connected Android phone (~12-16 min total, well under 30 min):
-#   1. Chained per-pipe head profiler (TF_VK_PIPE_PROF=head, chaining ON) for off / 2048 / 512.
-#   2. Unchained GPU head profiler (TF_VK_GPU_PROF=1) for off / 2048 / 512 (incl. MTP proxy/topn/rescore).
-#   3. Thermal-fair ABA-interleaved short-prompt tok/s (off1, 2048, 512, off2).
-#   4. Thermal-fair ABA-interleaved thinking-high tok/s (off1, 2048, 512, off2) with first256/last256 & skin_c.
-#   5. 50-item public general-knowledge trivia spot check (off vs SHORTLIST_N): accuracy & exact token/top1 parity.
+# Runs on an adb-connected Android phone (~18-22 min total, strictly under 25 min):
+#   1. Chained per-pipe head profiler (TF_VK_PIPE_PROF=head, chaining ON) for off / SHORTLIST_N (/ ALT).
+#   2. Unchained GPU head profiler (TF_VK_GPU_PROF=1) for off / SHORTLIST_N (/ ALT), incl. MTP breakdown.
+#   3. Interleaved OFF/ON short-prompt tok/s — 3 repeats each (off1, on1, off2, on2, off3, on3).
+#   4. Interleaved OFF/ON thinking-high tok/s — 3 repeats each (off1, on1, off2, on2, off3, on3) w/ f256/l256.
+#   5. Long-thinking on-phone recall audit (TF_VK_HEAD_SHORTLIST_AUDIT=1, 1024 tok): exact top-1 misses & top-20 recall.
+#   6. 50-item public general-knowledge trivia spot check (off vs SHORTLIST_N; skip with --skip-trivia).
 #
-# Captures TF_VK_LOGITS_SHA=1 (logits_sha + top1_sha) and TF_VK_PRINT_IDS=1 on every measurement,
-# verifies bit identity (top1_sha + ids parity vs OFF), and prints one HEAD_SL_SUMMARY line per measurement.
+# Captures TF_VK_LOGITS_SHA=1 (logits_sha + top1_sha) and TF_VK_PRINT_IDS=1 on every run,
+# hard-fails on empty logits_sha or silent shortlist fallback, and prints one HEAD_SL_SUMMARY line per run
+# plus one HEAD_SL_DECISION aggregate line at the end.
 #
 # Usage:
-#   scripts/phone-head-shortlist.sh [--push] [--skip-trivia] [--shortlist N] [--alt-shortlist N2]
+#   scripts/phone-head-shortlist.sh [--push] [--skip-trivia] [--shortlist N] [--alt-shortlist N2] [--repeats R]
 #
 # Environment overrides:
 #   ADB_SERIAL      adb device serial (optional)
@@ -20,13 +22,16 @@
 #   MODEL_DIR       device model directory (default: /data/local/tmp/model)
 #   TS_PACK         optional TF_VK_TS_PACK path on device
 #   BODY_TS         optional TF_VK_TERNARY_BODY path on device (body_ts.bin containing lm_head.proxy)
-#   HEAD_PROXY      optional TF_VK_HEAD_PROXY path on device (standalone head_proxy.bin for Q4 head)
+#   HEAD_PROXY      optional TF_VK_HEAD_PROXY path on device (standalone head_proxy_sign1.bin / head_proxy.bin)
 #   SHORTLIST_N     primary shortlist size N (default: 2048)
-#   ALT_SHORTLIST_N secondary shortlist size N2 to test N-vs-speed/recall (default: 512; 0 to skip)
+#   ALT_SHORTLIST_N secondary shortlist size N2 for profiling & recall audit (default: 1024; 0 to skip)
+#   REPEATS         number of interleaved OFF/ON repeat pairs (default: 3)
 #   MAX_TOK_SHORT   max tokens for short prompt (default: 128)
 #   MAX_TOK_THINK   max tokens for thinking-high prompt (default: 512)
+#   MAX_TOK_AUDIT   max tokens for long-thinking recall audit (default: 1024)
+#   COOL_PROF_S     cooldown seconds between profiler runs (default: 20)
 #   COOL_SLEEP_S    cooldown seconds between short runs (default: 25)
-#   COOL_THINK_S    cooldown seconds between thinking-high runs (default: 45)
+#   COOL_THINK_S    cooldown seconds between thinking-high runs (default: 40)
 set -euo pipefail
 
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
@@ -36,11 +41,14 @@ TS_PACK="${TS_PACK:-}"
 BODY_TS="${BODY_TS:-}"
 HEAD_PROXY="${HEAD_PROXY:-}"
 SHORTLIST_N="${SHORTLIST_N:-2048}"
-ALT_SHORTLIST_N="${ALT_SHORTLIST_N:-512}"
+ALT_SHORTLIST_N="${ALT_SHORTLIST_N:-1024}"
+REPEATS="${REPEATS:-3}"
 MAX_TOK_SHORT="${MAX_TOK_SHORT:-128}"
 MAX_TOK_THINK="${MAX_TOK_THINK:-512}"
+MAX_TOK_AUDIT="${MAX_TOK_AUDIT:-1024}"
+COOL_PROF_S="${COOL_PROF_S:-20}"
 COOL_SLEEP_S="${COOL_SLEEP_S:-25}"
-COOL_THINK_S="${COOL_THINK_S:-45}"
+COOL_THINK_S="${COOL_THINK_S:-40}"
 DO_PUSH=0
 SKIP_TRIVIA=0
 
@@ -50,6 +58,7 @@ while [ $# -gt 0 ]; do
         --skip-trivia) SKIP_TRIVIA=1; shift ;;
         --shortlist) SHORTLIST_N="$2"; shift 2 ;;
         --alt-shortlist) ALT_SHORTLIST_N="$2"; shift 2 ;;
+        --repeats) REPEATS="$2"; shift 2 ;;
         *) echo "Unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -65,6 +74,8 @@ if [ -d "$LOG_DIR" ]; then
     mv "$LOG_DIR" "${LOG_DIR}.prev.${ts}"
 fi
 mkdir -p "$LOG_DIR"
+SUMMARY_FILE="$LOG_DIR/summary.txt"
+: > "$SUMMARY_FILE"
 
 if [ "$DO_PUSH" -eq 1 ]; then
     VK_OUT="${VK_OUT_DIR:-$ROOT/.native}"
@@ -129,6 +140,10 @@ run_turn() {
     printf '%s/%s\n' "$t0" "$t1" > "$LOG_DIR/${label}.temp"
 }
 
+emit_summary() {
+    echo "$1" | tee -a "$SUMMARY_FILE"
+}
+
 parse_perf() {
     local err_file="$1"
     local temp_file="$2"
@@ -151,6 +166,13 @@ if em:
 if want_sl > 0 and (active_sl == "NA" or int(active_sl) == 0):
     print(f"ERROR: requested TF_VK_HEAD_SHORTLIST={want_sl} but engine reported head_shortlist={active_sl} (check BODY_TS / HEAD_PROXY)", file=sys.stderr)
     sys.exit(1)
+
+proxy_gear = "NA"
+gm = re.search(r"VK_HEAD_SHORTLIST enabled:[^\n]*?\bgear=([a-z0-9_]+)", txt)
+if gm:
+    proxy_gear = gm.group(1)
+elif want_sl > 0 and re.search(r"VK_HEAD_SHORTLIST enabled:", txt):
+    proxy_gear = "ptq1"
 
 tok_s = gen = mtp_acc = chat_misses = logits_sha = top1_sha = "NA"
 m = re.search(
@@ -214,10 +236,15 @@ pipe_str = ""
 pm = list(re.finditer(r"VK_PIPE_PROF\s+([^\n]+)", txt))
 if pm:
     line = pm[-1].group(1)
-    # Extract key head pipes per-step ms (ids 139..143, 31=q4_gemv_m2, 29=q4_gemv, 111=p953_gemv_m2, 120=p2731_rows, 19=argmax_p1)
     parts = []
+    pt = re.search(r"\bper_step_ms=([0-9.]+)", line)
+    if pt:
+        parts.append(f"pipe_head_ms={pt.group(1)}")
     for pid, pname in [
-        ("139", "p139_proxy"),
+        ("144", "p144_qx"),
+        ("145", "p145_s1_idot"),
+        ("146", "p146_s1_f32"),
+        ("139", "p139_ptq1"),
         ("140", "p140_hist"),
         ("141", "p141_scan"),
         ("142", "p142_rs_q4"),
@@ -234,12 +261,21 @@ if pm:
     if parts:
         pipe_str = " " + " ".join(parts)
 
+audit_str = ""
+am = list(re.finditer(
+    r"VK_HEAD_SL_AUDIT\s+tokens=(\d+)\s+top1_misses=(\d+)\s+top1_recall=([0-9.]+)%\s+top20_recall=([0-9.]+)%\s+greedy_match=(\d+/\d+)",
+    txt,
+))
+if am:
+    at, amiss, at1, at20, agm = am[-1].groups()
+    audit_str = f" audit_tokens={at} top1_misses={amiss} top1_recall={at1}% top20_recall={at20}% greedy_match={agm}"
+
 print(
-    f"active_sl={active_sl} gen={gen} decode_tps={tok_s} f256={f256} l256={l256} mtp_acc={mtp_acc} "
+    f"active_sl={active_sl} gear={proxy_gear} gen={gen} decode_tps={tok_s} f256={f256} l256={l256} mtp_acc={mtp_acc} "
     f"step_ms={step_ms} demand_ms={demand_ms} gpu_wait_ms={gpu_wait_ms} chain={chain_str} misses_per_step={step_misses} "
     f"lm_head_ms={head_ms} proxy_ms={proxy_ms} topn_ms={topn_ms} rescore_ms={rescore_ms} "
     f"head_total_ms={head_total} head_pct={head_pct}% mtp_lm_ms={mtp_lm}({mtp_px}/{mtp_tn}/{mtp_rs}) "
-    f"skin_c={skin_c} logits_sha={logits_sha} top1_sha={top1_sha} ids_sha={ids_sha} bit_id={bit_id}{pipe_str}"
+    f"skin_c={skin_c} logits_sha={logits_sha} top1_sha={top1_sha} ids_sha={ids_sha} bit_id={bit_id}{pipe_str}{audit_str}"
 )
 PY
 }
@@ -252,16 +288,16 @@ extract_field() {
 
 SHORT_MSG='[{"role":"user","content":"Explain in four clear sentences how a rainbow forms after rain."}]'
 THINK_MSG='[{"role":"user","content":"A train leaves City A at 60 km/h and another leaves City B 300 km away at 90 km/h toward City A. A bird flies back and forth between them at 120 km/h until they meet. Show the step-by-step reasoning and total distance the bird flies."}]'
+AUDIT_MSG='[{"role":"user","content":"Prove that there are infinitely many primes of the form 4k+3, then find all integer solutions to x^2 - 2y^2 = 1 with 1 <= x <= 100. Show every reasoning step carefully."}]'
 
 PROF_MODES=("off:0" "on_${SHORTLIST_N}:${SHORTLIST_N}")
-ABA_MODES=("off1:0" "on_${SHORTLIST_N}:${SHORTLIST_N}")
+AUDIT_MODES=("on_${SHORTLIST_N}:${SHORTLIST_N}")
 if [ "$ALT_SHORTLIST_N" -gt 0 ] && [ "$ALT_SHORTLIST_N" != "$SHORTLIST_N" ]; then
     PROF_MODES+=("on_${ALT_SHORTLIST_N}:${ALT_SHORTLIST_N}")
-    ABA_MODES+=("on_${ALT_SHORTLIST_N}:${ALT_SHORTLIST_N}")
+    AUDIT_MODES+=("on_${ALT_SHORTLIST_N}:${ALT_SHORTLIST_N}")
 fi
-ABA_MODES+=("off2:0")
 
-# 1. Chained per-pipe head profiler (TF_VK_PIPE_PROF=head, GPU chaining stays ON!)
+# 1. Chained per-pipe head profiler (TF_VK_PIPE_PROF=head, GPU chaining ON)
 ref_top1=""
 ref_ids=""
 for mode in "${PROF_MODES[@]}"; do
@@ -275,11 +311,11 @@ for mode in "${PROF_MODES[@]}"; do
         ref_top1=$(extract_field "$stats" "top1_sha")
         ref_ids=$(extract_field "$stats" "ids_sha")
     fi
-    echo "HEAD_SL_SUMMARY test=pipe_prof mode=${tag} shortlist=${sl} ${stats}"
-    sleep "$COOL_SLEEP_S"
+    emit_summary "HEAD_SL_SUMMARY test=pipe_prof mode=${tag} shortlist=${sl} ${stats}"
+    sleep "$COOL_PROF_S"
 done
 
-# 2. Unchained GPU head profiler (TF_VK_GPU_PROF=1) — stage breakdown incl. MTP proxy/topn/rescore.
+# 2. Unchained GPU head profiler (TF_VK_GPU_PROF=1) — stage breakdown incl. MTP proxy/topn/rescore
 for mode in "${PROF_MODES[@]}"; do
     tag="${mode%%:*}"
     sl="${mode##*:}"
@@ -287,55 +323,72 @@ for mode in "${PROF_MODES[@]}"; do
         "TF_VK_HEAD_SHORTLIST=${sl} TF_VK_GPU_PROF=1 TF_VK_CHAT_MAX_TOKENS=${MAX_TOK_SHORT} TF_VK_REASONING_EFFORT=off" \
         "$SHORT_MSG"
     stats=$(parse_perf "$LOG_DIR/gpuprof_${tag}.err" "$LOG_DIR/gpuprof_${tag}.temp" "$sl" "$ref_top1" "$ref_ids")
-    echo "HEAD_SL_SUMMARY test=gpu_prof mode=${tag} shortlist=${sl} ${stats}"
-    sleep "$COOL_SLEEP_S"
+    emit_summary "HEAD_SL_SUMMARY test=gpu_prof mode=${tag} shortlist=${sl} ${stats}"
+    sleep "$COOL_PROF_S"
 done
 
-# 3. Thermal-fair ABA-interleaved short-prompt answer tok/s (clean, chaining ON)
+# 3. Interleaved OFF/ON short-prompt tok/s — REPEATS pairs (off1, on1, off2, on2, off3, on3)
 short_ref_top1=""
 short_ref_ids=""
-for mode in "${ABA_MODES[@]}"; do
-    tag="${mode%%:*}"
-    sl="${mode##*:}"
-    run_turn "short_${tag}" \
-        "TF_VK_HEAD_SHORTLIST=${sl} TF_VK_STEP_TIMING=1 TF_VK_CHAT_MAX_TOKENS=${MAX_TOK_SHORT} TF_VK_REASONING_EFFORT=off" \
-        "$SHORT_MSG"
-    stats=$(parse_perf "$LOG_DIR/short_${tag}.err" "$LOG_DIR/short_${tag}.temp" "$sl" "$short_ref_top1" "$short_ref_ids")
-    if [ "$tag" = "off1" ]; then
-        short_ref_top1=$(extract_field "$stats" "top1_sha")
-        short_ref_ids=$(extract_field "$stats" "ids_sha")
-    fi
-    echo "HEAD_SL_SUMMARY test=short_prompt mode=${tag} shortlist=${sl} ${stats}"
-    sleep "$COOL_SLEEP_S"
+for rep in $(seq 1 "$REPEATS"); do
+    for arm in "off:0" "on_${SHORTLIST_N}:${SHORTLIST_N}"; do
+        base="${arm%%:*}"
+        sl="${arm##*:}"
+        tag="${base}_r${rep}"
+        run_turn "short_${tag}" \
+            "TF_VK_HEAD_SHORTLIST=${sl} TF_VK_STEP_TIMING=1 TF_VK_CHAT_MAX_TOKENS=${MAX_TOK_SHORT} TF_VK_REASONING_EFFORT=off" \
+            "$SHORT_MSG"
+        stats=$(parse_perf "$LOG_DIR/short_${tag}.err" "$LOG_DIR/short_${tag}.temp" "$sl" "$short_ref_top1" "$short_ref_ids")
+        if [ -z "$short_ref_top1" ] && [ "$sl" -eq 0 ]; then
+            short_ref_top1=$(extract_field "$stats" "top1_sha")
+            short_ref_ids=$(extract_field "$stats" "ids_sha")
+        fi
+        emit_summary "HEAD_SL_SUMMARY test=short_prompt mode=${tag} rep=${rep} shortlist=${sl} ${stats}"
+        sleep "$COOL_SLEEP_S"
+    done
 done
 
-# 4. Thermal-fair ABA-interleaved thinking-high answer tok/s (clean, chaining ON)
+# 4. Interleaved OFF/ON thinking-high tok/s — REPEATS pairs (off1, on1, off2, on2, off3, on3)
 think_ref_top1=""
 think_ref_ids=""
-for mode in "${ABA_MODES[@]}"; do
-    tag="${mode%%:*}"
-    sl="${mode##*:}"
-    run_turn "think_high_${tag}" \
-        "TF_VK_HEAD_SHORTLIST=${sl} TF_VK_STEP_TIMING=1 TF_VK_CHAT_MAX_TOKENS=${MAX_TOK_THINK} TF_VK_REASONING_EFFORT=high" \
-        "$THINK_MSG"
-    stats=$(parse_perf "$LOG_DIR/think_high_${tag}.err" "$LOG_DIR/think_high_${tag}.temp" "$sl" "$think_ref_top1" "$think_ref_ids")
-    if [ "$tag" = "off1" ]; then
-        think_ref_top1=$(extract_field "$stats" "top1_sha")
-        think_ref_ids=$(extract_field "$stats" "ids_sha")
-    fi
-    echo "HEAD_SL_SUMMARY test=thinking_high mode=${tag} shortlist=${sl} ${stats}"
-    sleep "$COOL_THINK_S"
+for rep in $(seq 1 "$REPEATS"); do
+    for arm in "off:0" "on_${SHORTLIST_N}:${SHORTLIST_N}"; do
+        base="${arm%%:*}"
+        sl="${arm##*:}"
+        tag="${base}_r${rep}"
+        run_turn "think_high_${tag}" \
+            "TF_VK_HEAD_SHORTLIST=${sl} TF_VK_STEP_TIMING=1 TF_VK_CHAT_MAX_TOKENS=${MAX_TOK_THINK} TF_VK_REASONING_EFFORT=high" \
+            "$THINK_MSG"
+        stats=$(parse_perf "$LOG_DIR/think_high_${tag}.err" "$LOG_DIR/think_high_${tag}.temp" "$sl" "$think_ref_top1" "$think_ref_ids")
+        if [ -z "$think_ref_top1" ] && [ "$sl" -eq 0 ]; then
+            think_ref_top1=$(extract_field "$stats" "top1_sha")
+            think_ref_ids=$(extract_field "$stats" "ids_sha")
+        fi
+        emit_summary "HEAD_SL_SUMMARY test=thinking_high mode=${tag} rep=${rep} shortlist=${sl} ${stats}"
+        sleep "$COOL_THINK_S"
+    done
 done
 
-# 5. 50-item public trivia spot check (runs in a single fold8-vk-chat process per mode -> 1 model load!)
+# 5. Long-thinking on-phone recall audit (TF_VK_HEAD_SHORTLIST_AUDIT=1): counts exact top-1 misses & top-20 recall
+for mode in "${AUDIT_MODES[@]}"; do
+    tag="${mode%%:*}"
+    sl="${mode##*:}"
+    run_turn "audit_${tag}" \
+        "TF_VK_HEAD_SHORTLIST=${sl} TF_VK_HEAD_SHORTLIST_AUDIT=1 TF_VK_CHAT_MAX_TOKENS=${MAX_TOK_AUDIT} TF_VK_REASONING_EFFORT=high" \
+        "$AUDIT_MSG"
+    stats=$(parse_perf "$LOG_DIR/audit_${tag}.err" "$LOG_DIR/audit_${tag}.temp" "$sl")
+    emit_summary "HEAD_SL_SUMMARY test=recall_audit mode=${tag} shortlist=${sl} ${stats}"
+    sleep "$COOL_PROF_S"
+done
+
+# 6. 50-item public trivia spot check (single fold8-vk-chat process per mode -> 1 model load)
 if [ "$SKIP_TRIVIA" -eq 0 ]; then
-    python3 - "$LOG_DIR" "$PHONE_DIR" "$MODEL_DIR" "$COMMON_ENV" "$SHORTLIST_N" "$ALT_SHORTLIST_N" "${ADB_SERIAL:-}" <<'PY'
+    python3 - "$LOG_DIR" "$PHONE_DIR" "$MODEL_DIR" "$COMMON_ENV" "$SHORTLIST_N" "${ADB_SERIAL:-}" <<'PY' | tee -a "$SUMMARY_FILE"
 import json, re, shlex, subprocess, sys
 
-log_dir, phone_dir, model_dir, common_env, sl_n, alt_sl_n, serial = sys.argv[1:8]
+log_dir, phone_dir, model_dir, common_env, sl_n, serial = sys.argv[1:7]
 adb = ["adb"] + (["-s", serial] if serial else [])
 
-# 50 public general-knowledge short-answer trivia items (no private eval text).
 ITEMS = [
     ("What is the capital of France?", ["paris"]),
     ("What is the chemical symbol for gold?", ["au"]),
@@ -458,14 +511,68 @@ def run_set(tag, sl):
 
 off_outs, off_ids, off_t1, off_hits, off_sl = run_set("off", "0")
 print(f"HEAD_SL_SUMMARY test=trivia50 mode=off shortlist=0 active_sl={off_sl} correct={off_hits}/50")
-test_sls = [("on_" + sl_n, sl_n)]
-if int(alt_sl_n) > 0 and alt_sl_n != sl_n:
-    test_sls.append(("on_" + alt_sl_n, alt_sl_n))
-for tag, sl in test_sls:
-    on_outs, on_ids, on_t1, on_hits, on_sl = run_set(tag, sl)
-    exact_agree = sum(1 for a, b in zip(off_ids, on_ids) if a and a == b)
-    top1_agree = sum(1 for a, b in zip(off_t1, on_t1) if a and a == b)
-    text_agree = sum(1 for a, b in zip(off_outs, on_outs) if a == b)
-    print(f"HEAD_SL_SUMMARY test=trivia50 mode={tag} shortlist={sl} active_sl={on_sl} correct={on_hits}/50 token_exact_agree={exact_agree}/50 top1_sha_agree={top1_agree}/50 text_agree={text_agree}/50")
+on_outs, on_ids, on_t1, on_hits, on_sl = run_set("on_" + sl_n, sl_n)
+exact_agree = sum(1 for a, b in zip(off_ids, on_ids) if a and a == b)
+top1_agree = sum(1 for a, b in zip(off_t1, on_t1) if a and a == b)
+text_agree = sum(1 for a, b in zip(off_outs, on_outs) if a == b)
+print(f"HEAD_SL_SUMMARY test=trivia50 mode=on_{sl_n} shortlist={sl_n} active_sl={on_sl} correct={on_hits}/50 token_exact_agree={exact_agree}/50 top1_sha_agree={top1_agree}/50 text_agree={text_agree}/50")
 PY
 fi
+
+# 7. Aggregate interleaved decision summary
+python3 - "$SUMMARY_FILE" "$SHORTLIST_N" <<'PY' | tee -a "$SUMMARY_FILE"
+import re, statistics, sys
+
+lines = open(sys.argv[1], encoding="utf-8").read().splitlines()
+sl_n = sys.argv[2]
+
+def kv(line):
+    return dict(re.findall(r"([A-Za-z0-9_]+)=([^ ]+)", line))
+
+short_off, short_on, think_off, think_on = [], [], [], []
+head_off = head_on = "NA"
+pipe_off = pipe_on = "NA"
+audit_miss = audit_rec = audit_t20 = "NA"
+bit_diffs = 0
+
+for ln in lines:
+    if not ln.startswith("HEAD_SL_SUMMARY "):
+        continue
+    d = kv(ln)
+    t = d.get("test")
+    sl = d.get("shortlist")
+    if d.get("bit_id") == "DIFF":
+        bit_diffs += 1
+    if t == "gpu_prof":
+        if sl == "0": head_off = d.get("lm_head_ms", "NA")
+        elif sl == sl_n: head_on = d.get("lm_head_ms", "NA")
+    elif t == "pipe_prof":
+        if sl == "0": pipe_off = d.get("pipe_head_ms", "NA")
+        elif sl == sl_n: pipe_on = d.get("pipe_head_ms", "NA")
+    elif t == "short_prompt":
+        v = float(d["decode_tps"])
+        (short_off if sl == "0" else short_on).append(v)
+    elif t == "thinking_high":
+        v = float(d["decode_tps"])
+        (think_off if sl == "0" else think_on).append(v)
+    elif t == "recall_audit" and sl == sl_n:
+        audit_miss = d.get("top1_misses", "NA")
+        audit_rec = d.get("top1_recall", "NA")
+        audit_t20 = d.get("top20_recall", "NA")
+
+def mean_pct(a, b):
+    if not a or not b:
+        return "NA", "NA", "NA"
+    ma, mb = statistics.mean(a), statistics.mean(b)
+    pct = (mb - ma) * 100.0 / ma if ma > 0 else 0.0
+    return f"{ma:.2f}", f"{mb:.2f}", f"{pct:+.2f}%"
+
+so, sn, sd = mean_pct(short_off, short_on)
+to, tn, td = mean_pct(think_off, think_on)
+print(
+    f"HEAD_SL_DECISION shortlist={sl_n} gpu_head_ms={head_off}->{head_on} pipe_head_ms={pipe_off}->{pipe_on} "
+    f"short_tps={so}->{sn}({sd}) think_tps={to}->{tn}({td}) "
+    f"audit_top1_misses={audit_miss} audit_top1_recall={audit_rec} audit_top20_recall={audit_t20} "
+    f"bit_id_diffs={bit_diffs}"
+)
+PY

@@ -53,8 +53,14 @@
 //!       complement with +17 -> +15 and -17 -> -15.
 //!     - P2731 (special lm_head rows, 112 bytes / 128 weights):
 //!       4 PTQ planes back-to-back (28 B/plane), weights 27/9/3/1, fp16 scale in plane 0 bytes 26..27.
-//!     - PTQ1  (lm_head.proxy 1-plane shortlist proxy, 28 bytes / 128 weights = 448 B/row at K=2048):
+//!     - PTQ1  (lm_head.proxy legacy 1-plane shortlist proxy, 28 bytes / 128 weights = 448 B/row at K=2048):
 //!       1 PTQ plane (26 B trits + 2 B fp16 scale in bytes 26..27).
+//!     - SIGN1 (lm_head.proxy 1-bit sign shortlist proxy, (K/8 + 2) B/row = 258 B/row at K=2048 -> 61.10 MiB):
+//!       Planar layout inside data_bytes = rows * (K/8 + 2):
+//!         [0 .. rows*(K/8))                W_bits : [rows, K/32] u32 bit-interleaved for idot4x8
+//!                                                   (weight 4*c + b in 32w chunk -> bit b*8 + c; 1=+1, 0=-1)
+//!         [rows*(K/8) .. rows*(K/8 + 2))   SC     : [rows] fp16 per-row absmean scale
+//!       Every weight row is exactly K/8 bytes (256 B at K=2048 -> single 32-lane uvec2 coalesced burst).
 
 const std = @import("std");
 
@@ -70,12 +76,14 @@ pub const Gear = enum(u8) {
     p953 = 0,
     p2731 = 1,
     ptq1 = 2,
+    sign1 = 3,
 
     pub fn planes(g: Gear) usize {
         return switch (g) {
             .p953 => 3,
             .p2731 => 4,
             .ptq1 => 1,
+            .sign1 => 1,
         };
     }
 
@@ -94,6 +102,10 @@ pub const Gear = enum(u8) {
             .ptq1 => blk: {
                 std.debug.assert(cols % 128 == 0);
                 break :blk (k / 128) * 28;
+            },
+            .sign1 => blk: {
+                std.debug.assert(cols % 256 == 0);
+                break :blk (k / 8) + 2;
             },
         };
     }
@@ -232,7 +244,7 @@ pub fn parseMatrixEntry(h: *const Header, signs: []const SignEntry, buf: []const
     };
     if (rd32(buf, at + 52) != 0 or e.flags != 0) return error.BadIndex;
     if (e.name_len == 0 or !inRange(e.name_off, e.name_len, h.names_bytes)) return error.BadIndex;
-    const min_col_mult: u32 = if (gear == .p953) 256 else 128;
+    const min_col_mult: u32 = if (gear == .p953 or gear == .sign1) 256 else 128;
     if (e.rows == 0 or e.cols == 0 or e.cols % min_col_mult != 0) return error.BadIndex;
     if (e.rot_block == 0) {
         if (e.rot_sign_idx != no_rot_sign) return error.BadIndex;
@@ -252,7 +264,7 @@ pub fn parseMatrixEntry(h: *const Header, signs: []const SignEntry, buf: []const
         const ids_bytes = std.math.mul(u64, e.special_count, 4) catch return error.BadIndex;
         if (e.special_ids_off < h.data_off or !inRange(e.special_ids_off, ids_bytes, h.file_bytes)) return error.BadIndex;
         if (e.special_gear) |sg| {
-            if (sg == .p953 and e.cols % 256 != 0) return error.BadIndex;
+            if ((sg == .p953 or sg == .sign1) and e.cols % 256 != 0) return error.BadIndex;
             const sp_bytes = std.math.mul(u64, e.special_count, sg.rowBytes(e.cols)) catch return error.BadIndex;
             if (e.special_data_bytes != sp_bytes) return error.BadIndex;
             if (e.special_data_off < h.data_off or !inRange(e.special_data_off, e.special_data_bytes, h.file_bytes)) return error.BadIndex;
@@ -542,7 +554,51 @@ pub fn fwhtRotateCpu(in_f32: []const f32, signs: []const i8, out_f32: []f32) voi
     }
 }
 
-/// CPU dot product of one P953 (5b) or P2731 (ptq) row against rotated f32 vector `x_rot` (in f64 accumulation).
+/// Encode one SIGN1 row of float32 weights into bit-interleaved `w_bits_out` (K/8 bytes)
+/// and return the per-row FP16 absmean scale. Weight (u*32 + 4*c + b) maps to bit (b*8 + c) of u32 word u.
+pub fn encodeSign1Row(w_f32: []const f32, w_bits_out: []u8) u16 {
+    const cols = w_f32.len;
+    std.debug.assert(cols % 256 == 0 and w_bits_out.len >= cols / 8);
+    var abs_sum: f64 = 0.0;
+    for (w_f32) |v| abs_sum += @abs(@as(f64, v));
+    const sc_f16: f16 = @floatCast(abs_sum / @as(f64, @floatFromInt(cols)));
+    const chunks = cols / 32;
+    for (0..chunks) |u| {
+        const base = u * 32;
+        var word: u32 = 0;
+        for (0..8) |c| {
+            for (0..4) |b| {
+                if (w_f32[base + c * 4 + b] >= 0.0) {
+                    word |= @as(u32, 1) << @as(u5, @intCast(b * 8 + c));
+                }
+            }
+        }
+        std.mem.writeInt(u32, w_bits_out[u * 4 ..][0..4], word, .little);
+    }
+    return @bitCast(sc_f16);
+}
+
+/// Decode one SIGN1 row (`w_bits` of K/8 bytes + per-row FP16 `scale_f16`) -> float32 `out[0..K]`.
+pub fn decodeSign1Row(w_bits: []const u8, scale_f16: u16, out: []f32) void {
+    const cols = out.len;
+    std.debug.assert(cols % 256 == 0 and w_bits.len >= cols / 8);
+    const sc: f32 = @floatCast(@as(f16, @bitCast(scale_f16)));
+    const chunks = cols / 32;
+    for (0..chunks) |u| {
+        const word = rd32(w_bits, u * 4);
+        const base = u * 32;
+        for (0..8) |c| {
+            const m = (word >> @as(u5, @intCast(c))) & 0x01010101;
+            out[base + c * 4 + 0] = if ((m & 1) != 0) sc else -sc;
+            out[base + c * 4 + 1] = if (((m >> 8) & 1) != 0) sc else -sc;
+            out[base + c * 4 + 2] = if (((m >> 16) & 1) != 0) sc else -sc;
+            out[base + c * 4 + 3] = if (((m >> 24) & 1) != 0) sc else -sc;
+        }
+    }
+}
+
+/// CPU dot product of one P953 (5b), P2731 (ptq), PTQ1, or SIGN1 row against rotated f32 vector `x_rot`.
+/// For SIGN1, `row_bytes` holds `[0..K/8)` bit-interleaved signs followed by 2-byte little-endian FP16 scale.
 pub fn dotRowCpu(gear: Gear, row_bytes: []const u8, x_rot: []const f32) f32 {
     const cols = x_rot.len;
     std.debug.assert(row_bytes.len >= gear.rowBytes(@intCast(cols)));
@@ -592,6 +648,30 @@ pub fn dotRowCpu(gear: Gear, row_bytes: []const u8, x_rot: []const f32) f32 {
                     acc += @as(f64, w[i]) * @as(f64, x_rot[b * 128 + i]);
                 }
             }
+        },
+        .sign1 => {
+            const w_bytes = cols / 8;
+            const sc: f64 = @floatCast(halfToF32(row_bytes[w_bytes], row_bytes[w_bytes + 1]));
+            const chunks = cols / 32;
+            var s_pos: f64 = 0.0;
+            var x_sum: f64 = 0.0;
+            for (0..chunks) |u| {
+                const word = rd32(row_bytes, u * 4);
+                const base = u * 32;
+                for (0..8) |c| {
+                    const m = (word >> @as(u5, @intCast(c))) & 0x01010101;
+                    const x0: f64 = x_rot[base + c * 4 + 0];
+                    const x1: f64 = x_rot[base + c * 4 + 1];
+                    const x2: f64 = x_rot[base + c * 4 + 2];
+                    const x3: f64 = x_rot[base + c * 4 + 3];
+                    x_sum += x0 + x1 + x2 + x3;
+                    if ((m & 1) != 0) s_pos += x0;
+                    if (((m >> 8) & 1) != 0) s_pos += x1;
+                    if (((m >> 16) & 1) != 0) s_pos += x2;
+                    if (((m >> 24) & 1) != 0) s_pos += x3;
+                }
+            }
+            acc = (2.0 * s_pos - x_sum) * sc;
         },
     }
     return @floatCast(acc);
@@ -766,6 +846,63 @@ test "PTQ1 decode, dotRowCpu, and forced-ID-only matrix entry validation" {
     try std.testing.expectError(error.BadIndex, parseMatrixEntry(&h, &signs, &mbuf, 0));
 }
 
+test "SIGN1 bit-interleaved encode/decode, dotRowCpu, and matrix entry validation" {
+    var w: [256]f32 = undefined;
+    var x: [256]f32 = undefined;
+    for (0..256) |i| {
+        const v: f32 = @as(f32, @floatFromInt(@as(i32, @intCast((i * 37 + 11) % 251)) - 125)) * 0.01;
+        w[i] = v;
+        x[i] = @as(f32, @floatFromInt(@as(i32, @intCast((i * 19 + 5) % 199)) - 99)) * 0.02;
+    }
+    var row_s1: [34]u8 = undefined; // 256/8 + 2 = 34
+    const sc_u16 = encodeSign1Row(&w, row_s1[0..32]);
+    std.mem.writeInt(u16, row_s1[32..34], sc_u16, .little);
+    var dec: [256]f32 = undefined;
+    decodeSign1Row(row_s1[0..32], sc_u16, &dec);
+    const sc_f32: f32 = @floatCast(@as(f16, @bitCast(sc_u16)));
+    var ref_dot: f64 = 0.0;
+    for (0..256) |i| {
+        const want: f32 = if (w[i] >= 0.0) sc_f32 else -sc_f32;
+        try std.testing.expectEqual(want, dec[i]);
+        ref_dot += @as(f64, want) * @as(f64, x[i]);
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(ref_dot)), dotRowCpu(.sign1, &row_s1, &x), 1e-5);
+
+    const h: Header = .{
+        .alignment = 4096,
+        .n_signs = 1,
+        .n_matrices = 1,
+        .signs_off = 4096,
+        .index_off = 4096 + 24,
+        .names_off = 4096 + 24 + 80,
+        .names_bytes = 16,
+        .data_off = 8192,
+        .file_bytes = 16384,
+        .source_sha256 = @splat(0),
+    };
+    const signs = [_]SignEntry{.{ .block_size = 256, .seed = 606, .data_off = 4096 + 24 + 80 + 16 }};
+    var mbuf: [matrix_entry_bytes]u8 = @splat(0);
+    std.mem.writeInt(u32, mbuf[0..4], 0, .little);
+    std.mem.writeInt(u32, mbuf[4..8], 13, .little);
+    std.mem.writeInt(u32, mbuf[8..12], 8, .little);
+    std.mem.writeInt(u32, mbuf[12..16], 256, .little);
+    std.mem.writeInt(u32, mbuf[16..20], 256, .little);
+    std.mem.writeInt(u32, mbuf[20..24], 606, .little);
+    std.mem.writeInt(u32, mbuf[24..28], 0, .little);
+    mbuf[28] = @intFromEnum(Gear.sign1);
+    mbuf[29] = no_special_gear;
+    std.mem.writeInt(u64, mbuf[32..40], 8192, .little);
+    std.mem.writeInt(u64, mbuf[40..48], 8 * 34, .little);
+    std.mem.writeInt(u32, mbuf[48..52], 4, .little);
+    std.mem.writeInt(u64, mbuf[56..64], 8192 + 320, .little);
+    const parsed = try parseMatrixEntry(&h, &signs, &mbuf, 0);
+    try std.testing.expectEqual(Gear.sign1, parsed.gear);
+    try std.testing.expectEqual(@as(?Gear, null), parsed.special_gear);
+    // cols=128 must be rejected for SIGN1 (requires cols % 256 == 0)
+    std.mem.writeInt(u32, mbuf[12..16], 128, .little);
+    try std.testing.expectError(error.BadIndex, parseMatrixEntry(&h, &signs, &mbuf, 0));
+}
+
 test "optional cross-check against scripts/ts_body_pack.py --self-test output" {
     const dir_c = std.c.getenv("TS_BODY_SELFTEST_DIR") orelse return error.SkipZigTest;
     const dir = std.mem.span(dir_c);
@@ -864,5 +1001,28 @@ test "optional cross-check against scripts/ts_body_pack.py --self-test output" {
         for (0..128) |i| {
             try std.testing.expectEqual(prs0_ref[b * 128 + i], blk_out[i]);
         }
+    }
+
+    // Cross-check standalone SIGN1 head_proxy_sign1.bin emitted by --self-test
+    const s1_path = try std.fmt.allocPrintSentinel(a, "{s}/head_proxy_sign1.bin", .{dir}, 0);
+    defer a.free(s1_path);
+    var sp = try BodyPack.open(a, s1_path.ptr);
+    defer sp.close();
+    const s1_m = sp.find("lm_head.proxy") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Gear.sign1, s1_m.gear);
+    try std.testing.expectEqual(@as(u32, 256), s1_m.rows);
+    try std.testing.expectEqual(@as(u32, 2048), s1_m.cols);
+    try std.testing.expectEqual(@as(u32, 2048), s1_m.rot_block);
+    try std.testing.expectEqual(@as(u32, 16), s1_m.special_count);
+    var s1_w0: [256]u8 = undefined;
+    var s1_sc0: [2]u8 = undefined;
+    try sp.readRange(s1_m.data_off, &s1_w0);
+    try sp.readRange(s1_m.data_off + @as(u64, s1_m.rows) * 256, &s1_sc0);
+    var s1_out: [2048]f32 = undefined;
+    decodeSign1Row(&s1_w0, std.mem.readInt(u16, &s1_sc0, .little), &s1_out);
+    const sc0: f32 = @floatCast(@as(f16, @bitCast(std.mem.readInt(u16, &s1_sc0, .little))));
+    try std.testing.expect(sc0 > 0.0);
+    for (s1_out) |v| {
+        try std.testing.expect(@abs(v) == sc0);
     }
 }

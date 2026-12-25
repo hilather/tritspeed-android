@@ -1,13 +1,10 @@
 #version 450
-#extension GL_KHR_shader_subgroup_basic : require
 #include "common.glsl"
 
-// Stage 1 of two-stage output head (TF_VK_HEAD_SHORTLIST): 1-plane PTQ1 proxy GEMV (28 B/128w).
-// Reuses the Adreno-840 SWAR ptq1 decode (lane_map + lane_trits_swar from ts_m2_common.glsl / p2731_rows.comp).
-// 2 half-waves x 32 lanes x 4 rows/half-wave = 8 rows/WG, decoding X4 once across 4 rows and up to 2 tokens.
-// Coalesced 28-word (4-block = 112 B) subgroupShuffle loads cut LSU instructions 8x vs scalar per-block loads
-// while preserving 0-ULP bit-identical arithmetic and 100% compatibility with existing head_proxy.bin / body_ts.bin.
-// Also initializes Y[t * y_stride + row] = -3.989e20f (BF16 0xE1AD, strictly finite) in-flight so no clear pass is needed.
+// Stage 1 of legacy PTQ1 two-stage output head (TF_VK_HEAD_SHORTLIST): 1-plane PTQ1 proxy GEMV (28 B/128w).
+// Reuses the Adreno-840 SWAR ptq1 decode (direct L1-broadcast loads, avoiding Adreno's slow indexed
+// subgroupShuffle fiber-shuffle which regressed S26 from 3.74 ms -> 4.34 ms).
+// Also initializes Y[t * y_stride + row] = -3.989e20f (BF16 0xE1AD, strictly finite) in-flight.
 // Dispatch: ((n + 7) / 8, 1, 1) with 64 threads/group. Requires K % 128 == 0, n_tok in {1, 2}.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -75,8 +72,6 @@ void main() {
     uint col0 = (gl_WorkGroupID.x * 2u + hw) * 4u;
     if (col0 >= pc.n) return;
 
-    // Works identically on both 32-lane (NVIDIA) and 64-lane (Adreno 840) subgroups.
-    uint sg_base = gl_SubgroupInvocationID & ~31u;
     LaneMap m = lane_map(lane);
     uint K4 = pc.k >> 2u;
     uint nb = pc.k >> 7u;
@@ -99,53 +94,8 @@ void main() {
     vec4 ra = vec4(0.0);
     vec4 rb = vec4(0.0);
 
-    // Coalesced 4-block (28 uint = 112 B) burst per row across 32 lanes, exchanged via subgroupShuffle.
-    uint blk = 0u;
-    for (; blk + 4u <= nb; blk += 4u) {
-        uint gbo = blk * 7u;
-        uint raw0 = (lane < 28u) ? W[r0 + gbo + lane] : 0u;
-        uint raw1 = (lane < 28u) ? W[r1 + gbo + lane] : 0u;
-        uint raw2 = (lane < 28u) ? W[r2 + gbo + lane] : 0u;
-        uint raw3 = (lane < 28u) ? W[r3 + gbo + lane] : 0u;
-
-        for (uint j = 0u; j < 4u; ++j) {
-            uint xi = ((blk + j) << 5u) + lane;
-            vec4 xa = X4[xa_base + xi];
-            float sa = (xa.x + xa.y) + (xa.z + xa.w);
-            vec4 xb = two ? X4[xb_base + xi] : vec4(0.0);
-            float sb = two ? ((xb.x + xb.y) + (xb.z + xb.w)) : 0.0;
-            uint sw = sg_base + j * 7u + 6u;
-            uint dw = sg_base + j * 7u + m.word;
-
-            {
-                float d = unpackHalf2x16(subgroupShuffle(raw0, sw) >> 16u).x;
-                vec4 t = lane_trits_swar(subgroupShuffle(raw0, dw), m);
-                ra.x = fma(dot(t, xa) - sa, d, ra.x);
-                if (two) rb.x = fma(dot(t, xb) - sb, d, rb.x);
-            }
-            {
-                float d = unpackHalf2x16(subgroupShuffle(raw1, sw) >> 16u).x;
-                vec4 t = lane_trits_swar(subgroupShuffle(raw1, dw), m);
-                ra.y = fma(dot(t, xa) - sa, d, ra.y);
-                if (two) rb.y = fma(dot(t, xb) - sb, d, rb.y);
-            }
-            {
-                float d = unpackHalf2x16(subgroupShuffle(raw2, sw) >> 16u).x;
-                vec4 t = lane_trits_swar(subgroupShuffle(raw2, dw), m);
-                ra.z = fma(dot(t, xa) - sa, d, ra.z);
-                if (two) rb.z = fma(dot(t, xb) - sb, d, rb.z);
-            }
-            {
-                float d = unpackHalf2x16(subgroupShuffle(raw3, sw) >> 16u).x;
-                vec4 t = lane_trits_swar(subgroupShuffle(raw3, dw), m);
-                ra.w = fma(dot(t, xa) - sa, d, ra.w);
-                if (two) rb.w = fma(dot(t, xb) - sb, d, rb.w);
-            }
-        }
-    }
-
-    // Tail for K % 512 != 0 (unit tests with K=128/256/384).
-    for (; blk < nb; ++blk) {
+    // Direct L1-broadcast loads (avoids Adreno 840's slow dynamic-index subgroupShuffle fiber-shuffle).
+    for (uint blk = 0u; blk < nb; ++blk) {
         uint xi = (blk << 5u) + lane;
         vec4 xa = X4[xa_base + xi];
         float sa = (xa.x + xa.y) + (xa.z + xa.w);

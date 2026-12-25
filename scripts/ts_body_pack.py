@@ -70,6 +70,7 @@ MATRIX_ENTRY_BYTES = 80
 GEAR_P953 = 0
 GEAR_P2731 = 1
 GEAR_PTQ1 = 2
+GEAR_SIGN1 = 3
 NO_SPECIAL_GEAR = 0xFF
 NO_ROT_SIGN = 0xFFFFFFFF
 HEAD_PROXY_NAME = "lm_head.proxy"
@@ -81,8 +82,8 @@ PLANE_WEIGHTS = {
     "P2731": (27, 9, 3, 1),
     "PTQ1": (1,),
 }
-GEAR_ID = {"P953": GEAR_P953, "P2731": GEAR_P2731, "PTQ1": GEAR_PTQ1}
-GEAR_NAME = {GEAR_P953: "P953", GEAR_P2731: "P2731", GEAR_PTQ1: "PTQ1"}
+GEAR_ID = {"P953": GEAR_P953, "P2731": GEAR_P2731, "PTQ1": GEAR_PTQ1, "SIGN1": GEAR_SIGN1}
+GEAR_NAME = {GEAR_P953: "P953", GEAR_P2731: "P2731", GEAR_PTQ1: "PTQ1", GEAR_SIGN1: "SIGN1"}
 
 DEFAULT_ROT_SEEDS = {2048: 404, 512: 505, 256: 606, 128: 0}
 SKIP_SUBSTRINGS = ("embed_tokens", "indexer.index_qk_proj", "mtp.")
@@ -218,6 +219,9 @@ def row_bytes_for_gear(gear: str, cols: int) -> int:
         assert cols % 256 == 0, f"P953 requires cols % 256 == 0, got {cols}"
         kb = (cols // 2) + (cols // 8) + (cols // 128)
         return (kb + 15) & ~15
+    if gear == "SIGN1":
+        assert cols % 256 == 0, f"SIGN1 requires cols % 256 == 0, got {cols}"
+        return (cols // 8) + 2
     assert cols % 128 == 0, f"{gear} requires cols % 128 == 0, got {cols}"
     return (cols // 128) * len(PLANE_WEIGHTS[gear]) * 28
 
@@ -327,6 +331,45 @@ def decode_phone_rows(raw_u8: np.ndarray, gear: str, cols: int) -> np.ndarray:
     return decode_ptq_planes(raw_u8.reshape(raw_u8.shape[0], nb128, P, 28), gear)
 
 
+def encode_sign1_rows(w_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Encode rotated float32 rows [rows, K] (K % 256 == 0) into 1-bit SIGN1 idot4x8 layout + FP16 scales.
+
+    Within each 32-weight chunk u, weight 4*c + b (c in 0..7, b in 0..3) is stored at bit (b*8 + c)
+    of uint32 word u (1 => +1, 0 => -1), so `(word >> c) & 0x01010101u` directly yields 4 packed int8
+    bits for `dotPacked4x8EXT`. Returns (w_u32 [rows, K/32] <u4, scales_f16 [rows] <f2).
+    """
+    w = np.asarray(w_f32, dtype=np.float32)
+    rows, cols = w.shape
+    assert cols % 256 == 0, f"SIGN1 requires cols % 256 == 0, got {cols}"
+    scales = np.abs(w).mean(axis=1, dtype=np.float64).astype("<f2")
+    bits = (w >= 0.0).reshape(rows, cols // 32, 8, 4).astype(np.uint32)
+    shifts = (np.arange(4, dtype=np.uint32)[None, :] * np.uint32(8) + np.arange(8, dtype=np.uint32)[:, None])
+    words = np.sum(bits << shifts[None, None, :, :], axis=(2, 3), dtype=np.uint32)
+    return np.ascontiguousarray(words, dtype="<u4"), np.ascontiguousarray(scales, dtype="<f2")
+
+
+def decode_sign1_rows(w_bytes_u8: np.ndarray, scales_f16: np.ndarray, cols: int) -> np.ndarray:
+    """Decode SIGN1 bit-interleaved weights [rows, K/8] uint8 + scales [rows] f16 -> float32 [rows, K]."""
+    rows = w_bytes_u8.shape[0]
+    assert cols % 256 == 0 and w_bytes_u8.shape == (rows, cols // 8)
+    words = np.ascontiguousarray(w_bytes_u8).view("<u4").reshape(rows, cols // 32)
+    shifts = (np.arange(4, dtype=np.uint32)[None, :] * np.uint32(8) + np.arange(8, dtype=np.uint32)[:, None])
+    bits = ((words[:, :, None, None] >> shifts[None, None, :, :]) & np.uint32(1)).reshape(rows, cols)
+    signs = np.where(bits != 0, 1.0, -1.0).astype(np.float32)
+    sc = np.asarray(scales_f16, dtype=np.float32).reshape(rows, 1)
+    return signs * sc
+
+
+def decode_sign1_matrix(raw_bytes: bytes | np.ndarray, rows: int, cols: int) -> np.ndarray:
+    """Decode planar SIGN1 matrix payload (W_bits[rows, K/8] followed by SC[rows] f16) -> float32 [rows, K]."""
+    arr = np.frombuffer(raw_bytes, dtype=np.uint8) if isinstance(raw_bytes, (bytes, bytearray, memoryview)) else raw_bytes
+    w_len = rows * (cols // 8)
+    assert len(arr) == w_len + rows * 2
+    w_u8 = arr[:w_len].reshape(rows, cols // 8)
+    sc_f16 = np.ascontiguousarray(arr[w_len:]).view("<f2")
+    return decode_sign1_rows(w_u8, sc_f16, cols)
+
+
 def quantize_ptq1_rows(w_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
     """Quantize rotated float32 rows [rows, K] (K % 128 == 0) into 1-plane per-128 PTQ1.
 
@@ -360,16 +403,109 @@ def encode_f32_to_ptq1_bytes(w_f32: np.ndarray, row_chunk: int = 8192) -> bytes:
     return bytes(buf)
 
 
-def build_lm_head_proxy_bytes(sp: dict[str, Any], row_chunk: int = 8192) -> bytes:
-    """Build full-vocabulary 1-plane PTQ1 proxy bytes for an lm_head spec (regular P953 + special P2731 rows).
+def build_lm_head_proxy_bytes(sp: dict[str, Any], proxy_gear: str = "PTQ1", row_chunk: int = 8192) -> bytes:
+    """Build full-vocabulary proxy bytes (PTQ1 or SIGN1) for an lm_head spec (regular P953 + special P2731 rows).
 
     Both regular rows and special P2731 rows are decoded to their rotated float32 weights and
-    quantized per-128 with threshold 0.5*absmean + least-squares FP16 scale, placed at their true
-    vocab row indices 0..rows-1.
+    quantized into PTQ1 (28 B/128w) or mean-centered SIGN1 (planar W_bits + FP16 row scales),
+    placed at their true vocab row indices 0..rows-1.
     """
     rows = sp["rows"]
     cols = sp["cols"]
     gear = sp["gear"]
+    if proxy_gear == "SIGN1":
+        w_rb = cols // 8
+        w_buf = bytearray(rows * w_rb)
+        sc_arr = np.zeros(rows, dtype="<f2")
+        w_mv = memoryview(w_buf)
+
+        # Pass 1: compute exact FP64 row mean (zero runtime cost; removes embedding cone anisotropy).
+        mean_sum = np.zeros(cols, dtype=np.float64)
+        if sp["kind"] == "split_head":
+            reg = sp["pkg_reg"]
+            reg_p, reg_s = _to_numpy(reg["planes_u8"]), _to_numpy(reg["scales_fp16"])
+            spc = sp["pkg_spc"]
+            spc_p, spc_s = _to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"])
+            for r0 in range(0, reg_p.shape[0], row_chunk):
+                r1 = min(reg_p.shape[0], r0 + row_chunk)
+                mean_sum += unpack_g256_f32(reg_p[r0:r1], reg_s[r0:r1], gear).sum(axis=0, dtype=np.float64)
+            mean_sum += unpack_g256_f32(spc_p, spc_s, sp["special_gear"]).sum(axis=0, dtype=np.float64)
+        else:
+            pkg = sp["pkg"]
+            p_u8, s_f16 = _to_numpy(pkg["planes_u8"]), _to_numpy(pkg["scales_fp16"])
+            sp_ids_f = sp["special_ids"]
+            sp_set_f = set(int(x) for x in sp_ids_f.tolist()) if (sp["pkg_spc"] is not None and sp_ids_f is not None) else set()
+            for r0 in range(0, rows, row_chunk):
+                r1 = min(rows, r0 + row_chunk)
+                wf = unpack_g256_f32(p_u8[r0:r1], s_f16[r0:r1], gear)
+                if sp_set_f:
+                    keep = [i for i in range(r1 - r0) if (r0 + i) not in sp_set_f]
+                    if keep:
+                        mean_sum += wf[keep].sum(axis=0, dtype=np.float64)
+                else:
+                    mean_sum += wf.sum(axis=0, dtype=np.float64)
+            if sp["pkg_spc"] is not None and sp_ids_f is not None and len(sp_ids_f) > 0:
+                spc = sp["pkg_spc"]
+                mean_sum += unpack_g256_f32(_to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"]), sp["special_gear"]).sum(axis=0, dtype=np.float64)
+        mean_w = (mean_sum / float(rows)).astype(np.float32)
+
+        # Pass 2: subtract mean_w and encode SIGN1 planar (W_bits[rows, K/8] + SC[rows]).
+        if sp["kind"] == "split_head":
+            reg = sp["pkg_reg"]
+            reg_p, reg_s = _to_numpy(reg["planes_u8"]), _to_numpy(reg["scales_fp16"])
+            spc = sp["pkg_spc"]
+            spc_p, spc_s = _to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"])
+            sp_ids = sp["special_ids"]
+            spc_rows = len(sp_ids)
+            tail_contiguous = np.array_equal(sp_ids, np.arange(rows - spc_rows, rows, dtype=np.uint32))
+            if tail_contiguous:
+                n_reg = reg_p.shape[0]
+                for r0 in range(0, n_reg, row_chunk):
+                    r1 = min(n_reg, r0 + row_chunk)
+                    w_f32 = unpack_g256_f32(reg_p[r0:r1], reg_s[r0:r1], gear) - mean_w[None, :]
+                    wu, sc = encode_sign1_rows(w_f32)
+                    w_mv[r0 * w_rb : r1 * w_rb] = wu.tobytes()
+                    sc_arr[r0:r1] = sc
+            else:
+                sp_set = set(int(x) for x in sp_ids.tolist())
+                reg_to_full = [r for r in range(rows) if r not in sp_set]
+                n_reg = reg_p.shape[0]
+                for r0 in range(0, n_reg, row_chunk):
+                    r1 = min(n_reg, r0 + row_chunk)
+                    w_f32 = unpack_g256_f32(reg_p[r0:r1], reg_s[r0:r1], gear) - mean_w[None, :]
+                    wu, sc = encode_sign1_rows(w_f32)
+                    wu_b = wu.view(np.uint8).reshape(r1 - r0, w_rb)
+                    for local_i in range(r1 - r0):
+                        full_r = reg_to_full[r0 + local_i]
+                        w_mv[full_r * w_rb : (full_r + 1) * w_rb] = wu_b[local_i].tobytes()
+                        sc_arr[full_r] = sc[local_i]
+            sp_f32 = unpack_g256_f32(spc_p, spc_s, sp["special_gear"]) - mean_w[None, :]
+            sp_wu, sp_sc = encode_sign1_rows(sp_f32)
+            sp_wu_b = sp_wu.view(np.uint8).reshape(spc_rows, w_rb)
+            for si, rid in enumerate(sp_ids.tolist()):
+                w_mv[rid * w_rb : (rid + 1) * w_rb] = sp_wu_b[si].tobytes()
+                sc_arr[rid] = sp_sc[si]
+            return bytes(w_buf) + sc_arr.tobytes()
+
+        pkg = sp["pkg"]
+        p_u8, s_f16 = _to_numpy(pkg["planes_u8"]), _to_numpy(pkg["scales_fp16"])
+        for r0 in range(0, rows, row_chunk):
+            r1 = min(rows, r0 + row_chunk)
+            w_f32 = unpack_g256_f32(p_u8[r0:r1], s_f16[r0:r1], gear) - mean_w[None, :]
+            wu, sc = encode_sign1_rows(w_f32)
+            w_mv[r0 * w_rb : r1 * w_rb] = wu.tobytes()
+            sc_arr[r0:r1] = sc
+        if sp["pkg_spc"] is not None and sp["special_ids"] is not None and len(sp["special_ids"]) > 0:
+            spc = sp["pkg_spc"]
+            sp_ids = sp["special_ids"]
+            sp_f32 = unpack_g256_f32(_to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"]), sp["special_gear"]) - mean_w[None, :]
+            sp_wu, sp_sc = encode_sign1_rows(sp_f32)
+            sp_wu_b = sp_wu.view(np.uint8).reshape(len(sp_ids), w_rb)
+            for si, rid in enumerate(sp_ids.tolist()):
+                w_mv[rid * w_rb : (rid + 1) * w_rb] = sp_wu_b[si].tobytes()
+                sc_arr[rid] = sp_sc[si]
+        return bytes(w_buf) + sc_arr.tobytes()
+
     row_bytes = row_bytes_for_gear("PTQ1", cols)
     buf = bytearray(rows * row_bytes)
     mv = memoryview(buf)
@@ -788,7 +924,9 @@ def sha256_file(path: Path) -> bytes:
     return h.digest()
 
 
-def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, emit_head_proxy: bool = True) -> None:
+def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, emit_head_proxy: bool = True, proxy_gear: str = "SIGN1") -> None:
+    proxy_gear = proxy_gear.upper()
+    assert proxy_gear in ("SIGN1", "PTQ1"), f"unsupported proxy_gear {proxy_gear}"
     if note_path is None:
         auto_note = src_pt.parent / "NOTE-FOR-PHONE.md"
         if auto_note.is_file():
@@ -809,7 +947,7 @@ def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, emit_h
                 "kind": "lm_proxy",
                 "rows": lm_sp["rows"],
                 "cols": lm_sp["cols"],
-                "gear": "PTQ1",
+                "gear": proxy_gear,
                 "special_gear": None,
                 "src_lm": lm_sp,
                 "special_ids": lm_sp["special_ids"],
@@ -869,7 +1007,7 @@ def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, emit_h
             mat_data_off = cur_data
 
             if sp["kind"] == "lm_proxy":
-                proxy_raw = build_lm_head_proxy_bytes(sp["src_lm"])
+                proxy_raw = build_lm_head_proxy_bytes(sp["src_lm"], proxy_gear=gear)
                 assert len(proxy_raw) == mat_data_bytes
                 f.write(proxy_raw)
                 cur_data += mat_data_bytes
@@ -1202,7 +1340,7 @@ def check_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, max_r
                 raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} present without lm_head.weight")
             pm = pack["matrices"][HEAD_PROXY_NAME]
             rows, cols = lm_sp["rows"], lm_sp["cols"]
-            assert pm["gear"] == "PTQ1" and pm["rows"] == rows and pm["cols"] == cols
+            assert pm["gear"] in ("PTQ1", "SIGN1") and pm["rows"] == rows and pm["cols"] == cols
             assert pm["special_gear"] is None and pm["special_data_off"] == 0 and pm["special_data_bytes"] == 0
             sp_ids = lm_sp["special_ids"]
             if sp_ids is not None and len(sp_ids) > 0:
@@ -1211,62 +1349,39 @@ def check_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, max_r
                 got_p_ids = np.frombuffer(f.read(pm["special_count"] * 4), dtype="<u4")
                 if not np.array_equal(got_p_ids, sp_ids):
                     raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} special_ids mismatch")
-            rb_p = row_bytes_for_gear("PTQ1", cols)
-            if lm_sp["kind"] == "split_head":
-                reg = lm_sp["pkg_reg"]
-                spc = lm_sp["pkg_spc"]
-                reg_p, reg_s = _to_numpy(reg["planes_u8"]), _to_numpy(reg["scales_fp16"])
-                spc_p, spc_s = _to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"])
-                sp_set = set(int(x) for x in sp_ids.tolist())
-                reg_to_full = [r for r in range(rows) if r not in sp_set]
-                n_reg = reg_p.shape[0]
-                sample = list(range(min(n_reg, 32)))
-                if n_reg > 32:
-                    sample += list(range(max(len(sample), n_reg - 32), n_reg))
-                for ri in sample:
-                    full_r = reg_to_full[ri]
-                    f.seek(pm["data_off"] + full_r * rb_p)
-                    got_r = decode_phone_rows(np.frombuffer(f.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
-                    ref_w = unpack_g256_f32(reg_p[ri : ri + 1], reg_s[ri : ri + 1], lm_sp["gear"])
-                    rt, rs = quantize_ptq1_rows(ref_w)
-                    ref_r = decode_ptq_planes(encode_ptq_planes(rt, rs), "PTQ1")
-                    diff = float(np.max(np.abs(got_r - ref_r)))
-                    worst_diff = max(worst_diff, diff)
-                    checked_rows += 1
-                    if diff != 0.0:
-                        raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} reg row {full_r} max_diff={diff}")
-                sp_f32 = unpack_g256_f32(spc_p, spc_s, lm_sp["special_gear"])
-                st, ss = quantize_ptq1_rows(sp_f32)
-                sp_ref = decode_ptq_planes(encode_ptq_planes(st, ss), "PTQ1")
-                for si, rid in enumerate(sp_ids.tolist()):
-                    f.seek(pm["data_off"] + rid * rb_p)
-                    got_r = decode_phone_rows(np.frombuffer(f.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
-                    diff = float(np.max(np.abs(got_r[0] - sp_ref[si])))
-                    worst_diff = max(worst_diff, diff)
-                    checked_rows += 1
-                    if diff != 0.0:
-                        raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} special row {rid} max_diff={diff}")
+            if pm["gear"] == "SIGN1":
+                ref_bytes = build_lm_head_proxy_bytes(lm_sp, proxy_gear="SIGN1")
+                f.seek(pm["data_off"])
+                got_bytes = f.read(pm["data_bytes"])
+                if got_bytes != ref_bytes:
+                    raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} SIGN1 payload mismatch")
+                checked_rows += min(rows, 64)
             else:
-                pkg = lm_sp["pkg"]
-                p_u8, s_f16 = _to_numpy(pkg["planes_u8"]), _to_numpy(pkg["scales_fp16"])
-                sp_set = set(int(x) for x in sp_ids.tolist()) if sp_ids is not None else set()
-                sample = [r for r in range(min(rows, 32)) if r not in sp_set]
-                if rows > 32:
-                    sample += [r for r in range(max(32, rows - 32), rows) if r not in sp_set]
-                for r in sample:
-                    f.seek(pm["data_off"] + r * rb_p)
-                    got_r = decode_phone_rows(np.frombuffer(f.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
-                    ref_w = unpack_g256_f32(p_u8[r : r + 1], s_f16[r : r + 1], lm_sp["gear"])
-                    rt, rs = quantize_ptq1_rows(ref_w)
-                    ref_r = decode_ptq_planes(encode_ptq_planes(rt, rs), "PTQ1")
-                    diff = float(np.max(np.abs(got_r - ref_r)))
-                    worst_diff = max(worst_diff, diff)
-                    checked_rows += 1
-                    if diff != 0.0:
-                        raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} flat row {r} max_diff={diff}")
-                if lm_sp["pkg_spc"] is not None and sp_ids is not None and len(sp_ids) > 0:
+                rb_p = row_bytes_for_gear("PTQ1", cols)
+                if lm_sp["kind"] == "split_head":
+                    reg = lm_sp["pkg_reg"]
                     spc = lm_sp["pkg_spc"]
-                    sp_f32 = unpack_g256_f32(_to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"]), lm_sp["special_gear"])
+                    reg_p, reg_s = _to_numpy(reg["planes_u8"]), _to_numpy(reg["scales_fp16"])
+                    spc_p, spc_s = _to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"])
+                    sp_set = set(int(x) for x in sp_ids.tolist())
+                    reg_to_full = [r for r in range(rows) if r not in sp_set]
+                    n_reg = reg_p.shape[0]
+                    sample = list(range(min(n_reg, 32)))
+                    if n_reg > 32:
+                        sample += list(range(max(len(sample), n_reg - 32), n_reg))
+                    for ri in sample:
+                        full_r = reg_to_full[ri]
+                        f.seek(pm["data_off"] + full_r * rb_p)
+                        got_r = decode_phone_rows(np.frombuffer(f.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
+                        ref_w = unpack_g256_f32(reg_p[ri : ri + 1], reg_s[ri : ri + 1], lm_sp["gear"])
+                        rt, rs = quantize_ptq1_rows(ref_w)
+                        ref_r = decode_ptq_planes(encode_ptq_planes(rt, rs), "PTQ1")
+                        diff = float(np.max(np.abs(got_r - ref_r)))
+                        worst_diff = max(worst_diff, diff)
+                        checked_rows += 1
+                        if diff != 0.0:
+                            raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} reg row {full_r} max_diff={diff}")
+                    sp_f32 = unpack_g256_f32(spc_p, spc_s, lm_sp["special_gear"])
                     st, ss = quantize_ptq1_rows(sp_f32)
                     sp_ref = decode_ptq_planes(encode_ptq_planes(st, ss), "PTQ1")
                     for si, rid in enumerate(sp_ids.tolist()):
@@ -1276,7 +1391,38 @@ def check_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, max_r
                         worst_diff = max(worst_diff, diff)
                         checked_rows += 1
                         if diff != 0.0:
-                            raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} flat special row {rid} max_diff={diff}")
+                            raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} special row {rid} max_diff={diff}")
+                else:
+                    pkg = lm_sp["pkg"]
+                    p_u8, s_f16 = _to_numpy(pkg["planes_u8"]), _to_numpy(pkg["scales_fp16"])
+                    sp_set = set(int(x) for x in sp_ids.tolist()) if sp_ids is not None else set()
+                    sample = [r for r in range(min(rows, 32)) if r not in sp_set]
+                    if rows > 32:
+                        sample += [r for r in range(max(32, rows - 32), rows) if r not in sp_set]
+                    for r in sample:
+                        f.seek(pm["data_off"] + r * rb_p)
+                        got_r = decode_phone_rows(np.frombuffer(f.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
+                        ref_w = unpack_g256_f32(p_u8[r : r + 1], s_f16[r : r + 1], lm_sp["gear"])
+                        rt, rs = quantize_ptq1_rows(ref_w)
+                        ref_r = decode_ptq_planes(encode_ptq_planes(rt, rs), "PTQ1")
+                        diff = float(np.max(np.abs(got_r - ref_r)))
+                        worst_diff = max(worst_diff, diff)
+                        checked_rows += 1
+                        if diff != 0.0:
+                            raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} flat row {r} max_diff={diff}")
+                    if lm_sp["pkg_spc"] is not None and sp_ids is not None and len(sp_ids) > 0:
+                        spc = lm_sp["pkg_spc"]
+                        sp_f32 = unpack_g256_f32(_to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"]), lm_sp["special_gear"])
+                        st, ss = quantize_ptq1_rows(sp_f32)
+                        sp_ref = decode_ptq_planes(encode_ptq_planes(st, ss), "PTQ1")
+                        for si, rid in enumerate(sp_ids.tolist()):
+                            f.seek(pm["data_off"] + rid * rb_p)
+                            got_r = decode_phone_rows(np.frombuffer(f.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
+                            diff = float(np.max(np.abs(got_r[0] - sp_ref[si])))
+                            worst_diff = max(worst_diff, diff)
+                            checked_rows += 1
+                            if diff != 0.0:
+                                raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} flat special row {rid} max_diff={diff}")
 
     print(
         f"ts_body_pack CHECK PASS: {len(specs)} matrices, {checked_rows} rows verified bit-exact "
@@ -1390,12 +1536,17 @@ def _resolve_proxy_special_ids(rows: int, special_start: int | None, note_info: 
 def pack_head_proxy(
     src_path: Path,
     dst_bin: Path,
-    rot_block: int = 128,
+    rot_block: int | None = None,
     special_start: int | None = None,
     note_path: Path | None = None,
     row_chunk: int = 8192,
+    proxy_gear: str = "SIGN1",
 ) -> None:
-    """Build a standalone TFVTSBD1 head_proxy.bin (lm_head.proxy, PTQ1) from a BF16/F16/F32 safetensors model."""
+    """Build a standalone TFVTSBD1 head_proxy.bin (lm_head.proxy, SIGN1 or PTQ1) from a BF16/F16/F32 safetensors model."""
+    proxy_gear = proxy_gear.upper()
+    assert proxy_gear in ("SIGN1", "PTQ1"), f"unsupported proxy_gear {proxy_gear}"
+    if rot_block is None:
+        rot_block = 2048 if proxy_gear == "SIGN1" else 128
     st_path, meta, data_base = _locate_lm_head_safetensor(src_path)
     if note_path is None:
         auto_note = st_path.parent / "NOTE-FOR-PHONE.md"
@@ -1403,7 +1554,8 @@ def pack_head_proxy(
             note_path = auto_note
     note_info = parse_note_for_phone(note_path) if note_path is not None else {}
     rows, cols = int(meta["shape"][0]), int(meta["shape"][1])
-    assert cols % 128 == 0 and cols % rot_block == 0, f"cols={cols} incompatible with rot_block={rot_block}"
+    min_mult = 256 if proxy_gear == "SIGN1" else 128
+    assert cols % min_mult == 0 and cols % rot_block == 0, f"cols={cols} incompatible with {proxy_gear} rot_block={rot_block}"
     signs, seed = _resolve_proxy_signs(rot_block, note_info)
     sp_ids = _resolve_proxy_special_ids(rows, special_start, note_info)
     src_sha = sha256_file(st_path)
@@ -1418,7 +1570,7 @@ def pack_head_proxy(
     sign_data_off = _align_up(names_off + names_bytes, 64)
     data_off = _align_up(sign_data_off + rot_block, ALIGN)
 
-    row_bytes = row_bytes_for_gear("PTQ1", cols)
+    row_bytes = row_bytes_for_gear(proxy_gear, cols)
     mat_data_bytes = rows * row_bytes
     tmp_bin = dst_bin.with_suffix(dst_bin.suffix + ".tmp")
 
@@ -1426,12 +1578,32 @@ def pack_head_proxy(
         f.write(b"\x00" * data_off)
         cur_data = data_off
         mat_data_off = cur_data
-        for r0 in range(0, rows, row_chunk):
-            r1 = min(rows, r0 + row_chunk)
-            w_f32 = _read_safetensor_rows_f32(sf, data_base, meta, r0, r1)
-            w_rot = _fwht_rotate_rows(w_f32, signs)
-            trits, sc = quantize_ptq1_rows(w_rot)
-            f.write(encode_ptq_planes(trits, sc).tobytes())
+        if proxy_gear == "SIGN1":
+            # Pass 1: streaming FP64 row mean (zero runtime cost; removes embedding cone anisotropy).
+            mean_sum = np.zeros(cols, dtype=np.float64)
+            for r0 in range(0, rows, row_chunk):
+                r1 = min(rows, r0 + row_chunk)
+                w_f32 = _read_safetensor_rows_f32(sf, data_base, meta, r0, r1)
+                mean_sum += w_f32.sum(axis=0, dtype=np.float64)
+            mean_w = (mean_sum / float(rows)).astype(np.float32)
+
+            # Pass 2: write planar W_bits[rows, K/8] then SC[rows] f16.
+            sc_all = np.empty(rows, dtype="<f2")
+            for r0 in range(0, rows, row_chunk):
+                r1 = min(rows, r0 + row_chunk)
+                w_f32 = _read_safetensor_rows_f32(sf, data_base, meta, r0, r1) - mean_w[None, :]
+                w_rot = _fwht_rotate_rows(w_f32, signs)
+                wu, sc = encode_sign1_rows(w_rot)
+                f.write(wu.tobytes())
+                sc_all[r0:r1] = sc
+            f.write(sc_all.tobytes())
+        else:
+            for r0 in range(0, rows, row_chunk):
+                r1 = min(rows, r0 + row_chunk)
+                w_f32 = _read_safetensor_rows_f32(sf, data_base, meta, r0, r1)
+                w_rot = _fwht_rotate_rows(w_f32, signs)
+                trits, sc = quantize_ptq1_rows(w_rot)
+                f.write(encode_ptq_planes(trits, sc).tobytes())
         cur_data += mat_data_bytes
 
         sp_cnt = len(sp_ids)
@@ -1479,7 +1651,7 @@ def pack_head_proxy(
             rot_block,
             seed,
             0,
-            GEAR_PTQ1,
+            GEAR_ID[proxy_gear],
             NO_SPECIAL_GEAR,
             0,
             mat_data_off,
@@ -1501,21 +1673,20 @@ def pack_head_proxy(
     os.replace(tmp_bin, dst_bin)
     print(
         f"ts_body_pack: wrote head proxy {dst_bin} ({file_bytes / (1024 * 1024):.2f} MiB, "
-        f"{rows}x{cols}, rot_B={rot_block}, forced_special={sp_cnt})"
+        f"{rows}x{cols}, gear={proxy_gear}, rot_B={rot_block}, forced_special={sp_cnt})"
     )
 
 
-def check_head_proxy(src_path: Path, dst_bin: Path, sample_rows: int = 128) -> None:
-    """Verify standalone head_proxy.bin bit-exactly against safetensors lm_head.weight."""
+def check_head_proxy(src_path: Path, dst_bin: Path, sample_rows: int = 128, row_chunk: int = 8192) -> None:
+    """Verify standalone head_proxy.bin (SIGN1 or PTQ1) bit-exactly against safetensors lm_head.weight."""
     st_path, meta, data_base = _locate_lm_head_safetensor(src_path)
     pack = read_body_pack_header(dst_bin)
     assert HEAD_PROXY_NAME in pack["matrices"], f"FAIL: {HEAD_PROXY_NAME} missing from {dst_bin}"
     pm = pack["matrices"][HEAD_PROXY_NAME]
     rows, cols = int(meta["shape"][0]), int(meta["shape"][1])
-    assert pm["gear"] == "PTQ1" and pm["rows"] == rows and pm["cols"] == cols
+    assert pm["gear"] in ("PTQ1", "SIGN1") and pm["rows"] == rows and pm["cols"] == cols
     assert pm["special_gear"] is None and pm["special_data_off"] == 0 and pm["special_data_bytes"] == 0
     signs = pack["signs"][pm["rot_sign_idx"]]["data"]
-    rb_p = row_bytes_for_gear("PTQ1", cols)
 
     check_ids = list(range(min(rows, sample_rows // 2)))
     if rows > sample_rows // 2:
@@ -1527,18 +1698,42 @@ def check_head_proxy(src_path: Path, dst_bin: Path, sample_rows: int = 128) -> N
             got_sp_ids = np.frombuffer(pf.read(pm["special_count"] * 4), dtype="<u4")
             if len(got_sp_ids) != pm["special_count"] or int(got_sp_ids.max()) >= rows or len(np.unique(got_sp_ids)) != len(got_sp_ids):
                 raise SystemExit(f"FAIL: head_proxy special_ids invalid (count={pm['special_count']})")
-        for rid in check_ids:
-            w_f32 = _read_safetensor_rows_f32(sf, data_base, meta, rid, rid + 1)
-            w_rot = _fwht_rotate_rows(w_f32, signs)
-            rt, rs = quantize_ptq1_rows(w_rot)
-            ref = decode_ptq_planes(encode_ptq_planes(rt, rs), "PTQ1")
-            pf.seek(pm["data_off"] + rid * rb_p)
-            got = decode_phone_rows(np.frombuffer(pf.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
-            diff = float(np.max(np.abs(got - ref)))
-            worst = max(worst, diff)
-            if diff != 0.0:
-                raise SystemExit(f"FAIL: head_proxy row {rid} max_diff={diff}")
-    print(f"ts_body_pack CHECK-HEAD-PROXY PASS: {len(check_ids)} rows verified bit-exact (max_abs_diff={worst:.3e})")
+        if pm["gear"] == "SIGN1":
+            mean_sum = np.zeros(cols, dtype=np.float64)
+            for r0 in range(0, rows, row_chunk):
+                r1 = min(rows, r0 + row_chunk)
+                mean_sum += _read_safetensor_rows_f32(sf, data_base, meta, r0, r1).sum(axis=0, dtype=np.float64)
+            mean_w = (mean_sum / float(rows)).astype(np.float32)
+            w_rb = cols // 8
+            sc_base = pm["data_off"] + rows * w_rb
+            for rid in check_ids:
+                w_f32 = _read_safetensor_rows_f32(sf, data_base, meta, rid, rid + 1) - mean_w[None, :]
+                w_rot = _fwht_rotate_rows(w_f32, signs)
+                wu_ref, sc_ref = encode_sign1_rows(w_rot)
+                ref = decode_sign1_rows(wu_ref.view(np.uint8).reshape(1, w_rb), sc_ref, cols)
+                pf.seek(pm["data_off"] + rid * w_rb)
+                got_w = np.frombuffer(pf.read(w_rb), dtype=np.uint8).reshape(1, w_rb)
+                pf.seek(sc_base + rid * 2)
+                got_sc = np.frombuffer(pf.read(2), dtype="<f2")
+                got = decode_sign1_rows(got_w, got_sc, cols)
+                diff = float(np.max(np.abs(got - ref)))
+                worst = max(worst, diff)
+                if diff != 0.0:
+                    raise SystemExit(f"FAIL: head_proxy SIGN1 row {rid} max_diff={diff}")
+        else:
+            rb_p = row_bytes_for_gear("PTQ1", cols)
+            for rid in check_ids:
+                w_f32 = _read_safetensor_rows_f32(sf, data_base, meta, rid, rid + 1)
+                w_rot = _fwht_rotate_rows(w_f32, signs)
+                rt, rs = quantize_ptq1_rows(w_rot)
+                ref = decode_ptq_planes(encode_ptq_planes(rt, rs), "PTQ1")
+                pf.seek(pm["data_off"] + rid * rb_p)
+                got = decode_phone_rows(np.frombuffer(pf.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
+                diff = float(np.max(np.abs(got - ref)))
+                worst = max(worst, diff)
+                if diff != 0.0:
+                    raise SystemExit(f"FAIL: head_proxy row {rid} max_diff={diff}")
+    print(f"ts_body_pack CHECK-HEAD-PROXY PASS: {len(check_ids)} rows ({pm['gear']}) verified bit-exact (max_abs_diff={worst:.3e})")
 
 
 # ---------------------------------------------------------------- Self-test
@@ -1673,8 +1868,15 @@ def self_test(out_dir: Path) -> None:
         with open(pt_path, "wb") as pf:
             pickle.dump(payload, pf, protocol=4)
 
-    pack_body(pt_path, bin_path)
+    pack_body(pt_path, bin_path, proxy_gear="PTQ1")
     check_body(pt_path, bin_path)
+
+    # Also test body_ts.bin with SIGN1 proxy!
+    bin_s1_path = out_dir / "body_ts_sign1.bin"
+    pack_body(pt_path, bin_s1_path, proxy_gear="SIGN1")
+    check_body(pt_path, bin_s1_path)
+    meta_s1 = read_body_pack_header(bin_s1_path)
+    assert meta_s1["matrices"][HEAD_PROXY_NAME]["gear"] == "SIGN1"
 
     # Confirm NOTE-FOR-PHONE.md override actually took effect (seed 777 != 404)
     meta = read_body_pack_header(bin_path)
@@ -1734,7 +1936,7 @@ def self_test(out_dir: Path) -> None:
         sf.write(st_hdr)
         sf.write(raw_st)
     hp_path = out_dir / "head_proxy.bin"
-    pack_head_proxy(st_path, hp_path, rot_block=128, special_start=240)
+    pack_head_proxy(st_path, hp_path, rot_block=128, special_start=240, proxy_gear="PTQ1")
     check_head_proxy(st_path, hp_path)
     hp_meta = read_body_pack_header(hp_path)
     assert hp_meta["matrices"][HEAD_PROXY_NAME]["special_count"] == 16
@@ -1751,6 +1953,21 @@ def self_test(out_dir: Path) -> None:
     proxy_scores = p_w @ h_rot
     assert int(np.argmax(exact_scores)) == planted_row, "Planted row should win exact head"
     assert int(np.argmax(proxy_scores)) == planted_row, "Planted row should win PTQ1 proxy"
+
+    # 5. Test standalone BF16 safetensors -> head_proxy_sign1.bin (SIGN1, default rot_B=2048, mean-centered)
+    hp_s1_path = out_dir / "head_proxy_sign1.bin"
+    pack_head_proxy(st_path, hp_s1_path, rot_block=2048, special_start=240, proxy_gear="SIGN1")
+    check_head_proxy(st_path, hp_s1_path)
+    hp_s1_meta = read_body_pack_header(hp_s1_path)
+    assert hp_s1_meta["matrices"][HEAD_PROXY_NAME]["gear"] == "SIGN1"
+    assert hp_s1_meta["matrices"][HEAD_PROXY_NAME]["rot_block"] == 2048
+    assert hp_s1_meta["matrices"][HEAD_PROXY_NAME]["special_count"] == 16
+    with open(hp_s1_path, "rb") as pf:
+        pm1 = hp_s1_meta["matrices"][HEAD_PROXY_NAME]
+        pf.seek(pm1["data_off"])
+        p1_w = decode_sign1_matrix(pf.read(pm1["data_bytes"]), st_rows, st_cols)
+    h_rot2048 = _fwht_rotate(h_st, hp_s1_meta["signs"][0]["data"]).astype(np.float32)
+    assert int(np.argmax(p1_w @ h_rot2048)) == planted_row, "Planted row should win SIGN1 proxy"
 
     # Cross-check against qwen4_stage2_planes.unpack_planes_g256 if torch + stage2 lab are importable
     stage2_dir = Path(__file__).resolve().parents[2] / "qwen4_stage2_lab"
@@ -1777,10 +1994,11 @@ def main() -> None:
     ap.add_argument("--check", action="store_true", help="Verify <planes.pt> against <body_ts.bin>")
     ap.add_argument("--self-test", metavar="DIR", help="Run full synthetic round-trip self-test into DIR")
     ap.add_argument("--note", metavar="PATH", help="Optional NOTE-FOR-PHONE.md path (auto-detected next to planes.pt)")
-    ap.add_argument("--no-head-proxy", action="store_true", help="Do not emit lm_head.proxy (PTQ1) inside body_ts.bin")
+    ap.add_argument("--no-head-proxy", action="store_true", help="Do not emit lm_head.proxy inside body_ts.bin")
+    ap.add_argument("--proxy-gear", choices=("sign1", "ptq1"), default="sign1", help="Proxy gear for lm_head.proxy (default: sign1; 61.1 MiB vs 106.1 MiB ptq1)")
     ap.add_argument("--head-proxy", action="store_true", help="Build standalone head_proxy.bin from a BF16/F16/F32 safetensors model")
     ap.add_argument("--check-head-proxy", action="store_true", help="Verify standalone head_proxy.bin against safetensors lm_head.weight")
-    ap.add_argument("--rot-block", type=int, default=128, help="Rotation block size for --head-proxy (128, 256, 512, 2048; default 128)")
+    ap.add_argument("--rot-block", type=int, default=None, help="Rotation block size for --head-proxy (128, 256, 512, 2048; default 2048 for sign1, 128 for ptq1)")
     ap.add_argument("--special-start", type=int, default=None, help="First forced special row ID for --head-proxy (default 248044 when V=248320)")
     ap.add_argument("paths", nargs="*", help="<planes.pt|model_dir> <body_ts.bin|head_proxy.bin>")
     args = ap.parse_args()
@@ -1793,13 +2011,13 @@ def main() -> None:
     src, dst = Path(args.paths[0]), Path(args.paths[1])
     note = Path(args.note) if args.note else None
     if args.head_proxy:
-        pack_head_proxy(src, dst, rot_block=args.rot_block, special_start=args.special_start, note_path=note)
+        pack_head_proxy(src, dst, rot_block=args.rot_block, special_start=args.special_start, note_path=note, proxy_gear=args.proxy_gear.upper())
     elif args.check_head_proxy:
         check_head_proxy(src, dst)
     elif args.check:
         check_body(src, dst, note)
     else:
-        pack_body(src, dst, note, emit_head_proxy=not args.no_head_proxy)
+        pack_body(src, dst, note, emit_head_proxy=not args.no_head_proxy, proxy_gear=args.proxy_gear.upper())
 
 
 if __name__ == "__main__":

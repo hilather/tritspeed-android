@@ -1,0 +1,298 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#include "common.glsl"
+
+// Fused Stage 1 + Stage 2 of two-stage output head (SIGN1 1-bit sign proxy + stratified per-WG Top-K).
+//
+// Format (SIGN1, 258 B/row at K=2048 -> 61.10 MiB for V=248,320):
+//   W2[]  : [V * (K/64)] uvec2 bit-interleaved 1-bit weights (256 B/row at K=2048 = 1 coalesced burst/row!)
+//           In each u32 word (32 weights): weight 4*c + b (c=0..7, b=0..3) at bit (b*8 + c), 1=>+1, 0=>-1.
+//   SC[]  : aliased to same buffer at sc_u16_off = V * (K/16), storing [V] FP16 per-row absmean scales.
+//
+// Kernel design (tuned for Adreno 840 @ ~60+ GB/s):
+//   - 128 threads/WG = 4 half-waves x 32 lanes (2 full Adreno 64-lane waves/WG).
+//   - K == 2048 fast path: loads XQ4 into 16 (M=1) or 32 (M=2) scalar registers ONCE before the row loop
+//     (zero X loads inside the loop!), issues 2 coalesced 256-byte uvec2 bursts per iteration (2-row MLP),
+//     and decodes 32 weights per word with 8x `(w >> c) & 0x01010101u` + `dotPacked4x8EXT` (0.48 ops/MAC!).
+//   - Fused Stratified Per-WG Top-K: each WG strides uniformly over [0..n) and keeps its exact local top-K_wg
+//     across its 4 half-waves with ZERO barriers in the loop and 1 deterministic merge at the end (2 KB SLM).
+//     Eliminates PROXY[] buffer writes/reads and all 5 histogram/scan dispatches!
+//   - Also masks Y[t * y_stride + row] = SHORTLIST_MASK_BF16 (0xE1AD) in-flight.
+//
+// Dispatch: (G, 1, 1) with 128 threads/group, where G * k_wg == N_eff (e.g. G=128, k_wg=16 for N=2048).
+// Requires K % 256 == 0, 1 <= k_wg <= 32, n_tok in {1, 2}.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XQBuf  { int XQ4[]; };      // [(tok_off + n_tok) * (K/4)]
+layout(set = 0, binding = 1) readonly buffer SumBuf { int XSUM[]; };     // [tok_off + n_tok]
+layout(set = 0, binding = 2) readonly buffer WBuf   { uvec2 W2[]; };     // [V * (K/64)]
+layout(set = 0, binding = 3) readonly buffer SCBuf  { uint16_t SC[]; };  // aliased at sc_u16_off
+layout(set = 0, binding = 4) writeonly buffer SlBuf { uint SL_IDS[]; };  // [(tok_off + n_tok) * sl_stride]
+layout(set = 0, binding = 5) writeonly buffer YBuf  { uint16_t Y[]; };   // [(tok_off + n_tok) * y_stride]
+
+layout(push_constant) uniform PC {
+    uint n;          // active vocab rows (VOCAB or draft_v)
+    uint k;          // hidden dim D (multiple of 256)
+    uint sc_u16_off; // offset of SC[] in uint16 elements (= full_V * (K/16))
+    uint sl_stride;  // stride between tokens in SL_IDS[]
+    uint y_stride;   // stride between tokens in Y[]
+    uint n_tok;      // 1 or 2
+    uint tok_off;    // starting token index
+    uint k_wg;       // candidates emitted per WG (1..32; G * k_wg = shortlist size)
+} pc;
+
+const uint16_t SHORTLIST_MASK_BF16 = uint16_t(0xE1ADu);
+const float NEG_BIG = -3.4028234e38;
+
+// 2 KB SLM total: 4 half-waves x up to 32 candidates x 2 tokens.
+shared float sh_va[128];
+shared uint  sh_ia[128];
+shared float sh_vb[128];
+shared uint  sh_ib[128];
+
+int xor_reduce32_i32(int v) {
+    v += subgroupShuffleXor(v, 16u);
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void insert_topk_a(uint base_s, uint k_wg, float score, uint row, inout float min_v, inout uint min_i, inout uint min_pos) {
+    if (score > min_v || (score == min_v && row < min_i)) {
+        sh_va[base_s + min_pos] = score;
+        sh_ia[base_s + min_pos] = row;
+        float nv = sh_va[base_s];
+        uint  ni = sh_ia[base_s];
+        uint  np = 0u;
+        for (uint j = 1u; j < k_wg; ++j) {
+            float cv = sh_va[base_s + j];
+            uint  ci = sh_ia[base_s + j];
+            if (cv < nv || (cv == nv && ci > ni)) {
+                nv = cv; ni = ci; np = j;
+            }
+        }
+        min_v = nv; min_i = ni; min_pos = np;
+    }
+}
+
+void insert_topk_b(uint base_s, uint k_wg, float score, uint row, inout float min_v, inout uint min_i, inout uint min_pos) {
+    if (score > min_v || (score == min_v && row < min_i)) {
+        sh_vb[base_s + min_pos] = score;
+        sh_ib[base_s + min_pos] = row;
+        float nv = sh_vb[base_s];
+        uint  ni = sh_ib[base_s];
+        uint  np = 0u;
+        for (uint j = 1u; j < k_wg; ++j) {
+            float cv = sh_vb[base_s + j];
+            uint  ci = sh_ib[base_s + j];
+            if (cv < nv || (cv == nv && ci > ni)) {
+                nv = cv; ni = ci; np = j;
+            }
+        }
+        min_v = nv; min_i = ni; min_pos = np;
+    }
+}
+
+#define IDOT_W32(WVAL, X0, X1, X2, X3, X4, X5, X6, X7, ACC) \
+    ACC += dotPacked4x8EXT(int((WVAL) & 0x01010101u), (X0)); \
+    ACC += dotPacked4x8EXT(int(((WVAL) >> 1u) & 0x01010101u), (X1)); \
+    ACC += dotPacked4x8EXT(int(((WVAL) >> 2u) & 0x01010101u), (X2)); \
+    ACC += dotPacked4x8EXT(int(((WVAL) >> 3u) & 0x01010101u), (X3)); \
+    ACC += dotPacked4x8EXT(int(((WVAL) >> 4u) & 0x01010101u), (X4)); \
+    ACC += dotPacked4x8EXT(int(((WVAL) >> 5u) & 0x01010101u), (X5)); \
+    ACC += dotPacked4x8EXT(int(((WVAL) >> 6u) & 0x01010101u), (X6)); \
+    ACC += dotPacked4x8EXT(int(((WVAL) >> 7u) & 0x01010101u), (X7));
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint hw   = tid >> 5u;   // 0..3
+    uint lane = tid & 31u;   // 0..31
+    uint wg   = gl_WorkGroupID.x;
+    uint G    = gl_NumWorkGroups.x;
+    bool two  = (pc.n_tok >= 2u);
+    uint k_wg = pc.k_wg;
+    uint hw_base = hw * k_wg;
+
+    if (lane < k_wg) {
+        sh_va[hw_base + lane] = NEG_BIG;
+        sh_ia[hw_base + lane] = 0xFFFFFFFFu;
+        if (two) {
+            sh_vb[hw_base + lane] = NEG_BIG;
+            sh_ib[hw_base + lane] = 0xFFFFFFFFu;
+        }
+    }
+    barrier();
+
+    float min_va = NEG_BIG, min_vb = NEG_BIG;
+    uint  min_ia = 0xFFFFFFFFu, min_ib = 0xFFFFFFFFu;
+    uint  min_pa = 0u, min_pb = 0u;
+
+    uint k4 = pc.k >> 2u;
+    uint k64 = pc.k >> 6u;
+    uint xa_base = pc.tok_off * k4;
+    uint xb_base = (pc.tok_off + 1u) * k4;
+    int xsum_a = XSUM[pc.tok_off];
+    int xsum_b = two ? XSUM[pc.tok_off + 1u] : 0;
+    uint ya_base = pc.tok_off * pc.y_stride;
+    uint yb_base = (pc.tok_off + 1u) * pc.y_stride;
+
+    if (pc.k == 2048u) {
+        // K == 2048 fast path: load lane's 64 int8 activations ONCE into scalar registers!
+        uint lq = lane << 4u;
+        int xa0 = XQ4[xa_base + lq + 0u],  xa1 = XQ4[xa_base + lq + 1u];
+        int xa2 = XQ4[xa_base + lq + 2u],  xa3 = XQ4[xa_base + lq + 3u];
+        int xa4 = XQ4[xa_base + lq + 4u],  xa5 = XQ4[xa_base + lq + 5u];
+        int xa6 = XQ4[xa_base + lq + 6u],  xa7 = XQ4[xa_base + lq + 7u];
+        int xa8 = XQ4[xa_base + lq + 8u],  xa9 = XQ4[xa_base + lq + 9u];
+        int xaa = XQ4[xa_base + lq + 10u], xab = XQ4[xa_base + lq + 11u];
+        int xac = XQ4[xa_base + lq + 12u], xad = XQ4[xa_base + lq + 13u];
+        int xae = XQ4[xa_base + lq + 14u], xaf = XQ4[xa_base + lq + 15u];
+
+        int xb0 = 0, xb1 = 0, xb2 = 0, xb3 = 0, xb4 = 0, xb5 = 0, xb6 = 0, xb7 = 0;
+        int xb8 = 0, xb9 = 0, xba = 0, xbb = 0, xbc = 0, xbd = 0, xbe = 0, xbf = 0;
+        if (two) {
+            xb0 = XQ4[xb_base + lq + 0u];  xb1 = XQ4[xb_base + lq + 1u];
+            xb2 = XQ4[xb_base + lq + 2u];  xb3 = XQ4[xb_base + lq + 3u];
+            xb4 = XQ4[xb_base + lq + 4u];  xb5 = XQ4[xb_base + lq + 5u];
+            xb6 = XQ4[xb_base + lq + 6u];  xb7 = XQ4[xb_base + lq + 7u];
+            xb8 = XQ4[xb_base + lq + 8u];  xb9 = XQ4[xb_base + lq + 9u];
+            xba = XQ4[xb_base + lq + 10u]; xbb = XQ4[xb_base + lq + 11u];
+            xbc = XQ4[xb_base + lq + 12u]; xbd = XQ4[xb_base + lq + 13u];
+            xbe = XQ4[xb_base + lq + 14u]; xbf = XQ4[xb_base + lq + 15u];
+        }
+
+        // 2-row unrolled strided loop (8 rows/WG/iter) for 2x memory-level parallelism.
+        uint stride = G << 3u;
+        for (uint base = wg << 3u; base < pc.n; base += stride) {
+            uint r0 = base + (hw << 1u);
+            uint r1 = r0 + 1u;
+            bool ok0 = (r0 < pc.n);
+            bool ok1 = (r1 < pc.n);
+            if (!ok0) continue;
+
+            uvec2 w0 = W2[(r0 << 5u) + lane];
+            uvec2 w1 = ok1 ? W2[(r1 << 5u) + lane] : uvec2(0u);
+
+            int a0 = 0, b0 = 0;
+            IDOT_W32(w0.x, xa0, xa1, xa2, xa3, xa4, xa5, xa6, xa7, a0)
+            IDOT_W32(w0.y, xa8, xa9, xaa, xab, xac, xad, xae, xaf, a0)
+            if (two) {
+                IDOT_W32(w0.x, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, b0)
+                IDOT_W32(w0.y, xb8, xb9, xba, xbb, xbc, xbd, xbe, xbf, b0)
+            }
+            a0 = xor_reduce32_i32(a0);
+            if (two) b0 = xor_reduce32_i32(b0);
+
+            int a1 = 0, b1 = 0;
+            if (ok1) {
+                IDOT_W32(w1.x, xa0, xa1, xa2, xa3, xa4, xa5, xa6, xa7, a1)
+                IDOT_W32(w1.y, xa8, xa9, xaa, xab, xac, xad, xae, xaf, a1)
+                if (two) {
+                    IDOT_W32(w1.x, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, b1)
+                    IDOT_W32(w1.y, xb8, xb9, xba, xbb, xbc, xbd, xbe, xbf, b1)
+                }
+                a1 = xor_reduce32_i32(a1);
+                if (two) b1 = xor_reduce32_i32(b1);
+            }
+
+            if (lane == 0u) {
+                float sc0 = unpackHalf2x16(uint(SC[pc.sc_u16_off + r0])).x;
+                float sa0 = float(2 * a0 - xsum_a) * sc0;
+                Y[ya_base + r0] = SHORTLIST_MASK_BF16;
+                insert_topk_a(hw_base, k_wg, sa0, r0, min_va, min_ia, min_pa);
+                if (two) {
+                    float sb0 = float(2 * b0 - xsum_b) * sc0;
+                    Y[yb_base + r0] = SHORTLIST_MASK_BF16;
+                    insert_topk_b(hw_base, k_wg, sb0, r0, min_vb, min_ib, min_pb);
+                }
+                if (ok1) {
+                    float sc1 = unpackHalf2x16(uint(SC[pc.sc_u16_off + r1])).x;
+                    float sa1 = float(2 * a1 - xsum_a) * sc1;
+                    Y[ya_base + r1] = SHORTLIST_MASK_BF16;
+                    insert_topk_a(hw_base, k_wg, sa1, r1, min_va, min_ia, min_pa);
+                    if (two) {
+                        float sb1 = float(2 * b1 - xsum_b) * sc1;
+                        Y[yb_base + r1] = SHORTLIST_MASK_BF16;
+                        insert_topk_b(hw_base, k_wg, sb1, r1, min_vb, min_ib, min_pb);
+                    }
+                }
+            }
+        }
+    } else {
+        // Generic K % 256 == 0 path (K = 256, 512, 1024, 4096, ...)
+        uint stride = G << 2u;
+        for (uint base = wg << 2u; base < pc.n; base += stride) {
+            uint r = base + hw;
+            if (r >= pc.n) continue;
+            uint wrow = r * k64;
+            int aa = 0, ab = 0;
+            for (uint c = lane; c < k64; c += 32u) {
+                uvec2 w = W2[wrow + c];
+                uint q0 = c << 4u;
+                IDOT_W32(w.x,
+                         XQ4[xa_base + q0 + 0u], XQ4[xa_base + q0 + 1u], XQ4[xa_base + q0 + 2u], XQ4[xa_base + q0 + 3u],
+                         XQ4[xa_base + q0 + 4u], XQ4[xa_base + q0 + 5u], XQ4[xa_base + q0 + 6u], XQ4[xa_base + q0 + 7u], aa)
+                IDOT_W32(w.y,
+                         XQ4[xa_base + q0 + 8u], XQ4[xa_base + q0 + 9u], XQ4[xa_base + q0 + 10u], XQ4[xa_base + q0 + 11u],
+                         XQ4[xa_base + q0 + 12u], XQ4[xa_base + q0 + 13u], XQ4[xa_base + q0 + 14u], XQ4[xa_base + q0 + 15u], aa)
+                if (two) {
+                    IDOT_W32(w.x,
+                             XQ4[xb_base + q0 + 0u], XQ4[xb_base + q0 + 1u], XQ4[xb_base + q0 + 2u], XQ4[xb_base + q0 + 3u],
+                             XQ4[xb_base + q0 + 4u], XQ4[xb_base + q0 + 5u], XQ4[xb_base + q0 + 6u], XQ4[xb_base + q0 + 7u], ab)
+                    IDOT_W32(w.y,
+                             XQ4[xb_base + q0 + 8u], XQ4[xb_base + q0 + 9u], XQ4[xb_base + q0 + 10u], XQ4[xb_base + q0 + 11u],
+                             XQ4[xb_base + q0 + 12u], XQ4[xb_base + q0 + 13u], XQ4[xb_base + q0 + 14u], XQ4[xb_base + q0 + 15u], ab)
+                }
+            }
+            aa = xor_reduce32_i32(aa);
+            if (two) ab = xor_reduce32_i32(ab);
+            if (lane == 0u) {
+                float sc = unpackHalf2x16(uint(SC[pc.sc_u16_off + r])).x;
+                float sa = float(2 * aa - xsum_a) * sc;
+                Y[ya_base + r] = SHORTLIST_MASK_BF16;
+                insert_topk_a(hw_base, k_wg, sa, r, min_va, min_ia, min_pa);
+                if (two) {
+                    float sb = float(2 * ab - xsum_b) * sc;
+                    Y[yb_base + r] = SHORTLIST_MASK_BF16;
+                    insert_topk_b(hw_base, k_wg, sb, r, min_vb, min_ib, min_pb);
+                }
+            }
+        }
+    }
+
+    // Single deterministic end-of-kernel merge across the 4 half-waves (strict total order -> zero races).
+    barrier();
+    uint total_cands = k_wg << 2u;
+    if (tid < total_cands) {
+        float my_v = sh_va[tid];
+        uint  my_id = sh_ia[tid];
+        uint rank = 0u;
+        for (uint j = 0u; j < total_cands; ++j) {
+            float ov = sh_va[j];
+            uint  oid = sh_ia[j];
+            if (ov > my_v || (ov == my_v && (oid < my_id || (oid == my_id && j < tid)))) {
+                rank += 1u;
+            }
+        }
+        if (rank < k_wg) {
+            SL_IDS[pc.tok_off * pc.sl_stride + wg * k_wg + rank] = my_id;
+        }
+        if (two) {
+            float my_vb = sh_vb[tid];
+            uint  my_idb = sh_ib[tid];
+            uint rank_b = 0u;
+            for (uint j = 0u; j < total_cands; ++j) {
+                float ov = sh_vb[j];
+                uint  oid = sh_ib[j];
+                if (ov > my_vb || (ov == my_vb && (oid < my_idb || (oid == my_idb && j < tid)))) {
+                    rank_b += 1u;
+                }
+            }
+            if (rank_b < k_wg) {
+                SL_IDS[(pc.tok_off + 1u) * pc.sl_stride + wg * k_wg + rank_b] = my_idb;
+            }
+        }
+    }
+}

@@ -1,0 +1,191 @@
+#version 450
+#include "common.glsl"
+
+// Portable FP32 fallback for fused Stage 1 + Stage 2 SIGN1 proxy + stratified per-WG Top-K.
+// Uses the exact same SIGN1 planar weight layout (W2[], SC[]) and fused Top-K merge as
+// lm_proxy_sign1_idot.comp, without requiring GL_EXT_integer_dot_product.
+//
+// Dispatch: (G, 1, 1) with 128 threads/group, where G * k_wg == N_eff.
+// Requires K % 256 == 0, 1 <= k_wg <= 32, n_tok in {1, 2}.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf   { vec4 X4[]; };      // [(tok_off + n_tok) * (K/4)] rotated FP32
+layout(set = 0, binding = 1) readonly buffer WBuf   { uvec2 W2[]; };     // [V * (K/64)]
+layout(set = 0, binding = 2) readonly buffer SCBuf  { uint16_t SC[]; };  // aliased at sc_u16_off
+layout(set = 0, binding = 3) writeonly buffer SlBuf { uint SL_IDS[]; };  // [(tok_off + n_tok) * sl_stride]
+layout(set = 0, binding = 4) writeonly buffer YBuf  { uint16_t Y[]; };   // [(tok_off + n_tok) * y_stride]
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint sc_u16_off;
+    uint sl_stride;
+    uint y_stride;
+    uint n_tok;
+    uint tok_off;
+    uint k_wg;
+} pc;
+
+const uint16_t SHORTLIST_MASK_BF16 = uint16_t(0xE1ADu);
+const float NEG_BIG = -3.4028234e38;
+
+shared float sh_va[128];
+shared uint  sh_ia[128];
+shared float sh_vb[128];
+shared uint  sh_ib[128];
+
+void insert_topk_a(uint base_s, uint k_wg, float score, uint row, inout float min_v, inout uint min_i, inout uint min_pos) {
+    if (score > min_v || (score == min_v && row < min_i)) {
+        sh_va[base_s + min_pos] = score;
+        sh_ia[base_s + min_pos] = row;
+        float nv = sh_va[base_s];
+        uint  ni = sh_ia[base_s];
+        uint  np = 0u;
+        for (uint j = 1u; j < k_wg; ++j) {
+            float cv = sh_va[base_s + j];
+            uint  ci = sh_ia[base_s + j];
+            if (cv < nv || (cv == nv && ci > ni)) {
+                nv = cv; ni = ci; np = j;
+            }
+        }
+        min_v = nv; min_i = ni; min_pos = np;
+    }
+}
+
+void insert_topk_b(uint base_s, uint k_wg, float score, uint row, inout float min_v, inout uint min_i, inout uint min_pos) {
+    if (score > min_v || (score == min_v && row < min_i)) {
+        sh_vb[base_s + min_pos] = score;
+        sh_ib[base_s + min_pos] = row;
+        float nv = sh_vb[base_s];
+        uint  ni = sh_ib[base_s];
+        uint  np = 0u;
+        for (uint j = 1u; j < k_wg; ++j) {
+            float cv = sh_vb[base_s + j];
+            uint  ci = sh_ib[base_s + j];
+            if (cv < nv || (cv == nv && ci > ni)) {
+                nv = cv; ni = ci; np = j;
+            }
+        }
+        min_v = nv; min_i = ni; min_pos = np;
+    }
+}
+
+float dot_w32_f32(uint w, uint xbase) {
+    float s = 0.0;
+    for (uint c = 0u; c < 8u; ++c) {
+        uint m = (w >> c) & 0x01010101u;
+        vec4 x = X4[xbase + c];
+        vec4 b = vec4(float(m & 1u), float((m >> 8u) & 1u), float((m >> 16u) & 1u), float(m >> 24u));
+        s += dot(b, x);
+    }
+    return s;
+}
+
+void main() {
+    uint tid  = gl_LocalInvocationID.x;
+    uint hw   = tid >> 5u;
+    uint lane = tid & 31u;
+    uint wg   = gl_WorkGroupID.x;
+    uint G    = gl_NumWorkGroups.x;
+    bool two  = (pc.n_tok >= 2u);
+    uint k_wg = pc.k_wg;
+    uint hw_base = hw * k_wg;
+
+    if (lane < k_wg) {
+        sh_va[hw_base + lane] = NEG_BIG;
+        sh_ia[hw_base + lane] = 0xFFFFFFFFu;
+        if (two) {
+            sh_vb[hw_base + lane] = NEG_BIG;
+            sh_ib[hw_base + lane] = 0xFFFFFFFFu;
+        }
+    }
+    barrier();
+
+    float min_va = NEG_BIG, min_vb = NEG_BIG;
+    uint  min_ia = 0xFFFFFFFFu, min_ib = 0xFFFFFFFFu;
+    uint  min_pa = 0u, min_pb = 0u;
+
+    uint k4 = pc.k >> 2u;
+    uint k64 = pc.k >> 6u;
+    uint xa_base = pc.tok_off * k4;
+    uint xb_base = (pc.tok_off + 1u) * k4;
+    uint ya_base = pc.tok_off * pc.y_stride;
+    uint yb_base = (pc.tok_off + 1u) * pc.y_stride;
+
+    // Precompute exact per-token sum(X) once per half-wave.
+    float xsum_a = 0.0, xsum_b = 0.0;
+    for (uint i = lane; i < k4; i += 32u) {
+        vec4 va = X4[xa_base + i];
+        xsum_a += (va.x + va.y) + (va.z + va.w);
+        if (two) {
+            vec4 vb = X4[xb_base + i];
+            xsum_b += (vb.x + vb.y) + (vb.z + vb.w);
+        }
+    }
+    xsum_a = xor_reduce32(xsum_a);
+    if (two) xsum_b = xor_reduce32(xsum_b);
+
+    uint stride = G << 2u;
+    for (uint base = wg << 2u; base < pc.n; base += stride) {
+        uint r = base + hw;
+        if (r >= pc.n) continue;
+        uint wrow = r * k64;
+        float aa = 0.0, ab = 0.0;
+        for (uint c = lane; c < k64; c += 32u) {
+            uvec2 w = W2[wrow + c];
+            uint q0 = c << 4u;
+            aa += dot_w32_f32(w.x, xa_base + q0);
+            aa += dot_w32_f32(w.y, xa_base + q0 + 8u);
+            if (two) {
+                ab += dot_w32_f32(w.x, xb_base + q0);
+                ab += dot_w32_f32(w.y, xb_base + q0 + 8u);
+            }
+        }
+        aa = xor_reduce32(aa);
+        if (two) ab = xor_reduce32(ab);
+        if (lane == 0u) {
+            float sc = unpackHalf2x16(uint(SC[pc.sc_u16_off + r])).x;
+            float sa = fma(2.0, aa, -xsum_a) * sc;
+            Y[ya_base + r] = SHORTLIST_MASK_BF16;
+            insert_topk_a(hw_base, k_wg, sa, r, min_va, min_ia, min_pa);
+            if (two) {
+                float sb = fma(2.0, ab, -xsum_b) * sc;
+                Y[yb_base + r] = SHORTLIST_MASK_BF16;
+                insert_topk_b(hw_base, k_wg, sb, r, min_vb, min_ib, min_pb);
+            }
+        }
+    }
+
+    barrier();
+    uint total_cands = k_wg << 2u;
+    if (tid < total_cands) {
+        float my_v = sh_va[tid];
+        uint  my_id = sh_ia[tid];
+        uint rank = 0u;
+        for (uint j = 0u; j < total_cands; ++j) {
+            float ov = sh_va[j];
+            uint  oid = sh_ia[j];
+            if (ov > my_v || (ov == my_v && (oid < my_id || (oid == my_id && j < tid)))) {
+                rank += 1u;
+            }
+        }
+        if (rank < k_wg) {
+            SL_IDS[pc.tok_off * pc.sl_stride + wg * k_wg + rank] = my_id;
+        }
+        if (two) {
+            float my_vb = sh_vb[tid];
+            uint  my_idb = sh_ib[tid];
+            uint rank_b = 0u;
+            for (uint j = 0u; j < total_cands; ++j) {
+                float ov = sh_vb[j];
+                uint  oid = sh_ib[j];
+                if (ov > my_vb || (ov == my_vb && (oid < my_idb || (oid == my_idb && j < tid)))) {
+                    rank_b += 1u;
+                }
+            }
+            if (rank_b < k_wg) {
+                SL_IDS[(pc.tok_off + 1u) * pc.sl_stride + wg * k_wg + rank_b] = my_idb;
+            }
+        }
+    }
+}

@@ -57,7 +57,8 @@ static const char *const L0_PIPE_NAMES[VK_PIPE_COUNT] = {
     "p953_decode_s8", "p953_quant_f32_i8", "shared_gua_p953_lora", "ts_gate_up_m2_bc", "ts_down_m2_bc",
     "ts_gate_up_mb_bc", "ts_down_mb_bc", "ts_gate_up_m2_sc_bc", "ts_down_m2_sc_bc", "ts_gate_up_mb_sc_bc",
     "ts_down_mb_sc_bc", "hc_wb_norm_rot_lora", "p953_gemv_m2_lora", "shared_gua_p953_m2_lora", "lm_proxy_ptq1",
-    "lm_shortlist_hist", "lm_shortlist_scan", "lm_rescore_q4", "lm_rescore_p953"
+    "lm_shortlist_hist", "lm_shortlist_scan", "lm_rescore_q4", "lm_rescore_p953", "lm_proxy_quant_x",
+    "lm_proxy_sign1_idot", "lm_proxy_sign1_f32"
 };
 _Static_assert(sizeof(L0_PIPE_NAMES) / sizeof(L0_PIPE_NAMES[0]) == VK_PIPE_COUNT, "L0_PIPE_NAMES size mismatch");
 
@@ -66,10 +67,10 @@ const char *tf_vk_l0_pipe_name(uint32_t pipe_id) {
 }
 
 static int l0_pipe_prof_match(int mode, int head_scope, uint32_t pipe_id) {
+    (void)pipe_id;
     if (mode >= 2) return 1;
     if (mode != 1) return 0;
-    return head_scope != 0 ||
-           (pipe_id >= VK_PIPE_LM_PROXY_PTQ1 && pipe_id <= VK_PIPE_LM_RESCORE_P953);
+    return head_scope != 0;
 }
 
 static uint64_t l0_hash_spv_pipes(const TfVkSpv *pipes, uint32_t pipe_count) {
@@ -115,7 +116,8 @@ static int l0_pipe_requires_idot4x8(uint32_t pipe_id) {
     return pipe_id == VK_PIPE_TS_GATE_UP_IDOT_V2_MB ||
            pipe_id == VK_PIPE_TS_DOWN_IDOT_V2_MB ||
            pipe_id == VK_PIPE_TS_GATE_UP_IDOT_V2_MB_SC ||
-           pipe_id == VK_PIPE_TS_DOWN_IDOT_V2_MB_SC;
+           pipe_id == VK_PIPE_TS_DOWN_IDOT_V2_MB_SC ||
+           pipe_id == VK_PIPE_LM_PROXY_SIGN1_IDOT;
 }
 
 static int l0_pipe_requires_coop_s8(uint32_t pipe_id) {
@@ -148,7 +150,7 @@ static int l0_pipe_is_lazy(uint32_t pipe_id) {
            (pipe_id >= VK_PIPE_P953_GEMV && pipe_id <= VK_PIPE_SHARED_GUA_P953_LORA) ||
            (pipe_id >= VK_PIPE_TS_GATE_UP_M2_BC && pipe_id <= VK_PIPE_TS_DOWN_MB_SC_BC) ||
            (pipe_id >= VK_PIPE_HC_WB_NORM_ROT_LORA && pipe_id <= VK_PIPE_SHARED_GUA_P953_M2_LORA) ||
-           (pipe_id >= VK_PIPE_LM_PROXY_PTQ1 && pipe_id <= VK_PIPE_LM_RESCORE_P953);
+           (pipe_id >= VK_PIPE_LM_PROXY_PTQ1 && pipe_id <= VK_PIPE_LM_PROXY_SIGN1_F32);
 }
 
 static void *l0_pipe_worker(void *arg) {
