@@ -668,6 +668,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const adpf_n_wtids = eng.collectWorkerTids(&adpf_wtids);
     const adpf_sess = tf_vk_adpf_begin(if (adpf_n_wtids > 0) &adpf_wtids else null, adpf_n_wtids);
     defer tf_vk_adpf_end(adpf_sess);
+    if (adpf_sess != null) eng.setGpuTiming(true);
+    defer if (adpf_sess != null) eng.setGpuTiming(false);
 
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
@@ -682,12 +684,14 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         while (ck_i < body_end) {
             if (stopped.load(.acquire)) return;
             const n = @min(chunk_max, body_end - ck_i);
-            const t_ck0 = nowNs();
+            const t_ck0: u64 = if (adpf_sess != null) nowNs() else 0;
             try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
-            const t_ck1 = nowNs();
             ck_i += n;
-            const ck_wall: u64 = if (t_ck1 > t_ck0) t_ck1 - t_ck0 else 1;
-            const adpf_pause_ns = tf_vk_adpf_report_prefill_chunk(adpf_sess, @intCast(t_ck0), @intCast(ck_wall), @intCast(n));
+            const adpf_pause_ns: u64 = if (adpf_sess != null) blk_ck: {
+                const t_ck1 = nowNs();
+                const ck_wall: u64 = if (t_ck1 > t_ck0) t_ck1 - t_ck0 else 1;
+                break :blk_ck tf_vk_adpf_report_prefill_chunk(adpf_sess, @intCast(t_ck0), @intCast(ck_wall), @intCast(n));
+            } else 0;
             const explicit_pace_ns: u64 = @as(u64, read_pace_ms.load(.acquire)) * 1_000_000;
             const chunk_pause_ns: u64 = @max(explicit_pace_ns, adpf_pause_ns);
             if (chunk_pause_ns > 0 and ck_i < body_end) {
@@ -819,7 +823,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
 
     publishStats(0, 0, 0, prefill_toks, prefill_ms, 0, 0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..0], eng.ec.perm_pinned_count, eng.ec.slots);
 
-    _ = eng.takeGpuTiming();
+    if (adpf_sess != null) _ = eng.takeGpuTiming();
 
     const minute_stats_on: bool = blk_ms: {
         if (std.c.getenv("TF_VK_MINUTE_STATS")) |v| {
@@ -828,12 +832,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         }
         break :blk_ms false;
     };
-    var min_last_ns: u64 = nowNs();
+    var min_last_ns: u64 = if (minute_stats_on) nowNs() else 0;
     var min_last_toks: usize = 0;
     var min_idx: u32 = 0;
     const maybeLogMinute = struct {
-        fn call(on: bool, now: u64, total_toks: usize, last_ns: *u64, last_toks: *usize, idx: *u32) void {
-            if (!on) return;
+        fn call(now: u64, total_toks: usize, last_ns: *u64, last_toks: *usize, idx: *u32) void {
             if (now >= last_ns.* and (now - last_ns.*) >= 60_000_000_000) {
                 idx.* += 1;
                 const dt_s = @as(f64, @floatFromInt(now - last_ns.*)) / 1e9;
@@ -849,7 +852,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     }.call;
 
     const reportAdpfStep = struct {
-        fn call(sess: ?*anyopaque, e: *engine_mod.VkQwen4Engine, t0: u64, emitted: u32) void {
+        fn call(sess: *anyopaque, e: *engine_mod.VkQwen4Engine, t0: u64, emitted: u32) void {
             const t1 = nowNs();
             const gt = e.takeGpuTiming();
             const wall_ns: u64 = if (t1 > t0) t1 - t0 else 1;
@@ -980,17 +983,19 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 const rem_ctx: u32 = @intCast(eng.MAX_CTX - eng.pos - 1);
                 const rem_tok: u32 = @intCast(max_tokens - generated.items.len);
                 const use_d: u32 = @min(n_drafts, @min(spec_m_cfg - 1, @min(rem_ctx, rem_tok)));
-                _ = eng.takeGpuTiming();
-                const t_adpf0 = nowNs();
+                const t_adpf0: u64 = if (adpf_sess != null) blk_t0: {
+                    _ = eng.takeGpuTiming();
+                    break :blk_t0 nowNs();
+                } else 0;
                 if (use_d == 0) {
                     const pr = try eng.stepPair(next_tok, next_tok, false, true);
                     if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
                     next_tok = pr.id0;
                     n_drafts = 0;
                     eng.mtpSaveLastStreams(0);
-                    reportAdpfStep(adpf_sess, eng, t_adpf0, 1);
-                    maybeLogMinute(minute_stats_on, nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
-                    if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
+                    if (adpf_sess) |sess| reportAdpfStep(sess, eng, t_adpf0, 1);
+                    if (minute_stats_on) maybeLogMinute(nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
+                    if (adpf_sess != null and generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
                         const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
                         if (ss_ns > 0) sleepStopResponsive(ss_ns);
                     }
@@ -1110,12 +1115,14 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     n_drafts = 0;
                 }
                 spec_mtp_ns += nowNs() - t_mt0;
-                reportAdpfStep(adpf_sess, eng, t_adpf0, k);
-                maybeLogMinute(minute_stats_on, nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
+                if (adpf_sess) |sess| reportAdpfStep(sess, eng, t_adpf0, k);
+                if (minute_stats_on) maybeLogMinute(nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
 
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
-                    const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
-                    if (ss_ns > 0) sleepStopResponsive(ss_ns);
+                    if (adpf_sess != null) {
+                        const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
+                        if (ss_ns > 0) sleepStopResponsive(ss_ns);
+                    }
                     pacer.paceAfterEmit(k, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
                 }
                 t_last = nowNs();
@@ -1154,8 +1161,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             if (generated.items.len >= max_tokens) break;
             if (eng.pos + 2 >= eng.MAX_CTX) break;
 
-            _ = eng.takeGpuTiming();
-            const t_adpf0 = nowNs();
+            const t_adpf0: u64 = if (adpf_sess != null) blk_t1: {
+                _ = eng.takeGpuTiming();
+                break :blk_t1 nowNs();
+            } else 0;
             const can_spec = has_draft and !isEos(draft_tok, eos_im_end, eos_eot) and (generated.items.len + 1 < max_tokens);
             const pr = if (can_spec)
                 try eng.stepPair(next_tok, draft_tok, null, true)
@@ -1196,11 +1205,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     has_draft = false;
                     has_d2 = false;
                 }
-                reportAdpfStep(adpf_sess, eng, t_adpf0, 2);
-                maybeLogMinute(minute_stats_on, nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
+                if (adpf_sess) |sess| reportAdpfStep(sess, eng, t_adpf0, 2);
+                if (minute_stats_on) maybeLogMinute(nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
-                    const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
-                    if (ss_ns > 0) sleepStopResponsive(ss_ns);
+                    if (adpf_sess != null) {
+                        const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
+                        if (ss_ns > 0) sleepStopResponsive(ss_ns);
+                    }
                     pacer.paceAfterEmit(2, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
                 }
                 t_last = nowNs();
@@ -1221,11 +1232,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     has_draft = false;
                     has_d2 = false;
                 }
-                reportAdpfStep(adpf_sess, eng, t_adpf0, 1);
-                maybeLogMinute(minute_stats_on, nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
+                if (adpf_sess) |sess| reportAdpfStep(sess, eng, t_adpf0, 1);
+                if (minute_stats_on) maybeLogMinute(nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
-                    const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
-                    if (ss_ns > 0) sleepStopResponsive(ss_ns);
+                    if (adpf_sess != null) {
+                        const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
+                        if (ss_ns > 0) sleepStopResponsive(ss_ns);
+                    }
                     pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
                 }
                 t_last = nowNs();
@@ -1255,13 +1268,15 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             if (eng.pos + 1 >= eng.MAX_CTX) break;
             pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
             if (stopped.load(.acquire)) break;
-            _ = eng.takeGpuTiming();
-            const t_adpf0 = nowNs();
+            const t_adpf0: u64 = if (adpf_sess != null) blk_t2: {
+                _ = eng.takeGpuTiming();
+                break :blk_t2 nowNs();
+            } else 0;
             next_tok = try eng.step(next_tok, true);
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
-            reportAdpfStep(adpf_sess, eng, t_adpf0, 1);
-            maybeLogMinute(minute_stats_on, nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
-            if (!stopped.load(.acquire) and !isEos(next_tok, eos_im_end, eos_eot)) {
+            if (adpf_sess) |sess| reportAdpfStep(sess, eng, t_adpf0, 1);
+            if (minute_stats_on) maybeLogMinute(nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
+            if (adpf_sess != null and !stopped.load(.acquire) and !isEos(next_tok, eos_im_end, eos_eot)) {
                 const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
                 if (ss_ns > 0) sleepStopResponsive(ss_ns);
             }

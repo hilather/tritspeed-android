@@ -113,6 +113,7 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_ts_reset(ctx: *anyopaque, count: u32) void;
     pub extern "c" fn tf_vk_l0_ts(ctx: *anyopaque, idx: u32) void;
     pub extern "c" fn tf_vk_l0_ts_read(ctx: *anyopaque, count: u32, out_ms: [*]f64) c_int;
+    pub extern "c" fn tf_vk_l0_set_gpu_timing(ctx: *anyopaque, enabled: c_int) void;
     pub extern "c" fn tf_vk_l0_take_gpu_timing(ctx: *anyopaque, out_active_ns: *u64, out_wait_ns: *u64) void;
     pub extern "c" fn tf_vk_thermal_status() c_int;
     pub extern "c" fn tf_vk_adpf_current_tid() i32;
@@ -5927,6 +5928,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             }
         }
         return n;
+    }
+
+    pub fn setGpuTiming(eng: *VkQwen4Engine, enabled: bool) void {
+        c.tf_vk_l0_set_gpu_timing(eng.vk, if (enabled) 1 else 0);
     }
 
     pub fn takeGpuTiming(eng: *VkQwen4Engine) struct { active_ns: u64, wait_ns: u64 } {
