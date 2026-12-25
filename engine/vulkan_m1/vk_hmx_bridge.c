@@ -137,6 +137,15 @@ static int hmx_ptr_in_arena(const void *ptr) {
     return (p >= lo && (p - lo) < g_arena_bytes) ? 1 : 0;
 }
 
+static int hmx_range_in_arena(const void *ptr, size_t len) {
+    if (!ptr || len == 0 || !g_arena_base || g_arena_bytes == 0) return 0;
+    uintptr_t p = (uintptr_t)ptr;
+    uintptr_t lo = (uintptr_t)g_arena_base;
+    if (p < lo) return 0;
+    size_t off = (size_t)(p - lo);
+    return (off <= g_arena_bytes && len <= g_arena_bytes - off) ? 1 : 0;
+}
+
 /*
  * Diagnostic controls (zero runtime cost when unset):
  *   TF_VK_HMX_AUDIT=1      : audit stripe 0 of every layer in chunk 0 + any call with overflow/sat/NaN or rel_l2 > 0.01
@@ -689,7 +698,13 @@ int tf_hmx_arena_init(size_t total_bytes, void **out_base, int *out_dmabuf_fd) {
 
 int tf_hmx_arena_bind_scratch(void *a_ptr, size_t a_bytes, void *c_ptr, size_t c_bytes) {
     if (!a_ptr || !c_ptr || a_bytes < 128u * 4096u * 2u || c_bytes < 128u * 8192u * 2u) return -1;
-    if (!hmx_ptr_in_arena(a_ptr) || !hmx_ptr_in_arena(c_ptr)) return -2;
+    if (!hmx_range_in_arena(a_ptr, a_bytes) || !hmx_range_in_arena(c_ptr, c_bytes)) return -2;
+    uintptr_t a_lo = (uintptr_t)a_ptr;
+    uintptr_t c_lo = (uintptr_t)c_ptr;
+    if ((a_lo <= c_lo && (size_t)(c_lo - a_lo) < a_bytes) ||
+        (c_lo <= a_lo && (size_t)(a_lo - c_lo) < c_bytes)) {
+        return -2;
+    }
     tf_hmx_free_scratch();
     g_a_buf = (uint16_t *)a_ptr;
     g_c_buf = (uint16_t *)c_ptr;
@@ -737,7 +752,7 @@ void tf_hmx_arena_clear_weights(void) {
 }
 
 void tf_hmx_arena_sync_cpu(int start) {
-#if defined(__linux__) && !defined(TF_HMX_HOST_TEST)
+#if defined(__linux__) && !defined(TF_HMX_HOST_TEST) && defined(DMA_BUF_IOCTL_SYNC)
     if (g_arena_fd >= 0) {
         struct dma_buf_sync sync;
         sync.flags = (uint64_t)(DMA_BUF_SYNC_RW | (start ? DMA_BUF_SYNC_START : DMA_BUF_SYNC_END));
@@ -1014,9 +1029,10 @@ static void hmx_pack_into_mt_impl(
             jobs[t] = (hmx_pack_job_t){ dst_base, w_q4, sc_bf16, bi_bf16, s, e, k_in };
             if (t + 1u == nt || s + per >= n_ntiles) {
                 hmx_pack_q4_range(dst_base, w_q4, sc_bf16, bi_bf16, s, e, k_in);
-            } else {
-                pthread_create(&th[launched], NULL, hmx_pack_worker, &jobs[t]);
+            } else if (pthread_create(&th[launched], NULL, hmx_pack_worker, &jobs[t]) == 0) {
                 launched++;
+            } else {
+                hmx_pack_q4_range(dst_base, w_q4, sc_bf16, bi_bf16, s, e, k_in);
             }
         }
         for (uint32_t t = 0; t < launched; t++) pthread_join(th[t], NULL);

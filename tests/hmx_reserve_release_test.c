@@ -191,6 +191,19 @@ static int test_shared_arena_clean_and_dirty_cycles(void) {
         fprintf(stderr, "FAIL: arena initial pack/bind failed\n");
         return 1;
     }
+    uint8_t *packed_ref = (uint8_t *)malloc(packed_bytes);
+    if (!packed_ref) return 1;
+    memcpy(packed_ref, w_slot, packed_bytes);
+
+    /* Reject out-of-bounds and overlapping arena scratch slices without corrupting current scratch. */
+    if (tf_hmx_arena_bind_scratch(a_slot, a_scratch, c_slot + 4096u, c_scratch) == 0) {
+        fprintf(stderr, "FAIL: arena_bind_scratch accepted out-of-bounds c_ptr\n");
+        return 1;
+    }
+    if (tf_hmx_arena_bind_scratch(a_slot, a_scratch, a_slot + 4096u, c_scratch) == 0) {
+        fprintf(stderr, "FAIL: arena_bind_scratch accepted overlapping a/c scratch\n");
+        return 1;
+    }
     if (tf_hmx_gemm_q4_bf16(A, K, pw, C0, N, 0u, M, K, N) != 0) {
         fprintf(stderr, "FAIL: arena baseline GEMM failed\n");
         return 1;
@@ -219,6 +232,10 @@ static int test_shared_arena_clean_and_dirty_cycles(void) {
         fprintf(stderr, "FAIL: dirty arena repack failed\n");
         return 1;
     }
+    if (memcmp(w_slot, packed_ref, packed_bytes) != 0) {
+        fprintf(stderr, "FAIL: dirty arena repacked bytes differ from initial pack\n");
+        return 1;
+    }
     memset(C1, 0, (size_t)M * N * 2u);
     if (tf_hmx_gemm_q4_bf16(A, K, pw, C1, N, 0u, M, K, N) != 0 || memcmp(C0, C1, (size_t)M * N * 2u) != 0) {
         fprintf(stderr, "FAIL: dirty arena repack GEMM mismatch\n");
@@ -239,7 +256,25 @@ static int test_shared_arena_clean_and_dirty_cycles(void) {
         return 1;
     }
 
+    free(packed_ref);
     free(w); free(sc); free(bi); free(A); free(C0); free(C1);
+    return 0;
+}
+
+static int test_qwen4_ion_footprint(void) {
+    /* Qwen4-35B-A3B: 30 GDN layers (CH=8192xD=2048, VW=4096xD=2048, D=2048xVW=4096 = 90 matrices)
+     * + 10 QSA layers (nq2=8192xD=2048, 2x nkv=512xD=2048, D=2048x4096 = 40 matrices) = 130 matrices. */
+    size_t gdn_l = tf_hmx_q4_bytes(8192u, 2048u) + tf_hmx_q4_bytes(4096u, 2048u) + tf_hmx_q4_bytes(2048u, 4096u);
+    size_t qsa_l = tf_hmx_q4_bytes(8192u, 2048u) + 2u * tf_hmx_q4_bytes(512u, 2048u) + tf_hmx_q4_bytes(2048u, 4096u);
+    size_t weights_bytes = 30u * gdn_l + 10u * qsa_l;
+    size_t scratch_bytes = 512u * 4096u * 2u + 512u * 8192u * 2u; /* 4 MiB + 8 MiB */
+    size_t want_weights = (size_t)762u * 1048576u + 524288u;      /* 762.50 MiB */
+    size_t want_total = (size_t)774u * 1048576u + 524288u;        /* 774.50 MiB */
+    if (weights_bytes != want_weights || (weights_bytes + scratch_bytes) != want_total) {
+        fprintf(stderr, "FAIL: Qwen4 ION bytes=%zu+%zu (want %zu+%zu)\n",
+                weights_bytes, scratch_bytes, want_weights, want_total - want_weights);
+        return 1;
+    }
     return 0;
 }
 
@@ -326,6 +361,7 @@ int main(void) {
         fprintf(stderr, "FAIL: tf_hmx_init failed\n");
         return 1;
     }
+    if (test_qwen4_ion_footprint() != 0) return 1;
     if (test_mt_and_arena_pack_bit_exact(512u, 2048u) != 0) return 1;
     if (test_mt_and_arena_pack_bit_exact(2048u, 4096u) != 0) return 1;
     if (test_mt_and_arena_pack_bit_exact(4096u, 2048u) != 0) return 1;
