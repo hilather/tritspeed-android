@@ -135,8 +135,8 @@ void main() {
             set_ind(base, 28u, 0u,                       0u,              0u);
             set_ind(base, 29u, 0u,                       0u,              0u);
             set_ind(base, 30u, 0u,                       0u,              0u);
-            set_ind(base, 31u, (head_ts || head_sl) ? pc.head_rot_gx : 0u, (head_ts || head_sl) ? 1u : 0u, 1u); // rot_mixed (1 tok)
-            set_ind(base, 32u, 0u, 0u, 0u);
+            set_ind(base, 31u, head_ts ? (pc.D / 2048u) : 0u, head_ts ? 1u : 0u, 1u); // body_rot_mixed (B=2048, 1 tok)
+            set_ind(base, 32u, head_sl ? pc.head_rot_gx : 0u, head_sl ? 1u : 0u, 1u); // head_rot_mixed (head_rot_block, 1 tok)
             set_ind(base, 33u, head_ts ? pc.lm_spec_gx : 0u, head_ts ? 1u : 0u, 1u);  // p2731_rows
             set_ind(base, 34u, 0u, 0u, 0u);
             set_ind(base, 35u, 0u, 0u, 0u);
@@ -177,10 +177,13 @@ void main() {
             set_ind(base, 29u, (pc.VH * 128u + 63u) / 64u, 1u,            1u); // lora_b_add out_dim=VW (M=2)
             set_ind(base, 30u, pc.lora_rank,             1u,              2u); // lora_a_pair (sh_gate + sh_up, M=2)
             // Ternary dense body rotation & P2731 special head slots (31..39)
-            bool need_rot31 = body_ts || (pc.layer == 39u && (head_ts || head_sl));
-            uint rot31_gx = (pc.layer == 39u && !body_ts && head_sl) ? pc.head_rot_gx : (pc.D / 2048u);
-            set_ind(base, 31u, need_rot31 ? rot31_gx : 0u, 2u, 1u);                                      // rot_mixed (2 tok)
-            set_ind(base, 32u, body_ts ? pc.attn_rot_gx : 0u, 2u, 1u);                                   // rot_attn_out (B=2048, 2 tok)
+            // Slot 31 is always B=2048 rot_mixed (body_ts / P953 head); on layer 39 slot 32 (otherwise
+            // rot_attn_out, unused on the final layer) carries head_rot_gx so arbitrary head_sl_rot_block
+            // never aliases body_ts's B=2048 rotation!
+            bool need_rot31 = body_ts || (pc.layer == 39u && head_ts);
+            set_ind(base, 31u, need_rot31 ? (pc.D / 2048u) : 0u, 2u, 1u);                                // rot_mixed (B=2048, 2 tok)
+            uint rot32_gx = (pc.layer == 39u && head_sl) ? pc.head_rot_gx : (body_ts ? pc.attn_rot_gx : 0u);
+            set_ind(base, 32u, rot32_gx, 2u, 1u);                                                        // rot_attn_out (L<39) or head_rot_mixed (L==39)
             set_ind(base, 33u, (pc.layer == 39u && head_ts) ? pc.lm_spec_gx : 0u, 1u, 1u);               // p2731_rows
             set_ind(base, 34u, body_ts ? (pc.MI / 512u) : 0u, 2u, 1u);                                   // rot_sh_act (B=512, 2 tok)
             set_ind(base, 35u, body_ts ? (pc.LR / 256u) : 0u, 2u, 1u);                                   // rot_low (B=256, 2 tok)

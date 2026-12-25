@@ -6108,32 +6108,37 @@ pub const VkQwen4Engine = struct {
                 defer if (sidecar_pack_opt) |*sp| sp.close();
                 var proxy_pack_ptr: ?*const ts_body.BodyPack = null;
                 var proxy_entry_opt: ?*const ts_body.MatrixEntry = null;
-                if (body_pack_ptr) |bp| {
-                    if (bp.find("lm_head.proxy")) |pe| {
-                        proxy_pack_ptr = bp;
-                        proxy_entry_opt = pe;
-                    }
-                }
-                if (proxy_entry_opt == null) {
-                    const hp_env = std.c.getenv("TF_VK_HEAD_PROXY");
-                    var hp_path_alloc: ?[:0]u8 = null;
-                    defer if (hp_path_alloc) |p_a| a.free(p_a);
-                    const hp_z: [*:0]const u8 = if (hp_env != null and std.mem.span(hp_env.?).len > 0)
-                        hp_env.?
-                    else blk_auto: {
-                        hp_path_alloc = try std.fmt.allocPrintSentinel(a, "{s}/head_proxy.bin", .{dir}, 0);
-                        break :blk_auto hp_path_alloc.?.ptr;
-                    };
-                    if (ts_body.BodyPack.open(a, hp_z)) |opened| {
+                const hp_env = std.c.getenv("TF_VK_HEAD_PROXY");
+                const hp_explicit = hp_env != null and std.mem.span(hp_env.?).len > 0;
+                if (hp_explicit) {
+                    if (ts_body.BodyPack.open(a, hp_env.?)) |opened| {
                         sidecar_pack_opt = opened;
                         if (sidecar_pack_opt.?.find("lm_head.proxy")) |pe| {
                             proxy_pack_ptr = &sidecar_pack_opt.?;
                             proxy_entry_opt = pe;
+                        } else {
+                            std.debug.print("VK_HEAD_SHORTLIST warn: TF_VK_HEAD_PROXY={s} has no lm_head.proxy entry\n", .{std.mem.span(hp_env.?)});
                         }
                     } else |err| {
-                        if (hp_env != null and std.mem.span(hp_env.?).len > 0) {
-                            std.debug.print("VK_HEAD_SHORTLIST warn: failed to open TF_VK_HEAD_PROXY={s} ({s})\n", .{ std.mem.span(hp_env.?), @errorName(err) });
+                        std.debug.print("VK_HEAD_SHORTLIST warn: failed to open TF_VK_HEAD_PROXY={s} ({s})\n", .{ std.mem.span(hp_env.?), @errorName(err) });
+                    }
+                } else {
+                    if (body_pack_ptr) |bp| {
+                        if (bp.find("lm_head.proxy")) |pe| {
+                            proxy_pack_ptr = bp;
+                            proxy_entry_opt = pe;
                         }
+                    }
+                    if (proxy_entry_opt == null) {
+                        const hp_path_alloc = try std.fmt.allocPrintSentinel(a, "{s}/head_proxy.bin", .{dir}, 0);
+                        defer a.free(hp_path_alloc);
+                        if (ts_body.BodyPack.open(a, hp_path_alloc.ptr)) |opened| {
+                            sidecar_pack_opt = opened;
+                            if (sidecar_pack_opt.?.find("lm_head.proxy")) |pe| {
+                                proxy_pack_ptr = &sidecar_pack_opt.?;
+                                proxy_entry_opt = pe;
+                            }
+                        } else |_| {}
                     }
                 }
                 if (proxy_entry_opt == null) {
@@ -6141,8 +6146,9 @@ pub const VkQwen4Engine = struct {
                 } else {
                     const pp = proxy_pack_ptr.?;
                     const pe = proxy_entry_opt.?;
-                    if (pe.gear != .ptq1 or pe.rows != VOCAB or pe.cols != D or pe.rot_block == 0 or pe.rot_sign_idx >= pp.signs.len) {
-                        std.debug.print("VK_HEAD_SHORTLIST off: invalid lm_head.proxy shape/gear ({d}x{d} gear={s})\n", .{ pe.rows, pe.cols, @tagName(pe.gear) });
+                    const min_d_mult: u32 = if (w_lm.is_ts) 256 else 512;
+                    if (pe.gear != .ptq1 or pe.rows != VOCAB or pe.cols != D or (D % min_d_mult) != 0 or pe.rot_block == 0 or (D % pe.rot_block) != 0 or pe.rot_sign_idx >= pp.signs.len) {
+                        std.debug.print("VK_HEAD_SHORTLIST off: invalid lm_head.proxy shape/gear ({d}x{d} gear={s} rot_B={d})\n", .{ pe.rows, pe.cols, @tagName(pe.gear), pe.rot_block });
                     } else {
                         const sl_pipes = [_]u32{
                             c.VK_PIPE_LM_PROXY_PTQ1,
@@ -8471,7 +8477,9 @@ pub const VkQwen4Engine = struct {
     }
 
     inline fn headShortlistActive(eng: *const VkQwen4Engine, vocab_n: u32) bool {
-        return eng.head_sl_n > 0 and eng.head_sl_n < vocab_n and eng.s_lm_proxy >= 0 and eng.s_lm_rescore >= 0;
+        return eng.head_sl_n > 0 and eng.head_sl_n < vocab_n and
+            eng.s_head_rot_mixed >= 0 and eng.s_lm_proxy >= 0 and
+            eng.s_lm_sl_hist >= 0 and eng.s_lm_sl_scan >= 0 and eng.s_lm_rescore >= 0;
     }
 
     fn dispatchLmHeadShortlist(eng: *VkQwen4Engine, vocab_n: u32, n_tok: u32, gp_sub: bool) void {
@@ -11139,7 +11147,11 @@ pub const VkQwen4Engine = struct {
         if (head_sl) {
             const rot_b = eng.head_sl_rot_block;
             const pr_m: PcTsRot = .{ .len = eng.D, .n = rot_b, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(rot_b))) };
-            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_head_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_head_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, sb + 32 * 16);
+            if (head_ts and !eng.head_sl_shares_rot) {
+                const pr_b: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_b, @sizeOf(PcTsRot), ibuf, sb + 31 * 16);
+            }
             const pc_p: PcLmProxy = .{ .n = eng.VOCAB, .k = eng.D, .proxy_stride = eng.VOCAB, .y_stride = eng.VOCAB, .n_tok = 2, .tok_off = 0 };
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_LM_PROXY_PTQ1, eng.s_lm_proxy, &pc_p, @sizeOf(PcLmProxy), ibuf, sb + 14 * 16);
             const pc_h0: PcLmSlHist = .{ .vocab = eng.VOCAB, .k_target = eng.head_sl_n, .proxy_stride = eng.VOCAB, .sl_stride = eng.head_sl_stride, .pass = 0 };
@@ -11516,8 +11528,7 @@ pub const VkQwen4Engine = struct {
                         if (eng.hasHereticMoeColForLayer(Lc)) break;
                         if (eng.hasLoraShGua(Lc) and eng.layers[Lc].s_sh_gua_m2_lora < 0) break;
                         if (Lc + 1 == eng.mc.layers) {
-                            const sl_chain_ok = !eng.headShortlistActive(eng.VOCAB) or !eng.ts_lm_head or eng.head_sl_shares_rot;
-                            if (want_logits and dry_n0 == 0 and dry_n1 == 0 and !eng.layers[Lc].has_ple and sl_chain_ok) {
+                            if (want_logits and dry_n0 == 0 and dry_n1 == 0 and !eng.layers[Lc].has_ple) {
                                 eng.recordChainFinalM2(n_chained);
                                 n_chained += 1;
                             }
@@ -14417,7 +14428,11 @@ pub const VkQwen4Engine = struct {
         if (head_sl) {
             const rot_b = eng.head_sl_rot_block;
             const pr_m: PcTsRot = .{ .len = eng.D, .n = rot_b, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(rot_b))) };
-            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_head_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, 31 * 16);
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_head_rot_mixed, &pr_m, @sizeOf(PcTsRot), ibuf, 32 * 16);
+            if (head_ts and !eng.head_sl_shares_rot) {
+                const pr_b: PcTsRot = .{ .len = eng.D, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_mixed, &pr_b, @sizeOf(PcTsRot), ibuf, 31 * 16);
+            }
             const pc_p: PcLmProxy = .{ .n = draft_v, .k = eng.D, .proxy_stride = eng.VOCAB, .y_stride = draft_v, .n_tok = 1, .tok_off = 0 };
             c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_LM_PROXY_PTQ1, eng.s_lm_proxy, &pc_p, @sizeOf(PcLmProxy), ibuf, 10 * 16);
             const pc_h0: PcLmSlHist = .{ .vocab = draft_v, .k_target = eng.head_sl_n, .proxy_stride = eng.VOCAB, .sl_stride = eng.head_sl_stride, .pass = 0 };
@@ -14561,7 +14576,7 @@ pub const VkQwen4Engine = struct {
         const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(eng.mc.layers) };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
 
-        const can_chain_mtp = eng.ts_on and eng.q4_mode and eng.s_chain_plan >= 0 and !gpuProfOn() and (!eng.ts_lm_head or !eng.headShortlistActive(eng.VOCAB) or eng.head_sl_shares_rot);
+        const can_chain_mtp = eng.ts_on and eng.q4_mode and eng.s_chain_plan >= 0 and !gpuProfOn();
         if (can_chain_mtp) eng.recordChainMtp40(ms, true);
         if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
 
@@ -14624,7 +14639,7 @@ pub const VkQwen4Engine = struct {
         const pc_tk: PcRouteTopk = .{ .experts = eng.NE, .topk = eng.TK, .norm_k = eng.TOPK_NORM_K, .keep = eng.keepOf(eng.mc.layers) };
         c.tf_vk_l0_dispatch(vk, c.VK_PIPE_ROUTE_TOPK, eng.s_route_topk, &pc_tk, @sizeOf(PcRouteTopk), 1, 1, 1);
 
-        const can_chain_mtp = eng.ts_on and eng.q4_mode and eng.s_chain_plan >= 0 and !gpuProfOn() and (!eng.ts_lm_head or !eng.headShortlistActive(eng.VOCAB) or eng.head_sl_shares_rot);
+        const can_chain_mtp = eng.ts_on and eng.q4_mode and eng.s_chain_plan >= 0 and !gpuProfOn();
         if (can_chain_mtp) eng.recordChainMtp40(ms, false);
         if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
 
