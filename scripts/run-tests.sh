@@ -312,6 +312,11 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
             "$ZIG" cc -O2 -DSLAB_BYTES='(64ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/p953_kernels_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/p953_kernels_test"
             env $vk_env "$out/p953_kernels_test"
         fi
+        if [ -f engine/vulkan_m1/shaders/spv/p953_gemv_sn64_mb.spv ] && [ -f tests/p953_batch_bitexact_test.c ]; then
+            echo "c test tests/p953_batch_bitexact_test.c"
+            "$ZIG" cc -O2 -Wall -Wextra -Werror -DSLAB_BYTES='(128ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/p953_batch_bitexact_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/p953_batch_bitexact_test"
+            env $vk_env "$out/p953_batch_bitexact_test"
+        fi
         if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_m2_bc.spv ] && [ -f tests/ts_bitcos_vk_test.c ]; then
             echo "c test tests/ts_bitcos_vk_test.c"
             "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/ts_bitcos_vk_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_bitcos_vk_test"
