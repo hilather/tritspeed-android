@@ -1,0 +1,81 @@
+#version 450
+
+// Stage 2b/2d of two-stage output head (TF_VK_HEAD_SHORTLIST):
+// Scans the 2048-bin radix histogram descending to find the exact k_target threshold bin,
+// records metadata in META[tok*8..], and clears HIST[tok*2048..] back to 0 for the next pass/step.
+// Dispatch: (1, n_tok, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) buffer HistBuf { uint HIST[]; };  // [n_tok_max * 2048]
+layout(set = 0, binding = 1) buffer MetaBuf { uint META[]; };  // [n_tok_max * 8]
+
+layout(push_constant) uniform PC {
+    uint k_target;
+    uint pass;    // 0 = scan1, 1 = scan2
+    uint tok_off;
+    uint _pad;
+} pc;
+
+shared uint sh_chunk[64];
+
+void main() {
+    uint lane = gl_LocalInvocationID.x;
+    uint tok = pc.tok_off + gl_WorkGroupID.y;
+    uint hbase = tok * 2048u;
+    uint mbase = tok * 8u;
+
+    uint chunk_sum = 0u;
+    uint c0 = lane * 32u;
+    for (uint j = 0u; j < 32u; ++j) {
+        chunk_sum += HIST[hbase + c0 + j];
+    }
+    sh_chunk[lane] = chunk_sum;
+    barrier();
+
+    if (lane == 0u) {
+        uint want = (pc.pass == 0u) ? pc.k_target : META[mbase + 2u];
+        uint acc = 0u;
+        uint found_chunk = 0u;
+        bool found = false;
+        for (int c = 63; c >= 0; --c) {
+            uint cs = sh_chunk[c];
+            if (acc + cs >= want) {
+                found_chunk = uint(c);
+                found = true;
+                break;
+            }
+            acc += cs;
+        }
+        uint found_bin = 0u;
+        if (found) {
+            uint b0 = found_chunk * 32u;
+            for (int j = 31; j >= 0; --j) {
+                uint cnt = HIST[hbase + b0 + uint(j)];
+                if (acc + cnt >= want) {
+                    found_bin = b0 + uint(j);
+                    break;
+                }
+                acc += cnt;
+            }
+        }
+        if (pc.pass == 0u) {
+            META[mbase + 0u] = found_bin;                          // prefix1
+            META[mbase + 1u] = acc;                                // above1
+            META[mbase + 2u] = (want > acc) ? (want - acc) : 0u;   // rem1
+        } else {
+            uint prefix1 = META[mbase + 0u];
+            uint above1  = META[mbase + 1u];
+            META[mbase + 3u] = (prefix1 << 11u) | found_bin;       // thresh22
+            META[mbase + 4u] = (want > acc) ? (want - acc) : 0u;   // eq_need
+            META[mbase + 5u] = 0u;                                 // out_count
+            META[mbase + 6u] = 0u;                                 // eq_taken
+            META[mbase + 7u] = above1 + acc;                       // strict_count
+        }
+    }
+    barrier();
+
+    // Clear HIST for the next pass or next decode step (after lane 0 finishes reading HIST).
+    for (uint j = 0u; j < 32u; ++j) {
+        HIST[hbase + c0 + j] = 0u;
+    }
+}

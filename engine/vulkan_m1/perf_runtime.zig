@@ -1051,6 +1051,8 @@ pub const LoadSigInput = struct {
     heat_file: ?[]const u8 = null,
     lora_path: ?[]const u8 = null,
     lora_bf16: ?[]const u8 = null,
+    head_shortlist: ?[]const u8 = null,
+    head_proxy: ?[]const u8 = null,
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -1112,6 +1114,20 @@ pub fn computeLoadSig(in: LoadSigInput) u64 {
         h.update(lp);
         if (truthyEnv(in.lora_bf16)) h.update(&[_]u8{0xfd});
         h.update(&[_]u8{0xff});
+    }
+    if (nonEmpty(in.head_shortlist)) |hs| {
+        const sl_n = std.fmt.parseInt(u32, hs, 10) catch 0;
+        if (sl_n > 0) {
+            h.update(&[_]u8{0xfc});
+            h.update(std.mem.asBytes(&sl_n));
+            if (nonEmpty(in.head_proxy)) |hp| {
+                h.update(&[_]u8{1});
+                h.update(hp);
+            } else {
+                h.update(&[_]u8{0});
+            }
+            h.update(&[_]u8{0xff});
+        }
     }
 
     return h.final();

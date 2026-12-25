@@ -1,0 +1,92 @@
+#version 450
+
+// Stage 2a/2c/2e of two-stage output head (TF_VK_HEAD_SHORTLIST):
+// Two-pass 11-bit order-preserving IEEE-754 radix histogram + shortlist emit (22-bit threshold precision,
+// finer than both BF16 and FP16!). Uses 8 KB SLM (2048 bins x 4B), well inside Vulkan's 16 KB guaranteed min.
+//
+// Dispatch: (64, n_tok, 1) with 64 threads/group (4096 threads/token).
+//   pass == 0: histogram top 11 bits (key >> 21) over PROXY[tok * proxy_stride + 0..vocab) -> HIST[tok * 2048..]
+//   pass == 1: histogram mid 11 bits ((key >> 10) & 2047) for elements with (key >> 21) == prefix1 -> HIST[tok * 2048..]
+//   pass == 2: emit exact k_target distinct row IDs into SL_IDS[tok * sl_stride + 0..k_target):
+//              every row with k22 > thresh22 plus eq_need rows with k22 == thresh22.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer ProxBuf { float PROXY[]; };
+layout(set = 0, binding = 1) buffer HistBuf          { uint HIST[]; };    // [n_tok_max * 2048]
+layout(set = 0, binding = 2) buffer MetaBuf          { uint META[]; };    // [n_tok_max * 8]
+layout(set = 0, binding = 3) writeonly buffer SlBuf  { uint SL_IDS[]; };  // [n_tok_max * sl_stride]
+
+layout(push_constant) uniform PC {
+    uint vocab;
+    uint k_target;
+    uint proxy_stride;
+    uint sl_stride;
+    uint pass;    // 0 = hist1, 1 = hist2, 2 = emit
+    uint tok_off;
+} pc;
+
+shared uint sh_hist[2048];
+
+// Monotonic IEEE-754 float -> uint32 order-preserving key (NaN -> 0, -inf -> 0x007FFFFF, +inf -> 0xFF800000).
+uint float_to_sortable(float x) {
+    uint u = floatBitsToUint(x);
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return 0u;
+    uint mask = ((u & 0x80000000u) != 0u) ? 0xFFFFFFFFu : 0x80000000u;
+    return u ^ mask;
+}
+
+void main() {
+    uint lid = gl_LocalInvocationID.x;
+    uint tok = pc.tok_off + gl_WorkGroupID.y;
+    uint gid = gl_WorkGroupID.x * 64u + lid;
+    uint stride = gl_NumWorkGroups.x * 64u;
+    uint pbase = tok * pc.proxy_stride;
+    uint hbase = tok * 2048u;
+    uint mbase = tok * 8u;
+
+    if (pc.pass == 0u) {
+        for (uint b = lid; b < 2048u; b += 64u) sh_hist[b] = 0u;
+        barrier();
+        for (uint i = gid; i < pc.vocab; i += stride) {
+            uint k = float_to_sortable(PROXY[pbase + i]);
+            atomicAdd(sh_hist[k >> 21u], 1u);
+        }
+        barrier();
+        for (uint b = lid; b < 2048u; b += 64u) {
+            uint c = sh_hist[b];
+            if (c != 0u) atomicAdd(HIST[hbase + b], c);
+        }
+    } else if (pc.pass == 1u) {
+        uint prefix1 = META[mbase + 0u];
+        for (uint b = lid; b < 2048u; b += 64u) sh_hist[b] = 0u;
+        barrier();
+        for (uint i = gid; i < pc.vocab; i += stride) {
+            uint k = float_to_sortable(PROXY[pbase + i]);
+            if ((k >> 21u) == prefix1) {
+                atomicAdd(sh_hist[(k >> 10u) & 2047u], 1u);
+            }
+        }
+        barrier();
+        for (uint b = lid; b < 2048u; b += 64u) {
+            uint c = sh_hist[b];
+            if (c != 0u) atomicAdd(HIST[hbase + b], c);
+        }
+    } else {
+        uint thresh22 = META[mbase + 3u];
+        uint eq_need  = META[mbase + 4u];
+        uint sbase    = tok * pc.sl_stride;
+        for (uint i = gid; i < pc.vocab; i += stride) {
+            uint k22 = float_to_sortable(PROXY[pbase + i]) >> 10u;
+            if (k22 > thresh22) {
+                uint pos = atomicAdd(META[mbase + 5u], 1u);
+                if (pos < pc.k_target) SL_IDS[sbase + pos] = i;
+            } else if (k22 == thresh22) {
+                uint prev = atomicAdd(META[mbase + 6u], 1u);
+                if (prev < eq_need) {
+                    uint pos = atomicAdd(META[mbase + 5u], 1u);
+                    if (pos < pc.k_target) SL_IDS[sbase + pos] = i;
+                }
+            }
+        }
+    }
+}

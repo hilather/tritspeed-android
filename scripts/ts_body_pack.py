@@ -69,17 +69,22 @@ SIGN_ENTRY_BYTES = 24
 MATRIX_ENTRY_BYTES = 80
 GEAR_P953 = 0
 GEAR_P2731 = 1
+GEAR_PTQ1 = 2
 NO_SPECIAL_GEAR = 0xFF
 NO_ROT_SIGN = 0xFFFFFFFF
+HEAD_PROXY_NAME = "lm_head.proxy"
+QWEN4_DEFAULT_VOCAB = 248320
+QWEN4_DEFAULT_SPECIAL_START = 248044  # 276 chat/think/control special rows (248044..248319)
 
 PLANE_WEIGHTS = {
     "P953": (9, 5, 3),
     "P2731": (27, 9, 3, 1),
+    "PTQ1": (1,),
 }
-GEAR_ID = {"P953": GEAR_P953, "P2731": GEAR_P2731}
-GEAR_NAME = {GEAR_P953: "P953", GEAR_P2731: "P2731"}
+GEAR_ID = {"P953": GEAR_P953, "P2731": GEAR_P2731, "PTQ1": GEAR_PTQ1}
+GEAR_NAME = {GEAR_P953: "P953", GEAR_P2731: "P2731", GEAR_PTQ1: "PTQ1"}
 
-DEFAULT_ROT_SEEDS = {2048: 404, 512: 505, 256: 606}
+DEFAULT_ROT_SEEDS = {2048: 404, 512: 505, 256: 606, 128: 0}
 SKIP_SUBSTRINGS = ("embed_tokens", "indexer.index_qk_proj", "mtp.")
 
 
@@ -320,6 +325,111 @@ def decode_phone_rows(raw_u8: np.ndarray, gear: str, cols: int) -> np.ndarray:
     nb128 = cols // 128
     P = len(PLANE_WEIGHTS[gear])
     return decode_ptq_planes(raw_u8.reshape(raw_u8.shape[0], nb128, P, 28), gear)
+
+
+def quantize_ptq1_rows(w_f32: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """Quantize rotated float32 rows [rows, K] (K % 128 == 0) into 1-plane per-128 PTQ1.
+
+    Matches the #35 head shortlist recipe: threshold 0.5 * absmean per 128-weight group,
+    least-squares FP16 scale s = (g * t).sum / max(|t|.sum, 1).
+    Returns (trits_pm1 [rows, K/128, 1, 128] int8, scales_f16 [rows, K/128] float16).
+    """
+    rows, cols = w_f32.shape
+    assert cols % 128 == 0, f"PTQ1 requires cols % 128 == 0, got {cols}"
+    nb128 = cols // 128
+    g = np.asarray(w_f32, dtype=np.float32).reshape(rows, nb128, 128)
+    a = np.abs(g).mean(axis=-1, keepdims=True)
+    trits = (g > (0.5 * a)).astype(np.int8) - (g < (-0.5 * a)).astype(np.int8)
+    tf = trits.astype(np.float32)
+    denom = np.maximum(np.abs(tf).sum(axis=-1), 1.0)
+    scales = (g * tf).sum(axis=-1) / denom
+    return trits[:, :, None, :], np.asarray(scales, dtype="<f2")
+
+
+def encode_f32_to_ptq1_bytes(w_f32: np.ndarray, row_chunk: int = 8192) -> bytes:
+    """Quantize rotated float32 [rows, K] -> packed PTQ1 bytes [rows, (K/128) * 28]."""
+    rows, cols = w_f32.shape
+    row_bytes = row_bytes_for_gear("PTQ1", cols)
+    buf = bytearray(rows * row_bytes)
+    mv = memoryview(buf)
+    for r0 in range(0, rows, row_chunk):
+        r1 = min(rows, r0 + row_chunk)
+        trits, sc = quantize_ptq1_rows(w_f32[r0:r1])
+        enc = encode_ptq_planes(trits, sc)
+        mv[r0 * row_bytes : r1 * row_bytes] = enc.tobytes()
+    return bytes(buf)
+
+
+def build_lm_head_proxy_bytes(sp: dict[str, Any], row_chunk: int = 8192) -> bytes:
+    """Build full-vocabulary 1-plane PTQ1 proxy bytes for an lm_head spec (regular P953 + special P2731 rows).
+
+    Both regular rows and special P2731 rows are decoded to their rotated float32 weights and
+    quantized per-128 with threshold 0.5*absmean + least-squares FP16 scale, placed at their true
+    vocab row indices 0..rows-1.
+    """
+    rows = sp["rows"]
+    cols = sp["cols"]
+    gear = sp["gear"]
+    row_bytes = row_bytes_for_gear("PTQ1", cols)
+    buf = bytearray(rows * row_bytes)
+    mv = memoryview(buf)
+
+    if sp["kind"] == "split_head":
+        reg = sp["pkg_reg"]
+        reg_p = _to_numpy(reg["planes_u8"])
+        reg_s = _to_numpy(reg["scales_fp16"])
+        spc = sp["pkg_spc"]
+        spc_p = _to_numpy(spc["planes_u8"])
+        spc_s = _to_numpy(spc["scales_fp16"])
+        sp_ids = sp["special_ids"]
+        spc_rows = len(sp_ids)
+        tail_contiguous = np.array_equal(sp_ids, np.arange(rows - spc_rows, rows, dtype=np.uint32))
+
+        if tail_contiguous:
+            n_reg = reg_p.shape[0]
+            for r0 in range(0, n_reg, row_chunk):
+                r1 = min(n_reg, r0 + row_chunk)
+                w_f32 = unpack_g256_f32(reg_p[r0:r1], reg_s[r0:r1], gear)
+                trits, sc = quantize_ptq1_rows(w_f32)
+                mv[r0 * row_bytes : r1 * row_bytes] = encode_ptq_planes(trits, sc).tobytes()
+        else:
+            sp_set = set(int(x) for x in sp_ids.tolist())
+            reg_to_full = [r for r in range(rows) if r not in sp_set]
+            n_reg = reg_p.shape[0]
+            assert len(reg_to_full) == n_reg
+            for r0 in range(0, n_reg, row_chunk):
+                r1 = min(n_reg, r0 + row_chunk)
+                w_f32 = unpack_g256_f32(reg_p[r0:r1], reg_s[r0:r1], gear)
+                trits, sc = quantize_ptq1_rows(w_f32)
+                enc = encode_ptq_planes(trits, sc).reshape(r1 - r0, row_bytes)
+                for local_i in range(r1 - r0):
+                    full_r = reg_to_full[r0 + local_i]
+                    mv[full_r * row_bytes : (full_r + 1) * row_bytes] = enc[local_i].tobytes()
+
+        sp_f32 = unpack_g256_f32(spc_p, spc_s, sp["special_gear"])
+        sp_trits, sp_sc = quantize_ptq1_rows(sp_f32)
+        sp_enc = encode_ptq_planes(sp_trits, sp_sc).reshape(spc_rows, row_bytes)
+        for si, rid in enumerate(sp_ids.tolist()):
+            mv[rid * row_bytes : (rid + 1) * row_bytes] = sp_enc[si].tobytes()
+        return bytes(buf)
+
+    pkg = sp["pkg"]
+    p_u8 = _to_numpy(pkg["planes_u8"])
+    s_f16 = _to_numpy(pkg["scales_fp16"])
+    for r0 in range(0, rows, row_chunk):
+        r1 = min(rows, r0 + row_chunk)
+        w_f32 = unpack_g256_f32(p_u8[r0:r1], s_f16[r0:r1], gear)
+        trits, sc = quantize_ptq1_rows(w_f32)
+        mv[r0 * row_bytes : r1 * row_bytes] = encode_ptq_planes(trits, sc).tobytes()
+    if sp["pkg_spc"] is not None and sp["special_ids"] is not None:
+        spc = sp["pkg_spc"]
+        sp_ids = sp["special_ids"]
+        sp_f32 = unpack_g256_f32(_to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"]), sp["special_gear"])
+        sp_trits, sp_sc = quantize_ptq1_rows(sp_f32)
+        sp_enc = encode_ptq_planes(sp_trits, sp_sc).reshape(len(sp_ids), row_bytes)
+        for si, rid in enumerate(sp_ids.tolist()):
+            mv[rid * row_bytes : (rid + 1) * row_bytes] = sp_enc[si].tobytes()
+    return bytes(buf)
 
 
 def repack_g256_to_ptq_bytes(
@@ -678,7 +788,7 @@ def sha256_file(path: Path) -> bytes:
     return h.digest()
 
 
-def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None) -> None:
+def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, emit_head_proxy: bool = True) -> None:
     if note_path is None:
         auto_note = src_pt.parent / "NOTE-FOR-PHONE.md"
         if auto_note.is_file():
@@ -689,6 +799,21 @@ def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None) -> Non
     specs = _extract_matrix_specs(ckpt, note_info)
     if not specs:
         raise SystemExit("REFUSE: no P953/P2731 matrices found in input")
+
+    if emit_head_proxy:
+        lm_sp = next((s for s in specs if s["name"] == "lm_head.weight"), None)
+        if lm_sp is not None and not any(s["name"] == HEAD_PROXY_NAME for s in specs):
+            specs.append({
+                "raw_name": HEAD_PROXY_NAME,
+                "name": HEAD_PROXY_NAME,
+                "kind": "lm_proxy",
+                "rows": lm_sp["rows"],
+                "cols": lm_sp["cols"],
+                "gear": "PTQ1",
+                "special_gear": None,
+                "src_lm": lm_sp,
+                "special_ids": lm_sp["special_ids"],
+            })
 
     src_sha = sha256_file(src_pt)
     sign_order = [256, 512, 2048]
@@ -743,7 +868,30 @@ def pack_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None) -> Non
                 cur_data += pad
             mat_data_off = cur_data
 
-            if sp["kind"] == "split_head":
+            if sp["kind"] == "lm_proxy":
+                proxy_raw = build_lm_head_proxy_bytes(sp["src_lm"])
+                assert len(proxy_raw) == mat_data_bytes
+                f.write(proxy_raw)
+                cur_data += mat_data_bytes
+                total_w_bytes += mat_data_bytes
+
+                sp_ids = sp["special_ids"]
+                if sp_ids is not None and len(sp_ids) > 0:
+                    pad = _align_up(cur_data, 64) - cur_data
+                    if pad:
+                        f.write(b"\x00" * pad)
+                        cur_data += pad
+                    sp_ids_off = cur_data
+                    f.write(np.ascontiguousarray(sp_ids, dtype="<u4").tobytes())
+                    cur_data += len(sp_ids) * 4
+                    sp_cnt = len(sp_ids)
+                else:
+                    sp_ids_off = 0
+                    sp_cnt = 0
+                sp_gear_id = NO_SPECIAL_GEAR
+                sp_data_off = 0
+                sp_data_bytes = 0
+            elif sp["kind"] == "split_head":
                 reg = sp["pkg_reg"]
                 reg_planes = _to_numpy(reg["planes_u8"])
                 reg_scales = _to_numpy(reg["scales_fp16"])
@@ -1047,10 +1195,309 @@ def check_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, max_r
                     if diff != 0.0:
                         raise SystemExit(f"FAIL: {name} row {r} max_diff={diff}")
 
+        # Verify optional lm_head.proxy if present in body_ts.bin
+        if HEAD_PROXY_NAME in pack["matrices"]:
+            lm_sp = next((s for s in specs if s["name"] == "lm_head.weight"), None)
+            if lm_sp is None:
+                raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} present without lm_head.weight")
+            pm = pack["matrices"][HEAD_PROXY_NAME]
+            rows, cols = lm_sp["rows"], lm_sp["cols"]
+            assert pm["gear"] == "PTQ1" and pm["rows"] == rows and pm["cols"] == cols
+            assert pm["special_gear"] is None and pm["special_data_off"] == 0 and pm["special_data_bytes"] == 0
+            sp_ids = lm_sp["special_ids"]
+            if sp_ids is not None and len(sp_ids) > 0:
+                assert pm["special_count"] == len(sp_ids)
+                f.seek(pm["special_ids_off"])
+                got_p_ids = np.frombuffer(f.read(pm["special_count"] * 4), dtype="<u4")
+                if not np.array_equal(got_p_ids, sp_ids):
+                    raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} special_ids mismatch")
+            rb_p = row_bytes_for_gear("PTQ1", cols)
+            if lm_sp["kind"] == "split_head":
+                reg = lm_sp["pkg_reg"]
+                spc = lm_sp["pkg_spc"]
+                reg_p, reg_s = _to_numpy(reg["planes_u8"]), _to_numpy(reg["scales_fp16"])
+                spc_p, spc_s = _to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"])
+                sp_set = set(int(x) for x in sp_ids.tolist())
+                reg_to_full = [r for r in range(rows) if r not in sp_set]
+                n_reg = reg_p.shape[0]
+                sample = list(range(min(n_reg, 32)))
+                if n_reg > 32:
+                    sample += list(range(max(len(sample), n_reg - 32), n_reg))
+                for ri in sample:
+                    full_r = reg_to_full[ri]
+                    f.seek(pm["data_off"] + full_r * rb_p)
+                    got_r = decode_phone_rows(np.frombuffer(f.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
+                    ref_w = unpack_g256_f32(reg_p[ri : ri + 1], reg_s[ri : ri + 1], lm_sp["gear"])
+                    rt, rs = quantize_ptq1_rows(ref_w)
+                    ref_r = decode_ptq_planes(encode_ptq_planes(rt, rs), "PTQ1")
+                    diff = float(np.max(np.abs(got_r - ref_r)))
+                    worst_diff = max(worst_diff, diff)
+                    checked_rows += 1
+                    if diff != 0.0:
+                        raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} reg row {full_r} max_diff={diff}")
+                sp_f32 = unpack_g256_f32(spc_p, spc_s, lm_sp["special_gear"])
+                st, ss = quantize_ptq1_rows(sp_f32)
+                sp_ref = decode_ptq_planes(encode_ptq_planes(st, ss), "PTQ1")
+                for si, rid in enumerate(sp_ids.tolist()):
+                    f.seek(pm["data_off"] + rid * rb_p)
+                    got_r = decode_phone_rows(np.frombuffer(f.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
+                    diff = float(np.max(np.abs(got_r[0] - sp_ref[si])))
+                    worst_diff = max(worst_diff, diff)
+                    checked_rows += 1
+                    if diff != 0.0:
+                        raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} special row {rid} max_diff={diff}")
+
     print(
         f"ts_body_pack CHECK PASS: {len(specs)} matrices, {checked_rows} rows verified bit-exact "
         f"(max_abs_diff={worst_diff:.3e})"
     )
+
+
+# ---------------------------------------------------------------- Standalone Q4/BF16 safetensors head proxy packer
+def _fwht_rotate_rows(W: np.ndarray, signs: np.ndarray) -> np.ndarray:
+    """Vectorized blockwise signed FWHT over rows W [rows, K] (K % len(signs) == 0).
+
+    Computes (W_blk * signs) @ H_B / sqrt(B) which satisfies (W_rot @ x_rot) == (W @ x)
+    where x_rot = (H_B @ (signs * x)) / sqrt(B) (symmetric Hadamard H_B == H_B^T).
+    """
+    rows, cols = W.shape
+    B = len(signs)
+    assert cols % B == 0 and (B & (B - 1)) == 0
+    nb = cols // B
+    v = (np.asarray(W, dtype=np.float32).reshape(rows, nb, B) * signs.astype(np.float32)[None, None, :])
+    h = 1
+    while h < B:
+        v = v.reshape(rows, nb, -1, 2, h)
+        a = v[:, :, :, 0, :] + v[:, :, :, 1, :]
+        b = v[:, :, :, 0, :] - v[:, :, :, 1, :]
+        v = np.stack([a, b], axis=3).reshape(rows, nb, B)
+        h <<= 1
+    return (v * np.float32(1.0 / math.sqrt(float(B)))).reshape(rows, cols)
+
+
+def _locate_lm_head_safetensor(src_path: Path) -> tuple[Path, dict[str, Any], int]:
+    """Locate lm_head.weight in a single .safetensors file or a model directory."""
+    if src_path.is_dir():
+        idx_p = src_path / "model.safetensors.index.json"
+        if idx_p.is_file():
+            idx = json.loads(idx_p.read_text(encoding="utf-8"))
+            wm = idx.get("weight_map", {})
+            if "lm_head.weight" not in wm:
+                raise SystemExit(f"REFUSE: lm_head.weight not found in {idx_p}")
+            st_path = src_path / wm["lm_head.weight"]
+        else:
+            st_path = src_path / "model.safetensors"
+            if not st_path.is_file():
+                cands = sorted(src_path.glob("*.safetensors"))
+                st_path = cands[0] if cands else st_path
+    else:
+        st_path = src_path
+    if not st_path.is_file():
+        raise SystemExit(f"REFUSE: safetensors file not found: {st_path}")
+    with open(st_path, "rb") as f:
+        hlen = struct.unpack("<Q", f.read(8))[0]
+        hdr = json.loads(f.read(hlen).decode("utf-8"))
+    if "lm_head.weight" not in hdr:
+        raise SystemExit(f"REFUSE: lm_head.weight not found in {st_path}")
+    return st_path, hdr["lm_head.weight"], 8 + hlen
+
+
+def _read_safetensor_rows_f32(f: Any, data_base: int, meta: dict[str, Any], r0: int, r1: int) -> np.ndarray:
+    dtype = meta["dtype"]
+    rows, cols = int(meta["shape"][0]), int(meta["shape"][1])
+    assert 0 <= r0 <= r1 <= rows
+    off0, off1 = int(meta["data_offsets"][0]), int(meta["data_offsets"][1])
+    elem_bytes = {"BF16": 2, "F16": 2, "F32": 4}.get(dtype)
+    if elem_bytes is None:
+        raise SystemExit(f"REFUSE: unsupported lm_head.weight dtype {dtype} (expected BF16/F16/F32)")
+    assert off1 - off0 == rows * cols * elem_bytes
+    f.seek(data_base + off0 + r0 * cols * elem_bytes)
+    raw = f.read((r1 - r0) * cols * elem_bytes)
+    if dtype == "BF16":
+        u16 = np.frombuffer(raw, dtype="<u2")
+        u32 = u16.astype(np.uint32) << np.uint32(16)
+        return u32.view("<f4").reshape(r1 - r0, cols)
+    if dtype == "F16":
+        return np.frombuffer(raw, dtype="<f2").astype(np.float32).reshape(r1 - r0, cols)
+    return np.frombuffer(raw, dtype="<f4").reshape(r1 - r0, cols).copy()
+
+
+def _resolve_proxy_signs(rot_block: int, note_info: dict[str, Any]) -> tuple[np.ndarray, int]:
+    if rot_block not in (128, 256, 512, 2048):
+        raise SystemExit(f"REFUSE: --rot-block must be one of 128, 256, 512, 2048; got {rot_block}")
+    if rot_block in note_info.get("signs", {}):
+        seed = int(note_info.get("seeds", {}).get(rot_block, DEFAULT_ROT_SEEDS[rot_block]))
+        return note_info["signs"][rot_block], seed
+    if rot_block == 128 and rot_block not in note_info.get("seeds", {}):
+        # Pure H128 (all +1 signs), matching #35 p35_head_shortlist.py
+        return np.ones(128, dtype=np.int8), 0
+    seed = int(note_info.get("seeds", {}).get(rot_block, DEFAULT_ROT_SEEDS[rot_block]))
+    return np.random.RandomState(seed).choice([-1, 1], size=rot_block).astype(np.int8), seed
+
+
+def _resolve_proxy_special_ids(rows: int, special_start: int | None, note_info: dict[str, Any]) -> np.ndarray:
+    if special_start is not None:
+        if special_start < 0 or special_start >= rows:
+            return np.zeros(0, dtype=np.uint32)
+        return np.arange(special_start, rows, dtype=np.uint32)
+    if note_info.get("special_row_ids") is not None:
+        ids = [int(x) for x in note_info["special_row_ids"] if 0 <= int(x) < rows]
+        return np.asarray(ids, dtype=np.uint32)
+    if note_info.get("special_row_start") is not None:
+        s0 = int(note_info["special_row_start"])
+        if 0 <= s0 < rows:
+            return np.arange(s0, rows, dtype=np.uint32)
+    if rows == QWEN4_DEFAULT_VOCAB:
+        return np.arange(QWEN4_DEFAULT_SPECIAL_START, rows, dtype=np.uint32)
+    return np.zeros(0, dtype=np.uint32)
+
+
+def pack_head_proxy(
+    src_path: Path,
+    dst_bin: Path,
+    rot_block: int = 128,
+    special_start: int | None = None,
+    note_path: Path | None = None,
+    row_chunk: int = 8192,
+) -> None:
+    """Build a standalone TFVTSBD1 head_proxy.bin (lm_head.proxy, PTQ1) from a BF16/F16/F32 safetensors model."""
+    st_path, meta, data_base = _locate_lm_head_safetensor(src_path)
+    if note_path is None:
+        auto_note = st_path.parent / "NOTE-FOR-PHONE.md"
+        if auto_note.is_file():
+            note_path = auto_note
+    note_info = parse_note_for_phone(note_path) if note_path is not None else {}
+    rows, cols = int(meta["shape"][0]), int(meta["shape"][1])
+    assert cols % 128 == 0 and cols % rot_block == 0, f"cols={cols} incompatible with rot_block={rot_block}"
+    signs, seed = _resolve_proxy_signs(rot_block, note_info)
+    sp_ids = _resolve_proxy_special_ids(rows, special_start, note_info)
+    src_sha = sha256_file(st_path)
+
+    name_b = HEAD_PROXY_NAME.encode("utf-8")
+    n_signs = 1
+    n_matrices = 1
+    signs_off = HEADER_BYTES
+    index_off = signs_off + n_signs * SIGN_ENTRY_BYTES
+    names_off = index_off + n_matrices * MATRIX_ENTRY_BYTES
+    names_bytes = len(name_b)
+    sign_data_off = _align_up(names_off + names_bytes, 64)
+    data_off = _align_up(sign_data_off + rot_block, ALIGN)
+
+    row_bytes = row_bytes_for_gear("PTQ1", cols)
+    mat_data_bytes = rows * row_bytes
+    tmp_bin = dst_bin.with_suffix(dst_bin.suffix + ".tmp")
+
+    with open(st_path, "rb") as sf, open(tmp_bin, "wb") as f:
+        f.write(b"\x00" * data_off)
+        cur_data = data_off
+        mat_data_off = cur_data
+        for r0 in range(0, rows, row_chunk):
+            r1 = min(rows, r0 + row_chunk)
+            w_f32 = _read_safetensor_rows_f32(sf, data_base, meta, r0, r1)
+            w_rot = _fwht_rotate_rows(w_f32, signs)
+            trits, sc = quantize_ptq1_rows(w_rot)
+            f.write(encode_ptq_planes(trits, sc).tobytes())
+        cur_data += mat_data_bytes
+
+        sp_cnt = len(sp_ids)
+        if sp_cnt > 0:
+            pad = _align_up(cur_data, 64) - cur_data
+            if pad:
+                f.write(b"\x00" * pad)
+                cur_data += pad
+            sp_ids_off = cur_data
+            f.write(np.ascontiguousarray(sp_ids, dtype="<u4").tobytes())
+            cur_data += sp_cnt * 4
+        else:
+            sp_ids_off = 0
+
+        pad = _align_up(cur_data, ALIGN) - cur_data
+        if pad:
+            f.write(b"\x00" * pad)
+            cur_data += pad
+        file_bytes = cur_data
+
+        hdr = bytearray(HEADER_BYTES)
+        struct.pack_into(
+            "<8sIIIIQQQQQQ32s",
+            hdr,
+            0,
+            MAGIC,
+            VERSION,
+            ALIGN,
+            n_signs,
+            n_matrices,
+            signs_off,
+            index_off,
+            names_off,
+            names_bytes,
+            data_off,
+            file_bytes,
+            src_sha,
+        )
+        entry = struct.pack(
+            "<IIIIIIIBBHQQIIQQQ",
+            0,
+            names_bytes,
+            rows,
+            cols,
+            rot_block,
+            seed,
+            0,
+            GEAR_PTQ1,
+            NO_SPECIAL_GEAR,
+            0,
+            mat_data_off,
+            mat_data_bytes,
+            sp_cnt,
+            0,
+            sp_ids_off,
+            0,
+            0,
+        )
+        f.seek(0)
+        f.write(hdr)
+        f.write(struct.pack("<IIQQ", rot_block, seed, sign_data_off, 0))
+        f.write(entry)
+        f.write(name_b)
+        f.seek(sign_data_off)
+        f.write(np.ascontiguousarray(signs, dtype=np.int8).tobytes())
+
+    os.replace(tmp_bin, dst_bin)
+    print(
+        f"ts_body_pack: wrote head proxy {dst_bin} ({file_bytes / (1024 * 1024):.2f} MiB, "
+        f"{rows}x{cols}, rot_B={rot_block}, forced_special={sp_cnt})"
+    )
+
+
+def check_head_proxy(src_path: Path, dst_bin: Path, sample_rows: int = 128) -> None:
+    """Verify standalone head_proxy.bin bit-exactly against safetensors lm_head.weight."""
+    st_path, meta, data_base = _locate_lm_head_safetensor(src_path)
+    pack = read_body_pack_header(dst_bin)
+    assert HEAD_PROXY_NAME in pack["matrices"], f"FAIL: {HEAD_PROXY_NAME} missing from {dst_bin}"
+    pm = pack["matrices"][HEAD_PROXY_NAME]
+    rows, cols = int(meta["shape"][0]), int(meta["shape"][1])
+    assert pm["gear"] == "PTQ1" and pm["rows"] == rows and pm["cols"] == cols
+    signs = pack["signs"][pm["rot_sign_idx"]]["data"]
+    rb_p = row_bytes_for_gear("PTQ1", cols)
+
+    check_ids = list(range(min(rows, sample_rows // 2)))
+    if rows > sample_rows // 2:
+        check_ids += list(range(max(len(check_ids), rows - sample_rows // 2), rows))
+    worst = 0.0
+    with open(st_path, "rb") as sf, open(dst_bin, "rb") as pf:
+        for rid in check_ids:
+            w_f32 = _read_safetensor_rows_f32(sf, data_base, meta, rid, rid + 1)
+            w_rot = _fwht_rotate_rows(w_f32, signs)
+            rt, rs = quantize_ptq1_rows(w_rot)
+            ref = decode_ptq_planes(encode_ptq_planes(rt, rs), "PTQ1")
+            pf.seek(pm["data_off"] + rid * rb_p)
+            got = decode_phone_rows(np.frombuffer(pf.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
+            diff = float(np.max(np.abs(got - ref)))
+            worst = max(worst, diff)
+            if diff != 0.0:
+                raise SystemExit(f"FAIL: head_proxy row {rid} max_diff={diff}")
+    print(f"ts_body_pack CHECK-HEAD-PROXY PASS: {len(check_ids)} rows verified bit-exact (max_abs_diff={worst:.3e})")
 
 
 # ---------------------------------------------------------------- Self-test
@@ -1197,8 +1644,12 @@ def self_test(out_dir: Path) -> None:
     assert "model.language_model.layers.0.linear_attn.in_proj_qkv.weight" in meta["matrices"]
     assert meta["matrices"]["lm_head.weight"]["special_count"] == 16
     assert meta["matrices"]["lm_head.weight"]["special_gear"] == "P2731"
+    assert HEAD_PROXY_NAME in meta["matrices"]
+    assert meta["matrices"][HEAD_PROXY_NAME]["gear"] == "PTQ1"
+    assert meta["matrices"][HEAD_PROXY_NAME]["special_count"] == 16
+    assert meta["matrices"][HEAD_PROXY_NAME]["special_gear"] is None
 
-    # Also write golden f32 reference rows (P953 + P2731) so ts_body.zig can cross-check bit-exact decoding!
+    # Also write golden f32 reference rows (P953 + P2731 + PTQ1 proxy) so ts_body.zig can cross-check bit-exact decoding!
     qkv_ref = unpack_g256_f32(
         _to_numpy(tensors["model.layers.0.linear_attn.in_proj_qkv.weight"]["planes_u8"])[:2],
         _to_numpy(tensors["model.layers.0.linear_attn.in_proj_qkv.weight"]["scales_fp16"])[:2],
@@ -1209,8 +1660,56 @@ def self_test(out_dir: Path) -> None:
         _to_numpy(tensors["lm_head.weight"]["special_48_63"]["scales_fp16"])[:2],
         "P2731",
     )
+    reg0_f32 = unpack_g256_f32(
+        _to_numpy(tensors["lm_head.weight"]["regular_0_47"]["planes_u8"])[:1],
+        _to_numpy(tensors["lm_head.weight"]["regular_0_47"]["scales_fp16"])[:1],
+        "P953",
+    )
+    pr0_t, pr0_s = quantize_ptq1_rows(reg0_f32)
+    proxy_reg0_ref = decode_ptq_planes(encode_ptq_planes(pr0_t, pr0_s), "PTQ1")
+    ps0_t, ps0_s = quantize_ptq1_rows(spc_ref[:1])
+    proxy_spc0_ref = decode_ptq_planes(encode_ptq_planes(ps0_t, ps0_s), "PTQ1")
     (out_dir / "golden_qkv_row0.f32").write_bytes(np.ascontiguousarray(qkv_ref[0], dtype="<f4").tobytes())
     (out_dir / "golden_lm_spec0.f32").write_bytes(np.ascontiguousarray(spc_ref[0], dtype="<f4").tobytes())
+    (out_dir / "golden_lm_proxy0.f32").write_bytes(np.ascontiguousarray(proxy_reg0_ref[0], dtype="<f4").tobytes())
+    (out_dir / "golden_lm_proxy_spec0.f32").write_bytes(np.ascontiguousarray(proxy_spc0_ref[0], dtype="<f4").tobytes())
+
+    # 4. Test standalone BF16 safetensors -> head_proxy.bin (rot_B=128) with a planted top-1 row + forced special rows
+    st_rows, st_cols = 256, 2048
+    W_st = rng.randn(st_rows, st_cols).astype(np.float32) * 0.05
+    h_st = rng.randn(st_cols).astype(np.float32)
+    h_st = h_st / np.linalg.norm(h_st)
+    planted_row = 137
+    W_st[planted_row] = 0.5 * h_st  # strong planted top-1
+    # Convert to BF16 raw bytes and write minimal safetensors
+    w_bf16 = (W_st.view(np.uint32) >> np.uint32(16)).astype("<u2")
+    raw_st = w_bf16.tobytes()
+    st_hdr = json.dumps({
+        "lm_head.weight": {"dtype": "BF16", "shape": [st_rows, st_cols], "data_offsets": [0, len(raw_st)]}
+    }).encode("utf-8")
+    st_path = out_dir / "synthetic_lm_head.safetensors"
+    with open(st_path, "wb") as sf:
+        sf.write(struct.pack("<Q", len(st_hdr)))
+        sf.write(st_hdr)
+        sf.write(raw_st)
+    hp_path = out_dir / "head_proxy.bin"
+    pack_head_proxy(st_path, hp_path, rot_block=128, special_start=240)
+    check_head_proxy(st_path, hp_path)
+    hp_meta = read_body_pack_header(hp_path)
+    assert hp_meta["matrices"][HEAD_PROXY_NAME]["special_count"] == 16
+    assert hp_meta["matrices"][HEAD_PROXY_NAME]["rot_block"] == 128
+    # Verify planted top-1 wins in both exact BF16 head and PTQ1 proxy!
+    w_bf16_f32 = (w_bf16.astype(np.uint32) << np.uint32(16)).view(np.float32).reshape(st_rows, st_cols)
+    exact_scores = w_bf16_f32 @ h_st
+    with open(hp_path, "rb") as pf:
+        pm = hp_meta["matrices"][HEAD_PROXY_NAME]
+        pf.seek(pm["data_off"])
+        p_raw = np.frombuffer(pf.read(pm["data_bytes"]), dtype=np.uint8).reshape(st_rows, row_bytes_for_gear("PTQ1", st_cols))
+    p_w = decode_phone_rows(p_raw, "PTQ1", st_cols)
+    h_rot = _fwht_rotate(h_st, hp_meta["signs"][0]["data"]).astype(np.float32)
+    proxy_scores = p_w @ h_rot
+    assert int(np.argmax(exact_scores)) == planted_row, "Planted row should win exact head"
+    assert int(np.argmax(proxy_scores)) == planted_row, "Planted row should win PTQ1 proxy"
 
     # Cross-check against qwen4_stage2_planes.unpack_planes_g256 if torch + stage2 lab are importable
     stage2_dir = Path(__file__).resolve().parents[2] / "qwen4_stage2_lab"
@@ -1237,20 +1736,29 @@ def main() -> None:
     ap.add_argument("--check", action="store_true", help="Verify <planes.pt> against <body_ts.bin>")
     ap.add_argument("--self-test", metavar="DIR", help="Run full synthetic round-trip self-test into DIR")
     ap.add_argument("--note", metavar="PATH", help="Optional NOTE-FOR-PHONE.md path (auto-detected next to planes.pt)")
-    ap.add_argument("paths", nargs="*", help="<planes.pt> <body_ts.bin>")
+    ap.add_argument("--no-head-proxy", action="store_true", help="Do not emit lm_head.proxy (PTQ1) inside body_ts.bin")
+    ap.add_argument("--head-proxy", action="store_true", help="Build standalone head_proxy.bin from a BF16/F16/F32 safetensors model")
+    ap.add_argument("--check-head-proxy", action="store_true", help="Verify standalone head_proxy.bin against safetensors lm_head.weight")
+    ap.add_argument("--rot-block", type=int, default=128, help="Rotation block size for --head-proxy (128, 256, 512, 2048; default 128)")
+    ap.add_argument("--special-start", type=int, default=None, help="First forced special row ID for --head-proxy (default 248044 when V=248320)")
+    ap.add_argument("paths", nargs="*", help="<planes.pt|model_dir> <body_ts.bin|head_proxy.bin>")
     args = ap.parse_args()
 
     if args.self_test:
         self_test(Path(args.self_test))
         return
     if len(args.paths) != 2:
-        ap.error("expected <planes.pt> <body_ts.bin>")
+        ap.error("expected <planes.pt|model_dir> <body_ts.bin|head_proxy.bin>")
     src, dst = Path(args.paths[0]), Path(args.paths[1])
     note = Path(args.note) if args.note else None
-    if args.check:
+    if args.head_proxy:
+        pack_head_proxy(src, dst, rot_block=args.rot_block, special_start=args.special_start, note_path=note)
+    elif args.check_head_proxy:
+        check_head_proxy(src, dst)
+    elif args.check:
         check_body(src, dst, note)
     else:
-        pack_body(src, dst, note)
+        pack_body(src, dst, note, emit_head_proxy=not args.no_head_proxy)
 
 
 if __name__ == "__main__":

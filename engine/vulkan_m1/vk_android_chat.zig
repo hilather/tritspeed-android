@@ -140,6 +140,8 @@ fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
         .heat_file = getenvSlice("TF_VK_HEAT_FILE"),
         .lora_path = getenvSlice("TF_VK_LORA"),
         .lora_bf16 = getenvSlice("TF_VK_LORA_BF16"),
+        .head_shortlist = getenvSlice("TF_VK_HEAD_SHORTLIST"),
+        .head_proxy = getenvSlice("TF_VK_HEAD_PROXY"),
     });
 }
 var live_stats: perf.LiveStats = .{};
