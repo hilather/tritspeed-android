@@ -1,17 +1,17 @@
 #include <math.h>
 #include <stdio.h>
-#include <string.h>
+#include <stdlib.h>
 #include "../engine/vulkan_m1/vk_adpf_policy.h"
 
 #define CHECK(cond, msg) do { \
     if (!(cond)) { \
-        fprintf(stderr, "FAIL (%s:%d): %s\n", __FILE__, __LINE__, (msg)); \
+        fprintf(stderr, "FAIL (%s:%d): %s\n", __FILE__, __LINE__, msg); \
         return 1; \
     } \
 } while (0)
 
 int main(void) {
-    /* 1. 2-cluster S26 topology (Snapdragon 8 Elite Gen 5: 6x 3.63 GHz + 2x 4.74 GHz) */
+    /* 1. S26 2-cluster topology: 6x Perf (3.63 GHz) + 2x Prime (4.74 GHz) */
     uint32_t s26_freqs[8] = {
         3628800, 3628800, 3628800, 3628800, 3628800, 3628800,
         4742400, 4742400
@@ -101,6 +101,121 @@ int main(void) {
     tf_adpf_policy_step(&exp_pol, 200000000LL, 2, 0.0f, 3, 0.95f, t, &dec);
     CHECK(dec.target_ns == 90000000LL, "explicit target stays fixed");
     CHECK(dec.prefer_power_efficiency == 0, "thermal_eff=0 disables power efficiency toggle");
+
+    /* 8. Power-efficiency modes: off / auto / always + prefill thermal-only update */
+    CHECK(tf_adpf_parse_eff_mode("off", TF_ADPF_EFF_AUTO) == TF_ADPF_EFF_OFF, "eff off");
+    CHECK(tf_adpf_parse_eff_mode("auto", TF_ADPF_EFF_OFF) == TF_ADPF_EFF_AUTO, "eff auto");
+    CHECK(tf_adpf_parse_eff_mode("on", TF_ADPF_EFF_OFF) == TF_ADPF_EFF_ALWAYS, "eff on");
+    CHECK(tf_adpf_parse_eff_mode("ALWAYS", TF_ADPF_EFF_OFF) == TF_ADPF_EFF_ALWAYS, "eff always");
+
+    TfAdpfPolicy eff_pol;
+    tf_adpf_policy_init(&eff_pol, 0, 1, TF_PIN_AUTO);
+    tf_adpf_policy_set_eff_mode(&eff_pol, TF_ADPF_EFF_ALWAYS);
+    tf_adpf_policy_thermal_only(&eff_pol, 0, 0.25f, &dec);
+    CHECK(dec.prefer_power_efficiency == 1, "always eff on even when cool");
+    CHECK(dec.decode_use_perf_cluster == 0, "cool stays on prime");
+    CHECK(eff_pol.steps_seen == 0 && eff_pol.ema_step_ns == 0.0, "prefill thermal-only does not pollute decode EMA");
+
+    /* Custom headroom thresholds (warm=0.78, cool=0.70) */
+    tf_adpf_policy_set_headroom_thresholds(&eff_pol, 0.78f, 0.70f);
+    tf_adpf_policy_thermal_only(&eff_pol, 1, 0.79f, &dec);
+    CHECK(dec.decode_use_perf_cluster == 1, "custom warm threshold triggers perf cluster");
+    tf_adpf_policy_thermal_only(&eff_pol, 1, 0.68f, &dec);
+    CHECK(dec.decode_use_perf_cluster == 0, "custom cool threshold restores prime");
+
+    /* Paced target feeds into ADPF target duration when explicit target & pace_tps are unset */
+    t += 3000000000ULL;
+    tf_adpf_policy_step_paced(&eff_pol, 80000000LL, 2, 0.0f, 180000000LL, 0, 0.50f, t, &dec);
+    CHECK(dec.target_ns == 180000000LL, "paced target couples into ADPF target duration");
+    CHECK(dec.should_update_target == 1, "paced target shift triggers ADPF update");
+
+    /* 9. Sustained-clock preset parsing & defaults */
+    CHECK(tf_adpf_parse_sustained_preset(NULL) == TF_SUSTAINED_OFF, "preset null -> off");
+    CHECK(tf_adpf_parse_sustained_preset("off") == TF_SUSTAINED_OFF, "preset off");
+    CHECK(tf_adpf_parse_sustained_preset("adpf") == TF_SUSTAINED_ADPF, "preset adpf");
+    CHECK(tf_adpf_parse_sustained_preset("adpf_eff") == TF_SUSTAINED_ADPF_EFF, "preset adpf_eff");
+    CHECK(tf_adpf_parse_sustained_preset("thermal") == TF_SUSTAINED_THERMAL, "preset thermal");
+    CHECK(tf_adpf_parse_sustained_preset("cool") == TF_SUSTAINED_COOL, "preset cool");
+    TfSustainedConfig cfg;
+    tf_adpf_preset_defaults(TF_SUSTAINED_OFF, &cfg);
+    CHECK(cfg.adpf_on == 0 && cfg.thermal_pace_on == 0 && cfg.fixed_target_ns == 0, "off preset disables all");
+    tf_adpf_preset_defaults(TF_SUSTAINED_THERMAL, &cfg);
+    CHECK(cfg.adpf_on == 1 && cfg.eff_mode == TF_ADPF_EFF_ALWAYS && cfg.thermal_pace_on == 1
+          && cfg.target_temp_c == 40.0f && fabsf(cfg.target_headroom - 0.80f) < 1e-4f, "thermal preset defaults");
+    tf_adpf_preset_defaults(TF_SUSTAINED_COOL, &cfg);
+    CHECK(cfg.adpf_on == 1 && cfg.fixed_target_ns == 160000000LL && cfg.fixed_read_pause_ns == 400000000LL,
+          "cool preset defaults");
+
+    /* 10. Fixed step sleep & fixed step target pacer */
+    TfThermalPacer fixed_tp;
+    tf_thermal_pacer_init(&fixed_tp, 0, 20000000LL, 140000000LL, 300000000LL, 0.0f, 0.0f, 250000000LL, 1200000000LL);
+    CHECK(tf_thermal_pacer_active(&fixed_tp) == 1, "fixed pacer active");
+    uint64_t s_fast = tf_thermal_pacer_step(&fixed_tp, 80000000LL, 0, 0.30f, 35.0f, t);
+    CHECK(s_fast == 60000000ULL, "80 ms compute with 140 ms target -> 60 ms sleep");
+    uint64_t s_slow = tf_thermal_pacer_step(&fixed_tp, 160000000LL, 0, 0.30f, 35.0f, t + 1000000000ULL);
+    CHECK(s_slow == 20000000ULL, "160 ms compute falls back to fixed_sleep=20 ms");
+    uint64_t rp_fixed = tf_thermal_pacer_prefill_chunk(&fixed_tp, 0, 0.30f, 35.0f, t + 2000000000ULL);
+    CHECK(rp_fixed == 300000000ULL, "fixed read pause 300 ms");
+
+    /* 11. Closed-loop thermal PI pacer: cool -> heat -> steady -> clamp -> cool recovery */
+    TfThermalPacer cl;
+    tf_thermal_pacer_init(&cl, 1, 0, 0, 0, 40.0f, 0.80f, 250000000LL, 1200000000LL);
+    uint64_t t_cl = 10000000000ULL;
+
+    /* Cool phone: zero sleep and zero read pause */
+    uint64_t sl0 = tf_thermal_pacer_step(&cl, 80000000LL, 0, 0.40f, 35.0f, t_cl);
+    CHECK(sl0 == 0ULL, "cool phone -> 0 sleep");
+    uint64_t rp0 = tf_thermal_pacer_prefill_chunk(&cl, 0, 0.40f, 35.0f, t_cl + 1000000000ULL);
+    CHECK(rp0 == 0ULL, "cool phone -> 0 read pause");
+
+    /* Sustained 41.5 C (err = +0.5): ramps sleep smoothly and rises monotonically */
+    t_cl += 2000000000ULL;
+    uint64_t sl1 = tf_thermal_pacer_step(&cl, 80000000LL, 1, 0.78f, 41.5f, t_cl);
+    CHECK(sl1 > 30000000ULL && sl1 < 120000000ULL, "41.5 C ramps moderate sleep");
+    t_cl += 2000000000ULL;
+    uint64_t sl2 = tf_thermal_pacer_step(&cl, 80000000LL, 1, 0.78f, 41.5f, t_cl);
+    CHECK(sl2 > sl1, "integral increases sleep while above target temp");
+
+    /* Deadband at 40.1 C (err = +0.033 < 0.06): integral holds steady */
+    double saved_i = cl.integral;
+    t_cl += 2000000000ULL;
+    (void)tf_thermal_pacer_step(&cl, 80000000LL, 1, 0.79f, 40.1f, t_cl);
+    CHECK(fabs(cl.integral - saved_i) < 1e-9, "deadband holds integral steady");
+
+    /* Long severe heat spike clamps cleanly at max_sleep_ns and max_read_pause_ns */
+    for (int i = 0; i < 20; ++i) {
+        t_cl += 2000000000ULL;
+        (void)tf_thermal_pacer_step(&cl, 80000000LL, 3, 0.95f, 45.0f, t_cl);
+    }
+    CHECK(cl.last_sleep_ns == 250000000ULL, "anti-windup clamps decode sleep at 250 ms");
+    t_cl += 2000000000ULL;
+    uint64_t rp_hot = tf_thermal_pacer_prefill_chunk(&cl, 3, 0.95f, 45.0f, t_cl);
+    CHECK(rp_hot == 1200000000ULL, "anti-windup clamps read pause at 1200 ms");
+
+    /* Cool down back to 35 C: integral unwinds cleanly back to 0 sleep */
+    for (int i = 0; i < 25; ++i) {
+        t_cl += 2000000000ULL;
+        (void)tf_thermal_pacer_step(&cl, 80000000LL, 0, 0.40f, 35.0f, t_cl);
+    }
+    CHECK(cl.last_sleep_ns == 0ULL && cl.integral == 0.0, "cooled down unwinds to 0 sleep");
+
+    /* 12. Headroom-only fallback when skin temp is NaN (untrusted_app without sysfs) */
+    TfThermalPacer hr_only;
+    tf_thermal_pacer_init(&hr_only, 1, 0, 0, 0, 40.0f, 0.80f, 250000000LL, 1200000000LL);
+    uint64_t sl_hr_cool = tf_thermal_pacer_step(&hr_only, 80000000LL, 0, 0.50f, NAN, t_cl);
+    CHECK(sl_hr_cool == 0ULL, "NaN temp + cool headroom -> 0 sleep");
+    uint64_t sl_hr_hot = tf_thermal_pacer_step(&hr_only, 80000000LL, 2, 0.92f, NAN, t_cl + 2000000000ULL);
+    CHECK(sl_hr_hot > 50000000ULL, "NaN temp + 0.92 headroom throttles via headroom fallback");
+
+    /* 13. Status-only fallback when both temp and headroom are NaN (API < 30) */
+    TfThermalPacer st_only;
+    tf_thermal_pacer_init(&st_only, 1, 0, 0, 0, 40.0f, 0.80f, 250000000LL, 1200000000LL);
+    uint64_t sl_st = tf_thermal_pacer_step(&st_only, 80000000LL, 3, NAN, NAN, t_cl);
+    CHECK(sl_st > 50000000ULL, "status SEVERE throttles even with NaN temp and NaN headroom");
+
+    /* 14. Substring helper check */
+    CHECK(tf_ascii_contains_ci("quiet-therm-adc", "QUIET") == 1, "contains_ci match");
+    CHECK(tf_ascii_contains_ci("cpu-0-0", "skin") == 0, "contains_ci non-match");
 
     printf("vk_adpf_test: OK\n");
     return 0;

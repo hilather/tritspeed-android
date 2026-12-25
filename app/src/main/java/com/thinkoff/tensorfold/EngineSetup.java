@@ -41,6 +41,12 @@ final class EngineSetup {
     static final String PREF_PACE_MODE = "pace_mode";            // "auto" | "off" | "fixed"
     static final String PREF_PACE_FIXED_TPS = "pace_fixed_tps";  // 4..30, default 8
     static final String PREF_COOL_MODE = "cool_mode";            // Item 8: one-tap Cool mode (10 tok/s + 400 ms read pace)
+    static final String PREF_SUSTAINED_PACE = "sustained_pace";  // "off" | "adpf" | "adpf_eff" | "thermal" | "cool"
+    static final String SUSTAINED_OFF = "off";
+    static final String SUSTAINED_ADPF = "adpf";
+    static final String SUSTAINED_ADPF_EFF = "adpf_eff";
+    static final String SUSTAINED_THERMAL = "thermal";
+    static final String SUSTAINED_COOL = "cool";
     static final int COOL_FIXED_TPS = 10;
     static final int COOL_READ_PACE_MS = 400;
     static final String PREF_MAX_CTX = "max_ctx";                // 4096 (default), 8192, 16384, 32768
@@ -495,6 +501,26 @@ final class EngineSetup {
         prefs(c).edit().putBoolean(PREF_COOL_MODE, on).apply();
     }
 
+    static String normalizeSustainedPace(String preset) {
+        if (preset == null) return SUSTAINED_OFF;
+        String p = preset.trim().toLowerCase(Locale.ROOT);
+        if (SUSTAINED_ADPF.equals(p) || SUSTAINED_ADPF_EFF.equals(p)
+                || SUSTAINED_THERMAL.equals(p) || SUSTAINED_COOL.equals(p)) {
+            return p;
+        }
+        return SUSTAINED_OFF;
+    }
+
+    static String sustainedPace(Context c) {
+        return normalizeSustainedPace(prefs(c).getString(PREF_SUSTAINED_PACE, SUSTAINED_OFF));
+    }
+
+    /** Returns TF_VK_SUSTAINED_PACE value for the native engine, or null when off (zero-overhead fast path). */
+    static String sustainedPaceEnv(String preset) {
+        String norm = normalizeSustainedPace(preset);
+        return SUSTAINED_OFF.equals(norm) ? null : norm;
+    }
+
     // ---------- Model folder, Thinking & DRY ----------
 
     static ModelCatalog.ModelEntry activeModel(Context c) {
@@ -743,6 +769,9 @@ final class EngineSetup {
 
             Os.setenv("TF_VK_PIPELINE_CACHE_DIR",
                     new File(c.getCacheDir(), "vk_pipeline_cache").getAbsolutePath(), true);
+            String spEnv = sustainedPaceEnv(sustainedPace(c));
+            if (spEnv != null) Os.setenv("TF_VK_SUSTAINED_PACE", spEnv, true);
+            else Os.unsetenv("TF_VK_SUSTAINED_PACE");
             Os.setenv("ADSP_LIBRARY_PATH", adspLibraryPath(c.getApplicationInfo().nativeLibraryDir, npu, npuDir), true);
         } catch (Exception ignored) {
             // A switch that cannot be set leaves the engine's default.

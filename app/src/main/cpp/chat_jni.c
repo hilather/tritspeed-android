@@ -43,6 +43,7 @@ typedef int64_t (*tf_vk_state_save_fn)(const char*);
 typedef int64_t (*tf_vk_state_load_fn)(const char*);
 typedef int64_t (*tf_vk_state_load_status_fn)(void);
 typedef void (*tf_vk_chat_set_read_pace_fn)(uint32_t);
+typedef void (*tf_vk_chat_set_temp_c_fn)(float);
 
 static tf_vk_caps_fn resolve_caps_fn(void) {
     return (tf_vk_caps_fn)dlsym(RTLD_DEFAULT, "tf_vk_caps");
@@ -72,6 +73,10 @@ static tf_vk_chat_set_read_pace_fn resolve_set_read_pace_fn(void) {
     return (tf_vk_chat_set_read_pace_fn)dlsym(RTLD_DEFAULT, "tf_vk_chat_set_read_pace");
 }
 
+static tf_vk_chat_set_temp_c_fn resolve_set_temp_c_fn(void) {
+    return (tf_vk_chat_set_temp_c_fn)dlsym(RTLD_DEFAULT, "tf_vk_chat_set_temp_c");
+}
+
 typedef struct {JNIEnv *env; jobject stream; jmethodID method;} Callback;
 static void output(void *opaque,const uint8_t *bytes,size_t n){Callback*c=opaque;JNIEnv*e=c->env;if((*e)->ExceptionCheck(e))return;jbyteArray a=(*e)->NewByteArray(e,(jsize)n);if(!a)return;(*e)->SetByteArrayRegion(e,a,0,(jsize)n,(const jbyte*)bytes);(*e)->CallVoidMethod(e,c->stream,c->method,a);(*e)->DeleteLocalRef(e,a);}
 
@@ -88,6 +93,13 @@ JNIEXPORT void JNICALL Java_com_thinkoff_tensorfold_EngineBridge_setReadPaceNati
     (void)c;
     tf_vk_chat_set_read_pace_fn fn = resolve_set_read_pace_fn();
     if (fn) fn((uint32_t)(ms > 0 ? ms : 0));
+}
+
+JNIEXPORT void JNICALL Java_com_thinkoff_tensorfold_EngineBridge_setTempCNative(JNIEnv*e,jclass c,jfloat tempC){
+    (void)e;
+    (void)c;
+    tf_vk_chat_set_temp_c_fn fn = resolve_set_temp_c_fn();
+    if (fn) fn((float)tempC);
 }
 
 JNIEXPORT jlongArray JNICALL Java_com_thinkoff_tensorfold_EngineBridge_statsNative(JNIEnv*e,jclass c){

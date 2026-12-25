@@ -193,6 +193,7 @@ public final class ChatActivity extends Activity {
                 + ", guess ahead " + EngineSetup.drafter(this)
                 + ", speed limit " + EngineSetup.paceMode(this)
                 + (Pace.MODE_FIXED.equals(EngineSetup.paceMode(this)) ? (" " + EngineSetup.paceFixedTps(this) + " tok/s") : "")
+                + ", sustained pacing " + EngineSetup.sustainedPace(this)
                 + ", keep most-used parts " + (EngineSetup.pinEnabled(this) ? (EngineSetup.pinPct(this) + "%") : "off")
                 + ", " + (EngineSetup.top6(this) ? "6 of 8 parts per token" : "all 8 parts per token")
                 + ", refusals " + (EngineSetup.hereticOn(this) && EngineSetup.hereticExpertsPackFile(this) != null ? "removed" : "not removed")
@@ -3549,6 +3550,17 @@ public final class ChatActivity extends Activity {
                 finalDecodeTps, peakTemp, activeModelShortName());
     }
 
+    private void applyWindowSustainedPerformance(boolean on) {
+        if (android.os.Build.VERSION.SDK_INT < 24 || destroyed) return;
+        try {
+            android.os.PowerManager pm = (android.os.PowerManager) getSystemService(POWER_SERVICE);
+            if (pm != null && pm.isSustainedPerformanceModeSupported()) {
+                android.view.Window w = getWindow();
+                if (w != null) w.setSustainedPerformanceMode(on);
+            }
+        } catch (Exception ignored) {}
+    }
+
     /** Updates the status strip at end of reply: keeps thermal-pause warnings visible, hides idle telemetry. */
     private void setReplyFinishedStatus(PerfStats.ReplyStats stats) {
         if (stoppedTooHot) {
@@ -5934,6 +5946,10 @@ public final class ChatActivity extends Activity {
                 activePaceMonitor = paceMon;
                 activeReplyBubble = reply;
                 paceMon.start();
+                final boolean wantSustainedWin = !EngineSetup.SUSTAINED_OFF.equals(EngineSetup.sustainedPace(ChatActivity.this));
+                if (wantSustainedWin) {
+                    onUi(() -> applyWindowSustainedPerformance(true));
+                }
                 onUi(() -> updateLiveHeatReadout(reply, PerfStats.Snapshot.EMPTY, paceMon));
                 uiHandler.removeCallbacks(speedTicker);
                 uiHandler.postDelayed(speedTicker, 1000);
@@ -6053,6 +6069,9 @@ public final class ChatActivity extends Activity {
                     // Sync stoppedTooHot synchronously on worker before stop() so tool-parse below sees it immediately.
                     if (paceMon.wasStoppedForHeat()) stoppedTooHot = true;
                     paceMon.stop();
+                    if (wantSustainedWin) {
+                        onUi(() -> applyWindowSustainedPerformance(false));
+                    }
                     // Read peakTempC AFTER stop() so the final end-of-reply sample is included.
                     replyPeakTemp[0] = paceMon.peakTempC();
                     activePaceMonitor = null;

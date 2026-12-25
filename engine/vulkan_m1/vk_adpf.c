@@ -84,10 +84,133 @@ typedef struct {
 static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;
 static AdpfRuntime g_rt;
 
+static pthread_mutex_t g_ext_temp_mu = PTHREAD_MUTEX_INITIALIZER;
+static float g_ext_temp_c = NAN;
+static uint64_t g_ext_temp_ns = 0;
+
 static uint64_t adpf_mono_ns(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
+}
+
+void tf_vk_adpf_set_temp_c(float temp_c) {
+    pthread_mutex_lock(&g_ext_temp_mu);
+    if (isfinite(temp_c) && temp_c > -100.0f && temp_c < 120.0f) {
+        g_ext_temp_c = temp_c;
+        g_ext_temp_ns = adpf_mono_ns();
+    } else {
+        g_ext_temp_c = NAN;
+        g_ext_temp_ns = 0;
+    }
+    pthread_mutex_unlock(&g_ext_temp_mu);
+}
+
+static float adpf_get_ext_temp_c(uint64_t now_ns) {
+    float val = NAN;
+    pthread_mutex_lock(&g_ext_temp_mu);
+    if (g_ext_temp_ns != 0 && now_ns >= g_ext_temp_ns &&
+        (now_ns - g_ext_temp_ns) <= 15000000000ULL) {
+        val = g_ext_temp_c;
+    }
+    pthread_mutex_unlock(&g_ext_temp_mu);
+    return val;
+}
+
+static int adpf_read_sysfs_temp_c(const char *path, float *out_c) {
+    if (!path || !path[0]) return 0;
+    FILE *f = fopen(path, "r");
+    if (!f) return 0;
+    long raw = 0;
+    int ok = (fscanf(f, "%ld", &raw) == 1);
+    fclose(f);
+    if (!ok) return 0;
+    float c = 0.0f;
+    if (raw >= 1000L || raw <= -1000L) c = (float)raw / 1000.0f;
+    else if (raw >= 120L || raw <= -120L) c = (float)raw / 10.0f;
+    else c = (float)raw;
+    if (!isfinite(c) || c < 5.0f || c > 95.0f) return 0;
+    *out_c = c;
+    return 1;
+}
+
+/* Discovers a readable skin/chassis/battery sysfs thermal zone once (works in adb shell when kernel
+ * allows read access; gracefully yields empty string inside SELinux-confined untrusted_app). */
+static void adpf_discover_temp_zone(const char *override_spec, char *out_path, size_t out_cap,
+                                    char *out_name, size_t name_cap) {
+    out_path[0] = '\0';
+    out_name[0] = '\0';
+    float sample = 0.0f;
+
+    if (override_spec && override_spec[0]) {
+        if (override_spec[0] == '/') {
+            if (adpf_read_sysfs_temp_c(override_spec, &sample)) {
+                snprintf(out_path, out_cap, "%s", override_spec);
+                snprintf(out_name, name_cap, "custom");
+            }
+            return;
+        }
+        for (int z = 0; z < 100; ++z) {
+            char tpath[128], vpath[128], ztype[128];
+            snprintf(tpath, sizeof(tpath), "/sys/class/thermal/thermal_zone%d/type", z);
+            FILE *tf = fopen(tpath, "r");
+            if (!tf) continue;
+            ztype[0] = '\0';
+            if (fgets(ztype, sizeof(ztype), tf)) {
+                size_t len = strlen(ztype);
+                while (len > 0 && (ztype[len - 1] == '\n' || ztype[len - 1] == '\r')) ztype[--len] = '\0';
+            }
+            fclose(tf);
+            if (!tf_ascii_contains_ci(ztype, override_spec)) continue;
+            snprintf(vpath, sizeof(vpath), "/sys/class/thermal/thermal_zone%d/temp", z);
+            if (adpf_read_sysfs_temp_c(vpath, &sample)) {
+                snprintf(out_path, out_cap, "%s", vpath);
+                snprintf(out_name, name_cap, "%s", ztype);
+                return;
+            }
+        }
+        return;
+    }
+
+    static const char *const kPriorities[] = {
+        "skin", "shell", "quiet", "xo-therm", "xo_therm", "battery", "batt"
+    };
+    int best_prio = 999;
+    char best_path[128] = "";
+    char best_type[128] = "";
+
+    for (int z = 0; z < 100; ++z) {
+        char tpath[128], vpath[128], ztype[128];
+        snprintf(tpath, sizeof(tpath), "/sys/class/thermal/thermal_zone%d/type", z);
+        FILE *tf = fopen(tpath, "r");
+        if (!tf) continue;
+        ztype[0] = '\0';
+        if (fgets(ztype, sizeof(ztype), tf)) {
+            size_t len = strlen(ztype);
+            while (len > 0 && (ztype[len - 1] == '\n' || ztype[len - 1] == '\r')) ztype[--len] = '\0';
+        }
+        fclose(tf);
+        int prio = 999;
+        for (int p = 0; p < (int)(sizeof(kPriorities) / sizeof(kPriorities[0])); ++p) {
+            if (tf_ascii_contains_ci(ztype, kPriorities[p])) {
+                prio = p;
+                break;
+            }
+        }
+        if (prio >= best_prio) continue;
+        snprintf(vpath, sizeof(vpath), "/sys/class/thermal/thermal_zone%d/temp", z);
+        if (adpf_read_sysfs_temp_c(vpath, &sample) && sample <= 75.0f) {
+            best_prio = prio;
+            snprintf(best_path, sizeof(best_path), "%s", vpath);
+            snprintf(best_type, sizeof(best_type), "%s", ztype);
+            if (best_prio == 0) break;
+        }
+    }
+
+    if (best_path[0]) {
+        snprintf(out_path, out_cap, "%s", best_path);
+        snprintf(out_name, name_cap, "%s", best_type);
+    }
 }
 
 static void adpf_probe_topology(TfCpuTopology *topo) {
@@ -219,12 +342,23 @@ struct TfVkAdpfSession {
     cpu_set_t saved_affinity;
     TfPinMode decode_pin_mode;
     uint64_t decode_active_mask;
+    TfSustainedPreset preset;
     TfAdpfPolicy policy;
+    TfThermalPacer pacer;
+    char temp_zone_path[128];
+    char temp_zone_name[64];
     int cur_prefer_eff;
     int cur_thermal;
+    int max_thermal;
     float cur_headroom;
+    float cur_temp_c;
+    float peak_temp_c;
     uint64_t last_thermal_ns;
     uint64_t last_report_ns;
+    uint64_t last_step_sleep_ns;
+    uint64_t total_sleep_ns;
+    uint64_t total_read_pause_ns;
+    uint32_t paced_steps;
     uint32_t reports_ok;
     uint32_t reports_err;
     uint32_t eff_toggles;
@@ -238,6 +372,15 @@ static int adpf_env_bool(const char *name, int def_val) {
     return 1;
 }
 
+static double adpf_env_double(const char *name, double def_val) {
+    const char *v = getenv(name);
+    if (!v || !v[0]) return def_val;
+    char *end = NULL;
+    double d = strtod(v, &end);
+    if (end == v || !isfinite(d)) return def_val;
+    return d;
+}
+
 static const char *pin_mode_name(TfPinMode m) {
     switch (m) {
         case TF_PIN_PRIME: return "prime";
@@ -249,29 +392,153 @@ static const char *pin_mode_name(TfPinMode m) {
     }
 }
 
+static const char *eff_mode_name(TfAdpfEffMode m) {
+    switch (m) {
+        case TF_ADPF_EFF_ALWAYS: return "on";
+        case TF_ADPF_EFF_AUTO: return "auto";
+        default: return "off";
+    }
+}
+
+static void adpf_apply_decisions(TfVkAdpfSession *s, const TfAdpfDecision *dec) {
+    if (s->decode_pin_mode == TF_PIN_AUTO) {
+        uint64_t want_mask = dec->decode_use_perf_cluster ? g_rt.topo.perf_mask : g_rt.topo.prime_mask;
+        if (want_mask != 0 && want_mask != s->decode_active_mask) {
+            if (adpf_apply_mask_current_thread(want_mask)) {
+                s->decode_active_mask = want_mask;
+                s->pin_migrations++;
+            }
+        }
+    }
+    if (!s->session) return;
+    if (dec->should_update_target && g_rt.update_target && dec->target_ns > 0) {
+        (void)g_rt.update_target(s->session, dec->target_ns);
+    }
+    if (g_rt.set_prefer_eff && dec->prefer_power_efficiency != s->cur_prefer_eff) {
+        if (g_rt.set_prefer_eff(s->session, dec->prefer_power_efficiency != 0) == 0) {
+            s->cur_prefer_eff = dec->prefer_power_efficiency;
+            s->eff_toggles++;
+        }
+    }
+}
+
+static void adpf_poll_thermal(TfVkAdpfSession *s, uint64_t now_ns) {
+    /* Never poll AThermal_getThermalHeadroom faster than 1 Hz (Android returns NaN if polled too fast). */
+    const uint64_t POLL_NS = 2000000000ULL;
+    if (s->last_thermal_ns != 0 && now_ns >= s->last_thermal_ns && (now_ns - s->last_thermal_ns) < POLL_NS) {
+        return;
+    }
+    s->last_thermal_ns = now_ns;
+    if (g_rt.thermal_mgr) {
+        if (g_rt.thermal_status) {
+            int32_t st = g_rt.thermal_status(g_rt.thermal_mgr);
+            if (st >= 0) {
+                s->cur_thermal = (int)st;
+                if (s->cur_thermal > s->max_thermal) s->max_thermal = s->cur_thermal;
+            }
+        }
+        if (g_rt.thermal_headroom) {
+            float hr = g_rt.thermal_headroom(g_rt.thermal_mgr, 10);
+            if (isfinite(hr) && hr >= 0.0f) s->cur_headroom = hr;
+        }
+    }
+
+    float t_c = adpf_get_ext_temp_c(now_ns);
+    if (!isfinite(t_c) && s->temp_zone_path[0]) {
+        float sys_c = NAN;
+        if (adpf_read_sysfs_temp_c(s->temp_zone_path, &sys_c)) {
+            t_c = sys_c;
+        }
+    }
+    if (isfinite(t_c)) {
+        s->cur_temp_c = t_c;
+        if (!isfinite(s->peak_temp_c) || t_c > s->peak_temp_c) {
+            s->peak_temp_c = t_c;
+        }
+    }
+}
+
 TfVkAdpfSession *tf_vk_adpf_begin(const int32_t *extra_tids, size_t extra_count) {
-    const int adpf_on = adpf_env_bool("TF_VK_ADPF", 0);
-    const char *dec_spec = getenv("TF_VK_PIN_DECODE");
-    if (!adpf_on && adpf_pin_spec_is_off(dec_spec)) return NULL;
+    const TfSustainedPreset preset = tf_adpf_parse_sustained_preset(getenv("TF_VK_SUSTAINED_PACE"));
+    TfSustainedConfig cfg;
+    tf_adpf_preset_defaults(preset, &cfg);
+
+    const int adpf_on = adpf_env_bool("TF_VK_ADPF", cfg.adpf_on);
+    const char *dec_env = getenv("TF_VK_PIN_DECODE");
+    const char *dec_spec = (dec_env && dec_env[0]) ? dec_env : cfg.pin_decode;
+    const int thermal_pace_on = adpf_env_bool("TF_VK_THERMAL_PACE", cfg.thermal_pace_on);
+
+    double step_sleep_ms = adpf_env_double("TF_VK_STEP_SLEEP_MS", (double)cfg.fixed_sleep_ns / 1e6);
+    if (step_sleep_ms < 0.0) step_sleep_ms = 0.0;
+    if (step_sleep_ms > 1000.0) step_sleep_ms = 1000.0;
+    int64_t fixed_sleep_ns = (int64_t)(step_sleep_ms * 1e6);
+
+    double step_target_ms = adpf_env_double("TF_VK_STEP_TARGET_MS", (double)cfg.fixed_target_ns / 1e6);
+    if (step_target_ms < 0.0) step_target_ms = 0.0;
+    if (step_target_ms > 2000.0) step_target_ms = 2000.0;
+    int64_t fixed_target_ns = (int64_t)(step_target_ms * 1e6);
+
+    int64_t fixed_read_pause_ns = cfg.fixed_read_pause_ns;
+
+    /* Zero-overhead fast path when all ADPF, pinning, preset, and native pacing switches are off. */
+    if (!adpf_on && adpf_pin_spec_is_off(dec_spec) && !thermal_pace_on &&
+        fixed_sleep_ns == 0 && fixed_target_ns == 0 && fixed_read_pause_ns == 0) {
+        return NULL;
+    }
 
     adpf_ensure_init();
 
     TfVkAdpfSession *s = (TfVkAdpfSession *)calloc(1, sizeof(TfVkAdpfSession));
     if (!s) return NULL;
+    s->preset = preset;
     s->cur_headroom = NAN;
+    s->cur_temp_c = NAN;
+    s->peak_temp_c = NAN;
 
-    const int thermal_eff = adpf_env_bool("TF_VK_ADPF_THERMAL_EFF", 1);
-    int64_t explicit_target_ns = 0;
+    /* Resolve power-efficiency mode: TF_VK_ADPF_POWER_EFF overrides legacy TF_VK_ADPF_THERMAL_EFF & preset. */
+    TfAdpfEffMode default_eff = cfg.eff_mode;
+    const char *legacy_eff = getenv("TF_VK_ADPF_THERMAL_EFF");
+    if (legacy_eff && legacy_eff[0]) {
+        default_eff = adpf_env_bool("TF_VK_ADPF_THERMAL_EFF", 1) ? TF_ADPF_EFF_AUTO : TF_ADPF_EFF_OFF;
+    }
+    const TfAdpfEffMode eff_mode = tf_adpf_parse_eff_mode(getenv("TF_VK_ADPF_POWER_EFF"), default_eff);
+
+    int64_t explicit_target_ns = cfg.explicit_target_ns;
     const char *tgt_env = getenv("TF_VK_ADPF_TARGET_MS");
     if (tgt_env && tgt_env[0]) {
         double ms = strtod(tgt_env, NULL);
         if (ms >= 20.0 && ms <= 1000.0) explicit_target_ns = (int64_t)(ms * 1e6);
+        else if (ms == 0.0) explicit_target_ns = 0;
     }
 
     const char *io_spec = getenv("TF_VK_PIN_IO");
     uint64_t dec_mask = 0;
     s->decode_pin_mode = tf_adpf_parse_pin_spec(dec_spec, &g_rt.topo, &dec_mask);
-    tf_adpf_policy_init(&s->policy, explicit_target_ns, thermal_eff, s->decode_pin_mode);
+    tf_adpf_policy_init(&s->policy, explicit_target_ns, eff_mode != TF_ADPF_EFF_OFF, s->decode_pin_mode);
+    if (explicit_target_ns == 0 && fixed_target_ns > 0) {
+        int64_t init_t = tf_adpf_clamp_i64(fixed_target_ns, 40000000LL, 600000000LL);
+        s->policy.current_target_ns = init_t;
+        s->policy.last_sent_target_ns = init_t;
+    }
+    tf_adpf_policy_set_eff_mode(&s->policy, eff_mode);
+
+    float warm_hr = (float)adpf_env_double("TF_VK_ADPF_WARM_HEADROOM", 0.85);
+    float cool_hr = (float)adpf_env_double("TF_VK_ADPF_COOL_HEADROOM", 0.75);
+    tf_adpf_policy_set_headroom_thresholds(&s->policy, warm_hr, cool_hr);
+
+    float target_temp_c = (float)adpf_env_double("TF_VK_PACE_TARGET_TEMP_C", (double)cfg.target_temp_c);
+    float target_hr = (float)adpf_env_double("TF_VK_PACE_TARGET_HEADROOM", (double)cfg.target_headroom);
+    int64_t max_sleep_ns = (int64_t)(adpf_env_double("TF_VK_PACE_MAX_SLEEP_MS", (double)cfg.max_sleep_ns / 1e6) * 1e6);
+    int64_t max_read_ns = (int64_t)(adpf_env_double("TF_VK_PACE_MAX_READ_SLEEP_MS", (double)cfg.max_read_pause_ns / 1e6) * 1e6);
+
+    tf_thermal_pacer_init(&s->pacer, thermal_pace_on, fixed_sleep_ns, fixed_target_ns, fixed_read_pause_ns,
+                          target_temp_c, target_hr, max_sleep_ns, max_read_ns);
+
+    const char *zone_env = getenv("TF_VK_THERMAL_ZONE");
+    if (s->pacer.target_temp_c > 0.0f || (zone_env && zone_env[0])) {
+        adpf_discover_temp_zone(zone_env, s->temp_zone_path, sizeof(s->temp_zone_path),
+                                s->temp_zone_name, sizeof(s->temp_zone_name));
+    }
 
     /* Apply optional decode-thread CPU pinning, saving the original affinity to restore on exit. */
     if (s->decode_pin_mode != TF_PIN_OFF && dec_mask != 0) {
@@ -304,19 +571,19 @@ TfVkAdpfSession *tf_vk_adpf_begin(const int32_t *extra_tids, size_t extra_count)
     if (adpf_on && g_rt.hint_mgr && ntids > 0) {
         int64_t init_target = s->policy.current_target_ns;
         if (g_rt.api_tier >= 36) {
-            ASessionCreationConfig *cfg = g_rt.cfg_create();
-            if (cfg) {
+            ASessionCreationConfig *scfg = g_rt.cfg_create();
+            if (scfg) {
                 pid_t ptids[32];
                 for (size_t i = 0; i < ntids; ++i) ptids[i] = (pid_t)tids[i];
-                g_rt.cfg_set_tids(cfg, ptids, ntids);
-                g_rt.cfg_set_target(cfg, init_target);
-                g_rt.cfg_set_graphics(cfg, true);
+                g_rt.cfg_set_tids(scfg, ptids, ntids);
+                g_rt.cfg_set_target(scfg, init_target);
+                g_rt.cfg_set_graphics(scfg, true);
                 APerformanceHintSession *sess = NULL;
-                if (g_rt.create_session_cfg(g_rt.hint_mgr, cfg, &sess) == 0 && sess) {
+                if (g_rt.create_session_cfg(g_rt.hint_mgr, scfg, &sess) == 0 && sess) {
                     s->session = sess;
                     s->graphics_pipeline = 1;
                 }
-                g_rt.cfg_release(cfg);
+                g_rt.cfg_release(scfg);
             }
         }
         if (!s->session && g_rt.create_session) {
@@ -325,39 +592,59 @@ TfVkAdpfSession *tf_vk_adpf_begin(const int32_t *extra_tids, size_t extra_count)
         if (s->session && g_rt.api_tier >= 35 && g_rt.wd_create) {
             s->wd = g_rt.wd_create();
         }
+        if (s->session && eff_mode == TF_ADPF_EFF_ALWAYS && g_rt.set_prefer_eff) {
+            if (g_rt.set_prefer_eff(s->session, true) == 0) {
+                s->cur_prefer_eff = 1;
+                s->eff_toggles++;
+            }
+        }
     }
 
-    fprintf(stderr, "VK_ADPF init on=%d api=%d session=%d graphics=%d tids=%zu target_ms=%.1f decode_pin=%s(0x%lx) io_pin=%s prime=0x%lx perf=0x%lx\n",
+    fprintf(stderr,
+            "VK_ADPF init preset=%s on=%d api=%d session=%d graphics=%d tids=%zu target_ms=%.1f "
+            "power_eff=%s decode_pin=%s(0x%lx) io_pin=%s thermal_pace=%d target_temp_c=%.1f "
+            "target_hr=%.2f step_sleep_ms=%.1f step_target_ms=%.1f temp_zone=%s prime=0x%lx perf=0x%lx\n",
+            tf_adpf_preset_name(s->preset),
             adpf_on,
             g_rt.api_tier,
             s->session != NULL ? 1 : 0,
             s->graphics_pipeline,
             ntids,
             (double)s->policy.current_target_ns / 1e6,
+            eff_mode_name(eff_mode),
             pin_mode_name(s->decode_pin_mode),
             (unsigned long)s->decode_active_mask,
             (io_spec && io_spec[0]) ? io_spec : "off",
+            s->pacer.enabled,
+            (double)s->pacer.target_temp_c,
+            (double)s->pacer.target_headroom,
+            (double)s->pacer.fixed_sleep_ns / 1e6,
+            (double)s->pacer.fixed_target_ns / 1e6,
+            s->temp_zone_name[0] ? s->temp_zone_name : "none",
             (unsigned long)g_rt.topo.prime_mask,
             (unsigned long)g_rt.topo.perf_mask);
     return s;
 }
 
-static void adpf_poll_thermal(TfVkAdpfSession *s, uint64_t now_ns) {
-    /* Never poll AThermal_getThermalHeadroom faster than 1 Hz (Android returns NaN if polled too fast). */
-    const uint64_t POLL_NS = 2000000000ULL;
-    if (s->last_thermal_ns != 0 && now_ns >= s->last_thermal_ns && (now_ns - s->last_thermal_ns) < POLL_NS) {
-        return;
-    }
-    s->last_thermal_ns = now_ns;
-    if (!g_rt.thermal_mgr) return;
-    if (g_rt.thermal_status) {
-        int32_t st = g_rt.thermal_status(g_rt.thermal_mgr);
-        if (st >= 0) s->cur_thermal = (int)st;
-    }
-    if (g_rt.thermal_headroom) {
-        float hr = g_rt.thermal_headroom(g_rt.thermal_mgr, 10);
-        if (!isnan(hr) && hr >= 0.0f) s->cur_headroom = hr;
-    }
+uint64_t tf_vk_adpf_report_prefill_chunk(TfVkAdpfSession *s,
+                                         int64_t chunk_start_ns,
+                                         int64_t chunk_wall_ns,
+                                         uint32_t tokens_in_chunk) {
+    (void)chunk_start_ns;
+    (void)chunk_wall_ns;
+    (void)tokens_in_chunk;
+    if (!s) return 0;
+    uint64_t now_ns = adpf_mono_ns();
+    adpf_poll_thermal(s, now_ns);
+
+    TfAdpfDecision dec;
+    tf_adpf_policy_thermal_only(&s->policy, s->cur_thermal, s->cur_headroom, &dec);
+    adpf_apply_decisions(s, &dec);
+
+    uint64_t pause_ns = tf_thermal_pacer_prefill_chunk(&s->pacer, s->cur_thermal,
+                                                       s->cur_headroom, s->cur_temp_c, now_ns);
+    s->total_read_pause_ns += pause_ns;
+    return pause_ns;
 }
 
 void tf_vk_adpf_report_step(TfVkAdpfSession *s,
@@ -371,33 +658,30 @@ void tf_vk_adpf_report_step(TfVkAdpfSession *s,
     uint64_t now_ns = adpf_mono_ns();
     adpf_poll_thermal(s, now_ns);
 
-    TfAdpfDecision dec;
-    tf_adpf_policy_step(&s->policy, step_wall_ns, tokens_emitted, pace_tps,
-                        s->cur_thermal, s->cur_headroom, now_ns, &dec);
-
-    /* Thermal-aware auto decode core migration: Prime when cool, Perf cluster when warm. */
-    if (s->decode_pin_mode == TF_PIN_AUTO) {
-        uint64_t want_mask = dec.decode_use_perf_cluster ? g_rt.topo.perf_mask : g_rt.topo.prime_mask;
-        if (want_mask != 0 && want_mask != s->decode_active_mask) {
-            if (adpf_apply_mask_current_thread(want_mask)) {
-                s->decode_active_mask = want_mask;
-                s->pin_migrations++;
-            }
-        }
+    uint64_t sleep_ns = tf_thermal_pacer_step(&s->pacer, step_wall_ns, s->cur_thermal,
+                                              s->cur_headroom, s->cur_temp_c, now_ns);
+    s->last_step_sleep_ns = sleep_ns;
+    if (sleep_ns > 0) {
+        s->total_sleep_ns += sleep_ns;
+        s->paced_steps++;
     }
+
+    /* Couple pacing target into ADPF when no explicit target or tok/s pace cap is set,
+     * so PowerHAL lowers DVFS clocks instead of bursting and sleeping. */
+    int64_t paced_target_ns = 0;
+    if (s->pacer.fixed_target_ns > 0) {
+        paced_target_ns = s->pacer.fixed_target_ns;
+    } else if (sleep_ns > 0) {
+        int64_t base_ns = (s->policy.ema_step_ns > 0.0) ? (int64_t)s->policy.ema_step_ns : step_wall_ns;
+        paced_target_ns = base_ns + (int64_t)sleep_ns;
+    }
+
+    TfAdpfDecision dec;
+    tf_adpf_policy_step_paced(&s->policy, step_wall_ns, tokens_emitted, pace_tps, paced_target_ns,
+                              s->cur_thermal, s->cur_headroom, now_ns, &dec);
+    adpf_apply_decisions(s, &dec);
 
     if (!s->session) return;
-
-    if (dec.should_update_target && g_rt.update_target && dec.target_ns > 0) {
-        (void)g_rt.update_target(s->session, dec.target_ns);
-    }
-
-    if (g_rt.set_prefer_eff && dec.prefer_power_efficiency != s->cur_prefer_eff) {
-        if (g_rt.set_prefer_eff(s->session, dec.prefer_power_efficiency != 0) == 0) {
-            s->cur_prefer_eff = dec.prefer_power_efficiency;
-            s->eff_toggles++;
-        }
-    }
 
     /* Respect device preferred update rate to avoid excessive Binder traffic on very fast steps. */
     if (g_rt.preferred_rate_ns > 0 && s->last_report_ns != 0 &&
@@ -425,8 +709,16 @@ void tf_vk_adpf_report_step(TfVkAdpfSession *s,
     else s->reports_err++;
 }
 
+uint64_t tf_vk_adpf_step_sleep_ns(TfVkAdpfSession *s) {
+    return s ? s->last_step_sleep_ns : 0ULL;
+}
+
 void tf_vk_adpf_end(TfVkAdpfSession *s) {
     if (!s) return;
+    /* One final thermal poll so short runs record final/peak temp cleanly. */
+    s->last_thermal_ns = 0;
+    adpf_poll_thermal(s, adpf_mono_ns());
+
     if (s->wd && g_rt.wd_release) {
         g_rt.wd_release(s->wd);
         s->wd = NULL;
@@ -438,13 +730,25 @@ void tf_vk_adpf_end(TfVkAdpfSession *s) {
     if (s->has_saved_affinity) {
         (void)sched_setaffinity(0, sizeof(s->saved_affinity), &s->saved_affinity);
     }
-    fprintf(stderr, "VK_ADPF done reports=%u err=%u eff_toggles=%u pin_migrations=%u last_target_ms=%.1f thermal=%d headroom=%.2f\n",
+    double avg_sleep_ms = (s->paced_steps > 0)
+            ? ((double)s->total_sleep_ns / (double)s->paced_steps / 1e6) : 0.0;
+    fprintf(stderr,
+            "VK_ADPF done preset=%s reports=%u err=%u eff_toggles=%u pin_migrations=%u "
+            "last_target_ms=%.1f thermal=%d thermal_max=%d headroom=%.2f peak_temp_c=%.1f "
+            "final_temp_c=%.1f paced_steps=%u avg_sleep_ms=%.1f read_pause_ms_total=%.0f\n",
+            tf_adpf_preset_name(s->preset),
             s->reports_ok,
             s->reports_err,
             s->eff_toggles,
             s->pin_migrations,
             (double)s->policy.last_sent_target_ns / 1e6,
             s->cur_thermal,
-            isnan(s->cur_headroom) ? -1.0 : (double)s->cur_headroom);
+            s->max_thermal,
+            isfinite(s->cur_headroom) ? (double)s->cur_headroom : -1.0,
+            isfinite(s->peak_temp_c) ? (double)s->peak_temp_c : -1.0,
+            isfinite(s->cur_temp_c) ? (double)s->cur_temp_c : -1.0,
+            s->paced_steps,
+            avg_sleep_ms,
+            (double)s->total_read_pause_ns / 1e6);
     free(s);
 }

@@ -501,6 +501,7 @@ final class Pace {
                 if (peakTempC == null || r.tempC > peakTempC) {
                     peakTempC = r.tempC;
                 }
+                EngineBridge.setTempC(r.tempC);
             }
         }
 
@@ -542,6 +543,7 @@ final class Pace {
             }
             EngineBridge.setPace(0f);
             if (readPaceAvailable) EngineBridge.setReadPace(0);
+            EngineBridge.setTempC(Float.NaN);
         }
     }
 }
