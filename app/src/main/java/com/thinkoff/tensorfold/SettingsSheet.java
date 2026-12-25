@@ -1038,6 +1038,46 @@ final class SettingsSheet {
         extraFlagsEdit.setBackground(PhosphorTheme.rounded(activity, PhosphorTheme.SURFACE_INPUT, 12,
                 PhosphorTheme.BORDER_HAIRLINE, 1));
         extraCard.addView(extraFlagsEdit, spaced(8, 2));
+
+        // Live warning chip + details when extra flags touch keys owned by existing Settings (§3.8).
+        final LinearLayout extraWarnBox = new LinearLayout(activity);
+        extraWarnBox.setOrientation(LinearLayout.VERTICAL);
+        extraWarnBox.setVisibility(View.GONE);
+        TextView ownedWarnChip = PhosphorTheme.pillAmber(activity, "Overrides Settings");
+        ownedWarnChip.setTextSize(9.5f);
+        extraWarnBox.addView(ownedWarnChip, new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+        final TextView extraWarnText = new TextView(activity);
+        extraWarnText.setTextSize(11f);
+        extraWarnText.setTextColor(PhosphorTheme.AMBER);
+        extraWarnText.setLineSpacing(PhosphorTheme.dp(activity, 2), 1f);
+        extraWarnBox.addView(extraWarnText, spaced(4, 0));
+        extraCard.addView(extraWarnBox, spaced(8, 2));
+
+        final Runnable refreshExtraWarnings = () -> {
+            AdvancedOptions.ExtraFlagsParse parsed = AdvancedOptions.parseExtraFlags(
+                    extraFlagsEdit.getText().toString());
+            if (parsed.hasWarnings()) {
+                StringBuilder sb = new StringBuilder();
+                for (int wi = 0; wi < parsed.warnings.size(); wi++) {
+                    if (wi > 0) sb.append('\n');
+                    sb.append("• ").append(parsed.warnings.get(wi));
+                }
+                extraWarnText.setText(sb.toString());
+                extraWarnBox.setVisibility(View.VISIBLE);
+            } else {
+                extraWarnText.setText("");
+                extraWarnBox.setVisibility(View.GONE);
+            }
+        };
+        extraFlagsEdit.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) {
+                refreshExtraWarnings.run();
+            }
+        });
+        refreshExtraWarnings.run();
         tAdv.addView(extraCard, spaced(0, 14));
 
         // Bottom Advanced actions: Copy advanced settings + Reset all to defaults (§2.2)

@@ -457,7 +457,7 @@ final class AdvancedOptions {
         // -------------------------------------------------------------------------
         r.add(pathOpt("TF_VK_TERNARY_BODY", "Ternary body",
                 "Optional P953 ternary dense body pack from the model folder (body_ts.bin).",
-                Group.MODEL_QUALITY, "On when present (from catalog bodyFile)", ".bin",
+                Group.MODEL_QUALITY, "On via downloaded manifest bodyFile", ".bin",
                 Label.CHANGES_ANSWERS, ReadAt.OPEN, "Champion setup", "adv_ternary_body"));
 
         r.add(pathOpt("TF_VK_LORA", "Attention adapter",
@@ -788,29 +788,68 @@ final class AdvancedOptions {
         }
     }
 
+    /**
+     * Keys owned by existing Settings tabs or managed internally by the app (paths, memory math,
+     * reply budget, reload/state signatures). Passing these in Extra engine flags can fight a
+     * Settings value or bypass cache/window memory math, so {@link #parseExtraFlags} warns on them.
+     */
+    static final Set<String> APP_OWNED_ENVS = Collections.unmodifiableSet(new LinkedHashSet<>(Arrays.asList(
+            "TF_VK_TS_PACK",
+            "TF_VK_HEAT_FILE",
+            "TF_VK_HERETIC_EDIT",
+            "TF_VK_PIPELINE_CACHE",
+            "TF_VK_PIPELINE_CACHE_DIR",
+            "TF_VK_MAX_CTX",
+            "TF_VK_CHAT_MAX_TOKENS",
+            "TF_VK_REASONING_EFFORT",
+            "TF_VK_DRY_MULT",
+            "TF_VK_DRY_ALLOWED",
+            "TF_VK_PIN_PCT",
+            "TF_VK_CACHE_MB",
+            "TF_VK_MTP",
+            "TF_VK_EXP_Q2",
+            "TF_VK_EXP_Q3",
+            "TF_VK_EXP_BITS",
+            "TF_VK_Q2_PACK",
+            "TF_VK_APP_LOAD_SIG",
+            "TF_VK_APP_STATE_SIG"
+    )));
+
     static final class ExtraFlagsParse {
         /** Map from validated TF_VK_* key to value (null value means explicitly unset via "KEY="). */
         final Map<String, String> entries;
         final List<String> errors;
+        /** Non-fatal warnings (e.g. keys already owned by existing Settings or managed by the app). */
+        final List<String> warnings;
 
         ExtraFlagsParse(Map<String, String> entries, List<String> errors) {
+            this(entries, errors, Collections.emptyList());
+        }
+
+        ExtraFlagsParse(Map<String, String> entries, List<String> errors, List<String> warnings) {
             this.entries = Collections.unmodifiableMap(entries);
             this.errors = Collections.unmodifiableList(errors);
+            this.warnings = Collections.unmodifiableList(warnings);
         }
 
         boolean hasErrors() { return !errors.isEmpty(); }
+        boolean hasWarnings() { return !warnings.isEmpty(); }
     }
 
     /**
      * Parses the free-text Extra engine flags box (one {@code ENV=value} per line; blank lines and
      * {@code #} comments ignored). Accepts ONLY keys matching {@code TF_VK_[A-Z0-9_]+}.
      * {@code TF_VK_FOO=} (empty value) unsets the variable.
+     * Emits a warning for any key in {@link #APP_OWNED_ENVS} so an extra flag cannot silently
+     * fight an existing Settings value or bypass the app's cache/window memory math.
      */
     static ExtraFlagsParse parseExtraFlags(String raw) {
         Map<String, String> entries = new LinkedHashMap<>();
         List<String> errors = new ArrayList<>();
+        List<String> warnings = new ArrayList<>();
+        Set<String> warnedKeys = new LinkedHashSet<>();
         if (raw == null || raw.trim().isEmpty()) {
-            return new ExtraFlagsParse(entries, errors);
+            return new ExtraFlagsParse(entries, errors, warnings);
         }
         String[] lines = raw.replace("\r\n", "\n").replace('\r', '\n').split("\n");
         for (int i = 0; i < lines.length; i++) {
@@ -827,17 +866,23 @@ final class AdvancedOptions {
                 errors.add("Line " + (i + 1) + ": key '" + key + "' must match TF_VK_[A-Z0-9_]+");
                 continue;
             }
+            if (APP_OWNED_ENVS.contains(key) && warnedKeys.add(key)) {
+                String owner = INTERNAL_ONLY.get(key);
+                if (owner == null || owner.isEmpty()) owner = "Owned by existing Settings";
+                warnings.add(key + ": " + owner + " (fights app Settings; may bypass cache/window memory math)");
+            }
             entries.put(key, val.isEmpty() ? null : val);
         }
-        return new ExtraFlagsParse(entries, errors);
+        return new ExtraFlagsParse(entries, errors, warnings);
     }
 
     /**
      * Resolves what environment mutations to apply AFTER {@link EngineSetup#apply}'s baseline logic.
      *
      * Rules:
-     *  - Baseline-owned env vars (those set/unset by EngineSetup's normal logic) are left untouched
-     *    when their row is at default.
+     *  - Keys touched (set or unset) earlier in {@link EngineSetup#apply} (or {@link #BASELINE_MANAGED_ENVS}
+     *    when no dynamic baseline set is supplied) are never cleared when a row is at default or when a
+     *    previous turn's extra flag is removed.
      *  - Non-baseline registry rows at default are unset (so reverting a row from On back to Default
      *    clears its value from the process environment cleanly).
      *  - Modified rows set or unset their env var.
@@ -852,13 +897,20 @@ final class AdvancedOptions {
         final String openLoadSigHash;
         /** Deterministic hash of all applied CHANGES_ANSWERS settings + extra flags (empty when none modified). */
         final String answerChangeHash;
+        /** Validated extra-flag keys applied in this plan (tracked for next-turn cleanup). */
+        final Set<String> extraKeys;
+        /** Warnings emitted by {@link #parseExtraFlags} for app-owned keys. */
+        final List<String> extraWarnings;
 
         Plan(Map<String, String> mutations, Map<String, String> activeOverrides,
-             String openLoadSigHash, String answerChangeHash) {
+             String openLoadSigHash, String answerChangeHash,
+             Set<String> extraKeys, List<String> extraWarnings) {
             this.mutations = Collections.unmodifiableMap(mutations);
             this.activeOverrides = Collections.unmodifiableMap(activeOverrides);
             this.openLoadSigHash = openLoadSigHash;
             this.answerChangeHash = answerChangeHash;
+            this.extraKeys = Collections.unmodifiableSet(new LinkedHashSet<>(extraKeys));
+            this.extraWarnings = Collections.unmodifiableList(new ArrayList<>(extraWarnings));
         }
     }
 
@@ -885,15 +937,28 @@ final class AdvancedOptions {
     /** Pure-Java planner: builds the env mutation plan and reload/state hashes without Android dependencies. */
     static Plan buildPlan(Map<String, String> overridesByEnv, String extraFlagsRaw,
                           File modelDir, File filesDir, Set<String> previousExtraKeys) {
+        return buildPlan(overridesByEnv, extraFlagsRaw, modelDir, filesDir, previousExtraKeys, null);
+    }
+
+    /**
+     * Pure-Java planner accepting {@code baselineTouchedKeys}: every env var that {@link EngineSetup#apply}
+     * set or unset earlier in the same call. Keys in that set are never cleared when a previous extra flag
+     * is removed or a registry row is at default, preventing an extra-flag deletion from wiping app-owned
+     * values like {@code TF_VK_TS_PACK}, {@code TF_VK_MAX_CTX}, or {@code TF_VK_CACHE_MB}.
+     */
+    static Plan buildPlan(Map<String, String> overridesByEnv, String extraFlagsRaw,
+                          File modelDir, File filesDir, Set<String> previousExtraKeys,
+                          Set<String> baselineTouchedKeys) {
         Map<String, String> mutations = new LinkedHashMap<>();
         Map<String, String> active = new LinkedHashMap<>();
         Map<String, String> openHashInputs = new LinkedHashMap<>();
         Map<String, String> answerHashInputs = new LinkedHashMap<>();
+        Set<String> protectedKeys = baselineTouchedKeys != null ? baselineTouchedKeys : BASELINE_MANAGED_ENVS;
 
-        // Clear any extra flag key set in a previous turn that is not baseline-managed
+        // Clear any extra flag key set in a previous turn that was NOT set/unset by EngineSetup's baseline pass
         if (previousExtraKeys != null) {
             for (String prev : previousExtraKeys) {
-                if (prev != null && !BASELINE_MANAGED_ENVS.contains(prev)) {
+                if (prev != null && !protectedKeys.contains(prev)) {
                     mutations.put(prev, null);
                 }
             }
@@ -903,7 +968,7 @@ final class AdvancedOptions {
             String raw = overridesByEnv == null ? null : overridesByEnv.get(opt.env);
             if (raw == null || !opt.isModified(raw) || validateValue(opt, raw) != null) {
                 // Row is at default: preserve baseline-managed vars, unset non-baseline vars cleanly
-                if (!BASELINE_MANAGED_ENVS.contains(opt.env)) {
+                if (!protectedKeys.contains(opt.env)) {
                     mutations.put(opt.env, null);
                 }
                 continue;
@@ -961,7 +1026,7 @@ final class AdvancedOptions {
 
         String openHash = openHashInputs.isEmpty() ? "" : sha256Hex16(openHashInputs);
         String ansHash = answerHashInputs.isEmpty() ? "" : sha256Hex16(answerHashInputs);
-        return new Plan(mutations, active, openHash, ansHash);
+        return new Plan(mutations, active, openHash, ansHash, extra.entries.keySet(), extra.warnings);
     }
 
     /** Formats all non-default advanced rows and extra flags as {@code ENV=value} lines for Copy & Diagnostics. */

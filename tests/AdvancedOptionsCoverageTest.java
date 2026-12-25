@@ -130,6 +130,12 @@ public final class AdvancedOptionsCoverageTest {
                 check(!opt.enumValues.isEmpty(), "ENUM option missing choices: " + opt.env);
             }
         }
+        for (String owned : AdvancedOptions.APP_OWNED_ENVS) {
+            check(AdvancedOptions.INTERNAL_ONLY.containsKey(owned),
+                    "APP_OWNED_ENVS key must be documented in INTERNAL_ONLY: " + owned);
+            check(!AdvancedOptions.BY_ENV.containsKey(owned),
+                    "APP_OWNED_ENVS key must not overlap registry ROWS: " + owned);
+        }
     }
 
     private static void testValidationAndExtraFlags() {
@@ -152,6 +158,7 @@ public final class AdvancedOptionsCoverageTest {
         AdvancedOptions.ExtraFlagsParse ok = AdvancedOptions.parseExtraFlags(
                 "# comment\nTF_VK_LOGITS_SHA=1\nTF_VK_PREFILL_MB=\n");
         check(!ok.hasErrors(), "valid extra flags should parse cleanly: " + ok.errors);
+        check(!ok.hasWarnings(), "non-owned extra flags should not emit warnings: " + ok.warnings);
         check("1".equals(ok.entries.get("TF_VK_LOGITS_SHA")), "extra set parsed");
         check(ok.entries.containsKey("TF_VK_PREFILL_MB") && ok.entries.get("TF_VK_PREFILL_MB") == null,
                 "blank value represents unset");
