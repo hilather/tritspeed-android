@@ -116,10 +116,37 @@ static void test_ptq1_roundtrip(void) {
 }
 
 static void test_vlut32_and_fp16_vmux_exact(void) {
+    /* Verify Hexagon HVX 128B V6_vlutvvbi indexing across all 4 match banks (m=0..3) and all 128 lanes. */
+    {
+        uint8_t tbl[128], idx[128], out[128];
+        for (uint32_t i = 0; i < 128U; i++) tbl[i] = (uint8_t)i;
+        for (uint32_t m = 0; m < 4U; m++) {
+            for (uint32_t i = 0; i < 128U; i++) idx[i] = (uint8_t)((m << 5) | (i & 31U));
+            hlb_sim_vlut32(idx, tbl, m, out);
+            uint32_t bank_base = ((m & 1U) << 6) + ((m >> 1) & 1U);
+            for (uint32_t i = 0; i < 128U; i++) {
+                assert(out[i] == (uint8_t)(bank_base + 2U * (i & 31U)));
+            }
+            /* Non-matching upper bits must output 0 */
+            hlb_sim_vlut32(idx, tbl, (m + 1U) & 3U, out);
+            for (uint32_t i = 0; i < 128U; i++) assert(out[i] == 0U);
+        }
+    }
+
     uint8_t lut0[128], lut1[128], lut2[128];
     hlb_build_3trit_vlut32_tables(lut0, lut1, lut2);
 
-    /* Test all 27 codes across all 128 byte lanes (exercising all 4 bank offsets i&3) */
+    /* Confirm even-byte stride-2 placement (regression check for old 4*k layout bug) */
+    for (uint32_t k = 0; k < 27U; k++) {
+        int8_t t0, t1, t2;
+        hlb_decode_3trits((uint8_t)k, &t0, &t1, &t2);
+        assert((int8_t)lut0[2U * k] == t0);
+        assert((int8_t)lut1[2U * k] == t1);
+        assert((int8_t)lut2[2U * k] == t2);
+        assert(lut0[2U * k + 1U] == 0U);
+    }
+
+    /* Test all 27 codes across all 128 byte lanes */
     uint8_t idx[128], o0[128], o1[128], o2[128];
     for (uint32_t i = 0; i < 128U; i++) idx[i] = (uint8_t)(i % 27U);
     hlb_sim_vlut32(idx, lut0, 0U, o0);
@@ -146,6 +173,88 @@ static void test_vlut32_and_fp16_vmux_exact(void) {
         }
     }
     printf("PASS test_vlut32_and_fp16_vmux_exact\n");
+}
+
+static void test_q4_vs_t3_fp16_tile_exact(void) {
+    /* Verify Method (a) Q4 crouton packing and Method (b) vlut32 3-trit packing dequantize
+     * to identical 64 KB FP16 HMX crouton tiles across all 512x64 elements. */
+    const uint32_t N = 64U, K = 512U, n_kblk = K / 128U;
+    int8_t trits[64 * 512];
+    uint16_t scales[64 * 4];
+    for (uint32_t n = 0; n < N; n++) {
+        for (uint32_t kb = 0; kb < n_kblk; kb++) {
+            scales[n * n_kblk + kb] = hlb_f32_to_fp16(0.02f + 0.10f * next_f());
+            for (uint32_t k = 0; k < 128U; k++) {
+                trits[n * K + kb * 128U + k] = (int8_t)((int)(next_u32() % 3U) - 1);
+            }
+        }
+    }
+    uint8_t b_q4[HLB_Q4_TILE_BYTES];
+    uint8_t b_t3[HLB_T3_FP16_TILE_BYTES];
+    hlb_pack_q4_from_ptq1(trits, scales, N, K, b_q4);
+    hlb_pack_t3_fp16_from_ptq1(trits, scales, N, K, b_t3);
+
+    uint8_t lut0[128], lut1[128], lut2[128];
+    hlb_build_3trit_vlut32_tables(lut0, lut1, lut2);
+
+    uint16_t hmx_q4[2][256][64];
+    uint16_t hmx_t3[2][256][64];
+    memset(hmx_q4, 0, sizeof(hmx_q4));
+    memset(hmx_t3, 0, sizeof(hmx_t3));
+
+    /* Dequantize Q4 crouton into [2 halves][256 HVX vecs][64 fp16] */
+    for (uint32_t h = 0; h < 2U; h++) {
+        for (uint32_t g = 0; g < 8U; g++) {
+            const uint8_t *grp = b_q4 + (size_t)(h * 8U + g) * 1280U;
+            uint16_t sc[64], bi[64];
+            memcpy(sc, grp, 128U);
+            memcpy(bi, grp + 128U, 128U);
+            for (uint32_t q = 0; q < 8U; q++) {
+                const uint8_t *vec = grp + 256U + q * 128U;
+                for (uint32_t half_b = 0; half_b < 2U; half_b++) {
+                    for (uint32_t j = 0; j < 64U; j++) {
+                        uint8_t b = vec[half_b * 64U + j];
+                        float sf = hlb_fp16_to_f32(sc[j]);
+                        float bf = hlb_fp16_to_f32(bi[j]);
+                        hmx_q4[h][g * 32U + q * 4U + half_b][j]      = hlb_f32_to_fp16((float)(b & 0x0FU) * sf + bf);
+                        hmx_q4[h][g * 32U + q * 4U + 2U + half_b][j] = hlb_f32_to_fp16((float)(b >> 4) * sf + bf);
+                    }
+                }
+            }
+        }
+    }
+
+    /* Dequantize T3 vlut32 into [2 halves][256 HVX vecs][64 fp16] */
+    for (uint32_t h = 0; h < 2U; h++) {
+        for (uint32_t g = 0; g < 4U; g++) {
+            const uint8_t *grp = b_t3 + (size_t)(h * 4U + g) * HLB_T3_FP16_GROUP_BYTES;
+            uint16_t sc[64];
+            memcpy(sc, grp, 128U);
+            const uint8_t *codes = grp + 128U;
+            for (uint32_t s = 0; s < 11U; s++) {
+                uint8_t dec[3][128];
+                hlb_sim_vlut32(codes + s * 128U, lut0, 0U, dec[0]);
+                hlb_sim_vlut32(codes + s * 128U, lut1, 0U, dec[1]);
+                if (s < 10U) hlb_sim_vlut32(codes + s * 128U, lut2, 0U, dec[2]);
+                uint32_t nv = (s < 10U) ? 3U : 2U;
+                for (uint32_t u = 0; u < nv; u++) {
+                    uint32_t p = 3U * s + u;
+                    for (uint32_t half_b = 0; half_b < 2U; half_b++) {
+                        for (uint32_t j = 0; j < 64U; j++) {
+                            int8_t tv = (int8_t)dec[u][half_b * 64U + j];
+                            uint16_t sv = sc[j];
+                            hmx_t3[h][g * 64U + 2U * p + half_b][j] =
+                                (tv > 0) ? sv : ((tv < 0) ? (uint16_t)(sv ^ 0x8000U) : 0U);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /* Every single one of the 32,768 FP16 entries in the HMX crouton tile must be bit-identical! */
+    assert(memcmp(hmx_q4, hmx_t3, sizeof(hmx_q4)) == 0);
+    printf("PASS test_q4_vs_t3_fp16_tile_exact (32768/32768 fp16 crouton entries BIT_EXACT)\n");
 }
 
 static void test_split_byte_vshuff_and_int16_bound(void) {
@@ -308,11 +417,13 @@ static void test_skel_dispatcher(void) {
         assert(primOut[0] == 0x12345678U && primOut[1] == 0x00000002U);
     }
 
-    /* 3. Error rejection on truncated buffer, bad scalar, unknown method */
+    /* 3. Error rejection on truncated buffer, bad scalar, non-zero handles, unknown method */
     pra[1].buf.nLen = 10U; /* too short for a_len=64 uint16s */
     assert(hvx_lut_bench_skel_invoke(MAKE_SC(0, HLB_METHOD_BENCH_Q4_HMX, 3, 2, 0, 0), pra) != 0);
     assert(hvx_lut_bench_skel_invoke(MAKE_SC(0, 9, 0, 0, 0, 0), NULL) != 0);
     assert(hvx_lut_bench_skel_invoke(MAKE_SC(1, 0, 0, 1, 0, 0), pra_open) != 0);
+    assert(hvx_lut_bench_skel_invoke(MAKE_SC(0, HLB_METHOD_OPEN_SESSION, 0, 1, 1, 0), pra_open) != 0);
+    assert(hvx_lut_bench_skel_invoke(MAKE_SC(0, HLB_METHOD_CLOSE_SESSION, 0, 0, 0, 1), NULL) != 0);
 
     /* 4. close_session */
     rc = hvx_lut_bench_skel_invoke(MAKE_SC(0, HLB_METHOD_CLOSE_SESSION, 0, 0, 0, 0), NULL);
@@ -324,6 +435,7 @@ static void test_skel_dispatcher(void) {
 int main(void) {
     test_ptq1_roundtrip();
     test_vlut32_and_fp16_vmux_exact();
+    test_q4_vs_t3_fp16_tile_exact();
     test_split_byte_vshuff_and_int16_bound();
     test_real_expert_shapes_differential();
     test_skel_dispatcher();
