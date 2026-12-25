@@ -1037,6 +1037,10 @@ public final class ChatActivity extends Activity {
         if (getIntent() != null && getIntent().hasExtra("heretic")) {
             EngineSetup.prefs(this).edit().putBoolean(EngineSetup.PREF_HERETIC, getIntent().getBooleanExtra("heretic", true)).apply();
         }
+        if (getIntent() != null && getIntent().hasExtra("gpu_prefill_batch")) {
+            EngineSetup.prefs(this).edit().putBoolean(EngineSetup.PREF_GPU_PREFILL_BATCH,
+                    getIntent().getBooleanExtra("gpu_prefill_batch", false)).apply();
+        }
         reasoningEffort = EngineSetup.defaultReasoningEffort(this);
         applyEngineEnv(fastModeOn());
 

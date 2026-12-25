@@ -166,6 +166,23 @@ public final class PerfSettingsTest {
         String[] tk = EngineSetup.topkEnv(true);
         check(tk != null && "6".equals(tk[0]) && "8".equals(tk[1]), "top-6 sets TF_VK_TOPK=6 and TF_VK_TOPK_NORM_K=8");
 
+        // GPU prefill batch pref: off preserves TF_VK_PREFILL_MB behaviour and unsets TF_VK_GPU_PREFILL_BATCH;
+        // on (when NPU is off and pack or ternary body is active) unsets TF_VK_PREFILL_MB and sets TF_VK_GPU_PREFILL_BATCH=1.
+        String[] pbDefPack = EngineSetup.prefillBatchEnv(true, false, false, true, false);
+        check("1".equals(pbDefPack[0]) && pbDefPack[1] == null, "default off pack+body keeps PREFILL_MB=1");
+        String[] pbDefPlain = EngineSetup.prefillBatchEnv(false, false, false, false, false);
+        check("0".equals(pbDefPlain[0]) && pbDefPlain[1] == null, "default off plain keeps PREFILL_MB=0");
+        String[] pbDef2Bit = EngineSetup.prefillBatchEnv(false, true, false, false, false);
+        check("1".equals(pbDef2Bit[0]) && pbDef2Bit[1] == null, "default off 2-bit keeps PREFILL_MB=1");
+        String[] pbOnPack = EngineSetup.prefillBatchEnv(true, false, false, true, true);
+        check(pbOnPack[0] == null && "1".equals(pbOnPack[1]), "opt-in pack+body unsets PREFILL_MB and sets GPU_PREFILL_BATCH=1");
+        String[] pbOnBodyOnly = EngineSetup.prefillBatchEnv(false, false, false, true, true);
+        check(pbOnBodyOnly[0] == null && "1".equals(pbOnBodyOnly[1]), "opt-in body-only sets GPU_PREFILL_BATCH=1");
+        String[] pbOnNpu = EngineSetup.prefillBatchEnv(true, false, true, false, true);
+        check("1".equals(pbOnNpu[0]) && pbOnNpu[1] == null, "opt-in with NPU keeps PREFILL_MB=1 and leaves GPU_PREFILL_BATCH unset");
+        String[] pbOnPlain = EngineSetup.prefillBatchEnv(false, false, false, false, true);
+        check("0".equals(pbOnPlain[0]) && pbOnPlain[1] == null, "opt-in plain without pack/body keeps PREFILL_MB=0");
+
         // Deterministic cache env (never reads live MemAvailable per turn -> prevents reload ping-pong)
         String[] cAuto4k = EngineSetup.cacheEnv(0, 0);
         check(cAuto4k[0] == null && cAuto4k[1] == null && "1".equals(cAuto4k[2]), "auto 4K cacheEnv");
