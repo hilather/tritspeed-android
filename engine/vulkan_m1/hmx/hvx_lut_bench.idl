@@ -1,0 +1,82 @@
+#ifndef HVX_LUT_BENCH_IDL
+#define HVX_LUT_BENCH_IDL
+
+#include "AEEStdDef.idl"
+
+/*
+ * Standalone Hexagon v81 DSP microbenchmark comparing ternary lookup (HVX vlut32)
+ * against today's Q4 -> FP16 HMX path on real MoE expert shapes (1024x2048, 2048x512).
+ *
+ * Wire-compatible with both Qualcomm qaic and the clean-room dispatcher
+ * (hvx_lut_bench_skel.c) built via npu-cleanroom-kit.
+ */
+interface hvx_lut_bench {
+    /*
+     * Power up CDSP turbo, acquire persistent VTCM (6/4/2 MB), start the 3-worker
+     * HVX pool, and run hardware self-tests for vlut32, vshuff, vmux, vrmpy, and upcycle.
+     * selftest_mask == 0x3F means all 6 DSP hardware checks passed.
+     */
+    AEEResult open_session(
+        rout long lock_api_used,
+        rout long vtcm_bytes,
+        rout long n_workers,
+        rout long selftest_mask
+    );
+
+    /* Method (a): today's NPU path — Q4 crouton -> HVX FP16 dequant -> HMX FP16. */
+    AEEResult bench_q4_hmx(
+        in sequence<unsigned short> A_fp16,
+        in sequence<octet> B_q4,
+        rout sequence<unsigned short> C_fp16,
+        in long M,
+        in long K,
+        in long N,
+        in long iters,
+        rout long pcyc_lo,
+        rout long pcyc_hi
+    );
+
+    /* Method (b): HVX vlut32 3-trit dequant straight into FP16 VTCM tiles -> HMX FP16. */
+    AEEResult bench_vlut32_fp16_hmx(
+        in sequence<unsigned short> A_fp16,
+        in sequence<octet> B_t3_fp16,
+        rout sequence<unsigned short> C_fp16,
+        in long M,
+        in long K,
+        in long N,
+        in long iters,
+        rout long pcyc_lo,
+        rout long pcyc_hi
+    );
+
+    /* Method (b2): HVX vlut32 3-trit dequant straight into INT8 VTCM tiles -> HVX vrmpy. */
+    AEEResult bench_vlut32_int8_vrmpy(
+        in sequence<unsigned short> A_fp16,
+        in sequence<octet> B_t3_int8,
+        rout sequence<unsigned short> C_fp16,
+        in long M,
+        in long K,
+        in long N,
+        in long iters,
+        rout long pcyc_lo,
+        rout long pcyc_hi
+    );
+
+    /* Method (c): HVX-only T-MAN-style vlut32 LUT GEMV with int16 accumulation (|x|<=127, K_blk=128<=256). */
+    AEEResult bench_hvx_lut_gemv(
+        in sequence<unsigned short> A_fp16,
+        in sequence<octet> B_lut,
+        rout sequence<unsigned short> C_fp16,
+        in long M,
+        in long K,
+        in long N,
+        in long iters,
+        rout long pcyc_lo,
+        rout long pcyc_hi
+    );
+
+    /* Stop HVX worker pool and release persistent VTCM context. */
+    AEEResult close_session();
+};
+
+#endif
