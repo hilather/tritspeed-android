@@ -1051,6 +1051,8 @@ pub const LoadSigInput = struct {
     heat_file: ?[]const u8 = null,
     lora_path: ?[]const u8 = null,
     lora_bf16: ?[]const u8 = null,
+    cache_bonus: ?[]const u8 = null,
+    prefetch_ahead: ?[]const u8 = null,
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -1112,6 +1114,16 @@ pub fn computeLoadSig(in: LoadSigInput) u64 {
         h.update(lp);
         if (truthyEnv(in.lora_bf16)) h.update(&[_]u8{0xfd});
         h.update(&[_]u8{0xff});
+    }
+
+    if (truthyEnv(in.cache_bonus)) {
+        h.update(&[_]u8{ 0xfc, 1 });
+    }
+    if (nonEmpty(in.prefetch_ahead)) |pa| {
+        const parsed = std.fmt.parseInt(u8, pa, 10) catch 0;
+        if (parsed >= 1 and parsed <= 3) {
+            h.update(&[_]u8{ 0xfb, parsed });
+        }
     }
 
     return h.final();
@@ -1182,6 +1194,16 @@ test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
     const l_b = computeLoadSig(.{ .lora_path = "/m/lora_b.safetensors" });
     try std.testing.expectEqual(l_a, l_a0);
     try std.testing.expect(l_a != base and l_b != base and l_a != l_b and l_a1 != l_a);
+
+    // Cache bonus & prefetch_ahead normalize unset/empty/"0" identically and distinguish active modes
+    try std.testing.expectEqual(base, computeLoadSig(.{ .cache_bonus = "0", .prefetch_ahead = "0" }));
+    try std.testing.expectEqual(base, computeLoadSig(.{ .cache_bonus = "", .prefetch_ahead = "" }));
+    const cb1 = computeLoadSig(.{ .cache_bonus = "1" });
+    const pa1 = computeLoadSig(.{ .prefetch_ahead = "1" });
+    const pa2 = computeLoadSig(.{ .prefetch_ahead = "2" });
+    const pa3 = computeLoadSig(.{ .prefetch_ahead = "3" });
+    const both = computeLoadSig(.{ .cache_bonus = "1", .prefetch_ahead = "2" });
+    try std.testing.expect(cb1 != base and pa1 != base and pa2 != pa1 and pa3 != pa2 and both != cb1 and both != pa2);
 }
 
 test "resolveTopK normalizes defaults and redundant norm_k" {
