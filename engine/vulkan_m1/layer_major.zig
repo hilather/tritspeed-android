@@ -82,15 +82,15 @@ pub fn subChunkAt(
 ) SubChunk {
     const tok0 = sc * sub_max;
     const n_tok = @min(sub_max, total_tok - tok0);
-    const u0 = tok0 / unit_tok;
+    const unit0 = tok0 / unit_tok;
     const n_units = n_tok / unit_tok;
     return .{
         .tok0 = tok0,
         .n_tok = n_tok,
-        .u0 = u0,
+        .u0 = unit0,
         .n_units = n_units,
         .pos0 = pos0 + @as(u32, @intCast(tok0)),
-        .bank0 = bank0 ^ @as(u32, @intCast(u0 & 1)),
+        .bank0 = bank0 ^ @as(u32, @intCast(unit0 & 1)),
         .gdn_pending = (sc == 0 and saved_pending),
     };
 }
