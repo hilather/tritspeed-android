@@ -118,6 +118,7 @@ typedef struct {
     uint64_t tl_wait_delta[TF_VK_MAX_TL_BATCHES];
     uint64_t tl_sig_delta[TF_VK_MAX_TL_BATCHES];
     int has_timeline;
+    int tl_ready;
     int tl_recording;
     VkQueryPool qpool;
     float ts_period;
@@ -619,30 +620,12 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
     CHECK(vkAllocateCommandBuffers(c->device, &scbai, c->static_cmds));
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     CHECK(vkCreateFence(c->device, &fci, NULL, &c->fence));
-    if (f12.timelineSemaphore) {
-        VkCommandBufferAllocateInfo tl_cbai = {
-            .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-            .commandPool = c->cmd_pool,
-            .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-            .commandBufferCount = TF_VK_MAX_TL_BATCHES,
-        };
-        VkSemaphoreTypeCreateInfo tsci = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-            .initialValue = 0,
-        };
-        VkSemaphoreCreateInfo sci = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-            .pNext = &tsci,
-        };
-        if (vkAllocateCommandBuffers(c->device, &tl_cbai, c->tl_cmds) == VK_SUCCESS &&
-            vkCreateSemaphore(c->device, &sci, NULL, &c->tl_cpu_sem) == VK_SUCCESS &&
-            vkCreateSemaphore(c->device, &sci, NULL, &c->tl_gpu_sem) == VK_SUCCESS) {
-            c->has_timeline = 1;
-            c->tl_cpu_seq = 0;
-            c->tl_gpu_seq = 0;
-        }
-    }
+    /* Record Vulkan 1.2 timeline capability; tl_cmds and semaphores are allocated lazily on first tl_begin_batch
+     * so default runs (TF_VK_TIMELINE_STEP=0) perform zero extra Vulkan allocations. */
+    c->has_timeline = f12.timelineSemaphore ? 1 : 0;
+    c->tl_ready = 0;
+    c->tl_cpu_seq = 0;
+    c->tl_gpu_seq = 0;
     VkQueryPoolCreateInfo qpci = {
         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
         .queryType = VK_QUERY_TYPE_TIMESTAMP,
@@ -686,6 +669,9 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
                 c->kprof_aux_pool = VK_NULL_HANDLE;
                 c->kprof_pool = VK_NULL_HANDLE;
             }
+        } else {
+            if (c->kprof_aux_pool) { vkDestroyQueryPool(c->device, c->kprof_aux_pool, NULL); c->kprof_aux_pool = VK_NULL_HANDLE; }
+            if (c->kprof_pool) { vkDestroyQueryPool(c->device, c->kprof_pool, NULL); c->kprof_pool = VK_NULL_HANDLE; }
         }
     }
     return c;
@@ -836,11 +822,10 @@ int tf_vk_l0_begin(void *opaque) {
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
     };
     vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                         0, 1, &mb, 0, NULL, 0, NULL);
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
     return 0;
 }
 
@@ -865,10 +850,9 @@ int tf_vk_l0_begin_aux(void *opaque) {
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT,
-        .dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
     };
-    vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_HOST_BIT,
-                         VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+    vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb, 0, NULL, 0, NULL);
     return 0;
 }
@@ -1137,21 +1121,23 @@ static void l0_kprof_harvest_pool(VkCtx *c, VkQueryPool pool, uint32_t count,
         return;
     }
     const double period = (double)c->ts_period;
+    uint64_t min_t = UINT64_MAX;
+    uint64_t max_t = 0;
     for (uint32_t i = 0; i < count; ++i) {
+        uint64_t t0 = raw[i * 2];
+        uint64_t t1 = raw[i * 2 + 1];
+        if (t0 < min_t) min_t = t0;
+        if (t1 > max_t) max_t = t1;
         uint32_t p = pipes[i];
         if (p < MAX_PIPES) {
-            uint64_t t0 = raw[i * 2];
-            uint64_t t1 = raw[i * 2 + 1];
             double dt_ns = (t1 >= t0) ? (double)(t1 - t0) * period : 0.0;
             c->kprof_pipe_ns[p] += dt_ns;
             c->kprof_pipe_disp[p]++;
             if (is_ind[i]) c->kprof_pipe_ind[p]++;
         }
     }
-    uint64_t first_t = raw[0];
-    uint64_t last_t = raw[(count - 1) * 2 + 1];
-    if (last_t >= first_t) {
-        c->kprof_submit_ns += (double)(last_t - first_t) * period;
+    if (max_t >= min_t) {
+        c->kprof_submit_ns += (double)(max_t - min_t) * period;
     }
 }
 
@@ -1329,10 +1315,44 @@ int tf_vk_l0_has_timeline(void *opaque) {
     return c ? c->has_timeline : 0;
 }
 
+static int l0_tl_ensure_init(VkCtx *c) {
+    if (!c || !c->has_timeline) return -1;
+    if (c->tl_ready) return 0;
+    VkCommandBufferAllocateInfo tl_cbai = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+        .commandPool = c->cmd_pool,
+        .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+        .commandBufferCount = TF_VK_MAX_TL_BATCHES,
+    };
+    VkSemaphoreTypeCreateInfo tsci = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+        .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+        .initialValue = 0,
+    };
+    VkSemaphoreCreateInfo sci = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+        .pNext = &tsci,
+    };
+    if (vkAllocateCommandBuffers(c->device, &tl_cbai, c->tl_cmds) != VK_SUCCESS) {
+        c->has_timeline = 0;
+        return -1;
+    }
+    if (vkCreateSemaphore(c->device, &sci, NULL, &c->tl_cpu_sem) != VK_SUCCESS ||
+        vkCreateSemaphore(c->device, &sci, NULL, &c->tl_gpu_sem) != VK_SUCCESS) {
+        if (c->tl_gpu_sem) { vkDestroySemaphore(c->device, c->tl_gpu_sem, NULL); c->tl_gpu_sem = VK_NULL_HANDLE; }
+        if (c->tl_cpu_sem) { vkDestroySemaphore(c->device, c->tl_cpu_sem, NULL); c->tl_cpu_sem = VK_NULL_HANDLE; }
+        c->has_timeline = 0;
+        return -1;
+    }
+    c->tl_ready = 1;
+    return 0;
+}
+
 int tf_vk_l0_tl_begin_batch(void *opaque, uint32_t batch_idx,
                             uint64_t wait_cpu_delta, uint64_t signal_gpu_delta) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c || !c->has_timeline || batch_idx >= TF_VK_MAX_TL_BATCHES) return -1;
+    if (l0_tl_ensure_init(c) != 0) return -1;
     c->cur_cmd = c->tl_cmds[batch_idx];
     c->tl_recording = 1;
     c->tl_wait_delta[batch_idx] = wait_cpu_delta;
@@ -1383,7 +1403,7 @@ int tf_vk_l0_tl_end_batch(void *opaque, int host_read_barrier) {
 
 int tf_vk_l0_tl_submit(void *opaque, uint32_t batch_count, uint64_t *out_base_cpu, uint64_t *out_base_gpu) {
     VkCtx *c = (VkCtx *)opaque;
-    if (!c || !c->has_timeline || batch_count == 0 || batch_count > TF_VK_MAX_TL_BATCHES) return -1;
+    if (!c || !c->has_timeline || !c->tl_ready || batch_count == 0 || batch_count > TF_VK_MAX_TL_BATCHES) return -1;
     if (vkResetFences(c->device, 1, &c->fence) != VK_SUCCESS) return -1;
 
     const uint64_t base_cpu = c->tl_cpu_seq;
@@ -1433,7 +1453,11 @@ int tf_vk_l0_tl_submit(void *opaque, uint32_t batch_count, uint64_t *out_base_cp
     }
 
     VkResult sr = vkQueueSubmit(c->queue, batch_count, sis, c->fence);
-    if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 tl vkQueueSubmit(n=%u)=%d\n", batch_count, (int)sr); return -1; }
+    if (sr != VK_SUCCESS) {
+        c->kprof_count = 0;
+        fprintf(stderr, "VK_L0 tl vkQueueSubmit(n=%u)=%d\n", batch_count, (int)sr);
+        return -1;
+    }
     c->tl_cpu_seq = max_cpu;
     c->tl_gpu_seq = max_gpu;
     c->total_submits++;
@@ -1445,7 +1469,7 @@ int tf_vk_l0_tl_submit(void *opaque, uint32_t batch_count, uint64_t *out_base_cp
 
 int tf_vk_l0_tl_wait_gpu(void *opaque, uint64_t value) {
     VkCtx *c = (VkCtx *)opaque;
-    if (!c || !c->has_timeline) return -1;
+    if (!c || !c->has_timeline || !c->tl_ready) return -1;
     uint64_t spin = fence_spin_ns();
     if (spin > 0) {
         uint64_t t0 = mono_ns();
@@ -1473,7 +1497,7 @@ int tf_vk_l0_tl_wait_gpu(void *opaque, uint64_t value) {
 
 int tf_vk_l0_tl_signal_cpu(void *opaque, uint64_t value) {
     VkCtx *c = (VkCtx *)opaque;
-    if (!c || !c->has_timeline) return -1;
+    if (!c || !c->has_timeline || !c->tl_ready) return -1;
     VkSemaphoreSignalInfo ssi = {
         .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
         .semaphore = c->tl_cpu_sem,

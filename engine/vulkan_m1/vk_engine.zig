@@ -4202,6 +4202,19 @@ pub const VkQwen4Engine = struct {
         var s_chain_plan: i32 = -1;
         var s_ts_gu_chain: [6]i32 = @splat(-1);
         var s_ts_dn_chain: [6]i32 = @splat(-1);
+        const envFuseFlag = struct {
+            fn read(name: [*:0]const u8, fallback: bool) bool {
+                if (std.c.getenv(name)) |v| {
+                    const s = std.mem.span(v);
+                    if (s.len > 0) return s[0] != '0';
+                }
+                return fallback;
+            }
+        }.read;
+        const fuse_all_cfg = envFuseFlag("TF_VK_FUSE_ALL", false);
+        const fuse_rot_cfg = envFuseFlag("TF_VK_FUSE_ROT", fuse_all_cfg);
+        const fuse_moe_cfg = envFuseFlag("TF_VK_FUSE_MOE", fuse_all_cfg);
+        const fuse_timeline_cfg = envFuseFlag("TF_VK_TIMELINE_STEP", fuse_all_cfg);
         var s_ts_fused: i32 = -1;
         var s_ts_fused_hit: i32 = -1;
         var s_ts_fused_chain: [6]i32 = @splat(-1);
@@ -4232,9 +4245,11 @@ pub const VkQwen4Engine = struct {
             const b_union_chain = try VkBuf.alloc(vk, 6 * 16 * 16);
             const b_ind_chain = try VkBuf.alloc(vk, 6 * 128 * 4);
             @memset(b_ind_chain.asU32(), 0);
-            b_ind_tl = try VkBuf.alloc(vk, 40 * 256);
-            @memset(b_ind_tl.asU32(), 0);
-            has_ind_tl = true;
+            if (fuse_timeline_cfg) {
+                b_ind_tl = try VkBuf.alloc(vk, 40 * 256);
+                @memset(b_ind_tl.asU32(), 0);
+                has_ind_tl = true;
+            }
             chain_bufs = .{ b_union_chain, b_ind_chain };
             spec_tile_bufs = .{ b_st_hit, b_sp_hit, b_st_miss, b_sp_miss };
             ts_sin_id = b_ts_sin.id;
@@ -4252,8 +4267,10 @@ pub const VkQwen4Engine = struct {
             ts_sets[7] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_DOWN_MB, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_st_hit.id, b_sp_hit.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, 9);
             ts_sets[8] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_GATE_UP_MB, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, 9);
             ts_sets[9] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_DOWN_MB, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, 9);
-            s_ts_fused = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_MOE_FUSED_M2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union.id, ec.b_ts_sinfo.id, b_ts_smid.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, 9);
-            s_ts_fused_hit = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_MOE_FUSED_M2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union_hit.id, ec.b_ts_sinfo.id, b_ts_smid.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, 9);
+            if (fuse_moe_cfg) {
+                s_ts_fused = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_MOE_FUSED_M2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union.id, ec.b_ts_sinfo.id, b_ts_smid.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, 9);
+                s_ts_fused_hit = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_MOE_FUSED_M2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union_hit.id, ec.b_ts_sinfo.id, b_ts_smid.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, 9);
+            }
             s_chain_plan = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_CHAIN_PLAN_M2, &[_]i32{ b_picks.id, ec.b_k2s.id, b_union_chain.id, b_ind_chain.id }, 4);
             for (0..6) |ci| {
                 const u_off: u64 = @as(u64, ci) * 256;
@@ -4261,9 +4278,11 @@ pub const VkQwen4Engine = struct {
                 const r_c = [_]u64{ 0, 0, 0, 256, 0, 0, 0, 0 };
                 s_ts_gu_chain[ci] = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_TS_GATE_UP_M2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, &o_c, &r_c, 8);
                 s_ts_dn_chain[ci] = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_TS_DOWN_M2, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, &o_c, &r_c, 8);
-                const o_f = [_]u64{ 0, 0, 0, u_off, 0, 0, 0, 0, 0 };
-                const r_f = [_]u64{ 0, 0, 0, 256, 0, 0, 0, 0, 0 };
-                s_ts_fused_chain[ci] = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_TS_MOE_FUSED_M2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_ts_smid.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, &o_f, &r_f, 9);
+                if (fuse_moe_cfg) {
+                    const o_f = [_]u64{ 0, 0, 0, u_off, 0, 0, 0, 0, 0 };
+                    const r_f = [_]u64{ 0, 0, 0, 256, 0, 0, 0, 0, 0 };
+                    s_ts_fused_chain[ci] = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_TS_MOE_FUSED_M2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_ts_smid.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, &o_f, &r_f, 9);
+                }
             }
         }
         const load_scratch = try a.alloc(u8, 34 * 1024 * 1024);
@@ -4489,7 +4508,7 @@ pub const VkQwen4Engine = struct {
             ls.s_mlp_down = c.tf_vk_l0_make_set(vk, if (want_mtp) p_gemv_sn_m2 else p_gemv_sn, &[_]i32{ b_normed.id, md.w.id, md.s.id, md.b.id, b_low.id }, 5);
             ls.s_mlp_inj = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_BF16_GEMV_M2 else c.VK_PIPE_BF16_GEMV, &[_]i32{ b_normed.id, mi.id, b_inj.id }, 3);
             ls.s_mlp_up = c.tf_vk_l0_make_set(vk, if (want_mtp) p_hc_up_m2 else p_hc_up, &[_]i32{ b_low.id, mu.w.id, mu.s.id, mu.b.id, b_normed.id, b_mixed.id }, 6);
-            if (want_mtp and q4_mode and ts_sin_id >= 0 and b_ts_xr_id >= 0) {
+            if (fuse_rot_cfg and want_mtp and q4_mode and ts_sin_id >= 0 and b_ts_xr_id >= 0) {
                 ls.s_mlp_up_rot = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_UP_MIX_Q4_ROT_M2, &[_]i32{ b_low.id, mu.w.id, mu.s.id, mu.b.id, b_normed.id, b_mixed.id, ts_sin_id, b_ts_xr_id }, 8);
             }
             ls.s_router_logits = c.tf_vk_l0_make_set(vk, if (want_mtp) c.VK_PIPE_ROUTER_LOGITS_M2 else c.VK_PIPE_ROUTER_LOGITS, &[_]i32{ b_mixed.id, wr.id, wg.id, b_rlog.id }, 4);
@@ -5183,19 +5202,9 @@ pub const VkQwen4Engine = struct {
             eng.s_ts_fused_chain = s_ts_fused_chain;
             eng.b_ind_tl = b_ind_tl;
             eng.has_ind_tl = has_ind_tl;
-            const envFlag = struct {
-                fn read(name: [*:0]const u8, fallback: bool) bool {
-                    if (std.c.getenv(name)) |v| {
-                        const s = std.mem.span(v);
-                        if (s.len > 0) return s[0] != '0';
-                    }
-                    return fallback;
-                }
-            }.read;
-            const fuse_all = envFlag("TF_VK_FUSE_ALL", false);
-            eng.fuse_rot = envFlag("TF_VK_FUSE_ROT", fuse_all);
-            eng.fuse_moe = envFlag("TF_VK_FUSE_MOE", fuse_all);
-            eng.fuse_timeline = envFlag("TF_VK_TIMELINE_STEP", fuse_all);
+            eng.fuse_rot = fuse_rot_cfg;
+            eng.fuse_moe = fuse_moe_cfg;
+            eng.fuse_timeline = fuse_timeline_cfg;
             if (std.c.getenv("TF_VK_FUSE_MOE_MIN_UNIQ")) |v| {
                 eng.fuse_moe_min_uniq = @max(@as(usize, 1), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1);
             }
@@ -6158,14 +6167,19 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
     }
 
     fn canFuseRotM2(eng: *const VkQwen4Engine) bool {
-        return eng.fuse_rot and eng.ts_on and eng.q4_mode and eng.S == 4 and eng.ts_rot_in == 128 and
-            (eng.D % 128 == 0) and (eng.LR % 256 == 0) and eng.layers[0].s_mlp_up_rot >= 0;
+        if (!(eng.fuse_rot and eng.ts_on and eng.q4_mode and eng.S == 4 and eng.ts_rot_in == 128 and
+            (eng.D % 128 == 0) and (eng.LR % 256 == 0))) return false;
+        for (eng.layers[0..eng.mc.layers]) |ls| {
+            if (ls.s_mlp_up_rot < 0) return false;
+        }
+        return true;
     }
 
     fn canFuseMoeM2(eng: *const VkQwen4Engine) bool {
         return eng.fuse_moe and eng.ts_on and !eng.hasHereticMoeCol() and
             eng.MI <= 512 and (eng.MI % 128 == 0) and (eng.D % 128 == 0) and
             (eng.ts_rot_mid == 128 or eng.ts_rot_mid == 256 or eng.ts_rot_mid == 512) and
+            (eng.MI % eng.ts_rot_mid == 0) and
             eng.s_ts_fused >= 0 and eng.s_ts_fused_hit >= 0;
     }
 
@@ -6784,6 +6798,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const vk = eng.vk;
         const fuse_rot = eng.canFuseRotM2();
         const fuse_moe = eng.canFuseMoeM2();
+        const fuse_moe_split = fuse_moe and eng.fuse_moe_min_uniq > 1;
         const win_layers: usize = @min(eng.mc.layers, @max(@as(usize, 1), eng.timeline_layers));
         const ibuf = eng.b_ind_tl.id;
         const ind_u32 = eng.b_ind_tl.asU32();
@@ -6794,47 +6809,43 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         var saved_pf0: [16]u32 = undefined;
         var saved_pf1: [16]u32 = undefined;
 
-        const setInd = struct {
-            fn f(buf: []u32, L: usize, slot: usize, gx: u32, gy: u32, gz: u32) void {
+        const TlInd = struct {
+            fn set(buf: []u32, L: usize, slot: usize, gx: u32, gy: u32, gz: u32) void {
                 const o = L * 64 + slot * 4;
                 buf[o + 0] = gx;
                 buf[o + 1] = gy;
                 buf[o + 2] = gz;
                 buf[o + 3] = 0;
             }
-        }.f;
-
-        const writeHitInd = struct {
-            fn f(e: *const VkQwen4Engine, buf: []u32, L: usize, n_hit: usize, fm: bool) void {
-                if (fm) {
-                    setInd(buf, L, 0, 0, 0, 0);
-                    setInd(buf, L, 1, 0, 0, 0);
-                    setInd(buf, L, 2, 0, 0, 0);
-                    setInd(buf, L, 3, if (n_hit > 0) 1 else 0, @intCast(n_hit), if (n_hit > 0) 1 else 0);
+            fn writeHit(e: *const VkQwen4Engine, buf: []u32, L: usize, n_hit: usize, fm: bool) void {
+                const use_fused = fm and n_hit >= e.fuse_moe_min_uniq;
+                if (use_fused) {
+                    set(buf, L, 0, 0, 0, 0);
+                    set(buf, L, 1, 0, 0, 0);
+                    set(buf, L, 2, 0, 0, 0);
+                    set(buf, L, 3, if (n_hit > 0) 1 else 0, @intCast(n_hit), if (n_hit > 0) 1 else 0);
                 } else {
-                    setInd(buf, L, 0, if (n_hit > 0) (e.MI + 3) / 4 else 0, @intCast(n_hit), if (n_hit > 0) 1 else 0);
-                    setInd(buf, L, 1, if (n_hit > 0) e.MI / e.ts_rot_mid else 0, if (n_hit > 0) 2 * e.TK else 0, if (n_hit > 0) 1 else 0);
-                    setInd(buf, L, 2, if (n_hit > 0) (e.D + 7) / 8 else 0, @intCast(n_hit), if (n_hit > 0) 1 else 0);
-                    setInd(buf, L, 3, 0, 0, 0);
+                    set(buf, L, 0, if (n_hit > 0) (e.MI + 3) / 4 else 0, @intCast(n_hit), if (n_hit > 0) 1 else 0);
+                    set(buf, L, 1, if (n_hit > 0) e.MI / e.ts_rot_mid else 0, if (n_hit > 0) 2 * e.TK else 0, if (n_hit > 0) 1 else 0);
+                    set(buf, L, 2, if (n_hit > 0) (e.D + 7) / 8 else 0, @intCast(n_hit), if (n_hit > 0) 1 else 0);
+                    set(buf, L, 3, 0, 0, 0);
                 }
             }
-        }.f;
-
-        const writeMissInd = struct {
-            fn f(e: *const VkQwen4Engine, buf: []u32, L: usize, n_miss: usize, fm: bool) void {
-                if (fm) {
-                    setInd(buf, L, 4, 0, 0, 0);
-                    setInd(buf, L, 5, 0, 0, 0);
-                    setInd(buf, L, 6, 0, 0, 0);
-                    setInd(buf, L, 7, if (n_miss > 0) 1 else 0, @intCast(n_miss), if (n_miss > 0) 1 else 0);
+            fn writeMiss(e: *const VkQwen4Engine, buf: []u32, L: usize, n_miss: usize, fm: bool) void {
+                const use_fused = fm and n_miss >= e.fuse_moe_min_uniq;
+                if (use_fused) {
+                    set(buf, L, 4, 0, 0, 0);
+                    set(buf, L, 5, 0, 0, 0);
+                    set(buf, L, 6, 0, 0, 0);
+                    set(buf, L, 7, if (n_miss > 0) 1 else 0, @intCast(n_miss), if (n_miss > 0) 1 else 0);
                 } else {
-                    setInd(buf, L, 4, if (n_miss > 0) (e.MI + 3) / 4 else 0, @intCast(n_miss), if (n_miss > 0) 1 else 0);
-                    setInd(buf, L, 5, if (n_miss > 0) e.MI / e.ts_rot_mid else 0, if (n_miss > 0) 2 * e.TK else 0, if (n_miss > 0) 1 else 0);
-                    setInd(buf, L, 6, if (n_miss > 0) (e.D + 7) / 8 else 0, @intCast(n_miss), if (n_miss > 0) 1 else 0);
-                    setInd(buf, L, 7, 0, 0, 0);
+                    set(buf, L, 4, if (n_miss > 0) (e.MI + 3) / 4 else 0, @intCast(n_miss), if (n_miss > 0) 1 else 0);
+                    set(buf, L, 5, if (n_miss > 0) e.MI / e.ts_rot_mid else 0, if (n_miss > 0) 2 * e.TK else 0, if (n_miss > 0) 1 else 0);
+                    set(buf, L, 6, if (n_miss > 0) (e.D + 7) / 8 else 0, @intCast(n_miss), if (n_miss > 0) 1 else 0);
+                    set(buf, L, 7, 0, 0, 0);
                 }
             }
-        }.f;
+        };
 
         var win_start: usize = 0;
         while (win_start < eng.mc.layers) : (win_start += win_layers) {
@@ -6879,7 +6890,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 if (!fuse_rot) {
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_ts_rot_in, &pc_ri, @sizeOf(PcTsRot), eng.D / eng.ts_rot_in, 2, 1);
                 }
-                if (fuse_moe) {
+                if (fuse_moe and !fuse_moe_split) {
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_SHARED_GUA_Q4_M2, ls.s_sh_gua, &pc_sg, @sizeOf(PcShGua), (eng.MI + 7) / 8, 1, 1);
                     c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_MOE_FUSED_M2, eng.s_ts_fused_hit, &pc_fm, @sizeOf(PcTsFusedM2), ibuf, lb + 3 * 16);
                     c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), eng.gemvGrid(eng.D), 1, 1);
@@ -6889,6 +6900,9 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     c.tf_vk_l0_barrier(vk);
                     c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, lb + 1 * 16);
                     c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_DOWN_M2, eng.s_ts_dn_hit, &pc_dn, @sizeOf(PcTsM2), ibuf, lb + 2 * 16);
+                    if (fuse_moe_split) {
+                        c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_MOE_FUSED_M2, eng.s_ts_fused_hit, &pc_fm, @sizeOf(PcTsFusedM2), ibuf, lb + 3 * 16);
+                    }
                     c.tf_vk_l0_dispatch_nb(vk, eng.p_gemv_m2, ls.s_sh_down, &pc_sd, @sizeOf(PcQ8M2), eng.gemvGrid(eng.D), 1, 1);
                 }
                 if (c.tf_vk_l0_tl_end_batch(vk, 0) != 0) return error.VkSubmitFailed;
@@ -6896,12 +6910,16 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
                 // Sub-batch B: Misses + Combine + Next Front / Final
                 if (c.tf_vk_l0_tl_begin_batch(vk, b_idx, cpu_miss_d, gpu_done_d) != 0) return error.VkBeginFailed;
-                if (fuse_moe) {
+                if (fuse_moe and !fuse_moe_split) {
                     c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_MOE_FUSED_M2, eng.s_ts_fused, &pc_fm, @sizeOf(PcTsFusedM2), ibuf, lb + 7 * 16);
                 } else {
                     c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_GATE_UP_M2, eng.s_ts_gu, &pc_gu, @sizeOf(PcTsM2), ibuf, lb + 4 * 16);
                     c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_F32, eng.s_ts_rot_mid, &pc_rm, @sizeOf(PcTsRot), ibuf, lb + 5 * 16);
-                    c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_DOWN_M2, eng.s_ts_dn, &pc_dn, @sizeOf(PcTsM2), ibuf, lb + 6 * 16);
+                    c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_DOWN_M2, eng.s_ts_dn, &pc_dn, @sizeOf(PcTsM2), ibuf, lb + 6 * 16);
+                    if (fuse_moe_split) {
+                        c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_TS_MOE_FUSED_M2, eng.s_ts_fused, &pc_fm, @sizeOf(PcTsFusedM2), ibuf, lb + 7 * 16);
+                    }
+                    c.tf_vk_l0_barrier(vk);
                 }
                 eng.dispatchMoeCombine(@intCast(L), 2, false);
                 const fuse_wb = ((L + 1 < eng.mc.layers and !eng.layers[L + 1].has_ple) or (L + 1 == eng.mc.layers and want_logits));
@@ -6998,12 +7016,12 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
 
                 if (bg_still_running) {
                     var bg_st = eng.ec.planUnionM2HitsOnly(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
-                    writeHitInd(eng, ind_u32, L, bg_st.n_hit, fuse_moe);
+                    TlInd.writeHit(eng, ind_u32, L, bg_st.n_hit, fuse_moe);
                     if (eng.ec.audit_on and bg_st.n_hit > 0) {
                         audit_hit_snap = eng.ec.auditSnapshotUnion(L, eng.ec.b_union_hit.asU32(), bg_st.n_hit, "tl_bg");
                     }
                     if (bg_st.n_rem == 0) {
-                        writeMissInd(eng, ind_u32, L, 0, fuse_moe);
+                        TlInd.writeMiss(eng, ind_u32, L, 0, fuse_moe);
                         if (c.tf_vk_l0_tl_signal_cpu(vk, cpu_miss_val) != 0) return error.VkSubmitFailed;
                         tl_signaled_cpu = cpu_miss_val;
                     } else {
@@ -7015,18 +7033,18 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                         if (eng.ec.audit_on and sp.n_miss > 0) {
                             audit_miss_snap = eng.ec.auditSnapshotUnion(L, eng.ec.b_union.asU32(), sp.n_miss, "tl_miss");
                         }
-                        writeMissInd(eng, ind_u32, L, sp.n_miss, fuse_moe);
+                        TlInd.writeMiss(eng, ind_u32, L, sp.n_miss, fuse_moe);
                         if (c.tf_vk_l0_tl_signal_cpu(vk, cpu_miss_val) != 0) return error.VkSubmitFailed;
                         tl_signaled_cpu = cpu_miss_val;
                     }
                 } else {
                     const sp = eng.ec.planUnionM2Split(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
-                    writeHitInd(eng, ind_u32, L, sp.n_hit, fuse_moe);
+                    TlInd.writeHit(eng, ind_u32, L, sp.n_hit, fuse_moe);
                     if (eng.ec.audit_on and sp.n_hit > 0) {
                         audit_hit_snap = eng.ec.auditSnapshotUnion(L, eng.ec.b_union_hit.asU32(), sp.n_hit, "tl_hit");
                     }
                     if (sp.n_miss == 0) {
-                        writeMissInd(eng, ind_u32, L, 0, fuse_moe);
+                        TlInd.writeMiss(eng, ind_u32, L, 0, fuse_moe);
                         if (c.tf_vk_l0_tl_signal_cpu(vk, cpu_miss_val) != 0) return error.VkSubmitFailed;
                         tl_signaled_cpu = cpu_miss_val;
                     } else {
@@ -7037,7 +7055,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                             if (sp.n_hit > 0) eng.ec.auditCheckDisjoint(L, eng.ec.b_union_hit.asU32(), sp.n_hit, eng.ec.b_union.asU32(), sp.n_miss);
                             audit_miss_snap = eng.ec.auditSnapshotUnion(L, eng.ec.b_union.asU32(), sp.n_miss, "tl_miss");
                         }
-                        writeMissInd(eng, ind_u32, L, sp.n_miss, fuse_moe);
+                        TlInd.writeMiss(eng, ind_u32, L, sp.n_miss, fuse_moe);
                         if (c.tf_vk_l0_tl_signal_cpu(vk, cpu_miss_val) != 0) return error.VkSubmitFailed;
                         tl_signaled_cpu = cpu_miss_val;
                     }
@@ -7757,6 +7775,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const st_t0: u64 = if (st_on) nowNs() else 0;
         const st_loads0 = eng.ec.loads;
         const st_miss0 = eng.ec.misses;
+        const st_cnt0 = eng.getVkCounts();
 
         if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
         eng.recordFrontSpec(eng.layers[0], n_tok);

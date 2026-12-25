@@ -88,6 +88,8 @@ void wht128_slm(uint vec_base, uint tid, uint n, float inv_sqrt_mid) {
             v0 = fma(sgn, v0, p0);
             v1 = fma(sgn, v1, p1);
         }
+        // Prevent WAR race before threads overwrite sh_h[vec_base + b_off + lt] below.
+        barrier();
     }
     if (active_blk) {
         float a = v0 + v1;
