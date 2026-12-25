@@ -21,6 +21,57 @@ static int l0_profile_enabled(void) {
     return (e && e[0] != '\0' && e[0] != '0') ? 1 : 0;
 }
 
+static int l0_pipe_prof_env(void) {
+    const char *e = getenv("TF_VK_PIPE_PROF");
+    if (!e || e[0] == '\0' || e[0] == '0') return 0;
+    if (strcmp(e, "head") == 0 || strcmp(e, "HEAD") == 0) return 1;
+    return 2;
+}
+
+static const char *const L0_PIPE_NAMES[VK_PIPE_COUNT] = {
+    "hc_wb_norm", "q8_gemv", "bf16_gemv", "hc_up_mix", "gdn_front",
+    "gdn_recur", "writeback", "router_route", "moe_nvfp4", "swiglu",
+    "shared_gua", "moe_combine", "qsa_prep", "qsa_attn", "ple_gate",
+    "ple_conv", "router_logits", "route_topk", "moe_gate_up_silu", "argmax_p1",
+    "argmax_p2", "q8_gemv_sn", "q8_gemv_m2", "q8_gemv_sn_m2", "gdn_front_m2",
+    "gdn_recur_m2", "ple_conv_m2", "mtp_pre_norm", "mtp_add_fe", "q4_gemv",
+    "q4_gemv_sn", "q4_gemv_m2", "q4_gemv_sn_m2", "moe_gate_up_silu_m2", "moe_nvfp4_m2",
+    "shared_gua_q4", "shared_gua_q4_m2", "hc_up_mix_q4", "hc_up_mix_q4_m2", "router_logits_m2",
+    "hc_wb_norm_m2", "bf16_gemv_m2", "moe_combine_m2", "writeback_m2", "copy_u32",
+    "moe_gate_up_silu_mb", "moe_down_mb", "qsa_prep_mb", "qsa_attn_mb", "q4_gemv_sn_mb",
+    "bf16_gemv_mb", "hc_up_mix_q4_mb", "router_logits_mb", "route_topk_mb", "gdn_front_mb",
+    "gdn_recur_mb", "shared_gua_q4_mb", "dry_penalty", "ts_rot_bf16", "ts_rot_f32",
+    "ts_gate_up_m2", "ts_down_m2", "ts_gate_up_mb", "ts_down_mb", "gdn_front_spec",
+    "gdn_recur_spec", "ple_conv_spec", "ts_chain_plan_m2", "heretic_attn_proj", "heretic_moe_combine",
+    "heretic_col_scale", "gdn_recur_chunk16", "gdn_recur_chunk32", "ts_sc_proj_m2", "ts_gate_up_m2_sc",
+    "ts_down_m2_sc", "ts_sc_proj_mb", "ts_gate_up_mb_sc", "ts_down_mb_sc", "ts_quant_i8",
+    "ts_rot_bf16_q8", "ts_rot_f32_q8", "ts_rot_f32_pairs_q8", "ts_gate_up_idot_v2_mb", "ts_down_idot_v2_mb",
+    "ts_gate_up_idot_v2_mb_sc", "ts_down_idot_v2_mb_sc", "qsa_attn_chunk_mb", "q4_quant_bf16_i8", "q4_decode_s8",
+    "q4_coop_s8_gemm", "ts_rot_f32_pairs", "ts_rot_f32_pairs_f32_q8", "ts_quant_i8_pairs", "qsa_attn_chunk_mb_sg64",
+    "q4_gemv_sn64_mb", "qsa_pack_q_f16", "qsa_pack_kv_f16", "qsa_attn_coop_f16", "lora_a",
+    "lora_b_add", "shared_gua_q4_lora", "shared_gua_lora", "gdn_recur_m2_dyn", "lora_a_pair",
+    "shared_gua_q4_m2_lora", "q4_gemv_m2_lora", "hc_wb_norm_m2_lora", "gdn_recur_m2_lora", "p953_gemv",
+    "p953_gemv_sn", "p953_gemv_m2", "p953_gemv_sn_m2", "p953_gemv_mb", "hc_up_mix_p953",
+    "hc_up_mix_p953_m2", "hc_up_mix_p953_mb", "shared_gua_p953", "shared_gua_p953_m2", "shared_gua_p953_mb",
+    "p2731_rows", "hc_wb_norm_rot", "p953_gemv_rot512", "p953_gemv_rot512_m2", "p953_gemv_rot512_mb",
+    "p953_decode_s8", "p953_quant_f32_i8", "shared_gua_p953_lora", "ts_gate_up_m2_bc", "ts_down_m2_bc",
+    "ts_gate_up_mb_bc", "ts_down_mb_bc", "ts_gate_up_m2_sc_bc", "ts_down_m2_sc_bc", "ts_gate_up_mb_sc_bc",
+    "ts_down_mb_sc_bc", "hc_wb_norm_rot_lora", "p953_gemv_m2_lora", "shared_gua_p953_m2_lora", "lm_proxy_ptq1",
+    "lm_shortlist_hist", "lm_shortlist_scan", "lm_rescore_q4", "lm_rescore_p953"
+};
+_Static_assert(sizeof(L0_PIPE_NAMES) / sizeof(L0_PIPE_NAMES[0]) == VK_PIPE_COUNT, "L0_PIPE_NAMES size mismatch");
+
+const char *tf_vk_l0_pipe_name(uint32_t pipe_id) {
+    return (pipe_id < VK_PIPE_COUNT) ? L0_PIPE_NAMES[pipe_id] : "unknown";
+}
+
+static int l0_pipe_prof_match(int mode, int head_scope, uint32_t pipe_id) {
+    if (mode >= 2) return 1;
+    if (mode != 1) return 0;
+    return head_scope != 0 ||
+           (pipe_id >= VK_PIPE_LM_PROXY_PTQ1 && pipe_id <= VK_PIPE_LM_RESCORE_P953);
+}
+
 static uint64_t l0_hash_spv_pipes(const TfVkSpv *pipes, uint32_t pipe_count) {
     uint64_t h = tf_fnv1a64_u32(tf_fnv1a64_init(), pipe_count);
     for (uint32_t i = 0; i < pipe_count; ++i) {
@@ -205,6 +256,18 @@ typedef struct {
     uint32_t lazy_fb_hits;
     uint64_t lazy_wall_ns;
     uint64_t lazy_drv_ns;
+    /* Opt-in per-pipe GPU profiler (TF_VK_PIPE_PROF=head|1; compatible with GPU chaining). */
+    int pipe_prof_mode;
+    int pp_head_scope;
+    VkQueryPool pp_qpool;
+    uint32_t pp_rec_count;
+    uint32_t pp_rec_overflow;
+    uint32_t pp_rec_pipe[256];
+    double pp_ms[MAX_PIPES];
+    uint64_t pp_cnt[MAX_PIPES];
+    uint64_t pp_total_cnt;
+    uint64_t pp_last_reported_cnt;
+    int pp_reported;
 } VkCtx;
 
 int tf_vk_l0_has_idot4x8(void *opaque) {
@@ -405,8 +468,9 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
         c->pipe_cache_dirty = 1;
     }
     if (l0_profile_enabled()) {
-        fprintf(stderr, "VK_PIPE_LAZY id=%u wall_ms=%.2f drv_ms=%.2f hit=%d spec=%u:%u\n",
+        fprintf(stderr, "VK_PIPE_LAZY id=%u name=%s wall_ms=%.2f drv_ms=%.2f hit=%d spec=%u:%u\n",
                 pipe_id,
+                tf_vk_l0_pipe_name(pipe_id),
                 (double)(t1 - t0) / 1e6,
                 (double)pipe_drv_ns / 1e6,
                 fb_hit,
@@ -463,6 +527,9 @@ void tf_vk_l0_close(void *opaque) {
     if (!c) return;
     if (c->device) {
         vkDeviceWaitIdle(c->device);
+        if (!c->ephemeral && c->pipe_prof_mode && !c->pp_reported) {
+            tf_vk_l0_pipe_prof_report(c, 0);
+        }
         if (!c->ephemeral && (c->pipe_cache_dirty || c->lazy_pipe_count > 0)) {
             tf_vk_l0_flush_pipe_cache(c);
         }
@@ -471,6 +538,7 @@ void tf_vk_l0_close(void *opaque) {
             if (c->slabs[i].mapped) vkUnmapMemory(c->device, c->slabs[i].memory);
             if (c->slabs[i].memory) vkFreeMemory(c->device, c->slabs[i].memory, NULL);
         }
+        if (c->pp_qpool) vkDestroyQueryPool(c->device, c->pp_qpool, NULL);
         if (c->qpool) vkDestroyQueryPool(c->device, c->qpool, NULL);
     if (c->fence) vkDestroyFence(c->device, c->fence, NULL);
         if (c->cmd_pool) vkDestroyCommandPool(c->device, c->cmd_pool, NULL);
@@ -1043,6 +1111,20 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
         .queryCount = 32,
     };
     vkCreateQueryPool(c->device, &qpci, NULL, &c->qpool);
+    if (!ephemeral) {
+        c->pipe_prof_mode = l0_pipe_prof_env();
+        if (c->pipe_prof_mode && c->ts_period > 0.0f) {
+            VkQueryPoolCreateInfo ppci = {
+                .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                .queryCount = 512,
+            };
+            if (vkCreateQueryPool(c->device, &ppci, NULL, &c->pp_qpool) != VK_SUCCESS) {
+                c->pp_qpool = VK_NULL_HANDLE;
+                c->pipe_prof_mode = 0;
+            }
+        }
+    }
     return c;
 
 fail:
@@ -1194,6 +1276,10 @@ int tf_vk_l0_begin(void *opaque) {
     c->n_disp = 0;
     c->last_pipe = UINT32_MAX;
     c->auto_flush_failed = 0;
+    if (c->pipe_prof_mode && c->pp_qpool) {
+        c->pp_rec_count = 0;
+        vkCmdResetQueryPool(c->cur_cmd, c->pp_qpool, 0, 512);
+    }
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -1333,7 +1419,22 @@ void tf_vk_l0_dispatch_dyn_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
     if (pc && pc_bytes > 0) {
         vkCmdPushConstants(c->cur_cmd, c->pipes[pipe_id].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_bytes, pc);
     }
+    int do_pp = (c->pipe_prof_mode && c->cur_cmd == c->cmd && c->pp_qpool && l0_pipe_prof_match(c->pipe_prof_mode, c->pp_head_scope, pipe_id));
+    uint32_t pp_idx = 0;
+    if (do_pp) {
+        if (c->pp_rec_count < 256u) {
+            pp_idx = c->pp_rec_count++;
+            c->pp_rec_pipe[pp_idx] = pipe_id;
+            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->pp_qpool, pp_idx * 2u);
+        } else {
+            c->pp_rec_overflow++;
+            do_pp = 0;
+        }
+    }
     vkCmdDispatch(c->cur_cmd, gx, gy, gz);
+    if (do_pp) {
+        vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->pp_qpool, pp_idx * 2u + 1u);
+    }
 }
 
 void tf_vk_l0_dispatch_dyn(void *opaque, uint32_t pipe_id, int32_t set_id,
@@ -1395,7 +1496,22 @@ void tf_vk_l0_dispatch_ind_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
     if (pc && pc_bytes > 0) {
         vkCmdPushConstants(c->cur_cmd, c->pipes[pipe_id].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_bytes, pc);
     }
+    int do_pp = (c->pipe_prof_mode && c->cur_cmd == c->cmd && c->pp_qpool && l0_pipe_prof_match(c->pipe_prof_mode, c->pp_head_scope, pipe_id));
+    uint32_t pp_idx = 0;
+    if (do_pp) {
+        if (c->pp_rec_count < 256u) {
+            pp_idx = c->pp_rec_count++;
+            c->pp_rec_pipe[pp_idx] = pipe_id;
+            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->pp_qpool, pp_idx * 2u);
+        } else {
+            c->pp_rec_overflow++;
+            do_pp = 0;
+        }
+    }
     vkCmdDispatchIndirect(c->cur_cmd, c->bufs[ind_buf_id].buffer, (VkDeviceSize)ind_off);
+    if (do_pp) {
+        vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->pp_qpool, pp_idx * 2u + 1u);
+    }
 }
 
 void tf_vk_l0_dispatch_ind(void *opaque, uint32_t pipe_id, int32_t set_id,
@@ -1453,6 +1569,29 @@ static inline uint64_t mono_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
 }
 
+static void l0_pipe_prof_harvest(VkCtx *c) {
+    if (!c || !c->pipe_prof_mode || !c->pp_qpool || c->pp_rec_count == 0) return;
+    uint32_t n_rec = c->pp_rec_count;
+    uint32_t n_q = n_rec * 2u;
+    uint64_t vals[512];
+    if (vkGetQueryPoolResults(c->device, c->pp_qpool, 0, n_q, sizeof(uint64_t) * n_q, vals,
+                              sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+        double scale = (double)c->ts_period / 1e6;
+        for (uint32_t i = 0; i < n_rec; ++i) {
+            uint32_t pid = c->pp_rec_pipe[i];
+            if (pid < MAX_PIPES) {
+                uint64_t t0 = vals[i * 2u];
+                uint64_t t1 = vals[i * 2u + 1u];
+                double dt = (t1 >= t0) ? (double)(t1 - t0) * scale : 0.0;
+                c->pp_ms[pid] += dt;
+                c->pp_cnt[pid] += 1;
+                c->pp_total_cnt += 1;
+            }
+        }
+    }
+    c->pp_rec_count = 0;
+}
+
 int tf_vk_l0_wait(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
@@ -1461,7 +1600,7 @@ int tf_vk_l0_wait(void *opaque) {
         uint64_t t0 = mono_ns();
         for (int it = 0; ; ++it) {
             VkResult sr = vkGetFenceStatus(c->device, c->fence);
-            if (sr == VK_SUCCESS) return 0;
+            if (sr == VK_SUCCESS) { l0_pipe_prof_harvest(c); return 0; }
             if (sr != VK_NOT_READY) {
                 fprintf(stderr, "VK_L0 vkGetFenceStatus=%d\n", (int) sr);
                 return -1;
@@ -1474,7 +1613,67 @@ int tf_vk_l0_wait(void *opaque) {
     }
     VkResult wr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull);
     if (wr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkWaitForFences=%d\n", (int) wr); return -1; }
+    l0_pipe_prof_harvest(c);
     return 0;
+}
+
+void tf_vk_l0_pipe_prof_head_scope(void *opaque, int active) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return;
+    c->pp_head_scope = active ? 1 : 0;
+}
+
+void tf_vk_l0_pipe_prof_reset(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return;
+    memset(c->pp_ms, 0, sizeof(c->pp_ms));
+    memset(c->pp_cnt, 0, sizeof(c->pp_cnt));
+    c->pp_rec_overflow = 0;
+    c->pp_total_cnt = 0;
+    c->pp_last_reported_cnt = 0;
+    c->pp_reported = 0;
+}
+
+void tf_vk_l0_pipe_prof_report(void *opaque, uint64_t steps) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || !c->pipe_prof_mode) return;
+    if (c->pp_total_cnt == 0 || c->pp_total_cnt == c->pp_last_reported_cnt) return;
+    uint32_t order[MAX_PIPES];
+    uint32_t n = 0;
+    double total_ms = 0.0;
+    uint32_t lim = c->pipe_count < MAX_PIPES ? c->pipe_count : MAX_PIPES;
+    for (uint32_t i = 0; i < lim; ++i) {
+        if (c->pp_cnt[i] > 0) {
+            order[n++] = i;
+            total_ms += c->pp_ms[i];
+        }
+    }
+    if (n == 0) return;
+    for (uint32_t i = 0; i < n; ++i) {
+        for (uint32_t j = i + 1; j < n; ++j) {
+            if (c->pp_ms[order[j]] > c->pp_ms[order[i]]) {
+                uint32_t tmp = order[i];
+                order[i] = order[j];
+                order[j] = tmp;
+            }
+        }
+    }
+    double denom = (steps > 0) ? (double)steps : 1.0;
+    fprintf(stderr, "VK_PIPE_PROF mode=%s steps=%llu total_ms=%.2f per_step_ms=%.2f overflow=%u",
+            c->pipe_prof_mode == 1 ? "head" : "all",
+            (unsigned long long)steps,
+            total_ms,
+            total_ms / denom,
+            c->pp_rec_overflow);
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t pid = order[i];
+        fprintf(stderr, " %u:%s=%.2fms/%.2f(%llu)",
+                pid, tf_vk_l0_pipe_name(pid), c->pp_ms[pid], c->pp_ms[pid] / denom,
+                (unsigned long long)c->pp_cnt[pid]);
+    }
+    fprintf(stderr, "\n");
+    c->pp_last_reported_cnt = c->pp_total_cnt;
+    c->pp_reported = 1;
 }
 
 int tf_vk_l0_submit_wait(void *opaque) {

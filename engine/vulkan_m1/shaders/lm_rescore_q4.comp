@@ -24,7 +24,7 @@ layout(push_constant) uniform PC {
     uint id_stride; // stride in IDS[] between tokens (0 = shared list across tokens)
     uint y_stride;  // stride in Y[] between tokens
     uint max_row;   // skip rows with row_id >= max_row (supports MTP draft_v)
-    uint tok_off;   // starting token index
+    uint tok_off;   // starting token index (low 16b); high 16b == 2 enables M=2 weight reuse when id_stride == 0
 } pc;
 
 float dot16_q4(uvec2 w, float sc, float bi, float asum,
@@ -56,7 +56,9 @@ void main() {
     uint col0 = (gl_WorkGroupID.x * 2u + hw) * 4u;
     if (col0 >= pc.n_ids) return;
 
-    uint tok = pc.tok_off + gl_WorkGroupID.y;
+    uint tok_base = pc.tok_off & 0xFFFFu;
+    bool paired_forced = (pc.id_stride == 0u) && ((pc.tok_off >> 16u) == 2u);
+    uint tok = tok_base + gl_WorkGroupID.y;
     uint ibase = (pc.id_stride != 0u) ? (tok * pc.id_stride) : 0u;
 
     uint raw0 = IDS[ibase + col0];
@@ -81,8 +83,10 @@ void main() {
     uint G8 = pc.k >> 9u;
     uint qg = lane >> 2u;
     uint xbase = tok * K8;
+    uint xbase1 = (tok + 1u) * K8;
 
     float t0 = 0.0, t1 = 0.0, t2 = 0.0, t3 = 0.0;
+    float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0;
 
     for (uint g8 = 0u; g8 < G8; ++g8) {
         uint wi = (g8 << 5u) + lane;
@@ -103,19 +107,51 @@ void main() {
 
         uint g = (g8 << 3u) + qg;
         uint gi0 = c0 * G + g;
-        t0 += dot16_q4(W16[c0 * K16 + wi], bf(SC[gi0]), bf(BI[gi0]), asum, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, aa, ab, ac, ad, ae, af);
         uint gi1 = c1 * G + g;
-        t1 += dot16_q4(W16[c1 * K16 + wi], bf(SC[gi1]), bf(BI[gi1]), asum, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, aa, ab, ac, ad, ae, af);
         uint gi2 = c2 * G + g;
-        t2 += dot16_q4(W16[c2 * K16 + wi], bf(SC[gi2]), bf(BI[gi2]), asum, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, aa, ab, ac, ad, ae, af);
         uint gi3 = c3 * G + g;
-        t3 += dot16_q4(W16[c3 * K16 + wi], bf(SC[gi3]), bf(BI[gi3]), asum, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, aa, ab, ac, ad, ae, af);
+
+        uvec2 wv0 = W16[c0 * K16 + wi]; float sc0 = bf(SC[gi0]); float bi0 = bf(BI[gi0]);
+        uvec2 wv1 = W16[c1 * K16 + wi]; float sc1 = bf(SC[gi1]); float bi1 = bf(BI[gi1]);
+        uvec2 wv2 = W16[c2 * K16 + wi]; float sc2 = bf(SC[gi2]); float bi2 = bf(BI[gi2]);
+        uvec2 wv3 = W16[c3 * K16 + wi]; float sc3 = bf(SC[gi3]); float bi3 = bf(BI[gi3]);
+
+        t0 += dot16_q4(wv0, sc0, bi0, asum, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, aa, ab, ac, ad, ae, af);
+        t1 += dot16_q4(wv1, sc1, bi1, asum, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, aa, ab, ac, ad, ae, af);
+        t2 += dot16_q4(wv2, sc2, bi2, asum, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, aa, ab, ac, ad, ae, af);
+        t3 += dot16_q4(wv3, sc3, bi3, asum, a0, a1, a2, a3, a4, a5, a6, a7, a8, a9, aa, ab, ac, ad, ae, af);
+
+        if (paired_forced) {
+            uint xi1 = xbase1 + (wi << 1u);
+            uvec4 y0 = X8[xi1];
+            uvec4 y1 = X8[xi1 + 1u];
+            float b0 = uintBitsToFloat((y0.x & 0xffffu) << 16u), b1 = uintBitsToFloat(y0.x & 0xffff0000u);
+            float b2 = uintBitsToFloat((y0.y & 0xffffu) << 16u), b3 = uintBitsToFloat(y0.y & 0xffff0000u);
+            float b4 = uintBitsToFloat((y0.z & 0xffffu) << 16u), b5 = uintBitsToFloat(y0.z & 0xffff0000u);
+            float b6 = uintBitsToFloat((y0.w & 0xffffu) << 16u), b7 = uintBitsToFloat(y0.w & 0xffff0000u);
+            float b8 = uintBitsToFloat((y1.x & 0xffffu) << 16u), b9 = uintBitsToFloat(y1.x & 0xffff0000u);
+            float ba = uintBitsToFloat((y1.y & 0xffffu) << 16u), bb = uintBitsToFloat(y1.y & 0xffff0000u);
+            float bc = uintBitsToFloat((y1.z & 0xffffu) << 16u), bd = uintBitsToFloat(y1.z & 0xffff0000u);
+            float be = uintBitsToFloat((y1.w & 0xffffu) << 16u), bf_ = uintBitsToFloat(y1.w & 0xffff0000u);
+            float bsum = (((b0 + b1) + (b2 + b3)) + ((b4 + b5) + (b6 + b7))) +
+                         (((b8 + b9) + (ba + bb)) + ((bc + bd) + (be + bf_)));
+            u0 += dot16_q4(wv0, sc0, bi0, bsum, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, ba, bb, bc, bd, be, bf_);
+            u1 += dot16_q4(wv1, sc1, bi1, bsum, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, ba, bb, bc, bd, be, bf_);
+            u2 += dot16_q4(wv2, sc2, bi2, bsum, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, ba, bb, bc, bd, be, bf_);
+            u3 += dot16_q4(wv3, sc3, bi3, bsum, b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, ba, bb, bc, bd, be, bf_);
+        }
     }
 
     t0 = xor_reduce32(t0);
     t1 = xor_reduce32(t1);
     t2 = xor_reduce32(t2);
     t3 = xor_reduce32(t3);
+    if (paired_forced) {
+        u0 = xor_reduce32(u0);
+        u1 = xor_reduce32(u1);
+        u2 = xor_reduce32(u2);
+        u3 = xor_reduce32(u3);
+    }
 
     if (lane == 0u) {
         uint ybase = tok * pc.y_stride;
@@ -123,5 +159,12 @@ void main() {
         if (v1) Y[ybase + raw1] = to_bf16(t1);
         if (v2) Y[ybase + raw2] = to_bf16(t2);
         if (v3) Y[ybase + raw3] = to_bf16(t3);
+        if (paired_forced) {
+            uint ybase1 = (tok + 1u) * pc.y_stride;
+            if (v0) Y[ybase1 + raw0] = to_bf16(u0);
+            if (v1) Y[ybase1 + raw1] = to_bf16(u1);
+            if (v2) Y[ybase1 + raw2] = to_bf16(u2);
+            if (v3) Y[ybase1 + raw3] = to_bf16(u3);
+        }
     }
 }

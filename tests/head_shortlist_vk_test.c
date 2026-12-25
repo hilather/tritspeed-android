@@ -602,8 +602,13 @@ int main(void) {
             tf_vk_l0_dispatch(vk, VK_PIPE_LM_SHORTLIST_HIST, s_hist, &ph2, sizeof(ph2), 64, n_tok, 1);
             PcLmRescore prs = { SL_N, K, SL_N, V, V, 0u };
             tf_vk_l0_dispatch(vk, VK_PIPE_LM_RESCORE_Q4, s_rs_q4, &prs, sizeof(prs), (SL_N + 7u) / 8u, n_tok, 1);
-            PcLmRescore pfr = { N_SPEC, K, 0u, V, V, 0u };
-            tf_vk_l0_dispatch(vk, VK_PIPE_LM_RESCORE_Q4, s_rs_q4_fr, &pfr, sizeof(pfr), (N_SPEC + 7u) / 8u, n_tok, 1);
+            if (n_tok == 2) {
+                PcLmRescore pfr = { N_SPEC, K, 0u, V, V, (2u << 16u) };
+                tf_vk_l0_dispatch(vk, VK_PIPE_LM_RESCORE_Q4, s_rs_q4_fr, &pfr, sizeof(pfr), (N_SPEC + 7u) / 8u, 1u, 1);
+            } else {
+                PcLmRescore pfr = { N_SPEC, K, 0u, V, V, 0u };
+                tf_vk_l0_dispatch(vk, VK_PIPE_LM_RESCORE_Q4, s_rs_q4_fr, &pfr, sizeof(pfr), (N_SPEC + 7u) / 8u, n_tok, 1);
+            }
             if (has_sg64) {
                 tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t0, &pca, sizeof(pca), 256, 1, 1);
                 tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t0, &pca, 0, 1, 1, 1);
@@ -988,6 +993,16 @@ int main(void) {
         printf("PASS Test 4b (P2731 adversarial special row=%u survives negated proxy, greedy==full)\n", adv_p2731);
         free(w_rot);
         free(w_deq);
+    }
+
+    /* Verify pipe-name table covers the 5 new shortlist head pipe IDs (139..143). */
+    if (strcmp(tf_vk_l0_pipe_name(VK_PIPE_LM_PROXY_PTQ1), "lm_proxy_ptq1") != 0 ||
+        strcmp(tf_vk_l0_pipe_name(VK_PIPE_LM_SHORTLIST_HIST), "lm_shortlist_hist") != 0 ||
+        strcmp(tf_vk_l0_pipe_name(VK_PIPE_LM_SHORTLIST_SCAN), "lm_shortlist_scan") != 0 ||
+        strcmp(tf_vk_l0_pipe_name(VK_PIPE_LM_RESCORE_Q4), "lm_rescore_q4") != 0 ||
+        strcmp(tf_vk_l0_pipe_name(VK_PIPE_LM_RESCORE_P953), "lm_rescore_p953") != 0) {
+        fprintf(stderr, "FAIL: tf_vk_l0_pipe_name mismatch for pipes 139..143\n");
+        return 1;
     }
 
     tf_vk_l0_close(vk);

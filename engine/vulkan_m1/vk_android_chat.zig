@@ -620,6 +620,16 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     var draft_tok: u32 = 0;
     var has_draft = false;
     var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    var top1_sha = std.crypto.hash.sha2.Sha256.init(.{});
+    const hashTop1 = struct {
+        fn f(h: *std.crypto.hash.sha2.Sha256, tok_id: u32, logits: []const u16) void {
+            var buf: [6]u8 = undefined;
+            std.mem.writeInt(u32, buf[0..4], tok_id, .little);
+            const lb: u16 = if (tok_id < logits.len) logits[tok_id] else 0;
+            std.mem.writeInt(u16, buf[4..6], lb, .little);
+            h.update(&buf);
+        }
+    }.f;
     const do_sha: bool = blk: {
         if (std.c.getenv("TF_VK_LOGITS_SHA")) |ep| break :blk std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1';
         break :blk false;
@@ -664,7 +674,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 if (is_last) {
                     next_tok = pr.id1;
                     last_stream_idx = 1;
-                    if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[eng.VOCAB .. 2 * eng.VOCAB]));
+                    if (do_sha) {
+                        const row_l = eng.b_logits.asU16()[eng.VOCAB .. 2 * eng.VOCAB];
+                        sha.update(std.mem.sliceAsBytes(row_l));
+                        hashTop1(&top1_sha, next_tok, row_l);
+                    }
                 } else {
                     try eng.mtpAbsorb(1, ids[i + 2]);
                 }
@@ -674,7 +688,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 const pr = try eng.stepPair(ids[i], ids[i], false, true);
                 next_tok = pr.id0;
                 last_stream_idx = 0;
-                if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+                if (do_sha) {
+                    const row_l = eng.b_logits.asU16()[0..eng.VOCAB];
+                    sha.update(std.mem.sliceAsBytes(row_l));
+                    hashTop1(&top1_sha, next_tok, row_l);
+                }
                 i += 1;
             }
         }
@@ -690,7 +708,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             const is_last = (i + 1 == ids.len);
             next_tok = try eng.step(pid, is_last);
         }
-        if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+        if (do_sha) {
+            const row_l = eng.b_logits.asU16()[0..eng.VOCAB];
+            sha.update(std.mem.sliceAsBytes(row_l));
+            hashTop1(&top1_sha, next_tok, row_l);
+        }
     }
     const t_prefilled = nowNs();
     const prefill_toks: u32 = @intCast(ids.len - prefill_start);
@@ -889,7 +911,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 const use_d: u32 = @min(n_drafts, @min(spec_m_cfg - 1, @min(rem_ctx, rem_tok)));
                 if (use_d == 0) {
                     const pr = try eng.stepPair(next_tok, next_tok, false, true);
-                    if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+                    if (do_sha) {
+                        const row_l = eng.b_logits.asU16()[0..eng.VOCAB];
+                        sha.update(std.mem.sliceAsBytes(row_l));
+                        hashTop1(&top1_sha, pr.id0, row_l);
+                    }
                     next_tok = pr.id0;
                     n_drafts = 0;
                     eng.mtpSaveLastStreams(0);
@@ -911,7 +937,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 const logits_all = eng.b_logits.asU16();
                 if (do_sha) {
                     for (0..k) |ti| {
-                        sha.update(std.mem.sliceAsBytes(logits_all[ti * eng.VOCAB .. (ti + 1) * eng.VOCAB]));
+                        const row_l = logits_all[ti * eng.VOCAB .. (ti + 1) * eng.VOCAB];
+                        sha.update(std.mem.sliceAsBytes(row_l));
+                        hashTop1(&top1_sha, sr.ids[ti], row_l);
                     }
                 }
 
@@ -1056,7 +1084,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 try eng.stepPair(next_tok, next_tok, false, true);
 
             const logits_all = eng.b_logits.asU16();
-            if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
+            if (do_sha) {
+                sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
+                hashTop1(&top1_sha, pr.id0, logits_all[0..eng.VOCAB]);
+            }
 
             if (pr.accepted) {
                 // draft_tok == pr.id0 (already verified non-EOS and within max_tokens!)
@@ -1068,7 +1099,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     tok_ns[n_tok_ns] = t_last;
                     n_tok_ns += 1;
                 }
-                if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[eng.VOCAB .. 2 * eng.VOCAB]));
+                if (do_sha) {
+                    sha.update(std.mem.sliceAsBytes(logits_all[eng.VOCAB .. 2 * eng.VOCAB]));
+                    hashTop1(&top1_sha, pr.id1, logits_all[eng.VOCAB .. 2 * eng.VOCAB]);
+                }
                 if (chain_probe and has_d2) {
                     chain_d2_tot += 1;
                     if (chain_d2 == pr.id1) chain_d2_hit += 1;
@@ -1141,7 +1175,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
             if (stopped.load(.acquire)) break;
             next_tok = try eng.step(next_tok, true);
-            if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+            if (do_sha) {
+                const row_l = eng.b_logits.asU16()[0..eng.VOCAB];
+                sha.update(std.mem.sliceAsBytes(row_l));
+                hashTop1(&top1_sha, next_tok, row_l);
+            }
         }
     }
     if (generated.items.len > 0 or prefill_toks > 0) {
@@ -1149,6 +1187,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     }
     var digest: [32]u8 = undefined;
     sha.final(&digest);
+    var top1_digest: [32]u8 = undefined;
+    top1_sha.final(&top1_digest);
     if (std.c.getenv("TF_VK_PRINT_IDS")) |ep| {
         if (std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1') std.debug.print("VK_CHAT_IDS {any}\n", .{generated.items});
     }
@@ -1180,9 +1220,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             i, think_ms, first_answer_ms, prefill_ms, acc_think, acc_think + rej_think, t_acc - acc_think, (t_acc + t_rej) - (acc_think + rej_think),
         });
     } else std.debug.print("VK_THINK_SPLIT think_tokens=none generated={d}\n", .{gen_n});
-    std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
-        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
+    std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x} top1_sha={x}\n", .{
+        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8], top1_digest[0..8],
     });
     eng.printCacheAuditSummary();
-    engine_mod.VkQwen4Engine.flushStepTiming();
+    eng.flushProfiling();
 }
