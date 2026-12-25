@@ -1,0 +1,227 @@
+#version 450
+#include "common.glsl"
+
+// Fused decode MoE megakernel (#13): gate_up -> SiLU -> SLM WHT (rot_mid=128/256/512) -> down_proj.
+// Keeps intermediate activations h[2][d_ff] (4 KB for d_ff=512) 100% resident in shared memory:
+// eliminates DRAM round-trip of b_ts_h and b_ts_hr, eliminates standalone ts_rot_f32 and moe_ptq_down_m2
+// dispatches and 2 GPU pipeline barriers per layer, while writing deterministic YS[slot][d_model] BF16
+// outputs for downstream moe_combine_shared_m2 (0-ULP bit-identical to unfused path).
+// Dispatch: (1, n_uniq, 1) with 256 threads/group (8 x 32-lane half-warps = 4 waves/WG on Adreno 840).
+// Requires d_ff <= 512, d_ff % 128 == 0, d_model % 128 == 0, rot_mid in {128, 256, 512}.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
+layout(set = 0, binding = 3) readonly buffer UnionBuf { uvec4 UNION[]; };
+layout(set = 0, binding = 4) readonly buffer SInfoBuf { uint SINFO[]; };
+layout(set = 0, binding = 5) readonly buffer SignMidBuf { int8_t SIGNS_MID[]; };
+layout(set = 0, binding = 6) writeonly buffer OutBuf { uint16_t YS[]; };
+layout(set = 0, binding = 7) readonly buffer WBuf2 { uint W2[]; };
+layout(set = 0, binding = 8) readonly buffer WBuf3 { uint W3[]; };
+
+layout(push_constant) uniform PC {
+    uint n_uniq;
+    uint topk;
+    uint d_ff;         // 512 (MI)
+    uint d_model;      // 2048 (D)
+    uint rot_mid;      // 128, 256, or 512
+    float inv_sqrt_mid;
+} pc;
+
+// Intermediate activations: sh_h[0..d_ff-1] for tok0, sh_h[d_ff..2*d_ff-1] for tok1 (4 KB for d_ff=512).
+shared float sh_h[1024];
+
+// Unified vec4 input reader for ts_m2_common.glsl:
+//   - bit 31 == 0: Phase 1 (gate_up) reads global rotated input X4[idx].
+//   - bit 31 == 1: Phase 3 (down_proj) reads SLM rotated intermediate sh_h[(idx & ~0x80000000u) * 4 .. +3].
+// Bit 31 is workgroup-uniform (zero divergence inside rows4_dot).
+vec4 XV(uint i) {
+    if ((i & 0x80000000u) != 0u) {
+        uint o = (i & 0x7fffffffu) << 2u;
+        return vec4(sh_h[o], sh_h[o + 1u], sh_h[o + 2u], sh_h[o + 3u]);
+    }
+    return X4[i];
+}
+
+#include "ts_m2_common.glsl"
+
+// Bit-identical blockwise signed WHT-128 in SLM (matches ts_rot_body.glsl n==128).
+// Must be called in workgroup-uniform control flow (all 256 threads participate).
+void wht128_slm(uint vec_base, uint tid, uint n, float inv_sqrt_mid) {
+    uint blk = tid >> 6u;       // 0..3
+    uint lt = tid & 63u;        // 0..63
+    uint b_off = blk * 128u;
+    bool active_blk = (b_off < n);
+    float v0 = 0.0;
+    float v1 = 0.0;
+    if (active_blk) {
+        v0 = sh_h[vec_base + b_off + lt] * float(SIGNS_MID[lt]);
+        v1 = sh_h[vec_base + b_off + lt + 64u] * float(SIGNS_MID[lt + 64u]);
+        for (uint h = 1u; h <= 16u; h <<= 1u) {
+            float sgn = ((lt & h) == 0u) ? 1.0 : -1.0;
+            float p0 = subgroupShuffleXor(v0, h);
+            float p1 = subgroupShuffleXor(v1, h);
+            v0 = fma(sgn, v0, p0);
+            v1 = fma(sgn, v1, p1);
+        }
+    }
+    if (gl_SubgroupSize >= 64u) {
+        if (active_blk) {
+            float sgn = ((lt & 32u) == 0u) ? 1.0 : -1.0;
+            float p0 = subgroupShuffleXor(v0, 32u);
+            float p1 = subgroupShuffleXor(v1, 32u);
+            v0 = fma(sgn, v0, p0);
+            v1 = fma(sgn, v1, p1);
+        }
+    } else {
+        if (active_blk) {
+            sh_h[vec_base + b_off + lt] = v0;
+            sh_h[vec_base + b_off + lt + 64u] = v1;
+        }
+        barrier();
+        if (active_blk) {
+            float sgn = ((lt & 32u) == 0u) ? 1.0 : -1.0;
+            uint partner = lt ^ 32u;
+            float p0 = sh_h[vec_base + b_off + partner];
+            float p1 = sh_h[vec_base + b_off + partner + 64u];
+            v0 = fma(sgn, v0, p0);
+            v1 = fma(sgn, v1, p1);
+        }
+    }
+    if (active_blk) {
+        float a = v0 + v1;
+        float b = v0 - v1;
+        sh_h[vec_base + b_off + lt] = a * inv_sqrt_mid;
+        sh_h[vec_base + b_off + lt + 64u] = b * inv_sqrt_mid;
+    }
+}
+
+// Bit-identical general blockwise signed WHT in SLM for rot_mid in {256, 512} (matches ts_rot_body.glsl).
+// Must be called in workgroup-uniform control flow (all 256 threads participate).
+void wht_general_slm(uint vec_base, uint tid, uint n, uint rot_n, float inv_sqrt_mid) {
+    uint rmask = rot_n - 1u;
+    for (uint i = tid; i < n; i += 256u) {
+        sh_h[vec_base + i] = sh_h[vec_base + i] * float(SIGNS_MID[i & rmask]);
+    }
+    barrier();
+    uint n_blocks = n / rot_n;
+    uint half_n = rot_n >> 1u;
+    uint total_pairs = n_blocks * half_n;
+    for (uint h = 1u; h < rot_n; h <<= 1u) {
+        for (uint gp = tid; gp < total_pairs; gp += 256u) {
+            uint blk = gp / half_n;
+            uint p = gp - blk * half_n;
+            uint i = vec_base + blk * rot_n + (p / h) * (h << 1u) + (p % h);
+            float a = sh_h[i];
+            float b = sh_h[i + h];
+            sh_h[i] = a + b;
+            sh_h[i + h] = a - b;
+        }
+        barrier();
+    }
+    for (uint i = tid; i < n; i += 256u) {
+        sh_h[vec_base + i] = sh_h[vec_base + i] * inv_sqrt_mid;
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..255
+    uint u = gl_WorkGroupID.y;
+    if (u >= pc.n_uniq) return;
+
+    uvec4 ent = UNION[u];
+    bool has0 = ent.y != 0xffffffffu;
+    bool has1 = ent.z != 0xffffffffu;
+    if (!has0 && !has1) return;
+    bool two = has0 && has1;
+
+    uint info = SINFO[ent.x];
+    uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
+    uint planes = ((info >> 30u) & 1u) + 1u;
+    uint base = info & 0x1fffffffu;
+
+    uint hw = t >> 5u;   // 0..7 (8 half-warps of 32 lanes)
+    uint lane = t & 31u; // 0..31
+    LaneMap m = lane_map(lane);
+
+    // Phase 1: gate_proj + up_proj + SiLU -> sh_h[0..d_ff-1] (tok0) and sh_h[d_ff..2*d_ff-1] (tok1).
+    uint nb_in = pc.d_model >> 7u;
+    uint row_words_gu = nb_in * 7u * planes;
+    uint xb4_in = has1 ? (pc.d_model >> 2u) : 0u;
+    uint xa4_in = has0 ? 0u : xb4_in;
+
+    for (uint c0 = hw * 2u; c0 < pc.d_ff; c0 += 16u) {
+        uint c1 = min(c0 + 1u, pc.d_ff - 1u);
+        vec4 ra, rb;
+        rows4_dot(uvec4(base) + uvec4(c0, c1, pc.d_ff + c0, pc.d_ff + c1) * row_words_gu,
+                  nb_in, planes, buf_id, two, m, lane, xa4_in, xb4_in, ra, rb);
+        ra.x = xor_reduce32(ra.x); ra.y = xor_reduce32(ra.y);
+        ra.z = xor_reduce32(ra.z); ra.w = xor_reduce32(ra.w);
+        if (two) {
+            rb.x = xor_reduce32(rb.x); rb.y = xor_reduce32(rb.y);
+            rb.z = xor_reduce32(rb.z); rb.w = xor_reduce32(rb.w);
+        } else {
+            rb = ra;
+        }
+        if (lane == 0u) {
+            if (has0) {
+                sh_h[c0] = tf_silu(ra.x) * ra.z;
+                if (c0 + 1u < pc.d_ff) sh_h[c1] = tf_silu(ra.y) * ra.w;
+            }
+            if (has1) {
+                sh_h[pc.d_ff + c0] = tf_silu(rb.x) * rb.z;
+                if (c0 + 1u < pc.d_ff) sh_h[pc.d_ff + c1] = tf_silu(rb.y) * rb.w;
+            }
+        }
+    }
+    barrier();
+
+    // Phase 2: In-place signed Walsh-Hadamard transform (rot_mid) in SLM.
+    if (pc.rot_mid == 128u) {
+        if (has0) wht128_slm(0u, t, pc.d_ff, pc.inv_sqrt_mid);
+        if (has1) wht128_slm(pc.d_ff, t, pc.d_ff, pc.inv_sqrt_mid);
+    } else if (pc.rot_mid > 1u) {
+        if (has0) wht_general_slm(0u, t, pc.d_ff, pc.rot_mid, pc.inv_sqrt_mid);
+        if (has1) wht_general_slm(pc.d_ff, t, pc.d_ff, pc.rot_mid, pc.inv_sqrt_mid);
+    }
+    barrier();
+
+    // Phase 3: down_proj reading rotated sh_h directly from SLM -> deterministic YS[r0/r1][0..d_model-1].
+    uint nb_mid = pc.d_ff >> 7u;
+    uint down_base = base + 2u * pc.d_ff * row_words_gu;
+    uint row_words_dn = nb_mid * 7u * planes;
+    uint r0 = ent.y;
+    uint r1 = pc.topk + ent.z;
+    uint xb4_mid = 0x80000000u | (has1 ? (pc.d_ff >> 2u) : 0u);
+    uint xa4_mid = has0 ? 0x80000000u : xb4_mid;
+
+    for (uint c0 = hw * 4u; c0 < pc.d_model; c0 += 32u) {
+        uvec4 cs = min(uvec4(c0, c0 + 1u, c0 + 2u, c0 + 3u), uvec4(pc.d_model - 1u));
+        vec4 ra, rb;
+        rows4_dot(uvec4(down_base) + cs * row_words_dn,
+                  nb_mid, planes, buf_id, two, m, lane, xa4_mid, xb4_mid, ra, rb);
+        ra.x = xor_reduce32(ra.x); ra.y = xor_reduce32(ra.y);
+        ra.z = xor_reduce32(ra.z); ra.w = xor_reduce32(ra.w);
+        if (two) {
+            rb.x = xor_reduce32(rb.x); rb.y = xor_reduce32(rb.y);
+            rb.z = xor_reduce32(rb.z); rb.w = xor_reduce32(rb.w);
+        } else {
+            rb = ra;
+        }
+        if (lane == 0u) {
+            if (has0) {
+                YS[r0 * pc.d_model + c0] = to_bf16(ra.x);
+                if (c0 + 1u < pc.d_model) YS[r0 * pc.d_model + c0 + 1u] = to_bf16(ra.y);
+                if (c0 + 2u < pc.d_model) YS[r0 * pc.d_model + c0 + 2u] = to_bf16(ra.z);
+                if (c0 + 3u < pc.d_model) YS[r0 * pc.d_model + c0 + 3u] = to_bf16(ra.w);
+            }
+            if (has1) {
+                YS[r1 * pc.d_model + c0] = to_bf16(rb.x);
+                if (c0 + 1u < pc.d_model) YS[r1 * pc.d_model + c0 + 1u] = to_bf16(rb.y);
+                if (c0 + 2u < pc.d_model) YS[r1 * pc.d_model + c0 + 2u] = to_bf16(rb.z);
+                if (c0 + 3u < pc.d_model) YS[r1 * pc.d_model + c0 + 3u] = to_bf16(rb.w);
+            }
+        }
+    }
+}
