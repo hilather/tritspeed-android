@@ -105,6 +105,15 @@ adb_sh() {
     "${ADB_CMD[@]}" shell "$@" | tr -d '\r'
 }
 
+now_ms() {
+    local v
+    v=$(date +%s%3N 2>/dev/null || true)
+    case "$v" in
+        ''|*[!0-9]*) echo "$(date +%s)000" ;;
+        *) echo "$v" ;;
+    esac
+}
+
 mkdir -p "$OUT_DIR"
 
 ACTIVE_POLL_PID=""
@@ -157,22 +166,38 @@ sample_phone_telemetry() {
         ts_out=$(dumpsys thermalservice 2>/dev/null || true)
         th_st=$(printf "%s\n" "$ts_out" | awk -F": " "tolower(\$0) ~ /thermal status:/ {gsub(/[^0-9]/, \"\", \$2); if (\$2 != \"\") { print \$2; exit }}")
         skin_c=$(printf "%s\n" "$ts_out" | awk "
-            /mType=3/ && /mValue=/ {
+            /Current temperatures from HAL:/ { in_hal = 1; next }
+            in_hal && /^[A-Za-z]/ { in_hal = 0 }
+            /mType=3([^0-9]|\$)/ && /mValue=/ {
                 if (match(\$0, /mValue=[0-9.-]+/)) {
                     v = substr(\$0, RSTART+7, RLENGTH-7) + 0
-                    if (v > 5 && v < 85 && (max == \"\" || v > max)) max = v
+                    if (v > 5 && v < 85) {
+                        if (in_hal && (hal_max == \"\" || v > hal_max)) hal_max = v
+                        if (any_max == \"\" || v > any_max) any_max = v
+                    }
                 }
             }
-            END { if (max != \"\") printf \"%.2f\", max; else print \"NA\" }
+            END {
+                m = (hal_max != \"\") ? hal_max : any_max
+                if (m != \"\") printf \"%.2f\", m; else print \"NA\"
+            }
         ")
         soc_c=$(printf "%s\n" "$ts_out" | awk "
-            (/mType=0/ || /mType=1/) && /mValue=/ {
+            /Current temperatures from HAL:/ { in_hal = 1; next }
+            in_hal && /^[A-Za-z]/ { in_hal = 0 }
+            (/mType=0([^0-9]|\$)/ || /mType=1([^0-9]|\$)/ || /mType=13([^0-9]|\$)/) && /mValue=/ {
                 if (match(\$0, /mValue=[0-9.-]+/)) {
                     v = substr(\$0, RSTART+7, RLENGTH-7) + 0
-                    if (v > 5 && v < 130 && (max == \"\" || v > max)) max = v
+                    if (v > 5 && v < 130) {
+                        if (in_hal && (hal_max == \"\" || v > hal_max)) hal_max = v
+                        if (any_max == \"\" || v > any_max) any_max = v
+                    }
                 }
             }
-            END { if (max != \"\") printf \"%.2f\", max; else print \"NA\" }
+            END {
+                m = (hal_max != \"\") ? hal_max : any_max
+                if (m != \"\") printf \"%.2f\", m; else print \"NA\"
+            }
         ")
         gpu_hz=""
         if [ -r /sys/class/kgsl/kgsl-3d0/gpuclk ]; then
@@ -348,10 +373,12 @@ run_one_setting() {
     local t0_ms t1_ms rc=0
     local remote_err="$REMOTE_DIR/pacing_last.stderr"
     : > "$run_err"
-    t0_ms=$(date +%s%3N)
+    # Truncate remote stderr beforehand so a failed adb connection cannot pull stale metrics from a prior run.
+    adb_sh ": > '$remote_err'" 2>/dev/null || true
+    t0_ms=$(now_ms)
     "${ADB_CMD[@]}" shell "$env_prefix $CLI_BIN '$MODEL_DIR' \"\$(cat '$prompt_remote')\" 2>'$remote_err'" \
         > "$run_out" 2>> "$run_err" || rc=$?
-    t1_ms=$(date +%s%3N)
+    t1_ms=$(now_ms)
 
     # Pull remote stderr cleanly (avoids adb PTY stdout/stderr merging across Android/adb versions).
     adb_sh "cat '$remote_err' 2>/dev/null || true" >> "$run_err" || true
@@ -607,17 +634,28 @@ fi
 echo "# Sweep complete. Summary table saved to $OUT_DIR/summary.tsv" >&2
 awk -F'\t' '
     NR == 1 { next }
-    $16 == 0 && ($15 == "BASE" || $15 == "OK" || $15 == "NA") && ($3 + 0) > 0 {
-        w = $1
-        tok = ($1 == "read4800") ? (($4 + 0) + ($5 + 0)) : ($4 + 0)
-        rate = tok / ($3 + 0)
-        if (!(w in best_rate) || rate > best_rate[w]) {
-            best_rate[w] = rate
-            best_row[w] = sprintf("WINNER workload=%s setting=%s wall_s=%s tokens=%s tail30_tps=%s peak_temp_c=%s final_temp_c=%s eff_tok_per_s=%.2f sha=%s",
-                $1, $2, $3, $4, $8, $9, $10, rate, $15)
-        }
+    {
+        n++
+        row_w[n] = $1; row_set[n] = $2; row_wall[n] = $3; row_tok[n] = $4; row_ptok[n] = $5
+        row_tail[n] = $8; row_pt[n] = $9; row_ft[n] = $10; row_sha[n] = $15; row_rc[n] = $16 + 0
+        if ($15 == "BASE") has_base[$1] = 1
     }
     END {
+        for (i = 1; i <= n; i++) {
+            w = row_w[i]
+            sha = row_sha[i]
+            if (row_rc[i] != 0) continue
+            if ((row_wall[i] + 0) <= 0 || (row_tok[i] + 0) <= 0) continue
+            if (has_base[w] && sha != "BASE" && sha != "OK") continue
+            if (!has_base[w] && sha == "MISMATCH") continue
+            tok = (w == "read4800") ? ((row_tok[i] + 0) + (row_ptok[i] + 0)) : (row_tok[i] + 0)
+            rate = tok / (row_wall[i] + 0)
+            if (!(w in best_rate) || rate > best_rate[w]) {
+                best_rate[w] = rate
+                best_row[w] = sprintf("WINNER workload=%s setting=%s wall_s=%s tokens=%s tail30_tps=%s peak_temp_c=%s final_temp_c=%s eff_tok_per_s=%.2f sha=%s",
+                    w, row_set[i], row_wall[i], row_tok[i], row_tail[i], row_pt[i], row_ft[i], rate, sha)
+            }
+        }
         for (w in best_row) print best_row[w]
     }
 ' "$OUT_DIR/summary.tsv"
