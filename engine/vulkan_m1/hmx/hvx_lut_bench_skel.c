@@ -145,7 +145,9 @@ int hvx_lut_bench_skel_invoke(uint32_t _sc, hlb_remote_arg_t *_pra) {
         case HLB_METHOD_OPEN_SESSION: {
             uint32_t in_bufs  = (_sc >> 16) & 0xFFU;
             uint32_t out_bufs = (_sc >> 8)  & 0xFFU;
-            if (in_bufs != 0U || out_bufs != 1U || !_pra ||
+            uint32_t in_h     = (_sc >> 4)  & 0x0FU;
+            uint32_t out_h    = _sc & 0x0FU;
+            if (in_bufs != 0U || out_bufs != 1U || in_h != 0U || out_h != 0U || !_pra ||
                 !_pra[0].buf.pv || _pra[0].buf.nLen < 4U * sizeof(uint32_t)) {
                 return AEE_EBADPARM;
             }
@@ -169,7 +171,9 @@ int hvx_lut_bench_skel_invoke(uint32_t _sc, hlb_remote_arg_t *_pra) {
         case HLB_METHOD_CLOSE_SESSION: {
             uint32_t in_bufs  = (_sc >> 16) & 0xFFU;
             uint32_t out_bufs = (_sc >> 8)  & 0xFFU;
-            if (in_bufs != 0U || out_bufs != 0U) {
+            uint32_t in_h     = (_sc >> 4)  & 0x0FU;
+            uint32_t out_h    = _sc & 0x0FU;
+            if (in_bufs != 0U || out_bufs != 0U || in_h != 0U || out_h != 0U) {
                 return AEE_EBADPARM;
             }
             return hvx_lut_bench_close_session();

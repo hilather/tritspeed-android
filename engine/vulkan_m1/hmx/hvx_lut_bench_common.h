@@ -191,23 +191,28 @@ static inline size_t hlb_lut_gemv_bytes(uint32_t N, uint32_t K) {
 /*
  * Build the 3 static 128-byte HVX vlut32 tables for decoding 3-trit codes c in [0..26]
  * into signed int8 trits {-1, 0, +1}.
- * HVX 128B vlut32 table layout: entry k (0..31) is replicated 4x across bytes 4*k + 0..3.
+ *
+ * Hexagon HVX 128B vlut32 (V6_vlutvvbi) table layout:
+ *   A 128-byte vector holds four 32-entry byte tables selected by match = Iu3 & 3:
+ *     match 0 (idx 0..31):   tbl[2*slot + 0]       (even bytes 0..62)
+ *     match 1 (idx 32..63):  tbl[64 + 2*slot + 0]  (even bytes 64..126)
+ *     match 2 (idx 64..95):  tbl[2*slot + 1]       (odd bytes  1..63)
+ *     match 3 (idx 96..127): tbl[64 + 2*slot + 1]  (odd bytes  65..127)
+ *   All 3-trit codes live in [0..26] (upper 3 bits == 0, match_id == 0), so entry k
+ *   lives at even byte 2*k (and unused bytes are zeroed).
  */
 static inline void hlb_build_3trit_vlut32_tables(uint8_t lut0[128], uint8_t lut1[128], uint8_t lut2[128]) {
-    for (uint32_t k = 0U; k < 32U; k++) {
-        uint8_t b0 = 0U, b1 = 0U, b2 = 0U;
-        if (k < 27U) {
-            int8_t t0, t1, t2;
-            hlb_decode_3trits((uint8_t)k, &t0, &t1, &t2);
-            b0 = (uint8_t)t0;
-            b1 = (uint8_t)t1;
-            b2 = (uint8_t)t2;
-        }
-        for (uint32_t r = 0U; r < 4U; r++) {
-            lut0[4U * k + r] = b0;
-            lut1[4U * k + r] = b1;
-            lut2[4U * k + r] = b2;
-        }
+    for (uint32_t i = 0U; i < 128U; i++) {
+        lut0[i] = 0U;
+        lut1[i] = 0U;
+        lut2[i] = 0U;
+    }
+    for (uint32_t k = 0U; k < 27U; k++) {
+        int8_t t0, t1, t2;
+        hlb_decode_3trits((uint8_t)k, &t0, &t1, &t2);
+        lut0[2U * k] = (uint8_t)t0;
+        lut1[2U * k] = (uint8_t)t1;
+        lut2[2U * k] = (uint8_t)t2;
     }
 }
 
@@ -247,13 +252,13 @@ static inline float hlb_quant_act128_sym127(const uint16_t *a_fp16, int8_t q_out
  * Build the split-byte 128-byte HVX vlut32 tables (lut_lo, lut_hi) for a 3-element
  * activation triple (q0, q1, q2) in [-127, +127]^3.
  * For each 3-trit code c in [0..26], P(c) = t0*q0 + t1*q1 + t2*q2 in [-381, +381].
- * Stored as exact 16-bit two's-complement split bytes:
- *   lo = (uint8_t)(P(c) & 0xFF), hi = (uint8_t)((P(c) >> 8) & 0xFF),
- * each replicated 4x in word c for HVX 128B vlut32.
+ * Stored as exact 16-bit two's-complement split bytes at even byte offsets 2*c
+ * (matching Hexagon HVX 128B V6_vlutvvbi with Iu3 = 0):
+ *   lut_lo[2*c] = (uint8_t)(P(c) & 0xFF), lut_hi[2*c] = (uint8_t)((P(c) >> 8) & 0xFF).
  */
 static inline void hlb_build_act3_lut(int8_t q0, int8_t q1, int8_t q2, uint8_t lut_lo[128], uint8_t lut_hi[128]) {
-    uint32_t *w_lo = (uint32_t *)lut_lo;
-    uint32_t *w_hi = (uint32_t *)lut_hi;
+    uint16_t *h_lo = (uint16_t *)lut_lo;
+    uint16_t *h_hi = (uint16_t *)lut_hi;
     int32_t a0 = (int32_t)q0;
     int32_t a1 = (int32_t)q1;
     int32_t a2 = (int32_t)q2;
@@ -265,15 +270,15 @@ static inline void hlb_build_act3_lut(int8_t q0, int8_t q1, int8_t q2, uint8_t l
             for (int t0 = -1; t0 <= 1; t0++) {
                 int32_t p = s12 + t0 * a0;
                 uint32_t u = (uint32_t)(uint16_t)(int16_t)p;
-                w_lo[idx] = (u & 0xFFU) * 0x01010101U;
-                w_hi[idx] = ((u >> 8) & 0xFFU) * 0x01010101U;
+                h_lo[idx] = (uint16_t)(u & 0xFFU);
+                h_hi[idx] = (uint16_t)((u >> 8) & 0xFFU);
                 idx++;
             }
         }
     }
-    for (; idx < 32U; idx++) {
-        w_lo[idx] = 0U;
-        w_hi[idx] = 0U;
+    for (; idx < 64U; idx++) {
+        h_lo[idx] = 0U;
+        h_hi[idx] = 0U;
     }
 }
 
@@ -629,14 +634,15 @@ static inline void hlb_cpu_fp32_ref(
     }
 }
 
-/* ---- Exact HVX 128B vlut32 instruction model (for host simulation & unit tests) ---- */
+/* ---- Exact HVX 128B vlut32 (V6_vlutvvbi) instruction model (for host simulation & unit tests) ---- */
 static inline void hlb_sim_vlut32(const uint8_t idx[128], const uint8_t tbl[128], uint32_t match_id, uint8_t out[128]) {
     uint32_t m = match_id & 7U;
+    uint32_t bank_base = ((m & 1U) << 6) + ((m >> 1) & 1U);
     for (uint32_t i = 0U; i < 128U; i++) {
         uint32_t upper = (idx[i] >> 5) & 7U;
         if (upper == m) {
             uint32_t slot = idx[i] & 0x1FU;
-            out[i] = tbl[4U * slot + (i & 3U)];
+            out[i] = tbl[bank_base + 2U * slot];
         } else {
             out[i] = 0U;
         }
@@ -652,6 +658,7 @@ static inline void hlb_sim_vlut32_fp16_hmx(
     uint32_t K,
     uint32_t N
 ) {
+    if (K == 0U || K > 2048U || (K % HLB_K_TILE) != 0U || (N & 63U) != 0U) return;
     uint8_t lut0[128], lut1[128], lut2[128];
     hlb_build_3trit_vlut32_tables(lut0, lut1, lut2);
 
@@ -725,6 +732,7 @@ static inline void hlb_sim_vlut32_int8_vrmpy(
     uint32_t K,
     uint32_t N
 ) {
+    if (K == 0U || K > 2048U || (K & 127U) != 0U || (N & 31U) != 0U) return;
     uint8_t lut0[128], lut1[128], lut2[128];
     hlb_build_3trit_vlut32_tables(lut0, lut1, lut2);
 
@@ -791,6 +799,7 @@ static inline void hlb_sim_hvx_lut_gemv(
     uint32_t N,
     int32_t *out_max_abs_i16_acc
 ) {
+    if (K == 0U || K > 2048U || (K & 127U) != 0U || (N & 127U) != 0U) return;
     uint32_t n_ntiles = N / HLB_LUT_N_TILE;
     uint32_t n_kblk = K / HLB_PTQ1_QK;
     int32_t peak_acc = 0;

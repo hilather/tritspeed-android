@@ -132,8 +132,14 @@ static inline void hex_l2fetch_rows(const void *p, uint32_t row_bytes, uint32_t 
 
 /* Convert two contiguous 32-lane FP32 vectors (rows 0..31, rows 32..63) -> 64 contiguous FP16s. */
 static inline HVX_Vector hvx_sf_pair_to_hf(HVX_Vector v_lo_sf, HVX_Vector v_hi_sf) {
+#if defined(__HVX_ARCH__) && __HVX_ARCH__ >= 81
     HVX_Vector q_lo = Q6_Vqf32_equals_Vsf(v_lo_sf);
     HVX_Vector q_hi = Q6_Vqf32_equals_Vsf(v_hi_sf);
+#else
+    HVX_Vector v_zero = Q6_V_vzero();
+    HVX_Vector q_lo = Q6_Vqf32_vadd_VsfVsf(v_lo_sf, v_zero);
+    HVX_Vector q_hi = Q6_Vqf32_vadd_VsfVsf(v_hi_sf, v_zero);
+#endif
     HVX_VectorPair d = Q6_W_vdeal_VVR(q_hi, q_lo, -4);
     return Q6_Vhf_equals_Wqf32(d);
 }
@@ -748,31 +754,31 @@ static inline void pool_wait(void) {
 }
 
 static void init_static_3trit_tables(void) {
-    /* Division-free build of g_lut_t0/t1/t2 (no __hexagon_udivsi3). */
-    uint32_t *w0 = (uint32_t *)g_lut_t0;
-    uint32_t *w1 = (uint32_t *)g_lut_t1;
-    uint32_t *w2 = (uint32_t *)g_lut_t2;
+    /* Division-free build of g_lut_t0/t1/t2 at even byte offsets 2*idx (HVX 128B vlut32 Iu3=0). */
+    uint16_t *h0 = (uint16_t *)g_lut_t0;
+    uint16_t *h1 = (uint16_t *)g_lut_t1;
+    uint16_t *h2 = (uint16_t *)g_lut_t2;
     uint32_t idx = 0U;
     for (int t2 = -1; t2 <= 1; t2++) {
         for (int t1 = -1; t1 <= 1; t1++) {
             for (int t0 = -1; t0 <= 1; t0++) {
-                w0[idx] = (uint32_t)(uint8_t)(int8_t)t0 * 0x01010101U;
-                w1[idx] = (uint32_t)(uint8_t)(int8_t)t1 * 0x01010101U;
-                w2[idx] = (uint32_t)(uint8_t)(int8_t)t2 * 0x01010101U;
+                h0[idx] = (uint16_t)(uint8_t)(int8_t)t0;
+                h1[idx] = (uint16_t)(uint8_t)(int8_t)t1;
+                h2[idx] = (uint16_t)(uint8_t)(int8_t)t2;
                 idx++;
             }
         }
     }
-    for (; idx < 32U; idx++) {
-        w0[idx] = 0U;
-        w1[idx] = 0U;
-        w2[idx] = 0U;
+    for (; idx < 64U; idx++) {
+        h0[idx] = 0U;
+        h1[idx] = 0U;
+        h2[idx] = 0U;
     }
 }
 
 /*
  * On-silicon hardware self-test run once inside open_session (takes < 5 us).
- * Verifies every HVX instruction assumption on the target Hexagon v81 DSP.
+ * Verifies every HVX instruction assumption on the target Hexagon DSP.
  */
 static int run_dsp_selftest(uint8_t *vtcm_scratch) {
     int mask = 0;
@@ -781,6 +787,22 @@ static int run_dsp_selftest(uint8_t *vtcm_scratch) {
     uint8_t *buf_lo  = vtcm_scratch + 256U;
     uint8_t *buf_hi  = vtcm_scratch + 384U;
     uint8_t *buf_aux = vtcm_scratch + 512U;
+
+    /* Independent division-free ground-truth (t0, t1, t2) for codes 0..26. */
+    int8_t ref_t0[27], ref_t1[27], ref_t2[27];
+    {
+        uint32_t idx = 0U;
+        for (int t2 = -1; t2 <= 1; t2++) {
+            for (int t1 = -1; t1 <= 1; t1++) {
+                for (int t0 = -1; t0 <= 1; t0++) {
+                    ref_t0[idx] = (int8_t)t0;
+                    ref_t1[idx] = (int8_t)t1;
+                    ref_t2[idx] = (int8_t)t2;
+                    idx++;
+                }
+            }
+        }
+    }
 
     /* 1. vlut32 across all 128 lanes and all 27 3-trit codes */
     {
@@ -800,10 +822,9 @@ static int run_dsp_selftest(uint8_t *vtcm_scratch) {
         bool ok = true;
         for (uint32_t i = 0U; i < 128U; i++) {
             uint32_t code = buf_idx[i];
-            int8_t e0 = (int8_t)g_lut_t0[4U * code];
-            int8_t e1 = (int8_t)g_lut_t1[4U * code];
-            int8_t e2 = (int8_t)g_lut_t2[4U * code];
-            if ((int8_t)buf_out[i] != e0 || (int8_t)buf_lo[i] != e1 || (int8_t)buf_hi[i] != e2) {
+            if ((int8_t)buf_out[i] != ref_t0[code] ||
+                (int8_t)buf_lo[i]  != ref_t1[code] ||
+                (int8_t)buf_hi[i]  != ref_t2[code]) {
                 ok = false;
                 break;
             }
@@ -825,10 +846,9 @@ static int run_dsp_selftest(uint8_t *vtcm_scratch) {
         bool ok = true;
         for (uint32_t i = 0U; i < 128U; i++) {
             uint32_t code = buf_idx[i];
-            int32_t e0 = (int8_t)g_lut_t0[4U * code];
-            int32_t e1 = (int8_t)g_lut_t1[4U * code];
-            int32_t e2 = (int8_t)g_lut_t2[4U * code];
-            int16_t want = (int16_t)(e0 * 127 + e1 * (-127) + e2 * 127);
+            int16_t want = (int16_t)((int32_t)ref_t0[code] * 127 +
+                                     (int32_t)ref_t1[code] * (-127) +
+                                     (int32_t)ref_t2[code] * 127);
             int16_t got = (i < 64U) ? r_lo[i] : r_hi[i - 64U];
             if (got != want) {
                 ok = false;
@@ -853,7 +873,7 @@ static int run_dsp_selftest(uint8_t *vtcm_scratch) {
         const uint16_t *got = (const uint16_t *)buf_out;
         bool ok = true;
         for (uint32_t i = 0U; i < 64U; i++) {
-            int8_t t = (int8_t)g_lut_t0[4U * buf_idx[i]];
+            int8_t t = ref_t0[buf_idx[i]];
             uint16_t want = (t > 0) ? sc[i] : ((t < 0) ? (uint16_t)(sc[i] ^ 0x8000U) : 0U);
             if (got[i] != want) {
                 ok = false;
@@ -964,6 +984,7 @@ static void power_up_turbo(void) {
 }
 
 int hvx_lut_bench_open_session(int *lock_api_used, int *vtcm_bytes, int *n_workers, int *selftest_mask) {
+    if (!lock_api_used || !vtcm_bytes || !n_workers || !selftest_mask) return AEE_EBADPARM;
     *lock_api_used = 0;
     *vtcm_bytes = 0;
     *n_workers = 0;
@@ -1087,10 +1108,14 @@ static int run_hmx_fp16_bench(
     bool is_vlut32,
     int *pcyc_lo, int *pcyc_hi
 ) {
+    if (!pcyc_lo || !pcyc_hi) return AEE_EBADPARM;
     *pcyc_lo = 0;
     *pcyc_hi = 0;
     if (g_ctx_id == 0 || !g_vtcm) return AEE_ERESOURCENOTFOUND;
-    if (M <= 0 || M > (int)MAX_BENCH_M || K <= 0 || K > (int)MAX_BENCH_K || N <= 0 ||
+    if (!A_fp16 || !B_data || !C_fp16 ||
+        (((uintptr_t)A_fp16 | (uintptr_t)B_data | (uintptr_t)C_fp16) & 127U) != 0U ||
+        A_fp16Len < 0 || B_dataLen < 0 || C_fp16Len < 0 ||
+        M <= 0 || M > (int)MAX_BENCH_M || K <= 0 || K > (int)MAX_BENCH_K || N <= 0 ||
         (K & 511) != 0 || (N & 63) != 0 || iters <= 0) {
         return AEE_EBADPARM;
     }
@@ -1259,10 +1284,14 @@ int hvx_lut_bench_bench_vlut32_int8_vrmpy(
     int M, int K, int N, int iters,
     int *pcyc_lo, int *pcyc_hi
 ) {
+    if (!pcyc_lo || !pcyc_hi) return AEE_EBADPARM;
     *pcyc_lo = 0;
     *pcyc_hi = 0;
     if (g_ctx_id == 0 || !g_vtcm) return AEE_ERESOURCENOTFOUND;
-    if (M <= 0 || M > (int)MAX_BENCH_M || K <= 0 || K > (int)MAX_BENCH_K || N <= 0 ||
+    if (!A_fp16 || !B_t3_int8 || !C_fp16 ||
+        (((uintptr_t)A_fp16 | (uintptr_t)B_t3_int8 | (uintptr_t)C_fp16) & 127U) != 0U ||
+        A_fp16Len < 0 || B_t3_int8Len < 0 || C_fp16Len < 0 ||
+        M <= 0 || M > (int)MAX_BENCH_M || K <= 0 || K > (int)MAX_BENCH_K || N <= 0 ||
         (K & 127) != 0 || (N & 63) != 0 || iters <= 0) {
         return AEE_EBADPARM;
     }
@@ -1324,10 +1353,14 @@ int hvx_lut_bench_bench_hvx_lut_gemv(
     int M, int K, int N, int iters,
     int *pcyc_lo, int *pcyc_hi
 ) {
+    if (!pcyc_lo || !pcyc_hi) return AEE_EBADPARM;
     *pcyc_lo = 0;
     *pcyc_hi = 0;
     if (g_ctx_id == 0 || !g_vtcm) return AEE_ERESOURCENOTFOUND;
-    if (M <= 0 || M > (int)MAX_BENCH_M || K <= 0 || K > (int)MAX_BENCH_K || N <= 0 ||
+    if (!A_fp16 || !B_lut || !C_fp16 ||
+        (((uintptr_t)A_fp16 | (uintptr_t)B_lut | (uintptr_t)C_fp16) & 127U) != 0U ||
+        A_fp16Len < 0 || B_lutLen < 0 || C_fp16Len < 0 ||
+        M <= 0 || M > (int)MAX_BENCH_M || K <= 0 || K > (int)MAX_BENCH_K || N <= 0 ||
         (K & 127) != 0 || (N & 127) != 0 || iters <= 0) {
         return AEE_EBADPARM;
     }
