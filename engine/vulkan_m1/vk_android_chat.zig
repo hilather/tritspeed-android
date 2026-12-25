@@ -512,7 +512,6 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const hits0 = eng.ec.hits;
     const misses0 = eng.ec.misses;
     const loads0 = eng.ec.loads;
-    const policy_stats0 = eng.ec.policy.stats;
     prompt_total = @intCast(ids.len);
     prompt_prefill_npu = @intFromBool(eng.hmx_prefill);
     live_stats.store(.{
@@ -709,6 +708,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         chunked_tokens,
         eng.ec.loads - loads_pre,
     });
+    const policy_stats0 = eng.ec.policy.stats;
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);

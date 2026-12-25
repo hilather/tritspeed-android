@@ -158,6 +158,8 @@ pub const PendingPf = struct {
     key: u16 = 0,
     target_layer: u8 = 0,
     slot: i32 = -1,
+    evicted_key: i32 = -1,
+    evicted_missed_soon: bool = false,
 };
 
 const FLAG_CONFIRMED: u8 = 1 << 2;
@@ -215,12 +217,20 @@ pub const CachePolicyState = struct {
 
     stats: CacheStats = .{},
 
-    pub fn init(cfg: Config) CachePolicyState {
-        var st: CachePolicyState = .{ .cfg = cfg };
+    pub fn configure(self: *CachePolicyState, cfg: Config) void {
+        self.cfg = cfg;
         if (cfg.bonus_on) {
             const init_b = @min(cfg.bonus_init_q16, cfg.bonus_max_q16);
-            for (0..40) |l| st.layer_bonus[l] = init_b;
+            for (0..40) |l| self.layer_bonus[l] = init_b;
+            self.layer_bonus[40] = 0;
+        } else {
+            @memset(&self.layer_bonus, 0);
         }
+    }
+
+    pub fn init(cfg: Config) CachePolicyState {
+        var st: CachePolicyState = .{};
+        st.configure(cfg);
         return st;
     }
 
@@ -246,12 +256,25 @@ pub const CachePolicyState = struct {
         }
     }
 
-    fn removePendingByKey(self: *CachePolicyState, key: usize) void {
+    fn resolvePendingWasted(self: *CachePolicyState, e: PendingPf) void {
+        if (e.evicted_missed_soon) {
+            self.stats.pf_pollution_evictions += 1;
+        } else if (e.evicted_key >= 0) {
+            const ek: usize = @intCast(e.evicted_key);
+            if (ek < NUM_KEYS and self.last_evict_step[ek] > 0) {
+                self.key_flags[ek] |= FLAG_EVICT_BY_PF;
+            }
+        }
+    }
+
+    fn removePendingByKey(self: *CachePolicyState, key: usize, as_wasted: bool) void {
         var i: usize = 0;
         while (i < self.pending_cnt) {
             if (self.pending[i].key == key) {
+                const e = self.pending[i];
                 self.pending_cnt -= 1;
                 self.pending[i] = self.pending[self.pending_cnt];
+                if (as_wasted) self.resolvePendingWasted(e);
             } else {
                 i += 1;
             }
@@ -260,14 +283,16 @@ pub const CachePolicyState = struct {
 
     pub fn flushAllPendingAsWasted(self: *CachePolicyState) void {
         for (0..self.pending_cnt) |i| {
-            const k: usize = self.pending[i].key;
+            const e = self.pending[i];
+            const k: usize = e.key;
             if (k < NUM_KEYS) {
                 const ps = getPfState(self.key_flags[k]);
                 if (ps == .in_flight or ps == .resident_unused) {
-                    setPfState(&self.key_flags[k], if (ps == .resident_unused) .wasted_resident else .none);
+                    setPfState(&self.key_flags[k], .wasted_resident);
                     self.stats.pf_wasted += 1;
                 }
             }
+            self.resolvePendingWasted(e);
         }
         self.pending_cnt = 0;
     }
@@ -303,12 +328,12 @@ pub const CachePolicyState = struct {
         return key < NUM_KEYS and getPfState(self.key_flags[key]) == .wasted_resident;
     }
 
-    pub fn notePrefetchLaunched(self: *CachePolicyState, key: usize, target_layer: usize, slot: i32, is_async: bool) void {
+    pub fn notePrefetchLaunched(self: *CachePolicyState, key: usize, target_layer: usize, slot: i32, is_async: bool, evicted_key: i32) void {
         if (key >= NUM_KEYS or target_layer >= MAX_LAYERS) return;
         const prev_st = getPfState(self.key_flags[key]);
         if (prev_st == .in_flight or prev_st == .resident_unused) {
             // Re-issuing an already-pending prefetch should not break conservation.
-            self.removePendingByKey(key);
+            self.removePendingByKey(key, true);
             self.stats.pf_wasted += 1;
         }
         setPfState(&self.key_flags[key], if (is_async) .in_flight else .resident_unused);
@@ -318,58 +343,100 @@ pub const CachePolicyState = struct {
                 .key = @intCast(key),
                 .target_layer = @intCast(target_layer),
                 .slot = slot,
+                .evicted_key = evicted_key,
+                .evicted_missed_soon = false,
             };
             self.pending_cnt += 1;
         }
     }
 
-    pub fn noteBgFinished(self: *CachePolicyState, keys: []const usize, ok: bool) void {
+    pub fn notePrefetchFailed(self: *CachePolicyState, keys: []const usize) void {
         for (keys) |key| {
             if (key >= NUM_KEYS) continue;
-            if (getPfState(self.key_flags[key]) == .in_flight) {
-                if (ok) {
-                    setPfState(&self.key_flags[key], .resident_unused);
-                } else {
-                    setPfState(&self.key_flags[key], .none);
-                    self.removePendingByKey(key);
-                    self.stats.pf_wasted += 1;
-                }
+            const st = getPfState(self.key_flags[key]);
+            if (st == .in_flight or st == .resident_unused) {
+                setPfState(&self.key_flags[key], .none);
+                self.removePendingByKey(key, true);
+                self.stats.pf_wasted += 1;
+            } else if (st == .wasted_resident) {
+                // Target layer already passed and counted pf_wasted, but slot was never published.
+                setPfState(&self.key_flags[key], .none);
             }
         }
     }
 
-    /// Call whenever an occupied cache slot holding `old_key` is about to be evicted.
-    pub fn noteEvicted(self: *CachePolicyState, old_key: i32, by_prefetch: bool) void {
-        if (old_key < 0) return;
+    pub fn noteBgFinished(self: *CachePolicyState, keys: []const usize, ok: bool) void {
+        if (!ok) {
+            self.notePrefetchFailed(keys);
+            return;
+        }
+        for (keys) |key| {
+            if (key >= NUM_KEYS) continue;
+            if (getPfState(self.key_flags[key]) == .in_flight) {
+                setPfState(&self.key_flags[key], .resident_unused);
+            }
+        }
+    }
+
+    /// Call whenever an occupied cache slot holding `old_key` is about to be evicted during decode.
+    /// Returns true if `old_key` was a real resident expert (not an unused/wasted prefetch).
+    pub fn noteEvicted(self: *CachePolicyState, old_key: i32, by_prefetch: bool) bool {
+        if (old_key < 0) return false;
         const k: usize = @intCast(old_key);
-        if (k >= NUM_KEYS) return;
+        if (k >= NUM_KEYS) return false;
         self.stats.evictions_total += 1;
         if (by_prefetch) self.stats.pf_evictions_total += 1;
 
         const st = getPfState(self.key_flags[k]);
         if (st == .resident_unused or st == .in_flight) {
             setPfState(&self.key_flags[k], .none);
-            self.removePendingByKey(k);
+            self.removePendingByKey(k, true);
             self.stats.pf_evicted += 1;
             // Evicting an unused speculative prefetch is not a useful-expert eviction.
             self.last_evict_step[k] = 0;
             self.key_flags[k] &= ~FLAG_EVICT_BY_PF;
-            return;
+            return false;
         }
         if (st == .wasted_resident) {
             setPfState(&self.key_flags[k], .none);
             self.last_evict_step[k] = 0;
             self.key_flags[k] &= ~FLAG_EVICT_BY_PF;
-            return;
+            return false;
         }
 
-        // Real resident expert evicted: timestamp it for soon-reused & pollution detection.
+        // Real resident expert evicted: timestamp it for soon-reused detection.
+        // Pollution (FLAG_EVICT_BY_PF) is only attributed if the displacing prefetch goes unused.
         self.last_evict_step[k] = self.cur_step;
-        if (by_prefetch) {
-            self.key_flags[k] |= FLAG_EVICT_BY_PF;
-        } else {
-            self.key_flags[k] &= ~FLAG_EVICT_BY_PF;
+        self.key_flags[k] &= ~FLAG_EVICT_BY_PF;
+        return true;
+    }
+
+    /// Account for an eviction during chunked prefill without polluting decode soon-reused stats.
+    pub fn notePrefillEvicted(self: *CachePolicyState, old_key: i32) void {
+        if (old_key < 0) return;
+        const k: usize = @intCast(old_key);
+        if (k >= NUM_KEYS) return;
+        self.stats.evictions_total += 1;
+        const st = getPfState(self.key_flags[k]);
+        if (st == .resident_unused or st == .in_flight) {
+            setPfState(&self.key_flags[k], .none);
+            self.removePendingByKey(k, true);
+            self.stats.pf_evicted += 1;
+        } else if (st == .wasted_resident) {
+            setPfState(&self.key_flags[k], .none);
         }
+        self.last_evict_step[k] = 0;
+        self.key_flags[k] &= ~FLAG_EVICT_BY_PF;
+    }
+
+    /// Clear stale wasted-prefetch or prior-turn eviction metadata when chunked prefill touches a key.
+    pub fn notePrefillTouch(self: *CachePolicyState, key: usize) void {
+        if (key >= NUM_KEYS) return;
+        if (getPfState(self.key_flags[key]) == .wasted_resident) {
+            setPfState(&self.key_flags[key], .none);
+        }
+        self.last_evict_step[key] = 0;
+        self.key_flags[key] &= ~FLAG_EVICT_BY_PF;
     }
 
     /// Account for one real top-k expert hit (on decode layers 0..39).
@@ -383,7 +450,7 @@ pub const CachePolicyState = struct {
         const st = getPfState(self.key_flags[key]);
         if (st == .in_flight or st == .resident_unused) {
             setPfState(&self.key_flags[key], .none);
-            self.removePendingByKey(key);
+            self.removePendingByKey(key, false);
             self.stats.pf_used += 1;
             if (was_in_flight) self.stats.pf_late += 1;
         } else if (st == .wasted_resident) {
@@ -416,10 +483,17 @@ pub const CachePolicyState = struct {
             if (layer < 40) self.step_layer_soon_evict[layer] +|= 1;
             if ((self.key_flags[key] & FLAG_EVICT_BY_PF) != 0) {
                 self.stats.pf_pollution_evictions += 1;
+            } else {
+                const key_i32: i32 = @intCast(key);
+                for (0..self.pending_cnt) |pi| {
+                    if (self.pending[pi].evicted_key == key_i32) {
+                        self.pending[pi].evicted_missed_soon = true;
+                    }
+                }
             }
         }
         setPfState(&self.key_flags[key], .none);
-        self.removePendingByKey(key);
+        self.removePendingByKey(key, true);
         self.last_use_step[key] = self.cur_step;
         self.last_evict_step[key] = 0;
         self.key_flags[key] &= ~FLAG_EVICT_BY_PF;
@@ -444,12 +518,16 @@ pub const CachePolicyState = struct {
                 if (k < NUM_KEYS) {
                     const st = getPfState(self.key_flags[k]);
                     if (st == .resident_unused or st == .in_flight) {
-                        setPfState(&self.key_flags[k], if (st == .resident_unused) .wasted_resident else .none);
+                        // Preserve .wasted_resident even when still in-flight so finishBgPrefetch()
+                        // leaves the published slot marked for priority-0 reclamation (and noteBgFinished
+                        // clears it back to .none if the background read fails).
+                        setPfState(&self.key_flags[k], .wasted_resident);
                         self.stats.pf_wasted += 1;
                     }
                 }
                 self.pending_cnt -= 1;
                 self.pending[i] = self.pending[self.pending_cnt];
+                self.resolvePendingWasted(e);
             } else {
                 i += 1;
             }
@@ -1381,17 +1459,22 @@ pub fn simulateTrace(
                     perf_runtime.pickEvictVictimLfuRange(0, cache_slots, slot_key, heat, &.{}, &.{}, prot[0..prot_cnt], L);
                 const vu: usize = @intCast(victim);
                 if (slot_key[vu] >= 0) {
-                    policy.noteEvicted(slot_key[vu], false);
+                    if (step.is_prefill) {
+                        policy.notePrefillEvicted(slot_key[vu]);
+                    } else {
+                        _ = policy.noteEvicted(slot_key[vu], false);
+                    }
                     key_to_slot[@intCast(slot_key[vu])] = -1;
                 }
                 slot_key[vu] = @intCast(key);
                 key_to_slot[key] = victim;
                 prot[ui] = victim;
-                const is_soon = policy.noteRealDemandMiss(L, key);
                 flash_loads += 1;
                 if (step.is_prefill) {
+                    policy.notePrefillTouch(key);
                     heat[key] +|= if (use_bonus) (@as(u32, 1) << 13) else (@as(u32, 1) << 14);
                 } else {
+                    const is_soon = policy.noteRealDemandMiss(L, key);
                     heat[key] +|= policy.demandHeatDelta(L, false, is_soon, @intCast(cache_slots));
                 }
             }
@@ -1494,14 +1577,15 @@ pub fn simulateTrace(
                             policy.stats.pf_guard_skips += 1;
                             continue;
                         }
+                        var evicted_useful_key: i32 = -1;
                         if (vkey >= 0) {
-                            policy.noteEvicted(vkey, true);
+                            if (policy.noteEvicted(vkey, true)) evicted_useful_key = vkey;
                             key_to_slot[@intCast(vkey)] = -1;
                         }
                         slot_key[vu] = -1;
                         bg_keys[n_enq] = key;
                         bg_slots[n_enq] = victim;
-                        policy.notePrefetchLaunched(key, tl, victim, true);
+                        policy.notePrefetchLaunched(key, tl, victim, true, evicted_useful_key);
                         flash_loads += 1;
                         n_enq += 1;
                         if (pf_pcnt < pf_prot.len) {
@@ -1624,19 +1708,24 @@ test "PrefetchTracker conservation law, soon-reused eviction, and pollution coun
     var st = CachePolicyState.init(.{ .bonus_on = true, .prefetch_ahead = 3, .soon_window = 8 });
     st.beginStep();
 
-    // Launch 3 prefetches from L=0 targeting L=3
+    // Launch 4 prefetches from L=0 targeting L=3
     const k_used: usize = 3 * 256 + 10;
     const k_late: usize = 3 * 256 + 11;
     const k_waste: usize = 3 * 256 + 12;
     const k_evicted_pf: usize = 3 * 256 + 13;
-    const k_useful: usize = 5 * 256 + 7;
+    const k_useful_by_used: usize = 5 * 256 + 6;
+    const k_useful_by_waste: usize = 5 * 256 + 7;
+    const k_early_by_waste: usize = 1 * 256 + 8;
 
-    // Prefetch evicts k_useful!
-    st.noteEvicted(@intCast(k_useful), true);
-    st.notePrefetchLaunched(k_used, 3, 10, true);
-    st.notePrefetchLaunched(k_late, 3, 11, true);
-    st.notePrefetchLaunched(k_waste, 3, 12, true);
-    st.notePrefetchLaunched(k_evicted_pf, 3, 13, false);
+    // Evicting k_useful_by_used for a USED prefetch is NOT pollution; evicting k_useful_by_waste
+    // or k_early_by_waste for a WASTED/unused prefetch IS pollution!
+    const ev1 = if (st.noteEvicted(@intCast(k_useful_by_used), true)) @as(i32, @intCast(k_useful_by_used)) else -1;
+    st.notePrefetchLaunched(k_used, 3, 10, true, ev1);
+    st.notePrefetchLaunched(k_late, 3, 11, true, -1);
+    const ev2 = if (st.noteEvicted(@intCast(k_useful_by_waste), true)) @as(i32, @intCast(k_useful_by_waste)) else -1;
+    st.notePrefetchLaunched(k_waste, 3, 12, true, ev2);
+    const ev3 = if (st.noteEvicted(@intCast(k_early_by_waste), true)) @as(i32, @intCast(k_early_by_waste)) else -1;
+    st.notePrefetchLaunched(k_evicted_pf, 3, 13, false, ev3);
 
     // Verify pending protection protects slots 10..13 at layer 1 (< target layer 3)
     var prot: [16]i32 = @splat(-1);
@@ -1644,8 +1733,13 @@ test "PrefetchTracker conservation law, soon-reused eviction, and pollution coun
     st.appendProtectedSlots(1, &prot, &pcnt);
     try std.testing.expectEqual(@as(usize, 4), pcnt);
 
-    // Suppose k_evicted_pf gets evicted before layer 3
-    st.noteEvicted(@intCast(k_evicted_pf), false);
+    // Layer 1 misses on k_early_by_waste BEFORE k_evicted_pf resolves!
+    try std.testing.expect(st.noteRealDemandMiss(1, k_early_by_waste));
+    try std.testing.expectEqual(@as(u64, 0), st.stats.pf_pollution_evictions);
+
+    // Suppose k_evicted_pf gets evicted unused before layer 3 -> attributes k_early_by_waste as pollution!
+    try std.testing.expect(!st.noteEvicted(@intCast(k_evicted_pf), false));
+    try std.testing.expectEqual(@as(u64, 1), st.stats.pf_pollution_evictions);
 
     // k_used and k_waste finish before layer 3; k_late stays in flight
     st.noteBgFinished(&.{ k_used, k_waste }, true);
@@ -1658,9 +1752,10 @@ test "PrefetchTracker conservation law, soon-reused eviction, and pollution coun
     _ = st.noteRealDemandMiss(3, 3 * 256 + 99);
     st.finishLayer(3);
 
-    // Layer 5 misses on k_useful (evicted by prefetch earlier in same step -> soon-reused + pollution!)
-    const soon = st.noteRealDemandMiss(5, k_useful);
-    try std.testing.expect(soon);
+    // Layer 5 misses on both k_useful_by_used (soon-reused, NOT pollution) and k_useful_by_waste (soon-reused + pollution!)
+    try std.testing.expect(st.noteRealDemandMiss(5, k_useful_by_used));
+    try std.testing.expectEqual(@as(u64, 1), st.stats.pf_pollution_evictions);
+    try std.testing.expect(st.noteRealDemandMiss(5, k_useful_by_waste));
     st.endStep(40);
 
     // Conservation law: pf_issued == pf_used + pf_wasted + pf_evicted
@@ -1670,11 +1765,70 @@ test "PrefetchTracker conservation law, soon-reused eviction, and pollution coun
     try std.testing.expectEqual(@as(u64, 1), st.stats.pf_wasted);
     try std.testing.expectEqual(@as(u64, 1), st.stats.pf_evicted);
     try std.testing.expectEqual(st.stats.pf_issued, st.stats.pf_used + st.stats.pf_wasted + st.stats.pf_evicted);
-    try std.testing.expectEqual(@as(u64, 1), st.stats.soon_reused_evictions);
-    try std.testing.expectEqual(@as(u64, 1), st.stats.pf_pollution_evictions);
+    try std.testing.expectEqual(@as(u64, 3), st.stats.soon_reused_evictions);
+    try std.testing.expectEqual(@as(u64, 2), st.stats.pf_pollution_evictions);
     try std.testing.expectEqual(@as(u64, 2), st.stats.pred_hits);
     try std.testing.expectEqual(@as(u64, 3), st.stats.pred_total);
     try std.testing.expect(st.isWastedPrefetch(k_waste));
+}
+
+test "In-flight wasted prefetch retains wasted_resident on late finish and clears on IO error" {
+    var st = CachePolicyState.init(.{ .bonus_on = true, .prefetch_ahead = 2 });
+    st.beginStep();
+
+    const k_ok: usize = 2 * 256 + 20;
+    const k_err: usize = 2 * 256 + 21;
+    st.notePrefetchLaunched(k_ok, 2, 10, true, -1);
+    st.notePrefetchLaunched(k_err, 2, 11, true, -1);
+
+    // Layer 2 completes all-hit while bg_pf is still in-flight!
+    st.finishLayer(2);
+    try std.testing.expectEqual(@as(u64, 2), st.stats.pf_wasted);
+    try std.testing.expect(st.isWastedPrefetch(k_ok));
+    try std.testing.expect(st.isWastedPrefetch(k_err));
+
+    // Late successful publish keeps k_ok marked wasted_resident for immediate score-0 reclamation.
+    st.noteBgFinished(&.{k_ok}, true);
+    try std.testing.expect(st.isWastedPrefetch(k_ok));
+    // Evicting k_ok must NOT count as a useful-expert soon-reused eviction.
+    try std.testing.expect(!st.noteEvicted(@intCast(k_ok), false));
+    try std.testing.expect(!st.isWastedPrefetch(k_ok));
+
+    // Late failed publish clears wasted_resident without double-counting pf_wasted.
+    st.noteBgFinished(&.{k_err}, false);
+    try std.testing.expect(!st.isWastedPrefetch(k_err));
+    try std.testing.expectEqual(@as(u64, 2), st.stats.pf_wasted);
+
+    // Sync prefetch failure must also maintain conservation law!
+    const k_sync_fail: usize = 4 * 256 + 30;
+    st.notePrefetchLaunched(k_sync_fail, 4, 12, false, -1);
+    st.notePrefetchFailed(&.{k_sync_fail});
+    st.endStep(40);
+    try std.testing.expectEqual(st.stats.pf_issued, st.stats.pf_used + st.stats.pf_wasted + st.stats.pf_evicted);
+    try std.testing.expectEqual(@as(u64, 3), st.stats.pf_wasted);
+}
+
+test "Prefill evictions and touches do not leak false decode soon-reused evictions or wasted flags" {
+    var st = CachePolicyState.init(.{ .bonus_on = true, .prefetch_ahead = 2 });
+    const k: usize = 3 * 256 + 5;
+    // Simulate a leftover wasted prefetch from a previous turn before prefill touches k
+    st.beginStep();
+    st.notePrefetchLaunched(k, 3, 4, false, -1);
+    st.finishLayer(3);
+    st.endStep(40);
+    try std.testing.expect(st.isWastedPrefetch(k));
+
+    // Chunked prefill touches k (clears wasted flag) and evicts another key k2
+    const k2: usize = 3 * 256 + 6;
+    st.notePrefillTouch(k);
+    try std.testing.expect(!st.isWastedPrefetch(k));
+    st.notePrefillEvicted(@intCast(k2));
+
+    // Immediate decode miss on k2 must NOT be flagged as a decode soon-reused eviction!
+    st.beginStep();
+    try std.testing.expect(!st.noteRealDemandMiss(3, k2));
+    st.endStep(40);
+    try std.testing.expectEqual(@as(u64, 0), st.stats.soon_reused_evictions);
 }
 
 test "ExpertTraceWriter and loadTraceFile round-trip exact picks and lookahead predictions" {

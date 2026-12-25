@@ -2466,7 +2466,6 @@ const ExpertCache = struct {
             .emb_cache_vals = emb_cache_vals,
             .audit_on = audit_on,
             .slot_pending = slot_pending,
-            .policy = cache_policy.CachePolicyState.init(cache_policy.Config.fromEnv()),
         };
     }
 
@@ -2676,6 +2675,7 @@ const ExpertCache = struct {
         if (ec.bg_active) ec.waitBgPrefetch(r);
         ec.ageHeat(layer);
         var protected: [16]i32 = @splat(-1);
+        var stage_hit: [16]?usize = @splat(null);
         for (picks, 0..) |eid, i| {
             const key: usize = layer * 256 + eid;
             const s = ec.key_to_slot[key];
@@ -2684,6 +2684,14 @@ const ExpertCache = struct {
                 ec.touchLru(s);
                 ec.hits += 1;
                 if (layer < 40) ec.policy.noteRealHit(layer, key, false);
+            } else {
+                for (0..ec.stage_count) |si| {
+                    if (ec.stage_key[si] == @as(i32, @intCast(key))) {
+                        stage_hit[i] = si;
+                        if (layer < 40) ec.policy.noteRealHit(layer, key, false);
+                        break;
+                    }
+                }
             }
         }
         if (layer < 40) ec.policy.finishLayer(layer);
@@ -2695,17 +2703,11 @@ const ExpertCache = struct {
             var was_hit = (pslot >= 0);
             var is_soon = false;
             if (pslot < 0) {
-                var st_idx: ?usize = null;
-                for (0..ec.stage_count) |si| {
-                    if (ec.stage_key[si] == @as(i32, @intCast(key))) {
-                        st_idx = si;
-                        break;
-                    }
-                }
+                const st_idx = stage_hit[i];
                 pslot = ec.evictVictimForKey(key, protected[0..picks.len]);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
-                    ec.policy.noteEvicted(ec.slot_key[psu], false);
+                    _ = ec.policy.noteEvicted(ec.slot_key[psu], false);
                     ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
                 }
                 ec.slot_key[psu] = @intCast(key);
@@ -2737,7 +2739,6 @@ const ExpertCache = struct {
                     ec.stage_key[si] = -1;
                     ec.hits += 1;
                     was_hit = true;
-                    if (layer < 40) ec.policy.noteRealHit(layer, key, false);
                 } else {
                     ec.misses += 1;
                     ec.loads += 1;
@@ -2749,7 +2750,29 @@ const ExpertCache = struct {
             ec.bumpHeatAdmission(layer, key, was_hit, is_soon);
             ec.heat_total[key] +|= 1;
         }
-        ec.stage_count = 0;
+        // Keep future-layer staged prefetches alive when TF_VK_PREFETCH_AHEAD >= 2; prune <= layer.
+        var keep_cnt: usize = 0;
+        const st_w_stride = ec.maxStride();
+        for (0..ec.stage_count) |si| {
+            const sk = ec.stage_key[si];
+            if (sk < 0) continue;
+            const sk_layer: usize = @as(usize, @intCast(sk)) >> 8;
+            if (sk_layer > layer) {
+                if (keep_cnt != si) {
+                    ec.stage_key[keep_cnt] = sk;
+                    ec.stage_gs[keep_cnt] = ec.stage_gs[si];
+                    if (ec.stage_w.len >= (si + 1) * st_w_stride) {
+                        @memcpy(ec.stage_w[keep_cnt * st_w_stride ..][0..st_w_stride], ec.stage_w[si * st_w_stride ..][0..st_w_stride]);
+                    }
+                    if (ec.stage_s.len >= (si + 1) * ec.s_stride) {
+                        @memcpy(ec.stage_s[keep_cnt * ec.s_stride ..][0..ec.s_stride], ec.stage_s[si * ec.s_stride ..][0..ec.s_stride]);
+                    }
+                }
+                keep_cnt += 1;
+            }
+        }
+        for (keep_cnt..ec.stage_count) |si| ec.stage_key[si] = -1;
+        ec.stage_count = keep_cnt;
         try ec.runJobs(r, n_jobs);
     }
 
@@ -2816,7 +2839,7 @@ const ExpertCache = struct {
                 pslot = ec.evictVictimForKey(key, protected[0..n_uniq]);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
-                    ec.policy.noteEvicted(ec.slot_key[psu], false);
+                    _ = ec.policy.noteEvicted(ec.slot_key[psu], false);
                     ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
                 }
                 ec.slot_key[psu] = @intCast(key);
@@ -2911,7 +2934,7 @@ const ExpertCache = struct {
                 pslot = ec.evictVictimForKey(key, protected[0..n_uniq]);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
-                    ec.policy.noteEvicted(ec.slot_key[psu], false);
+                    _ = ec.policy.noteEvicted(ec.slot_key[psu], false);
                     ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
                 }
                 ec.slot_key[psu] = @intCast(key);
@@ -3042,7 +3065,7 @@ const ExpertCache = struct {
                 pslot = ec.evictVictimForKey(key, st.protected[0..st.n_uniq]);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
-                    ec.policy.noteEvicted(ec.slot_key[psu], false);
+                    _ = ec.policy.noteEvicted(ec.slot_key[psu], false);
                     ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
                 }
                 ec.slot_key[psu] = @intCast(key);
@@ -3165,7 +3188,7 @@ const ExpertCache = struct {
                 pslot = ec.evictVictimForKey(key, protected[0..n_uniq]);
                 const psu: usize = @intCast(pslot);
                 if (ec.slot_key[psu] >= 0) {
-                    ec.policy.noteEvicted(ec.slot_key[psu], false);
+                    _ = ec.policy.noteEvicted(ec.slot_key[psu], false);
                     ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
                 }
                 ec.slot_key[psu] = @intCast(key);
@@ -3213,6 +3236,7 @@ const ExpertCache = struct {
                 n_pin += 1;
                 ec.touchLru(s);
                 ec.hits += 1;
+                if (layer < 40) ec.policy.notePrefillTouch(key);
             }
         }
         const per_exp: usize = if (ec.ts_on) 2 else if (ec.q2_pack_buf_fd >= 0 and layer < ec.q2_pack_layers) 1 else 3 * (ec.io_chunks + 1);
@@ -3232,11 +3256,12 @@ const ExpertCache = struct {
             const psu: usize = @intCast(pslot);
             if (ec.pinned[psu] or (ec.perm_pinned.len > 0 and ec.perm_pinned[psu])) return error.ExpertCacheTooSmall;
             if (ec.slot_key[psu] >= 0) {
-                ec.policy.noteEvicted(ec.slot_key[psu], false);
+                ec.policy.notePrefillEvicted(ec.slot_key[psu]);
                 ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
             }
             ec.slot_key[psu] = @intCast(key);
             ec.key_to_slot[key] = pslot;
+            if (layer < 40) ec.policy.notePrefillTouch(key);
             ec.pinned[psu] = true;
             pin_list[n_pin] = pslot;
             n_pin += 1;
@@ -3431,9 +3456,11 @@ const ExpertCache = struct {
             const pslot = plan.pf_slots[si];
             const key: usize = next_layer * 256 + eid;
             const psu: usize = @intCast(pslot);
+            var evicted_useful_key: i32 = -1;
             if (ec.slot_key[psu] >= 0) {
-                ec.policy.noteEvicted(ec.slot_key[psu], true);
-                ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
+                const old_k = ec.slot_key[psu];
+                if (ec.policy.noteEvicted(old_k, true)) evicted_useful_key = old_k;
+                ec.key_to_slot[@intCast(old_k)] = -1;
             }
             // Keep slot unpublished until all pread chunks finish so GPU/chaining can never observe partial data.
             ec.slot_key[psu] = -1;
@@ -3441,7 +3468,7 @@ const ExpertCache = struct {
                 ec.bg_pf_keys[si] = key;
                 ec.bg_pf_slots[si] = pslot;
             }
-            ec.policy.notePrefetchLaunched(key, next_layer, pslot, use_async);
+            ec.policy.notePrefetchLaunched(key, next_layer, pslot, use_async, evicted_useful_key);
             ec.enqueueExpertChunks(next_layer, eid, psu, false, ts_chunks, &n_jobs);
             ec.loads += 1;
         }
@@ -3474,7 +3501,7 @@ const ExpertCache = struct {
             } else |_| {
                 var fail_keys: [8]usize = undefined;
                 for (0..n_enq) |si| fail_keys[si] = next_layer * 256 + plan.pf_eids[si];
-                ec.policy.noteBgFinished(fail_keys[0..n_enq], false);
+                ec.policy.notePrefetchFailed(fail_keys[0..n_enq]);
             }
         }
     }
@@ -3773,10 +3800,13 @@ const ExpertCache = struct {
     }
 
     fn prefetchStaging(ec: *ExpertCache, r: *reader_mod.Reader, next_layer: usize, pred_picks: []const u32, max_st: usize) void {
-        ec.stage_count = 0;
+        if (ec.policy.cfg.prefetch_ahead <= 1) ec.stage_count = 0;
         if (max_st == 0) return;
-        const cap = @min(max_st, max_stage_slots);
+        const start_cnt = ec.stage_count;
+        const cap = @min(start_cnt + max_st, max_stage_slots);
         var n_jobs: usize = 0;
+        var added_keys: [max_stage_slots]usize = undefined;
+        var n_added: usize = 0;
         for (pred_picks) |eid| {
             if (ec.stage_count >= cap) break;
             if (eid >= 256) continue;
@@ -3792,10 +3822,16 @@ const ExpertCache = struct {
             ec.stage_key[si] = @intCast(key);
             ec.stage_count += 1;
             ec.loads += 1;
+            added_keys[n_added] = key;
+            n_added += 1;
+            if (next_layer < 40) ec.policy.notePrefetchLaunched(key, next_layer, -1, false, -1);
             ec.enqueueExpert(next_layer, eid, si, true, &n_jobs);
         }
+        if (n_jobs == 0) return;
         ec.runJobs(r, n_jobs) catch {
-            ec.stage_count = 0;
+            for (start_cnt..ec.stage_count) |si| ec.stage_key[si] = -1;
+            ec.stage_count = start_cnt;
+            if (next_layer < 40) ec.policy.notePrefetchFailed(added_keys[0..n_added]);
         };
     }
 };
@@ -6109,6 +6145,7 @@ pub const VkQwen4Engine = struct {
                 want_hmx_prefill = false;
             }
         }
+        ec.policy.configure(cache_policy.Config.fromEnv());
         const pf_dist: usize = ec.policy.cfg.effectivePrefetchDist();
         for (0..mc.layers) |L| {
             if (L + pf_dist < mc.layers) {
@@ -11280,7 +11317,6 @@ pub const VkQwen4Engine = struct {
                     if (gp_any) c.tf_vk_l0_ts(eng.vk, 2);
                 }
             } else {
-                if (bg_still_running) eng.ec.waitBgPrefetch(&eng.r);
                 const st_d0: u64 = if (st_on) nowNs() else 0;
                 const n_uniq = try eng.ec.demandUnionM2(&eng.r, L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
                 if (eng.ec.audit_on) {
