@@ -7,7 +7,7 @@ package com.thinkoff.tensorfold;
  *        and pinning warm-up indicator.
  *  - 5a: Pace.Controller state machine (Off, Fixed 4..15, Auto cool / MODERATE 70% / headroom >= 0.85 /
  *        SEVERE 50% / CRITICAL pause, and missing thermal fallback).
- *  - 5e/5d: EngineSetup safeMaxCacheMb (12 GB + NPU <= 3584, <= MemAvailable - 1.5 GB, drafter deduction),
+ *  - 5e/5d: EngineSetup safeMaxCacheMb (12 GB + NPU <= 4738, <= MemAvailable - 1.5 GB - 720 MB, drafter deduction),
  *        autoCacheMb, and pinPct clamping.
  */
 public final class PerfSettingsTest {
@@ -108,9 +108,12 @@ public final class PerfSettingsTest {
     }
 
     private static void testCacheAndPinMath() {
-        // 12 GB phone (11800 MB total, 7000 MB avail) with NPU on -> <= 3584 AND <= MemAvail - 1536 - 900
+        // 12 GB phone (11800 MB total, 7000 MB avail) with NPU on -> <= 4738 AND <= MemAvail - 1536 - 720 (4744)
         int max12Npu = EngineSetup.safeMaxCacheMb(7000, 11800, 0, true);
-        check(max12Npu <= 3584 && max12Npu <= 7000 - 1536, "12 GB NPU cap: " + max12Npu);
+        check(max12Npu == EngineSetup.MAX_CACHE_12GB_NPU_MB && max12Npu <= 7000 - 1536 - EngineSetup.HMX_RESERVE_MB,
+                "12 GB NPU cap: " + max12Npu);
+        int auto12Npu = EngineSetup.autoCacheMb(7500, 11800, true, true);
+        check(auto12Npu == 4738, "12 GB autoCacheMb NPU cap: " + auto12Npu);
 
         // Tighter memory: 4500 MB avail, NPU off, 300 MB drafter -> 4500 - 1536 - 300 = 2664 MB
         int maxTight = EngineSetup.safeMaxCacheMb(4500, 12000, 300, false);

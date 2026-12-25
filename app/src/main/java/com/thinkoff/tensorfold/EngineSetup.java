@@ -55,7 +55,8 @@ final class EngineSetup {
 
     static final int MIN_CACHE_MB = 256;
     static final int MAX_CACHE_MB = 5458;
-    static final int MAX_CACHE_12GB_NPU_MB = 3584;
+    static final int HMX_RESERVE_MB = 720;
+    static final int MAX_CACHE_12GB_NPU_MB = MAX_CACHE_MB - HMX_RESERVE_MB; // 4738 MB (slab-audit derived)
     static final String TWINPLANE_PACK_NAME = "experts_ts.bin";
     static final String TWINPLANE_FALLBACK_PATH = "/data/local/tmp/experts_ts.bin";
     static final String TERNARY_BODY_PACK_NAME = "body_ts.bin";
@@ -344,15 +345,16 @@ final class EngineSetup {
 
     /**
      * Pure-Java safe slider upper bound for Section 5e:
-     * MemAvailable - 1.5 GB margin - drafterMb - npuMb (900 MB when NPU prefill is on) - extraReserveMb (KV/vision),
-     * capped at 3584 MB on 12 GB phones with NPU and never above engine's 5458 MB clamp.
+     * MemAvailable - 1.5 GB margin - drafterMb - npuMb (720 MB when NPU prefill is on, slab-audit derived)
+     * - extraReserveMb (KV/vision), capped at 4738 MB (5458 - 720) on 12 GB phones with NPU and never above
+     * engine's 5458 MB clamp.
      */
     static int safeMaxCacheMb(long memAvailMb, long memTotalMb, int drafterMb, boolean npuOn) {
         return safeMaxCacheMb(memAvailMb, memTotalMb, drafterMb, npuOn, 0);
     }
 
     static int safeMaxCacheMb(long memAvailMb, long memTotalMb, int drafterMb, boolean npuOn, int extraReserveMb) {
-        long marginMb = 1536L + Math.max(0, drafterMb) + (npuOn ? 900L : 0L) + Math.max(0, extraReserveMb);
+        long marginMb = 1536L + Math.max(0, drafterMb) + (npuOn ? (long) HMX_RESERVE_MB : 0L) + Math.max(0, extraReserveMb);
         int cap = MAX_CACHE_MB;
         if (npuOn && memTotalMb > 0 && memTotalMb < 13500L) {
             cap = Math.min(cap, MAX_CACHE_12GB_NPU_MB);
@@ -377,7 +379,7 @@ final class EngineSetup {
         else if (npuOn) cap = MAX_CACHE_12GB_NPU_MB;
         else cap = q4Mode ? MAX_CACHE_MB : 2560;
         long reserve = (is8gb ? (q4Mode ? 1600L : 2500L) : (q4Mode ? 1500L : 2500L))
-                + (npuOn ? 900L : 0L) + Math.max(0, extraReserveMb);
+                + (npuOn ? (long) HMX_RESERVE_MB : 0L) + Math.max(0, extraReserveMb);
         int floor = is8gb ? 384 : 512;
         if (memAvailMb <= reserve + floor) return floor;
         return (int) Math.min(cap, memAvailMb - reserve);
