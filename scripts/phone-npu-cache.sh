@@ -4,7 +4,7 @@
 #
 # Measurements:
 #   Arms:
-#     gpu_base    : NPU off (GPU batched prefill, 5458 MB cache baseline)
+#     gpu_base    : NPU off (shipping GPU chunked prefill flags, 5458 MB cache baseline)
 #     npu_legacy  : NPU on, Dec-21 legacy cap (reserve=900, cap=3584, reclaim=off)
 #     npu_cap720  : NPU on, slab-audit cap fix (reserve=720, cap=4738, reclaim=off)
 #     npu_release : NPU on, Design A (TF_VK_HMX_RELEASE_AFTER_PREFILL=1)
@@ -171,9 +171,9 @@ cooldown() {
 }
 
 SUMMARY_TSV="$OUT_DIR/summary.tsv"
-printf "arm\tdoc\tprefill_toks\tprefill_tps\tgen_toks\tdecode_tps\tprefill_loads\tdecode_loads\ttotal_loads\tread_cache_mb\tdecode_cache_mb\trss_mb\tpeak_rss_mb\tlogits_sha\n" > "$SUMMARY_TSV"
-printf "%-12s %-10s %7s %8s %6s %8s %8s %8s %8s %8s %8s %7s %8s %s\n" \
-  "ARM" "DOC" "PF_TOK" "PF_TPS" "GEN" "DEC_TPS" "PF_LD" "DEC_LD" "TOT_LD" "RD_MB" "DEC_MB" "RSS_MB" "PEAK_MB" "LOGITS_SHA"
+printf "arm\tdoc\tmode\tprefill_toks\tprefill_tps\tgen_toks\tdecode_tps\tprefill_loads\tdecode_loads\ttotal_loads\tread_cache_mb\tdecode_cache_mb\trss_mb\tpeak_rss_mb\tlogits_sha\n" > "$SUMMARY_TSV"
+printf "%-12s %-10s %-8s %7s %8s %6s %8s %8s %8s %8s %8s %8s %7s %8s %s\n" \
+  "ARM" "DOC" "MODE" "PF_TOK" "PF_TPS" "GEN" "DEC_TPS" "PF_LD" "DEC_LD" "TOT_LD" "RD_MB" "DEC_MB" "RSS_MB" "PEAK_MB" "LOGITS_SHA"
 
 parse_and_emit() {
   local arm="$1"
@@ -199,6 +199,7 @@ prof = profs[turn_idx] if turn_idx < len(profs) else ""
 done = dones[turn_idx] if turn_idx < len(dones) else ""
 rep  = reps[turn_idx]  if turn_idx < len(reps)  else ""
 
+mode    = get_kv(rep, "hmx_reclaim")
 pf_tok  = get_kv(prof, "prefill_tokens")
 pf_tps  = get_kv(prof, "prefill_tps")
 gen_tok = get_kv(done, "generated")
@@ -215,9 +216,9 @@ peak_mb = get_kv(rep, "vm_hwm_mb")
 sha     = get_kv(rep, "logits_sha", get_kv(done, "logits_sha"))
 
 with open(tsv_path, "a", encoding="utf-8") as f:
-    f.write("\t".join([arm, doc, pf_tok, pf_tps, gen_tok, dec_tps, pf_ld, dec_ld, tot_ld, rd_mb, dec_mb, rss_mb, peak_mb, sha]) + "\n")
+    f.write("\t".join([arm, doc, mode, pf_tok, pf_tps, gen_tok, dec_tps, pf_ld, dec_ld, tot_ld, rd_mb, dec_mb, rss_mb, peak_mb, sha]) + "\n")
 
-print(f"{arm:<12} {doc:<10} {pf_tok:>7} {pf_tps:>8} {gen_tok:>6} {dec_tps:>8} {pf_ld:>8} {dec_ld:>8} {tot_ld:>8} {rd_mb:>8} {dec_mb:>8} {rss_mb:>7} {peak_mb:>8} {sha}")
+print(f"{arm:<12} {doc:<10} {mode:<8} {pf_tok:>7} {pf_tps:>8} {gen_tok:>6} {dec_tps:>8} {pf_ld:>8} {dec_ld:>8} {tot_ld:>8} {rd_mb:>8} {dec_mb:>8} {rss_mb:>7} {peak_mb:>8} {sha}")
 PY
 }
 
@@ -229,13 +230,20 @@ run_case() {
   local msg1="$5"
   local msg2="${6:-}"
   local log_file="$OUT_DIR/${arm}_${doc}.log"
+  local dsp_path="$PHONE_BIN_DIR;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp"
 
   local remote_cmd="cd '$PHONE_BIN_DIR' && \
     LD_LIBRARY_PATH='$PHONE_BIN_DIR' \
-    ADSP_LIBRARY_PATH='$PHONE_BIN_DIR;/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp' \
+    ADSP_LIBRARY_PATH='$dsp_path' \
+    DSP_LIBRARY_PATH='$dsp_path' \
     TF_VK_TS_PACK='$TS_PACK' \
+    TF_VK_HEAT_FILE='$PHONE_BIN_DIR/bench_heat.bin' \
     TF_VK_MAX_CTX=8192 \
     TF_VK_PREFILL_CHUNK=512 \
+    TF_VK_PREFILL_MOE_MB=1 \
+    TF_VK_PREFILL_MB=1 \
+    TF_VK_GDN_CHUNK=16 \
+    TF_VK_PF_AUTO=1 \
     TF_VK_REASONING_EFFORT=off \
     TF_VK_LOGITS_SHA=1 \
     TF_VK_SLAB_AUDIT=1 \
