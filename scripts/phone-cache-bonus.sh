@@ -117,8 +117,8 @@ def synth_doc(target_sections: int) -> str:
 if p48k_path and os.path.isfile(p48k_path):
     doc_48k = open(p48k_path, "r", encoding="utf-8").read()
 else:
-    # ~44 sections ~= ~4,800 tokens with Qwen tokenizer
-    doc_48k = synth_doc(44)
+    # 36 sections (~20.2 KB, ~2.8k words) ~= ~4,800 tokens with Qwen tokenizer
+    doc_48k = synth_doc(36)
 
 def write_json(fname, msgs):
     with open(os.path.join(out_dir, fname), "w", encoding="utf-8") as f:
@@ -131,7 +131,7 @@ write_json("msg_think_hi.json", [
     {"role": "user", "content": "A mobile MoE engine has 40 layers, 256 experts per layer, top-8 routing, and a 3,584 MB expert cache holding roughly 4,800 expert slots. Compare Belady-weighted LFU, adaptive per-layer residency bonus eviction, and k-layer-ahead router prefetching. Derive when prefetch pollution outweighs latency hiding and give a concrete numerical example."}
 ])
 write_json("msg_read_48k.json", [
-    {"role": "user", "content": doc_48k + "\n\nSummarize the five engineering themes above and cite the trial numbers from Sections 001, 022, and 044."}
+    {"role": "user", "content": doc_48k + "\n\nSummarize the five engineering themes above and cite the trial numbers from Sections 001, 018, and 036."}
 ])
 PY
 
@@ -161,7 +161,27 @@ printf "workload\tconfig\tmisses_per_step\tflash_loads\tprefill_loads\ttok_s\tpf
 printf "%-9s %-8s %8s %9s %9s %8s %13s %7s %7s %8s %8s %-16s %s\n" \
   "WORKLOAD" "CONFIG" "MISS/STP" "LOADS" "PF_LOADS" "TOK/S" "PF_USE/WASTE" "PF_LATE" "PRED%" "SOON_EV" "POLL_EV" "LOGITS_HASH" "EXACT"
 
-declare -A BASE_SHA
+BASE_SHA_short="NONE"
+BASE_SHA_think_hi="NONE"
+BASE_SHA_read_48k="NONE"
+
+set_base_sha() {
+  case "$1" in
+    short) BASE_SHA_short="$2" ;;
+    think_hi) BASE_SHA_think_hi="$2" ;;
+    read_48k) BASE_SHA_read_48k="$2" ;;
+  esac
+}
+
+get_base_sha() {
+  case "$1" in
+    short) printf '%s' "$BASE_SHA_short" ;;
+    think_hi) printf '%s' "$BASE_SHA_think_hi" ;;
+    read_48k) printf '%s' "$BASE_SHA_read_48k" ;;
+    *) printf 'NONE' ;;
+  esac
+}
+
 EXACT_FAILS=0
 RUN_IDX=0
 
@@ -207,7 +227,8 @@ run_arm() {
     $prefill_flags $extra_env \
     ./fold8-vk-chat '$MODEL_DIR' \"\$(cat '$PHONE_BIN_DIR/$msg_file')\""
 
-  "${ADB[@]}" shell "$cmd" >"$log_file" 2>&1 || true
+  local rc=0
+  "${ADB[@]}" shell "$cmd" >"$log_file" 2>&1 || rc=$?
 
   if [ -n "$trace_dev" ]; then
     "${ADB[@]}" pull "$trace_dev" "$OUT_DIR/trace_${wl}_${cfg}.bin" >/dev/null 2>&1 || true
@@ -253,16 +274,18 @@ PY
 
   local exact="BASE"
   if [ "$cfg" = "off" ]; then
-    BASE_SHA["$wl"]="$sha"
-    if [ "$sha" = "MISSING" ]; then
-      exact="ERR"
+    set_base_sha "$wl" "$sha"
+    if [ "$rc" -ne 0 ] || [ "$sha" = "MISSING" ]; then
+      exact="ERR(rc=$rc)"
       EXACT_FAILS=$((EXACT_FAILS + 1))
     fi
   else
-    if [ "$sha" = "${BASE_SHA[$wl]:-NONE}" ] && [ "$sha" != "MISSING" ]; then
+    local base_sha
+    base_sha="$(get_base_sha "$wl")"
+    if [ "$rc" -eq 0 ] && [ "$sha" = "$base_sha" ] && [ "$sha" != "MISSING" ]; then
       exact="PASS"
     else
-      exact="FAIL"
+      exact="FAIL(rc=$rc)"
       EXACT_FAILS=$((EXACT_FAILS + 1))
     fi
   fi
@@ -299,7 +322,7 @@ done
 for entry in "${CONFIGS[@]}"; do
   IFS=':' read -r cfg b k <<< "$entry"
   run_arm "read_48k" "$cfg" "$b" "$k" "msg_read_48k.json" 128 8192 "off" \
-    "TF_VK_PREFILL_CHUNK=512 TF_VK_PREFILL_MOE_MB=1 TF_VK_PREFILL_BODY_MB=1 TF_VK_PROFILE=1"
+    "TF_VK_PREFILL_CHUNK=512 TF_VK_PREFILL_MOE_MB=1 TF_VK_PREFILL_MB=1 TF_VK_PROFILE=1"
 done
 
 echo ""
