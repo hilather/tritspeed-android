@@ -17,6 +17,7 @@ PHONE_DIR="${PHONE_DIR:-/data/local/tmp/tritspeed-t6}"
 COOLDOWN_S="${COOLDOWN_S:-60}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 CACHE_MB="${CACHE_MB:-}"
+ALLOW_NO_TS_PACK="${ALLOW_NO_TS_PACK:-0}"
 ARMS="${ARMS:-base fuse_rot fuse_moe fuse_rot_moe timeline fuse_all}"
 WORKLOADS="${WORKLOADS:-short_answer thinking_high p2k_reading}"
 TIMELINE_LAYERS="${TIMELINE_LAYERS:-40}"
@@ -65,6 +66,10 @@ if [ -z "$TS_PACK" ]; then
   if "$ADB" shell "[ -f '$MODEL_DIR/experts_ts.bin' ]" 2>/dev/null; then
     TS_PACK="$MODEL_DIR/experts_ts.bin"
   fi
+fi
+if [ -z "$TS_PACK" ] && [ "$ALLOW_NO_TS_PACK" != "1" ]; then
+  echo "ERROR: TS_PACK not found ($MODEL_DIR/experts_ts.bin missing). All T6 fusions (#11/#13/#41) require a ternary pack; set TS_PACK or ALLOW_NO_TS_PACK=1." >&2
+  exit 1
 fi
 
 SHORT_JSON='[{"role":"user","content":"Give a concise three-sentence explanation of how volcanic islands form."}]'
@@ -144,6 +149,7 @@ run_case() {
   local aenv
   aenv="$(arm_env "$arm")"
   local env_str="LD_LIBRARY_PATH='$PHONE_DIR' TF_VK_PIPELINE_CACHE_DIR='$PHONE_DIR/pipe_cache'"
+  env_str="$env_str TF_VK_HEAT_FILE='$PHONE_DIR/heat_${wl}_${arm}.bin'"
   env_str="$env_str TF_VK_KERNEL_PROF=0 TF_VK_STEP_TIMING=1 TF_VK_LOGITS_SHA=1"
   env_str="$env_str TF_VK_REASONING_EFFORT='$reasoning' TF_VK_CHAT_MAX_TOKENS='$max_tok' TF_VK_MAX_CTX='$max_ctx' $aenv"
   if [ -n "$TS_PACK" ]; then
@@ -156,12 +162,12 @@ run_case() {
     env_str="$env_str TF_VK_PREFILL_CHUNK='$prefill_chunk' TF_VK_PREFILL_MB=1"
   fi
 
-  local temp0 temp1
+  local temp0 temp1 run_rc=0
   temp0="$(battery_temp_c)"
   if [ "$prompt_mode" = "file" ]; then
-    "$ADB" shell "$env_str '$PHONE_DIR/fold8-vk-chat' '$MODEL_DIR' \"\$(cat '$prompt_arg')\"" >"$log_file" 2>&1
+    "$ADB" shell "$env_str '$PHONE_DIR/fold8-vk-chat' '$MODEL_DIR' \"\$(cat '$prompt_arg')\"" >"$log_file" 2>&1 || run_rc=$?
   else
-    "$ADB" shell "$env_str '$PHONE_DIR/fold8-vk-chat' '$MODEL_DIR' '$prompt_arg'" >"$log_file" 2>&1
+    "$ADB" shell "$env_str '$PHONE_DIR/fold8-vk-chat' '$MODEL_DIR' '$prompt_arg'" >"$log_file" 2>&1 || run_rc=$?
   fi
   temp1="$(battery_temp_c)"
 
@@ -172,6 +178,8 @@ txt = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 def grab(pat, default="na"):
     m = re.search(pat, txt)
     return m.group(1) if m else default
+m_f = re.search(r"VK_FUSION fuse_rot=(\d+) fuse_moe=(\d+) fuse_moe_min=(\d+) timeline_step=(\d+) timeline_layers=(\d+) has_timeline=(\d+)", txt)
+fusion_tag = f"r{m_f.group(1)}m{m_f.group(2)}t{m_f.group(4)}ht{m_f.group(6)}" if m_f else "off"
 print("|".join([
     grab(r"VK_CHAT_PROFILE[^\n]*prefill_tps=([0-9.]+)"),
     grab(r"VK_CHAT_PROFILE[^\n]*prefill_ms=([0-9]+)"),
@@ -183,16 +191,20 @@ print("|".join([
     grab(r"VK_DECODE_COUNTS[^\n]*bar_per_step=([0-9.]+)"),
     grab(r"VK_CHAT_DONE[^\n]*logits_sha=([0-9a-f]+)"),
     grab(r"VK_CHAT_DONE[^\n]*misses=([0-9]+)"),
+    fusion_tag,
 ]))
 PYEOF
 )"
-  IFS='|' read -r pre_tps pre_ms dec_tps gen_n ms_step sub_step disp_step bar_step sha misses <<<"$parsed"
+  IFS='|' read -r pre_tps pre_ms dec_tps gen_n ms_step sub_step disp_step bar_step sha misses fusion_tag <<<"$parsed"
 
   local status="BASE"
-  if [ "$arm" = "base" ]; then
+  if [ "$run_rc" -ne 0 ] || [ "$sha" = "na" ]; then
+    status="RUN_FAIL(rc=$run_rc)"
+    MISMATCHES=$((MISMATCHES + 1))
+  elif [ "$arm" = "base" ]; then
     BASE_SHA["$wl"]="$sha"
   elif [ -n "${BASE_SHA[$wl]:-}" ]; then
-    if [ "$sha" = "${BASE_SHA[$wl]}" ] && [ "$sha" != "na" ]; then
+    if [ "$sha" = "${BASE_SHA[$wl]}" ]; then
       status="OK"
     else
       status="MISMATCH"
@@ -202,7 +214,7 @@ PYEOF
     status="NO_BASE"
   fi
 
-  echo "AB_SUMMARY workload=$wl arm=$arm prefill_tps=$pre_tps prefill_ms=$pre_ms decode_tps=$dec_tps generated=$gen_n ms_per_step=$ms_step submits_per_step=$sub_step disp_per_step=$disp_step bar_per_step=$bar_step misses=$misses logits_sha=$sha bit_exact=$status temp_c=${temp0}->${temp1}"
+  echo "AB_SUMMARY workload=$wl arm=$arm fusion=$fusion_tag prefill_tps=$pre_tps prefill_ms=$pre_ms decode_tps=$dec_tps generated=$gen_n ms_per_step=$ms_step submits_per_step=$sub_step disp_per_step=$disp_step bar_per_step=$bar_step misses=$misses logits_sha=$sha bit_exact=$status temp_c=${temp0}->${temp1}"
 }
 
 echo "# T6 phone fusion A/B (MODEL_DIR=$MODEL_DIR TS_PACK=${TS_PACK:-none} ARMS='$ARMS' OUT_DIR=$OUT_DIR)"

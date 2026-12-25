@@ -116,6 +116,7 @@ run_prof() {
   local log_file="$OUT_DIR/${name}.log"
 
   local env_str="LD_LIBRARY_PATH='$PHONE_DIR' TF_VK_PIPELINE_CACHE_DIR='$PHONE_DIR/pipe_cache'"
+  env_str="$env_str TF_VK_HEAT_FILE='$PHONE_DIR/heat_prof_${name}.bin'"
   env_str="$env_str TF_VK_KERNEL_PROF='$KPROF_MODE' TF_VK_STEP_TIMING=1 TF_VK_PROFILE=1 TF_VK_LOGITS_SHA=1"
   env_str="$env_str TF_VK_REASONING_EFFORT='$reasoning' TF_VK_CHAT_MAX_TOKENS='$max_tok' TF_VK_MAX_CTX='$max_ctx'"
   env_str="$env_str TF_VK_FUSE_ROT=0 TF_VK_FUSE_MOE=0 TF_VK_TIMELINE_STEP=0"
