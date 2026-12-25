@@ -4073,7 +4073,9 @@ pub const VkQwen4Engine = struct {
             }
         }
 
-        const cache_mb = pickSafeCacheMb(io, a, q4_mode, envHmxPrefill() and (envPrefillChunk() > 0 or (envPrefillLayerMajor() > 0 and std.c.getenv("TF_VK_PREFILL_CHUNK") == null)));
+        const lm_tok_pre = envPrefillLayerMajor();
+        const lm_implicit_ck = std.c.getenv("TF_VK_PREFILL_CHUNK") == null and layer_major.needsImplicitSubChunk(lm_tok_pre, 512, @max(@as(u32, 256), max_ctx_in));
+        const cache_mb = pickSafeCacheMb(io, a, q4_mode, envHmxPrefill() and (envPrefillChunk() > 0 or lm_implicit_ck));
         const D: u32 = @intCast(mc.hidden);
         const S: u32 = @intCast(mc.streams);
         const W: u32 = D * S;
@@ -4134,8 +4136,7 @@ pub const VkQwen4Engine = struct {
         const m4_mult: usize = if (want_mtp) 4 else 1;
 
         const ck_tok_pre = envPrefillChunk();
-        const lm_tok_pre = envPrefillLayerMajor();
-        const eff_ck_pre: u32 = if (ck_tok_pre > 0) ck_tok_pre else if (lm_tok_pre > 0 and std.c.getenv("TF_VK_PREFILL_CHUNK") == null) 512 else 0;
+        const eff_ck_pre: u32 = if (ck_tok_pre > 0) ck_tok_pre else if (lm_implicit_ck) 512 else 0;
         const req_hmx_prefill: bool = envHmxPrefill();
         var want_hmx_prefill: bool = (eff_ck_pre > 0 and q4_mode and req_hmx_prefill and c.tf_hmx_init() == 0);
 
@@ -4774,7 +4775,7 @@ pub const VkQwen4Engine = struct {
         var lm: ?LayerMajorPrefill = null;
         var ck_pinned: []bool = &.{};
         const ck_env = envPrefillChunk();
-        const ck_tok: u32 = if (ck_env > 0) ck_env else if ((ts_info != null or lm_tok_pre > 0) and std.c.getenv("TF_VK_PREFILL_CHUNK") == null) 512 else 0;
+        const ck_tok: u32 = if (ck_env > 0) ck_env else if ((ts_info != null and std.c.getenv("TF_VK_PREFILL_CHUNK") == null) or lm_implicit_ck) 512 else 0;
         if (ck_tok > 0 and ec.slots < 256 + 64) {
             std.debug.print("VK_PREFILL_CHUNK off: expert cache has {d} slots, needs >= 320\n", .{ec.slots});
         } else if (ck_tok > 0) {
@@ -9943,10 +9944,13 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             // Stage 1B + 1C: Load each distinct expert of layer L at most once and run Phase C
             // across all n_sub sub-chunks with identical per-sub-chunk BM<=4 tile grouping.
             const tc0: u64 = if (do_prof) nowNs() else 0;
+            const k2s = eng.ec.key_to_slot[L * 256 ..][0..256];
             var need_main: usize = 0;
             var need_aux: usize = 0;
             if (eng.ec.ts_on and eng.ec.slots_p2 < eng.ec.slots) {
                 for (layer_order[0..layer_n_u]) |e| {
+                    const sl = k2s[e];
+                    if (sl >= 0 and eng.ec.perm_pinned.len > 0 and eng.ec.perm_pinned[@intCast(sl)]) continue;
                     if (eng.ec.inMainPool(eng.ec.ts_ents[L * 256 + e].two)) {
                         need_main += 1;
                     } else {
@@ -9954,7 +9958,11 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     }
                 }
             } else {
-                need_main = layer_n_u;
+                for (layer_order[0..layer_n_u]) |e| {
+                    const sl = k2s[e];
+                    if (sl >= 0 and eng.ec.perm_pinned.len > 0 and eng.ec.perm_pinned[@intCast(sl)]) continue;
+                    need_main += 1;
+                }
             }
             const fits_all = layer_major.canPinLayerUnion(need_main, need_aux, avail_main, avail_aux);
             var layer_counts_u16: [256]u16 = undefined;
@@ -9962,7 +9970,6 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 layer_counts_u16[ei] = @intCast(@min(layer_counts[ei], @as(u32, std.math.maxInt(u16))));
             }
             const misses0 = eng.ec.misses;
-            const k2s = eng.ec.key_to_slot[L * 256 ..][0..256];
 
             if (fits_all and ck.moe_mb_on) {
                 // Layer-pinned pipelined Phase B + C: each distinct expert is loaded at most once,

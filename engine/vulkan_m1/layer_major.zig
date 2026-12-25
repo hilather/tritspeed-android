@@ -45,6 +45,13 @@ pub fn resolveSuperChunkTokens(lm_req: u32, sub_tok: u32, unit_tok: u32, max_ctx
     return aligned;
 }
 
+/// True when `TF_VK_PREFILL_LAYER_MAJOR=lm_req` will actually activate a super-chunk strictly larger
+/// than `default_sub` (typically 512) under `max_ctx`, so `open()` should implicitly enable the
+/// `default_sub`-token `ChunkPrefill` (and HMX reserve when requested) if `TF_VK_PREFILL_CHUNK` is unset.
+pub fn needsImplicitSubChunk(lm_req: u32, default_sub: u32, max_ctx: u32) bool {
+    return resolveSuperChunkTokens(lm_req, default_sub, 2, max_ctx) > 0;
+}
+
 /// Number of internal sub-chunks of size `sub_max` needed to cover `total_tok` tokens.
 pub fn subChunkCount(total_tok: usize, sub_max: usize) usize {
     if (total_tok == 0 or sub_max == 0) return 0;
@@ -170,6 +177,16 @@ test "resolveSuperChunkTokens aligns to unit_tok and disables when <= sub_tok" {
     try std.testing.expectEqual(@as(u32, 4096), resolveSuperChunkTokens(4096, 512, 2, 8192));
     try std.testing.expectEqual(@as(u32, 2048), resolveSuperChunkTokens(4096, 512, 2, 2048));
     try std.testing.expectEqual(@as(u32, 2046), resolveSuperChunkTokens(2047, 512, 2, 8192));
+    try std.testing.expectEqual(@as(u32, 2047), resolveSuperChunkTokens(2047, 512, 1, 8192));
+
+    try std.testing.expect(!needsImplicitSubChunk(0, 512, 8192));
+    try std.testing.expect(!needsImplicitSubChunk(256, 512, 8192));
+    try std.testing.expect(!needsImplicitSubChunk(512, 512, 8192));
+    try std.testing.expect(!needsImplicitSubChunk(513, 512, 8192));
+    try std.testing.expect(!needsImplicitSubChunk(2048, 512, 512));
+    try std.testing.expect(needsImplicitSubChunk(514, 512, 8192));
+    try std.testing.expect(needsImplicitSubChunk(2048, 512, 8192));
+    try std.testing.expect(needsImplicitSubChunk(4096, 512, 8192));
 }
 
 test "subChunkAt preserves exact pos, bank parity, and gdn_pending across tails" {
