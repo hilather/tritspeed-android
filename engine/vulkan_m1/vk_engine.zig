@@ -4079,7 +4079,9 @@ const StepTiming = struct {
     gp_mtp_argmax: f64 = 0,
     gp_mtp_head_steps: u64 = 0,
     gp_steps: u64 = 0,
+    last_reported_steps: u64 = 0,
     fn report(t: *StepTiming) void {
+        t.last_reported_steps = t.steps;
         const n: f64 = @floatFromInt(t.steps);
         const ms = struct {
             fn f(v: u64, k: f64) f64 {
@@ -4113,10 +4115,9 @@ const StepTiming = struct {
             const main_head = (t.gp_lm_head + t.gp_dry + t.gp_argmax) / hs;
             const head_pct: f64 = if (t.gp_steps > 0) blk_hp: {
                 const g: f64 = @floatFromInt(t.gp_steps);
-                const head_total = t.gp_final_mix + t.gp_lm_head + t.gp_dry + t.gp_argmax;
-                const gpu_busy = (t.gp_moe + t.gp_front + head_total) / g;
-                const head_ms = (t.gp_lm_head + t.gp_dry + t.gp_argmax) / g;
-                break :blk_hp if (gpu_busy > 0.0) (head_ms / gpu_busy) * 100.0 else 0.0;
+                const head_per_step = (t.gp_final_mix + t.gp_lm_head + t.gp_dry + t.gp_argmax) / hs;
+                const decode_gpu_busy = (t.gp_moe + t.gp_front) / g + head_per_step;
+                break :blk_hp if (decode_gpu_busy > 0.0) (main_head / decode_gpu_busy) * 100.0 else 0.0;
             } else 0.0;
             std.debug.print("VK_GPU_PROF_HEAD steps={d} per_step_ms final_mix={d:.2} lm_head={d:.2} (proxy={d:.2} topn={d:.2} rescore={d:.2}) dry={d:.2} argmax={d:.2} head_total={d:.2} head_pct={d:.1}% mtp_lm_head={d:.2} mtp_argmax={d:.2}\n", .{
                 t.gp_head_steps, t.gp_final_mix / hs, t.gp_lm_head / hs, t.gp_lm_proxy / hs, t.gp_lm_topn / hs, t.gp_lm_rescore / hs, t.gp_dry / hs, t.gp_argmax / hs, main_head, head_pct, mtp_lm, mtp_am,
@@ -8031,10 +8032,14 @@ pub const VkQwen4Engine = struct {
         return eng;
     }
 
-    pub fn deinit(eng: *VkQwen4Engine) void {
-        if (stepTimingOn() and step_timing.steps > 0 and (step_timing.steps % 32) != 0) {
+    pub fn flushStepTiming() void {
+        if (stepTimingOn() and step_timing.steps > step_timing.last_reported_steps) {
             step_timing.report();
         }
+    }
+
+    pub fn deinit(eng: *VkQwen4Engine) void {
+        flushStepTiming();
         if (eng.hmx_prefill) {
             for (eng.layers) |ls| {
                 c.tf_hmx_free_weight(ls.hmx_qkv);
@@ -10545,6 +10550,9 @@ pub const VkQwen4Engine = struct {
             } else if (gp_m1_head) {
                 c.tf_vk_l0_ts_reset(eng.vk, 9);
                 c.tf_vk_l0_ts(eng.vk, 0);
+                // Slot 1 is not used by M=1 head profiling, but Vulkan requires every query in [0..9)
+                // to be written before vkGetQueryPoolResults(..., WAIT_BIT) or the wait deadlocks.
+                c.tf_vk_l0_ts(eng.vk, 1);
             }
             eng.recordMoe(ls);
             if (gp_m1_head) c.tf_vk_l0_ts(eng.vk, 2);

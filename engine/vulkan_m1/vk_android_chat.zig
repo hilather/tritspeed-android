@@ -1184,4 +1184,5 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
     eng.printCacheAuditSummary();
+    engine_mod.VkQwen4Engine.flushStepTiming();
 }
