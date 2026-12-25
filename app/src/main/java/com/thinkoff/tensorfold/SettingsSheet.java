@@ -2,6 +2,8 @@ package com.thinkoff.tensorfold;
 
 import android.app.Activity;
 import android.app.Dialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.content.pm.ApplicationInfo;
@@ -9,8 +11,10 @@ import android.content.res.ColorStateList;
 import android.graphics.Typeface;
 import android.os.Handler;
 import android.os.Looper;
+import android.text.Editable;
 import android.text.InputFilter;
 import android.text.InputType;
+import android.text.TextWatcher;
 import android.view.Gravity;
 import android.view.View;
 import android.view.ViewGroup;
@@ -22,19 +26,25 @@ import android.widget.SeekBar;
 import android.widget.TextView;
 import android.widget.Toast;
 
+import java.io.ByteArrayOutputStream;
 import java.io.File;
+import java.io.InputStream;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.concurrent.ExecutorService;
 
 /**
- * Full-screen true-black Phosphor OLED Settings split into 4 crisp tabs:
- *   Engine | Voice | Privacy | Server
+ * Full-screen true-black Phosphor OLED Settings split into 5 crisp tabs:
+ *   Engine | Voice | Privacy | Server | Advanced
  * with a sticky smoked-glass bottom "Cancel / Save changes" bar so CANCEL never clips.
  * Preserves every main tritspeed setting (expert precision, prompt device, per-model cache MB,
  * Cool mode & pace, draft head, context window, DRY, Heretic, Top-6, offline voice picker & Test voice,
- * Web lookups + strict mode, Local Library FTS5, Remembered documents, Server mode, Connected apps).
+ * Web lookups + strict mode, Local Library FTS5, Remembered documents, Server mode, Connected apps)
+ * and renders the Advanced tab directly from {@link AdvancedOptions}.
  */
 final class SettingsSheet {
     interface Host {
@@ -58,6 +68,7 @@ final class SettingsSheet {
         void onOpenServerInfo();
         void onOpenHelp();
         void onOpenAbout();
+        void onShareEngineLog();
         void onSettingsSaved(SaveResult result);
     }
 
@@ -71,6 +82,8 @@ final class SettingsSheet {
         final int prevStateCapMb;
         final boolean chatChanged;
         final boolean engineEnvChanged;
+        final boolean advOpenChanged;
+        final boolean advAnswerChanged;
         final boolean serverToggledOn;
         final boolean packChanged;
         final boolean packEnabled;
@@ -78,6 +91,7 @@ final class SettingsSheet {
 
         SaveResult(boolean fastMode, boolean ternaryModel, int chosenExpBits, int chosenMaxCtx, int prevMaxCtx,
                    int newStateCapMb, int prevStateCapMb, boolean chatChanged, boolean engineEnvChanged,
+                   boolean advOpenChanged, boolean advAnswerChanged,
                    boolean serverToggledOn, boolean packChanged, boolean packEnabled, String modelDir) {
             this.fastMode = fastMode;
             this.ternaryModel = ternaryModel;
@@ -88,6 +102,8 @@ final class SettingsSheet {
             this.prevStateCapMb = prevStateCapMb;
             this.chatChanged = chatChanged;
             this.engineEnvChanged = engineEnvChanged;
+            this.advOpenChanged = advOpenChanged;
+            this.advAnswerChanged = advAnswerChanged;
             this.serverToggledOn = serverToggledOn;
             this.packChanged = packChanged;
             this.packEnabled = packEnabled;
@@ -133,10 +149,10 @@ final class SettingsSheet {
         diagPill.setOnClickListener(v -> host.onCopyDiagnostics());
         screen.addView(PhosphorTheme.buildScreenTopBar(activity, "Settings", this::dismiss, diagPill));
 
-        // 4-tab segmented bar
-        int clampedTab = Math.max(0, Math.min(3, initialTab));
+        // 5-tab segmented bar (Engine | Voice | Privacy | Server | Advanced)
+        int clampedTab = Math.max(0, Math.min(4, initialTab));
         PhosphorTheme.SegmentedControl tabBar = new PhosphorTheme.SegmentedControl(
-                activity, new String[]{"Engine", "Voice", "Privacy", "Server"}, clampedTab, true, false);
+                activity, new String[]{"Engine", "Voice", "Privacy", "Server", "Advanced"}, clampedTab, true, false);
         LinearLayout.LayoutParams tblp = new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT);
         tblp.setMargins(PhosphorTheme.dp(activity, 16), PhosphorTheme.dp(activity, 4),
@@ -153,8 +169,8 @@ final class SettingsSheet {
         screen.addView(scroller, new LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f));
 
-        final LinearLayout[] tabs = new LinearLayout[4];
-        for (int i = 0; i < 4; i++) {
+        final LinearLayout[] tabs = new LinearLayout[5];
+        for (int i = 0; i < 5; i++) {
             tabs[i] = new LinearLayout(activity);
             tabs[i].setOrientation(LinearLayout.VERTICAL);
             tabs[i].setPadding(PhosphorTheme.dp(activity, 16), PhosphorTheme.dp(activity, 14),
@@ -164,7 +180,7 @@ final class SettingsSheet {
                     ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT));
         }
         tabBar.setOnSelectListener(idx -> {
-            for (int i = 0; i < 4; i++) tabs[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
+            for (int i = 0; i < 5; i++) tabs[i].setVisibility(i == idx ? View.VISIBLE : View.GONE);
             scroller.scrollTo(0, 0);
         });
 
@@ -883,6 +899,185 @@ final class SettingsSheet {
         tServer.addView(customCard, spaced(0, 8));
 
         // =========================================================================
+        // TAB 4: ADVANCED (rendered directly from AdvancedOptions registry)
+        // =========================================================================
+        LinearLayout tAdv = tabs[4];
+        final File activeModelDirFile = EngineSetup.modelDir(activity);
+        final File appFilesDir = activity.getFilesDir();
+        final Map<String, String> prevAdvOverrides = AdvancedOptions.readOverrides(prefs);
+        final String prevExtraFlagsRaw = AdvancedOptions.readExtraFlags(prefs);
+        final Map<String, String> advDraftValues = new LinkedHashMap<>(prevAdvOverrides);
+        final List<Runnable> advResetRefreshers = new ArrayList<>();
+        final Map<String, EditText> advEditViews = new LinkedHashMap<>();
+        final Map<AdvancedOptions.Group, Runnable> advGroupExpanders = new LinkedHashMap<>();
+        final Map<String, String> helpByAnchor = loadAdvancedHelpEntries();
+
+        // Top one-line explainer (§2.1)
+        TextView advBanner = rowSub("Experimental switches. Each one says whether it only changes speed and memory, or changes answers.");
+        advBanner.setTextColor(PhosphorTheme.TEXT_SECONDARY);
+        tAdv.addView(advBanner, spaced(0, 12));
+
+        // §3.1 Already in Settings: read-only "current / default" summary with tab jump links
+        tAdv.addView(PhosphorTheme.sectionKicker(activity, "Already in Settings (Current / Default)"), spaced(0, 8));
+        LinearLayout existingCard = glassBox();
+        for (int ei = 0; ei < AdvancedOptions.EXISTING_SETTINGS.size(); ei++) {
+            final AdvancedOptions.ExistingSettingRef ref = AdvancedOptions.EXISTING_SETTINGS.get(ei);
+            if (ei > 0) existingCard.addView(innerDivider());
+            LinearLayout erow = new LinearLayout(activity);
+            erow.setOrientation(LinearLayout.VERTICAL);
+            erow.setPadding(0, PhosphorTheme.dp(activity, 4), 0, PhosphorTheme.dp(activity, 4));
+
+            LinearLayout eTop = new LinearLayout(activity);
+            eTop.setOrientation(LinearLayout.HORIZONTAL);
+            eTop.setGravity(Gravity.CENTER_VERTICAL);
+            TextView eTitle = rowTitle(ref.title);
+            eTop.addView(eTitle, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+            TextView eChip;
+            if (ref.labelText.startsWith("Changes")) eChip = PhosphorTheme.pillAmber(activity, ref.labelText);
+            else if (ref.labelText.startsWith("Exact")) eChip = PhosphorTheme.pillEmerald(activity, ref.labelText);
+            else eChip = PhosphorTheme.pillIndigo(activity, ref.labelText);
+            eChip.setTextSize(9.5f);
+            LinearLayout.LayoutParams eclp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            eclp.setMarginStart(PhosphorTheme.dp(activity, 8));
+            eTop.addView(eChip, eclp);
+            erow.addView(eTop);
+
+            String curSummary = existingSettingCurrentValue(ref.id, prefs, activeModel, ternaryModel, curMaxCtx);
+            erow.addView(rowSub("Current: " + curSummary + "  ·  Default: " + ref.defaultSummary));
+
+            TextView jumpLink = new TextView(activity);
+            jumpLink.setText(ref.targetTabLabel + " →");
+            jumpLink.setTextSize(11.5f);
+            jumpLink.setTypeface(null, Typeface.BOLD);
+            jumpLink.setTextColor(PhosphorTheme.INDIGO_LIGHT);
+            jumpLink.setPadding(0, PhosphorTheme.dp(activity, 3), 0, 0);
+            jumpLink.setOnClickListener(v -> tabBar.setSelected(ref.targetTab, true));
+            erow.addView(jumpLink);
+            existingCard.addView(erow);
+        }
+        tAdv.addView(existingCard, spaced(0, 14));
+
+        // Registry-driven groups (§2.2, §3.2–§3.8)
+        for (final AdvancedOptions.Group group : AdvancedOptions.Group.values()) {
+            List<AdvancedOptions.Option> groupRows = AdvancedOptions.rowsInGroup(group);
+            if (groupRows.isEmpty()) continue;
+
+            LinearLayout groupHeader = new LinearLayout(activity);
+            groupHeader.setOrientation(LinearLayout.HORIZONTAL);
+            groupHeader.setGravity(Gravity.CENTER_VERTICAL);
+            TextView kicker = PhosphorTheme.sectionKicker(activity,
+                    group.title + " (" + groupRows.size() + ")");
+            groupHeader.addView(kicker, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+            if (group == AdvancedOptions.Group.DIAGNOSTICS) {
+                TextView shareLogBtn = PhosphorTheme.pillIndigo(activity, "Share last engine log");
+                shareLogBtn.setOnClickListener(v -> host.onShareEngineLog());
+                groupHeader.addView(shareLogBtn);
+            }
+
+            final LinearLayout groupCard = glassBox();
+            if (group.collapsedByDefault) {
+                final boolean[] expanded = {false};
+                final TextView toggleHint = new TextView(activity);
+                toggleHint.setText("Show ▸");
+                toggleHint.setTextSize(11f);
+                toggleHint.setTypeface(null, Typeface.BOLD);
+                toggleHint.setTextColor(PhosphorTheme.INDIGO_LIGHT);
+                groupHeader.addView(toggleHint);
+                groupCard.setVisibility(View.GONE);
+                groupHeader.setOnClickListener(v -> {
+                    expanded[0] = !expanded[0];
+                    groupCard.setVisibility(expanded[0] ? View.VISIBLE : View.GONE);
+                    toggleHint.setText(expanded[0] ? "Hide ▾" : "Show ▸");
+                });
+                advGroupExpanders.put(group, () -> {
+                    if (!expanded[0]) {
+                        expanded[0] = true;
+                        groupCard.setVisibility(View.VISIBLE);
+                        toggleHint.setText("Hide ▾");
+                    }
+                });
+            }
+            tAdv.addView(groupHeader, spaced(0, 8));
+
+            for (int ri = 0; ri < groupRows.size(); ri++) {
+                final AdvancedOptions.Option opt = groupRows.get(ri);
+                if (ri > 0) groupCard.addView(innerDivider());
+                groupCard.addView(buildAdvancedOptionRow(opt, advDraftValues, activeModelDirFile,
+                        helpByAnchor, advResetRefreshers, advEditViews));
+            }
+            tAdv.addView(groupCard, spaced(0, 14));
+        }
+
+        // Extra engine flags card (§2.2)
+        LinearLayout extraHeader = new LinearLayout(activity);
+        extraHeader.setOrientation(LinearLayout.HORIZONTAL);
+        extraHeader.setGravity(Gravity.CENTER_VERTICAL);
+        extraHeader.addView(PhosphorTheme.sectionKicker(activity, "Extra engine flags"),
+                new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView uncheckedChip = PhosphorTheme.pillAmber(activity, "Unchecked");
+        uncheckedChip.setTextSize(9.5f);
+        extraHeader.addView(uncheckedChip);
+        tAdv.addView(extraHeader, spaced(0, 8));
+
+        LinearLayout extraCard = glassBox();
+        extraCard.addView(rowSub("One TF_VK_NAME=value per line (blank value unsets). Applied last; not range-checked."));
+        final EditText extraFlagsEdit = new EditText(activity);
+        extraFlagsEdit.setMinLines(3);
+        extraFlagsEdit.setMaxLines(6);
+        extraFlagsEdit.setGravity(Gravity.TOP | Gravity.START);
+        extraFlagsEdit.setTypeface(Typeface.MONOSPACE);
+        extraFlagsEdit.setTextColor(PhosphorTheme.TEXT_PRIMARY);
+        extraFlagsEdit.setHintTextColor(PhosphorTheme.TEXT_DIM);
+        extraFlagsEdit.setTextSize(12f);
+        extraFlagsEdit.setHint("TF_VK_LOGITS_SHA=1");
+        extraFlagsEdit.setText(prevExtraFlagsRaw);
+        extraFlagsEdit.setPadding(PhosphorTheme.dp(activity, 11), PhosphorTheme.dp(activity, 9),
+                PhosphorTheme.dp(activity, 11), PhosphorTheme.dp(activity, 9));
+        extraFlagsEdit.setBackground(PhosphorTheme.rounded(activity, PhosphorTheme.SURFACE_INPUT, 12,
+                PhosphorTheme.BORDER_HAIRLINE, 1));
+        extraCard.addView(extraFlagsEdit, spaced(8, 2));
+        tAdv.addView(extraCard, spaced(0, 14));
+
+        // Bottom Advanced actions: Copy advanced settings + Reset all to defaults (§2.2)
+        LinearLayout advActions = new LinearLayout(activity);
+        advActions.setOrientation(LinearLayout.VERTICAL);
+
+        TextView copyAdvBtn = PhosphorTheme.ghostButton(activity, "Copy advanced settings");
+        copyAdvBtn.setOnClickListener(v -> {
+            String lines = AdvancedOptions.formatNonDefaultLines(
+                    advDraftValues, extraFlagsEdit.getText().toString(), activeModelDirFile, appFilesDir);
+            if (lines.isEmpty()) {
+                Toast.makeText(activity, "All advanced settings are at defaults.", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            ClipboardManager cm = (ClipboardManager) activity.getSystemService(Context.CLIPBOARD_SERVICE);
+            if (cm != null) {
+                cm.setPrimaryClip(ClipData.newPlainText("tritspeed advanced settings", lines));
+                Toast.makeText(activity, "Copied non-default advanced settings.", Toast.LENGTH_SHORT).show();
+            }
+        });
+        advActions.addView(copyAdvBtn, spaced(0, 8));
+
+        TextView resetAdvBtn = PhosphorTheme.dangerButton(activity, "Reset all advanced settings to defaults");
+        resetAdvBtn.setOnClickListener(v -> PhosphorTheme.showMessageSheet(
+                activity,
+                "Reset advanced settings?",
+                "Clear every experimental override and extra flag back to defaults? Tap Save changes afterwards to apply.",
+                null, true,
+                PhosphorTheme.SheetAction.ghost("Cancel", null),
+                PhosphorTheme.SheetAction.danger("Reset all", () -> {
+                    advDraftValues.clear();
+                    extraFlagsEdit.setText("");
+                    extraFlagsEdit.setError(null);
+                    for (Runnable r : advResetRefreshers) r.run();
+                    Toast.makeText(activity, "Advanced settings reset — tap Save changes", Toast.LENGTH_SHORT).show();
+                })));
+        advActions.addView(resetAdvBtn, spaced(0, 8));
+        tAdv.addView(advActions, spaced(0, 8));
+
+        // =========================================================================
         // STICKY BOTTOM GLASS BAR: Cancel | Save changes (never clips!)
         // =========================================================================
         screen.addView(PhosphorTheme.divider(activity));
@@ -1012,6 +1207,34 @@ final class SettingsSheet {
                 return;
             }
 
+            // 5b. Validate Advanced options & Extra engine flags
+            for (AdvancedOptions.Option opt : AdvancedOptions.ROWS) {
+                String val = advDraftValues.get(opt.env);
+                String err = AdvancedOptions.validateValue(opt, val);
+                if (err != null) {
+                    tabBar.setSelected(4, true);
+                    Runnable expander = advGroupExpanders.get(opt.group);
+                    if (expander != null) expander.run();
+                    EditText et = advEditViews.get(opt.env);
+                    if (et != null) {
+                        et.setError(err);
+                        et.requestFocus();
+                    }
+                    Toast.makeText(activity, err, Toast.LENGTH_LONG).show();
+                    return;
+                }
+            }
+            String extraFlagsEntered = extraFlagsEdit.getText().toString().trim();
+            AdvancedOptions.ExtraFlagsParse extraParsed = AdvancedOptions.parseExtraFlags(extraFlagsEntered);
+            if (extraParsed.hasErrors()) {
+                tabBar.setSelected(4, true);
+                String errMsg = extraParsed.errors.get(0);
+                extraFlagsEdit.setError(errMsg);
+                extraFlagsEdit.requestFocus();
+                Toast.makeText(activity, errMsg, Toast.LENGTH_LONG).show();
+                return;
+            }
+
             // 6. Compute cache MB & 2-bit pack free-space check
             int cacheMb = cacheAutoSw.isChecked()
                     ? 0
@@ -1062,6 +1285,16 @@ final class SettingsSheet {
                     || toolsSw.isChecked() != prevTools
                     || webSw.isChecked() != prevWeb
                     || librarySw.isChecked() != prevLibrary;
+            AdvancedOptions.Plan prevAdvPlan = AdvancedOptions.buildPlan(
+                    prevAdvOverrides, prevExtraFlagsRaw, activeModelDirFile, appFilesDir, null);
+            AdvancedOptions.Plan nextAdvPlan = AdvancedOptions.buildPlan(
+                    advDraftValues, extraFlagsEntered, activeModelDirFile, appFilesDir, null);
+            boolean advOpenChanged = !prevAdvPlan.openLoadSigHash.equals(nextAdvPlan.openLoadSigHash);
+            boolean advAnswerChanged = !prevAdvPlan.answerChangeHash.equals(nextAdvPlan.answerChangeHash);
+            boolean advChanged = !prevAdvOverrides.equals(advDraftValues)
+                    || !prevExtraFlagsRaw.trim().equals(extraFlagsEntered)
+                    || advOpenChanged || advAnswerChanged;
+
             boolean engineEnvChanged = cacheMb != EngineSetup.cacheMbPref(activity)
                     || chosenMaxCtx != EngineSetup.maxCtx(activity)
                     || !chosenDrafter.equals(EngineSetup.drafter(activity))
@@ -1071,7 +1304,8 @@ final class SettingsSheet {
                     || hereticSw.isChecked() != EngineSetup.hereticOn(activity)
                     || drySw.isChecked() != EngineSetup.dryEnabled(activity)
                     || Math.abs(dryMult - EngineSetup.dryMultiplier(activity)) > 1e-4
-                    || dryAllowed != EngineSetup.dryAllowedLength(activity);
+                    || dryAllowed != EngineSetup.dryAllowedLength(activity)
+                    || advChanged;
 
             int newStateCapMb = StateStore.CAP_MB_CHOICES[stateCapIdx[0]];
             int ms = (int) Math.round(seconds * 1000.0);
@@ -1119,6 +1353,7 @@ final class SettingsSheet {
             if (activeModel != null) {
                 EngineSetup.setCacheMbForModel(activity, activeModel.id, cacheMb);
             }
+            AdvancedOptions.saveAll(prefs, advDraftValues, extraFlagsEntered);
             if (placementOrPrecisionChanged) {
                 EngineSetup.invalidateGpuCheck(activity);
             }
@@ -1141,6 +1376,7 @@ final class SettingsSheet {
             SaveResult res = new SaveResult(
                     fastMode, ternaryModel, chosenExpBits, chosenMaxCtx, curMaxCtx,
                     newStateCapMb, curStateCapMb, chatChanged, engineEnvChanged,
+                    advOpenChanged, advAnswerChanged,
                     serverToggledOn, pack != packWas, pack, modelDir);
             dismiss();
             host.onSettingsSaved(res);
@@ -1156,6 +1392,264 @@ final class SettingsSheet {
 
     void dismiss() {
         if (dialog != null && dialog.isShowing()) dialog.dismiss();
+    }
+
+    private Map<String, String> loadAdvancedHelpEntries() {
+        try (InputStream in = activity.getResources().openRawResource(R.raw.help)) {
+            ByteArrayOutputStream bos = new ByteArrayOutputStream();
+            byte[] buf = new byte[4096];
+            int n;
+            while ((n = in.read(buf)) >= 0) bos.write(buf, 0, n);
+            return AdvancedOptions.parseHelpEntries(new String(bos.toByteArray(), StandardCharsets.UTF_8));
+        } catch (Exception ignored) {
+            return java.util.Collections.emptyMap();
+        }
+    }
+
+    private String existingSettingCurrentValue(String id, SharedPreferences prefs,
+                                               ModelCatalog.ModelEntry activeModel,
+                                               boolean ternaryModel, int curMaxCtx) {
+        switch (id) {
+            case "expert_bits":
+                return ternaryModel ? "Ternary pack (2-bit hidden)" : (EngineSetup.expertBits(activity) + "-bit");
+            case "prompt_device": {
+                String d = EngineSetup.promptDevice(activity);
+                boolean bodyOn = EngineSetup.ternaryBodyPackFile(activity) != null;
+                if (bodyOn && EngineSetup.PROMPT_NPU.equals(d)) return "NPU (forced GPU by ternary body)";
+                return d.toUpperCase(Locale.US);
+            }
+            case "max_ctx":
+                return ContextWindow.formatCount(curMaxCtx);
+            case "default_effort":
+                return EngineSetup.defaultReasoningEffort(activity);
+            case "cool_mode":
+                return EngineSetup.coolMode(activity) ? "On" : "Off";
+            case "pace_mode": {
+                String pm = EngineSetup.paceMode(activity);
+                return Pace.MODE_FIXED.equals(pm) ? ("Fixed " + EngineSetup.paceFixedTps(activity) + " tok/s") : pm;
+            }
+            case "drafter":
+                return EngineSetup.draftingOn(activity) ? "On" : "Off";
+            case "cache_mb": {
+                int mb = EngineSetup.cacheMbForModel(activity, activeModel);
+                return mb == 0 ? "Auto" : (mb + " MB");
+            }
+            case "pin_experts":
+                return EngineSetup.pinEnabled(activity) ? ("On (" + EngineSetup.pinPct(activity) + "%)") : "Off";
+            case "heretic":
+                return EngineSetup.hereticOn(activity)
+                        ? (EngineSetup.hereticExpertsPackFile(activity) != null ? "On (pack present)" : "On (no pack)")
+                        : "Off";
+            case "top6":
+                return EngineSetup.top6(activity) ? "On (6 of 8)" : "Off (8 of 8)";
+            case "dry":
+                return EngineSetup.dryEnabled(activity)
+                        ? String.format(Locale.US, "On (%.2f / %d)",
+                                EngineSetup.dryMultiplier(activity), EngineSetup.dryAllowedLength(activity))
+                        : "Off";
+            case "web_strict":
+                return WebTools.strictAfterLookup(activity) ? "On" : "Off";
+            default:
+                return "—";
+        }
+    }
+
+    private LinearLayout buildAdvancedOptionRow(final AdvancedOptions.Option opt,
+                                                final Map<String, String> draftValues,
+                                                final File modelDir,
+                                                final Map<String, String> helpByAnchor,
+                                                final List<Runnable> resetRefreshers,
+                                                final Map<String, EditText> editViews) {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, PhosphorTheme.dp(activity, 5), 0, PhosphorTheme.dp(activity, 6));
+
+        // Top line: modified dot + title + label chip + help "?" pill
+        LinearLayout top = new LinearLayout(activity);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+
+        final View modDot = new View(activity);
+        int dotColor = opt.label == AdvancedOptions.Label.CHANGES_ANSWERS
+                ? PhosphorTheme.AMBER
+                : (opt.label == AdvancedOptions.Label.DIAGNOSTIC ? PhosphorTheme.INDIGO_LIGHT : PhosphorTheme.EMERALD);
+        modDot.setBackground(PhosphorTheme.circle(dotColor, 0, 0));
+        LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(
+                PhosphorTheme.dp(activity, 7), PhosphorTheme.dp(activity, 7));
+        dlp.setMarginEnd(PhosphorTheme.dp(activity, 6));
+        modDot.setVisibility(opt.isModified(draftValues.get(opt.env)) ? View.VISIBLE : View.GONE);
+        top.addView(modDot, dlp);
+
+        TextView titleTv = rowTitle(opt.title);
+        top.addView(titleTv, new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+
+        TextView chip;
+        if (opt.label == AdvancedOptions.Label.EXACT) {
+            chip = PhosphorTheme.pillEmerald(activity, opt.label.chipText);
+        } else if (opt.label == AdvancedOptions.Label.CHANGES_ANSWERS) {
+            chip = PhosphorTheme.pillAmber(activity, opt.label.chipText);
+        } else {
+            chip = PhosphorTheme.pillIndigo(activity, opt.label.chipText);
+        }
+        chip.setTextSize(9.5f);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.setMarginStart(PhosphorTheme.dp(activity, 6));
+        top.addView(chip, clp);
+
+        final String helpText = helpByAnchor.get(opt.helpAnchor);
+        if (helpText != null && !helpText.isEmpty()) {
+            TextView qBtn = PhosphorTheme.circleIconBtn(activity, "?", 22);
+            qBtn.setTextSize(11f);
+            LinearLayout.LayoutParams qlp = new LinearLayout.LayoutParams(
+                    PhosphorTheme.dp(activity, 22), PhosphorTheme.dp(activity, 22));
+            qlp.setMarginStart(PhosphorTheme.dp(activity, 6));
+            qBtn.setOnClickListener(v -> PhosphorTheme.showMessageSheet(
+                    activity, opt.title,
+                    helpText.replace("**", "") + "\n\nEnv: " + opt.env + " (" + opt.readAt.name() + ")",
+                    null, true, PhosphorTheme.SheetAction.primary("OK", null)));
+            top.addView(qBtn, qlp);
+        }
+        box.addView(top);
+
+        // Explainer
+        box.addView(rowSub(opt.explainer));
+
+        // Default + status line
+        TextView metaTv = rowSub("Default: " + opt.defaultDisplay + "  ·  " + opt.status);
+        metaTv.setTextSize(11f);
+        metaTv.setTextColor(PhosphorTheme.TEXT_SECONDARY);
+        box.addView(metaTv, spaced(2, 2));
+
+        // Env var name in small monospace text
+        TextView envTv = new TextView(activity);
+        envTv.setText(opt.env + "  ·  read at " + opt.readAt.name().toLowerCase(Locale.US));
+        envTv.setTextSize(10.5f);
+        envTv.setTypeface(Typeface.MONOSPACE);
+        envTv.setTextColor(PhosphorTheme.TEXT_DIM);
+        box.addView(envTv, spaced(0, 6));
+
+        // Control based on Kind
+        final String initial = draftValues.containsKey(opt.env) ? draftValues.get(opt.env) : opt.defaultValue;
+        if (opt.kind == AdvancedOptions.Kind.BOOL || opt.kind == AdvancedOptions.Kind.TRACE_FILE) {
+            final String[] vals = {AdvancedOptions.ENGINE_DEFAULT, "1", "0"};
+            final String[] labels = {"Default", "On (1)", "Off (0)"};
+            final int[] sel = {0};
+            for (int i = 0; i < vals.length; i++) if (vals[i].equals(initial)) sel[0] = i;
+            final TextView valTv = rowSub(labels[sel[0]]);
+            LinearLayout pill = PhosphorTheme.pickerValuePill(activity, valTv);
+            pill.setOnClickListener(v -> PhosphorTheme.showOptionSheet(activity, opt.title, labels, null, sel[0], which -> {
+                sel[0] = which;
+                valTv.setText(labels[which]);
+                if (which == 0) draftValues.remove(opt.env);
+                else draftValues.put(opt.env, vals[which]);
+                modDot.setVisibility(opt.isModified(draftValues.get(opt.env)) ? View.VISIBLE : View.GONE);
+            }));
+            LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+            box.addView(pill, plp);
+            resetRefreshers.add(() -> {
+                sel[0] = 0;
+                valTv.setText(labels[0]);
+                modDot.setVisibility(View.GONE);
+            });
+        } else if (opt.kind == AdvancedOptions.Kind.ENUM) {
+            final String[] vals = new String[opt.enumValues.size() + 1];
+            final String[] labels = new String[opt.enumValues.size() + 1];
+            vals[0] = AdvancedOptions.ENGINE_DEFAULT;
+            labels[0] = "Default";
+            for (int i = 0; i < opt.enumValues.size(); i++) {
+                vals[i + 1] = opt.enumValues.get(i);
+                labels[i + 1] = opt.enumValues.get(i);
+            }
+            final int[] sel = {0};
+            for (int i = 0; i < vals.length; i++) if (vals[i].equals(initial)) sel[0] = i;
+            final TextView valTv = rowSub(labels[sel[0]]);
+            LinearLayout pill = PhosphorTheme.pickerValuePill(activity, valTv);
+            pill.setOnClickListener(v -> PhosphorTheme.showOptionSheet(activity, opt.title, labels, null, sel[0], which -> {
+                sel[0] = which;
+                valTv.setText(labels[which]);
+                if (which == 0) draftValues.remove(opt.env);
+                else draftValues.put(opt.env, vals[which]);
+                modDot.setVisibility(opt.isModified(draftValues.get(opt.env)) ? View.VISIBLE : View.GONE);
+            }));
+            box.addView(pill, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            resetRefreshers.add(() -> {
+                sel[0] = 0;
+                valTv.setText(labels[0]);
+                modDot.setVisibility(View.GONE);
+            });
+        } else if (opt.kind == AdvancedOptions.Kind.PATH_FROM_MODEL_FOLDER) {
+            List<String> files = AdvancedOptions.listModelFolderFiles(modelDir, opt.fileHint);
+            final List<String> valsList = new ArrayList<>();
+            final List<String> labelsList = new ArrayList<>();
+            valsList.add(AdvancedOptions.ENGINE_DEFAULT);
+            labelsList.add("Default");
+            valsList.add(AdvancedOptions.OFF_SENTINEL);
+            labelsList.add("Off (unset)");
+            for (String fn : files) {
+                valsList.add(fn);
+                labelsList.add(fn);
+            }
+            if (initial != null && !initial.isEmpty() && !valsList.contains(initial)) {
+                valsList.add(initial);
+                labelsList.add(initial);
+            }
+            final String[] vals = valsList.toArray(new String[0]);
+            final String[] labels = labelsList.toArray(new String[0]);
+            final int[] sel = {0};
+            for (int i = 0; i < vals.length; i++) if (vals[i].equals(initial)) sel[0] = i;
+            final TextView valTv = rowSub(labels[sel[0]]);
+            LinearLayout pill = PhosphorTheme.pickerValuePill(activity, valTv);
+            pill.setOnClickListener(v -> PhosphorTheme.showOptionSheet(activity, opt.title, labels, null, sel[0], which -> {
+                sel[0] = which;
+                valTv.setText(labels[which]);
+                if (which == 0) draftValues.remove(opt.env);
+                else draftValues.put(opt.env, vals[which]);
+                modDot.setVisibility(opt.isModified(draftValues.get(opt.env)) ? View.VISIBLE : View.GONE);
+            }));
+            box.addView(pill, new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
+            resetRefreshers.add(() -> {
+                sel[0] = 0;
+                valTv.setText(labels[0]);
+                modDot.setVisibility(View.GONE);
+            });
+        } else {
+            int inputType = InputType.TYPE_CLASS_TEXT;
+            String hint = "Default (" + opt.defaultDisplay + ")";
+            if (opt.kind == AdvancedOptions.Kind.INT) {
+                inputType = InputType.TYPE_CLASS_NUMBER;
+                hint = "Default (" + (int) opt.minNum + "–" + (int) opt.maxNum + ")";
+            } else if (opt.kind == AdvancedOptions.Kind.FLOAT) {
+                inputType = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL;
+                hint = String.format(Locale.US, "Default (%.2f–%.2f)", opt.minNum, opt.maxNum);
+            } else if (!opt.fileHint.isEmpty()) {
+                hint = "Default (" + opt.fileHint + ")";
+            }
+            final EditText et = glassInput(hint, initial == null ? "" : initial, inputType);
+            et.setTypeface(Typeface.MONOSPACE);
+            et.setTextSize(12f);
+            et.addTextChangedListener(new TextWatcher() {
+                @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+                @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+                @Override public void afterTextChanged(Editable s) {
+                    String t = s == null ? "" : s.toString().trim();
+                    if (t.isEmpty()) draftValues.remove(opt.env);
+                    else draftValues.put(opt.env, t);
+                    modDot.setVisibility(opt.isModified(draftValues.get(opt.env)) ? View.VISIBLE : View.GONE);
+                }
+            });
+            editViews.put(opt.env, et);
+            box.addView(et, spaced(0, 2));
+            resetRefreshers.add(() -> {
+                et.setText("");
+                et.setError(null);
+                modDot.setVisibility(View.GONE);
+            });
+        }
+        return box;
     }
 
     private LinearLayout glassBox() {

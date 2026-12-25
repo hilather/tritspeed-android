@@ -550,16 +550,18 @@ final class PhosphorTheme {
             setBackground(rounded(c, fullPill ? 0x10FFFFFF : SURFACE_INPUT, fullPill ? 99f : 11f, BORDER_HAIRLINE, 1));
 
             tabs = new TextView[labels.length];
+            float tabTextSp = equalWidth ? (labels.length >= 5 ? 10.5f : 11.5f) : 11f;
+            int tabPadH = equalWidth ? (labels.length >= 5 ? 2 : 4) : 10;
             for (int i = 0; i < labels.length; i++) {
                 final int idx = i;
                 TextView tv = new TextView(c);
                 tv.setText(labels[i]);
-                tv.setTextSize(equalWidth ? 11.5f : 11f);
+                tv.setTextSize(tabTextSp);
                 tv.setTypeface(null, Typeface.BOLD);
                 tv.setGravity(Gravity.CENTER);
                 tv.setSingleLine(true);
-                tv.setPadding(dp(c, equalWidth ? 4 : 10), dp(c, equalWidth ? 6 : 5),
-                        dp(c, equalWidth ? 4 : 10), dp(c, equalWidth ? 6 : 5));
+                tv.setPadding(dp(c, tabPadH), dp(c, equalWidth ? 6 : 5),
+                        dp(c, tabPadH), dp(c, equalWidth ? 6 : 5));
                 tv.setOnClickListener(v -> setSelected(idx, true));
                 LayoutParams lp = equalWidth
                         ? new LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)

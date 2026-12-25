@@ -205,7 +205,74 @@ public final class ChatActivity extends Activity {
                         Pace.currentThermalLabel(this), Pace.isThermalAvailable(this)) + "\n"
                 + "GPU self-check: " + verdict
                 + (getPreferences(0).getBoolean(GPU_CHECK_OVERRIDE, false) ? " (Try anyway on)" : "") + "\n"
-                + "Self-check answer (expected to contain Helsinki): " + answer + "\n";
+                + "Self-check answer (expected to contain Helsinki): " + answer + "\n"
+                + formatAdvancedDiagnosticsBlock();
+    }
+
+    private String formatAdvancedDiagnosticsBlock() {
+        String advLines = AdvancedOptions.formatNonDefaultLines(
+                getPreferences(0), EngineSetup.modelDir(this), getFilesDir());
+        if (advLines.isEmpty()) return "";
+        return "Advanced settings:\n" + advLines + "\n";
+    }
+
+    private void shareLastEngineLog() {
+        worker.execute(() -> {
+            StringBuilder sb = new StringBuilder();
+            sb.append(AppInfo.APP_NAME).append(" engine log\n");
+            String advLines = AdvancedOptions.formatNonDefaultLines(
+                    getPreferences(0), EngineSetup.modelDir(this), getFilesDir());
+            if (!advLines.isEmpty()) {
+                sb.append("--- Advanced overrides ---\n").append(advLines).append("\n");
+            }
+            sb.append("--- Engine output ---\n");
+            boolean gotFile = false;
+            File logFile = new File(getFilesDir(), "last_engine.log");
+            if (logFile.isFile() && logFile.length() > 0L) {
+                try {
+                    byte[] raw = java.nio.file.Files.readAllBytes(logFile.toPath());
+                    int maxChars = 128 * 1024;
+                    int start = Math.max(0, raw.length - maxChars);
+                    sb.append(new String(raw, start, raw.length - start, StandardCharsets.UTF_8));
+                    gotFile = true;
+                } catch (Exception ignored) {}
+            }
+            if (!gotFile) {
+                try {
+                    Process p = new ProcessBuilder("logcat", "-d", "-v", "time",
+                            "--pid=" + android.os.Process.myPid()).redirectErrorStream(true).start();
+                    try (java.io.BufferedReader br = new java.io.BufferedReader(
+                            new java.io.InputStreamReader(p.getInputStream(), StandardCharsets.UTF_8))) {
+                        String line;
+                        int lines = 0;
+                        while ((line = br.readLine()) != null && lines < 800) {
+                            if (line.contains("tritspeed") || line.contains("VK_") || line.contains("ADV_ENV")) {
+                                sb.append(line).append('\n');
+                                lines++;
+                            }
+                        }
+                    }
+                    p.waitFor();
+                } catch (Exception ignored) {}
+            }
+            final String text = sb.toString();
+            onUi(() -> {
+                if (destroyed) return;
+                Intent send = new Intent(Intent.ACTION_SEND);
+                send.setType("text/plain");
+                send.putExtra(Intent.EXTRA_SUBJECT, AppInfo.APP_NAME + " engine log");
+                send.putExtra(Intent.EXTRA_TEXT, text);
+                try {
+                    startActivity(Intent.createChooser(send, "Share last engine log"));
+                } catch (Exception e) {
+                    ClipboardManager cm = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                    if (cm != null) {
+                        cm.setPrimaryClip(ClipData.newPlainText(AppInfo.APP_NAME + " engine log", text));
+                        Toast.makeText(ChatActivity.this, "Engine log copied to clipboard.", Toast.LENGTH_LONG).show();
+                    }
+                }
+            });
+        });
     }
 
     /** Settings > Server address and key: what another device on the same Wi-Fi needs. */
@@ -1525,7 +1592,7 @@ public final class ChatActivity extends Activity {
             EngineBridge.unloadEngine();
             ModelCatalog.setActiveModelId(ChatActivity.this, target.id);
             File targetDir = ModelCatalog.modelDir(extDir, target);
-            String packHash = ModelCatalog.computePackHash(targetDir, target);
+            String packHash = statePackHashFor(targetDir, target);
             final boolean hasSavedForTarget = openChatId != null
                     && StateStore.hasState(filesDir, openChatId, target.id, packHash);
             modelLoadedOnce = false;
@@ -4093,6 +4160,12 @@ public final class ChatActivity extends Activity {
         showRememberedBanner("Re-reading this chat from the start", TEXT_MUTED, 0xD118141E);
     }
 
+    private String statePackHashFor(File dir, ModelCatalog.ModelEntry entry) {
+        String base = ModelCatalog.computePackHash(dir, entry);
+        String advAnsHash = AdvancedOptions.answerChangeHash(getPreferences(0), dir, getFilesDir());
+        return AdvancedOptions.foldAnswerHashIntoPackHash(base, advAnsHash);
+    }
+
     private String stateModelPackFingerprint() {
         ModelCatalog.ModelEntry active = activeModelEntry();
         File activeDir = EngineSetup.modelDir(this);
@@ -4109,6 +4182,11 @@ public final class ChatActivity extends Activity {
                 && (active == null || active.hereticEdit))
                 ? EngineSetup.hereticExpertsPackFile(this) : null;
         String hereticPath = hereticPack != null ? hereticPack.getAbsolutePath() : "";
+        File bodyPack = EngineSetup.resolveTernaryBodyPack(active, activeDir);
+        String bodyPath = bodyPack != null ? bodyPack.getAbsolutePath() : "";
+        File loraPack = EngineSetup.resolveLoraAdapter(active, activeDir);
+        String loraPath = loraPack != null ? loraPack.getAbsolutePath() : "";
+        String advAnsHash = AdvancedOptions.answerChangeHash(getPreferences(0), activeDir, getFilesDir());
         boolean q2Pack = effectiveTwoBit && EngineSetup.packOn(this);
         int pinPct = (EngineSetup.pinEnabled(this) && EngineSetup.pinPct(this) > 0)
                 ? EngineSetup.pinPct(this) : 0;
@@ -4116,7 +4194,8 @@ public final class ChatActivity extends Activity {
         String heatPath = mDir != null ? new File(mDir, "expert_heat.bin").getAbsolutePath() : "";
         return modelKey + "/" + folder + "/q" + expBits + "/k" + (top6 ? 6 : 8) + "/mtp=" + (draft ? 1 : 0)
                 + "/q2=" + (q2Pack ? 1 : 0) + "/pin=" + pinPct
-                + "/ts=" + tsPath + "/heretic=" + hereticPath + "/heat=" + heatPath;
+                + "/ts=" + tsPath + "/heretic=" + hereticPath + "/body=" + bodyPath
+                + "/lora=" + loraPath + "/adv=" + advAnsHash + "/heat=" + heatPath;
     }
 
     private String stateEngineBuildFingerprint() {
@@ -4149,7 +4228,7 @@ public final class ChatActivity extends Activity {
         final EngineCaps caps = currentCaps();
         final ModelCatalog.ModelEntry active = activeModelEntry();
         final String activeId = active != null ? active.id : "";
-        final String activePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), active);
+        final String activePackHash = statePackHashFor(EngineSetup.modelDir(this), active);
         if (!caps.stateSave || id == null || !StateStore.hasState(getFilesDir(), id, activeId, activePackHash)) {
             lastSavedStatePromptTokens = 0;
             updateRememberedBanner(false);
@@ -4237,7 +4316,7 @@ public final class ChatActivity extends Activity {
         final File filesDir = getFilesDir();
         final ModelCatalog.ModelEntry active = activeModelEntry();
         final String activeId = active != null ? active.id : "";
-        final String activePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), active);
+        final String activePackHash = statePackHashFor(EngineSetup.modelDir(this), active);
         final int capMb = StateStore.normalizeCapMb(getPreferences(0).getInt(StateStore.PREF_CAP_MB, StateStore.DEFAULT_CAP_MB));
         boolean hasExisting = StateStore.hasState(filesDir, id, activeId, activePackHash);
         if (!StateStore.shouldSaveAfterReply(promptTokens, lastSavedStatePromptTokens, hasExisting,
@@ -4258,7 +4337,7 @@ public final class ChatActivity extends Activity {
         final File filesDir = getFilesDir();
         final ModelCatalog.ModelEntry active = activeModelEntry();
         final String activeId = active != null ? active.id : "";
-        final String activePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), active);
+        final String activePackHash = statePackHashFor(EngineSetup.modelDir(this), active);
         final int capMb = StateStore.normalizeCapMb(getPreferences(0).getInt(StateStore.PREF_CAP_MB, StateStore.DEFAULT_CAP_MB));
         boolean hasExisting = StateStore.hasState(filesDir, id, activeId, activePackHash);
         if (!StateStore.shouldSaveOnLeave(promptTokens, lastSavedStatePromptTokens, hasExisting,
@@ -4276,7 +4355,7 @@ public final class ChatActivity extends Activity {
         final int saveGen = stateClearGen.get();
         final ModelCatalog.ModelEntry active = activeModelEntry();
         final String activeId = active != null ? active.id : "";
-        final String activePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), active);
+        final String activePackHash = statePackHashFor(EngineSetup.modelDir(this), active);
         final String modelPack = stateModelPackFingerprint();
         final String engineBuild = stateEngineBuildFingerprint();
         final int win = activeWindow();
@@ -5942,7 +6021,7 @@ public final class ChatActivity extends Activity {
                     final boolean canStateSave = currentCaps().stateSave;
                     final ModelCatalog.ModelEntry activeForState = activeModelEntry();
                     final String stateModelId = activeForState != null ? activeForState.id : "";
-                    final String statePackHash = ModelCatalog.computePackHash(EngineSetup.modelDir(this), activeForState);
+                    final String statePackHash = statePackHashFor(EngineSetup.modelDir(this), activeForState);
                     final String stateModelPack = stateModelPackFingerprint();
                     final String stateEngineBuild = stateEngineBuildFingerprint();
                     EngineBridge.generate(modelPath, formatted, stateChatId, () -> {
@@ -6521,6 +6600,7 @@ public final class ChatActivity extends Activity {
             @Override public void onOpenServerInfo() { showServerInfo(); }
             @Override public void onOpenHelp() { showHelpDialog(); }
             @Override public void onOpenAbout() { showAboutDialog(); }
+            @Override public void onShareEngineLog() { shareLastEngineLog(); }
 
             @Override
             public void onSettingsSaved(SettingsSheet.SaveResult res) {
@@ -6548,6 +6628,9 @@ public final class ChatActivity extends Activity {
                 if (res.chatChanged) {
                     applyEngineEnv(res.fastMode);
                     clearChat();
+                }
+                if (res.advOpenChanged) {
+                    worker.execute(EngineBridge::unloadEngine);
                 }
                 setStatus("Settings saved · window " + ContextWindow.formatCount(activeWindow())
                         + " tokens · " + (res.ternaryModel ? "ternary" : res.chosenExpBits + "-bit") + " experts", DOT_READY, false);
