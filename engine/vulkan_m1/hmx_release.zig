@@ -103,6 +103,10 @@ pub const RepackLifecycle = struct {
         self.repack_failed_prompt = false;
     }
 
+    pub fn onPromptStart(self: *RepackLifecycle) void {
+        self.repack_failed_prompt = false;
+    }
+
     pub const ReleaseResult = struct {
         released_now: bool,
         w3_activated: bool,
@@ -343,5 +347,49 @@ test "shared arena skips CPU repack when decode does not dirty b_w3 and repacks 
     ctx.w3_dirty = true;
     try std.testing.expectEqual(RepackLifecycle.EnsureOutcome.repacked_ok, lc.ensurePackedForChunk(.shared_arena, &ctx));
     try std.testing.expectEqual(@as(usize, 1), ctx.repack_calls);
+    try std.testing.expect(!lc.released);
+}
+
+test "cancelled mid-prefill turn clears repack failure latch on next prompt start" {
+    const MockCtx = struct {
+        w3_active: bool = false,
+        fail_repack: bool = true,
+        fn freeHmxWeights(_: *@This()) void {}
+        fn unbindHmxArena(_: *@This()) void {}
+        fn restoreCleanArena(_: *@This()) bool {
+            return false;
+        }
+        fn isW3Active(self: *const @This()) bool {
+            return self.w3_active;
+        }
+        fn isW3Dirty(_: *const @This()) bool {
+            return false;
+        }
+        fn activateW3(self: *@This()) bool {
+            self.w3_active = true;
+            return true;
+        }
+        fn deactivateW3(self: *@This()) void {
+            self.w3_active = false;
+        }
+        fn repackAllWeights(self: *@This()) bool {
+            return !self.fail_repack;
+        }
+    };
+
+    var lc: RepackLifecycle = .{};
+    var ctx: MockCtx = .{};
+    _ = lc.releaseAfterPrefill(.release_repack, &ctx);
+
+    // Turn 2 fails on chunk 0, then user stops mid-prefill before releaseAfterPrefill() runs.
+    lc.onPromptStart();
+    try std.testing.expectEqual(RepackLifecycle.EnsureOutcome.repack_failed_now, lc.ensurePackedForChunk(.release_repack, &ctx));
+    try std.testing.expect(lc.repack_failed_prompt);
+
+    // Turn 3 starts without releaseAfterPrefill() or reset() having run; onPromptStart() clears the latch.
+    ctx.fail_repack = false;
+    lc.onPromptStart();
+    try std.testing.expect(!lc.repack_failed_prompt);
+    try std.testing.expectEqual(RepackLifecycle.EnsureOutcome.repacked_ok, lc.ensurePackedForChunk(.release_repack, &ctx));
     try std.testing.expect(!lc.released);
 }

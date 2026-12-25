@@ -627,6 +627,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
 
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
+    eng.hmx_lifecycle.onPromptStart();
     const loads_pre = eng.ec.loads;
     var chunked_tokens: usize = 0;
     const chunk_max: usize = eng.prefillChunkTokens();

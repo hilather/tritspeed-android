@@ -2072,6 +2072,8 @@ const ExpertCache = struct {
                 ec.stage_w[sl * ec.maxStride() + part_off ..][0..part_len]
             else
                 wbuf.ptr[@as(usize, loc.words) * 4 + part_off ..][0..part_len];
+            // Mark shared-arena b_w3 dirty BEFORE any chunk writes into it (covers all ci and partial-write I/O errors).
+            if (!m.is_stage and ec.isReservedW3Slot(sl)) ec.w3_dirty.store(1, .release);
 
             // True O_DIRECT flash read: try direct-to-VRAM once; on Android/Adreno KGSL VM_PFNMAP memory
             // O_DIRECT into VkDeviceMemory returns EFAULT, so immediately switch to aligned O_DIRECT into
@@ -2099,7 +2101,6 @@ const ExpertCache = struct {
                 return;
             }
             if (ci == 0 and !m.is_stage) {
-                if (ec.isReservedW3Slot(sl)) ec.w3_dirty.store(1, .release);
                 ec.b_ts_sinfo.asU32()[sl] = perf_runtime.encodeTsSinfo(loc, e.two);
                 if (ec.ts_has_sidecars) {
                     const sci = ec.b_ts_sc_info.asU32();
@@ -2425,7 +2426,10 @@ const ExpertCache = struct {
                     w3_prefill_slots = p2_prefill - p2_w1_end;
                 }
                 const want_extra_slots: u32 = @intCast((extra_decode_mb * 1024 * 1024) / per_slot);
-                const w3_extra_cap: u32 = max_per_ssbo -| w3_prefill_slots;
+                var w3_extra_cap: u32 = max_per_ssbo -| w3_prefill_slots;
+                if (aux_two or all_one_plane) {
+                    w3_extra_cap = @min(w3_extra_cap, n_one -| p2_prefill);
+                }
                 w3_reserved_slots = @min(want_extra_slots, w3_extra_cap);
                 slots_p2 = p2_prefill + w3_reserved_slots;
             } else {
@@ -2443,7 +2447,7 @@ const ExpertCache = struct {
             b_w0 = try VkBuf.alloc(vk, @as(usize, p2_w0_end) * w_stride);
             b_w1 = try VkBuf.alloc(vk, @as(usize, w1_slots) * w_stride);
             b_w2 = if (slots_p1 > 0) try VkBuf.alloc(vk, @as(usize, slots_p1) * w_stride_p1) else try VkBuf.alloc(vk, 4096);
-            b_w3_dummy = try VkBuf.alloc(vk, 4096);
+            b_w3_dummy = if (want_reserved_w3 or w3_prefill_slots == 0) try VkBuf.alloc(vk, 4096) else undefined;
 
             if (want_reserved_w3 and want_shared_arena and w3_reserved_slots > 0 and hmx_total_ion_bytes > 0) {
                 const w3_pre_b: usize = @as(usize, w3_prefill_slots) * w_stride;
@@ -2456,7 +2460,7 @@ const ExpertCache = struct {
                         if (VkBuf.importDmabuf(vk, afd, arena_need, abase.?)) |imp_buf| {
                             b_w3 = imp_buf;
                             w3_arena_mode = true;
-                            w3_arena_base = @ptrCast(abase.?);
+                            w3_arena_base = @as([*]u8, @ptrCast(abase.?));
                             w3_arena_bytes = arena_need;
                             w3_arena_hmx_off = w3_pre_b;
                             std.debug.print("VK_HMX_ARENA: active shared ION/DMA-BUF b_w3={d:.2} MiB (prefill_w3={d} slots, reserved_decode={d} slots, hmx_off={d} B)\n", .{
@@ -2487,6 +2491,7 @@ const ExpertCache = struct {
                         try VkBuf.allocDedicated(vk, @as(usize, w3_prefill_slots) * w_stride)
                     else
                         try VkBuf.alloc(vk, @as(usize, w3_prefill_slots) * w_stride);
+                    if (!want_reserved_w3) b_w3_dummy = b_w3;
                 } else {
                     b_w3 = b_w3_dummy;
                 }
@@ -2660,7 +2665,10 @@ const ExpertCache = struct {
                 ec.slot_key[s] = -1;
             }
             if (ec.pinned.len > s) ec.pinned[s] = false;
-            if (ec.perm_pinned.len > s) ec.perm_pinned[s] = false;
+            if (ec.perm_pinned.len > s and ec.perm_pinned[s]) {
+                ec.perm_pinned[s] = false;
+                ec.perm_pinned_count -|= 1;
+            }
             sinfo[s] = 0;
         }
         ec.last_protected_m2 = @splat(-1);
@@ -2704,6 +2712,7 @@ const ExpertCache = struct {
                     }
                     ec.b_w3 = restored;
                 } else |_| {
+                    ec.w3_reserved_slots += ec.w3_prefill_slots;
                     ec.w3_prefill_slots = 0;
                     ec.b_w3 = ec.b_w3_dummy;
                 }
@@ -2720,7 +2729,10 @@ const ExpertCache = struct {
                         if (rb.set_id >= 0) _ = c.tf_vk_l0_update_set_buf(vk, rb.set_id, rb.binding, ec.b_w3_dummy.id);
                     }
                     c.tf_vk_l0_free_buf(vk, new_w3.id);
-                    if (ec.w3_prefill_slots > 0) ec.w3_prefill_slots = 0;
+                    if (ec.w3_prefill_slots > 0) {
+                        ec.w3_reserved_slots += ec.w3_prefill_slots;
+                        ec.w3_prefill_slots = 0;
+                    }
                     ec.b_w3 = ec.b_w3_dummy;
                     std.debug.print("VK_HMX_RELEASE: b_w3 descriptor update failed; continuing decode with {d} active slots\n", .{ec.activeSlots()});
                     return false;
@@ -2763,6 +2775,7 @@ const ExpertCache = struct {
                 }
                 ec.b_w3 = small_w3;
             } else |_| {
+                ec.w3_reserved_slots += ec.w3_prefill_slots;
                 ec.w3_prefill_slots = 0;
             }
         }
@@ -2949,8 +2962,8 @@ const ExpertCache = struct {
                         3 => ec.b_w3,
                     };
                     const copy_len: usize = if (ec.ts_on) ((ec.ts_ents[key].recBytes() + 4095) & ~@as(usize, 4095)) else loc_st.stride;
-                    @memcpy(wbuf.ptr[@as(usize, loc_st.words) * 4 ..][0..copy_len], ec.stage_w[si * ec.maxStride() ..][0..copy_len]);
                     if (ec.isReservedW3Slot(psu)) ec.w3_dirty.store(1, .release);
+                    @memcpy(wbuf.ptr[@as(usize, loc_st.words) * 4 ..][0..copy_len], ec.stage_w[si * ec.maxStride() ..][0..copy_len]);
                     if (ec.ts_on) {
                         const ent_st = ec.ts_ents[key];
                         ec.b_ts_sinfo.asU32()[psu] = perf_runtime.encodeTsSinfo(loc_st, ent_st.two);
@@ -3657,11 +3670,11 @@ const ExpertCache = struct {
 
     fn auditValidateSlot(ec: *ExpertCache, layer: usize, slot: u32, info: u32, tag: []const u8) void {
         ec.audit_checks += 1;
-        if (slot >= ec.slots) {
+        if (slot >= ec.slots or !ec.isSlotActive(slot)) {
             ec.audit_pool_mismatches += 1;
             if (ec.audit_logged < 64) {
                 ec.audit_logged += 1;
-                std.debug.print("VK_CACHE_AUDIT OOB_SLOT tag={s} layer={d} slot={d}/{d}\n", .{ tag, layer, slot, ec.slots });
+                std.debug.print("VK_CACHE_AUDIT OOB_SLOT tag={s} layer={d} slot={d}/{d} active={d}\n", .{ tag, layer, slot, ec.slots, ec.activeSlots() });
             }
             return;
         }
@@ -6401,6 +6414,7 @@ pub const VkQwen4Engine = struct {
                     layers[L].hmx_v = null;
                 }
                 if (ec.w3_arena_mode) {
+                    c.tf_hmx_arena_sync_cpu(0);
                     c.tf_hmx_arena_unbind_scratch();
                     c.tf_hmx_arena_clear_weights();
                     ec.w3_active = true;
@@ -6654,8 +6668,8 @@ pub const VkQwen4Engine = struct {
         var ck_pinned: []bool = &.{};
         const ck_env = envPrefillChunk();
         const ck_tok: u32 = if (ck_env > 0) ck_env else if ((ts_info != null or body_on or envPrefillGpuBatch()) and std.c.getenv("TF_VK_PREFILL_CHUNK") == null) 512 else 0;
-        if (ck_tok > 0 and ec.slots < 256 + 64) {
-            std.debug.print("VK_PREFILL_CHUNK off: expert cache has {d} slots, needs >= 320\n", .{ec.slots});
+        if (ck_tok > 0 and ec.activeSlots() < 256 + 64) {
+            std.debug.print("VK_PREFILL_CHUNK off: expert cache has {d} active slots, needs >= 320\n", .{ec.activeSlots()});
         } else if (ck_tok > 0) {
             const ut: u32 = if (want_mtp) 2 else 1;
             const units: u32 = @max(@as(u32, 1), ck_tok / ut);
@@ -7300,7 +7314,29 @@ pub const VkQwen4Engine = struct {
         if (std.c.getenv("TF_VK_SPEC_MARGIN")) |ep| spec_margin = std.fmt.parseFloat(f32, std.mem.span(ep)) catch 0.10;
 
         const hmx_active_final: bool = want_hmx_prefill and (ck != null) and ck.?.hmx_on;
-        if (ec.w3_arena_mode and !hmx_active_final) {
+        if (want_hmx_prefill and !hmx_active_final) {
+            for (0..mc.layers) |L| {
+                c.tf_hmx_free_weight(layers[L].hmx_qkv);
+                c.tf_hmx_free_weight(layers[L].hmx_z);
+                c.tf_hmx_free_weight(layers[L].hmx_wout);
+                c.tf_hmx_free_weight(layers[L].hmx_q);
+                c.tf_hmx_free_weight(layers[L].hmx_k);
+                c.tf_hmx_free_weight(layers[L].hmx_v);
+                layers[L].hmx_qkv = null;
+                layers[L].hmx_z = null;
+                layers[L].hmx_wout = null;
+                layers[L].hmx_q = null;
+                layers[L].hmx_k = null;
+                layers[L].hmx_v = null;
+            }
+            if (ec.w3_arena_mode) {
+                c.tf_hmx_arena_unbind_scratch();
+                c.tf_hmx_arena_clear_weights();
+                ec.w3_active = true;
+            } else {
+                c.tf_hmx_shutdown();
+            }
+        } else if (ec.w3_arena_mode and !hmx_active_final) {
             c.tf_hmx_arena_unbind_scratch();
             c.tf_hmx_arena_clear_weights();
             ec.w3_active = true;
@@ -7424,10 +7460,12 @@ pub const VkQwen4Engine = struct {
             .hmx_prefill = hmx_active_final,
             .want_hmx_prefill = req_hmx_prefill,
             .want_hmx_reclaim_mode = want_hmx_reclaim,
-            .hmx_reclaim_mode = if (hmx_active_final and want_hmx_reclaim != .off)
-                (if (ec.w3_arena_mode) .shared_arena else .release_repack)
+            .hmx_reclaim_mode = if (!hmx_active_final or want_hmx_reclaim == .off)
+                .off
+            else if (ec.w3_arena_mode)
+                .shared_arena
             else
-                .off,
+                .release_repack,
             .hmx_repack_threads = hmx_pack_thr,
             .hmx_arena_a_off = hmx_arena_a_off,
             .hmx_arena_c_off = hmx_arena_c_off,
@@ -12273,14 +12311,14 @@ pub const VkQwen4Engine = struct {
         for (0..eng.mc.layers) |L| {
             const l = &eng.layers[L];
             if (l.is_linear) {
-                l.hmx_qkv = @ptrCast(base + l.hmx_off_qkv);
-                l.hmx_z = @ptrCast(base + l.hmx_off_z);
-                l.hmx_wout = @ptrCast(base + l.hmx_off_wout);
+                l.hmx_qkv = @as(*anyopaque, @ptrCast(base + l.hmx_off_qkv));
+                l.hmx_z = @as(*anyopaque, @ptrCast(base + l.hmx_off_z));
+                l.hmx_wout = @as(*anyopaque, @ptrCast(base + l.hmx_off_wout));
             } else {
-                l.hmx_q = @ptrCast(base + l.hmx_off_q);
-                l.hmx_k = @ptrCast(base + l.hmx_off_k);
-                l.hmx_v = @ptrCast(base + l.hmx_off_v);
-                l.hmx_wout = @ptrCast(base + l.hmx_off_wout);
+                l.hmx_q = @as(*anyopaque, @ptrCast(base + l.hmx_off_q));
+                l.hmx_k = @as(*anyopaque, @ptrCast(base + l.hmx_off_k));
+                l.hmx_v = @as(*anyopaque, @ptrCast(base + l.hmx_off_v));
+                l.hmx_wout = @as(*anyopaque, @ptrCast(base + l.hmx_off_wout));
             }
         }
         if (eng.hmx_arena_a_bytes > 0 and eng.hmx_arena_c_bytes > 0) {
