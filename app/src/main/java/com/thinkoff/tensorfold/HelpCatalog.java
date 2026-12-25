@@ -35,7 +35,8 @@ final class HelpCatalog {
             "custom_model_url",
             "model_files",
             "connect_server",
-            "about"
+            "about",
+            "advanced"
     };
 
     static final class Card {

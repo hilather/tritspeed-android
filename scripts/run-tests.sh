@@ -184,6 +184,7 @@ SRC="app/src/main/java/com/thinkoff/tensorfold"
     "$SRC/ChatListFormat.java" \
     "$SRC/ChatStore.java" \
     "$SRC/ConnectHttp.java" \
+    "$SRC/AdvancedOptions.java" \
     "$SRC/EngineSetup.java" \
     "$SRC/ModelCatalog.java" \
     "$SRC/ModelCheck.java" \
@@ -220,6 +221,7 @@ SRC="app/src/main/java/com/thinkoff/tensorfold"
     tests/ShareHelperTest.java \
     tests/LibraryTest.java \
     tests/HelpCatalogTest.java \
+    tests/AdvancedOptionsCoverageTest.java \
     tests/PdfExtractionTest.java
 
 echo "=== App unit tests ==="
@@ -227,6 +229,7 @@ for cls in SpeechTextTest RichTextTest MarkdownRenderTest AgentToolsParseTest Ch
     "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" "com.thinkoff.tensorfold.$cls"
 done
 "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.HelpCatalogTest app/src/main/res/raw/help.md
+"$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.AdvancedOptionsCoverageTest engine/vulkan_m1 app/src/main/res/raw/help.md
 "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.PdfExtractionTest tests/sample.pdf
 "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.NotesMemoryTest tests/notes-golden.json
 sh scripts/test-voice-text.sh

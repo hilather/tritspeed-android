@@ -174,3 +174,223 @@ Once the model has read a long file or conversation, it saves its reading state 
 **Where:** Automatic for long chats; see storage used or clear saved readings in **Tools** or **Settings → Privacy**.
 **Example:** Read a 4,000-token PDF today, close the app, and ask a follow-up tomorrow in under 5 seconds.
 **Cost:** Uses roughly 250 MB for a 5,000-token document (~500 MB at 16K), capped in Settings (2 GB default, evicted oldest-first).
+
+<!-- id: advanced_settings; sections: advanced -->
+## Advanced settings
+Experimental engine switches grouped into Prompt reading, Answering speed, Memory, Model and quality, Heat and pacing, Diagnostics, and Developer tuning. Every row states whether it keeps identical output bits (Exact), changes answers, or only writes diagnostic logs.
+**Where:** **Settings → Advanced** (fifth tab after Server), with Copy advanced settings, Reset all to defaults, Extra engine flags, and Share last engine log.
+**Example:** Enable Logits SHA-256 hash in Diagnostics to confirm two runs match bit for bit, or test Batched reading for the ternary body without restarting the app.
+**Cost:** Exact switches change only speed or memory; answer-changing switches can alter reply quality and prevent reusing older saved readings.
+
+<!-- adv: adv_prefill_chunk -->
+- **Chunked prompt reading**: Reads prompt tokens in chunks per layer pass so each routed expert is read once per chunk. Exact. Default: 512 with a pack (app-forced). Measured: Shipping.
+
+<!-- adv: adv_prefill_moe_mb -->
+- **Grouped expert reading**: Groups routed expert work by expert ID across each prefill chunk. Exact. Default: On (1) with a pack. Measured: Shipping.
+
+<!-- adv: adv_prefill_mb -->
+- **Batched reading, all stages**: Turns on multi-token batched prefill across reading stages (forcing this turns off the GPU body batch default). Exact. Default: On (1) with a pack. Measured: Shipping (turns off GPU body batch default).
+
+<!-- adv: adv_gpu_prefill_batch -->
+- **Batched reading for the ternary body**: Enables chunk-wide GPU prefill batching across hyper-connections, dense body, attention, and DeltaNet. Exact (0-bit host test). Default: Engine default (off while all-stages batching is forced). Measured: Phone A/B owed.
+
+<!-- adv: adv_prefill_qsa_mb -->
+- **Batched attention stage (QSA)**: Independently toggles batched attention prep and KV-reuse reading. Exact. Default: Follows batched reading. Measured: Shipping stage switch.
+
+<!-- adv: adv_prefill_hc_mb -->
+- **Batched hyper-connections stage (HC)**: Independently toggles batched hyper-connection and router prefill kernels. Exact. Default: Follows batched reading. Measured: Shipping stage switch.
+
+<!-- adv: adv_prefill_gdn_mb -->
+- **Batched DeltaNet stage (GDN)**: Independently toggles batched DeltaNet conv1d and recurrence reading. Exact. Default: Follows batched reading. Measured: Shipping stage switch.
+
+<!-- adv: adv_gdn_chunk -->
+- **Chunked DeltaNet in reading**: Sets the block size (0, 16, or 32) for chunkwise parallel WY DeltaNet recurrence during reading. Exact. Default: 16 with a pack. Measured: Phone hashes identical (Dec 22).
+
+<!-- adv: adv_batch_fallback -->
+- **Per-stage batch fallbacks**: Comma-separated list of prefill stages to fall back to 2-token mode for surgical bisection on device. Exact. Default: None. Measured: Bisect tool.
+
+<!-- adv: adv_coop_body -->
+- **Cooperative body kernels**: Uses decode-once cooperative-matrix INT8 matrix multiply for dense body projections on long chunks. Changes answers (INT8 activation quantization). Default: Off. Measured: Needs KL and trivia checks.
+
+<!-- adv: adv_coop_body_min_tok -->
+- **Cooperative body min tokens**: Minimum chunk token count (64–1024) required before engaging cooperative INT8 body kernels. Changes answers. Default: 256. Measured: Not measured on the phone yet.
+
+<!-- adv: adv_coop_body_split -->
+- **Cooperative body split 2048x4096**: Splits 512-token chunks into two 256-token cooperative passes on wide output projections. Changes answers. Default: On (1). Measured: Not measured on the phone yet.
+
+<!-- adv: adv_qsa_coop_attn -->
+- **Cooperative attention in reading**: Uses FP16 cooperative-matrix FlashAttention for long prompt reading. Changes answers (FP16). Default: Off (on when cooperative body is on). Measured: Fixes slowdown on long reads (~7.5k tokens); needs KL and trivia checks.
+
+<!-- adv: adv_qsa_chunk_attn -->
+- **Chunked attention in reading**: Uses the 4-head by 4-token shared-memory attention kernel for 16x KV reuse. Exact (0-bit host test). Default: Engine default (on with GPU batch). Measured: 0 bit diffs vs standard batched attention on host test.
+
+<!-- adv: adv_qsa_chunk_min_ctx -->
+- **Chunked attention min context**: Context length threshold where attention switches to the chunked shared-memory kernel. Exact. Default: 2049 (0 when forced on). Measured: Exact (0-bit host test).
+
+<!-- adv: adv_prefill_moe_idot -->
+- **INT8 expert reading**: Uses batched INT8 dot-product kernels for ternary expert prompt reading. Changes answers. Default: Off. Measured: Parked.
+
+<!-- adv: adv_int8_grain -->
+- **INT8 activation grain**: Sets activation quantization granularity (per token, per 128, or per 32) when INT8 expert reading is active. Changes answers. Default: per 128. Measured: Parked.
+
+<!-- adv: adv_gdn_recur_mode -->
+- **DeltaNet recurrence kernel**: Selects the DeltaNet recurrence kernel variant (auto, mb, m2_dyn, or m2_copy). Exact. Default: auto. Measured: Exact (host and self-test verified).
+
+<!-- adv: adv_hmx_prefill -->
+- **NPU prompt reading**: Runs prompt reading on the Hexagon NPU instead of GPU (disabled when the ternary dense body is active). Changes answers (own NPU numerical rounding). Default: Off (Auto; follows Engine tab). Measured: 74–76 tok/s path stays opt-in.
+
+<!-- adv: adv_pf_auto -->
+- **Skip prefetch router when idle**: Skips speculative prefetch routing while flash storage is idle (0 = off, 1 = default 2-step, 2–16 = step window). Exact. Default: 1 with a pack. Measured: Shipping.
+
+<!-- adv: adv_pf_max -->
+- **Prefetch depth**: Maximum experts prefetched ahead per layer during reply generation (0–8). Exact. Default: 2. Measured: Not measured on the phone yet.
+
+<!-- adv: adv_pf_guard -->
+- **Prefetch anti-thrash guard**: Prevents speculative prefetching from evicting recently used experts. Exact. Default: On (1). Measured: Not measured on the phone yet.
+
+<!-- adv: adv_async_pf -->
+- **Async background prefetch**: Runs speculative expert reads asynchronously off the decode critical path. Exact. Default: On (1). Measured: Not measured on the phone yet.
+
+<!-- adv: adv_pf_shared_only -->
+- **Prefetch shared weights only**: Restricts speculative prefetching to shared-only patterns. Exact. Default: Off (0). Measured: Not measured on the phone yet.
+
+<!-- adv: adv_chain_layers -->
+- **Chained layers per submit**: Maximum consecutive MoE layers chained into one GPU command buffer submit (0–6). Exact. Default: 4. Measured: Census owed (Heretic and adapter layers break chains).
+
+<!-- adv: adv_hit_overlap -->
+- **Overlap hits with misses**: Runs GPU compute for cache-hit experts while flash threads load missed experts. Exact. Default: On (1). Measured: Not measured on the phone yet.
+
+<!-- adv: adv_spec_m -->
+- **Drafts per step**: Number of draft tokens verified per speculative decode step (2, 3, or 4). Exact. Default: 2. Measured: Not measured on the phone yet.
+
+<!-- adv: adv_ngram_draft -->
+- **N-gram draft helper**: Fills extra speculative draft slots from recent prompt and reply n-gram matches. Exact. Default: Off (0). Measured: Not measured on the phone yet.
+
+<!-- adv: adv_spec_gate2 -->
+- **Draft step-2 confidence gate**: Minimum draft confidence required before speculating a second draft token (0.0–1.0). Exact. Default: 0.0. Measured: Not measured on the phone yet.
+
+<!-- adv: adv_spec_gate3 -->
+- **Draft step-3 confidence gate**: Minimum draft confidence required before speculating a third draft token (0.0–1.0). Exact. Default: 0.0. Measured: Not measured on the phone yet.
+
+<!-- adv: adv_cache_safe_clamp -->
+- **Safe cache clamp**: Clamps the expert cache against live free memory to prevent low-memory kills. Exact. Default: On (1, app). Measured: Shipping.
+
+<!-- adv: adv_cache_reserve_mb -->
+- **Cache reserve (MB)**: Extra memory in megabytes reserved outside the expert cache for KV window and vision buffers. Exact. Default: From window and vision needs. Measured: Not measured on the phone yet.
+
+<!-- adv: adv_evict -->
+- **Eviction policy**: Chooses least-frequently-used (lfu) or least-recently-used (lru) replacement when the expert cache is full. Exact. Default: lfu. Measured: Not measured on the phone yet.
+
+<!-- adv: adv_io_mode -->
+- **Flash read mode**: Chooses O_DIRECT (avoids page-cache thrash) or buffered pread for expert reads from flash storage. Exact. Default: odirect. Measured: Not measured on the phone yet.
+
+<!-- adv: adv_io_threads -->
+- **Flash read threads**: Number of worker threads reading missed experts from flash storage (1–16). Exact. Default: 8. Measured: Not measured on the phone yet.
+
+<!-- adv: adv_io_chunks -->
+- **Flash read chunks**: Parallel read chunks per expert transfer (1–8). Exact. Default: 2. Measured: Not measured on the phone yet.
+
+<!-- adv: adv_q4 -->
+- **4-bit dense body**: Uses 4-bit quantized dense body weights (off falls back to 8-bit dense weights). Changes answers. Default: On (1). Measured: P953 ternary body stays (Dec 24).
+
+<!-- adv: adv_q4_lm -->
+- **4-bit output head**: Uses 4-bit quantized output head weights (off uses 8-bit output head weights). Changes answers. Default: On (1, follows 4-bit body). Measured: P953 ternary body stays (Dec 24).
+
+<!-- adv: adv_ternary_body -->
+- **Ternary body**: Loads the optional P953 ternary dense body pack from the model folder. Changes answers. Default: On when present in the model catalog. Measured: Champion setup.
+
+<!-- adv: adv_lora -->
+- **Attention adapter**: Loads the runtime attention LoRA adapter file from the model folder so sinkguard runs with its adapter. Changes answers. Default: On when the adapter file is present. Measured: Champion setup.
+
+<!-- adv: adv_lora_bf16 -->
+- **Attention adapter BF16 weights**: Stores runtime attention adapter weights in BF16 instead of FP32. Changes answers. Default: Off (FP32). Measured: Not measured on the phone yet.
+
+<!-- adv: adv_router_override -->
+- **Router replacement**: Loads an optional retrained router file from the model folder. Changes answers. Default: On when the router override file is present. Measured: Trained routers cost about 10–14 trivia answers on twinplane.
+
+<!-- adv: adv_heretic_experts_only -->
+- **Heretic experts-only**: Zeros the attention half of the refusal-removal edit so dense weights are not edited twice. Changes answers. Default: On (1) with a pack. Measured: Shipping.
+
+<!-- adv: adv_heretic_scale -->
+- **Heretic strength**: Multiplier controlling the strength of the refusal-removal edit (0.0–2.0). Changes answers. Default: 1.0. Measured: Not measured on the phone yet.
+
+<!-- adv: adv_topk -->
+- **Active experts per token**: Overrides how many routed experts run per token (1–16). Changes answers. Default: Via Top-6 setting (8 default). Measured: Via Top-6 setting.
+
+<!-- adv: adv_topk_norm_k -->
+- **Expert weight normaliser**: Denominator top-K count for router softmax normalization (0 renormalizes to active K). Changes answers. Default: Via Top-6 setting (0 or 8). Measured: Via Top-6 setting.
+
+<!-- adv: adv_dry_last_n -->
+- **DRY repeat window**: Lookback window in tokens for repeat control when DRY is enabled (64–8192). Changes answers. Default: 1024. Measured: Best Dell row used 4096 with allowed length 2 (capture only).
+
+<!-- adv: adv_dry_base -->
+- **DRY exponential base**: Exponential growth base for repeat control penalties when DRY is enabled (1.0–4.0). Changes answers. Default: 1.75. Measured: Best Dell row used 1.75 (capture only).
+
+<!-- adv: adv_pace_tps -->
+- **Fixed decode pace override**: Directly sets the engine decode speed cap in tokens/sec (0 = uncapped). Exact. Default: Off (follows Thermal speed limit). Measured: Pacing sweep owed.
+
+<!-- adv: adv_cache_audit -->
+- **Cache audit log**: Prints expert cache hit, miss, overlap, and eviction summary lines after each turn. Diagnostic. Default: Off. Measured: Diagnostic only.
+
+<!-- adv: adv_gpu_prof -->
+- **GPU kernel profiler**: Collects per-kernel Vulkan timestamp profiles during reading and writing. Diagnostic. Default: Off. Measured: Diagnostic only.
+
+<!-- adv: adv_step_timing -->
+- **Per-step timing log**: Prints per-token step timing breakdowns to the engine log. Diagnostic. Default: Off. Measured: Diagnostic only.
+
+<!-- adv: adv_profile -->
+- **Full engine profiler**: Prints detailed stage timings for prefill, embedding loads, and decode. Diagnostic. Default: Off. Measured: Diagnostic only.
+
+<!-- adv: adv_logits_sha -->
+- **Logits SHA-256 hash**: Prints SHA-256 hashes of prompt-end and reply logits to verify bit-exact runs. Diagnostic. Default: Off. Measured: Diagnostic only.
+
+<!-- adv: adv_print_ids -->
+- **Print token IDs**: Prints encoded prompt and generated token IDs to the engine log. Diagnostic. Default: Off. Measured: Diagnostic only.
+
+<!-- adv: adv_ts_check -->
+- **Ternary expert check**: Verifies N ternary expert and adapter GPU outputs against CPU reference at engine open. Diagnostic. Default: Off (0). Measured: Diagnostic only.
+
+<!-- adv: adv_ts_body_check -->
+- **Ternary body check**: Verifies N ternary body GPU projections against CPU reference at engine open. Diagnostic. Default: Off (0). Measured: Diagnostic only.
+
+<!-- adv: adv_batch_selftest -->
+- **Batch kernel self-test**: Runs batched-versus-2-token GPU kernel self-tests at engine open. Diagnostic. Default: Off. Measured: Diagnostic only.
+
+<!-- adv: adv_gdn_selftest -->
+- **DeltaNet kernel self-test**: Runs DeltaNet recurrence GPU kernel self-tests at engine open. Diagnostic. Default: Off. Measured: Diagnostic only.
+
+<!-- adv: adv_chain_probe -->
+- **Chain layer probe**: Logs why each layer continued or broke command-buffer chaining. Diagnostic. Default: Off. Measured: Diagnostic only.
+
+<!-- adv: adv_route_trace -->
+- **Router trace dump**: Writes per-layer router logits to a trace file in the app files folder. Diagnostic. Default: Off. Measured: Diagnostic only.
+
+<!-- adv: adv_disable_prefix_reuse -->
+- **Disable KV prefix reuse**: Forces full prompt re-reading on every turn instead of reusing the live KV prefix. Diagnostic. Default: Off. Measured: Diagnostic only.
+
+<!-- adv: adv_a23_pipe -->
+- **Pipeline A2/A3 stripes**: Overlaps NPU A2 and GPU A3 in 128-token stripes during NPU prompt reading. Exact. Default: On (1). Measured: Exact (bit-identical).
+
+<!-- adv: adv_a45_pipe -->
+- **Pipeline A4/A5 stripes**: Overlaps NPU A4 and GPU A5 in 128-token stripes during NPU prompt reading. Exact. Default: On (1). Measured: Exact (bit-identical).
+
+<!-- adv: adv_overlap_batches -->
+- **Prefill overlap batches**: Number of sub-batches overlapped during chunked MoE prompt reading (2–16). Exact. Default: 4. Measured: Exact.
+
+<!-- adv: adv_ck_submit_units -->
+- **Chunk submit units**: Token-pair units per GPU submit during chunked prefill MoE execution (1–512). Exact. Default: 64. Measured: Exact.
+
+<!-- adv: adv_ple_odirect -->
+- **PLE O_DIRECT reads**: Uses O_DIRECT when reading per-layer embedding rows during chunked prompt reading. Exact. Default: On (1). Measured: Exact.
+
+<!-- adv: adv_ple_threads -->
+- **PLE reader threads**: Parallel threads loading per-layer embedding rows during chunked prompt reading (1–32). Exact. Default: 16. Measured: Exact.
+
+<!-- adv: adv_spin_us -->
+- **Fence busy-spin**: Microseconds to busy-spin before blocking on Vulkan fences (0 uses kernel wait). Exact. Default: 0 (kernel wait). Measured: 0 measured 3.3 ms/step faster on Adreno 840.
+
+<!-- adv: adv_pipe_threads -->
+- **Pipeline compile threads**: Parallel threads compiling Vulkan compute pipelines at cold start (1–8). Exact. Default: Auto. Measured: Exact.
+
+<!-- adv: adv_auto_flush -->
+- **Auto-flush dispatch limit**: Submits and waits after this many GPU dispatches to avoid Adreno watchdog timeouts (0 = off). Exact. Default: 1024. Measured: Exact.
