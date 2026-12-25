@@ -140,6 +140,7 @@ fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
         .heat_file = getenvSlice("TF_VK_HEAT_FILE"),
         .lora_path = getenvSlice("TF_VK_LORA"),
         .lora_bf16 = getenvSlice("TF_VK_LORA_BF16"),
+        .app_load_sig = getenvSlice("TF_VK_APP_LOAD_SIG"),
     });
 }
 var live_stats: perf.LiveStats = .{};
@@ -209,6 +210,12 @@ fn stateSig(model: []const u8, max_ctx: u32, exp_bits: u32, tk: u32, norm_k: u32
     h.update(model);
     const vals = [_]u64{ max_ctx, exp_bits, tk, norm_k, load_sig, @intFromBool(mtp_allowed), engine_mod.VkQwen4Engine.STATE_VERSION };
     h.update(std.mem.asBytes(&vals));
+    if (getenvSlice("TF_VK_APP_STATE_SIG")) |asig| {
+        if (asig.len > 0) {
+            h.update(&[_]u8{0xfb});
+            h.update(asig);
+        }
+    }
     return h.final();
 }
 

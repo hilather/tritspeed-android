@@ -1,9 +1,14 @@
 #include <jni.h>
 #include <dlfcn.h>
+#include <pthread.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <unistd.h>
+#include <fcntl.h>
+#include <sys/stat.h>
 
 typedef struct {
     uint32_t generated;
@@ -189,4 +194,93 @@ JNIEXPORT jlong JNICALL Java_com_thinkoff_tensorfold_EngineBridge_stateLoadStatu
     tf_vk_state_load_status_fn fn = resolve_state_load_status_fn();
     if (!fn) return (jlong)INT64_MIN;
     return (jlong)fn();
+}
+
+/* Captures native stderr (Zig std.debug.print + C fprintf(stderr,...)) into both last_engine.log
+ * and Android logcat (tag "tritspeed-engine") so Advanced Diagnostics can be shared without adb. */
+typedef int (*android_log_write_fn)(int prio, const char *tag, const char *text);
+static pthread_mutex_t g_log_mu = PTHREAD_MUTEX_INITIALIZER;
+static int g_log_started = 0;
+static char g_log_path[512];
+static int g_log_read_fd = -1;
+
+static void *engine_log_thread(void *arg) {
+    (void)arg;
+    android_log_write_fn log_write = NULL;
+    void *liblog = dlopen("liblog.so", RTLD_LAZY);
+    if (liblog) {
+        log_write = (android_log_write_fn)dlsym(liblog, "__android_log_write");
+    }
+    int out_fd = open(g_log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    size_t written = 0;
+    const size_t max_bytes = 512 * 1024;
+    char buf[1024];
+    char line[1024];
+    size_t line_len = 0;
+    for (;;) {
+        ssize_t n = read(g_log_read_fd, buf, sizeof(buf));
+        if (n <= 0) break;
+        if (out_fd >= 0) {
+            if (written + (size_t)n > max_bytes) {
+                if (ftruncate(out_fd, 0) == 0) {
+                    lseek(out_fd, 0, SEEK_SET);
+                    written = 0;
+                }
+            }
+            ssize_t w = write(out_fd, buf, (size_t)n);
+            if (w > 0) written += (size_t)w;
+        }
+        for (ssize_t i = 0; i < n; i++) {
+            char ch = buf[i];
+            if (ch == '\n' || line_len + 1 >= sizeof(line)) {
+                line[line_len] = '\0';
+                if (line_len > 0 && log_write) {
+                    log_write(4 /* ANDROID_LOG_INFO */, "tritspeed-engine", line);
+                }
+                line_len = 0;
+            } else if (ch != '\r') {
+                line[line_len++] = ch;
+            }
+        }
+    }
+    if (out_fd >= 0) close(out_fd);
+    return NULL;
+}
+
+JNIEXPORT void JNICALL Java_com_thinkoff_tensorfold_EngineBridge_initEngineLogNative(JNIEnv *e, jclass c, jstring path) {
+    (void)c;
+    if (!path) return;
+    const char *p = (*e)->GetStringUTFChars(e, path, 0);
+    if (!p) return;
+    pthread_mutex_lock(&g_log_mu);
+    if (!g_log_started && p[0] != '\0' && strlen(p) < sizeof(g_log_path)) {
+        int pfd[2];
+        if (pipe(pfd) == 0) {
+            int saved_err = dup(STDERR_FILENO);
+            strncpy(g_log_path, p, sizeof(g_log_path) - 1);
+            g_log_path[sizeof(g_log_path) - 1] = '\0';
+            g_log_read_fd = pfd[0];
+            dup2(pfd[1], STDERR_FILENO);
+            close(pfd[1]);
+            setvbuf(stderr, NULL, _IOLBF, 0);
+            pthread_t th;
+            pthread_attr_t attr;
+            pthread_attr_init(&attr);
+            pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+            if (pthread_create(&th, &attr, engine_log_thread, NULL) == 0) {
+                g_log_started = 1;
+                if (saved_err >= 0) close(saved_err);
+            } else {
+                if (saved_err >= 0) {
+                    dup2(saved_err, STDERR_FILENO);
+                    close(saved_err);
+                }
+                close(pfd[0]);
+                g_log_read_fd = -1;
+            }
+            pthread_attr_destroy(&attr);
+        }
+    }
+    pthread_mutex_unlock(&g_log_mu);
+    (*e)->ReleaseStringUTFChars(e, path, p);
 }

@@ -1051,6 +1051,7 @@ pub const LoadSigInput = struct {
     heat_file: ?[]const u8 = null,
     lora_path: ?[]const u8 = null,
     lora_bf16: ?[]const u8 = null,
+    app_load_sig: ?[]const u8 = null,
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -1111,6 +1112,12 @@ pub fn computeLoadSig(in: LoadSigInput) u64 {
         h.update(&[_]u8{0xfe});
         h.update(lp);
         if (truthyEnv(in.lora_bf16)) h.update(&[_]u8{0xfd});
+        h.update(&[_]u8{0xff});
+    }
+
+    if (nonEmpty(in.app_load_sig)) |asig| {
+        h.update(&[_]u8{0xfc});
+        h.update(asig);
         h.update(&[_]u8{0xff});
     }
 
@@ -1182,6 +1189,12 @@ test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
     const l_b = computeLoadSig(.{ .lora_path = "/m/lora_b.safetensors" });
     try std.testing.expectEqual(l_a, l_a0);
     try std.testing.expect(l_a != base and l_b != base and l_a != l_b and l_a1 != l_a);
+
+    // Empty app_load_sig equals unset; non-empty app_load_sig triggers reload cleanly
+    try std.testing.expectEqual(base, computeLoadSig(.{ .app_load_sig = "" }));
+    const a1 = computeLoadSig(.{ .app_load_sig = "deadbeef01234567" });
+    const a2 = computeLoadSig(.{ .app_load_sig = "cafebabe89abcdef" });
+    try std.testing.expect(a1 != base and a2 != base and a1 != a2);
 }
 
 test "resolveTopK normalizes defaults and redundant norm_k" {

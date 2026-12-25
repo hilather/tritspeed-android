@@ -94,6 +94,7 @@ final class ModelCatalog {
         final PackKind packKind;
         final String packFile;
         final String bodyFile;
+        final String loraFile;
         final boolean hereticEdit;
         final int recommendedCacheMb;
         final long minFreeBytes;
@@ -110,13 +111,24 @@ final class ModelCatalog {
                    long minFreeBytes, long totalBytes, String repo, String revision, String requiresCap,
                    String licenseName, List<ModelDownloader.ManifestFile> files,
                    List<ModelDownloader.ManifestCopy> copies) {
-            this(id, name, shortName, description, folder, packKind, packFile, "", hereticEdit,
+            this(id, name, shortName, description, folder, packKind, packFile, "", "", hereticEdit,
                     recommendedCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
                     licenseName, files, copies);
         }
 
         ModelEntry(String id, String name, String shortName, String description, String folder,
                    PackKind packKind, String packFile, String bodyFile, boolean hereticEdit,
+                   int recommendedCacheMb, long minFreeBytes, long totalBytes, String repo,
+                   String revision, String requiresCap, String licenseName,
+                   List<ModelDownloader.ManifestFile> files,
+                   List<ModelDownloader.ManifestCopy> copies) {
+            this(id, name, shortName, description, folder, packKind, packFile, bodyFile, "", hereticEdit,
+                    recommendedCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
+                    licenseName, files, copies);
+        }
+
+        ModelEntry(String id, String name, String shortName, String description, String folder,
+                   PackKind packKind, String packFile, String bodyFile, String loraFile, boolean hereticEdit,
                    int recommendedCacheMb, long minFreeBytes, long totalBytes, String repo,
                    String revision, String requiresCap, String licenseName,
                    List<ModelDownloader.ManifestFile> files,
@@ -129,6 +141,7 @@ final class ModelCatalog {
             this.packKind = packKind;
             this.packFile = packFile;
             this.bodyFile = bodyFile == null ? "" : bodyFile.trim();
+            this.loraFile = loraFile == null ? "" : loraFile.trim();
             // Enforce one-plane invariants regardless of manifest claims: always gated and Heretic off.
             this.hereticEdit = packKind != PackKind.ONEPLANE && hereticEdit;
             this.recommendedCacheMb = Math.max(0, recommendedCacheMb);
@@ -259,6 +272,8 @@ final class ModelCatalog {
             ModelDownloader.validateRelativePath(packFile);
             String bodyFile = mo.optString("bodyFile", "").trim();
             if (!bodyFile.isEmpty()) ModelDownloader.validateRelativePath(bodyFile);
+            String loraFile = mo.optString("loraFile", "").trim();
+            if (!loraFile.isEmpty()) ModelDownloader.validateRelativePath(loraFile);
 
             boolean hereticEdit = packKind == PackKind.ONEPLANE
                     ? false
@@ -320,7 +335,7 @@ final class ModelCatalog {
                 }
             }
 
-            out.add(new ModelEntry(id, name, shortName, description, folder, packKind, packFile, bodyFile,
+            out.add(new ModelEntry(id, name, shortName, description, folder, packKind, packFile, bodyFile, loraFile,
                     hereticEdit, recCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
                     licenseName, files, copies));
         }

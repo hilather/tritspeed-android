@@ -3,11 +3,16 @@ package com.thinkoff.tensorfold;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.system.Os;
+import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * The engine's switches, set from the app's settings before a generation. Shared by the chat (ChatActivity) and
@@ -59,6 +64,9 @@ final class EngineSetup {
     static final String TWINPLANE_PACK_NAME = "experts_ts.bin";
     static final String TWINPLANE_FALLBACK_PATH = "/data/local/tmp/experts_ts.bin";
     static final String TERNARY_BODY_PACK_NAME = "body_ts.bin";
+    static final String LORA_ADAPTER_NAME = "lora_adapter.safetensors";
+    static final String LORA_ADAPTER_ALT_NAME = "adapter_model.safetensors";
+    static final String LORA_ADAPTER_SHORT_NAME = "lora.safetensors";
     static final String HERETIC_EXPERTS_PACK_NAME = "heretic_experts.tshe";
     static final String HERETIC_EXPERTS_ALT_NAME = "heretic_qwen4_nocol_experts_only.tshe";
     static final String HERETIC_EXPERTS_FALLBACK_PATH = "/data/local/tmp/heretic_experts.tshe";
@@ -74,6 +82,14 @@ final class EngineSetup {
 
     private static final String FALLBACK_MODEL_FOLDER = "Qwen4-35B-A3B-Heretic-NVFP4";
     private static volatile String cachedModelFolder;
+    private static final Object ADV_APPLY_LOCK = new Object();
+    private static String lastAppliedOpenSig;
+    private static volatile boolean pendingEngineReload;
+    private static Set<String> lastAppliedExtraKeys = Collections.emptySet();
+
+    static void clearPendingReload() {
+        pendingEngineReload = false;
+    }
 
     /** The chat screen's preferences (Activity.getPreferences uses the activity's class name). */
     static SharedPreferences prefs(Context c) {
@@ -470,6 +486,30 @@ final class EngineSetup {
     }
 
     /**
+     * Pure-Java helper (Finding 1): locates the active model's runtime attention LoRA adapter in {@code modelDir}.
+     * When the catalog entry declares {@code loraFile}, resolves that exact file in {@code modelDir}.
+     * Otherwise checks standard adapter filenames ({@link #LORA_ADAPTER_NAME}, {@link #LORA_ADAPTER_ALT_NAME},
+     * {@link #LORA_ADAPTER_SHORT_NAME}) inside {@code modelDir} (never falls back to /data/local/tmp).
+     */
+    static File resolveLoraAdapter(ModelCatalog.ModelEntry entry, File modelDir) {
+        if (modelDir == null) return null;
+        if (entry != null && entry.loraFile != null && !entry.loraFile.isEmpty()) {
+            File local = new File(modelDir, entry.loraFile);
+            return (local.isFile() && local.canRead() && local.length() > 0L) ? local : null;
+        }
+        String[] candidates = {LORA_ADAPTER_NAME, LORA_ADAPTER_ALT_NAME, LORA_ADAPTER_SHORT_NAME};
+        for (String name : candidates) {
+            File f = new File(modelDir, name);
+            if (f.isFile() && f.canRead() && f.length() > 0L) return f;
+        }
+        return null;
+    }
+
+    static File loraAdapterFile(Context c) {
+        return resolveLoraAdapter(activeModel(c), modelDir(c));
+    }
+
+    /**
      * Pure-Java helper: locates an optional expert-only Heretic `.tshe` runtime edit pack
      * in modelDir first (heretic_experts.tshe or heretic_qwen4_nocol_experts_only.tshe),
      * then fallbackFile.
@@ -719,6 +759,12 @@ final class EngineSetup {
             File routerOverride = usePack ? routerOverrideFile(c) : null;
             if (routerOverride != null) Os.setenv("TF_VK_ROUTER_OVERRIDE", routerOverride.getAbsolutePath(), true);
             else Os.unsetenv("TF_VK_ROUTER_OVERRIDE");
+
+            // Finding 1: load the runtime attention adapter by default whenever the file is present.
+            File loraFile = resolveLoraAdapter(active, activeDir);
+            if (loraFile != null) Os.setenv("TF_VK_LORA", loraFile.getAbsolutePath(), true);
+            else Os.unsetenv("TF_VK_LORA");
+
             Os.setenv("TF_VK_MTP", draft ? "1" : "0", true);
 
             if (effectiveTwoBit && packOn(c)) Os.setenv("TF_VK_Q2_PACK", "1", true);
@@ -784,6 +830,71 @@ final class EngineSetup {
             Os.setenv("TF_VK_PIPELINE_CACHE_DIR",
                     new File(c.getCacheDir(), "vk_pipeline_cache").getAbsolutePath(), true);
             Os.setenv("ADSP_LIBRARY_PATH", adspLibraryPath(c.getApplicationInfo().nativeLibraryDir, npu, npuDir), true);
+
+            // Capture native engine stderr into last_engine.log + logcat (idempotent, safe no-op on old .so).
+            File filesDir = c.getFilesDir();
+            if (filesDir != null) {
+                EngineBridge.initEngineLog(new File(filesDir, "last_engine.log").getAbsolutePath());
+            }
+
+            // §2.3 & §2.4: apply AdvancedOptions registry overrides and extra flags on top of baseline,
+            // fold OPEN-time hash into TF_VK_APP_LOAD_SIG, and fold CHANGES_ANSWERS hash into TF_VK_APP_STATE_SIG.
+            SharedPreferences advPrefs = prefs(c);
+            Map<String, String> advOverrides = AdvancedOptions.readOverrides(advPrefs);
+            String extraRaw = AdvancedOptions.readExtraFlags(advPrefs);
+            AdvancedOptions.Plan advPlan;
+            boolean openSigChanged;
+            synchronized (ADV_APPLY_LOCK) {
+                advPlan = AdvancedOptions.buildPlan(advOverrides, extraRaw, activeDir, filesDir, lastAppliedExtraKeys);
+                openSigChanged = lastAppliedOpenSig != null && !lastAppliedOpenSig.equals(advPlan.openLoadSigHash);
+                if (openSigChanged) pendingEngineReload = true;
+                lastAppliedOpenSig = advPlan.openLoadSigHash;
+                lastAppliedExtraKeys = new LinkedHashSet<>(AdvancedOptions.parseExtraFlags(extraRaw).entries.keySet());
+            }
+            for (Map.Entry<String, String> entry : advPlan.mutations.entrySet()) {
+                if (entry.getValue() != null) {
+                    Os.setenv(entry.getKey(), entry.getValue(), true);
+                } else {
+                    Os.unsetenv(entry.getKey());
+                }
+            }
+            // If Advanced explicitly enabled NPU prompt reading, ensure ADSP_LIBRARY_PATH includes the skeleton dir.
+            if ("1".equals(advPlan.mutations.get("TF_VK_HMX_PREFILL"))) {
+                File advNpuDir = npuLibDir(c);
+                if (advNpuDir != null) {
+                    String dspPath = adspLibraryPath(c.getApplicationInfo().nativeLibraryDir, true, advNpuDir);
+                    Os.setenv("ADSP_LIBRARY_PATH", dspPath, true);
+                    Os.setenv("DSP_LIBRARY_PATH", dspPath, true);
+                }
+            }
+            if (!advPlan.openLoadSigHash.isEmpty()) {
+                Os.setenv("TF_VK_APP_LOAD_SIG", advPlan.openLoadSigHash, true);
+            } else {
+                Os.unsetenv("TF_VK_APP_LOAD_SIG");
+            }
+            if (!advPlan.answerChangeHash.isEmpty()) {
+                Os.setenv("TF_VK_APP_STATE_SIG", advPlan.answerChangeHash, true);
+            } else {
+                Os.unsetenv("TF_VK_APP_STATE_SIG");
+            }
+            if (pendingEngineReload && EngineBridge.isHeldByCurrentThread()) {
+                pendingEngineReload = false;
+                EngineBridge.unloadEngine();
+            }
+            if (!advPlan.activeOverrides.isEmpty() || loraFile != null || openSigChanged) {
+                StringBuilder logLine = new StringBuilder("ADV_ENV_APPLIED");
+                logLine.append(" open_sig=").append(advPlan.openLoadSigHash.isEmpty() ? "default" : advPlan.openLoadSigHash);
+                logLine.append(" ans_sig=").append(advPlan.answerChangeHash.isEmpty() ? "default" : advPlan.answerChangeHash);
+                if (openSigChanged) logLine.append(" reload=1");
+                if (loraFile != null && !advPlan.activeOverrides.containsKey("TF_VK_LORA")) {
+                    logLine.append(" TF_VK_LORA=").append(loraFile.getName());
+                }
+                for (Map.Entry<String, String> ov : advPlan.activeOverrides.entrySet()) {
+                    logLine.append(' ').append(ov.getKey()).append('=')
+                            .append(ov.getValue().isEmpty() ? "<unset>" : ov.getValue());
+                }
+                Log.i("tritspeed", logLine.toString());
+            }
         } catch (Exception ignored) {
             // A switch that cannot be set leaves the engine's default.
         }
