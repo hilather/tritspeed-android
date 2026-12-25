@@ -252,6 +252,7 @@ pub fn parseMatrixEntry(h: *const Header, signs: []const SignEntry, buf: []const
         const ids_bytes = std.math.mul(u64, e.special_count, 4) catch return error.BadIndex;
         if (e.special_ids_off < h.data_off or !inRange(e.special_ids_off, ids_bytes, h.file_bytes)) return error.BadIndex;
         if (e.special_gear) |sg| {
+            if (sg == .p953 and e.cols % 256 != 0) return error.BadIndex;
             const sp_bytes = std.math.mul(u64, e.special_count, sg.rowBytes(e.cols)) catch return error.BadIndex;
             if (e.special_data_bytes != sp_bytes) return error.BadIndex;
             if (e.special_data_off < h.data_off or !inRange(e.special_data_off, e.special_data_bytes, h.file_bytes)) return error.BadIndex;
@@ -708,6 +709,61 @@ test "fwhtRotateCpu is orthogonal (R^T R = I)" {
         ny += @as(f64, y[i]) * @as(f64, y[i]);
     }
     try std.testing.expectApproxEqAbs(nx, ny, 1e-4);
+}
+
+test "PTQ1 decode, dotRowCpu, and forced-ID-only matrix entry validation" {
+    const sf: f16 = 0.5;
+    const sb: u16 = @bitCast(sf);
+    var t0_a: [128]u8 = undefined;
+    for (0..128) |i| t0_a[i] = @intCast((i * 5 + 1) % 3);
+    var b_ptq1: [28]u8 = undefined;
+    encodePlane(&t0_a, sb, &b_ptq1);
+    var out_ptq1: [128]f32 = undefined;
+    decodePtq1Block(&b_ptq1, &out_ptq1);
+    var x: [128]f32 = undefined;
+    var ref_dot: f64 = 0.0;
+    for (0..128) |i| {
+        const want: f32 = @as(f32, @floatFromInt(@as(i32, t0_a[i]) - 1)) * 0.5;
+        try std.testing.expectEqual(want, out_ptq1[i]);
+        x[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 64)) * 0.02;
+        ref_dot += @as(f64, want) * @as(f64, x[i]);
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(ref_dot)), dotRowCpu(.ptq1, &b_ptq1, &x), 1e-6);
+
+    const h: Header = .{
+        .alignment = 4096,
+        .n_signs = 1,
+        .n_matrices = 1,
+        .signs_off = 4096,
+        .index_off = 4096 + 24,
+        .names_off = 4096 + 24 + 80,
+        .names_bytes = 16,
+        .data_off = 8192,
+        .file_bytes = 16384,
+        .source_sha256 = @splat(0),
+    };
+    const signs = [_]SignEntry{.{ .block_size = 128, .seed = 0, .data_off = 4096 + 24 + 80 + 16 }};
+    var mbuf: [matrix_entry_bytes]u8 = @splat(0);
+    std.mem.writeInt(u32, mbuf[0..4], 0, .little);
+    std.mem.writeInt(u32, mbuf[4..8], 13, .little);
+    std.mem.writeInt(u32, mbuf[8..12], 8, .little);
+    std.mem.writeInt(u32, mbuf[12..16], 128, .little);
+    std.mem.writeInt(u32, mbuf[16..20], 128, .little);
+    std.mem.writeInt(u32, mbuf[20..24], 0, .little);
+    std.mem.writeInt(u32, mbuf[24..28], 0, .little);
+    mbuf[28] = @intFromEnum(Gear.ptq1);
+    mbuf[29] = no_special_gear;
+    std.mem.writeInt(u64, mbuf[32..40], 8192, .little);
+    std.mem.writeInt(u64, mbuf[40..48], 8 * 28, .little);
+    std.mem.writeInt(u32, mbuf[48..52], 4, .little);
+    std.mem.writeInt(u64, mbuf[56..64], 8192 + 256, .little);
+    const parsed = try parseMatrixEntry(&h, &signs, &mbuf, 0);
+    try std.testing.expectEqual(Gear.ptq1, parsed.gear);
+    try std.testing.expectEqual(@as(?Gear, null), parsed.special_gear);
+    try std.testing.expectEqual(@as(u32, 4), parsed.special_count);
+
+    mbuf[29] = @intFromEnum(Gear.p953);
+    try std.testing.expectError(error.BadIndex, parseMatrixEntry(&h, &signs, &mbuf, 0));
 }
 
 test "optional cross-check against scripts/ts_body_pack.py --self-test output" {

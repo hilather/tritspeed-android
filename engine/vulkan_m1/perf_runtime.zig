@@ -1198,6 +1198,14 @@ test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
     const l_b = computeLoadSig(.{ .lora_path = "/m/lora_b.safetensors" });
     try std.testing.expectEqual(l_a, l_a0);
     try std.testing.expect(l_a != base and l_b != base and l_a != l_b and l_a1 != l_a);
+
+    // Head shortlist: unset, empty, and "0" all equal base; active N and head_proxy change signature
+    try std.testing.expectEqual(base, computeLoadSig(.{ .head_shortlist = "", .head_proxy = "/m/hp.bin" }));
+    try std.testing.expectEqual(base, computeLoadSig(.{ .head_shortlist = "0", .head_proxy = "/m/hp.bin" }));
+    const sl_a = computeLoadSig(.{ .head_shortlist = "2048" });
+    const sl_b = computeLoadSig(.{ .head_shortlist = "512" });
+    const sl_p = computeLoadSig(.{ .head_shortlist = "2048", .head_proxy = "/m/hp.bin" });
+    try std.testing.expect(sl_a != base and sl_b != base and sl_a != sl_b and sl_p != sl_a);
 }
 
 test "resolveTopK normalizes defaults and redundant norm_k" {

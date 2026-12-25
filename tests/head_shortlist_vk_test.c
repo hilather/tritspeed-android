@@ -332,6 +332,32 @@ static uint32_t float_to_sortable_cpu(float x) {
     return u ^ mask;
 }
 
+static const uint16_t SHORTLIST_MASK_BF16 = 0xE1ADu;
+
+/* Exact CPU equivalent of argmax_p1 + argmax_p2 (strict smaller-index tie-break, nonfinite, top1-top2 margin).
+ * Runs on ALL Vulkan ICDs (including 32-lane NVIDIA hosts where SG64-only argmax_p1/p2 cannot run). */
+static uint32_t cpu_argmax_bf16(const uint16_t *y, uint32_t vocab, uint32_t *out_nf, float *out_margin) {
+    float bv = -INFINITY, sv = -INFINITY;
+    uint32_t bi = 0xFFFFFFFFu;
+    uint32_t nf = 0u;
+    for (uint32_t i = 0; i < vocab; ++i) {
+        uint32_t bits = ((uint32_t)y[i]) << 16u;
+        if ((bits & 0x7F800000u) == 0x7F800000u) nf = 1u;
+        float v;
+        memcpy(&v, &bits, 4);
+        if (v > bv || (v == bv && i < bi)) {
+            sv = bv;
+            bv = v;
+            bi = i;
+        } else if (v > sv) {
+            sv = v;
+        }
+    }
+    if (out_nf) *out_nf = nf;
+    if (out_margin) *out_margin = bv - sv;
+    return bi;
+}
+
 int main(void) {
     TfVkSpv pipes[VK_PIPE_COUNT];
     memset(pipes, 0, sizeof(pipes));
@@ -378,6 +404,8 @@ int main(void) {
     const uint32_t N_SPEC = 276u;
     const uint32_t SPEC_START = V - N_SPEC; /* 3820..4095 */
     const uint32_t M = 2u;
+    const uint32_t M_MAX = 3u;
+    const int has_sg64 = tf_vk_l0_has_sg64(vk);
 
     /* Shared GPU buffers */
     void *p_x_bf = NULL, *p_x_rot = NULL, *p_signs128 = NULL, *p_signs2048 = NULL;
@@ -385,16 +413,16 @@ int main(void) {
     void *p_hist = NULL, *p_meta = NULL, *p_sl_ids = NULL, *p_forced_ids = NULL;
     void *p_am_pv = NULL, *p_am_pi = NULL, *p_am_pnf = NULL, *p_am_out_full = NULL, *p_am_out_sl = NULL;
 
-    int32_t b_x_bf        = tf_vk_l0_alloc(vk, M * K * 2u, &p_x_bf);
-    int32_t b_x_rot       = tf_vk_l0_alloc(vk, M * K * 4u, &p_x_rot);
+    int32_t b_x_bf        = tf_vk_l0_alloc(vk, M_MAX * K * 2u, &p_x_bf);
+    int32_t b_x_rot       = tf_vk_l0_alloc(vk, M_MAX * K * 4u, &p_x_rot);
     int32_t b_signs128    = tf_vk_l0_alloc(vk, 128u, &p_signs128);
     int32_t b_signs2048   = tf_vk_l0_alloc(vk, 2048u, &p_signs2048);
-    int32_t b_y_full      = tf_vk_l0_alloc(vk, M * V * 2u, &p_y_full);
-    int32_t b_y_sl        = tf_vk_l0_alloc(vk, M * V * 2u, &p_y_sl);
-    int32_t b_prox        = tf_vk_l0_alloc(vk, M * V * 4u, &p_prox);
-    int32_t b_hist        = tf_vk_l0_alloc(vk, M * 2048u * 4u, &p_hist);
-    int32_t b_meta        = tf_vk_l0_alloc(vk, M * 8u * 4u, &p_meta);
-    int32_t b_sl_ids      = tf_vk_l0_alloc(vk, M * SL_N * 4u, &p_sl_ids);
+    int32_t b_y_full      = tf_vk_l0_alloc(vk, M_MAX * V * 2u, &p_y_full);
+    int32_t b_y_sl        = tf_vk_l0_alloc(vk, M_MAX * V * 2u, &p_y_sl);
+    int32_t b_prox        = tf_vk_l0_alloc(vk, M_MAX * V * 4u, &p_prox);
+    int32_t b_hist        = tf_vk_l0_alloc(vk, M_MAX * 2048u * 4u, &p_hist);
+    int32_t b_meta        = tf_vk_l0_alloc(vk, M_MAX * 8u * 4u, &p_meta);
+    int32_t b_sl_ids      = tf_vk_l0_alloc(vk, M_MAX * SL_N * 4u, &p_sl_ids);
     int32_t b_forced_ids  = tf_vk_l0_alloc(vk, N_SPEC * 4u, &p_forced_ids);
     int32_t b_am_pv       = tf_vk_l0_alloc(vk, M * 256u * 4u, &p_am_pv);
     int32_t b_am_pi       = tf_vk_l0_alloc(vk, M * 256u * 4u, &p_am_pi);
@@ -402,8 +430,8 @@ int main(void) {
     int32_t b_am_out_full = tf_vk_l0_alloc(vk, 512u, &p_am_out_full);
     int32_t b_am_out_sl   = tf_vk_l0_alloc(vk, 512u, &p_am_out_sl);
 
-    memset(p_hist, 0, M * 2048u * 4u);
-    memset(p_meta, 0, M * 8u * 4u);
+    memset(p_hist, 0, M_MAX * 2048u * 4u);
+    memset(p_meta, 0, M_MAX * 8u * 4u);
     int8_t *s128 = (int8_t *)p_signs128;
     int8_t *s2048 = (int8_t *)p_signs2048;
     for (uint32_t i = 0; i < 128u; ++i) s128[i] = 1;
@@ -411,10 +439,10 @@ int main(void) {
     uint32_t *forced_ids = (uint32_t *)p_forced_ids;
     for (uint32_t s = 0; s < N_SPEC; ++s) forced_ids[s] = SPEC_START + s;
 
-    /* Hidden states x[0..1] (BF16 quantized so CPU and GPU see identical inputs) */
-    float x_f32[2][2048];
+    /* Hidden states x[0..2] (BF16 quantized so CPU and GPU see identical inputs) */
+    float x_f32[3][2048];
     uint16_t *x_bf = (uint16_t *)p_x_bf;
-    for (uint32_t t = 0; t < M; ++t) {
+    for (uint32_t t = 0; t < M_MAX; ++t) {
         float norm2 = 0.0f;
         for (uint32_t j = 0; j < K; ++j) {
             float v = randf(-1.0f, 1.0f);
@@ -513,7 +541,7 @@ int main(void) {
 
         float *w_row = (float *)malloc(K * sizeof(float));
         float *w_rot = (float *)malloc(K * sizeof(float));
-        const uint32_t plant_reg0 = 1729u, plant_reg1 = 513u;
+        const uint32_t plant_reg0 = 1729u, plant_reg1 = 513u, plant_reg2 = 2897u;
 
         for (uint32_t r = 0; r < V; ++r) {
             for (uint32_t j = 0; j < K; ++j) w_row[j] = randf(-0.08f, 0.08f);
@@ -521,6 +549,8 @@ int main(void) {
                 for (uint32_t j = 0; j < K; ++j) w_row[j] = 0.6f * x_f32[0][j];
             } else if (r == plant_reg1) {
                 for (uint32_t j = 0; j < K; ++j) w_row[j] = 0.6f * x_f32[1][j];
+            } else if (r == plant_reg2) {
+                for (uint32_t j = 0; j < K; ++j) w_row[j] = 0.6f * x_f32[2][j];
             }
             quantize_row_q4(w_row, K, (uint8_t *)p_w_q4 + (size_t)r * (K / 2u),
                             (uint16_t *)p_sc_q4 + (size_t)r * (K / 64u),
@@ -547,11 +577,13 @@ int main(void) {
                 tf_vk_l0_dispatch(vk, VK_PIPE_Q4_GEMV_M2, s_q4_m2, &pcq2, sizeof(pcq2), (V + 7u) / 8u, 1, 1);
             }
             PcArgmax pca = { V };
-            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_full_t0, &pca, sizeof(pca), 256, 1, 1);
-            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_full_t0, &pca, 0, 1, 1, 1);
-            if (n_tok == 2) {
-                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_full_t1, &pca, sizeof(pca), 256, 1, 1);
-                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_full_t1, &pca, 0, 1, 1, 1);
+            if (has_sg64) {
+                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_full_t0, &pca, sizeof(pca), 256, 1, 1);
+                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_full_t0, &pca, 0, 1, 1, 1);
+                if (n_tok == 2) {
+                    tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_full_t1, &pca, sizeof(pca), 256, 1, 1);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_full_t1, &pca, 0, 1, 1, 1);
+                }
             }
             /* Two-stage Q4 shortlist head */
             PcTsRot pr = { K, 128u, 1.0f / sqrtf(128.0f) };
@@ -572,11 +604,13 @@ int main(void) {
             tf_vk_l0_dispatch(vk, VK_PIPE_LM_RESCORE_Q4, s_rs_q4, &prs, sizeof(prs), (SL_N + 7u) / 8u, n_tok, 1);
             PcLmRescore pfr = { N_SPEC, K, 0u, V, V, 0u };
             tf_vk_l0_dispatch(vk, VK_PIPE_LM_RESCORE_Q4, s_rs_q4_fr, &pfr, sizeof(pfr), (N_SPEC + 7u) / 8u, n_tok, 1);
-            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t0, &pca, sizeof(pca), 256, 1, 1);
-            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t0, &pca, 0, 1, 1, 1);
-            if (n_tok == 2) {
-                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t1, &pca, sizeof(pca), 256, 1, 1);
-                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t1, &pca, 0, 1, 1, 1);
+            if (has_sg64) {
+                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t0, &pca, sizeof(pca), 256, 1, 1);
+                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t0, &pca, 0, 1, 1, 1);
+                if (n_tok == 2) {
+                    tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t1, &pca, sizeof(pca), 256, 1, 1);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t1, &pca, 0, 1, 1, 1);
+                }
             }
             if (tf_vk_l0_submit_wait(vk) != 0) { fprintf(stderr, "Test 3 submit failed\n"); return 1; }
 
@@ -613,8 +647,14 @@ int main(void) {
             for (uint32_t t = 0; t < n_tok; ++t) {
                 uint32_t thresh22 = meta_u[t * 8u + 3u];
                 uint8_t in_sl[4096];
+                uint8_t is_rescored[4096];
                 memset(in_sl, 0, sizeof(in_sl));
-                for (uint32_t i = 0; i < SL_N; ++i) in_sl[sl[t * SL_N + i]] = 1;
+                memset(is_rescored, 0, sizeof(is_rescored));
+                for (uint32_t i = 0; i < SL_N; ++i) {
+                    in_sl[sl[t * SL_N + i]] = 1;
+                    is_rescored[sl[t * SL_N + i]] = 1;
+                }
+                for (uint32_t s = 0; s < N_SPEC; ++s) is_rescored[forced_ids[s]] = 1;
                 for (uint32_t r = 0; r < V; ++r) {
                     uint32_t k22 = float_to_sortable_cpu(prox_gpu[t * V + r]) >> 10u;
                     if (k22 > thresh22 && !in_sl[r]) {
@@ -622,13 +662,29 @@ int main(void) {
                                 n_tok, t, r, k22, thresh22);
                         return 1;
                     }
+                    if (!is_rescored[r] && ys[t * V + r] != SHORTLIST_MASK_BF16) {
+                        fprintf(stderr, "FAIL: Q4 M=%u tok=%u unshortlisted row=%u got 0x%04x want 0x%04x\n",
+                                n_tok, t, r, ys[t * V + r], SHORTLIST_MASK_BF16);
+                        return 1;
+                    }
                 }
-                uint32_t f_id = am_full[t * 64u + 0u], f_nf = am_full[t * 64u + 1u];
-                uint32_t s_id = am_sl[t * 64u + 0u],   s_nf = am_sl[t * 64u + 1u];
-                if (f_nf != 0 || s_nf != 0 || f_id != planted[t] || s_id != f_id) {
+                uint32_t f_nf = 0, s_nf = 0;
+                float f_mgn = 0.0f, s_mgn = 0.0f;
+                uint32_t f_id = cpu_argmax_bf16(yf + t * V, V, &f_nf, &f_mgn);
+                uint32_t s_id = cpu_argmax_bf16(ys + t * V, V, &s_nf, &s_mgn);
+                if (f_nf != 0 || s_nf != 0 || !isfinite(f_mgn) || !isfinite(s_mgn) || f_id != planted[t] || s_id != f_id) {
                     fprintf(stderr, "FAIL: Q4 M=%u tok=%u full=%u(nf=%u) sl=%u(nf=%u) want=%u\n",
                             n_tok, t, f_id, f_nf, s_id, s_nf, planted[t]);
                     return 1;
+                }
+                if (has_sg64) {
+                    uint32_t gf_id = am_full[t * 64u + 0u], gf_nf = am_full[t * 64u + 1u];
+                    uint32_t gs_id = am_sl[t * 64u + 0u],   gs_nf = am_sl[t * 64u + 1u];
+                    if (gf_nf != 0 || gs_nf != 0 || gf_id != f_id || gs_id != s_id) {
+                        fprintf(stderr, "FAIL: Q4 GPU argmax M=%u tok=%u full=%u(nf=%u) sl=%u(nf=%u) cpu=%u\n",
+                                n_tok, t, gf_id, gf_nf, gs_id, gs_nf, f_id);
+                        return 1;
+                    }
                 }
                 for (uint32_t i = 0; i < SL_N; ++i) {
                     uint32_t rid = sl[t * SL_N + i];
@@ -647,7 +703,7 @@ int main(void) {
                     }
                 }
             }
-            printf("PASS Test 3a (Q4 two-stage head M=%u: proxy max_err=%.2e, greedy==full==planted, 0-ULP rescore)\n",
+            printf("PASS Test 3a (Q4 two-stage head M=%u: proxy max_err=%.2e, greedy==full==planted, 0-ULP rescore, mask exact)\n",
                    n_tok, max_proxy_err);
         }
 
@@ -663,8 +719,10 @@ int main(void) {
         PcQ8 pcq = { V, K, 0u, 0u, 4u };
         tf_vk_l0_dispatch(vk, VK_PIPE_Q4_GEMV, s_q4_m1, &pcq, sizeof(pcq), (V + 7u) / 8u, 1, 1);
         PcArgmax pca = { V };
-        tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_full_t0, &pca, sizeof(pca), 256, 1, 1);
-        tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_full_t0, &pca, 0, 1, 1, 1);
+        if (has_sg64) {
+            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_full_t0, &pca, sizeof(pca), 256, 1, 1);
+            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_full_t0, &pca, 0, 1, 1, 1);
+        }
         PcTsRot pr = { K, 128u, 1.0f / sqrtf(128.0f) };
         tf_vk_l0_dispatch(vk, VK_PIPE_TS_ROT_BF16, s_rot128, &pr, sizeof(pr), K / 128u, 1, 1);
         PcLmProxy pp = { V, K, V, V, 1u, 0u };
@@ -683,17 +741,58 @@ int main(void) {
         tf_vk_l0_dispatch(vk, VK_PIPE_LM_RESCORE_Q4, s_rs_q4, &prs, sizeof(prs), (SL_N + 7u) / 8u, 1, 1);
         PcLmRescore pfr = { N_SPEC, K, 0u, V, V, 0u };
         tf_vk_l0_dispatch(vk, VK_PIPE_LM_RESCORE_Q4, s_rs_q4_fr, &pfr, sizeof(pfr), (N_SPEC + 7u) / 8u, 1, 1);
-        tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t0, &pca, sizeof(pca), 256, 1, 1);
-        tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t0, &pca, 0, 1, 1, 1);
+        if (has_sg64) {
+            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t0, &pca, sizeof(pca), 256, 1, 1);
+            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t0, &pca, 0, 1, 1, 1);
+        }
         if (tf_vk_l0_submit_wait(vk) != 0) { fprintf(stderr, "Test 3b submit failed\n"); return 1; }
 
-        uint32_t f_id = ((const uint32_t *)p_am_out_full)[0];
-        uint32_t s_id = ((const uint32_t *)p_am_out_sl)[0];
-        if (f_id != adv_spec || s_id != adv_spec) {
+        uint32_t f_nf = 0, s_nf = 0;
+        uint32_t f_id = cpu_argmax_bf16((const uint16_t *)p_y_full, V, &f_nf, NULL);
+        uint32_t s_id = cpu_argmax_bf16((const uint16_t *)p_y_sl, V, &s_nf, NULL);
+        if (f_nf != 0 || s_nf != 0 || f_id != adv_spec || s_id != adv_spec) {
             fprintf(stderr, "FAIL: Q4 forced special adv row=%u full=%u sl=%u\n", adv_spec, f_id, s_id);
             return 1;
         }
+        if (has_sg64 && (((const uint32_t *)p_am_out_full)[0] != adv_spec || ((const uint32_t *)p_am_out_sl)[0] != adv_spec)) {
+            fprintf(stderr, "FAIL: Q4 GPU argmax forced special adv row=%u\n", adv_spec);
+            return 1;
+        }
         printf("PASS Test 3b (Q4 adversarial forced special row=%u survives zeroed proxy, greedy==full)\n", adv_spec);
+
+        /* Test 3c: M=3 remainder batch (tok_off=0 n_tok=2, then tok_off=2 n_tok=1) + max_row clipping (MTP draft_v) */
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_ROT_BF16, s_rot128, &pr, sizeof(pr), K / 128u, 3u, 1);
+        PcLmProxy pp0 = { SPEC_START, K, V, SPEC_START, 2u, 0u };
+        PcLmProxy pp1 = { SPEC_START, K, V, SPEC_START, 1u, 2u };
+        tf_vk_l0_dispatch(vk, VK_PIPE_LM_PROXY_PTQ1, s_proxy, &pp0, sizeof(pp0), (SPEC_START + 7u) / 8u, 1, 1);
+        tf_vk_l0_dispatch(vk, VK_PIPE_LM_PROXY_PTQ1, s_proxy, &pp1, sizeof(pp1), (SPEC_START + 7u) / 8u, 1, 1);
+        PcLmSlHist ph3_0 = { SPEC_START, SL_N, V, SL_N, 0u, 0u };
+        PcLmSlScan ps3_0 = { SL_N, 0u, 0u, 0u };
+        PcLmSlHist ph3_1 = { SPEC_START, SL_N, V, SL_N, 1u, 0u };
+        PcLmSlScan ps3_1 = { SL_N, 1u, 0u, 0u };
+        PcLmSlHist ph3_2 = { SPEC_START, SL_N, V, SL_N, 2u, 0u };
+        tf_vk_l0_dispatch(vk, VK_PIPE_LM_SHORTLIST_HIST, s_hist, &ph3_0, sizeof(ph3_0), 64, 3u, 1);
+        tf_vk_l0_dispatch(vk, VK_PIPE_LM_SHORTLIST_SCAN, s_scan, &ps3_0, sizeof(ps3_0), 1, 3u, 1);
+        tf_vk_l0_dispatch(vk, VK_PIPE_LM_SHORTLIST_HIST, s_hist, &ph3_1, sizeof(ph3_1), 64, 3u, 1);
+        tf_vk_l0_dispatch(vk, VK_PIPE_LM_SHORTLIST_SCAN, s_scan, &ps3_1, sizeof(ps3_1), 1, 3u, 1);
+        tf_vk_l0_dispatch(vk, VK_PIPE_LM_SHORTLIST_HIST, s_hist, &ph3_2, sizeof(ph3_2), 64, 3u, 1);
+        PcLmRescore prs3 = { SL_N, K, SL_N, SPEC_START, SPEC_START, 0u };
+        tf_vk_l0_dispatch(vk, VK_PIPE_LM_RESCORE_Q4, s_rs_q4, &prs3, sizeof(prs3), (SL_N + 7u) / 8u, 3u, 1);
+        PcLmRescore pfr3 = { N_SPEC, K, 0u, SPEC_START, SPEC_START, 0u };
+        tf_vk_l0_dispatch(vk, VK_PIPE_LM_RESCORE_Q4, s_rs_q4_fr, &pfr3, sizeof(pfr3), (N_SPEC + 7u) / 8u, 3u, 1);
+        if (tf_vk_l0_submit_wait(vk) != 0) { fprintf(stderr, "Test 3c submit failed\n"); return 1; }
+        const uint16_t *ys3 = (const uint16_t *)p_y_sl;
+        uint32_t want3[3] = { plant_reg0, plant_reg1, plant_reg2 };
+        for (uint32_t t = 0; t < 3u; ++t) {
+            uint32_t nf3 = 0;
+            uint32_t id3 = cpu_argmax_bf16(ys3 + t * SPEC_START, SPEC_START, &nf3, NULL);
+            if (nf3 != 0 || id3 != want3[t]) {
+                fprintf(stderr, "FAIL: Q4 M=3 clipped tok=%u got=%u(nf=%u) want=%u\n", t, id3, nf3, want3[t]);
+                return 1;
+            }
+        }
+        printf("PASS Test 3c (Q4 M=3 odd-batch tok_off=2 + max_row=%u clipping: all 3 planted winners exact)\n", SPEC_START);
         free(w_row);
         free(w_rot);
     }
@@ -756,11 +855,13 @@ int main(void) {
             PcP2731 psp = { N_SPEC, K, V, n_tok, V };
             tf_vk_l0_dispatch(vk, VK_PIPE_P2731_ROWS, s_sp_full, &psp, sizeof(psp), (N_SPEC + 1u) / 2u, 1, 1);
             PcArgmax pca = { V };
-            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_full_t0, &pca, sizeof(pca), 256, 1, 1);
-            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_full_t0, &pca, 0, 1, 1, 1);
-            if (n_tok == 2) {
-                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_full_t1, &pca, sizeof(pca), 256, 1, 1);
-                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_full_t1, &pca, 0, 1, 1, 1);
+            if (has_sg64) {
+                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_full_t0, &pca, sizeof(pca), 256, 1, 1);
+                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_full_t0, &pca, 0, 1, 1, 1);
+                if (n_tok == 2) {
+                    tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_full_t1, &pca, sizeof(pca), 256, 1, 1);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_full_t1, &pca, 0, 1, 1, 1);
+                }
             }
             /* Two-stage P953 + P2731 shortlist head */
             PcLmProxy pp = { V, K, V, V, n_tok, 0u };
@@ -778,11 +879,13 @@ int main(void) {
             PcLmRescore prs = { SL_N, K, SL_N, V, V, 0u };
             tf_vk_l0_dispatch(vk, VK_PIPE_LM_RESCORE_P953, s_rs_p953, &prs, sizeof(prs), (SL_N + 3u) / 4u, n_tok, 1);
             tf_vk_l0_dispatch(vk, VK_PIPE_P2731_ROWS, s_sp_sl, &psp, sizeof(psp), (N_SPEC + 1u) / 2u, 1, 1);
-            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t0, &pca, sizeof(pca), 256, 1, 1);
-            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t0, &pca, 0, 1, 1, 1);
-            if (n_tok == 2) {
-                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t1, &pca, sizeof(pca), 256, 1, 1);
-                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t1, &pca, 0, 1, 1, 1);
+            if (has_sg64) {
+                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t0, &pca, sizeof(pca), 256, 1, 1);
+                tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t0, &pca, 0, 1, 1, 1);
+                if (n_tok == 2) {
+                    tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t1, &pca, sizeof(pca), 256, 1, 1);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t1, &pca, 0, 1, 1, 1);
+                }
             }
             if (tf_vk_l0_submit_wait(vk) != 0) { fprintf(stderr, "Test 4 submit failed\n"); return 1; }
 
@@ -793,12 +896,23 @@ int main(void) {
             const uint32_t *sl      = (const uint32_t *)p_sl_ids;
             uint32_t planted[2] = { plant_p0, plant_p1 };
             for (uint32_t t = 0; t < n_tok; ++t) {
-                uint32_t f_id = am_full[t * 64u + 0u], f_nf = am_full[t * 64u + 1u];
-                uint32_t s_id = am_sl[t * 64u + 0u],   s_nf = am_sl[t * 64u + 1u];
-                if (f_nf != 0 || s_nf != 0 || f_id != planted[t] || s_id != f_id) {
+                uint32_t f_nf = 0, s_nf = 0;
+                float f_mgn = 0.0f, s_mgn = 0.0f;
+                uint32_t f_id = cpu_argmax_bf16(yf + t * V, V, &f_nf, &f_mgn);
+                uint32_t s_id = cpu_argmax_bf16(ys + t * V, V, &s_nf, &s_mgn);
+                if (f_nf != 0 || s_nf != 0 || !isfinite(f_mgn) || !isfinite(s_mgn) || f_id != planted[t] || s_id != f_id) {
                     fprintf(stderr, "FAIL: P953 M=%u tok=%u full=%u(nf=%u) sl=%u(nf=%u) want=%u\n",
                             n_tok, t, f_id, f_nf, s_id, s_nf, planted[t]);
                     return 1;
+                }
+                if (has_sg64) {
+                    uint32_t gf_id = am_full[t * 64u + 0u], gf_nf = am_full[t * 64u + 1u];
+                    uint32_t gs_id = am_sl[t * 64u + 0u],   gs_nf = am_sl[t * 64u + 1u];
+                    if (gf_nf != 0 || gs_nf != 0 || gf_id != f_id || gs_id != s_id) {
+                        fprintf(stderr, "FAIL: P953 GPU argmax M=%u tok=%u full=%u(nf=%u) sl=%u(nf=%u) cpu=%u\n",
+                                n_tok, t, gf_id, gf_nf, gs_id, gs_nf, f_id);
+                        return 1;
+                    }
                 }
                 for (uint32_t i = 0; i < SL_N; ++i) {
                     uint32_t rid = sl[t * SL_N + i];
@@ -835,8 +949,10 @@ int main(void) {
         PcP2731 psp = { N_SPEC, K, V, 1u, V };
         tf_vk_l0_dispatch(vk, VK_PIPE_P2731_ROWS, s_sp_full, &psp, sizeof(psp), (N_SPEC + 1u) / 2u, 1, 1);
         PcArgmax pca = { V };
-        tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_full_t0, &pca, sizeof(pca), 256, 1, 1);
-        tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_full_t0, &pca, 0, 1, 1, 1);
+        if (has_sg64) {
+            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_full_t0, &pca, sizeof(pca), 256, 1, 1);
+            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_full_t0, &pca, 0, 1, 1, 1);
+        }
         PcLmProxy pp = { V, K, V, V, 1u, 0u };
         tf_vk_l0_dispatch(vk, VK_PIPE_LM_PROXY_PTQ1, s_proxy2, &pp, sizeof(pp), (V + 7u) / 8u, 1, 1);
         PcLmSlHist ph0 = { V, SL_N, V, SL_N, 0u, 0u };
@@ -852,14 +968,21 @@ int main(void) {
         PcLmRescore prs = { SL_N, K, SL_N, V, V, 0u };
         tf_vk_l0_dispatch(vk, VK_PIPE_LM_RESCORE_P953, s_rs_p953, &prs, sizeof(prs), (SL_N + 3u) / 4u, 1, 1);
         tf_vk_l0_dispatch(vk, VK_PIPE_P2731_ROWS, s_sp_sl, &psp, sizeof(psp), (N_SPEC + 1u) / 2u, 1, 1);
-        tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t0, &pca, sizeof(pca), 256, 1, 1);
-        tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t0, &pca, 0, 1, 1, 1);
+        if (has_sg64) {
+            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P1, s_am1_sl_t0, &pca, sizeof(pca), 256, 1, 1);
+            tf_vk_l0_dispatch(vk, VK_PIPE_ARGMAX_P2, s_am2_sl_t0, &pca, 0, 1, 1, 1);
+        }
         if (tf_vk_l0_submit_wait(vk) != 0) { fprintf(stderr, "Test 4b submit failed\n"); return 1; }
 
-        uint32_t f_id = ((const uint32_t *)p_am_out_full)[0];
-        uint32_t s_id = ((const uint32_t *)p_am_out_sl)[0];
-        if (f_id != adv_p2731 || s_id != adv_p2731) {
+        uint32_t f_nf = 0, s_nf = 0;
+        uint32_t f_id = cpu_argmax_bf16((const uint16_t *)p_y_full, V, &f_nf, NULL);
+        uint32_t s_id = cpu_argmax_bf16((const uint16_t *)p_y_sl, V, &s_nf, NULL);
+        if (f_nf != 0 || s_nf != 0 || f_id != adv_p2731 || s_id != adv_p2731) {
             fprintf(stderr, "FAIL: P2731 adversarial special row=%u full=%u sl=%u\n", adv_p2731, f_id, s_id);
+            return 1;
+        }
+        if (has_sg64 && (((const uint32_t *)p_am_out_full)[0] != adv_p2731 || ((const uint32_t *)p_am_out_sl)[0] != adv_p2731)) {
+            fprintf(stderr, "FAIL: P2731 GPU argmax adversarial special row=%u\n", adv_p2731);
             return 1;
         }
         printf("PASS Test 4b (P2731 adversarial special row=%u survives negated proxy, greedy==full)\n", adv_p2731);

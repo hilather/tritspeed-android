@@ -1246,6 +1246,37 @@ def check_body(src_pt: Path, dst_bin: Path, note_path: Path | None = None, max_r
                     checked_rows += 1
                     if diff != 0.0:
                         raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} special row {rid} max_diff={diff}")
+            else:
+                pkg = lm_sp["pkg"]
+                p_u8, s_f16 = _to_numpy(pkg["planes_u8"]), _to_numpy(pkg["scales_fp16"])
+                sp_set = set(int(x) for x in sp_ids.tolist()) if sp_ids is not None else set()
+                sample = [r for r in range(min(rows, 32)) if r not in sp_set]
+                if rows > 32:
+                    sample += [r for r in range(max(32, rows - 32), rows) if r not in sp_set]
+                for r in sample:
+                    f.seek(pm["data_off"] + r * rb_p)
+                    got_r = decode_phone_rows(np.frombuffer(f.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
+                    ref_w = unpack_g256_f32(p_u8[r : r + 1], s_f16[r : r + 1], lm_sp["gear"])
+                    rt, rs = quantize_ptq1_rows(ref_w)
+                    ref_r = decode_ptq_planes(encode_ptq_planes(rt, rs), "PTQ1")
+                    diff = float(np.max(np.abs(got_r - ref_r)))
+                    worst_diff = max(worst_diff, diff)
+                    checked_rows += 1
+                    if diff != 0.0:
+                        raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} flat row {r} max_diff={diff}")
+                if lm_sp["pkg_spc"] is not None and sp_ids is not None and len(sp_ids) > 0:
+                    spc = lm_sp["pkg_spc"]
+                    sp_f32 = unpack_g256_f32(_to_numpy(spc["planes_u8"]), _to_numpy(spc["scales_fp16"]), lm_sp["special_gear"])
+                    st, ss = quantize_ptq1_rows(sp_f32)
+                    sp_ref = decode_ptq_planes(encode_ptq_planes(st, ss), "PTQ1")
+                    for si, rid in enumerate(sp_ids.tolist()):
+                        f.seek(pm["data_off"] + rid * rb_p)
+                        got_r = decode_phone_rows(np.frombuffer(f.read(rb_p), dtype=np.uint8).reshape(1, rb_p), "PTQ1", cols)
+                        diff = float(np.max(np.abs(got_r[0] - sp_ref[si])))
+                        worst_diff = max(worst_diff, diff)
+                        checked_rows += 1
+                        if diff != 0.0:
+                            raise SystemExit(f"FAIL: {HEAD_PROXY_NAME} flat special row {rid} max_diff={diff}")
 
     print(
         f"ts_body_pack CHECK PASS: {len(specs)} matrices, {checked_rows} rows verified bit-exact "
@@ -1276,30 +1307,34 @@ def _fwht_rotate_rows(W: np.ndarray, signs: np.ndarray) -> np.ndarray:
 
 
 def _locate_lm_head_safetensor(src_path: Path) -> tuple[Path, dict[str, Any], int]:
-    """Locate lm_head.weight in a single .safetensors file or a model directory."""
+    """Locate lm_head.weight (or language_model.lm_head.weight) in a .safetensors file or model directory."""
+    key_cands = ("lm_head.weight", "language_model.lm_head.weight")
     if src_path.is_dir():
         idx_p = src_path / "model.safetensors.index.json"
         if idx_p.is_file():
             idx = json.loads(idx_p.read_text(encoding="utf-8"))
             wm = idx.get("weight_map", {})
-            if "lm_head.weight" not in wm:
+            found_k = next((k for k in key_cands if k in wm), None)
+            if found_k is None:
                 raise SystemExit(f"REFUSE: lm_head.weight not found in {idx_p}")
-            st_path = src_path / wm["lm_head.weight"]
+            st_cands = [src_path / wm[found_k]]
         else:
-            st_path = src_path / "model.safetensors"
-            if not st_path.is_file():
-                cands = sorted(src_path.glob("*.safetensors"))
-                st_path = cands[0] if cands else st_path
+            st_single = src_path / "model.safetensors"
+            st_cands = [st_single] if st_single.is_file() else sorted(src_path.glob("*.safetensors"))
     else:
-        st_path = src_path
-    if not st_path.is_file():
-        raise SystemExit(f"REFUSE: safetensors file not found: {st_path}")
-    with open(st_path, "rb") as f:
-        hlen = struct.unpack("<Q", f.read(8))[0]
-        hdr = json.loads(f.read(hlen).decode("utf-8"))
-    if "lm_head.weight" not in hdr:
-        raise SystemExit(f"REFUSE: lm_head.weight not found in {st_path}")
-    return st_path, hdr["lm_head.weight"], 8 + hlen
+        st_cands = [src_path]
+    if not st_cands or not any(p.is_file() for p in st_cands):
+        raise SystemExit(f"REFUSE: safetensors file not found: {src_path}")
+    for st_path in st_cands:
+        if not st_path.is_file():
+            continue
+        with open(st_path, "rb") as f:
+            hlen = struct.unpack("<Q", f.read(8))[0]
+            hdr = json.loads(f.read(hlen).decode("utf-8"))
+        for k in key_cands:
+            if k in hdr:
+                return st_path, hdr[k], 8 + hlen
+    raise SystemExit(f"REFUSE: lm_head.weight not found in {src_path}")
 
 
 def _read_safetensor_rows_f32(f: Any, data_base: int, meta: dict[str, Any], r0: int, r1: int) -> np.ndarray:
@@ -1478,6 +1513,7 @@ def check_head_proxy(src_path: Path, dst_bin: Path, sample_rows: int = 128) -> N
     pm = pack["matrices"][HEAD_PROXY_NAME]
     rows, cols = int(meta["shape"][0]), int(meta["shape"][1])
     assert pm["gear"] == "PTQ1" and pm["rows"] == rows and pm["cols"] == cols
+    assert pm["special_gear"] is None and pm["special_data_off"] == 0 and pm["special_data_bytes"] == 0
     signs = pack["signs"][pm["rot_sign_idx"]]["data"]
     rb_p = row_bytes_for_gear("PTQ1", cols)
 
@@ -1486,6 +1522,11 @@ def check_head_proxy(src_path: Path, dst_bin: Path, sample_rows: int = 128) -> N
         check_ids += list(range(max(len(check_ids), rows - sample_rows // 2), rows))
     worst = 0.0
     with open(st_path, "rb") as sf, open(dst_bin, "rb") as pf:
+        if pm["special_count"] > 0:
+            pf.seek(pm["special_ids_off"])
+            got_sp_ids = np.frombuffer(pf.read(pm["special_count"] * 4), dtype="<u4")
+            if len(got_sp_ids) != pm["special_count"] or int(got_sp_ids.max()) >= rows or len(np.unique(got_sp_ids)) != len(got_sp_ids):
+                raise SystemExit(f"FAIL: head_proxy special_ids invalid (count={pm['special_count']})")
         for rid in check_ids:
             w_f32 = _read_safetensor_rows_f32(sf, data_base, meta, rid, rid + 1)
             w_rot = _fwht_rotate_rows(w_f32, signs)
