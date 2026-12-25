@@ -174,7 +174,9 @@ inline fn setPfState(flags: *u8, st: PfKeyState) void {
 }
 
 /// Recency weight in Q8 [0..256] for an expert last used `age` steps ago.
-/// `confirmed == false` (first-time probationary miss) receives 3/4 bonus until reused.
+/// `confirmed == false` (first-time probationary cold miss) gets only a brief bounded grace
+/// (`3/8` weight while `age <= 8`, `0` afterwards): enough to survive 1-2 steps to earn a second hit
+/// (`0.75 + 0.375*2.5 = 1.69 < 2.0`), while NEVER overriding confirmed 2-hit experts in quiet layers.
 pub inline fn recencyWeightQ8(age: u32, confirmed: bool) u64 {
     const base: u64 = if (age == 0)
         256
@@ -190,7 +192,93 @@ pub inline fn recencyWeightQ8(age: u32, confirmed: bool) u64 {
         48
     else
         0;
-    return if (confirmed) base else ((base * 3) >> 2);
+    if (confirmed) return base;
+    return if (age <= 8) ((base * 3) >> 3) else 0;
+}
+
+/// Shared-first M=2 prefetch candidate selection shared by both `vk_engine.zig` (`planPrefetchNextM2`)
+/// and the trace-driven simulator (`simulateTrace`), ensuring zero policy drift.
+pub const PrefetchCandidates = struct {
+    eids: [8]u32 = undefined,
+    is_shared: [8]bool = @splat(false),
+    cnt: usize = 0,
+};
+
+pub fn selectPrefetchCandidatesM2(
+    next_layer: usize,
+    pf0: []const u32,
+    pf1: []const u32,
+    max_pf: usize,
+    shared_only: bool,
+    key_to_slot: []const i32,
+    absent_ctx: anytype,
+    comptime isAbsentFn: fn (@TypeOf(absent_ctx), usize) bool,
+) PrefetchCandidates {
+    var out: PrefetchCandidates = .{};
+    if (max_pf == 0) return out;
+    var cands: [16]u32 = undefined;
+    var nc: usize = 0;
+    for (pf0) |e0| {
+        for (pf1) |e1| {
+            if (e0 == e1 and nc < 16) {
+                var dup = false;
+                for (cands[0..nc]) |c0| {
+                    if (c0 == e0) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    cands[nc] = e0;
+                    nc += 1;
+                }
+                break;
+            }
+        }
+    }
+    const n_shared = nc;
+    if (!shared_only) {
+        const mlen = @max(pf0.len, pf1.len);
+        for (0..mlen) |i| {
+            if (i < pf0.len and nc < 16) {
+                var dup = false;
+                for (cands[0..nc]) |c0| {
+                    if (c0 == pf0[i]) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    cands[nc] = pf0[i];
+                    nc += 1;
+                }
+            }
+            if (i < pf1.len and nc < 16) {
+                var dup = false;
+                for (cands[0..nc]) |c0| {
+                    if (c0 == pf1[i]) {
+                        dup = true;
+                        break;
+                    }
+                }
+                if (!dup) {
+                    cands[nc] = pf1[i];
+                    nc += 1;
+                }
+            }
+        }
+    }
+    const cap_pf = @min(max_pf, 8);
+    for (cands[0..nc], 0..) |eid, ci| {
+        if (out.cnt >= cap_pf or eid >= 256) break;
+        const key: usize = next_layer * 256 + eid;
+        if (isAbsentFn(absent_ctx, key)) continue;
+        if (key < key_to_slot.len and key_to_slot[key] >= 0) continue;
+        out.eids[out.cnt] = eid;
+        out.is_shared[out.cnt] = (ci < n_shared);
+        out.cnt += 1;
+    }
+    return out;
 }
 
 /// Combined exact cache-policy state: per-layer adaptive residency bonus controller +
@@ -1261,9 +1349,12 @@ pub const SimResult = struct {
     /// Estimated flash stall ms/step assuming 0.55 ms per demand read, 0.25 ms residual stall on k=1 late hit,
     /// and 0.0 ms stall on k>=2 arrived prefetches (exact timing model for UFS 4.0 on S26).
     est_flash_stall_ms_per_step: f64,
-    /// Wyhash over every exact `(step, layer, picks0, picks1)` executed — MUST be bit-identical across all modes!
+    /// Wyhash over every exact executed `(layer, resolved_slot_key)` verified against the live cache
+    /// after demand loading — proves zero routing change AND cache integrity across all modes!
     routing_hash: u64,
     bonus_mean_hits: f64,
+    /// Per-layer decode demand misses (layers 0..39) for verifying quiet-layer non-starvation.
+    layer_misses: [40]u64 = @splat(0),
 };
 
 /// Replay `steps` through a realistic `ExpertCache` simulation matching `vk_engine.zig` invariants:
@@ -1315,6 +1406,7 @@ pub fn simulateTrace(
 
     var flash_loads: u64 = 0;
     var route_hash = std.hash.Wyhash.init(0xCACE_B045);
+    var layer_misses: [40]u64 = @splat(0);
 
     // Async background prefetch flight queue (mirrors ExpertCache bg_active):
     // `bg_ready_layer` is the layer at which the UFS read finishes (launched at L -> ready at L+2,
@@ -1337,7 +1429,7 @@ pub fn simulateTrace(
             decode_stats_base = policy.stats;
             decode_loads_base = flash_loads;
         }
-        policy.beginStep();
+        if (!step.is_prefill) policy.beginStep();
 
         // Age heat at start of step (identical to ExpertCache.ageHeat on layer wrap)
         if (s_idx > 0) {
@@ -1355,9 +1447,6 @@ pub fn simulateTrace(
         for (0..40) |L| {
             const k0: usize = @min(@as(usize, step.n_picks0[L]), top_k);
             const k1: usize = @min(@as(usize, step.n_picks1[L]), top_k);
-            // Exact routing hash: proves zero routing change!
-            route_hash.update(step.picks0[L][0..k0]);
-            route_hash.update(step.picks1[L][0..k1]);
 
             // Poll background prefetch completion (ready once layer >= bg_ready_layer)
             if (bg_active and L >= bg_ready_layer) {
@@ -1433,20 +1522,23 @@ pub fn simulateTrace(
                 const s = key_to_slot[key];
                 if (s >= 0) {
                     prot[ui] = s;
-                    const late = (in_flight_mask & (@as(u16, 1) << @intCast(ui))) != 0;
-                    policy.noteRealHit(L, key, late);
                     if (step.is_prefill) {
-                        heat[key] +|= 1 << 14;
+                        policy.notePrefillTouch(key);
+                        heat[key] +|= if (use_bonus) (@as(u32, 1) << 13) else (@as(u32, 1) << 14);
                     } else {
+                        const late = (in_flight_mask & (@as(u16, 1) << @intCast(ui))) != 0;
+                        policy.noteRealHit(L, key, late);
                         heat[key] +|= policy.demandHeatDelta(L, true, false, @intCast(cache_slots));
                     }
                 }
             }
             // Retire any unused prefetches targeting `<= L` right after hits are accounted,
             // so `L`'s own demand misses immediately reclaim wasted prefetch slots first!
-            policy.finishLayer(L);
-            if (pf_ahead > 0) {
-                policy.appendProtectedSlots(L, &prot, &prot_cnt);
+            if (!step.is_prefill) {
+                policy.finishLayer(L);
+                if (pf_ahead > 0) {
+                    policy.appendProtectedSlots(L, &prot, &prot_cnt);
+                }
             }
 
             // Load demand misses
@@ -1475,8 +1567,25 @@ pub fn simulateTrace(
                     heat[key] +|= if (use_bonus) (@as(u32, 1) << 13) else (@as(u32, 1) << 14);
                 } else {
                     const is_soon = policy.noteRealDemandMiss(L, key);
+                    layer_misses[L] += 1;
                     heat[key] +|= policy.demandHeatDelta(L, false, is_soon, @intCast(cache_slots));
                 }
+            }
+
+            // Verify EVERY executed pick against live cache residency and hash resolved slot keys!
+            for (step.picks0[L][0..k0]) |eid| {
+                const key: usize = L * 256 + eid;
+                const s = key_to_slot[key];
+                if (s < 0 or slot_key[@intCast(s)] != @as(i32, @intCast(key))) return error.CacheCorrupted;
+                const resolved: [2]u8 = .{ @intCast(L), @intCast(slot_key[@intCast(s)] & 0xff) };
+                route_hash.update(&resolved);
+            }
+            for (step.picks1[L][0..k1]) |eid| {
+                const key: usize = L * 256 + eid;
+                const s = key_to_slot[key];
+                if (s < 0 or slot_key[@intCast(s)] != @as(i32, @intCast(key))) return error.CacheCorrupted;
+                const resolved: [2]u8 = .{ @intCast(L), @intCast(slot_key[@intCast(s)] & 0xff) };
+                route_hash.update(&resolved);
             }
 
             // Launch prefetch for target layer `L + pf_dist` during decode
@@ -1506,51 +1615,12 @@ pub fn simulateTrace(
                 policy.notePredicted(tl, pf1_u32[0..n_pf1]);
 
                 if (!bg_active) {
-                    // Shared-first candidate ordering (identical to planPrefetchNextM2)
-                    var cands: [16]u32 = undefined;
-                    var nc: usize = 0;
-                    for (pf0_u32[0..n_pf0]) |e0| {
-                        for (pf1_u32[0..n_pf1]) |e1| {
-                            if (e0 == e1 and nc < 16) {
-                                var dup = false;
-                                for (cands[0..nc]) |c0| if (c0 == e0) {
-                                    dup = true;
-                                    break;
-                                };
-                                if (!dup) {
-                                    cands[nc] = e0;
-                                    nc += 1;
-                                }
-                                break;
-                            }
+                    const neverAbsent = struct {
+                        fn f(_: void, _: usize) bool {
+                            return false;
                         }
-                    }
-                    const n_shared = nc;
-                    const mlen = @max(n_pf0, n_pf1);
-                    for (0..mlen) |i| {
-                        if (i < n_pf0 and nc < 16) {
-                            var dup = false;
-                            for (cands[0..nc]) |c0| if (c0 == pf0_u32[i]) {
-                                dup = true;
-                                break;
-                            };
-                            if (!dup) {
-                                cands[nc] = pf0_u32[i];
-                                nc += 1;
-                            }
-                        }
-                        if (i < n_pf1 and nc < 16) {
-                            var dup = false;
-                            for (cands[0..nc]) |c0| if (c0 == pf1_u32[i]) {
-                                dup = true;
-                                break;
-                            };
-                            if (!dup) {
-                                cands[nc] = pf1_u32[i];
-                                nc += 1;
-                            }
-                        }
-                    }
+                    }.f;
+                    const sel = selectPrefetchCandidatesM2(tl, pf0_u32[0..n_pf0], pf1_u32[0..n_pf1], pf_max, false, key_to_slot, {}, neverAbsent);
 
                     var pf_prot: [64]i32 = @splat(-1);
                     var pf_pcnt: usize = n_uniq;
@@ -1558,11 +1628,10 @@ pub fn simulateTrace(
                     if (pf_ahead > 0) policy.appendProtectedSlots(L, &pf_prot, &pf_pcnt);
 
                     var n_enq: usize = 0;
-                    for (cands[0..nc], 0..) |eid, ci| {
-                        if (n_enq >= pf_max) break;
+                    for (0..sel.cnt) |si| {
+                        const eid = sel.eids[si];
                         const key = tl * 256 + eid;
-                        if (key_to_slot[key] >= 0) continue;
-                        const is_shared = (ci < n_shared);
+                        const is_shared = sel.is_shared[si];
                         const victim: i32 = if (use_bonus or pf_ahead > 0)
                             policy.pickEvictVictimRange(0, cache_slots, slot_key, heat, &.{}, &.{}, pf_prot[0..pf_pcnt], L)
                         else
@@ -1600,6 +1669,14 @@ pub fn simulateTrace(
                         // so k=1 is still in-flight at L+1 (late hit!), while k>=2 finishes before L+k!
                         bg_ready_layer = L + 2;
                     }
+                    // Safety invariant: prefetch must NEVER evict an expert the current layer still needs!
+                    for (uniq[0..n_uniq], 0..) |eid, ui| {
+                        const key: usize = L * 256 + eid;
+                        const s = prot[ui];
+                        if (s < 0 or key_to_slot[key] != s or slot_key[@intCast(s)] != @as(i32, @intCast(key))) {
+                            return error.PrefetchEvictedActiveLayer;
+                        }
+                    }
                 }
             }
         }
@@ -1616,7 +1693,7 @@ pub fn simulateTrace(
             bg_active = false;
             bg_cnt = 0;
         }
-        policy.endStep(40);
+        if (!step.is_prefill) policy.endStep(40);
     }
 
     const decode_stats = if (decode_started) policy.stats.deltaSince(decode_stats_base) else policy.stats;
@@ -1636,6 +1713,7 @@ pub fn simulateTrace(
         .est_flash_stall_ms_per_step = stall_ms,
         .routing_hash = route_hash.final(),
         .bonus_mean_hits = policy.bonusSummary(40).mean_hits,
+        .layer_misses = layer_misses,
     };
 }
 
@@ -1917,4 +1995,103 @@ test "Trace-driven simulator: exact routing bit-identity and policy effectivenes
     try std.testing.expect(bonus.stats.demand_misses < base.stats.demand_misses);
     try std.testing.expect(bonus.stats.soon_reused_evictions < base.stats.soon_reused_evictions);
     try std.testing.expect(both2.est_flash_stall_ms_per_step < base.est_flash_stall_ms_per_step);
+}
+
+test "Zero-change off-mode equivalence with baseline LFU policy" {
+    const st = CachePolicyState.init(.{ .bonus_on = false, .prefetch_ahead = 0 });
+    try std.testing.expectEqual(@as(usize, 1), st.cfg.effectivePrefetchDist());
+    try std.testing.expectEqual(@as(u32, 1 << 16), st.demandHeatDelta(5, true, false, 4096));
+    try std.testing.expectEqual(@as(u32, 1 << 16), st.demandHeatDelta(5, false, false, 4096));
+    try std.testing.expectEqual(@as(u32, 1 << 16), st.demandHeatDelta(5, false, true, 4096));
+
+    const slots: usize = 64;
+    var slot_key: [slots]i32 = undefined;
+    var heat: [NUM_KEYS]u32 = @splat(0);
+    var pinned: [slots]bool = @splat(false);
+    var perm_pinned: [slots]bool = @splat(false);
+    var prng = std.Random.DefaultPrng.init(0x0FF0_CAFE);
+    const rnd = prng.random();
+    for (0..200) |iter| {
+        for (0..slots) |i| {
+            slot_key[i] = if (rnd.uintLessThan(u32, 16) == 0) -1 else @intCast(rnd.uintLessThan(usize, 40 * 256));
+            pinned[i] = (rnd.uintLessThan(u32, 10) == 0);
+            perm_pinned[i] = (i < 4);
+            if (slot_key[i] >= 0) heat[@intCast(slot_key[i])] = rnd.uintLessThan(u32, 16 << 16);
+        }
+        const prot = [_]i32{ 5, 12, 23 };
+        const here = iter % 41;
+        const v_ref = perf_runtime.pickEvictVictimLfuRange(0, slots, &slot_key, &heat, &pinned, &perm_pinned, &prot, here);
+        const v_pol = st.pickEvictVictimRange(0, slots, &slot_key, &heat, &pinned, &perm_pinned, &prot, here);
+        try std.testing.expectEqual(v_ref, v_pol);
+    }
+}
+
+test "ResidencyBonus does not starve quiet layers (unconfirmed cold misses never beat confirmed quiet experts)" {
+    var st = CachePolicyState.init(.{ .bonus_on = true });
+    st.cur_step = 50;
+    // Saturated noisy layer 5 vs quiet layer 0 (bonus decayed to 0)
+    st.layer_bonus[5] = st.cfg.bonus_max_q16;
+    st.layer_bonus[0] = 0;
+
+    const k_noisy_cold: usize = 5 * 256 + 1; // 1-shot unconfirmed cold miss in noisy layer
+    const k_quiet_conf: usize = 0 * 256 + 2; // confirmed 2-hit expert in quiet layer
+    var slot_key = [2]i32{ @intCast(k_noisy_cold), @intCast(k_quiet_conf) };
+    var heat: [NUM_KEYS]u32 = @splat(0);
+    heat[k_noisy_cold] = st.demandHeatDelta(5, false, false, 3200); // 0.75 << 16
+    heat[k_quiet_conf] = 2 << 16;
+
+    st.last_use_step[k_noisy_cold] = 50;
+    st.key_flags[k_noisy_cold] = 0; // unconfirmed probationary cold miss
+    st.last_use_step[k_quiet_conf] = 49;
+    st.key_flags[k_quiet_conf] = FLAG_CONFIRMED;
+
+    // Victim MUST be the unconfirmed cold miss (slot 0), NEVER the confirmed quiet expert (slot 1)!
+    const v = st.pickEvictVictimRange(0, 2, &slot_key, &heat, &.{}, &.{}, &.{}, 10);
+    try std.testing.expectEqual(@as(i32, 0), v);
+
+    // Also verify on a full heterogeneous Zipf trace (both 3200-slot tight & 4800-slot full):
+    // quiet layers (l % 4 == 0, narrow alpha=1.20) must not suffer a starvation spike.
+    const a = std.testing.allocator;
+    const steps = try generateSyntheticTrace(a, .{
+        .n_steps = 200,
+        .phase_len = 50,
+        .prefill_steps = 0,
+        .seed = 0x20261229,
+    });
+    defer a.free(steps);
+
+    for ([_]usize{ 3200, 4800 }) |slots| {
+        const base = try simulateTrace(a, steps, slots, 2, .baseline, 8);
+        const bonus = try simulateTrace(a, steps, slots, 2, .bonus_only, 8);
+        var quiet_base: u64 = 0;
+        var quiet_bonus: u64 = 0;
+        for (0..40) |l| {
+            if (l % 4 == 0) {
+                quiet_base += base.layer_misses[l];
+                quiet_bonus += bonus.layer_misses[l];
+            }
+        }
+        // Quiet layers must stay well bounded (no starvation: at most +10% tolerance or <= base + 25).
+        try std.testing.expect(quiet_bonus <= quiet_base + @max(@as(u64, 25), quiet_base / 10));
+    }
+}
+
+test "Pending prefetch slots are protected from eviction before target layer executes" {
+    const a = std.testing.allocator;
+    const steps = try generateSyntheticTrace(a, .{
+        .n_steps = 100,
+        .phase_len = 40,
+        .prefill_steps = 0,
+        .seed = 0x20261230,
+    });
+    defer a.free(steps);
+
+    // Even at k=2 and k=3 on a tight 3200-slot cache, pending upcoming-layer prefetch slots
+    // must never be evicted by intermediate layers (pf_evicted == 0) and active layer slots
+    // must never be evicted (checked internally by simulateTrace -> PrefetchEvictedActiveLayer).
+    for ([_]SimPolicyMode{ .prefetch_k2, .prefetch_k3, .bonus_k2, .bonus_k3 }) |m| {
+        const r = try simulateTrace(a, steps, 3200, 2, m, 8);
+        try std.testing.expectEqual(@as(u64, 0), r.stats.pf_evicted);
+        try std.testing.expectEqual(r.stats.pf_issued, r.stats.pf_used + r.stats.pf_wasted + r.stats.pf_evicted);
+    }
 }

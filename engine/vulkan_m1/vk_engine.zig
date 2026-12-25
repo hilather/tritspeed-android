@@ -3355,76 +3355,28 @@ const ExpertCache = struct {
         if (ec.policy.cfg.prefetch_ahead > 0 and ec.policy.pending_cnt > 0) {
             ec.policy.appendProtectedSlots(ec.heat_here, &pf_prot, &pcnt);
         }
-        var cands: [16]u32 = undefined;
-        var nc: usize = 0;
-        for (pf0) |e0| {
-            for (pf1) |e1| {
-                if (e0 == e1 and nc < 16) {
-                    var dup = false;
-                    for (cands[0..nc]) |c0| {
-                        if (c0 == e0) { dup = true; break; }
-                    }
-                    if (!dup) {
-                        cands[nc] = e0;
-                        nc += 1;
-                    }
-                    break;
-                }
+        const isAbsent = struct {
+            fn f(ctx: *const ExpertCache, key: usize) bool {
+                return ctx.ts_on and ctx.ts_ents[key].absent;
             }
-        }
-        const n_shared = nc;
-        if (!shared_only) {
-            const mlen = @max(pf0.len, pf1.len);
-            for (0..mlen) |i| {
-                if (i < pf0.len and nc < 16) {
-                    var dup = false;
-                    for (cands[0..nc]) |c0| {
-                        if (c0 == pf0[i]) { dup = true; break; }
-                    }
-                    if (!dup) {
-                        cands[nc] = pf0[i];
-                        nc += 1;
-                    }
-                }
-                if (i < pf1.len and nc < 16) {
-                    var dup = false;
-                    for (cands[0..nc]) |c0| {
-                        if (c0 == pf1[i]) { dup = true; break; }
-                    }
-                    if (!dup) {
-                        cands[nc] = pf1[i];
-                        nc += 1;
-                    }
-                }
-            }
-        }
-        var sel_eids: [8]u32 = undefined;
-        var sel_shared: [8]bool = @splat(false);
-        var n_sel: usize = 0;
-        const cap_pf = @min(max_pf, 8);
-        for (cands[0..nc], 0..) |eid, ci| {
-            if (n_sel >= cap_pf or eid >= 256) break;
-            const key: usize = next_layer * 256 + eid;
-            if (ec.ts_on and ec.ts_ents[key].absent) continue;
-            if (ec.key_to_slot[key] >= 0) continue;
-            sel_eids[n_sel] = eid;
-            sel_shared[n_sel] = (ci < n_shared);
-            n_sel += 1;
-        }
-        if (n_sel == 0) return out;
+        }.f;
+        const sel = cache_policy.selectPrefetchCandidatesM2(next_layer, pf0, pf1, max_pf, shared_only, ec.key_to_slot, ec, isAbsent);
+        if (sel.cnt == 0) return out;
 
         // Pick victims first; when pf_guard is on, never evict a hot active expert (heat >= 1<<16)
         // for a low-confidence single-token prefetch guess (<45% accurate), preventing warm-cache thrashing!
-        for (sel_eids[0..n_sel], 0..) |eid, si| {
+        for (0..sel.cnt) |si| {
+            const eid = sel.eids[si];
+            const is_shared = sel.is_shared[si];
             const key: usize = next_layer * 256 + eid;
             const pslot = ec.evictVictimForKey(key, pf_prot[0..pcnt]);
             const psu: usize = @intCast(pslot);
             if (ec.usePolicyEvict()) {
-                if (ec.policy.shouldGuardPrefetchVictim(ec.slot_key[psu], &ec.heat, sel_shared[si], pf_guard)) {
+                if (ec.policy.shouldGuardPrefetchVictim(ec.slot_key[psu], &ec.heat, is_shared, pf_guard)) {
                     ec.policy.stats.pf_guard_skips += 1;
                     continue;
                 }
-            } else if (pf_guard and !sel_shared[si] and ec.evict_lfu and ec.slot_key[psu] >= 0) {
+            } else if (pf_guard and !is_shared and ec.evict_lfu and ec.slot_key[psu] >= 0) {
                 const vheat = ec.heat[@intCast(ec.slot_key[psu])];
                 if (vheat >= (@as(u32, 1) << 16)) {
                     ec.policy.stats.pf_guard_skips += 1;
@@ -3433,7 +3385,7 @@ const ExpertCache = struct {
             }
             out.pf_eids[out.n_enq] = eid;
             out.pf_slots[out.n_enq] = pslot;
-            if (sel_shared[si]) out.has_shared = true;
+            if (is_shared) out.has_shared = true;
             out.n_enq += 1;
             if (pcnt < pf_prot.len) {
                 pf_prot[pcnt] = pslot;
