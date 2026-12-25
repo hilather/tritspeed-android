@@ -48,7 +48,34 @@ public final class ModelCatalogTest {
         testStateKeyingPreservedAcrossSwitchAndModelDelete();
         testCachedManifestLoadEntries();
         testActiveModelInSpeedFooter();
+        testFormatSizeSummaryConsistency();
         System.out.println("ModelCatalogTest ok");
+    }
+
+    private static void testFormatSizeSummaryConsistency() throws Exception {
+        List<ModelCatalog.ModelEntry> defaults = ModelCatalog.defaultEntries();
+        ModelCatalog.ModelEntry twin = ModelCatalog.findById(defaults, ModelCatalog.ID_TWINPLANE);
+        // Not installed -> clearly labels experts estimate
+        String uninstalled = ModelCatalog.formatSizeSummary(null, twin);
+        check(uninstalled.contains("13.00 GB") && uninstalled.contains("experts"),
+                "uninstalled default should label experts estimate: " + uninstalled);
+
+        // Installed with both pack file and extra model files (e.g. dense weights) -> shows folder + experts
+        File tmpDir = Files.createTempDirectory("tf-size-test").toFile();
+        try {
+            File pack = new File(tmpDir, twin.packFile);
+            Files.write(pack.toPath(), new byte[1024]);
+            File dense = new File(tmpDir, "model-00001-of-00011.safetensors");
+            try (java.io.RandomAccessFile raf = new java.io.RandomAccessFile(dense, "rw")) {
+                raf.setLength(300L * 1024L * 1024L);
+            }
+            String installed = ModelCatalog.formatSizeSummary(tmpDir, twin);
+            check(installed.contains("folder") && installed.contains("experts"),
+                    "installed model with dense weights should label both folder and experts: " + installed);
+        } finally {
+            for (File f : tmpDir.listFiles()) f.delete();
+            tmpDir.delete();
+        }
     }
 
     private static void testDefaultsAndCapsGating() {

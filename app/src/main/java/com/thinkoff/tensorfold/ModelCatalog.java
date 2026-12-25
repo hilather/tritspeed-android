@@ -182,7 +182,7 @@ final class ModelCatalog {
                 ID_TWINPLANE,
                 "Qwen4 Twinplane",
                 "Twinplane",
-                "Best quality (~13 GB experts). Streams experts from storage through the default expert cache.",
+                "Best quality (~13 GB expert pack + base model files). Streams experts from storage through the default expert cache.",
                 FOLDER_TWINPLANE,
                 PackKind.TWINPLANE,
                 PACK_TWINPLANE,
@@ -884,6 +884,39 @@ final class ModelCatalog {
             for (File k : kids) sum += installedSizeBytes(k);
         }
         return sum;
+    }
+
+    /** Size in bytes of the model's ternary expert pack file in {@code modelDir}, or 0 if absent. */
+    static long packFileSizeBytes(File modelDir, ModelEntry entry) {
+        if (modelDir == null || entry == null || entry.packFile == null || entry.packFile.isEmpty()) return 0L;
+        File pack = new File(modelDir, entry.packFile);
+        return (pack.isFile() && pack.length() > 0L) ? pack.length() : 0L;
+    }
+
+    /**
+     * Single-source size label shared by Model Manager, quick model picker, and welcome install cards.
+     * Always states whether a size is the whole model folder on disk or the expert pack size so both
+     * screens stay consistent and transparent.
+     */
+    static String formatSizeSummary(File modelDir, ModelEntry entry) {
+        long folderBytes = installedSizeBytes(modelDir);
+        long packBytes = packFileSizeBytes(modelDir, entry);
+        if (folderBytes > 0L) {
+            if (packBytes > 0L && folderBytes > packBytes + (256L * 1024L * 1024L)) {
+                return ModelDownloader.formatBytes(folderBytes) + " folder ("
+                        + ModelDownloader.formatBytes(packBytes) + " experts)";
+            }
+            if (packBytes > 0L) {
+                return ModelDownloader.formatBytes(folderBytes) + " folder";
+            }
+            return ModelDownloader.formatBytes(folderBytes) + " folder";
+        }
+        if (entry != null && entry.totalBytes > 0L) {
+            return entry.hasDownloadFiles()
+                    ? (ModelDownloader.formatBytes(entry.totalBytes) + " download")
+                    : ("~" + ModelDownloader.formatBytes(entry.totalBytes) + " experts");
+        }
+        return "size from manifest";
     }
 
     static long deleteModelFiles(File extFilesDir, ModelEntry entry) {

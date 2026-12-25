@@ -53,6 +53,32 @@ locations (or honors explicit environment variables), compiles the in-tree `engi
 `libtensorfold_vulkan.so` (`-O ReleaseFast`, 16 KB pages), compiles `libtensorfold_chat.so`,
 strips debug symbols into `app/src/main/jniLibs/arm64-v8a/`, and builds the APK with Gradle.
 
+### How Gradle Picks Up Engine Libraries
+
+`app/src/main/jniLibs/` is gitignored so compiled `.so` binaries are never committed. Gradle
+packages everything under `app/src/main/jniLibs/arm64-v8a/` into the APK's `lib/arm64-v8a/`:
+
+- **Required engine libraries** (built and stripped into `app/src/main/jniLibs/arm64-v8a/` by
+  `sh scripts/build-native.sh`):
+  - `app/src/main/jniLibs/arm64-v8a/libtensorfold_vulkan.so` — TensorFold Vulkan engine
+    (compiled by `engine/vulkan_m1/build_android_lib.sh`)
+  - `app/src/main/jniLibs/arm64-v8a/libtensorfold_chat.so` — JNI bridge
+    (`app/src/main/cpp/chat_jni.c`)
+- **Optional Hexagon NPU skeleton** (enables the experimental NPU prompt-reading option in
+  Settings on Snapdragon Hexagon v81 devices):
+  - `app/src/main/jniLibs/arm64-v8a/libhmx_prefill_skel.so` — built automatically by
+    `scripts/build-native.sh` when `HEXAGON_SDK_ROOT` is set (via `scripts/build-hmx-skel.sh`),
+    or built without the Qualcomm SDK by running `sh scripts/build-hmx-skel-cleanroom.sh`
+    *after* `scripts/build-native.sh` and before `./gradlew`.
+- **Prebuilt libraries**: if you already built the `.so` files elsewhere, copy both
+  `libtensorfold_vulkan.so` and `libtensorfold_chat.so` (and optionally `libhmx_prefill_skel.so`)
+  into `app/src/main/jniLibs/arm64-v8a/` before running `./gradlew assembleDebug` or
+  `./gradlew assembleRelease`.
+- **Missing-library guard**: Gradle's `verifyNativeLibs` task runs automatically before both
+  debug and release APK packaging and fails loudly if either required `.so` is missing from
+  `app/src/main/jniLibs/arm64-v8a/`. To run a non-runnable UI-only compile check without building
+  native libraries, pass `-PTF_ALLOW_MISSING_NATIVE_LIBS=true`.
+
 ### Run Tests
 
 ```sh

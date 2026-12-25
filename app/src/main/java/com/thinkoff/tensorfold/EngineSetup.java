@@ -103,7 +103,22 @@ final class EngineSetup {
 
     /** Legacy helper kept for compatibility: true when 2-bit experts are selected. */
     static boolean fastModeOn(Context c) {
-        return expertBits(c) == 2;
+        return expertBits(c) == 2 && !ternaryPackActive(c);
+    }
+
+    /**
+     * True when the active model has its own ternary expert pack on the phone (twinplane, sinkguard, One-Plane).
+     * The 2-bit setting quantises the stock NVFP4 experts at load and drops the pack, which replaces the model,
+     * so for these models the 2-bit choice is ignored and its controls are hidden. The 2-bit engine path stays
+     * for a model folder with no pack.
+     */
+    /** Pure-Java rule: 2-bit runs only when asked for, not One-Plane, and the model has no ternary pack. */
+    static boolean effectiveTwoBit(boolean isOnePlane, boolean twoBitExperts, File ternaryPack) {
+        return !isOnePlane && twoBitExperts && ternaryPack == null;
+    }
+
+    static boolean ternaryPackActive(Context c) {
+        return activeModelPackFile(c) != null;
     }
 
     // ---------- 5b: Speed & cache readout ----------
@@ -340,6 +355,29 @@ final class EngineSetup {
     /** Free memory the engine wants for full speed (largest cache + dense/Android reserve + extra KV for window). */
     static long memWantMb(int window, int kvBytesPerToken) {
         return MAX_CACHE_MB + 1500L + ContextWindow.extraKvMb(window, kvBytesPerToken);
+    }
+
+    /**
+     * True when free memory meets the full-speed target at the displayed 0.1 GB precision,
+     * so the memory card never tells the user "6.8 GB free / needs 6.8 GB free; close apps".
+     */
+    static boolean hasEnoughMemForFullSpeed(long availMb, long wantMb) {
+        if (availMb >= wantMb) return true;
+        long availTenths = Math.round(availMb * 10.0 / 1024.0);
+        long wantTenths = Math.round(wantMb * 10.0 / 1024.0);
+        return availTenths >= wantTenths;
+    }
+
+    /** Formats the Home memory card text plainly, advising to close apps only when below the full-speed need. */
+    static String formatMemoryCard(long availMb, long totalMb, int window, int kvBytesPerToken) {
+        long wantMb = memWantMb(window, kvBytesPerToken);
+        boolean ok = hasEnoughMemForFullSpeed(availMb, wantMb);
+        String detail = ok
+                ? "Enough memory for full speed"
+                : String.format(Locale.US, "Needs %.1f GB free for full speed — close other apps for a bigger cache",
+                        wantMb / 1024.0);
+        return String.format(Locale.US, "Memory: %.1f GB free of %.1f GB (window %s)\n%s",
+                availMb / 1024.0, totalMb / 1024.0, ContextWindow.formatCount(window), detail);
     }
 
     /**
@@ -620,8 +658,10 @@ final class EngineSetup {
         File activeDir = modelDir(c);
         boolean allowHeretic = active == null ? hereticOn(c) : (active.hereticEdit && hereticOn(c));
         boolean isOnePlane = active != null && active.packKind == ModelCatalog.PackKind.ONEPLANE;
-        boolean effectiveTwoBit = !isOnePlane && twoBitExperts;
-        File packFile = effectiveTwoBit ? null : resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
+        File ternaryPack = resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
+        // A model with its own ternary pack never runs as 2-bit: that would drop the pack (see ternaryPackActive).
+        boolean effectiveTwoBit = effectiveTwoBit(isOnePlane, twoBitExperts, ternaryPack);
+        File packFile = effectiveTwoBit ? null : ternaryPack;
         boolean usePack = (packFile != null);
         File ternaryBodyFile = resolveTernaryBodyPack(active, activeDir);
         boolean useTernaryBody = (ternaryBodyFile != null);
