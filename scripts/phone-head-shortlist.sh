@@ -95,9 +95,18 @@ run_turn() {
 
 parse_perf() {
     local err_file="$1"
-    python3 - "$err_file" <<'PY'
+    local want_sl="$2"
+    python3 - "$err_file" "$want_sl" <<'PY'
 import re, sys
 txt = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+want_sl = int(sys.argv[2])
+active_sl = "NA"
+em = re.search(r"VK_ENGINE_READY[^\n]*?\bhead_shortlist=(\d+)", txt)
+if em:
+    active_sl = em.group(1)
+if want_sl > 0 and (active_sl == "NA" or int(active_sl) == 0):
+    print(f"ERROR: requested TF_VK_HEAD_SHORTLIST={want_sl} but engine reported head_shortlist={active_sl} (check BODY_TS / HEAD_PROXY)", file=sys.stderr)
+    sys.exit(1)
 tok_s = gen = mtp_acc = chat_misses = "NA"
 m = re.search(
     r"VK_CHAT_DONE\s+generated=(\d+)\s+decode_ms=\d+\s+\(([0-9.]+)\s+tok/s\)\s+mtp_acc=(\d+/\d+)\s+hits=\d+\s+misses=(\d+)",
@@ -117,7 +126,7 @@ sm = list(re.finditer(r"VK_STEP_TIMING[^\n]*?total=([0-9.]+)[^\n]*?demand_misses
 if sm:
     step_ms, step_misses = sm[-1].groups()
 print(
-    f"gen={gen} decode_tps={tok_s} mtp_acc={mtp_acc} step_ms={step_ms} misses_per_step={step_misses} "
+    f"active_sl={active_sl} gen={gen} decode_tps={tok_s} mtp_acc={mtp_acc} step_ms={step_ms} misses_per_step={step_misses} "
     f"lm_head_ms={head_ms} proxy_ms={proxy_ms} topn_ms={topn_ms} rescore_ms={rescore_ms} "
     f"head_total_ms={head_total} head_pct={head_pct}% mtp_lm_ms={mtp_lm}"
 )
@@ -134,7 +143,7 @@ for mode in "off:0" "on:${SHORTLIST_N}"; do
     run_turn "prof_${tag}" \
         "TF_VK_HEAD_SHORTLIST=${sl} TF_VK_GPU_PROF=1 TF_VK_CHAT_MAX_TOKENS=${MAX_TOK_SHORT} TF_VK_REASONING_EFFORT=off" \
         "$SHORT_MSG"
-    stats=$(parse_perf "$LOG_DIR/prof_${tag}.err")
+    stats=$(parse_perf "$LOG_DIR/prof_${tag}.err" "$sl")
     echo "HEAD_SL_SUMMARY test=gpu_prof mode=${tag} shortlist=${sl} ${stats}"
     sleep "$COOL_SLEEP_S"
 done
@@ -146,7 +155,7 @@ for mode in "off:0" "on:${SHORTLIST_N}"; do
     run_turn "short_${tag}" \
         "TF_VK_HEAD_SHORTLIST=${sl} TF_VK_STEP_TIMING=1 TF_VK_CHAT_MAX_TOKENS=${MAX_TOK_SHORT} TF_VK_REASONING_EFFORT=off" \
         "$SHORT_MSG"
-    stats=$(parse_perf "$LOG_DIR/short_${tag}.err")
+    stats=$(parse_perf "$LOG_DIR/short_${tag}.err" "$sl")
     echo "HEAD_SL_SUMMARY test=short_prompt mode=${tag} shortlist=${sl} ${stats}"
     sleep "$COOL_SLEEP_S"
 done
@@ -158,7 +167,7 @@ for mode in "off:0" "on:${SHORTLIST_N}"; do
     run_turn "think_high_${tag}" \
         "TF_VK_HEAD_SHORTLIST=${sl} TF_VK_STEP_TIMING=1 TF_VK_CHAT_MAX_TOKENS=${MAX_TOK_THINK} TF_VK_REASONING_EFFORT=high" \
         "$THINK_MSG"
-    stats=$(parse_perf "$LOG_DIR/think_high_${tag}.err")
+    stats=$(parse_perf "$LOG_DIR/think_high_${tag}.err" "$sl")
     echo "HEAD_SL_SUMMARY test=thinking_high mode=${tag} shortlist=${sl} ${stats}"
     sleep "$COOL_SLEEP_S"
 done
@@ -166,7 +175,7 @@ done
 # 4. 50-item public trivia spot check (runs in a single fold8-vk-chat process per mode -> 1 model load!)
 if [ "$SKIP_TRIVIA" -eq 0 ]; then
     python3 - "$LOG_DIR" "$PHONE_DIR" "$MODEL_DIR" "$COMMON_ENV" "$SHORTLIST_N" "${ADB_SERIAL:-}" <<'PY'
-import json, shlex, subprocess, sys
+import json, re, shlex, subprocess, sys
 
 log_dir, phone_dir, model_dir, common_env, sl_n, serial = sys.argv[1:7]
 adb = ["adb"] + (["-s", serial] if serial else [])
@@ -206,7 +215,7 @@ ITEMS = [
     ("Who wrote the novel 1984?", ["orwell"]),
     ("What is the capital of Brazil?", ["brasilia", "brasília"]),
     ("How many planets are in our Solar System?", ["8", "eight"]),
-    ("Which vitamin is primarily produced in human skin by sunlight?", ["vitamin d", " d"]),
+    ("Which vitamin is primarily produced in human skin by sunlight?", ["vitamin d", "d"]),
     ("What is the smallest prime number?", ["2", "two"]),
     ("In which mountain range is Mount Everest located?", ["himalaya"]),
     ("What is the chemical formula for table salt?", ["nacl", "sodium chloride"]),
@@ -249,37 +258,50 @@ def run_set(tag, sl):
     )
     with open(f"{log_dir}/trivia50_{tag}.log", "w", encoding="utf-8") as f:
         f.write(res.stdout)
+    em = re.search(r"VK_ENGINE_READY[^\n]*?\bhead_shortlist=(\d+)", res.stdout)
+    active_sl = int(em.group(1)) if em else -1
+    if int(sl) > 0 and active_sl <= 0:
+        raise SystemExit(f"ERROR: trivia50 mode={tag} requested shortlist={sl} but engine reported head_shortlist={active_sl}")
     turns = res.stdout.split("=== TURN ")
     outs, ids_list = [], []
     for k in range(1, len(ITEMS) + 1):
         body = turns[k] if k < len(turns) else ""
-        # Strip the "k ===" header line
+        # Strip the "k ===" header line; collect answer lines strictly between VK_CHAT_PROFILE and VK_CHAT_IDS/DONE
+        # so Turn-1 load/pin/driver stderr never pollutes Turn-1's extracted answer.
         body_lines = body.splitlines()[1:] if body else []
         tok_ids = ""
         ans_lines = []
+        in_gen = False
         for ln in body_lines:
+            if ln.startswith("VK_CHAT_PROFILE "):
+                in_gen = True
+                continue
             if ln.startswith("VK_CHAT_IDS "):
                 tok_ids = ln[len("VK_CHAT_IDS "):].strip()
-            elif ln.startswith("VK_"):
+                in_gen = False
                 continue
-            else:
-                ans_lines.append(ln)
+            if ln.startswith("VK_THINK_SPLIT ") or ln.startswith("VK_CHAT_DONE "):
+                in_gen = False
+                continue
+            if not in_gen or ln.startswith("VK_") or ln.startswith("[vk_"):
+                continue
+            ans_lines.append(ln)
         outs.append("\n".join(ans_lines).strip())
         ids_list.append(tok_ids)
     hits = 0
     for ans_txt, (_q, ans) in zip(outs, ITEMS):
         low = ans_txt.lower()
-        if any(a in low for a in ans):
+        if any(re.search(r"(?<!\w)" + re.escape(a) + r"(?!\w)", low) for a in ans):
             hits += 1
     with open(f"{log_dir}/trivia50_{tag}.json", "w", encoding="utf-8") as f:
         json.dump([{"answer": a, "ids": i} for a, i in zip(outs, ids_list)], f, indent=1)
-    return outs, ids_list, hits
+    return outs, ids_list, hits, active_sl
 
-off_outs, off_ids, off_hits = run_set("off", "0")
-on_outs, on_ids, on_hits = run_set("on", sl_n)
+off_outs, off_ids, off_hits, off_sl = run_set("off", "0")
+on_outs, on_ids, on_hits, on_sl = run_set("on", sl_n)
 exact_agree = sum(1 for a, b in zip(off_ids, on_ids) if a and a == b)
 text_agree = sum(1 for a, b in zip(off_outs, on_outs) if a == b)
-print(f"HEAD_SL_SUMMARY test=trivia50 mode=off shortlist=0 correct={off_hits}/50")
-print(f"HEAD_SL_SUMMARY test=trivia50 mode=on shortlist={sl_n} correct={on_hits}/50 token_exact_agree={exact_agree}/50 text_agree={text_agree}/50")
+print(f"HEAD_SL_SUMMARY test=trivia50 mode=off shortlist=0 active_sl={off_sl} correct={off_hits}/50")
+print(f"HEAD_SL_SUMMARY test=trivia50 mode=on shortlist={sl_n} active_sl={on_sl} correct={on_hits}/50 token_exact_agree={exact_agree}/50 text_agree={text_agree}/50")
 PY
 fi
