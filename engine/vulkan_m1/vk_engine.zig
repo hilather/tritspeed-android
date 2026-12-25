@@ -96,6 +96,7 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_open(pipes: [*]const TfVkSpv, pipe_count: u32) ?*anyopaque;
     pub extern "c" fn tf_vk_l0_close(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
+    pub extern "c" fn tf_vk_l0_audit_allocs(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_make_set(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, count: u32) i32;
     pub extern "c" fn tf_vk_l0_make_set_ranged(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, offsets: [*]const u64, ranges: [*]const u64, count: u32) i32;
     pub extern "c" fn tf_vk_l0_begin(ctx: *anyopaque) c_int;
@@ -4072,7 +4073,6 @@ pub const VkQwen4Engine = struct {
             }
             break :blk false;
         };
-        const m2_mult: usize = if (want_mtp) 2 else 1;
         const m4_mult: usize = if (want_mtp) 4 else 1;
 
         const ck_tok_pre = envPrefillChunk();
@@ -4314,7 +4314,7 @@ pub const VkQwen4Engine = struct {
                 const dt = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.dt_bias", .{L}), VH, false, load_scratch);
                 const gnorm = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.linear_attn.norm.weight", .{L}), 128, false, load_scratch);
                 const b_conv = try VkBuf.alloc(vk, (if (want_mtp) @as(usize, 5) else 1) * 3 * CH * 2);
-                const b_state = try VkBuf.alloc(vk, m2_mult * VH * 128 * 128 * 4);
+                const b_state = try VkBuf.alloc(vk, VH * 128 * 128 * 4);
                 const b_undo = try VkBuf.alloc(vk, (if (want_mtp) @as(usize, 3) else 1) * VH * 260 * 4);
                 @memset(b_conv.asU16(), 0);
                 @memset(b_state.asF32(), 0);
@@ -5212,6 +5212,7 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
+        if (eng.ec.audit_on) c.tf_vk_l0_audit_allocs(vk);
         std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, if (eng.ec.aux_two) eng.ec.slots - eng.ec.slots_p2 else eng.ec.slots_p2, if (eng.ec.aux_two) eng.ec.slots_p2 else eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
         return eng;
     }
@@ -5376,6 +5377,7 @@ pub const VkQwen4Engine = struct {
         if (hdr.sig != sig or hdr.shape != eng.stateShape()) return error.StateMismatch;
         if (hdr.stepped_len == 0 or hdr.pos != hdr.stepped_len or hdr.pos > eng.MAX_CTX or hdr.stepped_len > eng.stepped_ids.len or hdr.mtp_pos > eng.MAX_CTX) return error.StateFormat;
         if ((hdr.has_mtp != 0) != (eng.mtp != null) or hdr.mtp_pos > hdr.pos) return error.StateMismatch;
+        if (hdr.cur_bank >= 2 or hdr.conv_bank >= 5 or hdr.gdn_pending_undo > 3 or (hdr.gdn_pending != 0) != (hdr.gdn_pending_undo > 0)) return error.StateFormat;
         // From here on the engine's own state is overwritten: any failure leaves it reset (a normal full read follows).
         eng.stepped_len = 0;
         eng.reset();
@@ -6515,7 +6517,42 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2_t1, &pc_am, 0, ibuf, sb + 16 * 16);
     }
 
-    /// Sync speculative 5-bank conv_bank and multi-step gdn_pending_undo back to 2-bank cur_bank
+    /// Replay pending accepted draft-token rank-1 steps onto the single-bank DeltaNet state when at least
+    /// `min_pending` steps are queued. Uses the exact same FMA order as gdn_recur_m2 / gdn_recur_spec.
+    fn flushGdnPending(eng: *VkQwen4Engine, min_pending: u32) void {
+        if (eng.gdn_pending_undo < min_pending) return;
+        const bank_elems: usize = @as(usize, eng.VH) * 128 * 128;
+        const undo_step_stride: usize = @as(usize, eng.VH) * 260;
+        for (0..eng.mc.layers) |L| {
+            if (eng.layers[L].b_state) |bs| {
+                if (eng.layers[L].b_undo) |bu| {
+                    const st = bs.asF32()[0..bank_elems];
+                    const un = bu.asF32();
+                    for (0..eng.gdn_pending_undo) |u| {
+                        const ubase = u * undo_step_stride;
+                        for (0..eng.VH) |h| {
+                            const h_off = h * 128 * 128;
+                            const uh = ubase + h * 260;
+                            const dec = un[uh];
+                            const ks = un[uh + 1 ..][0..128];
+                            const cs = un[uh + 129 ..][0..128];
+                            for (0..128) |j| {
+                                const kj = ks[j];
+                                const row = st[h_off + j * 128 ..][0..128];
+                                for (0..128) |d| {
+                                    row[d] = @mulAdd(f32, row[d], dec, kj * cs[d]);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        eng.gdn_pending_undo = 0;
+        eng.gdn_pending = false;
+    }
+
+    /// Sync speculative 5-bank conv_bank and multi-step (>1) gdn_pending_undo back to 2-bank cur_bank
     /// before entering stepPair or prefillChunk (e.g. on Turn 2 of multi-turn chat). Zero cost during decode.
     fn syncSpecToM2(eng: *VkQwen4Engine) void {
         if (eng.conv_bank != eng.cur_bank) {
@@ -6535,38 +6572,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             }
             eng.conv_bank = eng.cur_bank;
         }
-        if (eng.gdn_pending_undo > 1) {
-            const bank_elems: usize = @as(usize, eng.VH) * 128 * 128;
-            const undo_step_stride: usize = @as(usize, eng.VH) * 260;
-            const cur_off = @as(usize, eng.cur_bank) * bank_elems;
-            for (0..eng.mc.layers) |L| {
-                if (eng.layers[L].b_state) |bs| {
-                    if (eng.layers[L].b_undo) |bu| {
-                        const st = bs.asF32()[cur_off..][0..bank_elems];
-                        const un = bu.asF32();
-                        for (0..eng.gdn_pending_undo) |u| {
-                            const ubase = u * undo_step_stride;
-                            for (0..eng.VH) |h| {
-                                const h_off = h * 128 * 128;
-                                const uh = ubase + h * 260;
-                                const dec = un[uh];
-                                const ks = un[uh + 1 ..][0..128];
-                                const cs = un[uh + 129 ..][0..128];
-                                for (0..128) |j| {
-                                    const kj = ks[j];
-                                    const row = st[h_off + j * 128 ..][0..128];
-                                    for (0..128) |d| {
-                                        row[d] = @mulAdd(f32, row[d], dec, kj * cs[d]);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            eng.gdn_pending_undo = 0;
-            eng.gdn_pending = false;
-        }
+        eng.flushGdnPending(2);
     }
 
     pub fn stepPair(eng: *VkQwen4Engine, tok0: u32, tok1: u32, force_accept: ?bool, want_logits: bool) !struct { id0: u32, id1: u32, accepted: bool } {
@@ -6962,8 +6968,8 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         if (is_accept) {
             eng.cur_bank ^= 1;
             eng.conv_bank = eng.cur_bank;
-            eng.gdn_pending = false;
-            eng.gdn_pending_undo = 0;
+            eng.gdn_pending = true;
+            eng.gdn_pending_undo = 1;
             if (eng.pos < eng.stepped_ids.len) {
                 eng.stepped_ids[eng.pos] = tok1;
                 eng.stepped_len = eng.pos + 1;
@@ -6975,8 +6981,8 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
             }
         } else {
             eng.conv_bank = eng.cur_bank;
-            eng.gdn_pending = true;
-            eng.gdn_pending_undo = 1;
+            eng.gdn_pending = false;
+            eng.gdn_pending_undo = 0;
             eng.ple_tail_toks = saved_ple_tail;
             if (force_accept == null) {
                 eng.mtp_rejected += 1;
@@ -7348,14 +7354,10 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         eng.pos += acc;
         eng.conv_bank = (eng.conv_bank + acc) % 5;
         if (eng.mc.ple[1]) eng.ple_tail_toks = saved_ple_tails[acc - 1];
-        if (acc == n_tok) {
-            eng.cur_bank ^= 1;
-            eng.gdn_pending_undo = 0;
-            eng.gdn_pending = false;
-        } else {
-            eng.gdn_pending_undo = acc;
-            eng.gdn_pending = true;
-            if (eng.mtp_vocab_cfg > 0 and ids[acc - 1] >= eng.mtp_vocab_cfg) eng.mtp_hi_misses += 1;
+        eng.gdn_pending_undo = acc - 1;
+        eng.gdn_pending = (acc > 1);
+        if (acc < n_tok and eng.mtp_vocab_cfg > 0 and ids[acc - 1] >= eng.mtp_vocab_cfg) {
+            eng.mtp_hi_misses += 1;
         }
         eng.mtp_accepted += acc - 1;
         if (acc < n_tok) eng.mtp_rejected += 1;
@@ -7387,13 +7389,14 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
     /// only the expert reads change: per layer, the union of the chunk's picks is loaded once.
     /// toks.len must be a multiple of the unit size and <= prefillChunkTokens().
     pub fn prefillChunk(eng: *VkQwen4Engine, toks: []const u32, mtp_next: u32) !void {
-        eng.syncSpecToM2();
         if (std.c.getenv("TF_VK_CK_SUBMIT_UNITS")) |v| ck_submit_units = @max(@as(usize, 1), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 64);
         const ck: *ChunkPrefill = if (eng.ck) |*k| k else return error.PrefillChunkOff;
         if (toks.len == 0) return;
         const ut: usize = ck.unit_tok;
         if (toks.len % ut != 0 or toks.len > ck.max_tok) return error.BadPrefillChunk;
         if (eng.pos + toks.len >= eng.MAX_CTX) return error.ContextOverflow;
+        eng.syncSpecToM2();
+        eng.flushGdnPending(1);
         const n_units = toks.len / ut;
         const pos0 = eng.pos;
         const bank0 = eng.cur_bank;
@@ -7791,6 +7794,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         var t_b_gpu_wait_ns: u64 = 0;
         var t_c_ns: u64 = 0;
         var t_c_routed_ns: u64 = 0;
+        var used_m2_gdn = false;
 
         for (0..eng.mc.layers) |L| {
             const ls = eng.layers[L];
@@ -8007,6 +8011,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     };
                     c.tf_vk_l0_dispatch(vk, c.VK_PIPE_QSA_ATTN_MB, ls.s_qsa_attn_mb, &pc_qa_mb, @sizeOf(PcQsaAttnMb), eng.NQ, (n_tok + 3) / 4, 1);
                 } else {
+                    if (ls.is_linear) used_m2_gdn = true;
                     for (0..n_units) |u| {
                         eng.pos = @intCast(pos0 + u * 2);
                         eng.cur_bank = bank0 ^ @as(u32, @intCast(u & 1));
@@ -8023,7 +8028,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                             c.tf_vk_l0_barrier(vk);
                             const pc_gf: PcGdnFrontM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE };
                             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_FRONT_M2, ls.s_gdn_front, &pc_gf, @sizeOf(PcGdnFrontM2), eng.CH / 128, 1, 1);
-                            const pc_gr: PcGdnRecurM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE, .has_pending = @intFromBool(u == 0 and eng.gdn_pending) };
+                            const pc_gr: PcGdnRecurM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .gate_sig = @intFromBool(eng.mc.gate == .sigmoid), .norm_mid = @intFromBool(eng.norm_mid_bf16), .eps = eng.mc.eps, .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE, .has_pending = @intFromBool(u > 0) };
                             c.tf_vk_l0_dispatch(vk, c.VK_PIPE_GDN_RECUR_M2, ls.s_gdn_recur, &pc_gr, @sizeOf(PcGdnRecurM2), eng.VH, 1, 1);
                             c.tf_vk_l0_barrier(vk);
                             eng.copyBytes(ck.s_hmx_gdn_out, 0, u * gdn_out_b, gdn_out_b);
@@ -8197,7 +8202,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                 }
             } else {
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
-                const saved_pending = eng.gdn_pending;
+                if (ut == 2 and ls.is_linear) used_m2_gdn = true;
                 for (0..n_units) |u| {
                     eng.copyBytes(ck.s_h_in, u * ck.h_bytes, 0, ck.h_bytes);
                     if (ls.has_ple) eng.copyBytes(ck.s_ple_in, u * ck.ple_bytes, 0, ck.ple_bytes);
@@ -8205,7 +8210,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     eng.pos = @intCast(pos0 + u * ut);
                     if (ut == 2) {
                         eng.cur_bank = bank0 ^ @as(u32, @intCast(u & 1));
-                        eng.gdn_pending = (u == 0 and saved_pending);
+                        eng.gdn_pending = (u > 0);
                         eng.recordFrontM2(ls, 0);
                     } else {
                         eng.recordFront(ls, false);
@@ -8219,7 +8224,7 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
                     eng.copyBytes(ck.s_snap_inj, 0, sb + ck.off_inj, ck.sz_inj);
                     c.tf_vk_l0_barrier(vk);
                 }
-                eng.gdn_pending = saved_pending;
+                eng.gdn_pending = false;
                 if (c.tf_vk_l0_submit_wait(vk) != 0) {
                 return error.VkSubmitFailed;
             }
@@ -8625,9 +8630,13 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         eng.pos = @intCast(pos0 + toks.len);
         if (ut == 2) eng.cur_bank = bank0 ^ @as(u32, @intCast(n_units & 1));
         eng.conv_bank = eng.cur_bank;
-        eng.gdn_pending = false;
-        eng.gdn_pending_undo = 0;
-        eng.gdn_pending = false;
+        if (ut == 2 and used_m2_gdn) {
+            eng.gdn_pending = true;
+            eng.gdn_pending_undo = 1;
+        } else {
+            eng.gdn_pending = false;
+            eng.gdn_pending_undo = 0;
+        }
         for (toks, 0..) |t, k| {
             const p = pos0 + k;
             if (p < eng.stepped_ids.len) {

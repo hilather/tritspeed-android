@@ -130,7 +130,7 @@ int main(void) {
 
     size_t x_bytes = (size_t)MAX_TOK * X_STRIDE * sizeof(uint16_t);
     size_t f_bytes = (size_t)MAX_TOK * CH * sizeof(float);
-    size_t s_bytes = (size_t)2u * BANK_ELEMS * sizeof(float);
+    size_t s_bytes = (size_t)BANK_ELEMS * sizeof(float);
     size_t o_bytes = (size_t)MAX_TOK * OUT_STRIDE * sizeof(uint16_t);
 
     int b_x = tf_vk_l0_alloc(vk, x_bytes, &p_x);
@@ -207,10 +207,10 @@ int main(void) {
         }
     }
 
-    /* Initial state snapshot (realistic non-zero prior state in both banks). */
+    /* Initial state snapshot (realistic non-zero prior state in single bank). */
     float *init_state = (float *)malloc(s_bytes);
     if (!init_state) return 1;
-    for (size_t i = 0; i < 2u * BANK_ELEMS; ++i) {
+    for (size_t i = 0; i < BANK_ELEMS; ++i) {
         init_state[i] = randf(-0.25f, 0.25f);
     }
 
@@ -268,10 +268,6 @@ int main(void) {
         tf_vk_l0_dispatch(vk, 2, s_c32, &pc, sizeof(pc), VALUES, 1, 1);
         if (tf_vk_l0_submit_wait(vk) != 0) { fprintf(stderr, "submit failed\n"); return 1; }
 
-        uint32_t n_units = tc.n_tok >> 1u;
-        uint32_t last_bank = tc.cur_bank ^ ((n_units - 1u) & 1u);
-        uint32_t alt_bank = 1u - last_bank;
-
         const uint16_t *o_ref = (const uint16_t *)p_out_ref;
         const uint16_t *o_c[2] = { (const uint16_t *)p_out_c16, (const uint16_t *)p_out_c32 };
         const float *s_r = (const float *)p_st_ref;
@@ -325,20 +321,14 @@ int main(void) {
                 }
             }
 
-            /* Compare both last_bank and alt_bank STATE tensors. */
-            const float *sr_l = s_r + (size_t)last_bank * BANK_ELEMS;
-            const float *sc_l = s_c[k] + (size_t)last_bank * BANK_ELEMS;
-            const float *sr_a = s_r + (size_t)alt_bank * BANK_ELEMS;
-            const float *sc_a = s_c[k] + (size_t)alt_bank * BANK_ELEMS;
+            /* Compare single-bank final STATE tensor. */
             for (size_t i = 0; i < BANK_ELEMS; ++i) {
-                if (!isfinite(sc_l[i]) || !isfinite(sc_a[i])) {
+                if (!isfinite(s_c[k][i])) {
                     fprintf(stderr, "Non-finite STATE at case %zu blk=%d i=%zu\n", ci, k == 0 ? 16 : 32, i);
                     failed = 1;
                     break;
                 }
-                double dl = fabs((double)sc_l[i] - (double)sr_l[i]);
-                double da = fabs((double)sc_a[i] - (double)sr_a[i]);
-                if (dl > max_sl[k]) max_sl[k] = dl;
+                double da = fabs((double)s_c[k][i] - (double)s_r[i]);
                 if (da > max_sa[k]) max_sa[k] = da;
             }
 
