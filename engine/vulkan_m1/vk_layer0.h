@@ -76,8 +76,12 @@ enum {
     VK_PIPE_HERETIC_COL_SCALE = 70,
     VK_PIPE_GDN_RECUR_CHUNK16 = 71,
     VK_PIPE_GDN_RECUR_CHUNK32 = 72,
-    VK_PIPE_COUNT = 73
+    VK_PIPE_HC_UP_MIX_Q4_ROT_M2 = 73,
+    VK_PIPE_TS_MOE_FUSED_M2 = 74,
+    VK_PIPE_COUNT = 75
 };
+
+#define TF_VK_MAX_TL_BATCHES 96
 
 typedef struct TfVkSpv {
     const uint32_t *words;
@@ -123,6 +127,18 @@ int tf_vk_l0_submit_static_wait(void *ctx, uint32_t slot);
 void tf_vk_l0_ts_reset(void *ctx, uint32_t count);
 void tf_vk_l0_ts(void *ctx, uint32_t idx);
 int tf_vk_l0_ts_read(void *ctx, uint32_t count, double *out_ms);
+void tf_vk_l0_kprof_set_names(void *ctx, const char *const *names, uint32_t count);
+void tf_vk_l0_kprof_reset(void *ctx);
+void tf_vk_l0_kprof_dump(void *ctx, const char *tag, uint64_t units);
+void tf_vk_l0_get_counts(void *ctx, uint64_t *out_dispatches, uint64_t *out_barriers, uint64_t *out_submits);
+int tf_vk_l0_has_timeline(void *ctx);
+int tf_vk_l0_tl_begin_batch(void *ctx, uint32_t batch_idx,
+                            uint64_t wait_cpu_delta, uint64_t signal_gpu_delta);
+int tf_vk_l0_tl_end_batch(void *ctx, int host_read_barrier);
+int tf_vk_l0_tl_submit(void *ctx, uint32_t batch_count, uint64_t *out_base_cpu, uint64_t *out_base_gpu);
+int tf_vk_l0_tl_wait_gpu(void *ctx, uint64_t value);
+int tf_vk_l0_tl_signal_cpu(void *ctx, uint64_t value);
+int tf_vk_l0_tl_finish(void *ctx);
 int tf_vk_thermal_status(void);
 void tf_vk_install_sigusr1_noop(void);
 uint32_t tf_vk_sigusr1_count(void);
