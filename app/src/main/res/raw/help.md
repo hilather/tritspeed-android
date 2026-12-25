@@ -297,10 +297,10 @@ Experimental engine switches grouped into Prompt reading, Answering speed, Memor
 - **4-bit output head**: Uses 4-bit quantized output head weights (off uses 8-bit output head weights). Changes answers. Default: On (1, follows 4-bit body). Measured: P953 ternary body stays (Dec 24).
 
 <!-- adv: adv_ternary_body -->
-- **Ternary body**: Loads the optional P953 ternary dense body pack from the model folder. Changes answers. Default: On when present in the model catalog. Measured: Champion setup.
+- **Ternary body**: Loads the optional P953 ternary dense body pack from the model folder. Changes answers. Default: On only when declared by a downloaded manifest's bodyFile (built-in model entries do not declare a bodyFile, so dropping body_ts.bin into a built-in folder will not auto-load it unless you select it here). Measured: Champion setup.
 
 <!-- adv: adv_lora -->
-- **Attention adapter**: Loads the runtime attention LoRA adapter file from the model folder so sinkguard runs with its adapter. Changes answers. Default: On when the adapter file is present. Measured: Champion setup.
+- **Attention adapter**: Loads the runtime attention LoRA adapter file from the model folder so sinkguard runs with its adapter. Changes answers. Default: On when present via a downloaded manifest's loraFile or the fallback filenames (lora_adapter.safetensors, adapter_model.safetensors, or lora.safetensors) in the model folder. Measured: Champion setup.
 
 <!-- adv: adv_lora_bf16 -->
 - **Attention adapter BF16 weights**: Stores runtime attention adapter weights in BF16 instead of FP32. Changes answers. Default: Off (FP32). Measured: Not measured on the phone yet.

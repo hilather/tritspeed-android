@@ -1,5 +1,9 @@
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include <jni.h>
 #include <dlfcn.h>
+#include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -214,12 +218,16 @@ static void *engine_log_thread(void *arg) {
     int out_fd = open(g_log_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
     size_t written = 0;
     const size_t max_bytes = 512 * 1024;
-    char buf[1024];
+    char buf[4096];
     char line[1024];
     size_t line_len = 0;
     for (;;) {
         ssize_t n = read(g_log_read_fd, buf, sizeof(buf));
-        if (n <= 0) break;
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
         if (out_fd >= 0) {
             if (written + (size_t)n > max_bytes) {
                 if (ftruncate(out_fd, 0) == 0) {
@@ -256,6 +264,12 @@ JNIEXPORT void JNICALL Java_com_thinkoff_tensorfold_EngineBridge_initEngineLogNa
     if (!g_log_started && p[0] != '\0' && strlen(p) < sizeof(g_log_path)) {
         int pfd[2];
         if (pipe(pfd) == 0) {
+#ifdef F_SETPIPE_SZ
+            /* Best-effort enlarge pipe so heavy diagnostic logs don't block stderr. */
+            if (fcntl(pfd[1], F_SETPIPE_SZ, 1024 * 1024) < 0) {
+                (void)fcntl(pfd[1], F_SETPIPE_SZ, 256 * 1024);
+            }
+#endif
             int saved_err = dup(STDERR_FILENO);
             strncpy(g_log_path, p, sizeof(g_log_path) - 1);
             g_log_path[sizeof(g_log_path) - 1] = '\0';
