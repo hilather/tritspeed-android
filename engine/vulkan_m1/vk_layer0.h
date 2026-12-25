@@ -123,6 +123,8 @@ int tf_vk_l0_submit_static_wait(void *ctx, uint32_t slot);
 void tf_vk_l0_ts_reset(void *ctx, uint32_t count);
 void tf_vk_l0_ts(void *ctx, uint32_t idx);
 int tf_vk_l0_ts_read(void *ctx, uint32_t count, double *out_ms);
+void tf_vk_l0_set_gpu_timing(void *ctx, int enabled);
+void tf_vk_l0_take_gpu_timing(void *ctx, uint64_t *out_active_ns, uint64_t *out_wait_ns);
 int tf_vk_thermal_status(void);
 void tf_vk_install_sigusr1_noop(void);
 uint32_t tf_vk_sigusr1_count(void);

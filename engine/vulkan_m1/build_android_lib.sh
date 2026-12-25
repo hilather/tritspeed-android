@@ -9,6 +9,7 @@ compile_shaders
 write_libc 28 "$VK_OUT_DIR/libc28.txt"
 
 "$CLANG28" -O3 -fPIC -c "$ROOT/vulkan_m1/vk_layer0.c" -o "$VK_OUT_DIR/vk_layer0_pic.o"
+"$CLANG28" -O3 -fPIC -c "$ROOT/vulkan_m1/vk_adpf.c" -o "$VK_OUT_DIR/vk_adpf_pic.o"
 "$CLANG28" -O3 -fPIC -march=armv8.2-a+fp16 -c "$ROOT/vulkan_m1/vk_hmx_bridge.c" -o "$VK_OUT_DIR/vk_hmx_bridge_pic.o"
 
 "$ZIG" build-lib -dynamic --name tensorfold_vulkan -O ReleaseFast \
@@ -20,6 +21,7 @@ write_libc 28 "$VK_OUT_DIR/libc28.txt"
   -L "$LIB28" \
   -lc -lvulkan -lm \
   "$VK_OUT_DIR/vk_layer0_pic.o" \
+  "$VK_OUT_DIR/vk_adpf_pic.o" \
   "$VK_OUT_DIR/vk_hmx_bridge_pic.o" \
   --dep qwen4 --dep hybrid_ngram --dep tokenizer --dep template \
   -Mroot="$ROOT/vulkan_m1/vk_android_chat.zig" \
