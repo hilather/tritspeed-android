@@ -140,6 +140,8 @@ fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
         .heat_file = getenvSlice("TF_VK_HEAT_FILE"),
         .lora_path = getenvSlice("TF_VK_LORA"),
         .lora_bf16 = getenvSlice("TF_VK_LORA_BF16"),
+        .cache_bonus = getenvSlice("TF_VK_CACHE_BONUS"),
+        .prefetch_ahead = getenvSlice("TF_VK_PREFETCH_AHEAD"),
     });
 }
 var live_stats: perf.LiveStats = .{};
@@ -509,6 +511,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const t_loaded = nowNs();
     const hits0 = eng.ec.hits;
     const misses0 = eng.ec.misses;
+    const loads0 = eng.ec.loads;
     prompt_total = @intCast(ids.len);
     prompt_prefill_npu = @intFromBool(eng.hmx_prefill);
     live_stats.store(.{
@@ -705,6 +708,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         chunked_tokens,
         eng.ec.loads - loads_pre,
     });
+    const policy_stats0 = eng.ec.policy.stats;
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
@@ -1181,5 +1185,6 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
+    eng.printCachePolicySummary(policy_stats0, loads0);
     eng.printCacheAuditSummary();
 }
