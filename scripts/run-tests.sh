@@ -317,6 +317,11 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
             "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/ts_bitcos_vk_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_bitcos_vk_test"
             env $vk_env "$out/ts_bitcos_vk_test"
         fi
+        if [ -f engine/vulkan_m1/shaders/spv/lm_proxy_ptq1.spv ] && [ -f tests/head_shortlist_vk_test.c ]; then
+            echo "c test tests/head_shortlist_vk_test.c"
+            "$ZIG" cc -O2 -DSLAB_BYTES='(64ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/head_shortlist_vk_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/head_shortlist_vk_test"
+            env $vk_env "$out/head_shortlist_vk_test"
+        fi
     fi
 else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2

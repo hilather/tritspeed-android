@@ -32,16 +32,16 @@
 //!     16   u32 rot_block            (Hadamard block size B, 0 if unrotated)
 //!     20   u32 rot_seed             (informational)
 //!     24   u32 rot_sign_idx         (index into sign table, 0xFFFFFFFF if unrotated)
-//!     28   u8  gear                 (0 = P953 5b, 1 = P2731 ptq)
-//!     29   u8  special_gear         (0xFF = none, 1 = P2731 ptq)
+//!     28   u8  gear                 (0 = P953 5b, 1 = P2731 ptq, 2 = PTQ1 1-plane proxy)
+//!     29   u8  special_gear         (0xFF = none or forced-IDs-only, 1 = P2731 ptq)
 //!     30   u16 flags                (0 = standard row-major)
 //!     32   u64 data_off             (aligned offset of primary matrix rows)
 //!     40   u64 data_bytes           (rows * gear.rowBytes(cols))
-//!     48   u32 special_count        (number of mixed-gear override rows, e.g. 276 for lm_head)
+//!     48   u32 special_count        (number of mixed-gear override or forced-shortlist rows, e.g. 276 for lm_head)
 //!     52   u32 reserved             (0)
 //!     56   u64 special_ids_off      (offset of special_count u32 row indices, 0 if special_count == 0)
-//!     64   u64 special_data_off     (offset of special_count rows in special_gear, 0 if special_count == 0)
-//!     72   u64 special_data_bytes   (special_count * special_gear.rowBytes(cols))
+//!     64   u64 special_data_off     (offset of special_count rows in special_gear, 0 if special_gear == 0xFF)
+//!     72   u64 special_data_bytes   (special_count * special_gear.rowBytes(cols), 0 if special_gear == 0xFF)
 //!
 //!   Row layouts:
 //!     - P953  (v2, 5-bit packed, g=256 fp16 scale, Adreno 840 winner `5b_u4_4r_alu`):
@@ -53,6 +53,8 @@
 //!       complement with +17 -> +15 and -17 -> -15.
 //!     - P2731 (special lm_head rows, 112 bytes / 128 weights):
 //!       4 PTQ planes back-to-back (28 B/plane), weights 27/9/3/1, fp16 scale in plane 0 bytes 26..27.
+//!     - PTQ1  (lm_head.proxy 1-plane shortlist proxy, 28 bytes / 128 weights = 448 B/row at K=2048):
+//!       1 PTQ plane (26 B trits + 2 B fp16 scale in bytes 26..27).
 
 const std = @import("std");
 
@@ -67,11 +69,13 @@ pub const no_rot_sign: u32 = 0xFFFF_FFFF;
 pub const Gear = enum(u8) {
     p953 = 0,
     p2731 = 1,
+    ptq1 = 2,
 
     pub fn planes(g: Gear) usize {
         return switch (g) {
             .p953 => 3,
             .p2731 => 4,
+            .ptq1 => 1,
         };
     }
 
@@ -86,6 +90,10 @@ pub const Gear = enum(u8) {
             .p2731 => blk: {
                 std.debug.assert(cols % 128 == 0);
                 break :blk (k / 128) * 112;
+            },
+            .ptq1 => blk: {
+                std.debug.assert(cols % 128 == 0);
+                break :blk (k / 128) * 28;
             },
         };
     }
@@ -240,13 +248,18 @@ pub fn parseMatrixEntry(h: *const Header, signs: []const SignEntry, buf: []const
         if (e.special_gear != null or e.special_ids_off != 0 or e.special_data_off != 0 or e.special_data_bytes != 0)
             return error.BadIndex;
     } else {
-        const sg = e.special_gear orelse return error.BadIndex;
         if (e.special_count > e.rows) return error.BadIndex;
         const ids_bytes = std.math.mul(u64, e.special_count, 4) catch return error.BadIndex;
-        const sp_bytes = std.math.mul(u64, e.special_count, sg.rowBytes(e.cols)) catch return error.BadIndex;
-        if (e.special_data_bytes != sp_bytes) return error.BadIndex;
         if (e.special_ids_off < h.data_off or !inRange(e.special_ids_off, ids_bytes, h.file_bytes)) return error.BadIndex;
-        if (e.special_data_off < h.data_off or !inRange(e.special_data_off, e.special_data_bytes, h.file_bytes)) return error.BadIndex;
+        if (e.special_gear) |sg| {
+            if (sg == .p953 and e.cols % 256 != 0) return error.BadIndex;
+            const sp_bytes = std.math.mul(u64, e.special_count, sg.rowBytes(e.cols)) catch return error.BadIndex;
+            if (e.special_data_bytes != sp_bytes) return error.BadIndex;
+            if (e.special_data_off < h.data_off or !inRange(e.special_data_off, e.special_data_bytes, h.file_bytes)) return error.BadIndex;
+        } else {
+            // Forced-row ID list without separate weight payload (used by lm_head.proxy).
+            if (e.special_data_off != 0 or e.special_data_bytes != 0) return error.BadIndex;
+        }
     }
     return e;
 }
@@ -476,6 +489,17 @@ pub fn decodePtqPlaneTrits(blk28: []const u8, out: *[128]i32) void {
     }
 }
 
+/// Decode one 28-byte PTQ1 block into 128 f32 weights: s * t0.
+pub fn decodePtq1Block(blk28: []const u8, out: *[128]f32) void {
+    std.debug.assert(blk28.len >= 28);
+    const s = halfToF32(blk28[26], blk28[27]);
+    var t0: [128]i32 = undefined;
+    decodePtqPlaneTrits(blk28[0..28], &t0);
+    for (0..128) |i| {
+        out[i] = @as(f32, @floatFromInt(t0[i])) * s;
+    }
+}
+
 /// Decode one 112-byte P2731 block into 128 f32 weights: s * (27*t0 + 9*t1 + 3*t2 + t3).
 pub fn decodeP2731Block(blk112: []const u8, out: *[128]f32) void {
     std.debug.assert(blk112.len >= 112);
@@ -554,6 +578,16 @@ pub fn dotRowCpu(gear: Gear, row_bytes: []const u8, x_rot: []const f32) f32 {
             var w: [128]f32 = undefined;
             for (0..nb) |b| {
                 decodeP2731Block(row_bytes[b * 112 ..][0..112], &w);
+                for (0..128) |i| {
+                    acc += @as(f64, w[i]) * @as(f64, x_rot[b * 128 + i]);
+                }
+            }
+        },
+        .ptq1 => {
+            const nb = cols / 128;
+            var w: [128]f32 = undefined;
+            for (0..nb) |b| {
+                decodePtq1Block(row_bytes[b * 28 ..][0..28], &w);
                 for (0..128) |i| {
                     acc += @as(f64, w[i]) * @as(f64, x_rot[b * 128 + i]);
                 }
@@ -677,6 +711,61 @@ test "fwhtRotateCpu is orthogonal (R^T R = I)" {
     try std.testing.expectApproxEqAbs(nx, ny, 1e-4);
 }
 
+test "PTQ1 decode, dotRowCpu, and forced-ID-only matrix entry validation" {
+    const sf: f16 = 0.5;
+    const sb: u16 = @bitCast(sf);
+    var t0_a: [128]u8 = undefined;
+    for (0..128) |i| t0_a[i] = @intCast((i * 5 + 1) % 3);
+    var b_ptq1: [28]u8 = undefined;
+    encodePlane(&t0_a, sb, &b_ptq1);
+    var out_ptq1: [128]f32 = undefined;
+    decodePtq1Block(&b_ptq1, &out_ptq1);
+    var x: [128]f32 = undefined;
+    var ref_dot: f64 = 0.0;
+    for (0..128) |i| {
+        const want: f32 = @as(f32, @floatFromInt(@as(i32, t0_a[i]) - 1)) * 0.5;
+        try std.testing.expectEqual(want, out_ptq1[i]);
+        x[i] = @as(f32, @floatFromInt(@as(i32, @intCast(i)) - 64)) * 0.02;
+        ref_dot += @as(f64, want) * @as(f64, x[i]);
+    }
+    try std.testing.expectApproxEqAbs(@as(f32, @floatCast(ref_dot)), dotRowCpu(.ptq1, &b_ptq1, &x), 1e-6);
+
+    const h: Header = .{
+        .alignment = 4096,
+        .n_signs = 1,
+        .n_matrices = 1,
+        .signs_off = 4096,
+        .index_off = 4096 + 24,
+        .names_off = 4096 + 24 + 80,
+        .names_bytes = 16,
+        .data_off = 8192,
+        .file_bytes = 16384,
+        .source_sha256 = @splat(0),
+    };
+    const signs = [_]SignEntry{.{ .block_size = 128, .seed = 0, .data_off = 4096 + 24 + 80 + 16 }};
+    var mbuf: [matrix_entry_bytes]u8 = @splat(0);
+    std.mem.writeInt(u32, mbuf[0..4], 0, .little);
+    std.mem.writeInt(u32, mbuf[4..8], 13, .little);
+    std.mem.writeInt(u32, mbuf[8..12], 8, .little);
+    std.mem.writeInt(u32, mbuf[12..16], 128, .little);
+    std.mem.writeInt(u32, mbuf[16..20], 128, .little);
+    std.mem.writeInt(u32, mbuf[20..24], 0, .little);
+    std.mem.writeInt(u32, mbuf[24..28], 0, .little);
+    mbuf[28] = @intFromEnum(Gear.ptq1);
+    mbuf[29] = no_special_gear;
+    std.mem.writeInt(u64, mbuf[32..40], 8192, .little);
+    std.mem.writeInt(u64, mbuf[40..48], 8 * 28, .little);
+    std.mem.writeInt(u32, mbuf[48..52], 4, .little);
+    std.mem.writeInt(u64, mbuf[56..64], 8192 + 256, .little);
+    const parsed = try parseMatrixEntry(&h, &signs, &mbuf, 0);
+    try std.testing.expectEqual(Gear.ptq1, parsed.gear);
+    try std.testing.expectEqual(@as(?Gear, null), parsed.special_gear);
+    try std.testing.expectEqual(@as(u32, 4), parsed.special_count);
+
+    mbuf[29] = @intFromEnum(Gear.p953);
+    try std.testing.expectError(error.BadIndex, parseMatrixEntry(&h, &signs, &mbuf, 0));
+}
+
 test "optional cross-check against scripts/ts_body_pack.py --self-test output" {
     const dir_c = std.c.getenv("TS_BODY_SELFTEST_DIR") orelse return error.SkipZigTest;
     const dir = std.mem.span(dir_c);
@@ -687,7 +776,7 @@ test "optional cross-check against scripts/ts_body_pack.py --self-test output" {
     defer bp.close();
 
     try std.testing.expectEqual(@as(u32, 3), bp.hdr.n_signs);
-    try std.testing.expectEqual(@as(u32, 5), bp.hdr.n_matrices);
+    try std.testing.expectEqual(@as(u32, 6), bp.hdr.n_matrices);
     const qkv = bp.find("model.language_model.layers.0.linear_attn.in_proj_qkv.weight") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(Gear.p953, qkv.gear);
     try std.testing.expectEqual(@as(u32, 64), qkv.rows);
@@ -696,6 +785,13 @@ test "optional cross-check against scripts/ts_body_pack.py --self-test output" {
     const lm = bp.find("lm_head.weight") orelse return error.TestUnexpectedResult;
     try std.testing.expectEqual(@as(u32, 16), lm.special_count);
     try std.testing.expectEqual(@as(?Gear, .p2731), lm.special_gear);
+
+    const lm_proxy = bp.find("lm_head.proxy") orelse return error.TestUnexpectedResult;
+    try std.testing.expectEqual(Gear.ptq1, lm_proxy.gear);
+    try std.testing.expectEqual(@as(u32, 64), lm_proxy.rows);
+    try std.testing.expectEqual(@as(u32, 2048), lm_proxy.cols);
+    try std.testing.expectEqual(@as(u32, 16), lm_proxy.special_count);
+    try std.testing.expectEqual(@as(?Gear, null), lm_proxy.special_gear);
 
     const readF32File = struct {
         fn load(alloc: std.mem.Allocator, p: [:0]const u8, n: usize) ![]f32 {
@@ -740,6 +836,33 @@ test "optional cross-check against scripts/ts_body_pack.py --self-test output" {
         decodeP2731Block(sp_raw[b * 112 ..][0..112], &blk_out);
         for (0..128) |i| {
             try std.testing.expectEqual(sp_ref[b * 128 + i], blk_out[i]);
+        }
+    }
+
+    // Bit-exact check on PTQ1 lm_head.proxy row 0 and special row 48
+    const pr_row_b = Gear.ptq1.rowBytes(lm_proxy.cols);
+    const pr_raw = try a.alloc(u8, pr_row_b);
+    defer a.free(pr_raw);
+    try bp.readRange(lm_proxy.data_off, pr_raw);
+    const pr0_ref_p = try std.fmt.allocPrintSentinel(a, "{s}/golden_lm_proxy0.f32", .{dir}, 0);
+    defer a.free(pr0_ref_p);
+    const pr0_ref = try readF32File(a, pr0_ref_p, 2048);
+    defer a.free(pr0_ref);
+    for (0..16) |b| {
+        decodePtq1Block(pr_raw[b * 28 ..][0..28], &blk_out);
+        for (0..128) |i| {
+            try std.testing.expectEqual(pr0_ref[b * 128 + i], blk_out[i]);
+        }
+    }
+    try bp.readRange(lm_proxy.data_off + 48 * pr_row_b, pr_raw);
+    const prs0_ref_p = try std.fmt.allocPrintSentinel(a, "{s}/golden_lm_proxy_spec0.f32", .{dir}, 0);
+    defer a.free(prs0_ref_p);
+    const prs0_ref = try readF32File(a, prs0_ref_p, 2048);
+    defer a.free(prs0_ref);
+    for (0..16) |b| {
+        decodePtq1Block(pr_raw[b * 28 ..][0..28], &blk_out);
+        for (0..128) |i| {
+            try std.testing.expectEqual(prs0_ref[b * 128 + i], blk_out[i]);
         }
     }
 }

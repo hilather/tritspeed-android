@@ -140,6 +140,8 @@ fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
         .heat_file = getenvSlice("TF_VK_HEAT_FILE"),
         .lora_path = getenvSlice("TF_VK_LORA"),
         .lora_bf16 = getenvSlice("TF_VK_LORA_BF16"),
+        .head_shortlist = getenvSlice("TF_VK_HEAD_SHORTLIST"),
+        .head_proxy = getenvSlice("TF_VK_HEAD_PROXY"),
     });
 }
 var live_stats: perf.LiveStats = .{};
@@ -1182,4 +1184,5 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
     eng.printCacheAuditSummary();
+    engine_mod.VkQwen4Engine.flushStepTiming();
 }
