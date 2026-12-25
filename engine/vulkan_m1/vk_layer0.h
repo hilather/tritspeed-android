@@ -81,7 +81,7 @@ enum {
     VK_PIPE_COUNT = 75
 };
 
-#define TF_VK_MAX_TL_BATCHES 96
+#define TF_VK_MAX_TL_BATCHES 20
 
 typedef struct TfVkSpv {
     const uint32_t *words;

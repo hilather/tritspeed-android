@@ -9,6 +9,7 @@
 #include <time.h>
 #include <sched.h>
 #include <pthread.h>
+#include <unistd.h>
 
 static uint64_t l0_now_ns(void) {
     struct timespec ts;
@@ -105,6 +106,7 @@ typedef struct {
     uint32_t family;
     VkPhysicalDeviceMemoryProperties mem_props;
     VkCommandPool cmd_pool;
+    VkCommandPool tl_cmd_pool;
     VkCommandBuffer cmd;
     VkCommandBuffer cmd_aux;
     VkCommandBuffer cur_cmd;
@@ -117,8 +119,10 @@ typedef struct {
     uint64_t tl_gpu_seq;
     uint64_t tl_wait_delta[TF_VK_MAX_TL_BATCHES];
     uint64_t tl_sig_delta[TF_VK_MAX_TL_BATCHES];
+    uint32_t tl_windows_done;
     int has_timeline;
     int tl_ready;
+    int tl_probed;
     int tl_recording;
     VkQueryPool qpool;
     float ts_period;
@@ -162,6 +166,7 @@ typedef struct {
     uint64_t kprof_dispatches;
     uint64_t kprof_dropped;
     const char *kprof_names[MAX_PIPES];
+    FILE *kprof_out;
 } VkCtx;
 
 /* Very long command buffers lose the device on Adreno (VK_ERROR_DEVICE_LOST). When one buffer reaches
@@ -201,6 +206,7 @@ void tf_vk_l0_close(void *opaque) {
         if (c->qpool) vkDestroyQueryPool(c->device, c->qpool, NULL);
         if (c->tl_gpu_sem) vkDestroySemaphore(c->device, c->tl_gpu_sem, NULL);
         if (c->tl_cpu_sem) vkDestroySemaphore(c->device, c->tl_cpu_sem, NULL);
+        if (c->tl_cmd_pool) vkDestroyCommandPool(c->device, c->tl_cmd_pool, NULL);
         if (c->fence) vkDestroyFence(c->device, c->fence, NULL);
         if (c->cmd_pool) vkDestroyCommandPool(c->device, c->cmd_pool, NULL);
         if (c->desc_pool) vkDestroyDescriptorPool(c->device, c->desc_pool, NULL);
@@ -217,6 +223,7 @@ void tf_vk_l0_close(void *opaque) {
     free(c->kprof_aux_is_ind);
     free(c->kprof_raw);
     free(c->kprof_aux_raw);
+    if (c->kprof_out) fclose(c->kprof_out);
     if (c->instance) vkDestroyInstance(c->instance, NULL);
     free(c);
 }
@@ -635,8 +642,17 @@ void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count) {
 
     const char *kpe = getenv("TF_VK_KERNEL_PROF");
     if (kpe && kpe[0] != '\0' && kpe[0] != '0') {
-        const uint32_t cap = 4096;
+        uint32_t cap = 2048;
+        const char *kcap_env = getenv("TF_VK_KPROF_CAP");
+        if (kcap_env && kcap_env[0] != '\0') {
+            int req = atoi(kcap_env);
+            if (req >= 256 && req <= 4096) cap = (uint32_t)req;
+        }
         const uint32_t aux_cap = 256;
+        const char *kout_path = getenv("TF_VK_KPROF_OUT");
+        if (kout_path && kout_path[0] != '\0') {
+            c->kprof_out = fopen(kout_path, "a");
+        }
         VkQueryPoolCreateInfo kqpci = {
             .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
             .queryType = VK_QUERY_TYPE_TIMESTAMP,
@@ -1273,7 +1289,8 @@ void tf_vk_l0_kprof_dump(void *opaque, const char *tag, uint64_t units) {
     }
     const double sum_ms = sum_ns / 1e6;
     const double span_ms = c->kprof_submit_ns / 1e6;
-    fprintf(stderr,
+    FILE *out_f = c->kprof_out ? c->kprof_out : stderr;
+    fprintf(out_f,
             "VK_KPROF_SUMMARY tag=%s mode=%d units=%llu submits=%llu submits_per_unit=%.2f "
             "dispatches=%llu disp_per_unit=%.1f barriers=%llu bar_per_unit=%.1f "
             "kernel_sum_ms=%.2f kernel_ms_per_unit=%.3f submit_span_ms=%.2f span_ms_per_unit=%.3f dropped=%llu\n",
@@ -1289,7 +1306,7 @@ void tf_vk_l0_kprof_dump(void *opaque, const char *tag, uint64_t units) {
         double ms = c->kprof_pipe_ns[p] / 1e6;
         double pct = (sum_ns > 0.0) ? (100.0 * c->kprof_pipe_ns[p] / sum_ns) : 0.0;
         const char *nm = (c->kprof_names[p] && c->kprof_names[p][0]) ? c->kprof_names[p] : "PIPE";
-        fprintf(stderr,
+        fprintf(out_f,
                 "VK_KPROF_KERNEL tag=%s pipe=%u name=%s disp=%llu ind=%llu disp_per_unit=%.2f "
                 "total_ms=%.3f ms_per_unit=%.4f us_per_disp=%.1f pct=%.2f\n",
                 tag ? tag : "run", p, nm,
@@ -1300,6 +1317,7 @@ void tf_vk_l0_kprof_dump(void *opaque, const char *tag, uint64_t units) {
                 (c->kprof_pipe_disp[p] > 0) ? (c->kprof_pipe_ns[p] / 1e3 / (double)c->kprof_pipe_disp[p]) : 0.0,
                 pct);
     }
+    if (c->kprof_out) fflush(c->kprof_out);
     tf_vk_l0_kprof_reset(opaque);
 }
 
@@ -1315,12 +1333,185 @@ int tf_vk_l0_has_timeline(void *opaque) {
     return c ? c->has_timeline : 0;
 }
 
+static size_t l0_mem_available_mb(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 4096;
+    char line[256];
+    size_t avail_mb = 0;
+    while (fgets(line, sizeof(line), f)) {
+        if (strncmp(line, "MemAvailable:", 13) == 0) {
+            unsigned long kb = 0;
+            if (sscanf(line + 13, "%lu", &kb) == 1) avail_mb = (size_t)(kb / 1024ul);
+            break;
+        }
+    }
+    fclose(f);
+    return avail_mb > 0 ? avail_mb : 4096;
+}
+
+typedef struct {
+    VkDevice device;
+    VkSemaphore sem;
+    uint64_t target_val;
+    volatile int signaled;
+    volatile int cancel;
+} TlProbeArg;
+
+static void *l0_tl_probe_helper(void *opaque) {
+    TlProbeArg *a = (TlProbeArg *)opaque;
+    /* Sleep 50 ms in 5 ms slices; if main thread finishes non-blocking vkQueueSubmit first, exit immediately. */
+    for (int i = 0; i < 10; ++i) {
+        if (__sync_fetch_and_add(&a->cancel, 0) != 0) return NULL;
+        struct timespec req = { .tv_sec = 0, .tv_nsec = 5000000L };
+        nanosleep(&req, NULL);
+    }
+    if (__sync_fetch_and_add(&a->cancel, 0) != 0) return NULL;
+    __sync_lock_test_and_set(&a->signaled, 1);
+    VkSemaphoreSignalInfo ssi = {
+        .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+        .semaphore = a->sem,
+        .value = a->target_val,
+    };
+    vkSignalSemaphore(a->device, &ssi);
+    return NULL;
+}
+
+static void l0_tl_teardown(VkCtx *c) {
+    if (!c || !c->device) return;
+    if (c->tl_gpu_sem) { vkDestroySemaphore(c->device, c->tl_gpu_sem, NULL); c->tl_gpu_sem = VK_NULL_HANDLE; }
+    if (c->tl_cpu_sem) { vkDestroySemaphore(c->device, c->tl_cpu_sem, NULL); c->tl_cpu_sem = VK_NULL_HANDLE; }
+    if (c->tl_cmd_pool) { vkDestroyCommandPool(c->device, c->tl_cmd_pool, NULL); c->tl_cmd_pool = VK_NULL_HANDLE; }
+    memset(c->tl_cmds, 0, sizeof(c->tl_cmds));
+    c->tl_ready = 0;
+}
+
+/* Probe whether the Vulkan driver supports non-blocking wait-before-signal in vkQueueSubmit for 9 batches
+ * (matching timeline_layers=4). If the driver blocks inside vkQueueSubmit on unsignaled host timeline
+ * semaphores (causing an infinite hang without timeout on Adreno KGSL), the helper thread unblocks it
+ * after 50 ms and we cleanly disable timeline_step instead of deadlocking! */
+static int l0_tl_probe_wbs(VkCtx *c) {
+    const uint32_t probe_n = 9;
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    for (uint32_t i = 0; i < probe_n; ++i) {
+        if (vkBeginCommandBuffer(c->tl_cmds[i], &bi) != VK_SUCCESS ||
+            vkEndCommandBuffer(c->tl_cmds[i]) != VK_SUCCESS) {
+            return -1;
+        }
+    }
+    if (vkResetFences(c->device, 1, &c->fence) != VK_SUCCESS) return -1;
+
+    VkSubmitInfo sis[9];
+    VkTimelineSemaphoreSubmitInfo tsis[9];
+    uint64_t wait_vals[9];
+    uint64_t sig_vals[9];
+    VkPipelineStageFlags wait_stages[9];
+    memset(sis, 0, sizeof(sis));
+    memset(tsis, 0, sizeof(tsis));
+
+    for (uint32_t i = 0; i < probe_n; ++i) {
+        const int do_wait = (i > 0);
+        const int do_sig = (i == 0 || (i & 1u) == 0);
+        wait_vals[i] = c->tl_cpu_seq + i;
+        sig_vals[i] = c->tl_gpu_seq + (i / 2u) + 1u;
+        wait_stages[i] = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        tsis[i].sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;
+        if (do_wait) {
+            tsis[i].waitSemaphoreValueCount = 1;
+            tsis[i].pWaitSemaphoreValues = &wait_vals[i];
+        }
+        if (do_sig) {
+            tsis[i].signalSemaphoreValueCount = 1;
+            tsis[i].pSignalSemaphoreValues = &sig_vals[i];
+        }
+        sis[i].sType = VK_STRUCTURE_TYPE_SUBMIT_INFO;
+        sis[i].pNext = &tsis[i];
+        if (do_wait) {
+            sis[i].waitSemaphoreCount = 1;
+            sis[i].pWaitSemaphores = &c->tl_cpu_sem;
+            sis[i].pWaitDstStageMask = &wait_stages[i];
+        }
+        sis[i].commandBufferCount = 1;
+        sis[i].pCommandBuffers = &c->tl_cmds[i];
+        if (do_sig) {
+            sis[i].signalSemaphoreCount = 1;
+            sis[i].pSignalSemaphores = &c->tl_gpu_sem;
+        }
+    }
+
+    const uint64_t final_cpu = c->tl_cpu_seq + (probe_n - 1u);
+    const uint64_t final_gpu = c->tl_gpu_seq + ((probe_n - 1u) / 2u) + 1u;
+    TlProbeArg parg = {
+        .device = c->device,
+        .sem = c->tl_cpu_sem,
+        .target_val = final_cpu,
+        .signaled = 0,
+        .cancel = 0,
+    };
+    pthread_t th;
+    int spawned = (pthread_create(&th, NULL, l0_tl_probe_helper, &parg) == 0);
+    const uint64_t t0 = l0_now_ns();
+    VkResult sr = vkQueueSubmit(c->queue, probe_n, sis, c->fence);
+    const uint64_t dt_ns = l0_now_ns() - t0;
+    __sync_lock_test_and_set(&parg.cancel, 1);
+    if (spawned) pthread_join(th, NULL);
+    /* Read parg.signaled strictly after pthread_join so helper/main can never double-signal tl_cpu_sem. */
+    const int was_blocked = __sync_fetch_and_add(&parg.signaled, 0);
+
+    if (sr != VK_SUCCESS) {
+        fprintf(stderr, "VK_L0 tl_probe: vkQueueSubmit failed (%d); disabling timeline_step\n", (int)sr);
+        return -1;
+    }
+    if (!was_blocked) {
+        VkSemaphoreSignalInfo ssi = {
+            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_SIGNAL_INFO,
+            .semaphore = c->tl_cpu_sem,
+            .value = final_cpu,
+        };
+        vkSignalSemaphore(c->device, &ssi);
+    }
+    VkResult wr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 2000000000ull);
+    c->tl_cpu_seq = final_cpu;
+    c->tl_gpu_seq = final_gpu;
+    vkResetCommandPool(c->device, c->tl_cmd_pool, 0);
+
+    if (wr != VK_SUCCESS || was_blocked) {
+        fprintf(stderr, "VK_L0 tl_probe: driver blocks/stalls on wait-before-signal (blocked=%d wait=%d dt=%.1fms); disabling timeline_step\n",
+                was_blocked, (int)wr, (double)dt_ns / 1e6);
+        return -1;
+    }
+    fprintf(stderr, "VK_L0 tl_probe: OK non-blocking wait-before-signal (batches=%u dt=%.2fms)\n",
+            probe_n, (double)dt_ns / 1e6);
+    return 0;
+}
+
 static int l0_tl_ensure_init(VkCtx *c) {
     if (!c || !c->has_timeline) return -1;
     if (c->tl_ready) return 0;
+    if (c->tl_probed) return -1;
+    c->tl_probed = 1;
+
+    const size_t avail_mb = l0_mem_available_mb();
+    if (avail_mb < 1024) {
+        fprintf(stderr, "VK_L0 tl: MemAvailable=%zu MiB < 1024 MiB; disabling timeline_step to prevent OOM/swap\n", avail_mb);
+        c->has_timeline = 0;
+        return -1;
+    }
+
+    VkCommandPoolCreateInfo tl_pci = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+        .flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT | VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+        .queueFamilyIndex = c->family,
+    };
+    if (vkCreateCommandPool(c->device, &tl_pci, NULL, &c->tl_cmd_pool) != VK_SUCCESS) {
+        c->has_timeline = 0;
+        return -1;
+    }
     VkCommandBufferAllocateInfo tl_cbai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
-        .commandPool = c->cmd_pool,
+        .commandPool = c->tl_cmd_pool,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
         .commandBufferCount = TF_VK_MAX_TL_BATCHES,
     };
@@ -1334,13 +1525,18 @@ static int l0_tl_ensure_init(VkCtx *c) {
         .pNext = &tsci,
     };
     if (vkAllocateCommandBuffers(c->device, &tl_cbai, c->tl_cmds) != VK_SUCCESS) {
+        l0_tl_teardown(c);
         c->has_timeline = 0;
         return -1;
     }
     if (vkCreateSemaphore(c->device, &sci, NULL, &c->tl_cpu_sem) != VK_SUCCESS ||
         vkCreateSemaphore(c->device, &sci, NULL, &c->tl_gpu_sem) != VK_SUCCESS) {
-        if (c->tl_gpu_sem) { vkDestroySemaphore(c->device, c->tl_gpu_sem, NULL); c->tl_gpu_sem = VK_NULL_HANDLE; }
-        if (c->tl_cpu_sem) { vkDestroySemaphore(c->device, c->tl_cpu_sem, NULL); c->tl_cpu_sem = VK_NULL_HANDLE; }
+        l0_tl_teardown(c);
+        c->has_timeline = 0;
+        return -1;
+    }
+    if (l0_tl_probe_wbs(c) != 0) {
+        l0_tl_teardown(c);
         c->has_timeline = 0;
         return -1;
     }
@@ -1509,7 +1705,14 @@ int tf_vk_l0_tl_signal_cpu(void *opaque, uint64_t value) {
 }
 
 int tf_vk_l0_tl_finish(void *opaque) {
-    return tf_vk_l0_wait(opaque);
+    VkCtx *c = (VkCtx *)opaque;
+    int rc = tf_vk_l0_wait(opaque);
+    if (c && c->tl_cmd_pool) {
+        c->tl_windows_done++;
+        VkCommandPoolResetFlags rflags = ((c->tl_windows_done & 31u) == 0) ? VK_COMMAND_POOL_RESET_RELEASE_RESOURCES_BIT : 0;
+        vkResetCommandPool(c->device, c->tl_cmd_pool, rflags);
+    }
+    return rc;
 }
 
 int tf_vk_thermal_status(void) {

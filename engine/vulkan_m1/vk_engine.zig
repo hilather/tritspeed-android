@@ -3842,7 +3842,7 @@ pub const VkQwen4Engine = struct {
     fuse_moe: bool = false,
     fuse_moe_min_uniq: usize = 1,
     fuse_timeline: bool = false,
-    timeline_layers: usize = 40,
+    timeline_layers: usize = 4,
     b_spec_tiles_hit: VkBuf = undefined,
     b_spec_pairs_hit: VkBuf = undefined,
     b_spec_tiles_miss: VkBuf = undefined,
@@ -4213,7 +4213,8 @@ pub const VkQwen4Engine = struct {
         }.read;
         const fuse_all_cfg = envFuseFlag("TF_VK_FUSE_ALL", false);
         const fuse_rot_cfg = envFuseFlag("TF_VK_FUSE_ROT", fuse_all_cfg);
-        const fuse_moe_cfg = envFuseFlag("TF_VK_FUSE_MOE", fuse_all_cfg);
+        // #13 (fuse_moe) is excluded from TF_VK_FUSE_ALL: 1 WG/expert collapses Adreno occupancy (+82% slower).
+        const fuse_moe_cfg = envFuseFlag("TF_VK_FUSE_MOE", false);
         const fuse_timeline_cfg = envFuseFlag("TF_VK_TIMELINE_STEP", fuse_all_cfg);
         var s_ts_fused: i32 = -1;
         var s_ts_fused_hit: i32 = -1;
@@ -5209,7 +5210,10 @@ pub const VkQwen4Engine = struct {
                 eng.fuse_moe_min_uniq = @max(@as(usize, 1), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 1);
             }
             if (std.c.getenv("TF_VK_TIMELINE_LAYERS")) |v| {
-                eng.timeline_layers = @max(@as(usize, 1), @min(@as(usize, 40), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 40));
+                eng.timeline_layers = @max(@as(usize, 1), @min(@as(usize, 8), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4));
+            }
+            if (eng.fuse_moe) {
+                std.debug.print("VK_FUSION warn: fuse_moe (#13) is deprecated on Adreno (1 WG/expert occupancy collapse, ~82% slower)\n", .{});
             }
             if (eng.fuse_rot or eng.fuse_moe or eng.fuse_timeline) {
                 std.debug.print("VK_FUSION fuse_rot={d} fuse_moe={d} fuse_moe_min={d} timeline_step={d} timeline_layers={d} has_timeline={d}\n", .{
@@ -7111,9 +7115,21 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         const use_timeline = eng.fuse_timeline and eng.ts_on and eng.q4_mode and eng.has_ind_tl and
             eng.mc.layers <= 40 and !eng.hasHereticMoeCol() and c.tf_vk_l0_has_timeline(eng.vk) != 0 and
             eng.ts_check_left == 0 and !gpuProfOn();
+        var ran_timeline = false;
         if (use_timeline) {
-            try eng.stepPairTimeline(tok0, tok1, dry_n0, dry_n1, want_logits, &saved_ple_tail, st_on);
-        } else {
+            if (eng.stepPairTimeline(tok0, tok1, dry_n0, dry_n1, want_logits, &saved_ple_tail, st_on)) {
+                ran_timeline = true;
+            } else |err| {
+                if (c.tf_vk_l0_has_timeline(eng.vk) == 0) {
+                    // Driver probe disabled timeline_step cleanly before batch 0 submitted: fall back to stepPair!
+                    eng.fuse_timeline = false;
+                    eng.ple_tail_toks = saved_ple_tail;
+                } else {
+                    return err;
+                }
+            }
+        }
+        if (!ran_timeline) {
         const fuse_rot = eng.canFuseRotM2();
         const fuse_moe_ok = eng.canFuseMoeM2();
         if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;

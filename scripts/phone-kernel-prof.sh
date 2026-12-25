@@ -97,9 +97,20 @@ PYEOF
 
 battery_temp_c() {
   local raw
-  raw="$("$ADB" shell "dumpsys battery | grep temperature" 2>/dev/null | tr -dc '0-9' || true)"
+  raw="$("$ADB" shell "dumpsys battery" 2>/dev/null | awk '
+    /^[[:space:]]*temperature:[[:space:]]*-?[0-9]+/ {
+      val = $2; gsub(/[^0-9-]/, "", val);
+      if (val != "") { print val; exit }
+    }' || true)"
+  if [ -z "$raw" ]; then
+    raw="$("$ADB" shell "cat /sys/class/power_supply/battery/temp 2>/dev/null" 2>/dev/null | tr -dc '0-9-' | head -c 10 || true)"
+  fi
   if [ -n "$raw" ]; then
-    awk -v t="$raw" 'BEGIN { printf "%.1f", t / 10.0 }'
+    awk -v t="$raw" 'BEGIN {
+      v = t + 0;
+      if (v > 2000 || v < -2000) v = v / 1000.0; else v = v / 10.0;
+      if (v >= -20.0 && v <= 120.0) printf "%.1f", v; else print "na";
+    }'
   else
     echo "na"
   fi
