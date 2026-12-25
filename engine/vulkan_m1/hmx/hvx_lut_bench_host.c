@@ -71,6 +71,7 @@ typedef void (*fn_rpcmem_free)(void *po);
 
 typedef struct {
     bool cpu_sim;
+    bool rpcmem_inited;
     void *dl;
     fn_remote_session_control session_control;
     fn_remote_handle_open handle_open;
@@ -146,10 +147,13 @@ static int dsp_open(dsp_ctx_t *ctx, bool cpu_sim) {
     if (!ctx->session_control || !ctx->handle_open || !ctx->handle_invoke || !ctx->handle_close ||
         !ctx->rpcmem_init || !ctx->rpcmem_alloc || !ctx->rpcmem_free) {
         fprintf(stderr, "ERROR: missing FastRPC symbols in libcdsprpc.so\n");
+        dlclose(ctx->dl);
+        ctx->dl = NULL;
         return -2;
     }
 
     ctx->rpcmem_init();
+    ctx->rpcmem_inited = true;
     struct remote_rpc_control_unsigned_module req = { CDSP_DOMAIN_ID, 1 };
     int urc = ctx->session_control(DSPRPC_CONTROL_UNSIGNED_MODULE, &req, sizeof(req));
     if (urc != 0) {
@@ -162,6 +166,10 @@ static int dsp_open(dsp_ctx_t *ctx, bool cpu_sim) {
         rc = ctx->handle_open("hvx_lut_bench", &ctx->h);
         if (rc != 0) {
             fprintf(stderr, "ERROR: remote_handle_open failed uri=0x%x fallback=0x%x\n", rc_uri, rc);
+            if (ctx->rpcmem_deinit) ctx->rpcmem_deinit();
+            ctx->rpcmem_inited = false;
+            dlclose(ctx->dl);
+            ctx->dl = NULL;
             return -3;
         }
     }
@@ -176,6 +184,10 @@ static int dsp_open(dsp_ctx_t *ctx, bool cpu_sim) {
         fprintf(stderr, "ERROR: open_session failed rc=0x%x\n", rc);
         ctx->handle_close(ctx->h);
         ctx->h = (remote_handle)-1;
+        if (ctx->rpcmem_deinit) ctx->rpcmem_deinit();
+        ctx->rpcmem_inited = false;
+        dlclose(ctx->dl);
+        ctx->dl = NULL;
         return -4;
     }
     ctx->lock_api      = (int)primOut[0];
@@ -190,6 +202,10 @@ static void dsp_close(dsp_ctx_t *ctx) {
         (void)ctx->handle_invoke(ctx->h, REMOTE_SCALARS_MAKEX(0, HLB_METHOD_CLOSE_SESSION, 0, 0, 0, 0), NULL);
         ctx->handle_close(ctx->h);
         ctx->h = (remote_handle)-1;
+    }
+    if (ctx->rpcmem_inited && ctx->rpcmem_deinit) {
+        ctx->rpcmem_deinit();
+        ctx->rpcmem_inited = false;
     }
     if (ctx->dl) {
         dlclose(ctx->dl);
@@ -440,6 +456,7 @@ static int invoke_method(
                     /* Exact FP16 simulation matching HMX Q4 dequant (same ternary values) */
                 case HLB_METHOD_BENCH_VLUT32_FP16:
                     if (method_id == HLB_METHOD_BENCH_Q4_HMX) {
+                        if (K == 0U || K > 2048U || (K % HLB_K_TILE) != 0U || (N & 63U) != 0U) return -1;
                         /* Reconstruct directly from Q4 crouton to test Q4 packing in --cpu-sim too */
                         uint32_t n_ntiles = N / 64U;
                         uint32_t n_ktiles = K / HLB_K_TILE;
@@ -567,16 +584,58 @@ static void usage(const char *prog) {
             "  --cpu-sim               Run host C simulator instead of Hexagon FastRPC\n"
             "  --quick                 Fewer repeats and no sustained power burst\n"
             "  --power-ms <ms>         Sustained burst duration per (method, M) for power/util sampling (default 0; phone script passes 1500)\n"
+            "  --cold-mb <mb>          Target weight-bank footprint in MiB to defeat CDSP L2/SLC residency across iters (default 24; 0 = single-slot L2-hot)\n"
+            "  --hot                   Alias for --cold-mb 0 (single weight buffer reused across iters)\n"
             "  --ptq1-gate-up <path>   Optional raw ptq1_0 file for gate_up (1024x2048, 458752 B)\n"
             "  --ptq1-down <path>      Optional raw ptq1_0 file for down (2048x512, 229376 B)\n"
             "  -h, --help              Show this help\n",
             prog);
 }
 
+static uint8_t *alloc_weight_bank(
+    dsp_ctx_t *ctx,
+    const uint8_t *slot0_src,
+    size_t slot_bytes,
+    int cold_mb,
+    uint32_t *out_slots,
+    size_t *out_total_bytes
+) {
+    uint32_t want_slots = 1U;
+    if (!ctx->cpu_sim && cold_mb > 0 && slot_bytes > 0U) {
+        size_t target = (size_t)cold_mb * 1024U * 1024U;
+        size_t s = (target + slot_bytes - 1U) / slot_bytes;
+        if (s < 2U) s = 2U;
+        if (s > 64U) s = 64U;
+        want_slots = (uint32_t)s;
+    }
+    uint8_t *bank = NULL;
+    while (want_slots >= 1U) {
+        size_t total = (size_t)want_slots * slot_bytes;
+        if (total <= 0x7FFFFFFFU) {
+            bank = (uint8_t *)buf_alloc(ctx, total);
+            if (bank) {
+                for (uint32_t i = 0U; i < want_slots; i++) {
+                    memcpy(bank + (size_t)i * slot_bytes, slot0_src, slot_bytes);
+                }
+                *out_slots = want_slots;
+                *out_total_bytes = total;
+                return bank;
+            }
+        }
+        if (want_slots == 1U) break;
+        want_slots >>= 1;
+        if (want_slots < 1U) want_slots = 1U;
+    }
+    *out_slots = 0U;
+    *out_total_bytes = 0U;
+    return NULL;
+}
+
 int main(int argc, char **argv) {
     bool cpu_sim = false;
     bool quick = false;
     int power_ms = 0;
+    int cold_mb = 24;
     const char *ptq1_gu_path = NULL;
     const char *ptq1_dn_path = NULL;
 
@@ -587,6 +646,11 @@ int main(int argc, char **argv) {
             quick = true;
         } else if (strcmp(argv[i], "--power-ms") == 0 && i + 1 < argc) {
             power_ms = atoi(argv[++i]);
+        } else if (strcmp(argv[i], "--cold-mb") == 0 && i + 1 < argc) {
+            cold_mb = atoi(argv[++i]);
+            if (cold_mb < 0) cold_mb = 0;
+        } else if (strcmp(argv[i], "--hot") == 0) {
+            cold_mb = 0;
         } else if (strcmp(argv[i], "--ptq1-gate-up") == 0 && i + 1 < argc) {
             ptq1_gu_path = argv[++i];
         } else if (strcmp(argv[i], "--ptq1-down") == 0 && i + 1 < argc) {
@@ -609,9 +673,11 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    printf("HLB_SESSION mode=%s lock_api=%d vtcm_mb=%.1f hvx_threads=%d selftest=0x%02x (%s) "
+    printf("HLB_SESSION mode=%s cache=%s cold_mb=%d lock_api=%d vtcm_mb=%.1f hvx_threads=%d selftest=0x%02x (%s) "
            "telemetry_batt=%d telemetry_cdsp_devfreq=%d telemetry_thermal=%s\n",
            cpu_sim ? "cpu_sim" : "hexagon_cdsp",
+           (!cpu_sim && cold_mb > 0) ? "cold_bank" : "single_slot",
+           cpu_sim ? 0 : cold_mb,
            ctx.lock_api,
            (double)ctx.vtcm_bytes / (1024.0 * 1024.0),
            ctx.n_workers + 1,
@@ -681,18 +747,28 @@ int main(int argc, char **argv) {
         size_t sz_t3i  = hlb_t3_int8_bytes(N, K);
         size_t sz_lut  = hlb_lut_gemv_bytes(N, K);
 
-        uint8_t *B_q4  = (uint8_t *)buf_alloc(&ctx, sz_q4);
-        uint8_t *B_t3f = (uint8_t *)buf_alloc(&ctx, sz_t3f);
-        uint8_t *B_t3i = (uint8_t *)buf_alloc(&ctx, sz_t3i);
-        uint8_t *B_lut = (uint8_t *)buf_alloc(&ctx, sz_lut);
+        uint8_t *B_q4  = (uint8_t *)malloc(sz_q4);
+        uint8_t *B_t3f = (uint8_t *)malloc(sz_t3f);
+        uint8_t *B_t3i = (uint8_t *)malloc(sz_t3i);
+        uint8_t *B_lut = (uint8_t *)malloc(sz_lut);
 
         if (!ptq1 || !trits || !scales || !B_q4 || !B_t3f || !B_t3i || !B_lut) {
             fprintf(stderr, "ERROR: weight allocation failed for %s\n", shapes[si].name);
+            free(B_q4); free(B_t3f); free(B_t3i); free(B_lut);
+            free(ptq1); free(trits); free(scales);
+            free(C_ref); buf_free(&ctx, A_fp16); buf_free(&ctx, C_fp16);
+            dsp_close(&ctx);
             return 1;
         }
 
         if (shapes[si].ptq1_path) {
-            if (!load_ptq1_file(shapes[si].ptq1_path, ptq1, ptq1_bytes)) return 1;
+            if (!load_ptq1_file(shapes[si].ptq1_path, ptq1, ptq1_bytes)) {
+                free(B_q4); free(B_t3f); free(B_t3i); free(B_lut);
+                free(ptq1); free(trits); free(scales);
+                free(C_ref); buf_free(&ctx, A_fp16); buf_free(&ctx, C_fp16);
+                dsp_close(&ctx);
+                return 1;
+            }
         } else {
             generate_ptq1_expert(ptq1, N, K, 0x123456789ABCDEF0ULL + (uint64_t)si * 0x10001ULL);
         }
@@ -719,6 +795,14 @@ int main(int argc, char **argv) {
         const size_t   B_szs[4]  = { sz_q4, sz_t3f, sz_t3i, sz_lut };
 
         for (int mi = 0; mi < 4; mi++) {
+            uint32_t bank_slots = 0U;
+            size_t bank_bytes = 0U;
+            uint8_t *B_bank = alloc_weight_bank(&ctx, B_ptrs[mi], B_szs[mi], cold_mb, &bank_slots, &bank_bytes);
+            if (!B_bank) {
+                fprintf(stderr, "ERROR: rpcmem bank allocation failed for %s/%s\n", shapes[si].name, methods[mi].name);
+                continue;
+            }
+
             for (int m_idx = 0; m_idx < 5; m_idx++) {
                 uint32_t M = M_list[m_idx];
                 int n_in = (M <= 2U) ? 40 : ((M <= 16U) ? 24 : ((M <= 64U) ? 12 : 6));
@@ -728,18 +812,23 @@ int main(int argc, char **argv) {
                     reps = 1;
                 }
 
+                /* Poison C_fp16 with FP16 NaN (0x7E00) so stale outputs from prior methods can never mask missing writes. */
+                for (size_t ci = 0U; ci < (size_t)M * (size_t)N; ci++) {
+                    C_fp16[ci] = 0x7E00U;
+                }
+
                 /* Warmup (skipped in cpu_sim where timing is illustrative only) */
                 int rc = 0;
                 uint64_t pcyc_w = 0;
                 if (!cpu_sim) {
-                    rc = invoke_method(&ctx, methods[mi].method_id, A_fp16, B_ptrs[mi], B_szs[mi], C_fp16, M, K, N, 1, &pcyc_w);
+                    rc = invoke_method(&ctx, methods[mi].method_id, A_fp16, B_bank, bank_bytes, C_fp16, M, K, N, 1, &pcyc_w);
                     if (rc != 0) {
                         printf("BENCH shape=%s method=%s M=%u status=ERR_0x%x\n",
                                shapes[si].name, methods[mi].name, M, rc);
                         fflush(stdout);
                         continue;
                     }
-                    (void)invoke_method(&ctx, methods[mi].method_id, A_fp16, B_ptrs[mi], B_szs[mi], C_fp16, M, K, N, 2, &pcyc_w);
+                    (void)invoke_method(&ctx, methods[mi].method_id, A_fp16, B_bank, bank_bytes, C_fp16, M, K, N, 2, &pcyc_w);
                 }
 
                 double wall1_samples[7];
@@ -749,18 +838,18 @@ int main(int argc, char **argv) {
                 for (int r = 0; r < reps; r++) {
                     uint64_t p1 = 0, pN = 0;
                     double t0 = now_us();
-                    rc = invoke_method(&ctx, methods[mi].method_id, A_fp16, B_ptrs[mi], B_szs[mi], C_fp16, M, K, N, 1, &p1);
+                    rc = invoke_method(&ctx, methods[mi].method_id, A_fp16, B_bank, bank_bytes, C_fp16, M, K, N, 1, &p1);
                     double t1 = now_us();
                     if (rc != 0) break;
                     wall1_samples[r] = t1 - t0;
 
                     if (n_in > 1) {
                         double t2 = now_us();
-                        rc = invoke_method(&ctx, methods[mi].method_id, A_fp16, B_ptrs[mi], B_szs[mi], C_fp16, M, K, N, n_in, &pN);
+                        rc = invoke_method(&ctx, methods[mi].method_id, A_fp16, B_bank, bank_bytes, C_fp16, M, K, N, n_in, &pN);
                         double t3 = now_us();
                         if (rc != 0) break;
                         wallN_samples[r] = t3 - t2;
-                        pcyc_samples[r] = (double)pN / (double)n_in;
+                        pcyc_samples[r] = (pN > p1) ? ((double)(pN - p1) / (double)(n_in - 1)) : ((double)pN / (double)n_in);
                     } else {
                         wallN_samples[r] = wall1_samples[r];
                         pcyc_samples[r] = (double)p1;
@@ -802,7 +891,7 @@ int main(int argc, char **argv) {
                     if (burst_iters > 500) burst_iters = 500;
                     while (now_us() < burst_end) {
                         uint64_t pb = 0;
-                        if (invoke_method(&ctx, methods[mi].method_id, A_fp16, B_ptrs[mi], B_szs[mi], C_fp16, M, K, N, burst_iters, &pb) != 0) break;
+                        if (invoke_method(&ctx, methods[mi].method_id, A_fp16, B_bank, bank_bytes, C_fp16, M, K, N, burst_iters, &pb) != 0) break;
                         double pw = 0.0, ut = 0.0, tc = 0.0;
                         if (sample_power_mw(&tp, &pw)) { pwr_sum += pw; pwr_n++; }
                         if (sample_cdsp_util_pct(&tp, &ut)) { util_sum += ut; util_n++; }
@@ -825,12 +914,12 @@ int main(int argc, char **argv) {
 
                 printf("BENCH shape=%s method=%s M=%u dsp_us=%.2f wall_us=%.2f rpc_us=%.2f "
                        "pcyc=%.0f eff_mhz=%.0f gops=%.1f bw_gbs=%.2f rel_l2=%.5f max_abs=%.4f "
-                       "cdsp_util=%s power_mw=%s temp_c=%s\n",
+                       "cdsp_util=%s power_mw=%s temp_c=%s slots=%u\n",
                        shapes[si].name, methods[mi].name, M,
                        dsp_us, wall1_us, rpc_us,
                        pcyc_call, eff_mhz, gops, bw_gbs,
                        rel_l2, max_abs,
-                       util_str, pwr_str, temp_str);
+                       util_str, pwr_str, temp_str, bank_slots);
                 fflush(stdout);
 
                 summary[si][mi][m_idx].dsp_us = dsp_us;
@@ -838,12 +927,13 @@ int main(int argc, char **argv) {
                 summary[si][mi][m_idx].rel_l2 = rel_l2;
                 summary[si][mi][m_idx].ok = true;
             }
+            buf_free(&ctx, B_bank);
         }
 
-        buf_free(&ctx, B_q4);
-        buf_free(&ctx, B_t3f);
-        buf_free(&ctx, B_t3i);
-        buf_free(&ctx, B_lut);
+        free(B_q4);
+        free(B_t3f);
+        free(B_t3i);
+        free(B_lut);
         free(ptq1);
         free(trits);
         free(scales);

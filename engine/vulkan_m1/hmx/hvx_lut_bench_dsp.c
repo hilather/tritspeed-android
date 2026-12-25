@@ -103,6 +103,34 @@ static uint32_t g_vtcm_size = 0;
 static lock_kind_t g_lkind = LOCK_NONE;
 static int g_selftest_mask = 0;
 
+/* Persistent weight-slot cursor so consecutive calls/iters stream L2+SLC-cold weight banks. */
+static const void *g_slot_last_ptr = NULL;
+static uint32_t g_slot_last_cnt = 0U;
+static uint32_t g_slot_cursor = 0U;
+
+static inline uint32_t count_slots_divfree(size_t total_bytes, size_t slot_bytes) {
+    uint32_t n = 1U;
+    size_t acc = slot_bytes;
+    while (total_bytes - acc >= slot_bytes && n < 1024U) {
+        acc += slot_bytes;
+        n++;
+    }
+    return n;
+}
+
+static inline uint32_t next_slot_index(const void *b_ptr, uint32_t n_slots) {
+    if (n_slots <= 1U) return 0U;
+    if (b_ptr != g_slot_last_ptr || n_slots != g_slot_last_cnt) {
+        g_slot_last_ptr = b_ptr;
+        g_slot_last_cnt = n_slots;
+        g_slot_cursor = 0U;
+    }
+    uint32_t cur = g_slot_cursor;
+    g_slot_cursor++;
+    if (g_slot_cursor >= n_slots) g_slot_cursor = 0U;
+    return cur;
+}
+
 /* Static 128-byte aligned vlut32 3-trit decode tables (replicated 4x per 32-bit word). */
 static uint8_t g_lut_t0[128] __attribute__((aligned(128)));
 static uint8_t g_lut_t1[128] __attribute__((aligned(128)));
@@ -1043,6 +1071,9 @@ int hvx_lut_bench_open_session(int *lock_api_used, int *vtcm_bytes, int *n_worke
 
 int hvx_lut_bench_close_session(void) {
     pool_stop();
+    g_slot_last_ptr = NULL;
+    g_slot_last_cnt = 0U;
+    g_slot_cursor = 0U;
     if (g_ctx_id != 0) {
         HAP_compute_res_release(g_ctx_id);
         g_ctx_id = 0;
@@ -1151,6 +1182,7 @@ static int run_hmx_fp16_bench(
     uint8_t *vtcm_scales  = g_vtcm + off_scales;
     uint8_t *vtcm_c_hmx   = g_vtcm + off_c_hmx;
 
+    const uint32_t n_slots    = count_slots_divfree((size_t)B_dataLen, need_b);
     const uint32_t full_k_sub = n_ktiles * (HLB_K_TILE / HMX_FP16_TILE_N_COLS);
     const size_t half_k_bytes = (size_t)n_ktiles * 32768U;
     const size_t stripe_bytes = (size_t)n_ktiles * tile_bytes;
@@ -1162,6 +1194,7 @@ static int run_hmx_fp16_bench(
 
     uint64_t t0 = read_upcycle();
     for (int it = 0; it < iters; it++) {
+        const uint8_t *b_iter = B_data + (size_t)next_slot_index(B_data, n_slots) * need_b;
         hex_l2fetch_rows(A_fp16, (uint32_t)K * sizeof(__fp16), (uint32_t)M);
 
         g_pool.vtcm_a_all = vtcm_a_all;
@@ -1181,7 +1214,7 @@ static int run_hmx_fp16_bench(
         if (use_dbl_buf) {
             g_pool.vtcm_b0 = vtcm_b_buf[0];
             g_pool.vtcm_b1 = vtcm_b_buf[0] + half_k_bytes;
-            g_pool.b_stripe = B_data;
+            g_pool.b_stripe = b_iter;
             pool_kick(job_dq4);
             if (is_vlut32) dequant_t3_slice(0U, g_n_workers + 1U);
             else           dequant_q4_slice(0U, g_n_workers + 1U);
@@ -1195,7 +1228,7 @@ static int run_hmx_fp16_bench(
                 if (has_next) {
                     g_pool.vtcm_b0 = vtcm_b_buf[nxt];
                     g_pool.vtcm_b1 = vtcm_b_buf[nxt] + half_k_bytes;
-                    g_pool.b_stripe = B_data + (size_t)(ni + 1U) * stripe_bytes;
+                    g_pool.b_stripe = b_iter + (size_t)(ni + 1U) * stripe_bytes;
                     pool_kick(job_dq3);
                 }
 
@@ -1223,7 +1256,7 @@ static int run_hmx_fp16_bench(
             for (uint32_t ni = 0U; ni < n_ntiles; ni++) {
                 g_pool.vtcm_b0 = b0;
                 g_pool.vtcm_b1 = b1;
-                g_pool.b_stripe = B_data + (size_t)ni * stripe_bytes;
+                g_pool.b_stripe = b_iter + (size_t)ni * stripe_bytes;
                 if (g_n_workers > 0U) {
                     pool_kick(job_dq4);
                     if (is_vlut32) dequant_t3_slice(0U, g_n_workers + 1U);
@@ -1312,6 +1345,8 @@ int hvx_lut_bench_bench_vlut32_int8_vrmpy(
     const size_t off_facc   = (off_tiles + tile_bytes + 127U) & ~127U;
     if (off_facc + facc_bytes > g_vtcm_size) return AEE_ENOMEMORY;
 
+    const uint32_t n_slots = count_slots_divfree((size_t)B_t3_int8Len, need_b);
+
     g_pool.M = (uint32_t)M;
     g_pool.K = (uint32_t)K;
     g_pool.N = (uint32_t)N;
@@ -1326,6 +1361,7 @@ int hvx_lut_bench_bench_vlut32_int8_vrmpy(
 
     uint64_t t0 = read_upcycle();
     for (int it = 0; it < iters; it++) {
+        g_pool.b_t3_i8 = B_t3_int8 + (size_t)next_slot_index(B_t3_int8, n_slots) * need_b;
         if (g_n_workers > 0U) {
             pool_kick(JOB_QUANT_ACT_I8);
             quant_act_i8_slice(0U, g_n_workers + 1U);
@@ -1378,6 +1414,8 @@ int hvx_lut_bench_bench_hvx_lut_gemv(
     const size_t off_s  = (off_hi + lut_half_bytes + 127U) & ~127U;
     if (off_s + 2U * MAX_BENCH_KBLK * sizeof(float) > g_vtcm_size) return AEE_ENOMEMORY;
 
+    const uint32_t n_slots = count_slots_divfree((size_t)B_lutLen, need_b);
+
     g_pool.M = (uint32_t)M;
     g_pool.K = (uint32_t)K;
     g_pool.N = (uint32_t)N;
@@ -1391,6 +1429,7 @@ int hvx_lut_bench_bench_hvx_lut_gemv(
 
     uint64_t t0 = read_upcycle();
     for (int it = 0; it < iters; it++) {
+        g_pool.b_lut = B_lut + (size_t)next_slot_index(B_lut, n_slots) * need_b;
         uint32_t m = 0U;
         while (m < (uint32_t)M) {
             uint32_t cnt = ((uint32_t)M - m >= 2U) ? 2U : 1U;

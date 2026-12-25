@@ -18,6 +18,7 @@ ARCH="${HMX_ARCH:-v81}"
 KIT_DIR="${NPU_KIT_DIR:-}"
 TOOLCHAIN_DIR="${NPU_TOOLCHAIN_DIR:-}"
 POWER_MS="${HLB_POWER_MS:-1500}"
+COLD_MB="${HLB_COLD_MB:-24}"
 QUICK=0
 NO_BUILD=0
 ADB_SERIAL="${ANDROID_SERIAL:-}"
@@ -36,6 +37,8 @@ Options:
   --toolchain <dir>   Path to pinned upstream Hexagon LLVM prefix
   --arch <rev>        Hexagon architecture revision (default: v81)
   --power-ms <ms>     Sustained burst duration per (method, M) for power/util sampling (default: 1500; 0 disables)
+  --cold-mb <mb>      Weight-bank size in MiB to stream L2/SLC-cold weights across iters (default: 24; 0 = L2-hot)
+  --hot               Alias for --cold-mb 0 (single weight buffer reused across iters)
   --quick             Quick smoke run (fewer repeats, power-ms=0)
   --no-build          Reuse already-built binaries in $OUT_DIR
   --serial <id>       adb device serial (default: \$ANDROID_SERIAL)
@@ -65,6 +68,13 @@ while [ $# -gt 0 ]; do
       POWER_MS="$2"; shift 2 ;;
     --power-ms=*)
       POWER_MS="${1#*=}"; shift ;;
+    --cold-mb)
+      [ $# -ge 2 ] || { echo "ERROR: --cold-mb requires MiB" >&2; exit 2; }
+      COLD_MB="$2"; shift 2 ;;
+    --cold-mb=*)
+      COLD_MB="${1#*=}"; shift ;;
+    --hot)
+      COLD_MB=0; shift ;;
     --quick)
       QUICK=1; POWER_MS=0; shift ;;
     --no-build)
@@ -84,6 +94,12 @@ done
 case "$POWER_MS" in
   ''|*[!0-9]*)
     echo "ERROR: --power-ms must be a non-negative integer (got '$POWER_MS')" >&2
+    exit 2
+    ;;
+esac
+case "$COLD_MB" in
+  ''|*[!0-9]*)
+    echo "ERROR: --cold-mb must be a non-negative integer (got '$COLD_MB')" >&2
     exit 2
     ;;
 esac
@@ -170,16 +186,21 @@ adb_cmd push "$SKEL_SO"  "$PHONE_DIR/libhvx_lut_bench_skel.so" >/dev/null
 adb_cmd shell "chmod 755 $PHONE_DIR/hvx_lut_bench"
 
 if [ "$QUICK" -eq 1 ]; then
-  EXTRA_ARGS="--quick"
+  EXTRA_ARGS="--quick --cold-mb $COLD_MB"
 else
-  EXTRA_ARGS="--power-ms $POWER_MS"
+  EXTRA_ARGS="--power-ms $POWER_MS --cold-mb $COLD_MB"
 fi
 
 STAMP=$(date -u +%Y%m%d-%H%M%SZ)
 LOG_FILE="$ROOT/runs/hvx-lut-bench-$STAMP.log"
 echo "Running on phone (log: $LOG_FILE)..."
 
-adb_cmd shell "ADSP_LIBRARY_PATH='$PHONE_DIR;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp' $PHONE_DIR/hvx_lut_bench $EXTRA_ARGS" \
+adb_cmd shell "ADSP_LIBRARY_PATH='$PHONE_DIR;/vendor/dsp/cdsp;/system/lib/rfsa/adsp;/system/vendor/lib/rfsa/adsp;/dsp' $PHONE_DIR/hvx_lut_bench $EXTRA_ARGS; echo HLB_REMOTE_RC=\$?" \
   | tr -d '\r' | tee "$LOG_FILE"
 
+REMOTE_RC=$(awk -F= '/^HLB_REMOTE_RC=/{rc=$2} END{print (rc=="" ? 1 : rc)}' "$LOG_FILE")
 echo "Saved full benchmark log to $LOG_FILE"
+if [ "$REMOTE_RC" -ne 0 ]; then
+  echo "ERROR: phone benchmark exited with status $REMOTE_RC" >&2
+  exit "$REMOTE_RC"
+fi
