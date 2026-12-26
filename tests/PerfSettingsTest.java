@@ -21,6 +21,7 @@ public final class PerfSettingsTest {
         testCoolModeAndReadPace();
         testLiveHeatAndReplyFooterPersistence();
         testCacheAndPinMath();
+        testReservePresenceAndDrySettings();
         System.out.println("PerfSettingsTest ok");
     }
 
@@ -61,10 +62,19 @@ public final class PerfSettingsTest {
         long[] rawNpu = new long[]{10, 1000, 540, 10000, 0, 0, 10, 0, 0, 0, 0, 0, 512, 540, 540, 1};
         PerfStats.Snapshot npuSnap = PerfStats.Snapshot.fromRaw(rawNpu);
         check(npuSnap.prefillNpu, "expected prefillNpu=true");
+        check(!npuSnap.reserveForced, "16-element stats defaults reserveForced=false");
         String sNpu = PerfStats.formatReadout(npuSnap, 36.0f, "NONE", true, false);
         check(sNpu.contains("prompt 54 tok/s (NPU)"), "expected (NPU) tag: " + sNpu);
         String dNpu = PerfStats.formatDiagnostics(npuSnap, 36.0f, "NONE", true);
         check(dNpu.contains("prefill_dev=npu"), "expected prefill_dev=npu: " + dNpu);
+        check(dNpu.contains("reserve_forced=0"), "expected reserve_forced=0: " + dNpu);
+
+        // 6. 17-element JNI stats array surfaces reserve_forced=1
+        long[] rawForced = new long[]{64, 4000, 40, 500, 20, 40, 10, 0, 0, 0, 0, 0, 512, 40, 40, 0, 1};
+        PerfStats.Snapshot forcedSnap = PerfStats.Snapshot.fromRaw(rawForced);
+        check(forcedSnap.reserveForced, "expected reserveForced=true");
+        String dForced = PerfStats.formatDiagnostics(forcedSnap, 36.0f, "NONE", true);
+        check(dForced.contains("reserve_forced=1"), "expected reserve_forced=1: " + dForced);
     }
 
     private static void testPaceController() {
@@ -379,6 +389,60 @@ public final class PerfSettingsTest {
         } finally {
             deleteRecursively(dir);
         }
+    }
+
+    private static void testReservePresenceAndDrySettings() {
+        // Dell-read defaults
+        check(EngineSetup.THINK_HIGH_MAX_REPLY == 8192, "thinking-high cap must be 8192");
+        check(EngineSetup.DEFAULT_THINK_RESERVE == 1024, "default reserve 1024");
+        check(Math.abs(EngineSetup.DEFAULT_DRY_MULT - 0.80) < 1e-6, "DRY mult 0.80");
+        check(Math.abs(EngineSetup.DRY_BASE - 1.75) < 1e-6, "DRY base 1.75");
+        check(EngineSetup.DEFAULT_DRY_ALLOWED == 2, "DRY allowed 2");
+        check(EngineSetup.DRY_LAST_N == 4096, "DRY last_n 4096");
+        check(Math.abs(EngineSetup.DEFAULT_PRESENCE_PENALTY - 0.15) < 1e-6, "presence 0.15");
+        check(EngineSetup.PRESENCE_LAST_N == 64, "presence last_n 64");
+
+        // Reply caps by effort & safe promptBudget
+        check(EngineSetup.defaultReplyTokensForEffort(EngineSetup.EFFORT_OFF, false) == 768, "off chat cap");
+        check(EngineSetup.defaultReplyTokensForEffort(EngineSetup.EFFORT_OFF, true) == 2048, "canvas cap");
+        check(EngineSetup.defaultReplyTokensForEffort(EngineSetup.EFFORT_LOW, false) == 2048, "low cap");
+        check(EngineSetup.defaultReplyTokensForEffort(EngineSetup.EFFORT_HIGH, false) == 8192, "high cap 8192");
+        check(EngineSetup.defaultReplyTokensForEffort(EngineSetup.EFFORT_XHIGH, false) == 8192, "xhigh cap 8192");
+        check(EngineSetup.promptBudget(8192) >= 256, "promptBudget(8192) must stay positive");
+
+        // Reserve mode resolution (off by default)
+        check(EngineSetup.resolveThinkReserve(null, 1024) == 0, "null reserve mode -> off");
+        check(EngineSetup.resolveThinkReserve(EngineSetup.RESERVE_MODE_OFF, 1024) == 0, "off mode -> 0");
+        check(EngineSetup.resolveThinkReserve(EngineSetup.RESERVE_MODE_1024, 256) == 1024, "1024 mode -> 1024");
+        check(EngineSetup.resolveThinkReserve(EngineSetup.RESERVE_MODE_CUSTOM, 512) == 512, "custom mode -> 512");
+        check(EngineSetup.resolveThinkReserve(EngineSetup.RESERVE_MODE_CUSTOM, 0) == 1, "custom min clamp");
+        check(EngineSetup.resolveThinkReserve(EngineSetup.RESERVE_MODE_CUSTOM, 99999) == 4096, "custom max clamp");
+        // Per-request override (0 = off)
+        check(EngineSetup.resolveEffectiveThinkReserve(1024, 0) == 0, "override 0 disables reserve");
+        check(EngineSetup.resolveEffectiveThinkReserve(0, 256) == 256, "override 256 enables reserve");
+        check(EngineSetup.resolveEffectiveThinkReserve(1024, null) == 1024, "null override keeps pref");
+
+        // Presence penalty clamping & per-request override (off by default, all modes when set)
+        check(EngineSetup.clampPresencePenalty(0.0) == 0.0, "presence 0");
+        check(EngineSetup.clampPresencePenalty(Double.NaN) == 0.0, "presence NaN -> 0");
+        check(Math.abs(EngineSetup.clampPresencePenalty(0.15) - 0.15) < 1e-6, "presence 0.15");
+        check(EngineSetup.clampPresencePenalty(5.0) == 2.0, "presence max 2.0");
+        check(EngineSetup.resolveEffectivePresence(0.15, 0.0) == 0.0, "override 0 disables presence");
+        check(Math.abs(EngineSetup.resolveEffectivePresence(0.0, 0.15) - 0.15) < 1e-6, "override 0.15 enables presence");
+
+        // DRY applies on thinking-high only when enabled via Settings, off by default, override honored
+        double[] dOff = EngineSetup.resolveDrySettings(EngineSetup.EFFORT_HIGH, false, 0.80, 2, null, null);
+        check(dOff[0] == 0.0, "DRY off when pref disabled");
+        double[] dLow = EngineSetup.resolveDrySettings(EngineSetup.EFFORT_LOW, true, 0.80, 2, null, null);
+        check(dLow[0] == 0.0, "DRY off on thinking-low");
+        double[] dNoThink = EngineSetup.resolveDrySettings(EngineSetup.EFFORT_OFF, true, 0.80, 2, null, null);
+        check(dNoThink[0] == 0.0, "DRY off on thinking-off");
+        double[] dHigh = EngineSetup.resolveDrySettings(EngineSetup.EFFORT_HIGH, true, 0.80, 2, null, null);
+        check(Math.abs(dHigh[0] - 0.80) < 1e-6 && (int) dHigh[1] == 2, "DRY active on thinking-high");
+        double[] dOverrideOff = EngineSetup.resolveDrySettings(EngineSetup.EFFORT_HIGH, true, 0.80, 2, 0.0, null);
+        check(dOverrideOff[0] == 0.0, "per-request override 0 disables DRY");
+        double[] dOverrideOn = EngineSetup.resolveDrySettings(EngineSetup.EFFORT_OFF, false, 0.80, 2, 0.80, 2);
+        check(Math.abs(dOverrideOn[0] - 0.80) < 1e-6 && (int) dOverrideOn[1] == 2, "per-request override enables DRY");
     }
 
     private static void deleteRecursively(java.io.File f) {

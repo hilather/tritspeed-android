@@ -24,7 +24,8 @@ typedef struct {
     uint32_t prompt_tokens_total;
     /* Actual prompt-reading backend: 1 = Hexagon NPU, 0 = Vulkan GPU. */
     uint32_t prefill_npu;
-    uint32_t _pad_npu;
+    /* 1 if the in-budget reasoning reserve forced </think> during this reply, else 0. */
+    uint32_t reserve_forced;
     /* Guard padding against future engine struct extensions. */
     uint64_t _reserved[3];
 } TfStats;
@@ -94,9 +95,9 @@ JNIEXPORT jlongArray JNICALL Java_com_thinkoff_tensorfold_EngineBridge_statsNati
     (void)c;
     TfStats s = {0};
     tf_vk_chat_stats(&s);
-    jlongArray out = (*e)->NewLongArray(e, 16);
+    jlongArray out = (*e)->NewLongArray(e, 17);
     if (!out) return NULL;
-    jlong vals[16];
+    jlong vals[17];
     vals[0] = (jlong)s.generated;
     vals[1] = (jlong)s.decode_ms;
     vals[2] = (jlong)s.prefill_tokens;
@@ -113,7 +114,8 @@ JNIEXPORT jlongArray JNICALL Java_com_thinkoff_tensorfold_EngineBridge_statsNati
     vals[13] = (jlong)s.prompt_tokens_done;
     vals[14] = (jlong)s.prompt_tokens_total;
     vals[15] = (jlong)s.prefill_npu;
-    (*e)->SetLongArrayRegion(e, out, 0, 16, vals);
+    vals[16] = (jlong)s.reserve_forced;
+    (*e)->SetLongArrayRegion(e, out, 0, 17, vals);
     return out;
 }
 

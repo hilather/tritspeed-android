@@ -33,6 +33,8 @@ pub const TfStats = extern struct {
     prompt_tokens_total: u32 = 0,
     /// Actual prompt-reading backend active on the loaded engine: 1 = Hexagon NPU, 0 = Vulkan GPU.
     prefill_npu: u32 = 0,
+    /// 1 if the in-budget reasoning reserve forced `</think>` during this reply, else 0.
+    reserve_forced: u32 = 0,
 };
 
 /// Thread-safe stats snapshot for `tf_vk_chat_stats`, polled about once a second while the engine decodes.

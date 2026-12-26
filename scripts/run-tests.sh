@@ -246,6 +246,7 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         engine/vulkan_m1/lora_adapter.zig \
         engine/vulkan_m1/perf_runtime.zig \
         engine/vulkan_m1/ple_decode.zig \
+        engine/vulkan_m1/think_reserve.zig \
         engine/vulkan_m1/think_template.zig \
         engine/vulkan_m1/ts_gears.zig \
         engine/vulkan_m1/router_override.zig \
@@ -267,6 +268,9 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
     "$out/vk_pipe_cache_test"
+    echo "c test tests/think_reserve_presence_test.c"
+    "$ZIG" cc -O2 -Wall -Wextra -Werror tests/think_reserve_presence_test.c -lm -o "$out/think_reserve_presence_test"
+    "$out/think_reserve_presence_test"
     if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_idot_v2_mb.spv ] && [ -f /usr/lib/libvulkan.so -o -f /usr/lib/x86_64-linux-gnu/libvulkan.so.1 -o -f /usr/lib/libvulkan.so.1 ]; then
         vk_inc=""
         if [ ! -f /usr/include/vulkan/vulkan.h ]; then

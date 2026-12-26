@@ -25,6 +25,22 @@ final class EngineSetup {
     static final String PREF_DRY_ENABLED = "dry_enabled";
     static final String PREF_DRY_MULT = "dry_multiplier";
     static final String PREF_DRY_ALLOWED = "dry_allowed_length";
+    static final String PREF_THINK_RESERVE_MODE = "think_reserve_mode";     // "off" (default) | "1024" | "custom"
+    static final String PREF_THINK_RESERVE_CUSTOM = "think_reserve_custom"; // 1..4096, default 1024
+    static final String PREF_PRESENCE_PENALTY = "presence_penalty";         // 0.0 (off, default) .. 2.0
+
+    static final String RESERVE_MODE_OFF = "off";
+    static final String RESERVE_MODE_1024 = "1024";
+    static final String RESERVE_MODE_CUSTOM = "custom";
+    static final int DEFAULT_THINK_RESERVE = 1024;
+    static final int MIN_THINK_RESERVE = 1;
+    static final int MAX_THINK_RESERVE = 4096;
+
+    static final double DEFAULT_PRESENCE_PENALTY = 0.15;
+    static final double MIN_PRESENCE_PENALTY = 0.0;
+    static final double MAX_PRESENCE_PENALTY = 2.0;
+    static final double MIN_PRESENCE_API = -2.0;
+    static final int PRESENCE_LAST_N = 64; // llama.cpp default penalty_last_n
 
     // Section 5: Performance & Heat settings
     static final String PREF_SHOW_SPEED = "show_speed_details";
@@ -65,10 +81,10 @@ final class EngineSetup {
     static final int DEFAULT_PIN_PCT = 50;
     static final int MAX_PIN_PCT = 80;
 
-    static final double DEFAULT_DRY_MULT = 0.70;
+    static final double DEFAULT_DRY_MULT = 0.80;
     static final double DRY_BASE = 1.75;
-    static final int DEFAULT_DRY_ALLOWED = 8;
-    static final int DRY_LAST_N = 1024;
+    static final int DEFAULT_DRY_ALLOWED = 2;
+    static final int DRY_LAST_N = 4096;
     static final double MIN_DRY_MULT = 0.0, MAX_DRY_MULT = 2.0;
     static final int MIN_DRY_ALLOWED = 2, MAX_DRY_ALLOWED = 64;
 
@@ -536,8 +552,101 @@ final class EngineSetup {
         return isValidEffort(e) ? e : EFFORT_OFF;
     }
 
+    static boolean isHighThinkingEffort(String effort) {
+        String e = normalizeEffort(effort);
+        return EFFORT_HIGH.equals(e) || EFFORT_XHIGH.equals(e);
+    }
+
+    static int defaultReplyTokensForEffort(String effort, boolean canvasMode) {
+        String e = normalizeEffort(effort);
+        if (isHighThinkingEffort(e)) return THINK_HIGH_MAX_REPLY;
+        if (canvasMode || EFFORT_LOW.equals(e)) return MAX_REPLY;
+        return 768;
+    }
+
     static String defaultReasoningEffort(Context c) {
         return normalizeEffort(prefs(c).getString(PREF_DEFAULT_EFFORT, EFFORT_OFF));
+    }
+
+    static String normalizeReserveMode(String mode) {
+        if (mode == null) return RESERVE_MODE_OFF;
+        String m = mode.trim().toLowerCase(Locale.ROOT);
+        if (RESERVE_MODE_1024.equals(m) || RESERVE_MODE_CUSTOM.equals(m) || RESERVE_MODE_OFF.equals(m)) return m;
+        return RESERVE_MODE_OFF;
+    }
+
+    static int clampThinkReserve(int v) {
+        return Math.max(MIN_THINK_RESERVE, Math.min(MAX_THINK_RESERVE, v));
+    }
+
+    static int resolveThinkReserve(String mode, int customValue) {
+        String m = normalizeReserveMode(mode);
+        if (RESERVE_MODE_1024.equals(m)) return DEFAULT_THINK_RESERVE;
+        if (RESERVE_MODE_CUSTOM.equals(m)) return clampThinkReserve(customValue);
+        return 0;
+    }
+
+    static String thinkReserveMode(Context c) {
+        return normalizeReserveMode(prefs(c).getString(PREF_THINK_RESERVE_MODE, RESERVE_MODE_OFF));
+    }
+
+    static int thinkReserveCustom(Context c) {
+        return clampThinkReserve(prefs(c).getInt(PREF_THINK_RESERVE_CUSTOM, DEFAULT_THINK_RESERVE));
+    }
+
+    static int thinkReserveTokens(Context c) {
+        return resolveThinkReserve(thinkReserveMode(c), thinkReserveCustom(c));
+    }
+
+    static int resolveEffectiveThinkReserve(int prefReserve, Integer reserveOverride) {
+        if (reserveOverride != null) {
+            return reserveOverride <= 0 ? 0 : Math.min(MAX_THINK_RESERVE, reserveOverride);
+        }
+        return prefReserve <= 0 ? 0 : Math.min(MAX_THINK_RESERVE, prefReserve);
+    }
+
+    static double clampPresencePenalty(double v) {
+        if (!Double.isFinite(v) || v <= 0.0) return 0.0;
+        return Math.max(MIN_PRESENCE_PENALTY, Math.min(MAX_PRESENCE_PENALTY, v));
+    }
+
+    static double clampPresencePenaltyApi(double v) {
+        if (!Double.isFinite(v) || v == 0.0) return 0.0;
+        return Math.max(MIN_PRESENCE_API, Math.min(MAX_PRESENCE_PENALTY, v));
+    }
+
+    static double presencePenalty(Context c) {
+        return clampPresencePenalty(prefs(c).getFloat(PREF_PRESENCE_PENALTY, 0.0f));
+    }
+
+    static double resolveEffectivePresence(double prefPresence, Double presenceOverride) {
+        if (presenceOverride != null) {
+            return clampPresencePenaltyApi(presenceOverride);
+        }
+        return clampPresencePenalty(prefPresence);
+    }
+
+    /**
+     * Resolves DRY multiplier and allowed length for a turn:
+     *  - An explicit per-request override ({@code dryMultOverride != null}) is honored on any mode (0 = off).
+     *  - Otherwise, when DRY is enabled in Settings, it applies on thinking-high ({@code high}/{@code xhigh}) only,
+     *    matching the Dell twinplane read (0.8 / 1.75 / 2 / 4096).
+     */
+    static double[] resolveDrySettings(String effort, boolean dryPrefEnabled, double dryPrefMult, int dryPrefAllowed,
+                                       Double dryMultOverride, Integer dryAllowedOverride) {
+        double mult;
+        int allowed;
+        if (dryMultOverride != null) {
+            mult = clampDryMultiplier(dryMultOverride);
+            allowed = dryAllowedOverride != null ? clampDryAllowedLength(dryAllowedOverride) : DEFAULT_DRY_ALLOWED;
+        } else if (dryPrefEnabled && isHighThinkingEffort(effort)) {
+            mult = clampDryMultiplier(dryPrefMult);
+            allowed = dryAllowedOverride != null ? clampDryAllowedLength(dryAllowedOverride) : clampDryAllowedLength(dryPrefAllowed);
+        } else {
+            mult = 0.0;
+            allowed = DEFAULT_DRY_ALLOWED;
+        }
+        return new double[]{mult, allowed};
     }
 
     static boolean dryEnabled(Context c) {
@@ -573,13 +682,13 @@ final class EngineSetup {
         return new File(dir).getUsableSpace() >= PACK_FREE_BYTES;
     }
 
-    static final int MAX_CTX = 4096, MAX_REPLY = 2048;
+    static final int MAX_CTX = 4096, MAX_REPLY = 2048, THINK_HIGH_MAX_REPLY = 8192;
     /** Default prompt cap when web tools aren't configured for larger page excerpts. */
     private static final int PROMPT_CAP = 1792;
 
     /** Prompt tokens that fit next to a reply of this length; 64 are kept spare for the chat template. */
     static int promptBudget(int replyTokens) {
-        return Math.min(PROMPT_CAP, MAX_CTX - replyTokens) - 64;
+        return Math.max(256, Math.min(PROMPT_CAP, MAX_CTX - replyTokens) - 64);
     }
 
     /**
@@ -604,17 +713,25 @@ final class EngineSetup {
     }
 
     static void apply(Context c, boolean twoBitExperts, int maxTokens) {
-        apply(c, twoBitExperts, maxTokens, defaultReasoningEffort(c), null, null, 0, 0);
+        apply(c, twoBitExperts, maxTokens, defaultReasoningEffort(c), null, null, 0, 0, null, null);
     }
 
     static void apply(Context c, boolean twoBitExperts, int maxTokens, String reasoningEffort,
                       Double dryMultiplierOverride, Integer dryAllowedOverride) {
-        apply(c, twoBitExperts, maxTokens, reasoningEffort, dryMultiplierOverride, dryAllowedOverride, 0, 0);
+        apply(c, twoBitExperts, maxTokens, reasoningEffort, dryMultiplierOverride, dryAllowedOverride, 0, 0, null, null);
     }
 
     static void apply(Context c, boolean twoBitExperts, int maxTokens, String reasoningEffort,
                       Double dryMultiplierOverride, Integer dryAllowedOverride,
                       int maxCtxOverride, int extraVisionMb) {
+        apply(c, twoBitExperts, maxTokens, reasoningEffort, dryMultiplierOverride, dryAllowedOverride,
+                maxCtxOverride, extraVisionMb, null, null);
+    }
+
+    static void apply(Context c, boolean twoBitExperts, int maxTokens, String reasoningEffort,
+                      Double dryMultiplierOverride, Integer dryAllowedOverride,
+                      int maxCtxOverride, int extraVisionMb,
+                      Integer thinkReserveOverride, Double presenceOverride) {
         EngineCaps caps = EngineBridge.caps(modelPath(c));
         ModelCatalog.ModelEntry active = activeModel(c, caps);
         File activeDir = modelDir(c);
@@ -716,18 +833,11 @@ final class EngineSetup {
             String eff = normalizeEffort(reasoningEffort);
             Os.setenv("TF_VK_REASONING_EFFORT", eff, true);
 
-            double dryMult;
-            int dryAllowed;
-            if (dryMultiplierOverride != null) {
-                dryMult = clampDryMultiplier(dryMultiplierOverride);
-                dryAllowed = dryAllowedOverride != null ? clampDryAllowedLength(dryAllowedOverride) : DEFAULT_DRY_ALLOWED;
-            } else if (dryEnabled(c)) {
-                dryMult = dryMultiplier(c);
-                dryAllowed = dryAllowedOverride != null ? clampDryAllowedLength(dryAllowedOverride) : dryAllowedLength(c);
-            } else {
-                dryMult = 0.0;
-                dryAllowed = DEFAULT_DRY_ALLOWED;
-            }
+            double[] dryResolved = resolveDrySettings(
+                    eff, dryEnabled(c), dryMultiplier(c), dryAllowedLength(c),
+                    dryMultiplierOverride, dryAllowedOverride);
+            double dryMult = dryResolved[0];
+            int dryAllowed = (int) dryResolved[1];
 
             if (dryMult > 0.0) {
                 Os.setenv("TF_VK_DRY_MULT", String.format(Locale.US, "%.4f", dryMult), true);
@@ -739,6 +849,22 @@ final class EngineSetup {
                 Os.unsetenv("TF_VK_DRY_BASE");
                 Os.unsetenv("TF_VK_DRY_ALLOWED");
                 Os.unsetenv("TF_VK_DRY_LAST_N");
+            }
+
+            int effReserve = resolveEffectiveThinkReserve(thinkReserveTokens(c), thinkReserveOverride);
+            if (effReserve > 0) {
+                Os.setenv("TF_VK_THINK_RESERVE", String.valueOf(effReserve), true);
+            } else {
+                Os.unsetenv("TF_VK_THINK_RESERVE");
+            }
+
+            double effPresence = resolveEffectivePresence(presencePenalty(c), presenceOverride);
+            if (effPresence != 0.0) {
+                Os.setenv("TF_VK_PRESENCE", String.format(Locale.US, "%.4f", effPresence), true);
+                Os.setenv("TF_VK_PRESENCE_LAST_N", String.valueOf(PRESENCE_LAST_N), true);
+            } else {
+                Os.unsetenv("TF_VK_PRESENCE");
+                Os.unsetenv("TF_VK_PRESENCE_LAST_N");
             }
 
             Os.setenv("TF_VK_PIPELINE_CACHE_DIR",
