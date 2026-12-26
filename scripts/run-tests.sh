@@ -244,6 +244,7 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         engine/vulkan_m1/dry.zig \
         engine/vulkan_m1/heretic_edit.zig \
         engine/vulkan_m1/lora_adapter.zig \
+        engine/vulkan_m1/miss_diag.zig \
         engine/vulkan_m1/perf_runtime.zig \
         engine/vulkan_m1/ple_decode.zig \
         engine/vulkan_m1/think_template.zig \
@@ -256,6 +257,10 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         echo "zig test $tf"
         "$ZIG" test -lc "$tf"
     done
+    if command -v python3 >/dev/null 2>&1; then
+        echo "python test tests/test_miss_diag.py"
+        python3 -I -B tests/test_miss_diag.py
+    fi
     if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy" >/dev/null 2>&1; then
         echo "cross-language sidecar pack test (build_sinkguard_pack.py -> ts_sidecar.zig)"
         sc_dir="$out/ts_sidecar_selftest"
