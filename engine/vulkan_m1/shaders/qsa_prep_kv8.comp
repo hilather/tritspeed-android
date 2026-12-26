@@ -3,8 +3,9 @@
 #include "common.glsl"
 #include "qsa_kv8_common.glsl"
 
-// Single-token QSA Q/K prep with 8-bit KV cache write (TF_VK_KV8=1):
-// RMSNorm + partial RoPE (rd=64) + quantize-on-store K,V to INT8 g=32 with FP16 amax scales (272 B/head).
+// Single-token QSA Q/K prep with 8-bit KV cache write (TF_VK_KV8=1|v + quality-fix spec constants in KV8_CFG):
+// RMSNorm + partial RoPE (rd=64) + optional post-RoPE FWHT-256 (K_ROT) + quantize-on-store (g=32, K g=8, or K BF16)
+// + optional sink/recent BF16 side writes at offset 0 of KC/VC.
 // 64 threads/group (1 full Adreno 840 wave), bit-identical to qsa_prep_mb_kv8.comp.
 // Dispatch: (NQ + NKV, 1, 1) with 64 threads/group. Requires hd == 256, rd == 64.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -13,8 +14,8 @@ layout(set = 0, binding = 0) readonly buffer QkvBuf { uint16_t P[]; };  // [NQ*2
 layout(set = 0, binding = 1) readonly buffer QwBuf { float QW[]; };     // [HD] (already 1+w)
 layout(set = 0, binding = 2) readonly buffer KwBuf { float KW[]; };     // [HD] (already 1+w)
 layout(set = 0, binding = 3) writeonly buffer QBuf { uint16_t Q[]; };   // [NQ * HD]
-layout(set = 0, binding = 4) writeonly buffer KcBuf { uint KC[]; };     // [max_ctx * NKV * 68]
-layout(set = 0, binding = 5) writeonly buffer VcBuf { uint VC[]; };     // [max_ctx * NKV * 68]
+layout(set = 0, binding = 4) writeonly buffer KcBuf { uint KC[]; };     // [K_FP_PREFIX + max_ctx * NKV * K_STRIDE_U32]
+layout(set = 0, binding = 5) writeonly buffer VcBuf { uint VC[]; };     // [V_FP_PREFIX + max_ctx * NKV * 68]
 
 layout(push_constant) uniform PC {
     uint nq;        // 16
@@ -27,7 +28,51 @@ layout(push_constant) uniform PC {
 } pc;
 
 shared float sh_tmp[64];
+shared vec4 sh_fwht[64];
 shared uint sh_sc[8];
+
+vec4 fwht256_vec4(vec4 v_in, uint t, bool sg64) {
+    precise float a0 = v_in.x + v_in.z; precise float a2 = v_in.x - v_in.z;
+    precise float a1 = v_in.y + v_in.w; precise float a3 = v_in.y - v_in.w;
+    precise float b0 = a0 + a1; precise float b1 = a0 - a1;
+    precise float b2 = a2 + a3; precise float b3 = a2 - a3;
+    vec4 v = vec4(b0, b1, b2, b3);
+    vec4 p32;
+    if (sg64) {
+        p32 = subgroupShuffleXor(v, 32u);
+    } else {
+        sh_fwht[t] = v;
+        barrier();
+        p32 = sh_fwht[t ^ 32u];
+        barrier();
+    }
+    precise vec4 s32 = v + p32;
+    precise vec4 d32 = p32 - v;
+    v = ((t & 32u) == 0u) ? s32 : d32;
+
+    vec4 p16 = subgroupShuffleXor(v, 16u);
+    precise vec4 s16 = v + p16; precise vec4 d16 = p16 - v;
+    v = ((t & 16u) == 0u) ? s16 : d16;
+
+    vec4 p8 = subgroupShuffleXor(v, 8u);
+    precise vec4 s8 = v + p8; precise vec4 d8 = p8 - v;
+    v = ((t & 8u) == 0u) ? s8 : d8;
+
+    vec4 p4 = subgroupShuffleXor(v, 4u);
+    precise vec4 s4 = v + p4; precise vec4 d4 = p4 - v;
+    v = ((t & 4u) == 0u) ? s4 : d4;
+
+    vec4 p2 = subgroupShuffleXor(v, 2u);
+    precise vec4 s2 = v + p2; precise vec4 d2 = p2 - v;
+    v = ((t & 2u) == 0u) ? s2 : d2;
+
+    vec4 p1 = subgroupShuffleXor(v, 1u);
+    precise vec4 s1 = v + p1; precise vec4 d1 = p1 - v;
+    v = ((t & 1u) == 0u) ? s1 : d1;
+
+    precise vec4 out_v = v * 0.0625;
+    return out_v;
+}
 
 void main() {
     uint t = gl_LocalInvocationID.x; // 0..63
@@ -90,86 +135,159 @@ void main() {
     precise float rs0 = partner * si;
     precise float r0 = (t < hr) ? (rc0 - rs0) : (rs0 + rc0);
 
+    // Optional post-RoPE orthogonal FWHT-256 on both Q and K (preserves Q*K identically, destroys K channel outliers).
+    float k0 = r0, k1 = n1, k2 = n2, k3 = n3;
+    if (KV8_K_ROT) {
+        vec4 rot = fwht256_vec4(vec4(k0, k1, k2, k3), t, sg64);
+        k0 = rot.x; k1 = rot.y; k2 = rot.z; k3 = rot.w;
+    }
+
     if (isq) {
         uint q_base = head * pc.hd;
-        Q[q_base + d0] = to_bf16(r0);
-        Q[q_base + d1] = to_bf16(n1);
-        Q[q_base + d2] = to_bf16(n2);
-        Q[q_base + d3] = to_bf16(n3);
+        Q[q_base + d0] = to_bf16(k0);
+        Q[q_base + d1] = to_bf16(k1);
+        Q[q_base + d2] = to_bf16(k2);
+        Q[q_base + d3] = to_bf16(k3);
     } else {
         uint kvh = head - pc.nq;
-        uint kv_u32 = (pc.pos * pc.nkv + kvh) * KV8_STRIDE_U32;
         uint v_base = pc.nq * 2u * pc.hd + (pc.nkv + kvh) * pc.hd;
-
         float v0 = bf(P[v_base + d0]);
         float v1 = bf(P[v_base + d1]);
         float v2 = bf(P[v_base + d2]);
         float v3 = bf(P[v_base + d3]);
 
-        // Lanes 0..31 compute amax for blocks (0, 2, 4, 6); lanes 32..63 for blocks (1, 3, 5, 7).
-        vec4 kmx = kv8_max32_v4(vec4(abs(r0), abs(n1), abs(n2), abs(n3)));
-        vec4 vmx = kv8_max32_v4(vec4(abs(v0), abs(v1), abs(v2), abs(v3)));
+        uint fp_prefix_u32 = KV8_FP_SLOTS * pc.nkv * KV8_FP_STRIDE_U32;
+        bool write_fp_slot = KV8_HAS_FP && ((pc.pos < KV8_SINK_N) || (KV8_RING_W > 0u));
+        uint fp_u32 = write_fp_slot ? ((kv8_fp_slot(pc.pos) * pc.nkv + kvh) * KV8_FP_STRIDE_U32) : 0u;
 
-        uvec4 ks16 = uvec4(kv8_f32_to_f16_pos(kmx.x), kv8_f32_to_f16_pos(kmx.y),
-                           kv8_f32_to_f16_pos(kmx.z), kv8_f32_to_f16_pos(kmx.w));
+        // ---- K store ----
+        if (KV8_K_BF16) {
+            uint kf_u32 = (pc.pos * pc.nkv + kvh) * KV8_FP_STRIDE_U32;
+            uint kp0 = kv8_pack2_bf16_lane(k0, t);
+            uint kp1 = kv8_pack2_bf16_lane(k1, t);
+            uint kp2 = kv8_pack2_bf16_lane(k2, t);
+            uint kp3 = kv8_pack2_bf16_lane(k3, t);
+            if ((t & 1u) == 0u) {
+                uint hw = t >> 1u;
+                KC[kf_u32 + hw +  0u] = kp0;
+                KC[kf_u32 + hw + 32u] = kp1;
+                KC[kf_u32 + hw + 64u] = kp2;
+                KC[kf_u32 + hw + 96u] = kp3;
+            }
+        } else {
+            if (write_fp_slot) {
+                uint kp0 = kv8_pack2_bf16_lane(k0, t);
+                uint kp1 = kv8_pack2_bf16_lane(k1, t);
+                uint kp2 = kv8_pack2_bf16_lane(k2, t);
+                uint kp3 = kv8_pack2_bf16_lane(k3, t);
+                if ((t & 1u) == 0u) {
+                    uint hw = t >> 1u;
+                    KC[fp_u32 + hw +  0u] = kp0;
+                    KC[fp_u32 + hw + 32u] = kp1;
+                    KC[fp_u32 + hw + 64u] = kp2;
+                    KC[fp_u32 + hw + 96u] = kp3;
+                }
+            }
+            uint k_u32 = fp_prefix_u32 + (pc.pos * pc.nkv + kvh) * KV8_K_STRIDE_U32;
+            vec4 kmx = KV8_K_G8 ? kv8_max8_v4(vec4(abs(k0), abs(k1), abs(k2), abs(k3)))
+                                : kv8_max32_v4(vec4(abs(k0), abs(k1), abs(k2), abs(k3)));
+            uvec4 ks16 = uvec4(kv8_f32_to_f16_pos(kmx.x), kv8_f32_to_f16_pos(kmx.y),
+                               kv8_f32_to_f16_pos(kmx.z), kv8_f32_to_f16_pos(kmx.w));
+            vec4 kinv = vec4(kv8_inv_scale(ks16.x), kv8_inv_scale(ks16.y),
+                             kv8_inv_scale(ks16.z), kv8_inv_scale(ks16.w));
+            uint pk0 = kv8_pack4_i8(kv8_quant_i8(k0, kinv.x), t);
+            uint pk1 = kv8_pack4_i8(kv8_quant_i8(k1, kinv.y), t);
+            uint pk2 = kv8_pack4_i8(kv8_quant_i8(k2, kinv.z), t);
+            uint pk3 = kv8_pack4_i8(kv8_quant_i8(k3, kinv.w), t);
+            if ((t & 3u) == 0u) {
+                uint w = t >> 2u;
+                KC[k_u32 + w +  0u] = pk0;
+                KC[k_u32 + w + 16u] = pk1;
+                KC[k_u32 + w + 32u] = pk2;
+                KC[k_u32 + w + 48u] = pk3;
+            }
+            if (KV8_K_G8) {
+                uvec4 ks_hi = subgroupShuffleXor(ks16, 8u);
+                if ((t & 15u) == 0u) {
+                    uint p = t >> 4u; // 0..3
+                    KC[k_u32 + 64u + p]       = ks16.x | (ks_hi.x << 16u);
+                    KC[k_u32 + 68u + p]       = ks16.y | (ks_hi.y << 16u);
+                    KC[k_u32 + 72u + p]       = ks16.z | (ks_hi.z << 16u);
+                    KC[k_u32 + 76u + p]       = ks16.w | (ks_hi.w << 16u);
+                }
+            } else {
+                if (sg64) {
+                    uvec4 ks_hi = subgroupShuffleXor(ks16, 32u);
+                    if (t == 0u) {
+                        KC[k_u32 + 64u] = ks16.x | (ks_hi.x << 16u);
+                        KC[k_u32 + 65u] = ks16.y | (ks_hi.y << 16u);
+                        KC[k_u32 + 66u] = ks16.z | (ks_hi.z << 16u);
+                        KC[k_u32 + 67u] = ks16.w | (ks_hi.w << 16u);
+                    }
+                } else {
+                    if (t == 32u) {
+                        sh_sc[0] = ks16.x; sh_sc[1] = ks16.y; sh_sc[2] = ks16.z; sh_sc[3] = ks16.w;
+                    }
+                    barrier();
+                    if (t == 0u) {
+                        KC[k_u32 + 64u] = ks16.x | (sh_sc[0] << 16u);
+                        KC[k_u32 + 65u] = ks16.y | (sh_sc[1] << 16u);
+                        KC[k_u32 + 66u] = ks16.z | (sh_sc[2] << 16u);
+                        KC[k_u32 + 67u] = ks16.w | (sh_sc[3] << 16u);
+                    }
+                }
+            }
+        }
+
+        // ---- V store (always INT8 g=32, plus optional BF16 sink/recent slot) ----
+        if (write_fp_slot) {
+            uint vp0 = kv8_pack2_bf16_lane(v0, t);
+            uint vp1 = kv8_pack2_bf16_lane(v1, t);
+            uint vp2 = kv8_pack2_bf16_lane(v2, t);
+            uint vp3 = kv8_pack2_bf16_lane(v3, t);
+            if ((t & 1u) == 0u) {
+                uint hw = t >> 1u;
+                VC[fp_u32 + hw +  0u] = vp0;
+                VC[fp_u32 + hw + 32u] = vp1;
+                VC[fp_u32 + hw + 64u] = vp2;
+                VC[fp_u32 + hw + 96u] = vp3;
+            }
+        }
+        uint v_u32 = fp_prefix_u32 + (pc.pos * pc.nkv + kvh) * KV8_V_STRIDE_U32;
+        vec4 vmx = kv8_max32_v4(vec4(abs(v0), abs(v1), abs(v2), abs(v3)));
         uvec4 vs16 = uvec4(kv8_f32_to_f16_pos(vmx.x), kv8_f32_to_f16_pos(vmx.y),
                            kv8_f32_to_f16_pos(vmx.z), kv8_f32_to_f16_pos(vmx.w));
-
-        vec4 kinv = vec4(kv8_inv_scale(ks16.x), kv8_inv_scale(ks16.y),
-                         kv8_inv_scale(ks16.z), kv8_inv_scale(ks16.w));
         vec4 vinv = vec4(kv8_inv_scale(vs16.x), kv8_inv_scale(vs16.y),
                          kv8_inv_scale(vs16.z), kv8_inv_scale(vs16.w));
-
-        uint pk0 = kv8_pack4_i8(kv8_quant_i8(r0, kinv.x), t);
-        uint pk1 = kv8_pack4_i8(kv8_quant_i8(n1, kinv.y), t);
-        uint pk2 = kv8_pack4_i8(kv8_quant_i8(n2, kinv.z), t);
-        uint pk3 = kv8_pack4_i8(kv8_quant_i8(n3, kinv.w), t);
-
         uint pv0 = kv8_pack4_i8(kv8_quant_i8(v0, vinv.x), t);
         uint pv1 = kv8_pack4_i8(kv8_quant_i8(v1, vinv.y), t);
         uint pv2 = kv8_pack4_i8(kv8_quant_i8(v2, vinv.z), t);
         uint pv3 = kv8_pack4_i8(kv8_quant_i8(v3, vinv.w), t);
-
         if ((t & 3u) == 0u) {
-            uint w = t >> 2u; // 0..15
-            KC[kv_u32 + w +  0u] = pk0;
-            KC[kv_u32 + w + 16u] = pk1;
-            KC[kv_u32 + w + 32u] = pk2;
-            KC[kv_u32 + w + 48u] = pk3;
-            VC[kv_u32 + w +  0u] = pv0;
-            VC[kv_u32 + w + 16u] = pv1;
-            VC[kv_u32 + w + 32u] = pv2;
-            VC[kv_u32 + w + 48u] = pv3;
+            uint w = t >> 2u;
+            VC[v_u32 + w +  0u] = pv0;
+            VC[v_u32 + w + 16u] = pv1;
+            VC[v_u32 + w + 32u] = pv2;
+            VC[v_u32 + w + 48u] = pv3;
         }
-
         if (sg64) {
-            uvec4 ks_hi = subgroupShuffleXor(ks16, 32u);
             uvec4 vs_hi = subgroupShuffleXor(vs16, 32u);
             if (t == 0u) {
-                KC[kv_u32 + 64u] = ks16.x | (ks_hi.x << 16u);
-                KC[kv_u32 + 65u] = ks16.y | (ks_hi.y << 16u);
-                KC[kv_u32 + 66u] = ks16.z | (ks_hi.z << 16u);
-                KC[kv_u32 + 67u] = ks16.w | (ks_hi.w << 16u);
-                VC[kv_u32 + 64u] = vs16.x | (vs_hi.x << 16u);
-                VC[kv_u32 + 65u] = vs16.y | (vs_hi.y << 16u);
-                VC[kv_u32 + 66u] = vs16.z | (vs_hi.z << 16u);
-                VC[kv_u32 + 67u] = vs16.w | (vs_hi.w << 16u);
+                VC[v_u32 + 64u] = vs16.x | (vs_hi.x << 16u);
+                VC[v_u32 + 65u] = vs16.y | (vs_hi.y << 16u);
+                VC[v_u32 + 66u] = vs16.z | (vs_hi.z << 16u);
+                VC[v_u32 + 67u] = vs16.w | (vs_hi.w << 16u);
             }
         } else {
             if (t == 32u) {
-                sh_sc[0] = ks16.x; sh_sc[1] = ks16.y; sh_sc[2] = ks16.z; sh_sc[3] = ks16.w;
                 sh_sc[4] = vs16.x; sh_sc[5] = vs16.y; sh_sc[6] = vs16.z; sh_sc[7] = vs16.w;
             }
             barrier();
             if (t == 0u) {
-                KC[kv_u32 + 64u] = ks16.x | (sh_sc[0] << 16u);
-                KC[kv_u32 + 65u] = ks16.y | (sh_sc[1] << 16u);
-                KC[kv_u32 + 66u] = ks16.z | (sh_sc[2] << 16u);
-                KC[kv_u32 + 67u] = ks16.w | (sh_sc[3] << 16u);
-                VC[kv_u32 + 64u] = vs16.x | (sh_sc[4] << 16u);
-                VC[kv_u32 + 65u] = vs16.y | (sh_sc[5] << 16u);
-                VC[kv_u32 + 66u] = vs16.z | (sh_sc[6] << 16u);
-                VC[kv_u32 + 67u] = vs16.w | (sh_sc[7] << 16u);
+                VC[v_u32 + 64u] = vs16.x | (sh_sc[4] << 16u);
+                VC[v_u32 + 65u] = vs16.y | (sh_sc[5] << 16u);
+                VC[v_u32 + 66u] = vs16.z | (sh_sc[6] << 16u);
+                VC[v_u32 + 67u] = vs16.w | (sh_sc[7] << 16u);
             }
         }
     }

@@ -1005,6 +1005,440 @@ static int test_cpu_split_kv8_emulation(void) {
     return fail;
 }
 
+/* ---- Round 4: CPU 0-bit serial-vs-split parity for all KV8 quality-fix variants ---- */
+#define KV8_FLAG_K_BF16_T  1u
+#define KV8_FLAG_K_ROT_T   2u
+#define KV8_FLAG_K_G8_T    4u
+#define KV8_G8_STRIDE_U32  80u
+#define KV8_FP_STRIDE_U32  128u
+
+static void cpu_fwht256_exact(const float in[256], float out[256]) {
+    float v[256];
+    memcpy(v, in, sizeof(v));
+    for (uint32_t s = 128u; s >= 1u; s >>= 1u) {
+        for (uint32_t i = 0u; i < 256u; i += s * 2u) {
+            for (uint32_t j = 0u; j < s; ++j) {
+                float a = v[i + j];
+                float b = v[i + j + s];
+                v[i + j] = a + b;
+                v[i + j + s] = a - b;
+            }
+        }
+        if (s == 1u) break;
+    }
+    for (uint32_t i = 0u; i < 256u; ++i) out[i] = v[i] * 0.0625f;
+}
+
+static void cpu_pack_bf16_u32(const float x[256], uint32_t out[KV8_FP_STRIDE_U32]) {
+    for (uint32_t i = 0u; i < 128u; ++i) {
+        uint32_t h0 = (uint32_t)f32_to_bf16(x[2u * i]);
+        uint32_t h1 = (uint32_t)f32_to_bf16(x[2u * i + 1u]);
+        out[i] = h0 | (h1 << 16u);
+    }
+}
+
+static void cpu_kv8_quant_head_g8(const float x[256], uint32_t out_u32[KV8_G8_STRIDE_U32]) {
+    uint16_t sc16[32];
+    for (uint32_t b = 0u; b < 32u; ++b) {
+        float mx = 0.0f;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            float a = fabsf(x[b * 8u + i]);
+            if (a > mx) mx = a;
+        }
+        uint16_t h = kv8_f32_to_f16_pos(mx);
+        sc16[b] = h;
+        float inv = kv8_inv_scale(h);
+        for (uint32_t g = 0u; g < 2u; ++g) {
+            uint32_t b0 = (uint32_t)(uint8_t)(int8_t)kv8_quant_i8(x[b * 8u + g * 4u + 0u], inv);
+            uint32_t b1 = (uint32_t)(uint8_t)(int8_t)kv8_quant_i8(x[b * 8u + g * 4u + 1u], inv);
+            uint32_t b2 = (uint32_t)(uint8_t)(int8_t)kv8_quant_i8(x[b * 8u + g * 4u + 2u], inv);
+            uint32_t b3 = (uint32_t)(uint8_t)(int8_t)kv8_quant_i8(x[b * 8u + g * 4u + 3u], inv);
+            out_u32[b * 2u + g] = b0 | (b1 << 8u) | (b2 << 16u) | (b3 << 24u);
+        }
+    }
+    for (uint32_t p = 0u; p < 16u; ++p) {
+        out_u32[64u + p] = (uint32_t)sc16[2u * p] | ((uint32_t)sc16[2u * p + 1u] << 16u);
+    }
+}
+
+static inline float unpack_bf16_lo(uint32_t w) { return bits_f32(w << 16u); }
+static inline float unpack_bf16_hi(uint32_t w) { return bits_f32(w & 0xffff0000u); }
+
+static void cpu_qsa_attn_kv8_cfg_serial(
+    const uint16_t *Q, const uint16_t *P, const uint32_t *KC, const uint32_t *VC,
+    uint16_t *OUT, uint32_t NQ, uint32_t NKV, uint32_t QSA_PW,
+    uint32_t pos0, uint32_t n_tok, float scale, uint32_t cfg)
+{
+    const int k_bf16 = (cfg & KV8_FLAG_K_BF16_T) != 0u;
+    const int k_g8   = !k_bf16 && ((cfg & KV8_FLAG_K_G8_T) != 0u);
+    const uint32_t sink_n   = (cfg >> 8u) & 0xffu;
+    const uint32_t recent_w = ((cfg >> 16u) & 0xffu) << 2u;
+    const uint32_t ring_pow = (cfg >> 24u) & 0xfu;
+    const uint32_t ring_w   = ring_pow ? (1u << ring_pow) : 0u;
+    const uint32_t ring_msk = ring_w ? (ring_w - 1u) : 0u;
+    const uint32_t fp_slots = sink_n + ring_w;
+    const int has_fp = fp_slots > 0u;
+    const uint32_t k_stride = k_bf16 ? KV8_FP_STRIDE_U32 : (k_g8 ? KV8_G8_STRIDE_U32 : KV8_STRIDE_U32);
+    const uint32_t fp_prefix = fp_slots * NKV * KV8_FP_STRIDE_U32;
+    const uint32_t k_base0 = k_bf16 ? 0u : fp_prefix;
+    const uint32_t v_base0 = fp_prefix;
+    const uint32_t ntok_all = pos0 + n_tok;
+    const uint32_t fp_rec_start = (recent_w == 0u) ? 0xffffffffu : ((ntok_all > recent_w) ? (ntok_all - recent_w) : 0u);
+    const float eff_scale = scale * (1.0f / 127.0f);
+
+    for (uint32_t tok = 0u; tok < n_tok; ++tok) {
+        uint32_t ntok_tok = pos0 + tok + 1u;
+        for (uint32_t h = 0u; h < NQ; ++h) {
+            uint32_t kvh = h / (NQ / NKV);
+            const uint16_t *qh = Q + ((size_t)tok * NQ + h) * 256u;
+            const uint16_t *gh = P + (size_t)tok * QSA_PW + (size_t)h * 512u + 256u;
+            float m = -3.402823466e38f;
+            float l = 0.0f;
+            float acc[256];
+            memset(acc, 0, sizeof(acc));
+
+            for (uint32_t pos = 0u; pos < ntok_tok; ++pos) {
+                int use_fp = has_fp && ((pos < sink_n) || (pos >= fp_rec_start));
+                uint32_t fp_slot = (pos < sink_n) ? pos : (sink_n + (pos & ring_msk));
+                const uint32_t *k_fp = KC + ((size_t)fp_slot * NKV + kvh) * KV8_FP_STRIDE_U32;
+                const uint32_t *v_fp = VC + ((size_t)fp_slot * NKV + kvh) * KV8_FP_STRIDE_U32;
+                const uint32_t *k_rec = KC + k_base0 + ((size_t)pos * NKV + kvh) * k_stride;
+                const uint32_t *v_rec = VC + v_base0 + ((size_t)pos * NKV + kvh) * KV8_STRIDE_U32;
+
+                float lane_v[64];
+                for (uint32_t t = 0u; t < 64u; ++t) {
+                    uint32_t d0 = t << 2u;
+                    float q0 = bf16_to_f32(qh[d0 + 0u]), q1 = bf16_to_f32(qh[d0 + 1u]);
+                    float q2 = bf16_to_f32(qh[d0 + 2u]), q3 = bf16_to_f32(qh[d0 + 3u]);
+                    if (k_bf16 || use_fp) {
+                        const uint32_t *kp = k_bf16 ? k_rec : k_fp;
+                        uint32_t w0 = kp[2u * t], w1 = kp[2u * t + 1u];
+                        float s01 = q0 * unpack_bf16_lo(w0) + q1 * unpack_bf16_hi(w0);
+                        float s23 = q2 * unpack_bf16_lo(w1) + q3 * unpack_bf16_hi(w1);
+                        lane_v[t] = s01 + s23;
+                    } else {
+                        uint32_t b_k = k_g8 ? (t >> 1u) : (t >> 3u);
+                        uint32_t sw = k_rec[64u + (b_k >> 1u)];
+                        float sk = kv8_f16_pos_to_f32((uint16_t)((sw >> ((b_k & 1u) << 4u)) & 0xffffu));
+                        uint32_t kw = k_rec[t];
+                        float s01 = q0 * (float)(int8_t)(kw & 0xffu) + q1 * (float)(int8_t)((kw >> 8u) & 0xffu);
+                        float s23 = q2 * (float)(int8_t)((kw >> 16u) & 0xffu) + q3 * (float)(int8_t)((kw >> 24u) & 0xffu);
+                        lane_v[t] = (s01 + s23) * sk;
+                    }
+                }
+                for (uint32_t mask = 32u; mask > 0u; mask >>= 1u) {
+                    float tmp[64];
+                    for (uint32_t t = 0u; t < 64u; ++t) tmp[t] = lane_v[t] + lane_v[t ^ mask];
+                    memcpy(lane_v, tmp, sizeof(lane_v));
+                }
+                float score = (k_bf16 || use_fp) ? (lane_v[0] * scale) : (lane_v[0] * eff_scale);
+                float alpha, p;
+                if (score > m) { alpha = expf(m - score); p = 1.0f; m = score; }
+                else { alpha = 1.0f; p = expf(score - m); }
+
+                for (uint32_t t = 0u; t < 64u; ++t) {
+                    uint32_t d0 = t << 2u;
+                    float sv, v0, v1, v2, v3;
+                    if (use_fp) {
+                        sv = 127.0f;
+                        uint32_t w0 = v_fp[2u * t], w1 = v_fp[2u * t + 1u];
+                        v0 = unpack_bf16_lo(w0); v1 = unpack_bf16_hi(w0);
+                        v2 = unpack_bf16_lo(w1); v3 = unpack_bf16_hi(w1);
+                    } else {
+                        uint32_t b_v = t >> 3u;
+                        uint32_t sw = v_rec[64u + (b_v >> 1u)];
+                        sv = kv8_f16_pos_to_f32((uint16_t)((sw >> ((b_v & 1u) << 4u)) & 0xffffu));
+                        uint32_t vw = v_rec[t];
+                        v0 = (float)(int8_t)(vw & 0xffu);
+                        v1 = (float)(int8_t)((vw >> 8u) & 0xffu);
+                        v2 = (float)(int8_t)((vw >> 16u) & 0xffu);
+                        v3 = (float)(int8_t)((vw >> 24u) & 0xffu);
+                    }
+                    float ps = p * sv;
+                    acc[d0 + 0u] = fmaf(acc[d0 + 0u], alpha, ps * v0);
+                    acc[d0 + 1u] = fmaf(acc[d0 + 1u], alpha, ps * v1);
+                    acc[d0 + 2u] = fmaf(acc[d0 + 2u], alpha, ps * v2);
+                    acc[d0 + 3u] = fmaf(acc[d0 + 3u], alpha, ps * v3);
+                }
+                l = fmaf(l, alpha, p);
+            }
+            float l_scaled = l * 127.0f;
+            uint16_t *oh = OUT + ((size_t)tok * NQ + h) * 256u;
+            for (uint32_t d = 0u; d < 256u; ++d) {
+                oh[d] = f32_to_bf16(cut_bf16(acc[d] / l_scaled) * cut_bf16(tf_sigmoid_f(bf16_to_f32(gh[d]))));
+            }
+        }
+    }
+}
+
+static void cpu_qsa_attn_kv8_cfg_split(
+    const uint16_t *Q, const uint16_t *P, const uint32_t *KC, const uint32_t *VC,
+    uint16_t *OUT, uint32_t NQ, uint32_t NKV, uint32_t QSA_PW,
+    uint32_t pos0, uint32_t n_tok, uint32_t chunk_pos, float scale, uint32_t cfg, int emul_sg32)
+{
+    const int k_bf16 = (cfg & KV8_FLAG_K_BF16_T) != 0u;
+    const int k_g8   = !k_bf16 && ((cfg & KV8_FLAG_K_G8_T) != 0u);
+    const uint32_t sink_n   = (cfg >> 8u) & 0xffu;
+    const uint32_t recent_w = ((cfg >> 16u) & 0xffu) << 2u;
+    const uint32_t ring_pow = (cfg >> 24u) & 0xfu;
+    const uint32_t ring_w   = ring_pow ? (1u << ring_pow) : 0u;
+    const uint32_t ring_msk = ring_w ? (ring_w - 1u) : 0u;
+    const uint32_t fp_slots = sink_n + ring_w;
+    const int has_fp = fp_slots > 0u;
+    const uint32_t k_stride = k_bf16 ? KV8_FP_STRIDE_U32 : (k_g8 ? KV8_G8_STRIDE_U32 : KV8_STRIDE_U32);
+    const uint32_t fp_prefix = fp_slots * NKV * KV8_FP_STRIDE_U32;
+    const uint32_t k_base0 = k_bf16 ? 0u : fp_prefix;
+    const uint32_t v_base0 = fp_prefix;
+    const uint32_t ntok_all = pos0 + n_tok;
+    const uint32_t fp_rec_start = (recent_w == 0u) ? 0xffffffffu : ((ntok_all > recent_w) ? (ntok_all - recent_w) : 0u);
+    const float eff_scale = scale * (1.0f / 127.0f);
+    (void)emul_sg32;
+
+    float *scores = (float *)calloc((size_t)n_tok * NQ * ntok_all, sizeof(float));
+    uint32_t n_splits = (ntok_all + chunk_pos - 1u) / chunk_pos;
+
+    /* Pass 1: chunk-parallel Q*K */
+    for (uint32_t h = 0u; h < NQ; ++h) {
+        uint32_t kvh = h / (NQ / NKV);
+        for (uint32_t sp = 0u; sp < n_splits; ++sp) {
+            uint32_t ps = sp * chunk_pos;
+            uint32_t pe = ps + chunk_pos;
+            if (pe > ntok_all) pe = ntok_all;
+            for (uint32_t pos = ps; pos < pe; ++pos) {
+                int use_fp = has_fp && ((pos < sink_n) || (pos >= fp_rec_start));
+                uint32_t fp_slot = (pos < sink_n) ? pos : (sink_n + (pos & ring_msk));
+                const uint32_t *k_fp = KC + ((size_t)fp_slot * NKV + kvh) * KV8_FP_STRIDE_U32;
+                const uint32_t *k_rec = KC + k_base0 + ((size_t)pos * NKV + kvh) * k_stride;
+                for (uint32_t tok = 0u; tok < n_tok; ++tok) {
+                    if (pos > pos0 + tok) continue;
+                    const uint16_t *qh = Q + ((size_t)tok * NQ + h) * 256u;
+                    float lane_v[64];
+                    for (uint32_t t = 0u; t < 64u; ++t) {
+                        uint32_t d0 = t << 2u;
+                        float q0 = bf16_to_f32(qh[d0 + 0u]), q1 = bf16_to_f32(qh[d0 + 1u]);
+                        float q2 = bf16_to_f32(qh[d0 + 2u]), q3 = bf16_to_f32(qh[d0 + 3u]);
+                        if (k_bf16 || use_fp) {
+                            const uint32_t *kp = k_bf16 ? k_rec : k_fp;
+                            uint32_t w0 = kp[2u * t], w1 = kp[2u * t + 1u];
+                            lane_v[t] = (q0 * unpack_bf16_lo(w0) + q1 * unpack_bf16_hi(w0))
+                                      + (q2 * unpack_bf16_lo(w1) + q3 * unpack_bf16_hi(w1));
+                        } else {
+                            uint32_t b_k = k_g8 ? (t >> 1u) : (t >> 3u);
+                            uint32_t sw = k_rec[64u + (b_k >> 1u)];
+                            float sk = kv8_f16_pos_to_f32((uint16_t)((sw >> ((b_k & 1u) << 4u)) & 0xffffu));
+                            uint32_t kw = k_rec[t];
+                            float s01 = q0 * (float)(int8_t)(kw & 0xffu) + q1 * (float)(int8_t)((kw >> 8u) & 0xffu);
+                            float s23 = q2 * (float)(int8_t)((kw >> 16u) & 0xffu) + q3 * (float)(int8_t)((kw >> 24u) & 0xffu);
+                            lane_v[t] = (s01 + s23) * sk;
+                        }
+                    }
+                    for (uint32_t mask = 32u; mask > 0u; mask >>= 1u) {
+                        float tmp[64];
+                        for (uint32_t t = 0u; t < 64u; ++t) tmp[t] = lane_v[t] + lane_v[t ^ mask];
+                        memcpy(lane_v, tmp, sizeof(lane_v));
+                    }
+                    scores[((size_t)tok * NQ + h) * ntok_all + pos] = (k_bf16 || use_fp) ? (lane_v[0] * scale) : (lane_v[0] * eff_scale);
+                }
+            }
+        }
+    }
+
+    /* Pass 2: 64-pos prefix max + hoisted scale / FP-slot V-accumulate */
+    for (uint32_t tok = 0u; tok < n_tok; ++tok) {
+        uint32_t ntok_tok = pos0 + tok + 1u;
+        for (uint32_t h = 0u; h < NQ; ++h) {
+            uint32_t kvh = h / (NQ / NKV);
+            const uint16_t *gh = P + (size_t)tok * QSA_PW + (size_t)h * 512u + 256u;
+            uint16_t *oh = OUT + ((size_t)tok * NQ + h) * 256u;
+            const float *sh = scores + ((size_t)tok * NQ + h) * ntok_all;
+
+            for (uint32_t dtile = 0u; dtile < 4u; ++dtile) {
+                float m_prev = -3.402823466e38f;
+                float l = 0.0f;
+                float acc[64];
+                memset(acc, 0, sizeof(acc));
+
+                for (uint32_t base = 0u; base < ntok_tok; base += 64u) {
+                    uint32_t tile = (ntok_tok - base < 64u) ? (ntok_tok - base) : 64u;
+                    float cur_m[64], m_bef[64], s_loc[64], sv0[64], sv1[64], a_loc[64], p_loc[64], ps0[64], ps1[64];
+                    int fp_loc[64];
+                    for (uint32_t t = 0u; t < 64u; ++t) {
+                        uint32_t pos = base + t;
+                        s_loc[t] = (t < tile) ? sh[pos] : -3.402823466e38f;
+                        fp_loc[t] = (t < tile) && has_fp && ((pos < sink_n) || (pos >= fp_rec_start));
+                        if (t < tile) {
+                            if (fp_loc[t]) {
+                                sv0[t] = 127.0f; sv1[t] = 127.0f;
+                            } else {
+                                const uint32_t *v_rec = VC + v_base0 + ((size_t)pos * NKV + kvh) * KV8_STRIDE_U32;
+                                uint32_t sw = v_rec[64u + dtile];
+                                sv0[t] = kv8_f16_pos_to_f32((uint16_t)(sw & 0xffffu));
+                                sv1[t] = kv8_f16_pos_to_f32((uint16_t)(sw >> 16u));
+                            }
+                        } else { sv0[t] = 0.0f; sv1[t] = 0.0f; }
+                        cur_m[t] = (t == 0u) ? ((s_loc[t] > m_prev) ? s_loc[t] : m_prev) : s_loc[t];
+                    }
+                    for (uint32_t sd = 1u; sd < 64u; sd <<= 1u) {
+                        float nxt[64];
+                        for (uint32_t t = 0u; t < 64u; ++t) {
+                            nxt[t] = (t >= sd && cur_m[t - sd] > cur_m[t]) ? cur_m[t - sd] : cur_m[t];
+                        }
+                        memcpy(cur_m, nxt, sizeof(cur_m));
+                    }
+                    for (uint32_t t = 0u; t < 64u; ++t) m_bef[t] = (t == 0u) ? m_prev : cur_m[t - 1u];
+                    float m_next = cur_m[63];
+                    int all_one = (m_next == m_prev);
+                    for (uint32_t t = 0u; t < 64u; ++t) {
+                        if (all_one) {
+                            a_loc[t] = 1.0f;
+                            p_loc[t] = (t < tile) ? expf(s_loc[t] - m_bef[t]) : 0.0f;
+                        } else if (t < tile) {
+                            if (s_loc[t] > m_bef[t]) { a_loc[t] = expf(m_bef[t] - s_loc[t]); p_loc[t] = 1.0f; }
+                            else { a_loc[t] = 1.0f; p_loc[t] = expf(s_loc[t] - m_bef[t]); }
+                        } else { a_loc[t] = 1.0f; p_loc[t] = 0.0f; }
+                        ps0[t] = p_loc[t] * sv0[t];
+                        ps1[t] = p_loc[t] * sv1[t];
+                    }
+                    for (uint32_t k = 0u; k < tile; ++k) {
+                        uint32_t pos = base + k;
+                        uint32_t fp_slot = (pos < sink_n) ? pos : (sink_n + (pos & ring_msk));
+                        const uint32_t *v_fp = VC + ((size_t)fp_slot * NKV + kvh) * KV8_FP_STRIDE_U32;
+                        const uint32_t *v_rec = VC + v_base0 + ((size_t)pos * NKV + kvh) * KV8_STRIDE_U32;
+                        for (uint32_t t = 0u; t < 64u; ++t) {
+                            uint32_t d = dtile * 64u + t;
+                            float vv;
+                            if (fp_loc[k]) {
+                                uint32_t w = v_fp[d >> 1u];
+                                vv = (d & 1u) ? unpack_bf16_hi(w) : unpack_bf16_lo(w);
+                            } else {
+                                uint32_t w = v_rec[dtile * 16u + (t >> 2u)];
+                                vv = (float)(int8_t)((w >> ((t & 3u) << 3u)) & 0xffu);
+                            }
+                            float psk = (t < 32u) ? ps0[k] : ps1[k];
+                            acc[t] = fmaf(acc[t], a_loc[k], psk * vv);
+                        }
+                        l = fmaf(l, a_loc[k], p_loc[k]);
+                    }
+                    m_prev = m_next;
+                }
+                float l_scaled = l * 127.0f;
+                for (uint32_t t = 0u; t < 64u; ++t) {
+                    uint32_t d = dtile * 64u + t;
+                    oh[d] = f32_to_bf16(cut_bf16(acc[t] / l_scaled) * cut_bf16(tf_sigmoid_f(bf16_to_f32(gh[d]))));
+                }
+            }
+        }
+    }
+    free(scores);
+}
+
+static int test_cpu_kv8_variants_parity(void) {
+    printf("[1d/4] CPU 0-bit serial-vs-split parity for all Round 4 KV8 quality-fix variants...\n");
+    uint32_t saved_rng = rng_st;
+    rng_st = 0x44556677u;
+    int fail = 0;
+
+    const uint32_t NQ = 16u, NKV = 2u, QSA_PW = 9216u;
+    const uint32_t T = 640u; /* > 512 so recent ring wraps cleanly */
+    const float scale = 1.0f / 16.0f;
+
+    const struct { const char *name; uint32_t cfg; uint32_t n_tok; uint32_t chunk; } variants[] = {
+        { "KV8=v (K_BF16, M=2 c64)",              KV8_FLAG_K_BF16_T,                                              2u, 64u },
+        { "KV8=v (K_BF16, M=4 c17)",              KV8_FLAG_K_BF16_T,                                              4u, 17u },
+        { "K_ROT (FWHT-256, M=2 c64)",            KV8_FLAG_K_ROT_T,                                               2u, 64u },
+        { "K_G8 (g=8 K, M=2 c64)",                KV8_FLAG_K_G8_T,                                                2u, 64u },
+        { "K_G8 (g=8 K, M=4 c17)",                KV8_FLAG_K_G8_T,                                                4u, 17u },
+        { "SINK16+REC128 (ring256, M=1 c64)",     (16u << 8u) | (32u << 16u) | (8u << 24u),                       1u, 64u },
+        { "SINK16+REC128 (ring256, M=2 c17)",     (16u << 8u) | (32u << 16u) | (8u << 24u),                       2u, 17u },
+        { "K_ROT+SINK16+REC128 (M=4 c64)",        KV8_FLAG_K_ROT_T | (16u << 8u) | (32u << 16u) | (8u << 24u),    4u, 64u },
+        { "KV8=v+SINK16+REC128 (M=2 c64)",        KV8_FLAG_K_BF16_T | (16u << 8u) | (32u << 16u) | (8u << 24u),   2u, 64u },
+    };
+
+    float *K_raw = (float *)malloc((size_t)T * NKV * 256u * sizeof(float));
+    float *V_raw = (float *)malloc((size_t)T * NKV * 256u * sizeof(float));
+    uint16_t *P  = (uint16_t *)malloc((size_t)4u * QSA_PW * sizeof(uint16_t));
+    float *Q_raw = (float *)malloc((size_t)4u * NQ * 256u * sizeof(float));
+    for (size_t i = 0; i < (size_t)T * NKV * 256u; ++i) {
+        K_raw[i] = randn() * ((i % 32u == 7u) ? 18.0f : 1.0f);
+        V_raw[i] = randn() * ((i < 16u * NKV * 256u) ? 80.0f : 1.0f);
+    }
+    for (size_t i = 0; i < (size_t)4u * NQ * 256u; ++i) Q_raw[i] = randn() * 1.5f;
+    for (size_t i = 0; i < (size_t)4u * QSA_PW; ++i) P[i] = f32_to_bf16(randn() * 1.2f);
+
+    uint16_t *Q_bf  = (uint16_t *)malloc((size_t)4u * NQ * 256u * sizeof(uint16_t));
+    uint16_t *O_ser = (uint16_t *)malloc((size_t)4u * NQ * 256u * sizeof(uint16_t));
+    uint16_t *O_spl = (uint16_t *)malloc((size_t)4u * NQ * 256u * sizeof(uint16_t));
+
+    for (size_t vi = 0; vi < sizeof(variants) / sizeof(variants[0]); ++vi) {
+        uint32_t cfg = variants[vi].cfg;
+        uint32_t n_tok = variants[vi].n_tok;
+        uint32_t chunk = variants[vi].chunk;
+        uint32_t pos0 = T - n_tok;
+        int k_bf16 = (cfg & KV8_FLAG_K_BF16_T) != 0u;
+        int k_rot  = !k_bf16 && ((cfg & KV8_FLAG_K_ROT_T) != 0u);
+        int k_g8   = !k_bf16 && ((cfg & KV8_FLAG_K_G8_T) != 0u);
+        uint32_t sink_n   = (cfg >> 8u) & 0xffu;
+        uint32_t ring_pow = (cfg >> 24u) & 0xfu;
+        uint32_t ring_w   = ring_pow ? (1u << ring_pow) : 0u;
+        uint32_t ring_msk = ring_w ? (ring_w - 1u) : 0u;
+        uint32_t fp_slots = sink_n + ring_w;
+        uint32_t k_stride = k_bf16 ? KV8_FP_STRIDE_U32 : (k_g8 ? KV8_G8_STRIDE_U32 : KV8_STRIDE_U32);
+        uint32_t fp_prefix = fp_slots * NKV * KV8_FP_STRIDE_U32;
+        uint32_t k_base0 = k_bf16 ? 0u : fp_prefix;
+        uint32_t v_base0 = fp_prefix;
+
+        uint32_t *KC = (uint32_t *)calloc((size_t)k_base0 + (size_t)T * NKV * k_stride, sizeof(uint32_t));
+        uint32_t *VC = (uint32_t *)calloc((size_t)v_base0 + (size_t)T * NKV * KV8_STRIDE_U32, sizeof(uint32_t));
+
+        for (uint32_t tok = 0u; tok < n_tok; ++tok) {
+            for (uint32_t h = 0u; h < NQ; ++h) {
+                float qtmp[256];
+                const float *src = Q_raw + ((size_t)tok * NQ + h) * 256u;
+                if (k_rot) cpu_fwht256_exact(src, qtmp);
+                else memcpy(qtmp, src, sizeof(qtmp));
+                for (uint32_t d = 0u; d < 256u; ++d) Q_bf[((size_t)tok * NQ + h) * 256u + d] = f32_to_bf16(qtmp[d]);
+            }
+        }
+        for (uint32_t pos = 0u; pos < T; ++pos) {
+            for (uint32_t kvh = 0u; kvh < NKV; ++kvh) {
+                float ktmp[256];
+                const float *ksrc = K_raw + ((size_t)pos * NKV + kvh) * 256u;
+                const float *vsrc = V_raw + ((size_t)pos * NKV + kvh) * 256u;
+                if (k_rot) cpu_fwht256_exact(ksrc, ktmp);
+                else memcpy(ktmp, ksrc, sizeof(ktmp));
+
+                int w_fp = (fp_slots > 0u) && ((pos < sink_n) || (ring_w > 0u));
+                uint32_t fp_slot = (pos < sink_n) ? pos : (sink_n + (pos & ring_msk));
+                if (k_bf16) {
+                    cpu_pack_bf16_u32(ktmp, KC + ((size_t)pos * NKV + kvh) * KV8_FP_STRIDE_U32);
+                } else {
+                    if (w_fp) cpu_pack_bf16_u32(ktmp, KC + ((size_t)fp_slot * NKV + kvh) * KV8_FP_STRIDE_U32);
+                    if (k_g8) cpu_kv8_quant_head_g8(ktmp, KC + k_base0 + ((size_t)pos * NKV + kvh) * KV8_G8_STRIDE_U32);
+                    else cpu_kv8_quant_head(ktmp, KC + k_base0 + ((size_t)pos * NKV + kvh) * KV8_STRIDE_U32);
+                }
+                if (w_fp) cpu_pack_bf16_u32(vsrc, VC + ((size_t)fp_slot * NKV + kvh) * KV8_FP_STRIDE_U32);
+                cpu_kv8_quant_head(vsrc, VC + v_base0 + ((size_t)pos * NKV + kvh) * KV8_STRIDE_U32);
+            }
+        }
+        cpu_qsa_attn_kv8_cfg_serial(Q_bf, P, KC, VC, O_ser, NQ, NKV, QSA_PW, pos0, n_tok, scale, cfg);
+        cpu_qsa_attn_kv8_cfg_split(Q_bf, P, KC, VC, O_spl, NQ, NKV, QSA_PW, pos0, n_tok, chunk, scale, cfg, 0);
+        size_t diffs = 0u;
+        for (size_t i = 0; i < (size_t)n_tok * NQ * 256u; ++i) if (O_ser[i] != O_spl[i]) diffs++;
+        if (diffs > 0u) {
+            fprintf(stderr, "  FAIL CPU variant %s: serial vs split diffs=%zu\n", variants[vi].name, diffs);
+            fail++;
+        }
+        free(KC); free(VC);
+    }
+
+    free(K_raw); free(V_raw); free(P); free(Q_raw); free(Q_bf); free(O_ser); free(O_spl);
+    rng_st = saved_rng;
+    if (fail == 0) {
+        printf("  PASS CPU Round 4 variants (9 cases: KV8=v, K_ROT, K_G8, SINK+REC, combos): 0 bit diffs (serial == split)\n");
+    }
+    return fail;
+}
+
 typedef struct {
     double rel_l2;
     double cos_sim;
@@ -1274,7 +1708,7 @@ static int run_vulkan_tests(void) {
     memset(pipes, 0, sizeof(pipes));
 
     size_t l_prep_k8, l_prepmb_k8, l_attn_k8, l_attnmb_k8, l_chk_k8, l_chk64_k8, l_pkv_k8;
-    size_t l_sqk_k8, l_sv_k8, l_cp_m2;
+    size_t l_sqk_k8, l_sv_k8, l_sqk_bf, l_sv_bf, l_cp_m2;
     size_t l_prepmb_bf, l_attnmb_bf;
     uint32_t *w_prep_k8   = load_spv(spv_dir, "qsa_prep_kv8.spv", &l_prep_k8);
     uint32_t *w_prepmb_k8 = load_spv(spv_dir, "qsa_prep_mb_kv8.spv", &l_prepmb_k8);
@@ -1285,6 +1719,8 @@ static int run_vulkan_tests(void) {
     uint32_t *w_pkv_k8    = load_spv(spv_dir, "qsa_pack_kv_f16_kv8.spv", &l_pkv_k8);
     uint32_t *w_sqk_k8    = load_spv(spv_dir, "qsa_attn_split_qk_kv8.spv", &l_sqk_k8);
     uint32_t *w_sv_k8     = load_spv(spv_dir, "qsa_attn_split_v_kv8.spv", &l_sv_k8);
+    uint32_t *w_sqk_bf    = load_spv(spv_dir, "qsa_attn_split_qk.spv", &l_sqk_bf);
+    uint32_t *w_sv_bf     = load_spv(spv_dir, "qsa_attn_split_v.spv", &l_sv_bf);
     uint32_t *w_cp_m2     = load_spv(spv_dir, "ts_chain_plan_m2.spv", &l_cp_m2);
     uint32_t *w_prepmb_bf = load_spv(spv_dir, "qsa_prep_mb.spv", &l_prepmb_bf);
     uint32_t *w_attnmb_bf = load_spv(spv_dir, "qsa_attn_mb.spv", &l_attnmb_bf);
@@ -1301,6 +1737,8 @@ static int run_vulkan_tests(void) {
     pipes[VK_PIPE_QSA_PACK_KV_F16_KV8]        = (TfVkSpv){ w_pkv_k8,    l_pkv_k8,    4, 16 };
     pipes[VK_PIPE_QSA_ATTN_SPLIT_QK_KV8]      = (TfVkSpv){ w_sqk_k8,    l_sqk_k8,    3, sizeof(PcQsaSplitQk) };
     pipes[VK_PIPE_QSA_ATTN_SPLIT_V_KV8]       = (TfVkSpv){ w_sv_k8,     l_sv_k8,     4, sizeof(PcQsaSplitV) };
+    pipes[VK_PIPE_QSA_ATTN_SPLIT_QK]          = (TfVkSpv){ w_sqk_bf,    l_sqk_bf,    3, sizeof(PcQsaSplitQk) };
+    pipes[VK_PIPE_QSA_ATTN_SPLIT_V]           = (TfVkSpv){ w_sv_bf,     l_sv_bf,     4, sizeof(PcQsaSplitV) };
 
     void *vk = tf_vk_l0_open_ephemeral(pipes, VK_PIPE_COUNT);
     if (!vk) { fprintf(stderr, "tf_vk_l0_open_ephemeral failed\n"); return 1; }
@@ -1813,9 +2251,122 @@ static int run_vulkan_tests(void) {
         printf("  SKIP qsa_pack_kv_f16_kv8 (GPU lacks shaderFloat16)\n");
     }
 
+    /* ---- [5/5] Round 4 live GPU 0-bit parity: BF16 Split-KV + all KV8 quality-fix variants ---- */
+    {
+        printf("  Testing GPU BF16 Split-KV + Round 4 KV8 quality-fix variants (0-bit serial == split)...\n");
+        void *mp_sc_r4 = NULL;
+        int32_t b_sc_r4 = tf_vk_l0_alloc(vk, (size_t)4u * NQ * MAX_CTX * 4u, &mp_sc_r4);
+        /* Allocate roomy KV buffers big enough for (16+256) FP prefix + 640*2*512 B */
+        const size_t r4_kv_bytes = ((size_t)272u + 640u) * NKV * 512u;
+        void *mp_kc_r4 = NULL, *mp_vc_r4 = NULL;
+        int32_t b_kc_r4 = tf_vk_l0_alloc(vk, r4_kv_bytes, &mp_kc_r4);
+        int32_t b_vc_r4 = tf_vk_l0_alloc(vk, r4_kv_bytes, &mp_vc_r4);
+        if (b_sc_r4 < 0 || b_kc_r4 < 0 || b_vc_r4 < 0) {
+            fprintf(stderr, "  FAIL alloc Round 4 GPU buffers\n");
+            fail++;
+        } else {
+            /* 5a. BF16 Split-KV vs serial qsa_attn_mb (T=513, M=2) */
+            if (tf_vk_l0_compile_pipe(vk, VK_PIPE_QSA_ATTN_SPLIT_QK) != 0 ||
+                tf_vk_l0_compile_pipe(vk, VK_PIPE_QSA_ATTN_SPLIT_V) != 0) {
+                fprintf(stderr, "  FAIL compile BF16 Split-KV pipes\n");
+                fail++;
+            } else {
+                int32_t s_bf_sqk = tf_vk_l0_make_set(vk, VK_PIPE_QSA_ATTN_SPLIT_QK, (int32_t[]){ b_q1, b_kc_bf, b_sc_r4 }, 3);
+                int32_t s_bf_sv  = tf_vk_l0_make_set(vk, VK_PIPE_QSA_ATTN_SPLIT_V,  (int32_t[]){ b_sc_r4, b_p, b_vc_bf, b_o3 }, 4);
+                int32_t s_bf_mb  = tf_vk_l0_make_set(vk, VK_PIPE_QSA_ATTN_MB,       (int32_t[]){ b_q1, b_p, b_kc_bf, b_vc_bf, b_o_bf }, 5);
+                PcQsaAttnMb pc_mb = { NQ, NKV, HD, 511u, 2u, QSA_PW, scale, 0u };
+                PcQsaSplitQk pc_qk = { NQ, NKV, HD, 511u, 2u, 0u, 64u, MAX_CTX, scale };
+                PcQsaSplitV pc_v   = { NQ, NKV, HD, 511u, 2u, QSA_PW, 0u, MAX_CTX };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_MB, s_bf_mb, &pc_mb, sizeof(pc_mb), NQ, 1u, 1u);
+                tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_QK, s_bf_sqk, &pc_qk, sizeof(pc_qk), NQ, (513u + 63u) / 64u, 1u);
+                tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_V,  s_bf_sv,  &pc_v,  sizeof(pc_v),  NQ, 4u, 2u);
+                tf_vk_l0_submit_wait(vk);
+                fail += (cmp_u16("BF16 split vs serial M2 T=513", (uint16_t *)mp_o_bf, O3, (size_t)2u * NQ * HD) > 0);
+            }
+
+            /* 5b. All 5 Round 4 KV8 variants via specialization constant KV8_CFG */
+            const struct { const char *name; uint32_t cfg; } gpu_vars[] = {
+                { "KV8=v (K_BF16)",       KV8_FLAG_K_BF16_T },
+                { "K_ROT (FWHT-256)",     KV8_FLAG_K_ROT_T },
+                { "K_G8 (g=8 K)",         KV8_FLAG_K_G8_T },
+                { "SINK16+REC128",        (16u << 8u) | (32u << 16u) | (8u << 24u) },
+                { "K_ROT+SINK16+REC128",  KV8_FLAG_K_ROT_T | (16u << 8u) | (32u << 16u) | (8u << 24u) },
+            };
+            int32_t s_pr_r4  = tf_vk_l0_make_set(vk, VK_PIPE_QSA_PREP_MB_KV8,       (int32_t[]){ b_p, b_qw, b_kw, b_q1, b_kc_r4, b_vc_r4 }, 6);
+            int32_t s_a1_r4  = tf_vk_l0_make_set(vk, VK_PIPE_QSA_ATTN_KV8,          (int32_t[]){ b_q1, b_p, b_kc_r4, b_vc_r4, b_o1 }, 5);
+            int32_t s_am_r4  = tf_vk_l0_make_set(vk, VK_PIPE_QSA_ATTN_MB_KV8,       (int32_t[]){ b_q1, b_p, b_kc_r4, b_vc_r4, b_o2 }, 5);
+            int32_t s_ck_r4  = tf_vk_l0_make_set(vk, VK_PIPE_QSA_ATTN_CHUNK_MB_KV8, (int32_t[]){ b_q1, b_p, b_kc_r4, b_vc_r4, b_o1 }, 5);
+            int32_t s_sq_r4  = tf_vk_l0_make_set(vk, VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, (int32_t[]){ b_q1, b_kc_r4, b_sc_r4 }, 3);
+            int32_t s_sv_r4  = tf_vk_l0_make_set(vk, VK_PIPE_QSA_ATTN_SPLIT_V_KV8,  (int32_t[]){ b_sc_r4, b_p, b_vc_r4, b_o3 }, 4);
+
+            for (size_t vi = 0; vi < sizeof(gpu_vars) / sizeof(gpu_vars[0]); ++vi) {
+                uint32_t cfg = gpu_vars[vi].cfg;
+                if (tf_vk_l0_compile_pipe_spec_u32(vk, VK_PIPE_QSA_PREP_MB_KV8, cfg) != 0 ||
+                    tf_vk_l0_compile_pipe_spec_u32(vk, VK_PIPE_QSA_ATTN_KV8, cfg) != 0 ||
+                    tf_vk_l0_compile_pipe_spec_u32(vk, VK_PIPE_QSA_ATTN_MB_KV8, cfg) != 0 ||
+                    tf_vk_l0_compile_pipe_spec_u32(vk, VK_PIPE_QSA_ATTN_CHUNK_MB_KV8, cfg) != 0 ||
+                    tf_vk_l0_compile_pipe_spec_u32(vk, VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, cfg) != 0 ||
+                    tf_vk_l0_compile_pipe_spec_u32(vk, VK_PIPE_QSA_ATTN_SPLIT_V_KV8, cfg) != 0) {
+                    fprintf(stderr, "  FAIL compile spec_u32=0x%x for %s\n", cfg, gpu_vars[vi].name);
+                    fail++;
+                    continue;
+                }
+                /* Populate T=516 positions in 24-token steps (<= 128 so ring never races) */
+                const uint32_t T_r4 = 516u;
+                for (uint32_t p0 = 0u; p0 < T_r4; p0 += 12u) {
+                    uint32_t nt = (T_r4 - p0 < 12u) ? (T_r4 - p0) : 12u;
+                    PcQsaPrepMb pc_pr = { NQ, NKV, HD, RD, p0, nt, QSA_PW, eps, log2base, 0u };
+                    tf_vk_l0_begin(vk);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_PREP_MB_KV8, s_pr_r4, &pc_pr, sizeof(pc_pr), NQ + NKV, nt, 1u);
+                    tf_vk_l0_submit_wait(vk);
+                }
+                /* M=1: attn_kv8 vs split_kv8 (chunk=64) */
+                {
+                    PcQsaAttn pc_a1 = { NQ, NKV, HD, T_r4, scale };
+                    PcQsaSplitQk pc_qk = { NQ, NKV, HD, T_r4 - 1u, 1u, 0u, 64u, MAX_CTX, scale };
+                    PcQsaSplitV pc_v   = { NQ, NKV, HD, T_r4 - 1u, 1u, QSA_PW, 0u, MAX_CTX };
+                    tf_vk_l0_begin(vk);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_KV8, s_a1_r4, &pc_a1, sizeof(pc_a1), NQ, 1u, 1u);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, s_sq_r4, &pc_qk, sizeof(pc_qk), NQ, (T_r4 + 63u) / 64u, 1u);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_V_KV8,  s_sv_r4, &pc_v,  sizeof(pc_v),  NQ, 4u, 1u);
+                    tf_vk_l0_submit_wait(vk);
+                    fail += (cmp_u16(gpu_vars[vi].name, O1, O3, (size_t)NQ * HD) > 0);
+                }
+                /* M=2: attn_mb_kv8 vs split_kv8 (chunk=17 unaligned) */
+                {
+                    PcQsaAttnMb pc_am = { NQ, NKV, HD, T_r4 - 2u, 2u, QSA_PW, scale, 0u };
+                    PcQsaSplitQk pc_qk = { NQ, NKV, HD, T_r4 - 2u, 2u, 0u, 17u, MAX_CTX, scale };
+                    PcQsaSplitV pc_v   = { NQ, NKV, HD, T_r4 - 2u, 2u, QSA_PW, 0u, MAX_CTX };
+                    tf_vk_l0_begin(vk);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_MB_KV8, s_am_r4, &pc_am, sizeof(pc_am), NQ, 1u, 1u);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, s_sq_r4, &pc_qk, sizeof(pc_qk), NQ, (T_r4 + 16u) / 17u, 1u);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_V_KV8,  s_sv_r4, &pc_v,  sizeof(pc_v),  NQ, 4u, 2u);
+                    tf_vk_l0_submit_wait(vk);
+                    fail += (cmp_u16(gpu_vars[vi].name, O2, O3, (size_t)2u * NQ * HD) > 0);
+                }
+                /* M=4: attn_mb_kv8 vs chunk_mb_kv8 vs split_kv8 (chunk=64) */
+                {
+                    PcQsaAttnMb pc_am = { NQ, NKV, HD, T_r4 - 4u, 4u, QSA_PW, scale, 0u };
+                    PcQsaSplitQk pc_qk = { NQ, NKV, HD, T_r4 - 4u, 4u, 0u, 64u, MAX_CTX, scale };
+                    PcQsaSplitV pc_v   = { NQ, NKV, HD, T_r4 - 4u, 4u, QSA_PW, 0u, MAX_CTX };
+                    tf_vk_l0_begin(vk);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_MB_KV8,       s_am_r4, &pc_am, sizeof(pc_am), NQ, 1u, 1u);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_CHUNK_MB_KV8, s_ck_r4, &pc_am, sizeof(pc_am), NQ / 4u, 1u, 1u);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, s_sq_r4, &pc_qk, sizeof(pc_qk), NQ, (T_r4 + 63u) / 64u, 1u);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_V_KV8,  s_sv_r4, &pc_v,  sizeof(pc_v),  NQ, 4u, 4u);
+                    tf_vk_l0_submit_wait(vk);
+                    fail += (cmp_u16(gpu_vars[vi].name, O2, O1, (size_t)4u * NQ * HD) > 0);
+                    fail += (cmp_u16(gpu_vars[vi].name, O2, O3, (size_t)4u * NQ * HD) > 0);
+                }
+            }
+        }
+    }
+
     tf_vk_l0_close(vk);
     free(w_prep_k8); free(w_prepmb_k8); free(w_attn_k8); free(w_attnmb_k8);
-    free(w_chk_k8); free(w_chk64_k8); free(w_pkv_k8); free(w_sqk_k8); free(w_sv_k8); free(w_cp_m2);
+    free(w_chk_k8); free(w_chk64_k8); free(w_pkv_k8); free(w_sqk_k8); free(w_sv_k8);
+    free(w_sqk_bf); free(w_sv_bf); free(w_cp_m2);
     free(w_prepmb_bf); free(w_attnmb_bf);
     return fail;
 }
@@ -1826,6 +2377,7 @@ int main(void) {
     fail += test_cpu_edge_cases();
     fail += test_cpu_subgroup_order_equivalence();
     fail += test_cpu_split_kv8_emulation();
+    fail += test_cpu_kv8_variants_parity();
     fail += test_cpu_accuracy_4k_32k();
 #ifndef KV8_TEST_CPU_ONLY
     fail += run_vulkan_tests();

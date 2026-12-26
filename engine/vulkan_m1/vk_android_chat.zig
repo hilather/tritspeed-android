@@ -141,6 +141,10 @@ fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
         .lora_path = getenvSlice("TF_VK_LORA"),
         .lora_bf16 = getenvSlice("TF_VK_LORA_BF16"),
         .kv8 = getenvSlice("TF_VK_KV8"),
+        .kv8_k_rot = getenvSlice("TF_VK_KV8_K_ROT"),
+        .kv8_k_g8 = getenvSlice("TF_VK_KV8_K_G8"),
+        .kv8_sink_n = getenvSlice("TF_VK_KV8_SINK_N"),
+        .kv8_recent_w = getenvSlice("TF_VK_KV8_RECENT_W"),
     });
 }
 var live_stats: perf.LiveStats = .{};
@@ -312,7 +316,7 @@ export fn tf_vk_caps(model: ?[*:0]const u8, out: ?[*]u8, cap: usize) c_int {
     _ = model;
     const dst = out orelse return -1;
     var buf: [384]u8 = undefined;
-    const kv_bpt: u32 = if (engine_mod.envKv8()) KV8_BYTES_PER_TOKEN else KV_BYTES_PER_TOKEN;
+    const kv_bpt: u32 = engine_mod.envKv8Config().bytesPerToken();
     const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"state_save\":true,\"read_pace\":true,\"state_status\":true,\"one_plane_pack\":true,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, kv_bpt }) catch return -1;
     if (s.len + 1 > cap) return -1;
     @memcpy(dst[0..s.len], s);
@@ -617,13 +621,37 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         }
     }
 
+    // Prefill new prompt tokens (2 per pass when MTP is active; skipping lm_head until final token!).
+    var next_tok: u32 = 0;
+    var last_stream_idx: u32 = 0;
+    var draft_tok: u32 = 0;
+    var has_draft = false;
+    var sha = std.crypto.hash.sha2.Sha256.init(.{});
+    const do_sha: bool = blk: {
+        if (std.c.getenv("TF_VK_LOGITS_SHA")) |ep| break :blk std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1';
+        break :blk false;
+    };
+    const loads_pre = eng.ec.loads;
+    var chunked_tokens: usize = 0;
+    const chunk_max: usize = eng.prefillChunkTokens();
+    var did_eval_tail_gen = false;
+    var eval_diag_ns: u64 = 0;
+
     // Optional long-context teacher-forced tail logit dump for KV8 vs BF16 KL evaluation on any prompt (4K / 16K+):
-    // Set TF_VK_EVAL_TAIL_LOGITS=<out.bf16> and optionally TF_VK_EVAL_TAIL_N=<K> (default 64).
-    // Prefills ids[0 .. eval_start] via the production chunked prefill path, then steps ids[eval_start .. ids.len]
-    // with want_logits=true and writes raw [eval_n, VOCAB] BF16 logits to <out.bf16>.
+    // Set TF_VK_EVAL_TAIL_LOGITS=<out.bf16>, optionally TF_VK_EVAL_TAIL_N=<K> (default 64, max 512),
+    // optionally TF_VK_EVAL_TAIL_DIAG=<diag.tsv> (BF16 only, numbers-only per-layer/head/token error dump),
+    // and optionally TF_VK_EVAL_TAIL_AND_GEN=1 to continue straight into generation after dumping tail logits
+    // (avoiding a duplicate long-context prefill while producing bit-identical LOGITS_SHA and decode metrics).
     if (std.c.getenv("TF_VK_EVAL_TAIL_LOGITS")) |ep_eval| {
         const eval_path = std.mem.span(ep_eval);
         if (eval_path.len > 0 and ids.len >= 4) {
+            const and_gen: bool = blk_ag: {
+                if (std.c.getenv("TF_VK_EVAL_TAIL_AND_GEN")) |ep_ag| {
+                    const s = std.mem.span(ep_ag);
+                    break :blk_ag std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+                }
+                break :blk_ag false;
+            };
             const req_tail: usize = blk_tn: {
                 if (std.c.getenv("TF_VK_EVAL_TAIL_N")) |ep_n| {
                     if (std.fmt.parseInt(usize, std.mem.span(ep_n), 10)) |v| {
@@ -653,15 +681,21 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     try eng.prefillChunk(ids[ev_i .. ev_i + n], ids[ev_i + n]);
                     ev_i += n;
                 }
+                chunked_tokens = body_ev;
             }
             while (ev_i < eval_start) {
                 if (stopped.load(.acquire)) return;
                 if (eng.has_mtp) {
                     if (ev_i + 1 < eval_start) {
                         _ = try eng.stepPair(ids[ev_i], ids[ev_i + 1], true, false);
+                        if (and_gen) {
+                            try eng.mtpAbsorb(0, ids[ev_i + 1]);
+                            try eng.mtpAbsorb(1, ids[ev_i + 2]);
+                        }
                         ev_i += 2;
                     } else {
                         _ = try eng.stepPair(ids[ev_i], ids[ev_i], false, false);
+                        if (and_gen) try eng.mtpAbsorb(0, ids[ev_i + 1]);
                         ev_i += 1;
                     }
                 } else {
@@ -672,22 +706,64 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             const fd = std.c.open(eval_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
             if (fd < 0) return error.TeacherOutOpenFailed;
             defer _ = std.c.close(fd);
+            const diag_path_opt: ?[:0]const u8 = if (std.c.getenv("TF_VK_EVAL_TAIL_DIAG")) |ep_d| blk_dp: {
+                const ds = std.mem.span(ep_d);
+                break :blk_dp if (ds.len > 0) ds else null;
+            } else null;
+            var diag_q_storage: ?[]u16 = null;
+            defer {
+                eng.qsa_diag_q_buf = null;
+                eng.qsa_diag_q_toks = 0;
+                eng.qsa_diag_tok_cursor = 0;
+                if (diag_q_storage) |buf| a.free(buf);
+            }
+            if (diag_path_opt != null and !eng.kv8 and eng.HD == 256) {
+                const n_qsa = eng.qsaLayerCount();
+                const q_elems = n_qsa * tail_n * @as(usize, eng.NQ) * @as(usize, eng.HD);
+                diag_q_storage = try a.alloc(u16, q_elems);
+                @memset(diag_q_storage.?, 0);
+                eng.qsa_diag_q_buf = diag_q_storage;
+                eng.qsa_diag_q_toks = tail_n;
+                eng.qsa_diag_tok_cursor = 0;
+            }
             var dumped: usize = 0;
             var i: usize = eval_start;
             while (i < ids.len) {
                 if (stopped.load(.acquire)) return;
+                eng.qsa_diag_tok_cursor = dumped;
                 var n_emit: usize = 1;
                 if (eng.has_mtp) {
                     if (i + 1 < ids.len) {
-                        _ = try eng.stepPair(ids[i], ids[i + 1], true, true);
+                        const is_last = (i + 2 == ids.len);
+                        const pr = try eng.stepPair(ids[i], ids[i + 1], true, true);
                         n_emit = 2;
+                        if (and_gen) {
+                            try eng.mtpAbsorb(0, ids[i + 1]);
+                            if (is_last) {
+                                next_tok = pr.id1;
+                                last_stream_idx = 1;
+                                if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[eng.VOCAB .. 2 * eng.VOCAB]));
+                            } else {
+                                try eng.mtpAbsorb(1, ids[i + 2]);
+                            }
+                        }
                     } else {
-                        _ = try eng.stepPair(ids[i], ids[i], false, true);
+                        const pr = try eng.stepPair(ids[i], ids[i], false, true);
                         n_emit = 1;
+                        if (and_gen) {
+                            next_tok = pr.id0;
+                            last_stream_idx = 0;
+                            if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+                        }
                     }
                 } else {
-                    _ = try eng.step(ids[i], true);
+                    const is_last = (i + 1 == ids.len);
+                    const tok_out = try eng.step(ids[i], true);
                     n_emit = 1;
+                    if (and_gen and is_last) {
+                        next_tok = tok_out;
+                        if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+                    }
                 }
                 const bytes = std.mem.sliceAsBytes(eng.b_logits.asU16()[0 .. n_emit * eng.VOCAB]);
                 var off: usize = 0;
@@ -699,94 +775,103 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 i += n_emit;
                 dumped += n_emit;
             }
-            std.debug.print("VK_EVAL_TAIL_DONE prompt_tokens={d} prefill={d} eval={d} vocab={d} kv8={d} path={s}\n", .{
-                ids.len, eval_start, dumped, eng.VOCAB, @intFromBool(eng.kv8), eval_path,
+            if (diag_path_opt) |diag_path| {
+                if (!eng.kv8 and eng.qsa_diag_q_buf != null) {
+                    const t_dg0 = nowNs();
+                    try eng.writeKv8TailDiag(a, diag_path, eval_start, dumped);
+                    eval_diag_ns = nowNs() - t_dg0;
+                    std.debug.print("VK_EVAL_TAIL_DIAG_DONE eval={d} diag_ms={d} path={s}\n", .{ dumped, eval_diag_ns / 1_000_000, diag_path });
+                }
+            }
+            eng.qsa_diag_q_buf = null;
+            eng.qsa_diag_q_toks = 0;
+            eng.qsa_diag_tok_cursor = 0;
+            std.debug.print("VK_EVAL_TAIL_DONE prompt_tokens={d} prefill={d} eval={d} vocab={d} kv8={d} kv8_cfg=0x{x} path={s}\n", .{
+                ids.len, eval_start, dumped, eng.VOCAB, @intFromBool(eng.kv8), eng.kv8_spec, eval_path,
             });
-            return;
+            if (!and_gen) return;
+            if (eng.has_mtp) {
+                if (!isEos(next_tok, eos_im_end, eos_eot) and max_tokens > 1) {
+                    draft_tok = try eng.mtpDraft(last_stream_idx, next_tok);
+                    has_draft = true;
+                } else {
+                    eng.mtpSaveLastStreams(last_stream_idx);
+                }
+            }
+            did_eval_tail_gen = true;
         }
     }
-
-    // Prefill new prompt tokens (2 per pass when MTP is active; skipping lm_head until final token!).
-    var next_tok: u32 = 0;
-    var last_stream_idx: u32 = 0;
-    var draft_tok: u32 = 0;
-    var has_draft = false;
-    var sha = std.crypto.hash.sha2.Sha256.init(.{});
-    const do_sha: bool = blk: {
-        if (std.c.getenv("TF_VK_LOGITS_SHA")) |ep| break :blk std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1';
-        break :blk false;
-    };
 
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
-    const loads_pre = eng.ec.loads;
-    var chunked_tokens: usize = 0;
-    const chunk_max: usize = eng.prefillChunkTokens();
-    var ck_i: usize = prefill_start;
-    if (chunk_max > 0 and ids.len > prefill_start) {
-        const n_new = ids.len - prefill_start;
-        const body = if (eng.has_mtp) 2 * ((n_new - 1) / 2) else n_new - 1;
-        const body_end = prefill_start + body;
-        while (ck_i < body_end) {
-            if (stopped.load(.acquire)) return;
-            const n = @min(chunk_max, body_end - ck_i);
-            try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
-            ck_i += n;
-            const pace = read_pace_ms.load(.acquire);
-            if (pace > 0 and ck_i < body_end) {
-                var waited: u32 = 0;
-                while (waited < pace and !stopped.load(.acquire)) : (waited += 50) {
-                    perf.posixSleepNs({}, @as(u64, @min(50, pace - waited)) * 1_000_000);
+    if (!did_eval_tail_gen) {
+        var ck_i: usize = prefill_start;
+        if (chunk_max > 0 and ids.len > prefill_start) {
+            const n_new = ids.len - prefill_start;
+            const body = if (eng.has_mtp) 2 * ((n_new - 1) / 2) else n_new - 1;
+            const body_end = prefill_start + body;
+            while (ck_i < body_end) {
+                if (stopped.load(.acquire)) return;
+                const n = @min(chunk_max, body_end - ck_i);
+                try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
+                ck_i += n;
+                const pace = read_pace_ms.load(.acquire);
+                if (pace > 0 and ck_i < body_end) {
+                    var waited: u32 = 0;
+                    while (waited < pace and !stopped.load(.acquire)) : (waited += 50) {
+                        perf.posixSleepNs({}, @as(u64, @min(50, pace - waited)) * 1_000_000);
+                    }
                 }
+                // Prompt progress for the app's "Reading the file: X of N tokens" line, once per chunk.
+                publishPromptProgress(ck_i);
             }
-            // Prompt progress for the app's "Reading the file: X of N tokens" line, once per chunk.
-            publishPromptProgress(ck_i);
+            chunked_tokens = body;
         }
-        chunked_tokens = body;
-    }
 
-    if (eng.has_mtp) {
-        var i: usize = ck_i;
-        while (i < ids.len) {
-            if (stopped.load(.acquire)) return;
-            if (i + 1 < ids.len) {
-                const is_last = (i + 2 == ids.len);
-                const pr = try eng.stepPair(ids[i], ids[i + 1], true, is_last);
-                try eng.mtpAbsorb(0, ids[i + 1]);
-                if (is_last) {
-                    next_tok = pr.id1;
-                    last_stream_idx = 1;
-                    if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[eng.VOCAB .. 2 * eng.VOCAB]));
+        if (eng.has_mtp) {
+            var i: usize = ck_i;
+            while (i < ids.len) {
+                if (stopped.load(.acquire)) return;
+                if (i + 1 < ids.len) {
+                    const is_last = (i + 2 == ids.len);
+                    const pr = try eng.stepPair(ids[i], ids[i + 1], true, is_last);
+                    try eng.mtpAbsorb(0, ids[i + 1]);
+                    if (is_last) {
+                        next_tok = pr.id1;
+                        last_stream_idx = 1;
+                        if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[eng.VOCAB .. 2 * eng.VOCAB]));
+                    } else {
+                        try eng.mtpAbsorb(1, ids[i + 2]);
+                    }
+                    i += 2;
+                    if ((i - ck_i) % 32 == 0) publishPromptProgress(i);
                 } else {
-                    try eng.mtpAbsorb(1, ids[i + 2]);
+                    const pr = try eng.stepPair(ids[i], ids[i], false, true);
+                    next_tok = pr.id0;
+                    last_stream_idx = 0;
+                    if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+                    i += 1;
                 }
-                i += 2;
-                if ((i - ck_i) % 32 == 0) publishPromptProgress(i);
-            } else {
-                const pr = try eng.stepPair(ids[i], ids[i], false, true);
-                next_tok = pr.id0;
-                last_stream_idx = 0;
-                if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
-                i += 1;
             }
-        }
-        if (!isEos(next_tok, eos_im_end, eos_eot) and max_tokens > 1) {
-            draft_tok = try eng.mtpDraft(last_stream_idx, next_tok);
-            has_draft = true;
+            if (!isEos(next_tok, eos_im_end, eos_eot) and max_tokens > 1) {
+                draft_tok = try eng.mtpDraft(last_stream_idx, next_tok);
+                has_draft = true;
+            } else {
+                eng.mtpSaveLastStreams(last_stream_idx);
+            }
         } else {
-            eng.mtpSaveLastStreams(last_stream_idx);
+            for (ids[ck_i..], ck_i..) |pid, i| {
+                if (stopped.load(.acquire)) return;
+                const is_last = (i + 1 == ids.len);
+                next_tok = try eng.step(pid, is_last);
+            }
+            if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
         }
-    } else {
-        for (ids[ck_i..], ck_i..) |pid, i| {
-            if (stopped.load(.acquire)) return;
-            const is_last = (i + 1 == ids.len);
-            next_tok = try eng.step(pid, is_last);
-        }
-        if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
     }
     const t_prefilled = nowNs();
     const prefill_toks: u32 = @intCast(ids.len - prefill_start);
-    const prefill_ms = (t_prefilled - t_loaded) / 1_000_000;
+    const prefill_ns_raw = t_prefilled - t_loaded;
+    const prefill_ms = (if (prefill_ns_raw > eval_diag_ns) (prefill_ns_raw - eval_diag_ns) else prefill_ns_raw) / 1_000_000;
     const prefill_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(prefill_toks)) * 1000.0 / @as(f64, @floatFromInt(prefill_ms)) else 0.0;
     std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_expert_loads={d}\n", .{
         (t_loaded - t_load0) / 1_000_000,

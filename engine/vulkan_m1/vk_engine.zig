@@ -13,6 +13,7 @@ const ts_body = @import("ts_body.zig");
 const heretic = @import("heretic_edit.zig");
 const lora = @import("lora_adapter.zig");
 const batch_selftest = @import("vk_batch_selftest.zig");
+pub const kv8_ref = @import("kv8_ref.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
 
@@ -165,6 +166,8 @@ const c = struct {
     pub const VK_PIPE_QSA_PACK_KV_F16_KV8: u32 = 145;
     pub const VK_PIPE_QSA_ATTN_SPLIT_QK_KV8: u32 = 146;
     pub const VK_PIPE_QSA_ATTN_SPLIT_V_KV8: u32 = 147;
+    pub const VK_PIPE_QSA_ATTN_SPLIT_QK: u32 = 148;
+    pub const VK_PIPE_QSA_ATTN_SPLIT_V: u32 = 149;
 
     pub const TfVkSpv = batch_selftest.TfVkSpv;
 
@@ -362,6 +365,8 @@ const spv_qsa_attn_chunk_mb_sg64_kv8 align(4) = @embedFile("shaders/spv/qsa_attn
 const spv_qsa_pack_kv_f16_kv8 align(4) = @embedFile("shaders/spv/qsa_pack_kv_f16_kv8.spv").*;
 const spv_qsa_attn_split_qk_kv8 align(4) = @embedFile("shaders/spv/qsa_attn_split_qk_kv8.spv").*;
 const spv_qsa_attn_split_v_kv8 align(4) = @embedFile("shaders/spv/qsa_attn_split_v_kv8.spv").*;
+const spv_qsa_attn_split_qk align(4) = @embedFile("shaders/spv/qsa_attn_split_qk.spv").*;
+const spv_qsa_attn_split_v align(4) = @embedFile("shaders/spv/qsa_attn_split_v.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -4503,16 +4508,28 @@ pub fn envQsaChunkMinCtx() u32 {
     return 2049;
 }
 
-/// Enable 8-bit full-attention (QSA + MTP) KV cache: symmetric INT8 group=32 with FP16 amax scales (272 B/head
-/// vs 512 B/head BF16 = -46.875% KV memory). GDN recurrent state stays FP32 (HybridQuant rule). Default OFF.
-pub const KV8_HEAD_BYTES: usize = 272;
+/// Enable 8-bit full-attention (QSA + MTP) KV cache (`TF_VK_KV8=1|v` + optional quality-fix flags
+/// `TF_VK_KV8_K_ROT=1`, `TF_VK_KV8_K_G8=1`, `TF_VK_KV8_SINK_N=<N>`, `TF_VK_KV8_RECENT_W=<W>`). Default OFF.
+pub const KV8_HEAD_BYTES: usize = kv8_ref.KV8_HEAD_BYTES;
+
+fn getenvSliceOpt(name: [*:0]const u8) ?[]const u8 {
+    const p = std.c.getenv(name) orelse return null;
+    const s = std.mem.span(p);
+    return if (s.len > 0) s else null;
+}
+
+pub fn envKv8Config() kv8_ref.Kv8Config {
+    return kv8_ref.Kv8Config.parse(
+        getenvSliceOpt("TF_VK_KV8"),
+        getenvSliceOpt("TF_VK_KV8_K_ROT"),
+        getenvSliceOpt("TF_VK_KV8_K_G8"),
+        getenvSliceOpt("TF_VK_KV8_SINK_N"),
+        getenvSliceOpt("TF_VK_KV8_RECENT_W"),
+    );
+}
 
 pub fn envKv8() bool {
-    if (std.c.getenv("TF_VK_KV8")) |ep| {
-        const s = std.mem.span(ep);
-        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
-    }
-    return false;
+    return envKv8Config().enabled;
 }
 
 /// Enable VK_KHR_cooperative_matrix f16 (64x32x16) GQA-packed FlashAttention (64 query rows x 128 KV cols,
@@ -4925,6 +4942,11 @@ pub const VkQwen4Engine = struct {
     q4_mode: bool = true,
     q4_lm: bool = true,
     kv8: bool = false,
+    kv8_cfg: kv8_ref.Kv8Config = .{},
+    kv8_spec: u32 = 0,
+    qsa_diag_q_buf: ?[]u16 = null,
+    qsa_diag_q_toks: usize = 0,
+    qsa_diag_tok_cursor: usize = 0,
     p_gemv: u32 = c.VK_PIPE_Q4_GEMV,
     p_gemv_sn: u32 = c.VK_PIPE_Q4_GEMV_SN,
     p_gemv_m2: u32 = c.VK_PIPE_Q4_GEMV_M2,
@@ -4940,6 +4962,8 @@ pub const VkQwen4Engine = struct {
     p_qsa_attn: u32 = c.VK_PIPE_QSA_ATTN,
     p_qsa_attn_mb: u32 = c.VK_PIPE_QSA_ATTN_MB,
     p_qsa_pack_kv_f16: u32 = c.VK_PIPE_QSA_PACK_KV_F16,
+    p_qsa_split_qk: u32 = c.VK_PIPE_QSA_ATTN_SPLIT_QK,
+    p_qsa_split_v: u32 = c.VK_PIPE_QSA_ATTN_SPLIT_V,
     split_kv_on: bool = false,
     split_kv_min_ctx: u32 = 512,
     split_kv_chunk: u32 = 64,
@@ -5270,6 +5294,8 @@ pub const VkQwen4Engine = struct {
             spv(&spv_qsa_pack_kv_f16_kv8, 4, 16),
             spv(&spv_qsa_attn_split_qk_kv8, 3, 36),
             spv(&spv_qsa_attn_split_v_kv8, 4, 32),
+            spv(&spv_qsa_attn_split_qk, 3, 36),
+            spv(&spv_qsa_attn_split_v, 4, 32),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -5379,19 +5405,25 @@ pub const VkQwen4Engine = struct {
         const log2_theta: f32 = @floatCast(@log2(mc.theta));
 
         const PW_STRIDE: u32 = ((PW + 127) / 128) * 128;
+        var kv8_cfg = envKv8Config();
         var use_kv8: bool = false;
-        if (envKv8()) {
+        var kv8_spec: u32 = 0;
+        if (kv8_cfg.enabled) {
             if (HD != 256 or RD != 64) {
                 std.debug.print("VK_KV8 warn: unsupported QSA shape HD={d} RD={d} (needs 256/64); using BF16 KV\n", .{ HD, RD });
+                kv8_cfg = .{};
             } else {
-                const ok_kv8 = c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_PREP_KV8) == 0 and
-                    c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_PREP_MB_KV8) == 0 and
-                    c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_ATTN_KV8) == 0 and
-                    c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_ATTN_MB_KV8) == 0;
+                const sp_val = kv8_cfg.specU32();
+                const ok_kv8 = c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_QSA_PREP_KV8, sp_val) == 0 and
+                    c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_QSA_PREP_MB_KV8, sp_val) == 0 and
+                    c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_QSA_ATTN_KV8, sp_val) == 0 and
+                    c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_QSA_ATTN_MB_KV8, sp_val) == 0;
                 if (ok_kv8) {
                     use_kv8 = true;
+                    kv8_spec = sp_val;
                 } else {
                     std.debug.print("VK_KV8 warn: lazy KV8 pipeline compile failed; falling back to BF16 KV\n", .{});
+                    kv8_cfg = .{};
                 }
             }
         }
@@ -5400,7 +5432,10 @@ pub const VkQwen4Engine = struct {
         const p_qsa_attn: u32 = if (use_kv8) c.VK_PIPE_QSA_ATTN_KV8 else c.VK_PIPE_QSA_ATTN;
         const p_qsa_attn_mb: u32 = if (use_kv8) c.VK_PIPE_QSA_ATTN_MB_KV8 else c.VK_PIPE_QSA_ATTN_MB;
         const p_qsa_pack_kv_f16: u32 = if (use_kv8) c.VK_PIPE_QSA_PACK_KV_F16_KV8 else c.VK_PIPE_QSA_PACK_KV_F16;
-        const kv_head_bytes: usize = if (use_kv8) KV8_HEAD_BYTES else @as(usize, HD) * 2;
+        const p_qsa_split_qk: u32 = if (use_kv8) c.VK_PIPE_QSA_ATTN_SPLIT_QK_KV8 else c.VK_PIPE_QSA_ATTN_SPLIT_QK;
+        const p_qsa_split_v: u32 = if (use_kv8) c.VK_PIPE_QSA_ATTN_SPLIT_V_KV8 else c.VK_PIPE_QSA_ATTN_SPLIT_V;
+        const kc_alloc_bytes: usize = kv8_cfg.kFpPrefixBytes(NKV) + @as(usize, MAX_CTX) * NKV * kv8_cfg.kHeadBytes();
+        const vc_alloc_bytes: usize = kv8_cfg.vFpPrefixBytes(NKV) + @as(usize, MAX_CTX) * NKV * kv8_cfg.vHeadBytes();
         const want_mtp: bool = blk: {
             if (std.c.getenv("TF_VK_MTP")) |ep| {
                 if (std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '0') break :blk false;
@@ -5470,22 +5505,23 @@ pub const VkQwen4Engine = struct {
             split_kv_chunk = @max(@as(u32, 16), @min(@as(u32, 512), std.fmt.parseInt(u32, std.mem.span(esch), 10) catch 64));
         }
         var b_qsa_split_scores_id: i32 = -1;
-        if (split_kv_on and use_kv8 and HD == 256) {
-            if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_ATTN_SPLIT_QK_KV8) == 0 and
-                c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_ATTN_SPLIT_V_KV8) == 0)
-            {
+        if (split_kv_on and HD == 256) {
+            const ok_split = if (use_kv8)
+                (c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, kv8_spec) == 0 and
+                    c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_QSA_ATTN_SPLIT_V_KV8, kv8_spec) == 0)
+            else
+                (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_ATTN_SPLIT_QK) == 0 and
+                    c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_ATTN_SPLIT_V) == 0);
+            if (ok_split) {
                 _ = c.tf_vk_l0_flush_pipe_cache(vk);
                 const split_bytes: usize = @as(usize, m4_mult) * @as(usize, NQ) * @as(usize, MAX_CTX) * 4;
                 const b_split = try VkBuf.alloc(vk, split_bytes);
                 b_qsa_split_scores_id = b_split.id;
-                std.debug.print("VK_SPLIT_KV_READY kv8=1 min_ctx={d} chunk={d} score_buf_kb={d}\n", .{ split_kv_min_ctx, split_kv_chunk, split_bytes / 1024 });
+                std.debug.print("VK_SPLIT_KV_READY kv8={d} kv8_cfg=0x{x} min_ctx={d} chunk={d} score_buf_kb={d}\n", .{ @intFromBool(use_kv8), kv8_spec, split_kv_min_ctx, split_kv_chunk, split_bytes / 1024 });
             } else {
                 split_kv_on = false;
             }
         } else {
-            if (split_kv_on and !use_kv8) {
-                std.debug.print("VK_SPLIT_KV note: BF16 split-KV requires PR 83; active only with TF_VK_KV8=1 on this branch\n", .{});
-            }
             split_kv_on = false;
         }
         const b_branch = try VkBuf.alloc(vk, m4_mult * D * 2);
@@ -5993,8 +6029,8 @@ pub const VkQwen4Engine = struct {
                 ls.wout_b_id = wo.b.id;
                 const qn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.q_norm.weight", .{L}), HD, centered, load_scratch);
                 const kn = try loadF32Vec(vk, &r, try std.fmt.bufPrint(&nb, "model.language_model.layers.{d}.self_attn.k_norm.weight", .{L}), HD, centered, load_scratch);
-                const b_kc = try VkBuf.alloc(vk, @as(usize, MAX_CTX) * NKV * kv_head_bytes);
-                const b_vc = try VkBuf.alloc(vk, @as(usize, MAX_CTX) * NKV * kv_head_bytes);
+                const b_kc = try VkBuf.alloc(vk, kc_alloc_bytes);
+                const b_vc = try VkBuf.alloc(vk, vc_alloc_bytes);
                 ls.b_kc_id = b_kc.id;
                 ls.b_vc_id = b_vc.id;
                 ls.b_kc_buf = b_kc;
@@ -6004,8 +6040,8 @@ pub const VkQwen4Engine = struct {
                 ls.s_qsa_prep = c.tf_vk_l0_make_set(vk, p_qsa_prep, &[_]i32{ b_qsa_in.id, qn.id, kn.id, b_qsa_q.id, b_kc.id, b_vc.id }, 6);
                 ls.s_qsa_attn = c.tf_vk_l0_make_set(vk, p_qsa_attn, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_kc.id, b_vc.id, b_qsa_out.id }, 5);
                 if (split_kv_on and b_qsa_split_scores_id >= 0) {
-                    ls.s_qsa_split_qk = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, &[_]i32{ b_qsa_q.id, b_kc.id, b_qsa_split_scores_id }, 3);
-                    ls.s_qsa_split_v = c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_SPLIT_V_KV8, &[_]i32{ b_qsa_split_scores_id, b_qsa_in.id, b_vc.id, b_qsa_out.id }, 4);
+                    ls.s_qsa_split_qk = c.tf_vk_l0_make_set(vk, p_qsa_split_qk, &[_]i32{ b_qsa_q.id, b_kc.id, b_qsa_split_scores_id }, 3);
+                    ls.s_qsa_split_v = c.tf_vk_l0_make_set(vk, p_qsa_split_v, &[_]i32{ b_qsa_split_scores_id, b_qsa_in.id, b_vc.id, b_qsa_out.id }, 4);
                 }
                 ls.s_wout = makeDenseSet(vk, q8s, if (want_mtp) c.VK_PIPE_P953_GEMV_M2 else c.VK_PIPE_P953_GEMV, b_qsa_out.id, b_body_rot_qsa_out.id, wo, b_branch.id);
                 if (want_hmx_prefill) {
@@ -6238,8 +6274,8 @@ pub const VkQwen4Engine = struct {
             const b_mtp_hnorm = try VkBuf.alloc(vk, 2 * W * 2);
             const b_mtp_fe = try VkBuf.alloc(vk, 2 * D * 2);
             const b_mtp_h = try VkBuf.alloc(vk, 2 * W * 2);
-            const b_mtp_kc = try VkBuf.alloc(vk, @as(usize, MAX_CTX) * NKV * kv_head_bytes);
-            const b_mtp_vc = try VkBuf.alloc(vk, @as(usize, MAX_CTX) * NKV * kv_head_bytes);
+            const b_mtp_kc = try VkBuf.alloc(vk, kc_alloc_bytes);
+            const b_mtp_vc = try VkBuf.alloc(vk, vc_alloc_bytes);
 
             const ne_w = try loadF32Vec(vk, &r, "mtp.pre_fc_norm_embedding.weight", D, centered, load_scratch);
             const nh_w = try loadF32Vec(vk, &r, "mtp.pre_fc_norm_hidden.weight", W, centered, load_scratch);
@@ -6332,9 +6368,9 @@ pub const VkQwen4Engine = struct {
                 .s_qsa_prep_m2 = c.tf_vk_l0_make_set(vk, p_qsa_prep_mb, &[_]i32{ b_qsa_in.id, m_qn.id, m_kn.id, b_qsa_q.id, b_mtp_kc.id, b_mtp_vc.id }, 6),
                 .s_qsa_attn = c.tf_vk_l0_make_set(vk, p_qsa_attn, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_mtp_kc.id, b_mtp_vc.id, b_qsa_out.id }, 5),
                 .s_qsa_attn_t1 = c.tf_vk_l0_make_set_ranged(vk, p_qsa_attn, &[_]i32{ b_qsa_q.id, b_qsa_in.id, b_mtp_kc.id, b_mtp_vc.id, b_qsa_out.id }, &o_mqa_t1, &r_mqa_t1, 5),
-                .s_qsa_split_qk = if (split_kv_on and b_qsa_split_scores_id >= 0) c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, &[_]i32{ b_qsa_q.id, b_mtp_kc.id, b_qsa_split_scores_id }, 3) else -1,
-                .s_qsa_split_v = if (split_kv_on and b_qsa_split_scores_id >= 0) c.tf_vk_l0_make_set(vk, c.VK_PIPE_QSA_ATTN_SPLIT_V_KV8, &[_]i32{ b_qsa_split_scores_id, b_qsa_in.id, b_mtp_vc.id, b_qsa_out.id }, 4) else -1,
-                .s_qsa_split_v_t1 = if (split_kv_on and b_qsa_split_scores_id >= 0) c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_QSA_ATTN_SPLIT_V_KV8, &[_]i32{ b_qsa_split_scores_id, b_qsa_in.id, b_mtp_vc.id, b_qsa_out.id }, &o_msv_t1, &r_msv_t1, 4) else -1,
+                .s_qsa_split_qk = if (split_kv_on and b_qsa_split_scores_id >= 0) c.tf_vk_l0_make_set(vk, p_qsa_split_qk, &[_]i32{ b_qsa_q.id, b_mtp_kc.id, b_qsa_split_scores_id }, 3) else -1,
+                .s_qsa_split_v = if (split_kv_on and b_qsa_split_scores_id >= 0) c.tf_vk_l0_make_set(vk, p_qsa_split_v, &[_]i32{ b_qsa_split_scores_id, b_qsa_in.id, b_mtp_vc.id, b_qsa_out.id }, 4) else -1,
+                .s_qsa_split_v_t1 = if (split_kv_on and b_qsa_split_scores_id >= 0) c.tf_vk_l0_make_set_ranged(vk, p_qsa_split_v, &[_]i32{ b_qsa_split_scores_id, b_qsa_in.id, b_mtp_vc.id, b_qsa_out.id }, &o_msv_t1, &r_msv_t1, 4) else -1,
                 .s_wout = c.tf_vk_l0_make_set(vk, p_gemv, &[_]i32{ b_qsa_out.id, m_wo.w.id, m_wo.s.id, m_wo.b.id, b_branch.id }, 5),
                 .s_mlp_wbnorm = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HC_WB_NORM_M2, &[_]i32{ b_mtp_h.id, b_branch.id, b_inj.id, m_mn.id, b_normed.id }, 5),
                 .s_mlp_wbnorm_t1 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_HC_WB_NORM_M2, &[_]i32{ b_mtp_h.id, b_branch.id, b_inj.id, m_mn.id, b_normed.id }, &o_mmn_t1, &r_mmn_t1, 5),
@@ -6571,7 +6607,7 @@ pub const VkQwen4Engine = struct {
                             std.debug.print("VK_QSA_COOP_ATTN warn: GPU lacks VK_KHR_cooperative_matrix f16 (64x32x16 + sg64); falling back\n", .{});
                         } else {
                             const ok_qsa_coop = c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_PACK_Q_F16) == 0 and
-                                c.tf_vk_l0_compile_pipe(vk, p_qsa_pack_kv_f16) == 0 and
+                                (if (use_kv8) c.tf_vk_l0_compile_pipe_spec_u32(vk, p_qsa_pack_kv_f16, kv8_spec) == 0 else c.tf_vk_l0_compile_pipe(vk, p_qsa_pack_kv_f16) == 0) and
                                 c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_QSA_ATTN_COOP_F16) == 0;
                             if (ok_qsa_coop) {
                                 const max_q_rows_pad: usize = ((max_t * @as(usize, g_size) + 63) / 64) * 64;
@@ -6607,9 +6643,10 @@ pub const VkQwen4Engine = struct {
                             const chunk_sg64_id: u32 = if (use_kv8) c.VK_PIPE_QSA_ATTN_CHUNK_MB_SG64_KV8 else c.VK_PIPE_QSA_ATTN_CHUNK_MB_SG64;
                             const chunk_fb_id: u32 = if (use_kv8) c.VK_PIPE_QSA_ATTN_CHUNK_MB_KV8 else c.VK_PIPE_QSA_ATTN_CHUNK_MB;
                             qsa_chunk_sg64 = c.tf_vk_l0_has_sg64(vk) != 0 and
-                                c.tf_vk_l0_compile_pipe(vk, chunk_sg64_id) == 0;
+                                (if (use_kv8) c.tf_vk_l0_compile_pipe_spec_u32(vk, chunk_sg64_id, kv8_spec) == 0 else c.tf_vk_l0_compile_pipe(vk, chunk_sg64_id) == 0);
                             const qsa_chunk_pipe: u32 = if (qsa_chunk_sg64) chunk_sg64_id else chunk_fb_id;
-                            if (qsa_chunk_sg64 or c.tf_vk_l0_compile_pipe(vk, chunk_fb_id) == 0) {
+                            const ok_chunk_fb = if (qsa_chunk_sg64) true else (if (use_kv8) c.tf_vk_l0_compile_pipe_spec_u32(vk, chunk_fb_id, kv8_spec) == 0 else c.tf_vk_l0_compile_pipe(vk, chunk_fb_id) == 0);
+                            if (ok_chunk_fb) {
                                 use_qsa_chunk = true;
                                 ck.?.qsa_chunk_on = true;
                                 ck.?.qsa_chunk_pipe = qsa_chunk_pipe;
@@ -7069,6 +7106,8 @@ pub const VkQwen4Engine = struct {
             .q4_mode = q4_mode,
             .q4_lm = q4_lm,
             .kv8 = use_kv8,
+            .kv8_cfg = kv8_cfg,
+            .kv8_spec = kv8_spec,
             .p_gemv = p_gemv,
             .p_gemv_sn = p_gemv_sn,
             .p_gemv_m2 = p_gemv_m2,
@@ -7084,6 +7123,8 @@ pub const VkQwen4Engine = struct {
             .p_qsa_attn = p_qsa_attn,
             .p_qsa_attn_mb = p_qsa_attn_mb,
             .p_qsa_pack_kv_f16 = p_qsa_pack_kv_f16,
+            .p_qsa_split_qk = p_qsa_split_qk,
+            .p_qsa_split_v = p_qsa_split_v,
             .split_kv_on = split_kv_on,
             .split_kv_min_ctx = split_kv_min_ctx,
             .split_kv_chunk = split_kv_chunk,
@@ -7990,7 +8031,7 @@ pub const VkQwen4Engine = struct {
             if (ms_kv.b_vc) |b| kv_total_bytes += b.len;
         }
         const kv_mb: f64 = @as(f64, @floatFromInt(kv_total_bytes)) / (1024.0 * 1024.0);
-        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} kv8={d} split_kv={d} kv_mb={d:.1} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d} ternary_body={d}\n", .{ eng.mc.layers, eng.ec.slots, if (eng.ec.aux_two) eng.ec.slots - eng.ec.slots_p2 else eng.ec.slots_p2, if (eng.ec.aux_two) eng.ec.slots_p2 else eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(eng.kv8), @intFromBool(eng.split_kv_on), kv_mb, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill), @intFromBool(eng.body_on) });
+        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} kv8={d} kv8_cfg=0x{x} split_kv={d} kv_mb={d:.1} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d} ternary_body={d}\n", .{ eng.mc.layers, eng.ec.slots, if (eng.ec.aux_two) eng.ec.slots - eng.ec.slots_p2 else eng.ec.slots_p2, if (eng.ec.aux_two) eng.ec.slots_p2 else eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(eng.kv8), eng.kv8_spec, @intFromBool(eng.split_kv_on), kv_mb, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill), @intFromBool(eng.body_on) });
         return eng;
     }
 
@@ -8066,6 +8107,9 @@ pub const VkQwen4Engine = struct {
         if (eng.kv8) {
             const kv8_tag: u64 = 0x4b56_3831; // "KV81" (keeps BF16 stateShape 100% backwards-compatible when kv8 == false)
             h.update(std.mem.asBytes(&kv8_tag));
+            if (eng.kv8_spec != 0) {
+                h.update(std.mem.asBytes(&eng.kv8_spec));
+            }
         }
         for (0..eng.mc.layers) |L| {
             const l = eng.layers[L];
@@ -8076,19 +8120,23 @@ pub const VkQwen4Engine = struct {
     }
 
     fn stateParts(eng: *const VkQwen4Engine, out: *std.ArrayListUnmanaged([]u8), a: std.mem.Allocator, pos: u32, pending: bool) !void {
-        const kv_head_b: usize = if (eng.kv8) KV8_HEAD_BYTES else @as(usize, eng.HD) * 2;
-        const row: usize = @as(usize, eng.NKV) * kv_head_b;
+        const k_fp_b: usize = eng.kv8_cfg.kFpPrefixBytes(eng.NKV);
+        const v_fp_b: usize = eng.kv8_cfg.vFpPrefixBytes(eng.NKV);
+        const k_row: usize = @as(usize, eng.NKV) * eng.kv8_cfg.kHeadBytes();
+        const v_row: usize = @as(usize, eng.NKV) * eng.kv8_cfg.vHeadBytes();
+        const k_len: usize = k_fp_b + k_row * pos;
+        const v_len: usize = v_fp_b + v_row * pos;
         for (0..eng.mc.layers) |L| {
             const l = eng.layers[L];
             if (l.b_conv) |b| try out.append(a, b.ptr[0..b.len]);
             if (l.b_state) |b| try out.append(a, b.ptr[0..b.len]);
             if (pending) if (l.b_undo) |b| try out.append(a, b.ptr[0..b.len]);
-            if (l.b_kc_buf) |b| try out.append(a, b.ptr[0 .. row * pos]);
-            if (l.b_vc_buf) |b| try out.append(a, b.ptr[0 .. row * pos]);
+            if (l.b_kc_buf) |b| try out.append(a, b.ptr[0..k_len]);
+            if (l.b_vc_buf) |b| try out.append(a, b.ptr[0..v_len]);
         }
         if (eng.mtp) |ms| {
-            if (ms.b_kc) |b| try out.append(a, b.ptr[0 .. row * pos]);
-            if (ms.b_vc) |b| try out.append(a, b.ptr[0 .. row * pos]);
+            if (ms.b_kc) |b| try out.append(a, b.ptr[0..k_len]);
+            if (ms.b_vc) |b| try out.append(a, b.ptr[0..v_len]);
             try out.append(a, ms.b_saved_h.ptr[0..ms.b_saved_h.len]);
         }
         try out.append(a, eng.b_h.ptr[0..eng.b_h.len]);
@@ -10361,7 +10409,7 @@ pub const VkQwen4Engine = struct {
     }
 
     inline fn useSplitKv(eng: *const VkQwen4Engine, ntok_max: u32) bool {
-        return eng.kv8 and eng.split_kv_on and ntok_max >= eng.split_kv_min_ctx and eng.HD == 256;
+        return eng.split_kv_on and ntok_max >= eng.split_kv_min_ctx and eng.HD == 256;
     }
 
     fn dispatchQsaAttnSplit(eng: *VkQwen4Engine, s_qk: i32, s_v: i32, pos0: u32, n_tok: u32, tok_off_qk: u32, tok_off_v: u32, sc: f32) void {
@@ -10379,7 +10427,7 @@ pub const VkQwen4Engine = struct {
             .score_stride = eng.MAX_CTX,
             .scale = sc,
         };
-        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, s_qk, &pc_qk, @sizeOf(PcQsaSplitQk), eng.NQ, n_splits, 1);
+        c.tf_vk_l0_dispatch(eng.vk, eng.p_qsa_split_qk, s_qk, &pc_qk, @sizeOf(PcQsaSplitQk), eng.NQ, n_splits, 1);
         const pc_v: PcQsaSplitV = .{
             .nq = eng.NQ,
             .nkv = eng.NKV,
@@ -10390,7 +10438,423 @@ pub const VkQwen4Engine = struct {
             .tok_off = tok_off_v,
             .score_stride = eng.MAX_CTX,
         };
-        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_QSA_ATTN_SPLIT_V_KV8, s_v, &pc_v, @sizeOf(PcQsaSplitV), eng.NQ, 4, n_tok);
+        c.tf_vk_l0_dispatch(eng.vk, eng.p_qsa_split_v, s_v, &pc_v, @sizeOf(PcQsaSplitV), eng.NQ, 4, n_tok);
+    }
+
+    fn qsaLayerOrdinal(eng: *const VkQwen4Engine, L: usize) ?usize {
+        if (L >= eng.mc.layers or eng.layers[L].is_linear) return null;
+        var ord: usize = 0;
+        for (0..L) |i| {
+            if (!eng.layers[i].is_linear) ord += 1;
+        }
+        return ord;
+    }
+
+    pub fn qsaLayerCount(eng: *const VkQwen4Engine) usize {
+        var n: usize = 0;
+        for (0..eng.mc.layers) |i| {
+            if (!eng.layers[i].is_linear) n += 1;
+        }
+        return n;
+    }
+
+    fn captureQsaDiagQ(eng: *VkQwen4Engine, L: usize, n_tok: usize) void {
+        const buf = eng.qsa_diag_q_buf orelse return;
+        const ord = eng.qsaLayerOrdinal(L) orelse return;
+        const stride_tok: usize = @as(usize, eng.NQ) * @as(usize, eng.HD);
+        const layer_stride: usize = eng.qsa_diag_q_toks * stride_tok;
+        const src = eng.b_qsa_q.asU16();
+        for (0..n_tok) |k| {
+            const ti = eng.qsa_diag_tok_cursor + k;
+            if (ti >= eng.qsa_diag_q_toks) break;
+            const dst_off = ord * layer_stride + ti * stride_tok;
+            @memcpy(buf[dst_off .. dst_off + stride_tok], src[k * stride_tok .. (k + 1) * stride_tok]);
+        }
+    }
+
+    fn writeAllFd(fd: std.c.fd_t, data: []const u8) !void {
+        var off: usize = 0;
+        while (off < data.len) {
+            const nw = std.c.write(fd, data[off..].ptr, data.len - off);
+            if (nw <= 0) return error.DiagWriteFailed;
+            off += @intCast(nw);
+        }
+    }
+
+    /// Numbers-only per-layer, per-head, and per-tail-token KV8 error diagnostic (TF_VK_EVAL_TAIL_DIAG).
+    /// Runs on BF16 engine state right after teacher-forced tail eval: compares exact BF16 KC/VC against
+    /// exact kv8_ref quantization (g=32, K_ROT, K_G8, V-only) on the captured tail Q vectors. Zero text output.
+    pub fn writeKv8TailDiag(eng: *VkQwen4Engine, a: std.mem.Allocator, path: [:0]const u8, eval_start: usize, n_eval: usize) !void {
+        if (eng.kv8 or eng.HD != 256) return;
+        const q_buf = eng.qsa_diag_q_buf orelse return;
+        const n_qsa = eng.qsaLayerCount();
+        const total_t: usize = eval_start + n_eval;
+        if (n_qsa == 0 or n_eval == 0 or total_t == 0) return;
+
+        const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+        if (fd < 0) return error.DiagOpenFailed;
+        defer _ = std.c.close(fd);
+
+        const nkv: usize = eng.NKV;
+        const nq: usize = eng.NQ;
+        const gqa: usize = nq / nkv;
+        const scale: f32 = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.HD)));
+        const sink_n: usize = @min(@as(usize, 16), total_t);
+
+        const k_bf = try a.alloc(f32, total_t * nkv * 256);
+        defer a.free(k_bf);
+        const k_q32 = try a.alloc(f32, total_t * nkv * 256);
+        defer a.free(k_q32);
+        const v_bf = try a.alloc(f32, total_t * nkv * 256);
+        defer a.free(v_bf);
+        const v_q32 = try a.alloc(f32, total_t * nkv * 256);
+        defer a.free(v_q32);
+        const sc_bf = try a.alloc(f32, total_t);
+        defer a.free(sc_bf);
+        const sc_q = try a.alloc(f32, total_t);
+        defer a.free(sc_q);
+        const p_bf = try a.alloc(f32, total_t);
+        defer a.free(p_bf);
+        const p_q = try a.alloc(f32, total_t);
+        defer a.free(p_q);
+
+        const tok_worst_l = try a.alloc(u32, n_eval);
+        defer a.free(tok_worst_l);
+        const tok_worst_h = try a.alloc(u32, n_eval);
+        defer a.free(tok_worst_h);
+        const tok_max_kl = try a.alloc(f64, n_eval);
+        defer a.free(tok_max_kl);
+        const tok_sum_kl = try a.alloc(f64, n_eval);
+        defer a.free(tok_sum_kl);
+        const tok_max_sc = try a.alloc(f64, n_eval);
+        defer a.free(tok_max_sc);
+        const tok_max_out = try a.alloc(f64, n_eval);
+        defer a.free(tok_max_out);
+        const tok_peak_pos = try a.alloc(u32, n_eval);
+        defer a.free(tok_peak_pos);
+        @memset(tok_worst_l, 0);
+        @memset(tok_worst_h, 0);
+        @memset(tok_max_kl, 0.0);
+        @memset(tok_sum_kl, 0.0);
+        @memset(tok_max_sc, 0.0);
+        @memset(tok_max_out, 0.0);
+        @memset(tok_peak_pos, 0);
+
+        var line_buf: [1024]u8 = undefined;
+        try writeAllFd(fd, try std.fmt.bufPrint(&line_buf, "# KV8_TAIL_DIAG_V1 total_layers={d} qsa_layers={d} gdn_layers={d} total_t={d} eval_start={d} eval_n={d} nq={d} nkv={d} hd=256\n", .{
+            eng.mc.layers, n_qsa, eng.mc.layers - n_qsa, total_t, eval_start, n_eval, nq, nkv,
+        }));
+        try writeAllFd(fd, "SEC\tlayer\thead\tm0\tm1\tm2\tm3\tm4\tm5\tm6\tm7\tm8\tm9\tm10\tm11\tm12\n");
+
+        const V4 = @Vector(4, f32);
+        const layer_q_stride: usize = eng.qsa_diag_q_toks * nq * 256;
+        var ord: usize = 0;
+        for (0..eng.mc.layers) |L| {
+            const ls = eng.layers[L];
+            if (ls.is_linear) continue;
+            const kc_u16 = (ls.b_kc_buf orelse continue).asU16();
+            const vc_u16 = (ls.b_vc_buf orelse continue).asU16();
+
+            // 1. Dequantize BF16 -> f32 and compute exact KV8 g32, K_ROT, and K_G8 per-(layer, kvh) errors
+            for (0..nkv) |kvh| {
+                var k_err2: f64 = 0;
+                var k_ref2: f64 = 0;
+                var k_rope_err2: f64 = 0;
+                var k_rope_ref2: f64 = 0;
+                var k_nope_err2: f64 = 0;
+                var k_nope_ref2: f64 = 0;
+                var k_rot_err2: f64 = 0;
+                var k_g8_err2: f64 = 0;
+                var k_max_abs: f64 = 0;
+                var k_crest_max: f64 = 0;
+                var v_err2: f64 = 0;
+                var v_ref2: f64 = 0;
+                var v_sink_err2: f64 = 0;
+                var v_sink_ref2: f64 = 0;
+                var v_max_abs: f64 = 0;
+                var v_sink_max: f64 = 0;
+                var ch_abs_sum: [256]f64 = @splat(0.0);
+
+                for (0..total_t) |pos| {
+                    const base = (pos * nkv + kvh) * 256;
+                    var kx: [256]f32 = undefined;
+                    var vx: [256]f32 = undefined;
+                    var k_sq: f64 = 0;
+                    var k_pk: f64 = 0;
+                    for (0..256) |d| {
+                        const kf = bf(kc_u16[base + d]);
+                        const vf = bf(vc_u16[base + d]);
+                        kx[d] = kf;
+                        vx[d] = vf;
+                        k_bf[base + d] = kf;
+                        v_bf[base + d] = vf;
+                        const ak: f64 = @abs(kf);
+                        k_sq += ak * ak;
+                        if (ak > k_pk) k_pk = ak;
+                        ch_abs_sum[d] += ak;
+                    }
+                    const k_rms = @sqrt(k_sq / 256.0 + 1e-12);
+                    const crest = k_pk / k_rms;
+                    if (crest > k_crest_max) k_crest_max = crest;
+
+                    var q32_k: [kv8_ref.KV8_STRIDE_U32]u32 = undefined;
+                    var dq32_k: [256]f32 = undefined;
+                    kv8_ref.quantHead(&kx, &q32_k);
+                    kv8_ref.dequantHead(&q32_k, &dq32_k);
+                    @memcpy(k_q32[base .. base + 256], &dq32_k);
+
+                    var q32_v: [kv8_ref.KV8_STRIDE_U32]u32 = undefined;
+                    var dq32_v: [256]f32 = undefined;
+                    kv8_ref.quantHead(&vx, &q32_v);
+                    kv8_ref.dequantHead(&q32_v, &dq32_v);
+                    @memcpy(v_q32[base .. base + 256], &dq32_v);
+
+                    // Counterfactual K_ROT and K_G8 vector errors (in rotated/unrotated space, H is orthogonal!)
+                    var hx: [256]f32 = undefined;
+                    var q_rot: [kv8_ref.KV8_STRIDE_U32]u32 = undefined;
+                    var dq_rot: [256]f32 = undefined;
+                    kv8_ref.fwht256(&kx, &hx);
+                    kv8_ref.quantHead(&hx, &q_rot);
+                    kv8_ref.dequantHead(&q_rot, &dq_rot);
+
+                    var q8_k: [kv8_ref.KV8_G8_STRIDE_U32]u32 = undefined;
+                    var dq8_k: [256]f32 = undefined;
+                    kv8_ref.quantHeadG8(&kx, &q8_k);
+                    kv8_ref.dequantHeadG8(&q8_k, &dq8_k);
+
+                    for (0..256) |d| {
+                        const dk: f64 = @as(f64, dq32_k[d]) - @as(f64, kx[d]);
+                        const rk: f64 = kx[d];
+                        k_err2 += dk * dk;
+                        k_ref2 += rk * rk;
+                        if (@abs(dk) > k_max_abs) k_max_abs = @abs(dk);
+                        if (d < 64) {
+                            k_rope_err2 += dk * dk;
+                            k_rope_ref2 += rk * rk;
+                        } else {
+                            k_nope_err2 += dk * dk;
+                            k_nope_ref2 += rk * rk;
+                        }
+                        const dkr: f64 = @as(f64, dq_rot[d]) - @as(f64, hx[d]);
+                        k_rot_err2 += dkr * dkr;
+                        const dkg8: f64 = @as(f64, dq8_k[d]) - @as(f64, kx[d]);
+                        k_g8_err2 += dkg8 * dkg8;
+
+                        const dv: f64 = @as(f64, dq32_v[d]) - @as(f64, vx[d]);
+                        const rv: f64 = vx[d];
+                        v_err2 += dv * dv;
+                        v_ref2 += rv * rv;
+                        if (@abs(dv) > v_max_abs) v_max_abs = @abs(dv);
+                        if (pos < sink_n) {
+                            v_sink_err2 += dv * dv;
+                            v_sink_ref2 += rv * rv;
+                            if (@abs(dv) > v_sink_max) v_sink_max = @abs(dv);
+                        }
+                    }
+                }
+                // Find worst outlier channel index d (numeric only) and its ratio vs mean channel
+                var top_ch: u32 = 0;
+                var top_ch_val: f64 = 0.0;
+                var mean_ch: f64 = 0.0;
+                for (0..256) |d| {
+                    mean_ch += ch_abs_sum[d];
+                    if (ch_abs_sum[d] > top_ch_val) {
+                        top_ch_val = ch_abs_sum[d];
+                        top_ch = @intCast(d);
+                    }
+                }
+                mean_ch = (mean_ch / 256.0) + 1e-12;
+                try writeAllFd(fd, try std.fmt.bufPrint(&line_buf, "KV_ERR\t{d}\t{d}\t{d:.6}\t{d:.6}\t{d:.6}\t{d:.6}\t{d:.6}\t{d:.3}\t{d}\t{d:.2}\t{d:.6}\t{d:.6}\t{d:.4}\t{d:.4}\t{d:.4}\n", .{
+                    L,
+                    kvh,
+                    @sqrt(k_err2 / (k_ref2 + 1e-12)),
+                    @sqrt(k_rope_err2 / (k_rope_ref2 + 1e-12)),
+                    @sqrt(k_nope_err2 / (k_nope_ref2 + 1e-12)),
+                    @sqrt(k_rot_err2 / (k_ref2 + 1e-12)),
+                    @sqrt(k_g8_err2 / (k_ref2 + 1e-12)),
+                    k_crest_max,
+                    top_ch,
+                    top_ch_val / mean_ch,
+                    @sqrt(v_err2 / (v_ref2 + 1e-12)),
+                    @sqrt(v_sink_err2 / (v_sink_ref2 + 1e-12)),
+                    k_max_abs,
+                    v_max_abs,
+                    v_sink_max,
+                }));
+            }
+
+            // 2. Per-(layer, q_head) attention-score error, attention KL, output relL2, and per-tail-token maxima
+            for (0..nq) |h| {
+                const kvh = h / gqa;
+                var sc_err_sq_sum: f64 = 0;
+                var sc_cnt: usize = 0;
+                var sc_err_max: f64 = 0;
+                var akl_sum: f64 = 0;
+                var akl_max: f64 = 0;
+                var orel_sum: f64 = 0;
+                var orel_max: f64 = 0;
+                var ovonly_max: f64 = 0;
+                var sink_mass_sum: f64 = 0;
+                var rec_mass_sum: f64 = 0;
+                var bkt_err: [3]f64 = .{ 0.0, 0.0, 0.0 };
+
+                for (0..n_eval) |ti| {
+                    const cur_pos = eval_start + ti;
+                    const ntok_i = cur_pos + 1;
+                    const q_off = ord * layer_q_stride + (ti * nq + h) * 256;
+                    var qv: [64]V4 = undefined;
+                    for (0..64) |g| {
+                        qv[g] = .{
+                            bf(q_buf[q_off + g * 4 + 0]),
+                            bf(q_buf[q_off + g * 4 + 1]),
+                            bf(q_buf[q_off + g * 4 + 2]),
+                            bf(q_buf[q_off + g * 4 + 3]),
+                        };
+                    }
+                    var m_bf: f32 = -3.402823466e38;
+                    var m_q: f32 = -3.402823466e38;
+                    var tok_sc_max: f64 = 0;
+                    for (0..ntok_i) |pos| {
+                        const kb = (pos * nkv + kvh) * 256;
+                        var acc_b: V4 = @splat(0.0);
+                        var acc_q: V4 = @splat(0.0);
+                        for (0..64) |g| {
+                            const kv_b: V4 = .{ k_bf[kb + g * 4 + 0], k_bf[kb + g * 4 + 1], k_bf[kb + g * 4 + 2], k_bf[kb + g * 4 + 3] };
+                            const kv_q: V4 = .{ k_q32[kb + g * 4 + 0], k_q32[kb + g * 4 + 1], k_q32[kb + g * 4 + 2], k_q32[kb + g * 4 + 3] };
+                            acc_b += qv[g] * kv_b;
+                            acc_q += qv[g] * kv_q;
+                        }
+                        const sb = (acc_b[0] + acc_b[1] + acc_b[2] + acc_b[3]) * scale;
+                        const sq = (acc_q[0] + acc_q[1] + acc_q[2] + acc_q[3]) * scale;
+                        sc_bf[pos] = sb;
+                        sc_q[pos] = sq;
+                        if (sb > m_bf) m_bf = sb;
+                        if (sq > m_q) m_q = sq;
+                        const de: f64 = @abs(@as(f64, sq) - @as(f64, sb));
+                        sc_err_sq_sum += de * de;
+                        if (de > sc_err_max) sc_err_max = de;
+                        if (de > tok_sc_max) tok_sc_max = de;
+                    }
+                    sc_cnt += ntok_i;
+
+                    var l_bf: f64 = 0;
+                    var l_q: f64 = 0;
+                    for (0..ntok_i) |pos| {
+                        const eb = @exp(@as(f64, sc_bf[pos] - m_bf));
+                        const eq = @exp(@as(f64, sc_q[pos] - m_q));
+                        p_bf[pos] = @floatCast(eb);
+                        p_q[pos] = @floatCast(eq);
+                        l_bf += eb;
+                        l_q += eq;
+                    }
+                    const inv_lb: f64 = 1.0 / (l_bf + 1e-30);
+                    const inv_lq: f64 = 1.0 / (l_q + 1e-30);
+
+                    var akl: f64 = 0;
+                    var smass: f64 = 0;
+                    var rmass: f64 = 0;
+                    var peak_p: f64 = -1.0;
+                    var peak_pos: u32 = 0;
+                    var o_bf: [256]f64 = @splat(0.0);
+                    var o_q: [256]f64 = @splat(0.0);
+                    var o_vo: [256]f64 = @splat(0.0);
+                    const cur_rec_start: usize = if (ntok_i > 128) (ntok_i - 128) else 0;
+                    for (0..ntok_i) |pos| {
+                        const pb: f64 = @as(f64, p_bf[pos]) * inv_lb;
+                        const pq: f64 = @as(f64, p_q[pos]) * inv_lq;
+                        if (pb > 1e-12) {
+                            akl += pb * (@log(pb) - @log(@max(pq, 1e-30)));
+                        }
+                        if (pos < sink_n) smass += pb;
+                        if (pos >= cur_rec_start) rmass += pb;
+                        if (pb > peak_p) {
+                            peak_p = pb;
+                            peak_pos = @intCast(pos);
+                        }
+                        const dp = @abs(pb - pq);
+                        const bkt: usize = if (pos < sink_n) 0 else if (pos >= cur_rec_start) 2 else 1;
+                        bkt_err[bkt] += dp;
+                        if (pb > 1e-6 or pq > 1e-6) {
+                            const vb = (pos * nkv + kvh) * 256;
+                            for (0..256) |d| {
+                                o_bf[d] += pb * @as(f64, v_bf[vb + d]);
+                                o_q[d] += pq * @as(f64, v_q32[vb + d]);
+                                o_vo[d] += pb * @as(f64, v_q32[vb + d]);
+                            }
+                        }
+                    }
+                    if (akl < 0.0) akl = 0.0;
+                    var oe2: f64 = 0;
+                    var ovo2: f64 = 0;
+                    var or2: f64 = 0;
+                    for (0..256) |d| {
+                        const d1 = o_q[d] - o_bf[d];
+                        const d2 = o_vo[d] - o_bf[d];
+                        oe2 += d1 * d1;
+                        ovo2 += d2 * d2;
+                        or2 += o_bf[d] * o_bf[d];
+                    }
+                    const orel = @sqrt(oe2 / (or2 + 1e-12));
+                    const ovonly = @sqrt(ovo2 / (or2 + 1e-12));
+                    akl_sum += akl;
+                    if (akl > akl_max) akl_max = akl;
+                    orel_sum += orel;
+                    if (orel > orel_max) orel_max = orel;
+                    if (ovonly > ovonly_max) ovonly_max = ovonly;
+                    sink_mass_sum += smass;
+                    rec_mass_sum += rmass;
+
+                    tok_sum_kl[ti] += akl;
+                    if (tok_sc_max > tok_max_sc[ti]) tok_max_sc[ti] = tok_sc_max;
+                    if (orel > tok_max_out[ti]) tok_max_out[ti] = orel;
+                    if (akl > tok_max_kl[ti]) {
+                        tok_max_kl[ti] = akl;
+                        tok_worst_l[ti] = @intCast(L);
+                        tok_worst_h[ti] = @intCast(h);
+                        tok_peak_pos[ti] = peak_pos;
+                    }
+                }
+                const worst_bkt: u32 = if (bkt_err[0] >= bkt_err[1] and bkt_err[0] >= bkt_err[2]) 0 else if (bkt_err[2] >= bkt_err[1]) 2 else 1;
+                const fn_eval: f64 = @floatFromInt(n_eval);
+                const fsc_cnt: f64 = @floatFromInt(@max(sc_cnt, 1));
+                try writeAllFd(fd, try std.fmt.bufPrint(&line_buf, "HEAD_ATTN\t{d}\t{d}\t{d:.6}\t{d:.6}\t{d:.6}\t{d:.6}\t{d:.6}\t{d:.6}\t{d:.6}\t{d:.4}\t{d:.4}\t{d}\n", .{
+                    L,
+                    h,
+                    @sqrt(sc_err_sq_sum / fsc_cnt),
+                    sc_err_max,
+                    akl_sum / fn_eval,
+                    akl_max,
+                    orel_sum / fn_eval,
+                    orel_max,
+                    ovonly_max,
+                    sink_mass_sum / fn_eval,
+                    rec_mass_sum / fn_eval,
+                    worst_bkt,
+                }));
+            }
+            ord += 1;
+        }
+
+        // 3. Per-tail-token table (purely numeric: tok_idx, pos, dist_sink, dist_end, worst_L, worst_H, max_akl, sum_akl, max_sc_err, max_orel, peak_pos, peak_dist)
+        for (0..n_eval) |ti| {
+            const pos = eval_start + ti;
+            const ppos: usize = tok_peak_pos[ti];
+            const pdist: usize = if (pos >= ppos) (pos - ppos) else 0;
+            try writeAllFd(fd, try std.fmt.bufPrint(&line_buf, "TAIL_TOK\t{d}\t{d}\t{d}\t{d}\t{d}\t{d}\t{d:.6}\t{d:.6}\t{d:.6}\t{d:.6}\t{d}\t{d}\n", .{
+                ti,
+                pos,
+                pos,
+                total_t - 1 - pos,
+                tok_worst_l[ti],
+                tok_worst_h[ti],
+                tok_max_kl[ti],
+                tok_sum_kl[ti],
+                tok_max_sc[ti],
+                tok_max_out[ti],
+                ppos,
+                pdist,
+            }));
+        }
     }
 
     pub fn step(eng: *VkQwen4Engine, tok: u32, want_logits: bool) !u32 {
@@ -10432,8 +10896,9 @@ pub const VkQwen4Engine = struct {
         eng.recordFront(eng.layers[0], step_spec);
         eng.lora_gp_armed = false;
         if (c.tf_vk_l0_submit_wait(eng.vk) != 0) {
-                return error.VkSubmitFailed;
-            }
+            return error.VkSubmitFailed;
+        }
+        eng.captureQsaDiagQ(0, 1);
         if (lora_gp_m1) {
             var tms0: [10]f64 = undefined;
             if (c.tf_vk_l0_ts_read(eng.vk, 10, &tms0) == 0) {
@@ -10519,6 +10984,7 @@ pub const VkQwen4Engine = struct {
             if (c.tf_vk_l0_wait(eng.vk) != 0) {
                 return error.VkSubmitFailed;
             }
+            if (L + 1 < eng.mc.layers) eng.captureQsaDiagQ(L + 1, 1);
             if (lora_gp_m1) {
                 var tms_m1: [15]f64 = undefined;
                 if (c.tf_vk_l0_ts_read(eng.vk, nq_m1, &tms_m1) == 0) {
@@ -10897,7 +11363,7 @@ pub const VkQwen4Engine = struct {
                     .score_stride = eng.MAX_CTX,
                     .scale = sc,
                 };
-                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, ls_next.s_qsa_split_qk, &pc_sqk, @sizeOf(PcQsaSplitQk), ibuf, sb + 36 * 16);
+                c.tf_vk_l0_dispatch_ind(vk, eng.p_qsa_split_qk, ls_next.s_qsa_split_qk, &pc_sqk, @sizeOf(PcQsaSplitQk), ibuf, sb + 36 * 16);
                 const pc_sv: PcQsaSplitV = .{
                     .nq = eng.NQ,
                     .nkv = eng.NKV,
@@ -10908,7 +11374,7 @@ pub const VkQwen4Engine = struct {
                     .tok_off = 0,
                     .score_stride = eng.MAX_CTX,
                 };
-                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_QSA_ATTN_SPLIT_V_KV8, ls_next.s_qsa_split_v, &pc_sv, @sizeOf(PcQsaSplitV), ibuf, sb + 37 * 16);
+                c.tf_vk_l0_dispatch_ind(vk, eng.p_qsa_split_v, ls_next.s_qsa_split_v, &pc_sv, @sizeOf(PcQsaSplitV), ibuf, sb + 37 * 16);
             } else {
                 const pc_qa: PcQsaAttnMb = .{ .nq = eng.NQ, .nkv = eng.NKV, .hd = eng.HD, .pos0 = eng.pos, .n_tok = 2, .qsa_pw = eng.QSA_PW, .scale = sc, .tok_off = 0 };
                 c.tf_vk_l0_dispatch_ind(vk, eng.p_qsa_attn_mb, ls_next.s_qsa_attn_m2, &pc_qa, @sizeOf(PcQsaAttnMb), ibuf, sb + 16 * 16);
@@ -11211,6 +11677,7 @@ pub const VkQwen4Engine = struct {
             step_timing.front_ns += nowNs() - st_t0;
             step_timing.submits += 1;
         }
+        eng.captureQsaDiagQ(0, if (force_accept != null and !force_accept.?) 1 else 2);
 
         const picks_u32 = eng.b_picks.asU32();
         const picks1_u32 = picks_u32[PICKS_STRIDE_B / 4 ..];
@@ -11414,7 +11881,7 @@ pub const VkQwen4Engine = struct {
                     @min(eng.chain_layers_max, @as(u32, 1))
                 else
                     @min(eng.chain_layers_max, @as(u32, 2));
-                if (use_hit_overlap and eng.q4_mode and (!eng.body_on or eng.body_all_ts) and can_chain_pf and !gp_any and eng.ts_check_left == 0 and max_chain_here > 0 and eng.s_chain_plan >= 0 and eng.s_route_topk_m2 >= 0) {
+                if (use_hit_overlap and eng.q4_mode and (!eng.body_on or eng.body_all_ts) and can_chain_pf and !gp_any and eng.qsa_diag_q_buf == null and eng.ts_check_left == 0 and max_chain_here > 0 and eng.s_chain_plan >= 0 and eng.s_route_topk_m2 >= 0) {
                     while (n_chained < max_chain_here) {
                         const Lc = L + 1 + n_chained;
                         if (Lc < 2 or Lc >= eng.mc.layers) break;
@@ -11482,6 +11949,7 @@ pub const VkQwen4Engine = struct {
                 step_timing.gpu_ns += nowNs() - st_s0;
                 step_timing.submits += 1;
             }
+            if (L + 1 < eng.mc.layers) eng.captureQsaDiagQ(L + 1, if (force_accept != null and !force_accept.?) 1 else 2);
             if (gp_any) {
                 var tms: [17]f64 = undefined;
                 const nq: u32 = ts_reset_n;
@@ -11801,6 +12269,7 @@ pub const VkQwen4Engine = struct {
             step_timing.front_ns += nowNs() - st_t0;
             step_timing.submits += 1;
         }
+        eng.captureQsaDiagQ(0, if (force_accept != null and !force_accept.?) 1 else 2);
 
         const picks_all = eng.b_picks.asU32();
         const pick_stride_u32: usize = PICKS_STRIDE_B / 4;
@@ -11937,6 +12406,7 @@ pub const VkQwen4Engine = struct {
                 step_timing.gpu_ns += nowNs() - st_s0;
                 step_timing.submits += 1;
             }
+            if (L + 1 < eng.mc.layers) eng.captureQsaDiagQ(L + 1, if (force_accept != null and !force_accept.?) 1 else 2);
             if (gp) {
                 var tms: [8]f64 = undefined;
                 const nq: u32 = if (L + 1 < eng.mc.layers) 7 else 4;
@@ -12060,6 +12530,32 @@ pub const VkQwen4Engine = struct {
                     }
                 }
             },
+        }
+    }
+
+    fn dispatchQsaPrefillMb(eng: *VkQwen4Engine, ck: *const ChunkPrefill, ls: LayerSets, pos0: u32, n_tok: u32) void {
+        const vk = eng.vk;
+        // When KV8 recent-window BF16 ring is enabled (ring_w >= recent_w + 128), slice QSA prep+attn into
+        // <=128-token sub-chunks so parallel prep workgroups never race on a ring slot and every token sees
+        // its full recent BF16 window. Zero overhead when recent_w == 0.
+        const sub_max: u32 = if (eng.kv8 and eng.kv8_cfg.recent_w > 0) 128 else n_tok;
+        var off: u32 = 0;
+        while (off < n_tok) : (off += sub_max) {
+            const sub_n: u32 = @min(sub_max, n_tok - off);
+            const pc_qp_mb: PcQsaPrepMb = .{
+                .nq = eng.NQ,
+                .nkv = eng.NKV,
+                .hd = eng.HD,
+                .rd = eng.RD,
+                .pos0 = pos0 + off,
+                .n_tok = sub_n,
+                .qsa_pw = eng.QSA_PW,
+                .eps = eng.mc.eps,
+                .log2base = eng.log2_theta,
+                .tok_off = off,
+            };
+            c.tf_vk_l0_dispatch(vk, eng.p_qsa_prep_mb, ls.s_qsa_prep_mb, &pc_qp_mb, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, sub_n, 1);
+            eng.dispatchQsaAttnMb(ck, ls, pos0 + off, sub_n, off);
         }
     }
 
@@ -12733,19 +13229,7 @@ pub const VkQwen4Engine = struct {
                     eng.pos = @intCast(pos0 + (n_units - 1) * 2);
                     eng.cur_bank = bank0 ^ @as(u32, @intCast((n_units - 1) & 1));
                 } else if (!ls.is_linear and ck.qsa_mb_on) {
-                    const pc_qp_mb: PcQsaPrepMb = .{
-                        .nq = eng.NQ,
-                        .nkv = eng.NKV,
-                        .hd = eng.HD,
-                        .rd = eng.RD,
-                        .pos0 = pos0,
-                        .n_tok = n_tok,
-                        .qsa_pw = eng.QSA_PW,
-                        .eps = eng.mc.eps,
-                        .log2base = eng.log2_theta,
-                    };
-                    c.tf_vk_l0_dispatch(vk, eng.p_qsa_prep_mb, ls.s_qsa_prep_mb, &pc_qp_mb, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, n_tok, 1);
-                    eng.dispatchQsaAttnMb(ck, ls, pos0, n_tok, 0);
+                    eng.dispatchQsaPrefillMb(ck, ls, pos0, n_tok);
                 } else {
                     for (0..n_units) |u| {
                         eng.pos = @intCast(pos0 + u * 2);
@@ -13137,19 +13621,7 @@ pub const VkQwen4Engine = struct {
                         }
                     }
                 } else if (!ls.is_linear and ck.qsa_mb_on and !ck.batch_fb.qsa_m2 and !ck.batch_fb.qsa_1tok) {
-                    const pc_qp_mb: PcQsaPrepMb = .{
-                        .nq = eng.NQ,
-                        .nkv = eng.NKV,
-                        .hd = eng.HD,
-                        .rd = eng.RD,
-                        .pos0 = pos0,
-                        .n_tok = n_tok,
-                        .qsa_pw = eng.QSA_PW,
-                        .eps = eng.mc.eps,
-                        .log2base = eng.log2_theta,
-                    };
-                    c.tf_vk_l0_dispatch(vk, eng.p_qsa_prep_mb, ls.s_qsa_prep_mb, &pc_qp_mb, @sizeOf(PcQsaPrepMb), eng.NQ + eng.NKV, n_tok, 1);
-                    eng.dispatchQsaAttnMb(ck, ls, pos0, n_tok, 0);
+                    eng.dispatchQsaPrefillMb(ck, ls, pos0, n_tok);
                 } else {
                     for (0..n_units) |u| {
                         eng.pos = @intCast(pos0 + u * 2);

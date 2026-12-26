@@ -1,0 +1,255 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+
+// Pass 1 of exact Split-KV decode attention: chunk-parallel Q*K dot products over KV positions.
+// Produces 0-bit-diff scores identical to qsa_attn.comp and qsa_attn_mb.comp by preserving the exact
+// 64-lane XOR binary-tree reduction order ((^32)->(^16)->(^8)->(^4)->(^2)->(^1)) and NoContraction (precise).
+//   - On 64-lane Adreno 840: ZERO shared memory and ZERO barriers in the entire KV loop!
+//   - On 32-lane desktop GPUs (e.g. GTX 1050 Ti): emulates the exact 64-lane XOR tree via sh_half.
+// Covers decode M=1, M=2 pairs, specM (M=2..4), and MTP layer 40 (via tok_off).
+// Dispatch: (NQ, n_splits, 1) where n_splits = (pos0 + n_tok + chunk_pos - 1) / chunk_pos; local_size_x = 64.
+// Requires hd == 256, 1 <= n_tok <= 4.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };       // [(tok_off + n_tok) * NQ * HD]
+layout(set = 0, binding = 1) readonly buffer KcBuf { uint16_t KC[]; };     // [max_ctx * NKV * HD]
+layout(set = 0, binding = 2) writeonly buffer ScoreBuf { float SCORES[]; };// [n_tok * NQ * score_stride]
+
+layout(push_constant) uniform PC {
+    uint nq;           // 16
+    uint nkv;          // 2
+    uint hd;           // 256
+    uint pos0;         // KV position of token 0 (causal limit for token i is pos0 + i)
+    uint n_tok;        // 1..4
+    uint tok_off;      // starting token offset in Q (0 normally; 1 for MTP t1)
+    uint chunk_pos;    // positions per workgroup (e.g. 64)
+    uint score_stride; // stride in floats per (tok, head) in SCORES (>= pos0 + n_tok)
+    float scale;       // 1 / sqrt(256) = 0.0625
+} pc;
+
+shared vec4 sh_half[64];
+
+float reduce64_f(float v_in, uint t, uint sgsz) {
+    precise float v = v_in;
+    if (sgsz >= 64u) {
+        v += subgroupShuffleXor(v, 32u);
+    } else {
+        sh_half[t].x = v;
+        barrier();
+        v += sh_half[t ^ 32u].x;
+        barrier();
+    }
+    if (sgsz >= 32u) {
+        v += subgroupShuffleXor(v, 16u);
+    } else {
+        sh_half[t].x = v;
+        barrier();
+        v += sh_half[t ^ 16u].x;
+        barrier();
+    }
+    if (sgsz >= 16u) {
+        v += subgroupShuffleXor(v, 8u);
+    } else {
+        sh_half[t].x = v;
+        barrier();
+        v += sh_half[t ^ 8u].x;
+        barrier();
+    }
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+vec2 reduce64_v2(vec2 v_in, uint t, uint sgsz) {
+    precise vec2 v = v_in;
+    if (sgsz >= 64u) {
+        v += subgroupShuffleXor(v, 32u);
+    } else {
+        sh_half[t].xy = v;
+        barrier();
+        v += sh_half[t ^ 32u].xy;
+        barrier();
+    }
+    if (sgsz >= 32u) {
+        v += subgroupShuffleXor(v, 16u);
+    } else {
+        sh_half[t].xy = v;
+        barrier();
+        v += sh_half[t ^ 16u].xy;
+        barrier();
+    }
+    if (sgsz >= 16u) {
+        v += subgroupShuffleXor(v, 8u);
+    } else {
+        sh_half[t].xy = v;
+        barrier();
+        v += sh_half[t ^ 8u].xy;
+        barrier();
+    }
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+vec4 reduce64_v4(vec4 v_in, uint t, uint sgsz) {
+    precise vec4 v = v_in;
+    if (sgsz >= 64u) {
+        v += subgroupShuffleXor(v, 32u);
+    } else {
+        sh_half[t] = v;
+        barrier();
+        v += sh_half[t ^ 32u];
+        barrier();
+    }
+    if (sgsz >= 32u) {
+        v += subgroupShuffleXor(v, 16u);
+    } else {
+        sh_half[t] = v;
+        barrier();
+        v += sh_half[t ^ 16u];
+        barrier();
+    }
+    if (sgsz >= 16u) {
+        v += subgroupShuffleXor(v, 8u);
+    } else {
+        sh_half[t] = v;
+        barrier();
+        v += sh_half[t ^ 8u];
+        barrier();
+    }
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..63
+    uint head = gl_WorkGroupID.x;    // 0..NQ-1
+    uint split = gl_WorkGroupID.y;   // 0..n_splits-1
+    uint ntok_max = pc.pos0 + pc.n_tok;
+    uint pos_start = split * pc.chunk_pos;
+    if (pos_start >= ntok_max) return;
+    uint pos_end = min(pos_start + pc.chunk_pos, ntok_max);
+
+    uint kvh = head / (pc.nq / pc.nkv);
+    uint q_stride = pc.nq * pc.hd;
+    uint sgsz = gl_SubgroupSize;
+
+    uint d0 = t;
+    uint d1 = t + 64u;
+    uint d2 = t + 128u;
+    uint d3 = t + 192u;
+
+    uint cnt = pc.n_tok;
+    if (cnt == 1u) {
+        uint qb0 = pc.tok_off * q_stride + head * pc.hd;
+        float q0 = bf(Q[qb0 + d0]);
+        float q1 = bf(Q[qb0 + d1]);
+        float q2 = bf(Q[qb0 + d2]);
+        float q3 = bf(Q[qb0 + d3]);
+        uint sb0 = head * pc.score_stride;
+
+        for (uint pos = pos_start; pos < pos_end; ++pos) {
+            uint kv_base = (pos * pc.nkv + kvh) * pc.hd;
+            precise float pk0 = q0 * bf(KC[kv_base + d0]);
+            precise float pk2 = q2 * bf(KC[kv_base + d2]);
+            precise float pk1 = q1 * bf(KC[kv_base + d1]);
+            precise float pk3 = q3 * bf(KC[kv_base + d3]);
+            precise float s02 = pk0 + pk2;
+            precise float s13 = pk1 + pk3;
+            precise float v = s02 + s13;
+            precise float dot_v = reduce64_f(v, t, sgsz);
+            precise float sc = dot_v * pc.scale;
+            if (t == 0u) SCORES[sb0 + pos] = sc;
+        }
+        return;
+    }
+
+    if (cnt == 2u) {
+        uint qb0 = pc.tok_off * q_stride + head * pc.hd;
+        uint qb1 = (pc.tok_off + 1u) * q_stride + head * pc.hd;
+        vec2 q0 = vec2(bf(Q[qb0 + d0]), bf(Q[qb1 + d0]));
+        vec2 q1 = vec2(bf(Q[qb0 + d1]), bf(Q[qb1 + d1]));
+        vec2 q2 = vec2(bf(Q[qb0 + d2]), bf(Q[qb1 + d2]));
+        vec2 q3 = vec2(bf(Q[qb0 + d3]), bf(Q[qb1 + d3]));
+        uint sb0 = head * pc.score_stride;
+        uint sb1 = (pc.nq + head) * pc.score_stride;
+        uint p0_lim = pc.pos0;
+
+        for (uint pos = pos_start; pos < pos_end; ++pos) {
+            uint kv_base = (pos * pc.nkv + kvh) * pc.hd;
+            float k0 = bf(KC[kv_base + d0]);
+            float k1 = bf(KC[kv_base + d1]);
+            float k2 = bf(KC[kv_base + d2]);
+            float k3 = bf(KC[kv_base + d3]);
+            precise vec2 pk0 = q0 * k0;
+            precise vec2 pk2 = q2 * k2;
+            precise vec2 pk1 = q1 * k1;
+            precise vec2 pk3 = q3 * k3;
+            precise vec2 s02 = pk0 + pk2;
+            precise vec2 s13 = pk1 + pk3;
+            precise vec2 v = s02 + s13;
+            precise vec2 dots = reduce64_v2(v, t, sgsz);
+            precise float sc0 = dots.x * pc.scale;
+            precise float sc1 = dots.y * pc.scale;
+            if (t == 0u) {
+                if (pos <= p0_lim) SCORES[sb0 + pos] = sc0;
+                SCORES[sb1 + pos] = sc1;
+            }
+        }
+        return;
+    }
+
+    // M = 3 or M = 4 (specM)
+    uint g0 = pc.tok_off;
+    uint g1 = pc.tok_off + 1u;
+    uint g2 = pc.tok_off + 2u;
+    uint g3 = (cnt > 3u) ? (pc.tok_off + 3u) : g0;
+    uint qb0 = g0 * q_stride + head * pc.hd;
+    uint qb1 = g1 * q_stride + head * pc.hd;
+    uint qb2 = g2 * q_stride + head * pc.hd;
+    uint qb3 = g3 * q_stride + head * pc.hd;
+
+    vec4 q0 = vec4(bf(Q[qb0 + d0]), bf(Q[qb1 + d0]), bf(Q[qb2 + d0]), (cnt > 3u) ? bf(Q[qb3 + d0]) : 0.0);
+    vec4 q1 = vec4(bf(Q[qb0 + d1]), bf(Q[qb1 + d1]), bf(Q[qb2 + d1]), (cnt > 3u) ? bf(Q[qb3 + d1]) : 0.0);
+    vec4 q2 = vec4(bf(Q[qb0 + d2]), bf(Q[qb1 + d2]), bf(Q[qb2 + d2]), (cnt > 3u) ? bf(Q[qb3 + d2]) : 0.0);
+    vec4 q3 = vec4(bf(Q[qb0 + d3]), bf(Q[qb1 + d3]), bf(Q[qb2 + d3]), (cnt > 3u) ? bf(Q[qb3 + d3]) : 0.0);
+
+    uint sb0 = head * pc.score_stride;
+    uint sb1 = (pc.nq + head) * pc.score_stride;
+    uint sb2 = (2u * pc.nq + head) * pc.score_stride;
+    uint sb3 = (3u * pc.nq + head) * pc.score_stride;
+    uint p0_lim = pc.pos0;
+    uint p1_lim = pc.pos0 + 1u;
+    uint p2_lim = pc.pos0 + 2u;
+
+    for (uint pos = pos_start; pos < pos_end; ++pos) {
+        uint kv_base = (pos * pc.nkv + kvh) * pc.hd;
+        float k0 = bf(KC[kv_base + d0]);
+        float k1 = bf(KC[kv_base + d1]);
+        float k2 = bf(KC[kv_base + d2]);
+        float k3 = bf(KC[kv_base + d3]);
+        precise vec4 pk0 = q0 * k0;
+        precise vec4 pk2 = q2 * k2;
+        precise vec4 pk1 = q1 * k1;
+        precise vec4 pk3 = q3 * k3;
+        precise vec4 s02 = pk0 + pk2;
+        precise vec4 s13 = pk1 + pk3;
+        precise vec4 v = s02 + s13;
+        precise vec4 dots = reduce64_v4(v, t, sgsz);
+        precise float sc0 = dots.x * pc.scale;
+        precise float sc1 = dots.y * pc.scale;
+        precise float sc2 = dots.z * pc.scale;
+        precise float sc3 = dots.w * pc.scale;
+        if (t == 0u) {
+            if (pos <= p0_lim) SCORES[sb0 + pos] = sc0;
+            if (pos <= p1_lim) SCORES[sb1 + pos] = sc1;
+            if (pos <= p2_lim) SCORES[sb2 + pos] = sc2;
+            if (cnt > 3u) SCORES[sb3 + pos] = sc3;
+        }
+    }
+}

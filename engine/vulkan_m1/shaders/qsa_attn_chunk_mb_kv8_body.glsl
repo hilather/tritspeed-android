@@ -1,16 +1,16 @@
-// Shared body for chunk-wide GQA-shared QSA causal attention over 8-bit KV cache (TF_VK_KV8=1).
-// 4 GQA heads x 4 query tokens = 16x KV reuse, 100% bit-exact with qsa_attn_kv8 & qsa_attn_mb_kv8.
+// Shared body for chunk-wide GQA-shared QSA causal attention over 8-bit KV cache (TF_VK_KV8=1|v + KV8_CFG variants).
+// 4 GQA heads x 4 query tokens = 16x KV reuse, 100% bit-exact with qsa_attn_kv8 & qsa_attn_mb_kv8 across EVERY KV8_CFG.
 //
-// Double-buffered TILE=8 SLM: shK[2][8][68] + shV[2][8][68] = 8.7 KB (almost 2x smaller than BF16's 16 KB!),
-// loaded via coalesced 16-byte uvec4 global loads (only 17 uvec4s per KV head vs 32 in BF16 = -46.9% traffic!).
+// Double-buffered TILE=8 SLM: shK[2][8][128] + shV[2][8][128] = 16 KB (same as BF16 chunk attn), supporting
+// 17 uvec4 (g=32), 20 uvec4 (K g=8), and 32 uvec4 (BF16 K or BF16 sink/recent) via 1 coalesced uvec4 load/thread!
 // Dispatch: (NQ / 4, (n_tok + 3) / 4, 1) with 256 threads/group (1D local_size_x = 256).
 // Requires hd == 256 and (NQ / NKV) % 4 == 0.
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };      // [n_tok * NQ * HD]
 layout(set = 0, binding = 1) readonly buffer QkvBuf { uint16_t P[]; };    // [n_tok * qsa_pw]
-layout(set = 0, binding = 2) readonly buffer KcBuf { uvec4 KC4[]; };      // [max_ctx * NKV * 17]
-layout(set = 0, binding = 3) readonly buffer VcBuf { uvec4 VC4[]; };      // [max_ctx * NKV * 17]
+layout(set = 0, binding = 2) readonly buffer KcBuf { uvec4 KC4[]; };      // [K_FP_PREFIX + max_ctx * NKV * K_STRIDE_V4]
+layout(set = 0, binding = 3) readonly buffer VcBuf { uvec4 VC4[]; };      // [V_FP_PREFIX + max_ctx * NKV * 17]
 layout(set = 0, binding = 4) writeonly buffer OutBuf { uint16_t OUT[]; }; // [n_tok * NQ * HD]
 
 layout(push_constant) uniform PC {
@@ -24,8 +24,8 @@ layout(push_constant) uniform PC {
     uint tok_off; // starting token offset in Q, P, OUT
 } pc;
 
-shared uint shK[2][8][68]; // 4.35 KB (64 int8x4 words + 4 fp16x2 scale words per KV pos)
-shared uint shV[2][8][68]; // 4.35 KB
+shared uint shK[2][8][128]; // 8 KB (holds 68 u32 g=32, 80 u32 g=8, or 128 u32 BF16)
+shared uint shV[2][8][128]; // 8 KB
 #ifndef QSA_SG64
 shared vec4 sh_half[4][64]; // 4 KB (fallback only on subgroupSize < 64)
 #endif
@@ -68,24 +68,49 @@ vec4 reduce64_v4(vec4 v_in, uint t, uint wy, uint sgsz) {
     return v;
 }
 
-#define LOAD_KV8_TILE(BUF_IDX, BASE_POS)                                            \
-    if (col < 17u && (BASE_POS) + p_row < ntok_max) {                               \
-        uint kv17 = (((BASE_POS) + p_row) * pc.nkv + kvh) * KV8_STRIDE_V4 + col;    \
-        uvec4 kv = KC4[kv17];                                                       \
-        shK[BUF_IDX][p_row][col4 + 0u] = kv.x;                                      \
-        shK[BUF_IDX][p_row][col4 + 1u] = kv.y;                                      \
-        shK[BUF_IDX][p_row][col4 + 2u] = kv.z;                                      \
-        shK[BUF_IDX][p_row][col4 + 3u] = kv.w;                                      \
-        uvec4 vv_raw = VC4[kv17];                                                   \
-        shV[BUF_IDX][p_row][col4 + 0u] = vv_raw.x;                                  \
-        shV[BUF_IDX][p_row][col4 + 1u] = vv_raw.y;                                  \
-        shV[BUF_IDX][p_row][col4 + 2u] = vv_raw.z;                                  \
-        shV[BUF_IDX][p_row][col4 + 3u] = vv_raw.w;                                  \
+#define LOAD_KV8_TILE(BUF_IDX, BASE_POS)                                                        \
+    {                                                                                           \
+        uint lp = (BASE_POS) + p_row;                                                           \
+        if (lp < ntok_max) {                                                                    \
+            bool lp_fp = KV8_HAS_FP && kv8_pos_is_fp(lp, fp_rec_start);                         \
+            if (KV8_K_BF16) {                                                                   \
+                uvec4 kv = KC4[(lp * pc.nkv + kvh) * KV8_FP_STRIDE_V4 + col];                   \
+                shK[BUF_IDX][p_row][col4 + 0u] = kv.x;                                          \
+                shK[BUF_IDX][p_row][col4 + 1u] = kv.y;                                          \
+                shK[BUF_IDX][p_row][col4 + 2u] = kv.z;                                          \
+                shK[BUF_IDX][p_row][col4 + 3u] = kv.w;                                          \
+            } else if (lp_fp) {                                                                 \
+                uvec4 kv = KC4[(kv8_fp_slot(lp) * pc.nkv + kvh) * KV8_FP_STRIDE_V4 + col];      \
+                shK[BUF_IDX][p_row][col4 + 0u] = kv.x;                                          \
+                shK[BUF_IDX][p_row][col4 + 1u] = kv.y;                                          \
+                shK[BUF_IDX][p_row][col4 + 2u] = kv.z;                                          \
+                shK[BUF_IDX][p_row][col4 + 3u] = kv.w;                                          \
+            } else if (col < KV8_K_STRIDE_V4) {                                                 \
+                uvec4 kv = KC4[k_base0_v4 + (lp * pc.nkv + kvh) * KV8_K_STRIDE_V4 + col];       \
+                shK[BUF_IDX][p_row][col4 + 0u] = kv.x;                                          \
+                shK[BUF_IDX][p_row][col4 + 1u] = kv.y;                                          \
+                shK[BUF_IDX][p_row][col4 + 2u] = kv.z;                                          \
+                shK[BUF_IDX][p_row][col4 + 3u] = kv.w;                                          \
+            }                                                                                   \
+            if (lp_fp) {                                                                        \
+                uvec4 vv_raw = VC4[(kv8_fp_slot(lp) * pc.nkv + kvh) * KV8_FP_STRIDE_V4 + col];  \
+                shV[BUF_IDX][p_row][col4 + 0u] = vv_raw.x;                                      \
+                shV[BUF_IDX][p_row][col4 + 1u] = vv_raw.y;                                      \
+                shV[BUF_IDX][p_row][col4 + 2u] = vv_raw.z;                                      \
+                shV[BUF_IDX][p_row][col4 + 3u] = vv_raw.w;                                      \
+            } else if (col < KV8_V_STRIDE_V4) {                                                 \
+                uvec4 vv_raw = VC4[v_base0_v4 + (lp * pc.nkv + kvh) * KV8_V_STRIDE_V4 + col];   \
+                shV[BUF_IDX][p_row][col4 + 0u] = vv_raw.x;                                      \
+                shV[BUF_IDX][p_row][col4 + 1u] = vv_raw.y;                                      \
+                shV[BUF_IDX][p_row][col4 + 2u] = vv_raw.z;                                      \
+                shV[BUF_IDX][p_row][col4 + 3u] = vv_raw.w;                                      \
+            }                                                                                   \
+        }                                                                                       \
     }
 
-#define QSA_KV8_ONLINE_STEP(DOT_VAL, M_VAR, L_VAR, ACC_VAR)                         \
+#define QSA_KV8_ONLINE_STEP(DOT_VAL, SC_MULT, M_VAR, L_VAR, ACC_VAR)                \
     {                                                                               \
-        precise float sc = (DOT_VAL) * eff_scale;                                   \
+        precise float sc = (DOT_VAL) * (SC_MULT);                                   \
         precise float al, pr;                                                       \
         if (sc > (M_VAR)) {                                                         \
             al = exp((M_VAR) - sc);                                                 \
@@ -115,14 +140,18 @@ void main() {
     uint sgsz = gl_SubgroupSize;
 
     uint d0 = t << 2u;
-    uint b = t >> 3u;
-    uint sw_off = 64u + (b >> 1u);
-    uint sc_shift = (b & 1u) << 4u;
+    uint b_v = t >> 3u;
+    uint v_sw_off = 64u + (b_v >> 1u);
+    uint v_sc_shift = (b_v & 1u) << 4u;
+
+    uint b_k = KV8_K_G8 ? (t >> 1u) : (t >> 3u);
+    uint k_sw_off = 64u + (b_k >> 1u);
+    uint k_sc_shift = (b_k & 1u) << 4u;
     precise float eff_scale = pc.scale * KV8_INV_127;
 
-    uint p_row = tid >> 5u;             // 0..7 (8 KV positions loaded in parallel)
-    uint col = tid & 31u;               // 0..31 (0..16 active = 17 uvec4s = 272 B)
-    uint col4 = col << 2u;              // 0..64
+    uint p_row = tid >> 5u;             // 0..7
+    uint col = tid & 31u;               // 0..31 (up to 32 uvec4s = 512 B)
+    uint col4 = col << 2u;              // 0..124
 
     uint t1 = (cnt > 1u) ? (t0 + 1u) : t0;
     uint t2 = (cnt > 2u) ? (t0 + 2u) : t0;
@@ -157,6 +186,10 @@ void main() {
     uint p2_lim = pc.pos0 + t2;
     uint p3_lim = pc.pos0 + t3;
     uint ntok_max = pc.pos0 + t0 + cnt;
+    uint fp_rec_start = kv8_fp_rec_start(ntok_max);
+    uint fp_prefix_v4 = KV8_FP_SLOTS * pc.nkv * KV8_FP_STRIDE_V4;
+    uint k_base0_v4 = KV8_K_BF16 ? 0u : fp_prefix_v4;
+    uint v_base0_v4 = fp_prefix_v4;
 
     // Prologue: load tile 0 into double-buffer slot 0.
     LOAD_KV8_TILE(0u, 0u)
@@ -167,17 +200,31 @@ void main() {
         uint nxt = 1u - cur;
         uint next_base = base + 8u;
 
-        // Prefetch next tile into alternate SLM buffer before computing current tile.
         if (next_base < ntok_max) {
             LOAD_KV8_TILE(nxt, next_base)
         }
 
-        if (cnt == 4u && base + 7u <= p0_lim) {
-            for (uint p = 0u; p < 8u; ++p) {
-                uint kw = shK[cur][p][t];
-                float sk = unpackHalf2x16(shK[cur][p][sw_off] >> sc_shift).x;
-                vec4 kf = kv8_unpack_i8x4(kw);
+        uint tile = min(8u, ntok_max - base);
+        bool full_causal = (cnt == 4u && base + 7u <= p0_lim);
+        for (uint p = 0u; p < tile; ++p) {
+            uint pos = base + p;
+            bool use_fp = KV8_HAS_FP && kv8_pos_is_fp(pos, fp_rec_start);
 
+            precise vec4 v;
+            if (KV8_K_BF16 || use_fp) {
+                vec2 k01 = kv8_unpack_bf16x2(shK[cur][p][t << 1u]);
+                vec2 k23 = kv8_unpack_bf16x2(shK[cur][p][(t << 1u) + 1u]);
+                precise vec4 pk0 = q0 * k01.x;
+                precise vec4 pk1 = q1 * k01.y;
+                precise vec4 pk2 = q2 * k23.x;
+                precise vec4 pk3 = q3 * k23.y;
+                precise vec4 s01 = pk0 + pk1;
+                precise vec4 s23 = pk2 + pk3;
+                v = s01 + s23;
+            } else {
+                uint kw = shK[cur][p][t];
+                float sk = unpackHalf2x16(shK[cur][p][k_sw_off] >> k_sc_shift).x;
+                vec4 kf = kv8_unpack_i8x4(kw);
                 precise vec4 pk0 = q0 * kf.x;
                 precise vec4 pk1 = q1 * kf.y;
                 precise vec4 pk2 = q2 * kf.z;
@@ -185,42 +232,33 @@ void main() {
                 precise vec4 s01 = pk0 + pk1;
                 precise vec4 s23 = pk2 + pk3;
                 precise vec4 d4  = s01 + s23;
-                precise vec4 v   = d4 * sk;
-                precise vec4 dots = reduce64_v4(v, t, wy, sgsz);
-
-                uint vw = shV[cur][p][t];
-                float sv = unpackHalf2x16(shV[cur][p][sw_off] >> sc_shift).x;
-                vec4 vf = kv8_unpack_i8x4(vw);
-                QSA_KV8_ONLINE_STEP(dots.x, m0, l0, acc0)
-                QSA_KV8_ONLINE_STEP(dots.y, m1, l1, acc1)
-                QSA_KV8_ONLINE_STEP(dots.z, m2, l2, acc2)
-                QSA_KV8_ONLINE_STEP(dots.w, m3, l3, acc3)
+                v = d4 * sk;
             }
-        } else {
-            uint tile = min(8u, ntok_max - base);
-            for (uint p = 0u; p < tile; ++p) {
-                uint pos = base + p;
-                uint kw = shK[cur][p][t];
-                float sk = unpackHalf2x16(shK[cur][p][sw_off] >> sc_shift).x;
-                vec4 kf = kv8_unpack_i8x4(kw);
+            precise vec4 dots = reduce64_v4(v, t, wy, sgsz);
 
-                precise vec4 pk0 = q0 * kf.x;
-                precise vec4 pk1 = q1 * kf.y;
-                precise vec4 pk2 = q2 * kf.z;
-                precise vec4 pk3 = q3 * kf.w;
-                precise vec4 s01 = pk0 + pk1;
-                precise vec4 s23 = pk2 + pk3;
-                precise vec4 d4  = s01 + s23;
-                precise vec4 v   = d4 * sk;
-                precise vec4 dots = reduce64_v4(v, t, wy, sgsz);
-
+            float sv;
+            vec4 vf;
+            if (use_fp) {
+                sv = 127.0;
+                vec2 v01 = kv8_unpack_bf16x2(shV[cur][p][t << 1u]);
+                vec2 v23 = kv8_unpack_bf16x2(shV[cur][p][(t << 1u) + 1u]);
+                vf = vec4(v01.x, v01.y, v23.x, v23.y);
+            } else {
                 uint vw = shV[cur][p][t];
-                float sv = unpackHalf2x16(shV[cur][p][sw_off] >> sc_shift).x;
-                vec4 vf = kv8_unpack_i8x4(vw);
-                if (pos <= p0_lim) { QSA_KV8_ONLINE_STEP(dots.x, m0, l0, acc0) }
-                if (cnt > 1u && pos <= p1_lim) { QSA_KV8_ONLINE_STEP(dots.y, m1, l1, acc1) }
-                if (cnt > 2u && pos <= p2_lim) { QSA_KV8_ONLINE_STEP(dots.z, m2, l2, acc2) }
-                if (cnt > 3u && pos <= p3_lim) { QSA_KV8_ONLINE_STEP(dots.w, m3, l3, acc3) }
+                sv = unpackHalf2x16(shV[cur][p][v_sw_off] >> v_sc_shift).x;
+                vf = kv8_unpack_i8x4(vw);
+            }
+            float sm = (KV8_K_BF16 || use_fp) ? pc.scale : eff_scale;
+            if (full_causal) {
+                QSA_KV8_ONLINE_STEP(dots.x, sm, m0, l0, acc0)
+                QSA_KV8_ONLINE_STEP(dots.y, sm, m1, l1, acc1)
+                QSA_KV8_ONLINE_STEP(dots.z, sm, m2, l2, acc2)
+                QSA_KV8_ONLINE_STEP(dots.w, sm, m3, l3, acc3)
+            } else {
+                if (pos <= p0_lim) { QSA_KV8_ONLINE_STEP(dots.x, sm, m0, l0, acc0) }
+                if (cnt > 1u && pos <= p1_lim) { QSA_KV8_ONLINE_STEP(dots.y, sm, m1, l1, acc1) }
+                if (cnt > 2u && pos <= p2_lim) { QSA_KV8_ONLINE_STEP(dots.z, sm, m2, l2, acc2) }
+                if (cnt > 3u && pos <= p3_lim) { QSA_KV8_ONLINE_STEP(dots.w, sm, m3, l3, acc3) }
             }
         }
 

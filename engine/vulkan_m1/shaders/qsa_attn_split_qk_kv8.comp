@@ -3,20 +3,16 @@
 #include "common.glsl"
 #include "qsa_kv8_common.glsl"
 
-// Pass 1 of exact Split-KV decode attention over 8-bit KV cache (INT8 g=32 + FP16 amax scales, TF_VK_KV8=1):
+// Pass 1 of exact Split-KV decode attention over 8-bit KV cache (TF_VK_KV8=1|v + KV8_CFG variants):
 // chunk-parallel Q*K dot products over KV positions.
-// Produces 0-bit-diff scores IDENTICAL to qsa_attn_kv8.comp and qsa_attn_mb_kv8.comp by preserving the exact
-// 64-lane XOR binary-tree reduction order ((^32)->(^16)->(^8)->(^4)->(^2)->(^1)) and NoContraction (precise).
-//   - On 64-lane Adreno 840 (requiredSubgroupSize=64): ZERO shared memory and ZERO barriers in the KV loop!
-//   - On 32-lane desktop GPUs (e.g. GTX 1050 Ti): emulates the exact 64-lane XOR tree via sh_half.
-//   - Branchless scale decode `unpackHalf2x16(KC[kv_sw] >> sc_shift).x` eliminates divergent lane branching.
-// Covers decode M=1, M=2 pairs (including chained indirect M=2), specM (M=2..4), and MTP layer 40 (via tok_off).
+// Produces 0-bit-diff scores IDENTICAL to qsa_attn_kv8.comp and qsa_attn_mb_kv8.comp across EVERY KV8_CFG variant
+// (standard g=32, KV8=v BF16 K, K_ROT, K_G8, and SINK_N / RECENT_W BF16 hybrid).
 // Dispatch: (NQ, n_splits, 1) where n_splits = (pos0 + n_tok + chunk_pos - 1) / chunk_pos; local_size_x = 64.
 // Requires hd == 256, 1 <= n_tok <= 4.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };       // [(tok_off + n_tok) * NQ * HD]
-layout(set = 0, binding = 1) readonly buffer KcBuf { uint KC[]; };         // [max_ctx * NKV * 68]
+layout(set = 0, binding = 1) readonly buffer KcBuf { uint KC[]; };         // [K_FP_PREFIX + max_ctx * NKV * K_STRIDE_U32]
 layout(set = 0, binding = 2) writeonly buffer ScoreBuf { float SCORES[]; };// [n_tok * NQ * score_stride]
 
 layout(push_constant) uniform PC {
@@ -142,16 +138,19 @@ void main() {
     uint q_stride = pc.nq * pc.hd;
     uint sgsz = gl_SubgroupSize;
 
-    uint d0 = t << 2u;             // 4*t + {0, 1, 2, 3}
-    uint b = t >> 3u;              // 0..7 (32-dim block index)
-    uint sw_off = 64u + (b >> 1u); // scale word 64..67
-    uint sc_shift = (b & 1u) << 4u;// 0 (low fp16) or 16 (high fp16), branchless
+    uint d0 = t << 2u;
+    uint b_k = KV8_K_G8 ? (t >> 1u) : (t >> 3u);
+    uint sw_off = 64u + (b_k >> 1u);
+    uint sc_shift = (b_k & 1u) << 4u;
     precise float eff_scale = pc.scale * KV8_INV_127;
 
-    uint kv_step = pc.nkv * KV8_STRIDE_U32;
-    uint kv_base = (pos_start * pc.nkv + kvh) * KV8_STRIDE_U32;
-    uint kv_t = kv_base + t;
+    uint fp_rec_start = kv8_fp_rec_start(ntok_max);
+    uint k_base0 = KV8_K_BF16 ? 0u : (KV8_FP_SLOTS * pc.nkv * KV8_FP_STRIDE_U32);
+    uint kv_step = pc.nkv * KV8_K_STRIDE_U32;
+    uint kv_base = k_base0 + (pos_start * pc.nkv + kvh) * KV8_K_STRIDE_U32;
+    uint kv_t = kv_base + (KV8_K_BF16 ? (t << 1u) : t);
     uint kv_sw = kv_base + sw_off;
+    bool chunk_all_kv8 = !KV8_K_BF16 && (!KV8_HAS_FP || (pos_start >= KV8_SINK_N && pos_end <= fp_rec_start));
 
     uint cnt = pc.n_tok;
     if (cnt == 1u) {
@@ -162,24 +161,71 @@ void main() {
         float q3 = bf(Q[qb0 + 3u]);
         uint sb0 = head * pc.score_stride;
 
-        for (uint pos = pos_start; pos < pos_end; ++pos) {
-            uint kw = KC[kv_t];
-            uint sw = KC[kv_sw];
-            float sk = unpackHalf2x16(sw >> sc_shift).x;
-            vec4 kf = kv8_unpack_i8x4(kw);
-            precise float pk0 = q0 * kf.x;
-            precise float pk1 = q1 * kf.y;
-            precise float pk2 = q2 * kf.z;
-            precise float pk3 = q3 * kf.w;
-            precise float s01 = pk0 + pk1;
-            precise float s23 = pk2 + pk3;
-            precise float d4  = s01 + s23;
-            precise float v   = d4 * sk;
-            precise float dot_v = reduce64_f(v, t, sgsz);
-            precise float sc = dot_v * eff_scale;
-            if (t == 0u) SCORES[sb0 + pos] = sc;
-            kv_t += kv_step;
-            kv_sw += kv_step;
+        if (chunk_all_kv8) {
+            for (uint pos = pos_start; pos < pos_end; ++pos) {
+                uint kw = KC[kv_t];
+                uint sw = KC[kv_sw];
+                float sk = unpackHalf2x16(sw >> sc_shift).x;
+                vec4 kf = kv8_unpack_i8x4(kw);
+                precise float pk0 = q0 * kf.x;
+                precise float pk1 = q1 * kf.y;
+                precise float pk2 = q2 * kf.z;
+                precise float pk3 = q3 * kf.w;
+                precise float s01 = pk0 + pk1;
+                precise float s23 = pk2 + pk3;
+                precise float d4  = s01 + s23;
+                precise float v   = d4 * sk;
+                precise float dot_v = reduce64_f(v, t, sgsz);
+                precise float sc = dot_v * eff_scale;
+                if (t == 0u) SCORES[sb0 + pos] = sc;
+                kv_t += kv_step;
+                kv_sw += kv_step;
+            }
+        } else {
+            for (uint pos = pos_start; pos < pos_end; ++pos) {
+                bool use_fp = KV8_HAS_FP && kv8_pos_is_fp(pos, fp_rec_start);
+                precise float v;
+                if (KV8_K_BF16) {
+                    vec2 k01 = kv8_unpack_bf16x2(KC[kv_t]);
+                    vec2 k23 = kv8_unpack_bf16x2(KC[kv_t + 1u]);
+                    precise float pk0 = q0 * k01.x;
+                    precise float pk1 = q1 * k01.y;
+                    precise float pk2 = q2 * k23.x;
+                    precise float pk3 = q3 * k23.y;
+                    precise float s01 = pk0 + pk1;
+                    precise float s23 = pk2 + pk3;
+                    v = s01 + s23;
+                } else if (use_fp) {
+                    uint fb = (kv8_fp_slot(pos) * pc.nkv + kvh) * KV8_FP_STRIDE_U32 + (t << 1u);
+                    vec2 k01 = kv8_unpack_bf16x2(KC[fb]);
+                    vec2 k23 = kv8_unpack_bf16x2(KC[fb + 1u]);
+                    precise float pk0 = q0 * k01.x;
+                    precise float pk1 = q1 * k01.y;
+                    precise float pk2 = q2 * k23.x;
+                    precise float pk3 = q3 * k23.y;
+                    precise float s01 = pk0 + pk1;
+                    precise float s23 = pk2 + pk3;
+                    v = s01 + s23;
+                } else {
+                    uint kw = KC[kv_t];
+                    uint sw = KC[kv_sw];
+                    float sk = unpackHalf2x16(sw >> sc_shift).x;
+                    vec4 kf = kv8_unpack_i8x4(kw);
+                    precise float pk0 = q0 * kf.x;
+                    precise float pk1 = q1 * kf.y;
+                    precise float pk2 = q2 * kf.z;
+                    precise float pk3 = q3 * kf.w;
+                    precise float s01 = pk0 + pk1;
+                    precise float s23 = pk2 + pk3;
+                    precise float d4  = s01 + s23;
+                    v = d4 * sk;
+                }
+                precise float dot_v = reduce64_f(v, t, sgsz);
+                precise float sc = (KV8_K_BF16 || use_fp) ? (dot_v * pc.scale) : (dot_v * eff_scale);
+                if (t == 0u) SCORES[sb0 + pos] = sc;
+                kv_t += kv_step;
+                kv_sw += kv_step;
+            }
         }
         return;
     }
@@ -195,28 +241,79 @@ void main() {
         uint sb1 = (pc.nq + head) * pc.score_stride;
         uint p0_lim = pc.pos0;
 
-        for (uint pos = pos_start; pos < pos_end; ++pos) {
-            uint kw = KC[kv_t];
-            uint sw = KC[kv_sw];
-            float sk = unpackHalf2x16(sw >> sc_shift).x;
-            vec4 kf = kv8_unpack_i8x4(kw);
-            precise vec2 pk0 = q0 * kf.x;
-            precise vec2 pk1 = q1 * kf.y;
-            precise vec2 pk2 = q2 * kf.z;
-            precise vec2 pk3 = q3 * kf.w;
-            precise vec2 s01 = pk0 + pk1;
-            precise vec2 s23 = pk2 + pk3;
-            precise vec2 d4  = s01 + s23;
-            precise vec2 v   = d4 * sk;
-            precise vec2 dots = reduce64_v2(v, t, sgsz);
-            precise float sc0 = dots.x * eff_scale;
-            precise float sc1 = dots.y * eff_scale;
-            if (t == 0u) {
-                if (pos <= p0_lim) SCORES[sb0 + pos] = sc0;
-                SCORES[sb1 + pos] = sc1;
+        if (chunk_all_kv8) {
+            for (uint pos = pos_start; pos < pos_end; ++pos) {
+                uint kw = KC[kv_t];
+                uint sw = KC[kv_sw];
+                float sk = unpackHalf2x16(sw >> sc_shift).x;
+                vec4 kf = kv8_unpack_i8x4(kw);
+                precise vec2 pk0 = q0 * kf.x;
+                precise vec2 pk1 = q1 * kf.y;
+                precise vec2 pk2 = q2 * kf.z;
+                precise vec2 pk3 = q3 * kf.w;
+                precise vec2 s01 = pk0 + pk1;
+                precise vec2 s23 = pk2 + pk3;
+                precise vec2 d4  = s01 + s23;
+                precise vec2 v   = d4 * sk;
+                precise vec2 dots = reduce64_v2(v, t, sgsz);
+                precise float sc0 = dots.x * eff_scale;
+                precise float sc1 = dots.y * eff_scale;
+                if (t == 0u) {
+                    if (pos <= p0_lim) SCORES[sb0 + pos] = sc0;
+                    SCORES[sb1 + pos] = sc1;
+                }
+                kv_t += kv_step;
+                kv_sw += kv_step;
             }
-            kv_t += kv_step;
-            kv_sw += kv_step;
+        } else {
+            for (uint pos = pos_start; pos < pos_end; ++pos) {
+                bool use_fp = KV8_HAS_FP && kv8_pos_is_fp(pos, fp_rec_start);
+                precise vec2 v;
+                if (KV8_K_BF16) {
+                    vec2 k01 = kv8_unpack_bf16x2(KC[kv_t]);
+                    vec2 k23 = kv8_unpack_bf16x2(KC[kv_t + 1u]);
+                    precise vec2 pk0 = q0 * k01.x;
+                    precise vec2 pk1 = q1 * k01.y;
+                    precise vec2 pk2 = q2 * k23.x;
+                    precise vec2 pk3 = q3 * k23.y;
+                    precise vec2 s01 = pk0 + pk1;
+                    precise vec2 s23 = pk2 + pk3;
+                    v = s01 + s23;
+                } else if (use_fp) {
+                    uint fb = (kv8_fp_slot(pos) * pc.nkv + kvh) * KV8_FP_STRIDE_U32 + (t << 1u);
+                    vec2 k01 = kv8_unpack_bf16x2(KC[fb]);
+                    vec2 k23 = kv8_unpack_bf16x2(KC[fb + 1u]);
+                    precise vec2 pk0 = q0 * k01.x;
+                    precise vec2 pk1 = q1 * k01.y;
+                    precise vec2 pk2 = q2 * k23.x;
+                    precise vec2 pk3 = q3 * k23.y;
+                    precise vec2 s01 = pk0 + pk1;
+                    precise vec2 s23 = pk2 + pk3;
+                    v = s01 + s23;
+                } else {
+                    uint kw = KC[kv_t];
+                    uint sw = KC[kv_sw];
+                    float sk = unpackHalf2x16(sw >> sc_shift).x;
+                    vec4 kf = kv8_unpack_i8x4(kw);
+                    precise vec2 pk0 = q0 * kf.x;
+                    precise vec2 pk1 = q1 * kf.y;
+                    precise vec2 pk2 = q2 * kf.z;
+                    precise vec2 pk3 = q3 * kf.w;
+                    precise vec2 s01 = pk0 + pk1;
+                    precise vec2 s23 = pk2 + pk3;
+                    precise vec2 d4  = s01 + s23;
+                    v = d4 * sk;
+                }
+                precise vec2 dots = reduce64_v2(v, t, sgsz);
+                precise float sc0 = (KV8_K_BF16 || use_fp) ? (dots.x * pc.scale) : (dots.x * eff_scale);
+                precise float sc1 = (KV8_K_BF16 || use_fp) ? (dots.y * pc.scale) : (dots.y * eff_scale);
+                if (t == 0u) {
+                    if (pos <= p0_lim) SCORES[sb0 + pos] = sc0;
+                    SCORES[sb1 + pos] = sc1;
+                }
+                kv_t += kv_step;
+                kv_sw += kv_step;
+            }
         }
         return;
     }
@@ -245,23 +342,49 @@ void main() {
     uint p2_lim = pc.pos0 + 2u;
 
     for (uint pos = pos_start; pos < pos_end; ++pos) {
-        uint kw = KC[kv_t];
-        uint sw = KC[kv_sw];
-        float sk = unpackHalf2x16(sw >> sc_shift).x;
-        vec4 kf = kv8_unpack_i8x4(kw);
-        precise vec4 pk0 = q0 * kf.x;
-        precise vec4 pk1 = q1 * kf.y;
-        precise vec4 pk2 = q2 * kf.z;
-        precise vec4 pk3 = q3 * kf.w;
-        precise vec4 s01 = pk0 + pk1;
-        precise vec4 s23 = pk2 + pk3;
-        precise vec4 d4  = s01 + s23;
-        precise vec4 v   = d4 * sk;
+        bool use_fp = KV8_HAS_FP && kv8_pos_is_fp(pos, fp_rec_start);
+        precise vec4 v;
+        if (KV8_K_BF16) {
+            vec2 k01 = kv8_unpack_bf16x2(KC[kv_t]);
+            vec2 k23 = kv8_unpack_bf16x2(KC[kv_t + 1u]);
+            precise vec4 pk0 = q0 * k01.x;
+            precise vec4 pk1 = q1 * k01.y;
+            precise vec4 pk2 = q2 * k23.x;
+            precise vec4 pk3 = q3 * k23.y;
+            precise vec4 s01 = pk0 + pk1;
+            precise vec4 s23 = pk2 + pk3;
+            v = s01 + s23;
+        } else if (use_fp) {
+            uint fb = (kv8_fp_slot(pos) * pc.nkv + kvh) * KV8_FP_STRIDE_U32 + (t << 1u);
+            vec2 k01 = kv8_unpack_bf16x2(KC[fb]);
+            vec2 k23 = kv8_unpack_bf16x2(KC[fb + 1u]);
+            precise vec4 pk0 = q0 * k01.x;
+            precise vec4 pk1 = q1 * k01.y;
+            precise vec4 pk2 = q2 * k23.x;
+            precise vec4 pk3 = q3 * k23.y;
+            precise vec4 s01 = pk0 + pk1;
+            precise vec4 s23 = pk2 + pk3;
+            v = s01 + s23;
+        } else {
+            uint kw = KC[kv_t];
+            uint sw = KC[kv_sw];
+            float sk = unpackHalf2x16(sw >> sc_shift).x;
+            vec4 kf = kv8_unpack_i8x4(kw);
+            precise vec4 pk0 = q0 * kf.x;
+            precise vec4 pk1 = q1 * kf.y;
+            precise vec4 pk2 = q2 * kf.z;
+            precise vec4 pk3 = q3 * kf.w;
+            precise vec4 s01 = pk0 + pk1;
+            precise vec4 s23 = pk2 + pk3;
+            precise vec4 d4  = s01 + s23;
+            v = d4 * sk;
+        }
         precise vec4 dots = reduce64_v4(v, t, sgsz);
-        precise float sc0 = dots.x * eff_scale;
-        precise float sc1 = dots.y * eff_scale;
-        precise float sc2 = dots.z * eff_scale;
-        precise float sc3 = dots.w * eff_scale;
+        float mult = (KV8_K_BF16 || use_fp) ? pc.scale : eff_scale;
+        precise float sc0 = dots.x * mult;
+        precise float sc1 = dots.y * mult;
+        precise float sc2 = dots.z * mult;
+        precise float sc3 = dots.w * mult;
         if (t == 0u) {
             if (pos <= p0_lim) SCORES[sb0 + pos] = sc0;
             if (pos <= p1_lim) SCORES[sb1 + pos] = sc1;

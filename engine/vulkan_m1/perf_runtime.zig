@@ -1052,6 +1052,10 @@ pub const LoadSigInput = struct {
     lora_path: ?[]const u8 = null,
     lora_bf16: ?[]const u8 = null,
     kv8: ?[]const u8 = null,
+    kv8_k_rot: ?[]const u8 = null,
+    kv8_k_g8: ?[]const u8 = null,
+    kv8_sink_n: ?[]const u8 = null,
+    kv8_recent_w: ?[]const u8 = null,
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -1116,8 +1120,21 @@ pub fn computeLoadSig(in: LoadSigInput) u64 {
     }
 
     if (nonEmpty(in.kv8)) |kv| {
-        if (std.mem.eql(u8, kv, "1") or std.mem.eql(u8, kv, "true")) {
-            h.update(&[_]u8{ 0xfc, 1, 0xff });
+        const is_kv = std.mem.eql(u8, kv, "1") or std.mem.eql(u8, kv, "true") or std.mem.eql(u8, kv, "kv");
+        const is_v = std.mem.eql(u8, kv, "v") or std.mem.eql(u8, kv, "vonly") or std.mem.eql(u8, kv, "v_only");
+        if (is_kv or is_v) {
+            const k_rot = !is_v and truthyEnv(in.kv8_k_rot);
+            const k_g8 = !is_v and truthyEnv(in.kv8_k_g8);
+            const sink_n: u32 = if (nonEmpty(in.kv8_sink_n)) |s| @min(std.fmt.parseInt(u32, s, 10) catch 0, 255) else 0;
+            const rec_w_raw: u32 = if (nonEmpty(in.kv8_recent_w)) |s| (std.fmt.parseInt(u32, s, 10) catch 0) else 0;
+            const rec_w: u32 = if (rec_w_raw > 0) (((@max(@as(u32, 16), @min(rec_w_raw, 256)) + 3) / 4) * 4) else 0;
+            if (is_kv and !k_rot and !k_g8 and sink_n == 0 and rec_w == 0) {
+                // Keep exact Round 1-3 loadSig hash for default TF_VK_KV8=1
+                h.update(&[_]u8{ 0xfc, 1, 0xff });
+            } else {
+                const flags: u8 = (if (is_v) @as(u8, 1) else 0) | (if (k_rot) @as(u8, 2) else 0) | (if (k_g8) @as(u8, 4) else 0);
+                h.update(&[_]u8{ 0xfc, 2, flags, @intCast(sink_n), @intCast(rec_w >> 2), 0xff });
+            }
         }
     }
 
@@ -1190,13 +1207,17 @@ test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
     try std.testing.expectEqual(l_a, l_a0);
     try std.testing.expect(l_a != base and l_b != base and l_a != l_b and l_a1 != l_a);
 
-    // kv8=null/""/"0" matches base; kv8="1" and kv8="true" match each other and differ from base
-    try std.testing.expectEqual(base, computeLoadSig(.{ .kv8 = "" }));
-    try std.testing.expectEqual(base, computeLoadSig(.{ .kv8 = "0" }));
+    // kv8=null/""/"0" matches base; kv8="1" and kv8="true" match each other and differ from base and kv8="v"/variants
+    try std.testing.expectEqual(base, computeLoadSig(.{ .kv8 = "", .kv8_k_rot = "1", .kv8_sink_n = "16" }));
+    try std.testing.expectEqual(base, computeLoadSig(.{ .kv8 = "0", .kv8_k_g8 = "1" }));
     const k1 = computeLoadSig(.{ .kv8 = "1" });
     const kt = computeLoadSig(.{ .kv8 = "true" });
+    const kv = computeLoadSig(.{ .kv8 = "v" });
+    const kr = computeLoadSig(.{ .kv8 = "1", .kv8_k_rot = "1" });
+    const kg = computeLoadSig(.{ .kv8 = "1", .kv8_k_g8 = "1" });
+    const ks = computeLoadSig(.{ .kv8 = "1", .kv8_sink_n = "16", .kv8_recent_w = "128" });
     try std.testing.expectEqual(k1, kt);
-    try std.testing.expect(k1 != base);
+    try std.testing.expect(k1 != base and kv != base and kv != k1 and kr != k1 and kg != k1 and ks != k1);
 }
 
 test "resolveTopK normalizes defaults and redundant norm_k" {
