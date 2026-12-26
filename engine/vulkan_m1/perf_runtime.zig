@@ -297,6 +297,193 @@ pub fn splitMostlyOnePlane(total_bytes: usize, per_one: usize, per_two: usize, n
     return .{ .main = @intCast(main), .aux = @intCast(aux) };
 }
 
+/// Minimal safety margin (MiB) required above a model's declared resident expert set so the declared set
+/// can win over the general 1,536 MiB clamp without risking Android LMK kills (5,300 MiB on a 12 GB phone
+/// with ~6,310 MiB available left 1,010 MiB and was killed; 5,000 MiB left 1,310 MiB and survived).
+pub const RESIDENT_MIN_MARGIN_MB: usize = 1024;
+pub const RESIDENT_MIN_MARGIN_Q8_MB: usize = 2048;
+
+pub const CacheDecisionReason = enum {
+    safe_clamp_off,
+    resident_fit,
+    resident_no_fit_clamped,
+    user_override,
+    user_override_clamped,
+    auto,
+    meminfo_unavailable,
+
+    pub fn name(self: CacheDecisionReason) []const u8 {
+        return @tagName(self);
+    }
+};
+
+pub const CacheDecision = struct {
+    mb: usize,
+    reason: CacheDecisionReason,
+};
+
+/// Exact MiB budget required by `ExpertCache.init` to hold all kept experts (`n_one + n_two`) of a
+/// ternary pack simultaneously without eviction, or `null` when the pack is a streaming (two-plane heavy)
+/// layout or exceeds the 2040 MiB per-SSBO Vulkan cap.
+pub fn residentPackCacheMb(
+    ts_stride: u32,
+    ts_stride_one: u32,
+    ts_stride_two: u32,
+    ts_has_sidecars: bool,
+    ts_has_bitcos: bool,
+    total_bitcos_aligned: usize,
+    n_one: u32,
+    n_two: u32,
+) ?usize {
+    if (ts_stride == 0) return null;
+    const total_kept: usize = @as(usize, n_one) + @as(usize, n_two);
+    if (total_kept == 0) return null;
+    const all_one_plane = (n_two == 0);
+    const custom_strides = ts_has_sidecars or ts_has_bitcos;
+    const aux_two = if (custom_strides)
+        ts_stride_one > 0 and ts_stride_two > 0 and mostlyOnePlane(n_one, n_two)
+    else
+        mostlyOnePlane(n_one, n_two) and (ts_stride / 2) % 4096 == 0;
+    if (!aux_two and !all_one_plane) return null;
+
+    const w_stride: u32 = if (custom_strides)
+        ts_stride_one
+    else if (aux_two)
+        ts_stride / 2
+    else
+        ts_stride;
+    if (w_stride == 0) return null;
+    const w_stride_p1: u32 = if (custom_strides)
+        (if (aux_two) ts_stride_two else 0)
+    else if (aux_two)
+        ts_stride
+    else
+        0;
+
+    const s_stride: usize = 256;
+    const sc_extra: usize = if (ts_has_sidecars) 8 else 0;
+    const meta_per_slot: usize = s_stride + 12 + sc_extra;
+    const max_ssbo_bytes: usize = @as(usize, 2040) * 1024 * 1024;
+    const mib: usize = 1024 * 1024;
+
+    if (ts_has_bitcos) {
+        if (n_one == 0 or total_bitcos_aligned == 0) return null;
+        const w2_need: usize = if (n_two > 0) std.math.mul(usize, @as(usize, n_two), @as(usize, w_stride_p1)) catch return null else 0;
+        if (w2_need > max_ssbo_bytes) return null;
+        const cap_ssbo: usize = @min(max_ssbo_bytes, (@as(usize, 0x1fff_ffff) * 4) & ~@as(usize, 4095));
+        if (total_bitcos_aligned > cap_ssbo * 3) return null;
+        const meta_bytes: usize = std.math.mul(usize, total_kept, meta_per_slot) catch return null;
+        // Include up to 2 * 4096 bytes for minimum empty-SSBO allocations when n_one < 3.
+        const exact_bytes: usize = total_bitcos_aligned + 8192 + w2_need + meta_bytes;
+        return @max(@as(usize, 256), (exact_bytes + mib - 1) / mib);
+    }
+
+    const max_per_ssbo: u32 = @intCast(max_ssbo_bytes / w_stride);
+    const max_slots_p2: u32 = max_per_ssbo * 3;
+    if (n_one > max_slots_p2) return null;
+    const per_one: usize = @as(usize, w_stride) + meta_per_slot;
+
+    if (aux_two) {
+        if (w_stride_p1 == 0) return null;
+        const max_aux: u32 = @intCast(max_ssbo_bytes / w_stride_p1);
+        if (n_two > max_aux) return null;
+        const per_two: usize = @as(usize, w_stride_p1) + meta_per_slot;
+        const one_bytes: usize = std.math.mul(usize, @as(usize, n_one), per_one) catch return null;
+        const two_bytes: usize = std.math.mul(usize, @as(usize, n_two), per_two) catch return null;
+        const sum_bytes: usize = std.math.add(usize, one_bytes, two_bytes) catch return null;
+        // splitMostlyOnePlane caps aux at total_bytes / 8 / per_two, so require >= 8 * two_bytes as well.
+        const aux_floor: usize = std.math.mul(usize, two_bytes, 8) catch return null;
+        const exact_bytes: usize = @max(sum_bytes, aux_floor);
+        return @max(@as(usize, 256), (exact_bytes + mib - 1) / mib);
+    }
+
+    const exact_bytes: usize = std.math.mul(usize, @as(usize, n_one), per_one) catch return null;
+    return @max(@as(usize, 256), (exact_bytes + mib - 1) / mib);
+}
+
+/// Pure open-time cache sizing decision shared between `vk_engine.zig` (`pickSafeCacheMb`) and host tests.
+/// - When `safe_clamp` is false and an explicit `req_mb` (or declared `resident_mb`) is given, honors it unclamped.
+/// - When a model declares a resident expert set (`resident_slots > 0` or `resident_mb > 0`, active only when
+///   the user has not overridden the cache size) and available memory covers `target_mb + min_margin + hmx + extra`
+///   within the device cap (and not on an 8 GB device), the declared resident set wins over the general clamp.
+/// - Otherwise falls back to today's safe clamp (1,536 MiB base reserve for explicit requests, 1,500/1,600/2,500 for Auto).
+pub fn decideCacheMb(
+    req_mb: ?usize,
+    safe_clamp: bool,
+    q4_mode: bool,
+    hmx_prefill: bool,
+    extra_res: usize,
+    total_mb: usize,
+    avail_mb: usize,
+    resident_slots: usize,
+    resident_mb: usize,
+) CacheDecision {
+    const has_resident = (resident_slots > 0 or resident_mb > 0) and (resident_mb > 0 or req_mb != null);
+    if (!safe_clamp) {
+        if (req_mb) |v| return .{ .mb = v, .reason = .safe_clamp_off };
+        if (has_resident and resident_mb > 0) {
+            return .{ .mb = @max(@as(usize, 256), @min(resident_mb, 5500)), .reason = .safe_clamp_off };
+        }
+    }
+    if (avail_mb == 0) {
+        return .{
+            .mb = if (req_mb) |v| @min(v, 2048) else 1280,
+            .reason = .meminfo_unavailable,
+        };
+    }
+
+    const is_8gb = total_mb > 0 and total_mb < 9500;
+    const has_explicit = (req_mb != null) or has_resident;
+    const cap: usize = if (has_explicit)
+        (if (hmx_prefill and total_mb > 0 and total_mb < 13500) @as(usize, 3584) else 5458)
+    else if (is_8gb)
+        (if (q4_mode) @as(usize, 1280) else 512)
+    else if (total_mb >= 13500)
+        5458
+    else if (hmx_prefill)
+        3584
+    else if (q4_mode)
+        5458
+    else
+        2560;
+    // The NPU's ~860 MB of ION weights are there whenever HMX prefill is on, whatever the phone's size.
+    const hmx_res: usize = if (hmx_prefill) 900 else 0;
+    const base_res: usize = if (req_mb != null)
+        1536
+    else if (is_8gb)
+        (if (q4_mode) @as(usize, 1600) else 2500)
+    else
+        (if (q4_mode) @as(usize, 1500) else 2500);
+    const reserve: usize = base_res + hmx_res + extra_res;
+    const floor_mb: usize = if (req_mb != null) 256 else if (is_8gb) 384 else 512;
+    const safe_max: usize = if (avail_mb <= reserve + floor_mb) floor_mb else @min(cap, avail_mb - reserve);
+
+    if (has_resident) {
+        const target_raw: usize = if (resident_mb > 0) resident_mb else (req_mb orelse 0);
+        if (target_raw > 0) {
+            const target_mb: usize = @max(@as(usize, 256), target_raw);
+            const min_margin: usize = (if (q4_mode) RESIDENT_MIN_MARGIN_MB else RESIDENT_MIN_MARGIN_Q8_MB) + hmx_res + extra_res;
+            if (!is_8gb and target_mb <= cap and avail_mb >= min_margin and avail_mb - min_margin >= target_mb) {
+                return .{ .mb = target_mb, .reason = .resident_fit };
+            }
+            const fallback_req = req_mb orelse target_mb;
+            return .{
+                .mb = @max(floor_mb, @min(fallback_req, safe_max)),
+                .reason = .resident_no_fit_clamped,
+            };
+        }
+    }
+
+    if (req_mb) |v| {
+        const granted = @max(floor_mb, @min(v, safe_max));
+        return .{
+            .mb = granted,
+            .reason = if (granted < v) .user_override_clamped else .user_override,
+        };
+    }
+    return .{ .mb = safe_max, .reason = .auto };
+}
+
 pub const TsSlotLoc = struct {
     buf_id: u2,
     local_sl: usize,
@@ -1285,4 +1472,103 @@ test "sinkguard champion (6998 1p+sidecar + 53 2p) fits completely inside 5000 M
         try std.testing.expectEqual(loc.buf_id, dec.buf_id);
         try std.testing.expectEqual(@as(u8, if (is_two) 2 else 1), dec.planes);
     }
+}
+
+test "residentPackCacheMb matches exact full-residency budgets for Sinkguard, One-Plane, BITCOS, and streaming packs" {
+    const mb: usize = 1024 * 1024;
+    // Sinkguard champion: 6,998 1p+sidecar (737,280 B) + 53 2p (1,376,256 B) = 7,051 kept experts.
+    const sg_mb = residentPackCacheMb(1_474_560, 737_280, 1_376_256, true, false, 0, 6998, 53).?;
+    try std.testing.expectEqual(@as(usize, 4992), sg_mb);
+    // Verify sg_mb actually yields all 7,051 slots via splitMostlyOnePlane.
+    const sg_split = splitMostlyOnePlane(sg_mb * mb, 737_280 + 256 + 12 + 8, 1_376_256 + 256 + 12 + 8, 6998, 53);
+    try std.testing.expectEqual(@as(u32, 6998), sg_split.main);
+    try std.testing.expectEqual(@as(u32, 53), sg_split.aux);
+    // Verify the old 4,774 MB phone clamp gave 6,741 slots (310 short of 7,051).
+    const old_split = splitMostlyOnePlane(4774 * mb, 737_280 + 256 + 12 + 8, 1_376_256 + 256 + 12 + 8, 6998, 53);
+    try std.testing.expectEqual(@as(u32, 6741), old_split.main + old_split.aux);
+
+    // One-Plane: 7,450 1p (688,128 B) + 53 2p (1,376,256 B) = 7,503 kept experts.
+    const op_mb = residentPackCacheMb(1_376_256, 688_128, 1_376_256, false, false, 0, 7450, 53).?;
+    try std.testing.expectEqual(@as(usize, 4961), op_mb);
+    const op_split = splitMostlyOnePlane(op_mb * mb, 688_128 + 256 + 12, 1_376_256 + 256 + 12, 7450, 53);
+    try std.testing.expectEqual(@as(u32, 7450), op_split.main);
+    try std.testing.expectEqual(@as(u32, 53), op_split.aux);
+
+    // BITCOS variable-length 1p pool + 2p sinks.
+    const bc_mb = residentPackCacheMb(1_376_256, 688_128, 1_376_256, false, true, 4000 * mb, 6998, 53).?;
+    try std.testing.expect(bc_mb >= 4070 and bc_mb <= 4080);
+
+    // Twinplane streaming pack (mostly 2p) has no resident-pool budget (returns null).
+    try std.testing.expectEqual(@as(?usize, null), residentPackCacheMb(1_376_256, 688_128, 1_376_256, false, false, 0, 2099, 8397));
+}
+
+test "decideCacheMb lets declared resident set win when memory allows and falls back safely otherwise" {
+    // 1. Phone scenario (12 GB S26, MemTotal=11085, MemAvailable=6310):
+    //    Sinkguard declared resident set (7051 slots, 4992 MB exact) fits with 1318 MB headroom >= 1024 MB margin.
+    const sg_fit = decideCacheMb(5000, true, true, false, 0, 11085, 6310, 7051, 4992);
+    try std.testing.expectEqual(@as(usize, 4992), sg_fit.mb);
+    try std.testing.expectEqual(CacheDecisionReason.resident_fit, sg_fit.reason);
+
+    // Exact boundary: avail == target + 1024 fits; avail == target + 1023 falls back to today's clamp.
+    const edge_fit = decideCacheMb(5000, true, true, false, 0, 11085, 4992 + 1024, 7051, 4992);
+    try std.testing.expectEqual(@as(usize, 4992), edge_fit.mb);
+    try std.testing.expectEqual(CacheDecisionReason.resident_fit, edge_fit.reason);
+    const edge_miss = decideCacheMb(5000, true, true, false, 0, 11085, 4992 + 1023, 7051, 4992);
+    try std.testing.expectEqual(@as(usize, 4992 + 1023 - 1536), edge_miss.mb);
+    try std.testing.expectEqual(CacheDecisionReason.resident_no_fit_clamped, edge_miss.reason);
+
+    // 2. Doesn't fit under memory pressure (12 GB phone, avail=5700) -> today's clamp (5700 - 1536 = 4164).
+    const low_mem = decideCacheMb(5000, true, true, false, 0, 11085, 5700, 7051, 4992);
+    try std.testing.expectEqual(@as(usize, 4164), low_mem.mb);
+    try std.testing.expectEqual(CacheDecisionReason.resident_no_fit_clamped, low_mem.reason);
+
+    // Doesn't fit on 8 GB phone (total < 9500) even if avail looks high.
+    const phone_8gb = decideCacheMb(5000, true, true, false, 0, 7600, 6500, 7051, 4992);
+    try std.testing.expectEqual(@as(usize, 4964), phone_8gb.mb);
+    try std.testing.expectEqual(CacheDecisionReason.resident_no_fit_clamped, phone_8gb.reason);
+
+    // Doesn't fit on 12 GB phone with 32K context reserve (extra_res=616): 4992 + 1024 + 616 = 6632 > 6310.
+    const ctx_32k_12gb = decideCacheMb(5000, true, true, false, 616, 11085, 6310, 7051, 4992);
+    try std.testing.expectEqual(@as(usize, 6310 - 1536 - 616), ctx_32k_12gb.mb);
+    try std.testing.expectEqual(CacheDecisionReason.resident_no_fit_clamped, ctx_32k_12gb.reason);
+
+    // Fits on 16 GB phone even with 32K context reserve (avail=9500 >= 6632).
+    const ctx_32k_16gb = decideCacheMb(5000, true, true, false, 616, 15500, 9500, 7051, 4992);
+    try std.testing.expectEqual(@as(usize, 4992), ctx_32k_16gb.mb);
+    try std.testing.expectEqual(CacheDecisionReason.resident_fit, ctx_32k_16gb.reason);
+
+    // Never bypasses 12 GB HMX cap (3584 MB).
+    const hmx_12gb = decideCacheMb(5000, true, true, true, 0, 11085, 9000, 7051, 4992);
+    try std.testing.expectEqual(@as(usize, 3584), hmx_12gb.mb);
+    try std.testing.expectEqual(CacheDecisionReason.resident_no_fit_clamped, hmx_12gb.reason);
+
+    // 5,300 MB request at 6,310 MB avail (known LMK kill threshold on 12 GB phone) is rejected!
+    const lmk_5300 = decideCacheMb(5300, true, true, false, 0, 11085, 6310, 7503, 5300);
+    try std.testing.expectEqual(@as(usize, 4774), lmk_5300.mb);
+    try std.testing.expectEqual(CacheDecisionReason.resident_no_fit_clamped, lmk_5300.reason);
+
+    // 3. User manual override (resident_slots=0, resident_mb=0):
+    //    Fits below safe_max -> honored as user_override; exceeds safe_max -> clamped as user_override_clamped.
+    const u_ok = decideCacheMb(3072, true, true, false, 0, 11085, 6310, 0, 0);
+    try std.testing.expectEqual(@as(usize, 3072), u_ok.mb);
+    try std.testing.expectEqual(CacheDecisionReason.user_override, u_ok.reason);
+
+    const u_clamp = decideCacheMb(5458, true, true, false, 0, 11085, 6310, 0, 0);
+    try std.testing.expectEqual(@as(usize, 4774), u_clamp.mb);
+    try std.testing.expectEqual(CacheDecisionReason.user_override_clamped, u_clamp.reason);
+
+    // 4. Auto (Twinplane or user explicitly chose Auto -> req_mb=null, resident=0):
+    const auto_12gb = decideCacheMb(null, true, true, false, 0, 11085, 6310, 0, 0);
+    try std.testing.expectEqual(@as(usize, 4810), auto_12gb.mb);
+    try std.testing.expectEqual(CacheDecisionReason.auto, auto_12gb.reason);
+
+    // 5. safe_clamp=false (CLI or Advanced override):
+    const unclamped = decideCacheMb(5000, false, true, false, 0, 11085, 3000, 0, 0);
+    try std.testing.expectEqual(@as(usize, 5000), unclamped.mb);
+    try std.testing.expectEqual(CacheDecisionReason.safe_clamp_off, unclamped.reason);
+
+    // 6. /proc/meminfo unavailable (avail=0):
+    const no_mem = decideCacheMb(5000, true, true, false, 0, 0, 0, 7051, 4992);
+    try std.testing.expectEqual(@as(usize, 2048), no_mem.mb);
+    try std.testing.expectEqual(CacheDecisionReason.meminfo_unavailable, no_mem.reason);
 }

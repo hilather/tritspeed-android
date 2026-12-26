@@ -1030,6 +1030,8 @@ const TsPackInfo = struct {
     has_sidecars: bool = false,
     /// One-plane experts use variable-length BITCOS (`Gear.bitcos1_0`) records (`ts_pack.has_bitcos_flag`).
     has_bitcos: bool = false,
+    /// Sum of 4096-byte aligned BITCOS one-plane record bytes (0 for non-BITCOS packs).
+    total_bitcos_aligned: usize = 0,
     layer_has_sc: [41]bool = @splat(false),
     max_gu_rank: u32 = 0,
     max_dn_rank: u32 = 0,
@@ -1211,6 +1213,7 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         .kept_entries = n - n_absent,
         .has_sidecars = h.hasSidecars(),
         .has_bitcos = h.hasBitcos(),
+        .total_bitcos_aligned = total_bitcos_aligned,
         .layer_has_sc = layer_has_sc,
         .max_gu_rank = max_gu_rank,
         .max_dn_rank = max_dn_rank,
@@ -4739,6 +4742,40 @@ pub fn envCacheSafeClamp() bool {
     return false;
 }
 
+/// Model-declared resident expert slot count (app-managed, deterministic per turn; unset/0 when streaming or overridden).
+pub fn envCacheResidentSlots() usize {
+    if (std.c.getenv("TF_VK_CACHE_RESIDENT_SLOTS")) |env| {
+        if (std.fmt.parseInt(usize, std.mem.span(env), 10)) |v| return @min(v, 65536) else |_| {}
+    }
+    return 0;
+}
+
+/// Model-declared resident expert cache budget in MiB (app-managed, deterministic per turn; unset/0 when streaming or overridden).
+pub fn envCacheResidentMb() usize {
+    if (std.c.getenv("TF_VK_CACHE_RESIDENT_MB")) |env| {
+        if (std.fmt.parseInt(usize, std.mem.span(env), 10)) |v| return @min(v, 5500) else |_| {}
+    }
+    return 0;
+}
+
+/// Active model identifier for startup telemetry (app-managed; falls back to model folder basename on CLI runs).
+pub fn envModelId() ?[]const u8 {
+    if (std.c.getenv("TF_VK_MODEL_ID")) |env| {
+        const s = std.mem.span(env);
+        if (s.len > 0) return s;
+    }
+    return null;
+}
+
+fn dirBasename(path: []const u8) []const u8 {
+    var end: usize = path.len;
+    while (end > 0 and path[end - 1] == '/') end -= 1;
+    if (end == 0) return "unknown";
+    var start: usize = end;
+    while (start > 0 and path[start - 1] != '/') start -= 1;
+    return path[start..end];
+}
+
 pub fn envMtpAllowed() bool {
     if (std.c.getenv("TF_VK_MTP")) |ep| {
         const s = std.mem.span(ep);
@@ -4762,15 +4799,9 @@ pub fn envHeatFile() ?[]const u8 {
     return null;
 }
 
-fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: bool) usize {
-    const req_mb = envCacheMb();
-    const safe_clamp = envCacheSafeClamp();
-    if (req_mb) |v| {
-        if (!safe_clamp) return v;
-    }
-    const extra_res: usize = envCacheReserveMb();
+fn readMemInfoMb() struct { total_mb: usize, avail_mb: usize } {
     const fd = std.c.open("/proc/meminfo", .{ .ACCMODE = .RDONLY });
-    if (fd < 0) return if (req_mb) |v| @min(v, 2048) else 1280;
+    if (fd < 0) return .{ .total_mb = 0, .avail_mb = 0 };
     defer _ = std.c.close(fd);
     var buf: [4096]u8 = undefined;
     var used: usize = 0;
@@ -4791,40 +4822,52 @@ fn pickSafeCacheMb(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: 
             if (tok_it.next()) |kb_s| avail_mb = (std.fmt.parseInt(usize, kb_s, 10) catch 0) / 1024;
         }
     }
-    if (avail_mb > 0) {
-        // With Q4_ALL dense (~1.1 GB) + 4096-ctx KV (~88 MiB) + tokenizer (~80 MB), 16 GB phones fit 5458 MB cleanly.
-        // On 12 GB phones (total_mb < 13500) with HMX (+860 MB ION weights), cap expert cache at 3584 MB
-        // so Android kswapd/zram never evicts engine RSS into swap and causes thermal spikes.
-        // On 8 GB phones (total_mb < 9500, e.g. Galaxy S24), cap expert cache at 1280 MB and leave a larger reserve
-        // so Android's LMK does not kill the process under memory pressure.
-        const is_8gb = total_mb > 0 and total_mb < 9500;
-        const cap: usize = if (req_mb != null)
-            (if (hmx_prefill and total_mb > 0 and total_mb < 13500) @as(usize, 3584) else 5458)
-        else if (is_8gb)
-            (if (q4_mode) @as(usize, 1280) else 512)
-        else if (total_mb >= 13500)
-            5458
-        else if (hmx_prefill)
-            3584
-        else if (q4_mode)
-            5458
-        else
-            2560;
-        // The NPU's ~860 MB of ION weights are there whenever HMX prefill is on, whatever the phone's size.
-        const hmx_res: usize = if (hmx_prefill) 900 else 0;
-        const base_res: usize = if (req_mb != null)
-            1536
-        else if (is_8gb)
-            (if (q4_mode) @as(usize, 1600) else 2500)
-        else
-            (if (q4_mode) @as(usize, 1500) else 2500);
-        const reserve: usize = base_res + hmx_res + extra_res;
-        const floor_mb: usize = if (req_mb != null) 256 else if (is_8gb) 384 else 512;
-        const safe_max: usize = if (avail_mb <= reserve + floor_mb) floor_mb else @min(cap, avail_mb - reserve);
-        if (req_mb) |v| return @max(floor_mb, @min(v, safe_max));
-        return safe_max;
+    return .{ .total_mb = total_mb, .avail_mb = avail_mb };
+}
+
+fn pickSafeCacheDecision(_: std.Io, _: std.mem.Allocator, q4_mode: bool, hmx_prefill: bool, ts_info: ?TsPackInfo) perf_runtime.CacheDecision {
+    const req_mb = envCacheMb();
+    const safe_clamp = envCacheSafeClamp();
+    const extra_res: usize = envCacheReserveMb();
+    const decl_slots: usize = envCacheResidentSlots();
+    const decl_mb: usize = envCacheResidentMb();
+
+    // Resolve the exact MiB budget needed for the declared resident set when an eligible pack is open.
+    var resident_target_mb: usize = decl_mb;
+    if (decl_slots > 0 or decl_mb > 0) {
+        if (ts_info) |t| {
+            if (perf_runtime.residentPackCacheMb(
+                t.stride,
+                t.stride_one,
+                t.stride_two,
+                t.has_sidecars,
+                t.has_bitcos,
+                t.total_bitcos_aligned,
+                t.n_one,
+                t.n_two,
+            )) |pack_mb| {
+                if (decl_slots == 0 and decl_mb > 0) {
+                    // Explicit byte-only declaration without slot count: honor declared MB.
+                    resident_target_mb = decl_mb;
+                } else if (t.kept_entries > 0 and decl_slots >= t.kept_entries) {
+                    // Full kept expert set declared: use exact pack MiB so ExpertCache.init gets every slot.
+                    resident_target_mb = pack_mb;
+                } else if (decl_mb > 0) {
+                    resident_target_mb = decl_mb;
+                } else if (t.kept_entries > 0) {
+                    resident_target_mb = @max(@as(usize, 256), (pack_mb * decl_slots + t.kept_entries - 1) / t.kept_entries);
+                } else {
+                    resident_target_mb = pack_mb;
+                }
+            }
+        }
     }
-    return if (req_mb) |v| @min(v, 2048) else 1280;
+
+    if (!safe_clamp and (req_mb != null or resident_target_mb > 0)) {
+        return perf_runtime.decideCacheMb(req_mb, false, q4_mode, hmx_prefill, extra_res, 0, 0, decl_slots, resident_target_mb);
+    }
+    const mi = readMemInfoMb();
+    return perf_runtime.decideCacheMb(req_mb, safe_clamp, q4_mode, hmx_prefill, extra_res, mi.total_mb, mi.avail_mb, decl_slots, resident_target_mb);
 }
 
 pub const VkQwen4Engine = struct {
@@ -5032,6 +5075,8 @@ pub const VkQwen4Engine = struct {
     want_cache_mb: ?usize = null,
     want_cache_reserve_mb: usize = 0,
     want_cache_safe_clamp: bool = false,
+    want_cache_resident_slots: usize = 0,
+    want_cache_resident_mb: usize = 0,
     want_mtp_allowed: bool = true,
     want_pin_pct: u32 = 0,
     thermal_st: c_int = 0,
@@ -5267,7 +5312,6 @@ pub const VkQwen4Engine = struct {
             }
         }
 
-        const cache_mb = pickSafeCacheMb(io, a, q4_mode, envHmxPrefill() and envPrefillChunk() > 0);
         const D: u32 = @intCast(mc.hidden);
         const S: u32 = @intCast(mc.streams);
         const W: u32 = D * S;
@@ -5354,6 +5398,11 @@ pub const VkQwen4Engine = struct {
 
         var want_hmx_prefill: bool = (!body_on and ck_tok_pre > 0 and q4_mode and req_hmx_prefill and c.tf_hmx_init() == 0);
 
+        const ts_info = try openTsPack(a, D, MI, NE);
+        if (ts_info != null and exp_bits != 4) return error.TsPackNeedsDefaultBits;
+        const cache_decision = pickSafeCacheDecision(io, a, q4_mode, want_hmx_prefill, ts_info);
+        const cache_mb = cache_decision.mb;
+
         const b_h = try VkBuf.alloc(vk, m4_mult * W * 2);
         const b_normed = try VkBuf.alloc(vk, m4_mult * W * 2);
         const b_low = try VkBuf.alloc(vk, m4_mult * LR * 2);
@@ -5408,8 +5457,6 @@ pub const VkQwen4Engine = struct {
         // 4 slots * 64 entries * 8 bytes = 2048 bytes (each slot 512-byte aligned)
         const b_dry = try VkBuf.alloc(vk, 4 * dry.MAX_CANDIDATES * @sizeOf(dry.Candidate));
 
-        const ts_info = try openTsPack(a, D, MI, NE);
-        if (ts_info != null and exp_bits != 4) return error.TsPackNeedsDefaultBits;
         var ec = try ExpertCache.init(
             a,
             vk,
@@ -7019,6 +7066,8 @@ pub const VkQwen4Engine = struct {
             .want_cache_mb = envCacheMb(),
             .want_cache_reserve_mb = envCacheReserveMb(),
             .want_cache_safe_clamp = envCacheSafeClamp(),
+            .want_cache_resident_slots = envCacheResidentSlots(),
+            .want_cache_resident_mb = envCacheResidentMb(),
             .want_mtp_allowed = envMtpAllowed(),
             .want_pin_pct = envPinPct(),
         };
@@ -7838,6 +7887,14 @@ pub const VkQwen4Engine = struct {
             }
         }
         std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d} ternary_body={d}\n", .{ eng.mc.layers, eng.ec.slots, if (eng.ec.aux_two) eng.ec.slots - eng.ec.slots_p2 else eng.ec.slots_p2, if (eng.ec.aux_two) eng.ec.slots_p2 else eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill), @intFromBool(eng.body_on) });
+        const cache_model_name = envModelId() orelse dirBasename(dir);
+        std.debug.print("TF_CACHE model={s} declared_slots={d} granted_slots={d} mb={d} reason={s}\n", .{
+            cache_model_name,
+            envCacheResidentSlots(),
+            eng.ec.slots,
+            cache_mb,
+            cache_decision.reason.name(),
+        });
         return eng;
     }
 

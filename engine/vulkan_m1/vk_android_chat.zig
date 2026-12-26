@@ -450,6 +450,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const want_cache_mb: ?usize = engine_mod.envCacheMb();
     const want_cache_reserve_mb: usize = engine_mod.envCacheReserveMb();
     const want_cache_safe_clamp: bool = engine_mod.envCacheSafeClamp();
+    const want_cache_resident_slots: usize = engine_mod.envCacheResidentSlots();
+    const want_cache_resident_mb: usize = engine_mod.envCacheResidentMb();
     const want_mtp_allowed: bool = engine_mod.envMtpAllowed();
     const want_pin_pct: u32 = engine_mod.envPinPct();
     const want_load_sig: u64 = loadSig(want_exp_bits, want_pin_pct);
@@ -474,6 +476,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 existing.want_cache_mb == want_cache_mb and
                 existing.want_cache_reserve_mb >= want_cache_reserve_mb and
                 existing.want_cache_safe_clamp == want_cache_safe_clamp and
+                existing.want_cache_resident_slots == want_cache_resident_slots and
+                existing.want_cache_resident_mb == want_cache_resident_mb and
                 existing.want_mtp_allowed == want_mtp_allowed and
                 existing.want_pin_pct == want_pin_pct and
                 existing.TK == want_tk.tk and
