@@ -129,7 +129,7 @@ fn getenvSlice(name: [*:0]const u8) ?[]const u8 {
 
 /// Normalized load-time settings the cached-engine check does not otherwise compare directly.
 fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
-    return perf.computeLoadSig(.{
+    const base = perf.computeLoadSig(.{
         .ts_pack = getenvSlice("TF_VK_TS_PACK"),
         .heretic_edit = getenvSlice("TF_VK_HERETIC_EDIT"),
         .heretic_experts_only = getenvSlice("TF_VK_HERETIC_EXPERTS_ONLY"),
@@ -141,6 +141,17 @@ fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
         .lora_path = getenvSlice("TF_VK_LORA"),
         .lora_bf16 = getenvSlice("TF_VK_LORA_BF16"),
     });
+    const f_os = getenvSlice("TF_VK_ONE_SUBMIT");
+    const f_lc = getenvSlice("TF_VK_LORA_CHAIN");
+    const f_hf = getenvSlice("TF_VK_HERETIC_FOLDED_MOE_COL");
+    const f_hg = getenvSlice("TF_VK_HOST_GAP_ALL");
+    if (f_os == null and f_lc == null and f_hf == null and f_hg == null) return base;
+    var h = std.hash.Wyhash.init(base);
+    inline for (.{ f_os, f_lc, f_hf, f_hg }) |opt| {
+        if (opt) |s| h.update(s);
+        h.update(&[_]u8{0xff});
+    }
+    return h.final();
 }
 var live_stats: perf.LiveStats = .{};
 /// Largest window the app may ask for (TF_VK_MAX_CTX). KV cache: 11 attention layers x 2 KV heads x 256 x 2 (K, V) x f16.
@@ -1193,5 +1204,5 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
     eng.printCacheAuditSummary();
-    eng.hostGapDump(@max(@as(u64, 1), decode_steps));
+    eng.hostGapDump(@max(@as(u64, 1), decode_steps), gen_n, dec_ms);
 }

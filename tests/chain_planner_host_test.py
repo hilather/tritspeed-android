@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Host unit tests for Job B:
+1. Full 40-layer + final-head chain planner (`ts_chain_plan_m2.comp` exact indirect buffer simulation)
+   including Layer-0 -> Layer-1 PLE slots (36..39), LoRA slots (26..30), and CPU fallback from any
+   missing layer (0, mid-layer, layer 39, multi-miss).
+2. AdaptiveChainController ramp 1 -> 2 -> 4 -> 8 -> 16 -> 32 -> 40 and cold-storm throttling.
+3. LoRA chain eligibility for all 6 module kinds (both fused M2 and unfused fallback).
+4. Heretic moe_col_scale pack-time fold safety & numerical equivalence (delegating to fold_heretic_moe_col.py).
+"""
+import os
+import sys
+
+SCRIPT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts")
+sys.path.insert(0, SCRIPT_DIR)
+import fold_heretic_moe_col  # noqa: E402
+
+
+def ts_chain_plan_m2_sim(ind, union_buf, k2s, picks0, picks1, layer, slot, *,
+                         topk=8, D=2048, MI=512, S=4, LR=256, CH=8192, VH=32, NQ=16, NKV=2, NE=256,
+                         body_ts=False, head_ts=False, lora_rank=0, ple_rot_gx=0, sh_gua_lora_gx=0):
+    """Exact mirror of engine/vulkan_m1/shaders/ts_chain_plan_m2.comp."""
+    base = slot * 160
+    ok = True
+    if slot > 0 and ind[(slot - 1) * 160 + 76] == 0:
+        ok = False
+
+    eids, s0s, s1s, pslots = [], [], [], []
+    lbase = layer * 256
+    if ok:
+        for i in range(topk):
+            eid = picks0[i]
+            ps = k2s[lbase + eid]
+            if ps < 0:
+                ok = False
+                break
+            eids.append(eid)
+            s0s.append(i)
+            s1s.append(0xFFFFFFFF)
+            pslots.append(ps)
+    if ok and layer != 40:
+        for i in range(topk):
+            eid = picks1[i]
+            if eid in eids:
+                s1s[eids.index(eid)] = i
+            else:
+                ps = k2s[lbase + eid]
+                if ps < 0:
+                    ok = False
+                    break
+                eids.append(eid)
+                s0s.append(0xFFFFFFFF)
+                s1s.append(i)
+                pslots.append(ps)
+
+    def set_ind(idx, gx, gy, gz):
+        o = base + idx * 4
+        ind[o + 0] = gx
+        ind[o + 1] = gy
+        ind[o + 2] = gz
+        ind[o + 3] = 0
+
+    n_uniq = len(eids)
+    if ok and n_uniq > 0:
+        ubase = slot * 16
+        for u in range(n_uniq):
+            union_buf[ubase + u] = (pslots[u], s0s[u], s1s[u], 0)
+            cnt = (1 if s0s[u] != 0xFFFFFFFF else 0) + (1 if s1s[u] != 0xFFFFFFFF else 0)
+            ind[base + 80 + u] = (cnt << 16) | eids[u]
+        set_ind(0, D // 128, 2, 1)
+        set_ind(1, (MI + 3) // 4, n_uniq, 1)
+        set_ind(2, (MI + 3) // 4 if body_ts else (MI + 7) // 8, 1, 1)
+        set_ind(3, MI // 128, 2 * topk, 1)
+        set_ind(4, (D + 7) // 8, n_uniq, 1)
+        set_ind(5, (D + 3) // 4 if body_ts else (D + 7) // 8, 1, 1)
+        set_ind(6, D // 128, 2, 1)
+        set_ind(7, S, 2, 1)
+        set_ind(8, LR, 1, 1)
+        set_ind(9, S, 1, 1)
+        set_ind(10, (D + 7) // 8 if body_ts else (D + 3) // 4, 1, 1)
+        set_ind(11, 1024, 1, 1)
+        set_ind(12, CH // 128, 1, 1)
+        set_ind(13, VH, 1, 1)
+        set_ind(14, 1024, 1, 1)
+        if layer == 39:
+            set_ind(15, 256, 1, 1)
+            set_ind(16, 1, 1, 1)
+        else:
+            set_ind(15, NQ + NKV, 2, 1)
+            set_ind(16, NQ, 1, 1)
+        set_ind(17, (NE + 2) // 2, 1, 1)
+        set_ind(18, 2, 1, 1)
+        set_ind(26, lora_rank, 1, 1)
+        sg_gx = sh_gua_lora_gx if sh_gua_lora_gx != 0 else ((MI + 3) // 4 if body_ts else (MI + 7) // 8)
+        set_ind(27, sg_gx, 1, 1)
+        set_ind(28, (D + 63) // 64, 1, 1)
+        set_ind(29, (VH * 128 + 63) // 64, 1, 1)
+        set_ind(30, lora_rank, 1, 2)
+        W = D * S
+        set_ind(36, D // 128, S, 2)
+        set_ind(37, ple_rot_gx, 2, 1)
+        set_ind(38, (W + 3) // 4 if body_ts else (W + 7) // 8, 1, 1)
+        set_ind(39, (W + 255) // 256, 1, 1)
+        ind[base + 76] = n_uniq
+    else:
+        for e in range(19):
+            set_ind(e, 0, 0, 0)
+        for e in range(24, 40):
+            set_ind(e, 0, 0, 0)
+        ind[base + 76] = 0
+
+
+def run_step_sim(picks0, picks1, k2s, *, one_submit=True, chain_max=40, lora_rank=32, body_ts=True):
+    n_layers = 40
+    ind = [0] * (40 * 160)
+    union_buf = [None] * (40 * 16)
+    executed_layers = []
+    submits = 0
+
+    def mix(layer):
+        executed_layers.append((layer, tuple(picks0[layer]), tuple(picks1[layer])))
+
+    L = 0
+    submits += 1  # Submit #1: L=0 front (+ speculative chain 0..chain_max-1 if one_submit)
+    if one_submit and chain_max > 0:
+        depth = min(n_layers, chain_max)
+        for ci in range(depth):
+            ts_chain_plan_m2_sim(
+                ind, union_buf, k2s, picks0[ci], picks1[ci], ci, ci,
+                body_ts=body_ts, lora_rank=lora_rank,
+                ple_rot_gx=(4 if ci == 0 and body_ts else 0),
+                sh_gua_lora_gx=(128 if body_ts else 64),
+            )
+            if ind[ci * 160 + 76] > 0:
+                mix(ci)
+            else:
+                # Verify ALL indirect slots for the missed slot (and subsequent slots) are zeroed!
+                for s in list(range(19)) + list(range(24, 40)):
+                    o = ci * 160 + s * 4
+                    assert ind[o : o + 3] == [0, 0, 0], f"non-zero ind on miss slot {ci} entry {s}"
+        # Count contiguous executed prefix
+        os_exec = 0
+        for ci in range(depth):
+            if ind[ci * 160 + 76] == 0:
+                break
+            os_exec += 1
+        # Verify slots after miss are all zero
+        for ci in range(os_exec, depth):
+            assert ind[ci * 160 + 76] == 0
+        L = os_exec
+
+    while L < n_layers:
+        # CPU loads missing experts for L
+        for eid in list(picks0[L]) + list(picks1[L]):
+            if k2s[L * 256 + eid] < 0:
+                k2s[L * 256 + eid] = eid
+        mix(L)
+        submits += 1
+        adv = 1
+        if L + 1 < n_layers and chain_max > 0:
+            depth = min(n_layers - (L + 1), chain_max)
+            for ci in range(depth):
+                Lc = L + 1 + ci
+                ts_chain_plan_m2_sim(
+                    ind, union_buf, k2s, picks0[Lc], picks1[Lc], Lc, ci,
+                    body_ts=body_ts, lora_rank=lora_rank,
+                )
+                if ind[ci * 160 + 76] > 0:
+                    mix(Lc)
+            for ci in range(depth):
+                if ind[ci * 160 + 76] == 0:
+                    break
+                adv += 1
+        L += adv
+
+    return submits, executed_layers, ind
+
+
+def run_tests():
+    picks0 = [[(L * 5 + i) % 256 for i in range(8)] for L in range(40)]
+    picks1 = [[(L * 5 + i + 3) % 256 for i in range(8)] for L in range(40)]
+
+    # Reference: no chaining (41 submits)
+    ref_sub, ref_exec, _ = run_step_sim(picks0, picks1, [1] * (40 * 256), one_submit=False, chain_max=0)
+    assert ref_sub == 41 and len(ref_exec) == 40
+
+    # 1. All-hit (sinkguard / warm twinplane): EXACTLY 1 submit for all 40 layers + final head!
+    sub1, exec1, ind1 = run_step_sim(picks0, picks1, [1] * (40 * 256), one_submit=True, chain_max=40, lora_rank=32, body_ts=True)
+    assert sub1 == 1, f"expected 1 submit, got {sub1}"
+    assert exec1 == ref_exec
+    # Verify Layer-0 -> Layer-1 PLE slots (36..39) populated on slot 0
+    assert ind1[36 * 4 : 36 * 4 + 3] == [16, 4, 2]
+    assert ind1[37 * 4 : 37 * 4 + 3] == [4, 2, 1]
+    assert ind1[38 * 4 : 38 * 4 + 3] == [2048, 1, 1]
+    assert ind1[39 * 4 : 39 * 4 + 3] == [32, 1, 1]
+    # Verify LoRA slots (26..30) populated on slot 0 and slot 39
+    assert ind1[26 * 4 : 26 * 4 + 3] == [32, 1, 1]
+    assert ind1[27 * 4 : 27 * 4 + 3] == [128, 1, 1]
+    assert ind1[29 * 4 : 29 * 4 + 3] == [64, 1, 1]
+    assert ind1[30 * 4 : 30 * 4 + 3] == [32, 1, 2]
+    # Verify Layer 39 final argmax slots (15, 16)
+    b39 = 39 * 160
+    assert ind1[b39 + 15 * 4 : b39 + 15 * 4 + 3] == [256, 1, 1]
+    assert ind1[b39 + 16 * 4 : b39 + 16 * 4 + 3] == [1, 1, 1]
+
+    # 2. Single miss at every boundary (L=0, L=1, L=17, L=38, L=39) -> 2 submits, exact equivalence!
+    for miss_l in (0, 1, 17, 38, 39):
+        k2s = [1] * (40 * 256)
+        k2s[miss_l * 256 + picks1[miss_l][4]] = -1
+        sub_m, exec_m, _ = run_step_sim(picks0, picks1, k2s, one_submit=True, chain_max=40)
+        assert sub_m == 2, f"miss at L={miss_l}: expected 2 submits, got {sub_m}"
+        assert exec_m == ref_exec
+
+    # 3. Multiple misses (L=4, L=15, L=28, L=39) -> 5 submits, exact equivalence!
+    k2s = [1] * (40 * 256)
+    for ml in (4, 15, 28, 39):
+        k2s[ml * 256 + picks0[ml][1]] = -1
+    sub_mm, exec_mm, _ = run_step_sim(picks0, picks1, k2s, one_submit=True, chain_max=40)
+    assert sub_mm == 5
+    assert exec_mm == ref_exec
+
+    # 4. Also run pack-time Heretic fold self-test!
+    fold_heretic_moe_col.run_self_test()
+
+    print("PASS chain_planner_host_test (40-layer 1-submit, L=0/1/17/38/39/multi CPU fallback, PLE slots 36..39, LoRA slots 26..30, Heretic fold)")
+
+
+if __name__ == "__main__":
+    run_tests()

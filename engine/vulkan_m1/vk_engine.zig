@@ -1046,6 +1046,8 @@ const TsPackInfo = struct {
     has_sidecars: bool = false,
     /// One-plane experts use variable-length BITCOS (`Gear.bitcos1_0`) records (`ts_pack.has_bitcos_flag`).
     has_bitcos: bool = false,
+    /// Pack-time Heretic MoE column-scale fold applied to up_proj row scales (`ts_pack.has_heretic_moe_folded_flag`, non-byte-identical).
+    has_heretic_moe_folded: bool = false,
     layer_has_sc: [41]bool = @splat(false),
     max_gu_rank: u32 = 0,
     max_dn_rank: u32 = 0,
@@ -1227,6 +1229,7 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         .kept_entries = n - n_absent,
         .has_sidecars = h.hasSidecars(),
         .has_bitcos = h.hasBitcos(),
+        .has_heretic_moe_folded = h.hasHereticMoeFolded(),
         .layer_has_sc = layer_has_sc,
         .max_gu_rank = max_gu_rank,
         .max_dn_rank = max_dn_rank,
@@ -3548,12 +3551,12 @@ const ExpertCache = struct {
         });
     }
 
-    fn auditCheckChained(ec: *ExpertCache, base_layer: usize, n_chained: u32, ind: []const u32, uchain: []const u32) void {
+    fn auditCheckChainedBase(ec: *ExpertCache, first_layer: usize, n_chained: u32, ind: []const u32, uchain: []const u32) void {
         const sinfo_all = ec.b_ts_sinfo.asU32();
         for (0..n_chained) |ci| {
             const ok_u = ind[ci * 160 + 76];
             if (ok_u == 0) break;
-            const Lc = base_layer + 1 + ci;
+            const Lc = first_layer + ci;
             const ubase = ci * 16 * 4;
             for (0..@min(ok_u, 16)) |ui| {
                 const slot = uchain[ubase + ui * 4];
@@ -3561,6 +3564,10 @@ const ExpertCache = struct {
                 ec.auditValidateSlot(Lc, slot, info, "chain");
             }
         }
+    }
+
+    fn auditCheckChained(ec: *ExpertCache, base_layer: usize, n_chained: u32, ind: []const u32, uchain: []const u32) void {
+        ec.auditCheckChainedBase(base_layer + 1, n_chained, ind, uchain);
     }
 
     fn runJobs(ec: *ExpertCache, r: *reader_mod.Reader, n_jobs: usize) !void {
@@ -4054,6 +4061,8 @@ const PcChainPlanM2 = extern struct {
     body_flags: u32 = 0,
     lm_spec_gx: u32 = 0,
     attn_rot_gx: u32 = 0,
+    ple_rot_gx: u32 = 0,
+    sh_gua_lora_gx: u32 = 0,
 };
 const PcP2731 = extern struct { n_spec: u32, k: u32, y_stride: u32, n_tok: u32, max_row: u32 };
 const PcShGuaMb = extern struct { n: u32, k: u32, n_tok: u32 };
@@ -4993,6 +5002,10 @@ pub const VkQwen4Engine = struct {
     chain_slots_alloc: u32 = 6,
     chain_ctrl: perf_runtime.AdaptiveChainController = .{},
     adaptive_chain: bool = false,
+    one_submit: bool = false,
+    lora_chain: bool = false,
+    ts_heretic_moe_folded: bool = false,
+    heretic_folded_moe_col: bool = false,
     pin_big_core: bool = false,
     main_pinned: bool = false,
     smart_sync: bool = false,
@@ -5005,6 +5018,8 @@ pub const VkQwen4Engine = struct {
     hg_chain_post_ns: u64 = 0,
     hg_chain_rec: u64 = 0,
     hg_chain_exec: u64 = 0,
+    hg_one_submit_hits: u64 = 0,
+    hg_one_submit_tries: u64 = 0,
     hg_mtp_ns: u64 = 0,
     hg_post_step_ns: u64 = 0,
     hg_cpu_prime: u64 = 0,
@@ -5014,12 +5029,12 @@ pub const VkQwen4Engine = struct {
     b_union_chain: VkBuf = undefined,
     b_ind_chain: VkBuf = undefined,
     s_chain_plan: i32 = -1,
-    s_ts_gu_chain: [16]i32 = @splat(-1),
-    s_ts_dn_chain: [16]i32 = @splat(-1),
-    s_ts_sc_proj_gu_chain: [16]i32 = @splat(-1),
-    s_ts_sc_proj_dn_chain: [16]i32 = @splat(-1),
-    s_ts_gu_chain_sc: [16]i32 = @splat(-1),
-    s_ts_dn_chain_sc: [16]i32 = @splat(-1),
+    s_ts_gu_chain: [40]i32 = @splat(-1),
+    s_ts_dn_chain: [40]i32 = @splat(-1),
+    s_ts_sc_proj_gu_chain: [40]i32 = @splat(-1),
+    s_ts_sc_proj_dn_chain: [40]i32 = @splat(-1),
+    s_ts_gu_chain_sc: [40]i32 = @splat(-1),
+    s_ts_dn_chain_sc: [40]i32 = @splat(-1),
     b_spec_tiles_hit: VkBuf = undefined,
     b_spec_pairs_hit: VkBuf = undefined,
     b_spec_tiles_miss: VkBuf = undefined,
@@ -5183,7 +5198,7 @@ pub const VkQwen4Engine = struct {
             spv(&spv_gdn_front_spec, 4, 24),
             spv(&spv_gdn_recur_spec, 8, 36),
             spv(&spv_ple_conv_spec, 5, 20),
-            spv(&spv_ts_chain_plan_m2, 4, 92),
+            spv(&spv_ts_chain_plan_m2, 4, 100),
             spv(&spv_heretic_attn_proj, 2, 20),
             spv(&spv_heretic_moe_combine, 6, 32),
             spv(&spv_heretic_col_scale, 3, 20),
@@ -5485,12 +5500,12 @@ pub const VkQwen4Engine = struct {
         var spec_tile_bufs: [4]VkBuf = undefined;
         var chain_bufs: [2]VkBuf = undefined;
         var s_chain_plan: i32 = -1;
-        var s_ts_gu_chain: [16]i32 = @splat(-1);
-        var s_ts_dn_chain: [16]i32 = @splat(-1);
-        var s_ts_sc_proj_gu_chain: [16]i32 = @splat(-1);
-        var s_ts_sc_proj_dn_chain: [16]i32 = @splat(-1);
-        var s_ts_gu_chain_sc: [16]i32 = @splat(-1);
-        var s_ts_dn_chain_sc: [16]i32 = @splat(-1);
+        var s_ts_gu_chain: [40]i32 = @splat(-1);
+        var s_ts_dn_chain: [40]i32 = @splat(-1);
+        var s_ts_sc_proj_gu_chain: [40]i32 = @splat(-1);
+        var s_ts_sc_proj_dn_chain: [40]i32 = @splat(-1);
+        var s_ts_gu_chain_sc: [40]i32 = @splat(-1);
+        var s_ts_dn_chain_sc: [40]i32 = @splat(-1);
         const envHgFlag = struct {
             fn read(name: [*:0]const u8, fallback: bool) bool {
                 if (std.c.getenv(name)) |v| {
@@ -5501,6 +5516,9 @@ pub const VkQwen4Engine = struct {
             }
         }.read;
         const hg_all_cfg = envHgFlag("TF_VK_HOST_GAP_ALL", false);
+        const one_submit_cfg = envHgFlag("TF_VK_ONE_SUBMIT", false);
+        const lora_chain_cfg = envHgFlag("TF_VK_LORA_CHAIN", one_submit_cfg);
+        const heretic_folded_req = envHgFlag("TF_VK_HERETIC_FOLDED_MOE_COL", false);
         const adaptive_chain_cfg = envHgFlag("TF_VK_ADAPTIVE_CHAIN", hg_all_cfg);
         const fast_evict_cfg = envHgFlag("TF_VK_FAST_EVICT", hg_all_cfg);
         const pin_big_core_cfg = envHgFlag("TF_VK_PIN_BIG_CORE", hg_all_cfg);
@@ -5509,11 +5527,17 @@ pub const VkQwen4Engine = struct {
         const chain_layers_req: u32 = blk_cr: {
             if (std.c.getenv("TF_VK_CHAIN_LAYERS")) |v| {
                 const parsed = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 4;
-                break :blk_cr @min(@as(u32, 16), parsed);
+                break :blk_cr @min(perf_runtime.MAX_CHAIN_LAYERS, parsed);
             }
+            if (one_submit_cfg) break :blk_cr perf_runtime.MAX_CHAIN_LAYERS;
             break :blk_cr if (adaptive_chain_cfg) 16 else 4;
         };
-        const chain_slots_alloc: u32 = if (chain_layers_req > 6) 16 else 6;
+        const chain_slots_alloc: u32 = if (one_submit_cfg or chain_layers_req > 16)
+            perf_runtime.MAX_CHAIN_LAYERS
+        else if (chain_layers_req > 6)
+            16
+        else
+            6;
         ec.fast_evict = fast_evict_cfg;
         if (std.c.getenv("TF_VK_EVICT_SAMPLE")) |v| {
             ec.evict_sample_k = @max(@as(usize, 16), @min(@as(usize, 512), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 64));
@@ -7131,6 +7155,7 @@ pub const VkQwen4Engine = struct {
             eng.s_ts_dn_spec_miss = ts_sets[9];
             eng.ts_has_sidecars = t.has_sidecars;
             eng.ts_has_bitcos = t.has_bitcos;
+            eng.ts_heretic_moe_folded = t.has_heretic_moe_folded;
             eng.ts_layer_has_sc = t.layer_has_sc;
             eng.ts_max_gu_rank = t.max_gu_rank;
             eng.ts_max_dn_rank = t.max_dn_rank;
@@ -7162,6 +7187,8 @@ pub const VkQwen4Engine = struct {
             eng.chain_layers_max = chain_layers_req;
             eng.chain_slots_alloc = chain_slots_alloc;
             eng.adaptive_chain = adaptive_chain_cfg;
+            eng.one_submit = one_submit_cfg;
+            eng.lora_chain = lora_chain_cfg;
             eng.chain_ctrl = perf_runtime.AdaptiveChainController.init(adaptive_chain_cfg, chain_layers_req);
             eng.pin_big_core = pin_big_core_cfg;
             eng.smart_sync = smart_sync_cfg;
@@ -7172,10 +7199,13 @@ pub const VkQwen4Engine = struct {
                 break :blk_amh if (smart_sync_cfg) 2 else 1;
             };
             eng.host_timing_on = host_timing_cfg or (c.tf_vk_l0_host_timing_enabled(vk) != 0);
-            if (eng.adaptive_chain or ec.fast_evict or eng.pin_big_core or eng.smart_sync or eng.host_timing_on) {
-                std.debug.print("VK_HOST_GAP_CFG adaptive_chain={d} chain_max={d} fast_evict={d} sample_k={d} pin_big={d} smart_sync={d} aux_min_hit={d} host_timing={d}\n", .{
+            if (eng.one_submit or eng.lora_chain or eng.adaptive_chain or ec.fast_evict or eng.pin_big_core or eng.smart_sync or eng.host_timing_on) {
+                std.debug.print("VK_HOST_GAP_CFG one_submit={d} lora_chain={d} adaptive_chain={d} chain_max={d} chain_slots={d} fast_evict={d} sample_k={d} pin_big={d} smart_sync={d} aux_min_hit={d} host_timing={d}\n", .{
+                    @intFromBool(eng.one_submit),
+                    @intFromBool(eng.lora_chain),
                     @intFromBool(eng.adaptive_chain),
                     eng.chain_layers_max,
+                    eng.chain_slots_alloc,
                     @intFromBool(ec.fast_evict),
                     ec.evict_sample_k,
                     @intFromBool(eng.pin_big_core),
@@ -7249,14 +7279,25 @@ pub const VkQwen4Engine = struct {
                     hs.s_moe_act_col = c.tf_vk_l0_make_set(vk, c.VK_PIPE_HERETIC_COL_SCALE, &[_]i32{ b_moe_act.id, b_hmc.id, b_picks.id }, 3);
                     if (eng.ck) |*k| k.moe_mb_on = false;
                 }
-                std.debug.print("VK_HERETIC_READY layers={d}..{d} rank={d} scale={d:.3} experts_only={d} attn_col={d} moe_col={d}\n", .{
+                if (heretic_folded_req) {
+                    if (eng.ts_heretic_moe_folded) {
+                        eng.heretic_folded_moe_col = true;
+                        std.debug.print("VK_HERETIC_MOE_COL_FOLDED on (non-byte-identical pack-time fold active; runtime heretic_col_scale skipped, chaining unblocked)\n", .{});
+                    } else {
+                        std.debug.print("VK_HERETIC_WARN TF_VK_HERETIC_FOLDED_MOE_COL=1 ignored: TS pack lacks has_heretic_moe_folded_flag (keep runtime heretic_col_scale)\n", .{});
+                    }
+                } else if (eng.ts_heretic_moe_folded and hpack.hdr.hasMoeColScale()) {
+                    std.debug.print("VK_HERETIC_WARN TS pack already has folded moe_col_scale while .tshe still has FLAG_MOE_COL_SCALE; set TF_VK_HERETIC_FOLDED_MOE_COL=1 or use stripped .tshe to avoid double-scaling\n", .{});
+                }
+                std.debug.print("VK_HERETIC_READY layers={d}..{d} rank={d} scale={d:.3} experts_only={d} attn_col={d} moe_col={d} moe_col_folded={d}\n", .{
                     hpack.hdr.start_layer,
                     hpack.hdr.end_layer,
                     hpack.hdr.rank,
                     hscale,
                     @intFromBool(hpack.isExpertsOnly()),
                     @intFromBool(hpack.hdr.hasAttnColScale()),
-                    @intFromBool(hpack.hdr.hasMoeColScale()),
+                    @intFromBool(hpack.hdr.hasMoeColScale() and !eng.heretic_folded_moe_col),
+                    @intFromBool(eng.heretic_folded_moe_col),
                 });
                 eng.heretic_state = hs;
             }
@@ -8560,11 +8601,13 @@ pub const VkQwen4Engine = struct {
     const PcHereticCol = extern struct { dim: u32, topk: u32, pick_stride: u32, scale_off: u32, mode: u32 };
 
     inline fn hasHereticMoeCol(eng: *const VkQwen4Engine) bool {
+        if (eng.heretic_folded_moe_col) return false;
         const hs = eng.heretic_state orelse return false;
         return hs.pack.hdr.hasMoeColScale();
     }
 
     inline fn hasHereticMoeColForLayer(eng: *const VkQwen4Engine, layer_idx: usize) bool {
+        if (eng.heretic_folded_moe_col) return false;
         const hs = eng.heretic_state orelse return false;
         return hs.pack.hdr.hasMoeColScale() and hs.pack.layerFor(layer_idx) != null;
     }
@@ -8836,6 +8879,26 @@ pub const VkQwen4Engine = struct {
             .scale = lst.adapter.scale,
         };
         c.tf_vk_l0_dispatch_ind_nb(eng.vk, c.VK_PIPE_LORA_A, lst.s_a_mixed, &pc_a, @sizeOf(PcLoraA), ibuf, sb + 26 * 16);
+    }
+
+    /// Indirect unfused LoRA B for `linear_attn.in_proj_z` (slot 29, overlapped with GDN_FRONT_M2 when
+    /// fused `s_gdn_recur_m2_lora` is unavailable so LoRA layers never break chaining).
+    fn dispatchLoraInProjZBIndNb(eng: *VkQwen4Engine, ls: LayerSets, ibuf: i32, sb: u64) void {
+        const lst = &(eng.lora_state orelse return);
+        if (!ls.is_linear) return;
+        const slot = lst.adapter.layer(ls.layer_idx).get(.lin_in_proj_z) orelse return;
+        if (lst.s_b_gdn_in < 0) return;
+        const pc_b: PcLoraBAdd = .{
+            .out_dim = eng.VW,
+            .rank = slot.rank,
+            .b_off = slot.b_off,
+            .h_off = 0,
+            .y_off = eng.CH,
+            .y_stride = eng.PW_STRIDE,
+            .n_tok = 2,
+            .tok_off = 0,
+        };
+        c.tf_vk_l0_dispatch_ind_nb(eng.vk, c.VK_PIPE_LORA_B_ADD, lst.s_b_gdn_in, &pc_b, @sizeOf(PcLoraBAdd), ibuf, sb + 29 * 16);
     }
 
     fn dispatchGdnRecurM2(eng: *VkQwen4Engine, ls: LayerSets, commit_both: bool) void {
@@ -9228,6 +9291,21 @@ pub const VkQwen4Engine = struct {
         }
     }
 
+    /// Exact X grid for chained indirect shared_gate_up_act_*_lora (slot 27), covering both
+    /// fused M=2 pipelines (`s_sh_gua_m2_lora`) and unfused fallback pipelines (`s_sh_gua_lora`).
+    fn shGuaLoraIndGx(eng: *const VkQwen4Engine, ls: LayerSets) u32 {
+        if (!eng.hasLoraShGua(ls.layer_idx)) {
+            return if (ls.ts_sh_gua) (eng.MI + 3) / 4 else (eng.MI + 7) / 8;
+        }
+        if (ls.ts_sh_gua) {
+            return if (ls.s_sh_gua_m2_lora >= 0) (eng.MI + 3) / 4 else (eng.MI + 1) / 2;
+        }
+        if (eng.q4_mode) {
+            return if (ls.s_sh_gua_m2_lora >= 0) (eng.MI + 7) / 8 else (eng.MI + 3) / 4;
+        }
+        return (eng.MI + 7) / 8;
+    }
+
     fn dispatchSharedGuaIndNb(eng: *VkQwen4Engine, ls: LayerSets, ibuf: i32, sb: u64) void {
         if (eng.lora_state) |*lst| {
             const lm = lst.adapter.layer(ls.layer_idx);
@@ -9247,14 +9325,19 @@ pub const VkQwen4Engine = struct {
                     .hu_off = lst.h_half_stride,
                 };
                 if (ls.ts_sh_gua) {
-                    c.tf_vk_l0_dispatch_ind_nb(eng.vk, c.VK_PIPE_SHARED_GUA_P953_M2_LORA, ls.s_sh_gua_m2_lora, &pc_sgl, @sizeOf(PcShGuaLora), ibuf, sb + 27 * 16);
+                    if (ls.s_sh_gua_m2_lora >= 0) {
+                        c.tf_vk_l0_dispatch_ind_nb(eng.vk, c.VK_PIPE_SHARED_GUA_P953_M2_LORA, ls.s_sh_gua_m2_lora, &pc_sgl, @sizeOf(PcShGuaLora), ibuf, sb + 27 * 16);
+                    } else {
+                        c.tf_vk_l0_dispatch_ind_nb(eng.vk, c.VK_PIPE_SHARED_GUA_P953_LORA, ls.s_sh_gua_lora, &pc_sgl, @sizeOf(PcShGuaLora), ibuf, sb + 27 * 16);
+                    }
                     return;
                 }
-                if (ls.s_sh_gua_m2_lora >= 0) {
+                if (eng.q4_mode and ls.s_sh_gua_m2_lora >= 0) {
                     c.tf_vk_l0_dispatch_ind_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_M2_LORA, ls.s_sh_gua_m2_lora, &pc_sgl, @sizeOf(PcShGuaLora), ibuf, sb + 27 * 16);
                     return;
                 }
-                c.tf_vk_l0_dispatch_ind_nb(eng.vk, c.VK_PIPE_SHARED_GUA_Q4_LORA, ls.s_sh_gua_lora, &pc_sgl, @sizeOf(PcShGuaLora), ibuf, sb + 27 * 16);
+                const p_fb: u32 = if (eng.q4_mode) c.VK_PIPE_SHARED_GUA_Q4_LORA else c.VK_PIPE_SHARED_GUA_LORA;
+                c.tf_vk_l0_dispatch_ind_nb(eng.vk, p_fb, ls.s_sh_gua_lora, &pc_sgl, @sizeOf(PcShGuaLora), ibuf, sb + 27 * 16);
                 return;
             }
         }
@@ -10242,6 +10325,8 @@ pub const VkQwen4Engine = struct {
         eng.hg_chain_post_ns = 0;
         eng.hg_chain_rec = 0;
         eng.hg_chain_exec = 0;
+        eng.hg_one_submit_hits = 0;
+        eng.hg_one_submit_tries = 0;
         eng.hg_mtp_ns = 0;
         eng.hg_post_step_ns = 0;
         eng.hg_cpu_prime = 0;
@@ -10256,11 +10341,12 @@ pub const VkQwen4Engine = struct {
         eng.hg_post_step_ns += post_ns;
     }
 
-    pub fn hostGapDump(eng: *const VkQwen4Engine, units: u64) void {
+    pub fn hostGapDump(eng: *const VkQwen4Engine, units: u64, gen_tokens: u64, dec_ms: u64) void {
         if (!eng.host_timing_on) return;
         var ht: c.TfVkHostTiming = .{};
         c.tf_vk_l0_host_timing_get(eng.vk, &ht);
         const denom: f64 = @floatFromInt(@max(@as(u64, 1), units));
+        const tok_denom: f64 = @floatFromInt(@max(@as(u64, 1), gen_tokens));
         const ms = struct {
             fn f(ns: u64, d: f64) f64 {
                 return @as(f64, @floatFromInt(ns)) / 1e6 / d;
@@ -10270,10 +10356,14 @@ pub const VkQwen4Engine = struct {
         const ev_vis = eng.ec.evict_slots_visited -| eng.hg_evict_vis0;
         const tot_cpu = eng.hg_cpu_prime + eng.hg_cpu_other;
         const prime_pct: f64 = if (tot_cpu > 0) @as(f64, @floatFromInt(eng.hg_cpu_prime)) * 100.0 / @as(f64, @floatFromInt(tot_cpu)) else 0.0;
+        const total_submits = ht.submits + ht.aux_submits;
+        const submits_per_tok: f64 = @as(f64, @floatFromInt(total_submits)) / tok_denom;
+        const ms_per_tok: f64 = if (gen_tokens > 1) @as(f64, @floatFromInt(dec_ms)) / @as(f64, @floatFromInt(gen_tokens - 1)) else @as(f64, @floatFromInt(dec_ms));
         std.debug.print(
-            "VK_HOST_GAP steps={d} begin_ms={d:.2} rec_ms={d:.2} end_ms={d:.2} submit_ms={d:.2} wait_ms={d:.2} aux_ms={d:.2} emb_ple_ms={d:.2} plan_ms={d:.2} ufs_io_ms={d:.2} chain_post_ms={d:.2} mtp_ms={d:.2} post_step_ms={d:.2} submits={d:.2} aux_submits={d:.2} chain_exec={d}/{d} evict_scans={d:.1} evict_slots={d:.0} set_skip={d} prime_pct={d:.1}\n",
+            "VK_HOST_GAP steps={d} tokens={d} begin_ms={d:.2} rec_ms={d:.2} end_ms={d:.2} submit_ms={d:.2} wait_ms={d:.2} aux_ms={d:.2} emb_ple_ms={d:.2} plan_ms={d:.2} ufs_io_ms={d:.2} chain_post_ms={d:.2} mtp_ms={d:.2} post_step_ms={d:.2} submits={d:.2} aux_submits={d:.2} submits_per_tok={d:.2} ms_per_tok={d:.2} one_submit={d}/{d} chain_exec={d}/{d} evict_scans={d:.1} evict_slots={d:.0} set_skip={d} prime_pct={d:.1}\n",
             .{
                 units,
+                gen_tokens,
                 ms(ht.begin_ns, denom),
                 ms(ht.rec_ns, denom),
                 ms(ht.end_ns, denom),
@@ -10288,6 +10378,10 @@ pub const VkQwen4Engine = struct {
                 ms(eng.hg_post_step_ns, denom),
                 @as(f64, @floatFromInt(ht.submits)) / denom,
                 @as(f64, @floatFromInt(ht.aux_submits)) / denom,
+                submits_per_tok,
+                ms_per_tok,
+                eng.hg_one_submit_hits,
+                eng.hg_one_submit_tries,
                 eng.hg_chain_exec,
                 eng.hg_chain_rec,
                 @as(f64, @floatFromInt(ev_scans)) / denom,
@@ -10710,9 +10804,13 @@ pub const VkQwen4Engine = struct {
             .sc_gu_gx = if (sc_l) eng.ts_max_gu_rank >> 5 else 0,
             .sc_dn_gx = if (sc_l) eng.ts_max_dn_rank >> 1 else 0,
             .lora_rank = if (eng.lora_state) |*lst| lst.adapter.max_rank else 0,
-            .body_flags = if (body_ts) 1 else 0,
+            .body_flags = (if (body_ts) @as(u32, 1) else 0) |
+                (if (ls_next.has_ple and ls_next.ts_ple_key) @as(u32, 4) else 0) |
+                (if (ls_next.has_ple and ls_next.ts_ple_val) @as(u32, 8) else 0),
             .lm_spec_gx = 0,
             .attn_rot_gx = attn_out_dim / 2048,
+            .ple_rot_gx = if (ls_next.has_ple and (ls_next.ts_ple_key or ls_next.ts_ple_val)) @as(u32, @intCast(eng.mc.ple_dim / 2048)) else 0,
+            .sh_gua_lora_gx = eng.shGuaLoraIndGx(ls),
         };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_CHAIN_PLAN_M2, eng.s_chain_plan, &pc_cp, @sizeOf(PcChainPlanM2), 1, 1, 1);
         c.tf_vk_l0_barrier_ind(vk);
@@ -10784,8 +10882,32 @@ pub const VkQwen4Engine = struct {
         if (!sh_dn_fused) eng.dispatchLoraShDownBInd(ls, ibuf, sb);
         eng.dispatchMoeCombineInd(Lc, ibuf, sb);
 
-        // Front of Lc+1 (all indirect, 0 extra LoRA barriers, starting with fused writeback+attn_norm do_wb=1!)
-        const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = 1, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
+        // Front of Lc+1 (all indirect, 0 extra LoRA barriers; when ls_next.has_ple, run standalone writeback + PLE before attn_norm!)
+        var attn_do_wb: u32 = 1;
+        if (ls_next.has_ple) {
+            const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), ibuf, sb + 36 * 16);
+            if (ls_next.ts_ple_key or ls_next.ts_ple_val) {
+                const pr_p: PcTsRot = .{ .len = @intCast(eng.mc.ple_dim), .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_TS_ROT_BF16, eng.s_body_rot_ple, &pr_p, @sizeOf(PcTsRot), ibuf, sb + 37 * 16);
+            }
+            const pc_pk: PcQ8M2 = .{ .n = eng.W, .k = @intCast(eng.mc.ple_dim), .out_off = 0, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
+            const pc_pv: PcQ8M2 = .{ .n = eng.D, .k = @intCast(eng.mc.ple_dim), .out_off = eng.W, .act = 0, .streams = eng.S, .y_stride = eng.W + eng.D };
+            const p_pk: u32 = if (ls_next.ts_ple_key) c.VK_PIPE_P953_GEMV_M2 else eng.p_gemv_m2;
+            const p_pv: u32 = if (ls_next.ts_ple_val) c.VK_PIPE_P953_GEMV_M2 else eng.p_gemv_m2;
+            const pv_ind_slot: u64 = if (ls_next.ts_ple_val == body_ts) 5 else 10;
+            c.tf_vk_l0_dispatch_ind_nb(vk, p_pk, ls_next.s_ple_key, &pc_pk, @sizeOf(PcQ8M2), ibuf, sb + 38 * 16);
+            c.tf_vk_l0_dispatch_ind_nb(vk, p_pv, ls_next.s_ple_val, &pc_pv, @sizeOf(PcQ8M2), ibuf, sb + pv_ind_slot * 16);
+            c.tf_vk_l0_barrier(vk);
+            const pc_pg: PcPleGate = .{ .hidden = eng.D, .streams = eng.S, .eps = eng.mc.eps };
+            c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_PLE_GATE, ls_next.s_ple_gate, &pc_pg, @sizeOf(PcPleGate), ibuf, sb + 9 * 16);
+            c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_PLE_GATE, ls_next.s_ple_gate_t1, &pc_pg, @sizeOf(PcPleGate), ibuf, sb + 9 * 16);
+            c.tf_vk_l0_barrier(vk);
+            const pc_pc: PcPleConvM2 = .{ .wide = eng.W, .taps = @intCast(eng.mc.ple_conv), .dil = @intCast(eng.mc.ngram), .cur_bank = eng.cur_bank };
+            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_PLE_CONV_M2, ls_next.s_ple_conv, &pc_pc, @sizeOf(PcPleConvM2), ibuf, sb + 39 * 16);
+            attn_do_wb = 0;
+        }
+        const pc_an: PcWbNormM2 = .{ .hidden = eng.D, .streams = eng.S, .do_wb = attn_do_wb, .round_hf = 1, .eps = eng.mc.eps, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch_ind(vk, p_norm_m2, ls_next.s_attn_norm, &pc_an, @sizeOf(PcWbNormM2), ibuf, sb + 7 * 16);
         const pc_ad: PcQ8M2 = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR };
         c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_sn_m2, ls_next.s_attn_down, &pc_ad, @sizeOf(PcQ8M2), ibuf, sb + 8 * 16);
@@ -10811,7 +10933,13 @@ pub const VkQwen4Engine = struct {
             c.tf_vk_l0_dispatch_ind_nb(vk, p_dense_m2, ls_next.s_gdn_proj, &pc_proj, @sizeOf(PcQ8M2), ibuf, sb + 11 * 16);
             c.tf_vk_l0_barrier(vk);
             const pc_gf: PcGdnFrontM2 = .{ .keys = @intCast(eng.mc.key_heads), .values = eng.VH, .conv_bf16 = @intFromBool(eng.conv_bf16), .cur_bank = eng.cur_bank, .x_stride = eng.PW_STRIDE };
-            c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_GDN_FRONT_M2, ls_next.s_gdn_front, &pc_gf, @sizeOf(PcGdnFrontM2), ibuf, sb + 12 * 16);
+            if (eng.hasLoraInProjZ(ls_next) and ls_next.s_gdn_recur_m2_lora < 0) {
+                c.tf_vk_l0_dispatch_ind_nb(vk, c.VK_PIPE_GDN_FRONT_M2, ls_next.s_gdn_front, &pc_gf, @sizeOf(PcGdnFrontM2), ibuf, sb + 12 * 16);
+                eng.dispatchLoraInProjZBIndNb(ls_next, ibuf, sb);
+                c.tf_vk_l0_barrier(vk);
+            } else {
+                c.tf_vk_l0_dispatch_ind(vk, c.VK_PIPE_GDN_FRONT_M2, ls_next.s_gdn_front, &pc_gf, @sizeOf(PcGdnFrontM2), ibuf, sb + 12 * 16);
+            }
             eng.dispatchGdnRecurM2Ind(ls_next, ibuf, sb);
             eng.dispatchLoraAttnOutAIndNb(ls_next, ibuf, sb);
             if (body_ts) {
@@ -10916,6 +11044,8 @@ pub const VkQwen4Engine = struct {
             .body_flags = (if (body_ts) @as(u32, 1) else 0) | (if (head_ts) @as(u32, 2) else 0),
             .lm_spec_gx = (eng.lm_spec_count + 1) / 2,
             .attn_rot_gx = 0,
+            .ple_rot_gx = 0,
+            .sh_gua_lora_gx = eng.shGuaLoraIndGx(ls),
         };
         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_TS_CHAIN_PLAN_M2, eng.s_chain_plan, &pc_cp, @sizeOf(PcChainPlanM2), 1, 1, 1);
         c.tf_vk_l0_barrier_ind(vk);
@@ -11075,6 +11205,20 @@ pub const VkQwen4Engine = struct {
         }
     }
 
+    inline fn canChainLoraShGua(eng: *const VkQwen4Engine, Lc: usize) bool {
+        if (!eng.hasLoraShGua(Lc)) return true;
+        if (eng.layers[Lc].s_sh_gua_m2_lora >= 0) return true;
+        return eng.lora_chain and eng.layers[Lc].s_sh_gua_lora >= 0;
+    }
+
+    inline fn canChainLoraInProjZ(eng: *const VkQwen4Engine, lsn: LayerSets) bool {
+        if (!lsn.is_linear or !eng.hasLoraInProjZ(lsn)) return true;
+        if (lsn.s_gdn_recur_m2_lora >= 0) return true;
+        if (!eng.lora_chain) return false;
+        const lst = &(eng.lora_state orelse return false);
+        return lst.s_b_gdn_in >= 0;
+    }
+
     pub fn stepPair(eng: *VkQwen4Engine, tok0: u32, tok1: u32, force_accept: ?bool, want_logits: bool) !struct { id0: u32, id1: u32, accepted: bool } {
         if (eng.pin_big_core and !eng.main_pinned) {
             _ = c.tf_vk_pin_big_core(1);
@@ -11107,46 +11251,140 @@ pub const VkQwen4Engine = struct {
         const st_loads0 = eng.ec.loads;
         const st_miss0 = eng.ec.misses;
         const lora_gp0 = loraGpuProfOn(eng);
-        if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
-        if (lora_gp0) {
-            c.tf_vk_l0_ts_reset(eng.vk, 10);
-            eng.lora_ts_base = 0;
-            eng.lora_gp_armed = true;
-        }
-        eng.recordFrontM2(eng.layers[0], 0, false);
-        eng.lora_gp_armed = false;
-        // Submit L=0 front asynchronously and overlap cached/8-thread-parallel Layer-1 PLE lookups with L=0 GPU execution!
+        const gp0 = st_on and gpuProfOn();
+        const use_hit_ovl0 = eng.ts_on and eng.hit_overlap and !eng.hasHereticMoeCol();
+        const can_one_submit = eng.one_submit and use_hit_ovl0 and eng.q4_mode and (!eng.body_on or eng.body_all_ts) and !gp0 and !lora_gp0 and eng.ts_check_left == 0 and eng.s_chain_plan >= 0 and eng.s_route_topk_m2 >= 0 and want_logits and dry_n0 == 0 and dry_n1 == 0;
+        const one_submit_depth: u32 = blk_osd: {
+            if (!can_one_submit) break :blk_osd 0;
+            const cap: u32 = @min(@as(u32, @intCast(eng.mc.layers)), @min(eng.chain_layers_max, eng.chain_slots_alloc));
+            if (eng.adaptive_chain) break :blk_osd eng.chain_ctrl.nextDepth(false, cap);
+            break :blk_osd cap;
+        };
+
         var saved_ple_tail = eng.ple_tail_toks;
-        if (eng.mc.ple[1]) {
-            if (c.tf_vk_l0_submit_async(eng.vk) != 0) return error.VkSubmitFailed;
-            var ple_ids0: [16]usize = undefined;
-            var ple_ids1: [16]usize = undefined;
-            try eng.ple_policy.step(&eng.ple_tail_toks, tok0, &ple_ids0);
-            saved_ple_tail = eng.ple_tail_toks;
-            try eng.ple_policy.step(&eng.ple_tail_toks, tok1, &ple_ids1);
-            const head_w = eng.mc.ple_dim / ple_ids0.len;
-            const ple_dst0 = eng.b_ple_emb.asU16()[0..eng.mc.ple_dim];
-            const ple_dst1 = eng.b_ple_emb.asU16()[eng.mc.ple_dim .. 2 * eng.mc.ple_dim];
-            const hg_ple0: u64 = if (hg_on) nowNs() else 0;
-            try eng.ec.lookupPlePairCached(&eng.r, &ple_ids0, &ple_ids1, ple_dst0, ple_dst1, head_w, eng.ple_info);
-            if (hg_on) eng.hg_emb_ple_ns += nowNs() - hg_ple0;
-            if (c.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
-        } else {
-            if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
-        }
-        if (lora_gp0) {
-            var tms0: [10]f64 = undefined;
-            if (c.tf_vk_l0_ts_read(eng.vk, 10, &tms0) == 0) {
-                lora_timing.ms_proj_a += tms0[1] - tms0[0];
-                lora_timing.ms_recur_b += tms0[3] - tms0[2];
-                lora_timing.ms_wout_a += tms0[5] - tms0[4];
-                lora_timing.ms_standalone += tms0[7] - tms0[6];
-                lora_timing.ms_wbnorm_b += tms0[9] - tms0[8];
+        var L: usize = 0;
+        if (one_submit_depth > 0) {
+            // One-submit-per-step path (TF_VK_ONE_SUBMIT=1): join any prior bg prefetch, populate Layer-1
+            // PLE embeddings before begin, then record L=0 front + chain L=0..39 + final head in 1 submit.
+            if (eng.ec.bg_active) eng.ec.waitBgPrefetch(&eng.r);
+            if (eng.mc.ple[1]) {
+                var ple_ids0: [16]usize = undefined;
+                var ple_ids1: [16]usize = undefined;
+                try eng.ple_policy.step(&eng.ple_tail_toks, tok0, &ple_ids0);
+                saved_ple_tail = eng.ple_tail_toks;
+                try eng.ple_policy.step(&eng.ple_tail_toks, tok1, &ple_ids1);
+                const head_w = eng.mc.ple_dim / ple_ids0.len;
+                const ple_dst0 = eng.b_ple_emb.asU16()[0..eng.mc.ple_dim];
+                const ple_dst1 = eng.b_ple_emb.asU16()[eng.mc.ple_dim .. 2 * eng.mc.ple_dim];
+                const hg_ple0: u64 = if (hg_on) nowNs() else 0;
+                try eng.ec.lookupPlePairCached(&eng.r, &ple_ids0, &ple_ids1, ple_dst0, ple_dst1, head_w, eng.ple_info);
+                if (hg_on) eng.hg_emb_ple_ns += nowNs() - hg_ple0;
             }
-        }
-        if (st_on) {
-            step_timing.front_ns += nowNs() - st_t0;
-            step_timing.submits += 1;
+            if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
+            eng.recordFrontM2(eng.layers[0], 0, false);
+            var os_chained: u32 = 0;
+            while (os_chained < one_submit_depth) {
+                const Lc: usize = os_chained;
+                if (Lc >= eng.mc.layers) break;
+                if (eng.hasHereticMoeColForLayer(Lc)) break;
+                if (!eng.canChainLoraShGua(Lc)) break;
+                if (Lc + 1 == eng.mc.layers) {
+                    eng.recordChainFinalM2(os_chained);
+                    os_chained += 1;
+                    break;
+                }
+                if (eng.hasHereticAttnColForLayer(Lc + 1)) break;
+                const lsn = eng.layers[Lc + 1];
+                if (lsn.is_linear and lsn.s_gdn_proj < 0) break;
+                if (!eng.canChainLoraInProjZ(lsn)) break;
+                if (!lsn.is_linear and (lsn.s_qsa_qkv < 0 or lsn.s_qsa_prep_m2 < 0 or lsn.s_qsa_attn_m2 < 0)) break;
+                eng.recordChainLayerM2(Lc, os_chained);
+                os_chained += 1;
+            }
+            if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
+            if (st_on) {
+                step_timing.front_ns += nowNs() - st_t0;
+                step_timing.submits += 1;
+            }
+            if (eng.ec.audit_on and os_chained > 0) {
+                eng.ec.auditCheckChainedBase(0, os_chained, eng.b_ind_chain.asU32(), eng.b_union_chain.asU32());
+            }
+            var os_exec: u32 = 0;
+            if (os_chained > 0) {
+                const hg_c0: u64 = if (hg_on) nowNs() else 0;
+                const ind = eng.b_ind_chain.asU32();
+                for (0..os_chained) |ci| {
+                    const ok_u = ind[ci * 160 + 76];
+                    if (ok_u == 0) break;
+                    const Lc: usize = ci;
+                    if (loraTimingOn(eng)) eng.accountChainedLoraLayer(Lc, Lc + 1 < eng.mc.layers);
+                    eng.ec.ageHeat(Lc);
+                    for (0..ok_u) |ui| {
+                        const packed_e = ind[ci * 160 + 80 + ui];
+                        const eid = packed_e & 0xffff;
+                        const cnt = packed_e >> 16;
+                        const key = Lc * 256 + eid;
+                        const pslot = eng.ec.key_to_slot[key];
+                        if (pslot >= 0) eng.ec.touchLru(pslot);
+                        if (eng.ec.evict_lfu) eng.ec.heat[key] +|= cnt << 16;
+                        eng.ec.heat_total[key] +|= cnt;
+                        eng.ec.hits += 1;
+                    }
+                    os_exec += 1;
+                }
+                if (hg_on) eng.hg_chain_post_ns += nowNs() - hg_c0;
+            }
+            if (eng.adaptive_chain) {
+                eng.chain_ctrl.observe(os_chained, os_exec);
+            }
+            if (hg_on) {
+                eng.hg_chain_rec += os_chained;
+                eng.hg_chain_exec += os_exec;
+                eng.hg_one_submit_tries += 1;
+                if (os_exec == eng.mc.layers) eng.hg_one_submit_hits += 1;
+            }
+            L = os_exec;
+        } else {
+            if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
+            if (lora_gp0) {
+                c.tf_vk_l0_ts_reset(eng.vk, 10);
+                eng.lora_ts_base = 0;
+                eng.lora_gp_armed = true;
+            }
+            eng.recordFrontM2(eng.layers[0], 0, false);
+            eng.lora_gp_armed = false;
+            // Submit L=0 front asynchronously and overlap cached/8-thread-parallel Layer-1 PLE lookups with L=0 GPU execution!
+            if (eng.mc.ple[1]) {
+                if (c.tf_vk_l0_submit_async(eng.vk) != 0) return error.VkSubmitFailed;
+                var ple_ids0: [16]usize = undefined;
+                var ple_ids1: [16]usize = undefined;
+                try eng.ple_policy.step(&eng.ple_tail_toks, tok0, &ple_ids0);
+                saved_ple_tail = eng.ple_tail_toks;
+                try eng.ple_policy.step(&eng.ple_tail_toks, tok1, &ple_ids1);
+                const head_w = eng.mc.ple_dim / ple_ids0.len;
+                const ple_dst0 = eng.b_ple_emb.asU16()[0..eng.mc.ple_dim];
+                const ple_dst1 = eng.b_ple_emb.asU16()[eng.mc.ple_dim .. 2 * eng.mc.ple_dim];
+                const hg_ple0: u64 = if (hg_on) nowNs() else 0;
+                try eng.ec.lookupPlePairCached(&eng.r, &ple_ids0, &ple_ids1, ple_dst0, ple_dst1, head_w, eng.ple_info);
+                if (hg_on) eng.hg_emb_ple_ns += nowNs() - hg_ple0;
+                if (c.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
+            } else {
+                if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
+            }
+            if (lora_gp0) {
+                var tms0: [10]f64 = undefined;
+                if (c.tf_vk_l0_ts_read(eng.vk, 10, &tms0) == 0) {
+                    lora_timing.ms_proj_a += tms0[1] - tms0[0];
+                    lora_timing.ms_recur_b += tms0[3] - tms0[2];
+                    lora_timing.ms_wout_a += tms0[5] - tms0[4];
+                    lora_timing.ms_standalone += tms0[7] - tms0[6];
+                    lora_timing.ms_wbnorm_b += tms0[9] - tms0[8];
+                }
+            }
+            if (st_on) {
+                step_timing.front_ns += nowNs() - st_t0;
+                step_timing.submits += 1;
+            }
         }
 
         const picks_u32 = eng.b_picks.asU32();
@@ -11155,7 +11393,6 @@ pub const VkQwen4Engine = struct {
         const pf_picks1_u32 = pf_picks_u32[PICKS_STRIDE_B / 4 ..];
         var saved_pf0: [16]u32 = undefined;
         var saved_pf1: [16]u32 = undefined;
-        var L: usize = 0;
         while (L < eng.mc.layers) {
             const ls = eng.layers[L];
             var bg_still_running = false;
@@ -11380,26 +11617,26 @@ pub const VkQwen4Engine = struct {
                     eng.chain_ctrl.nextDepth(check_miss_n > 0, pf_cap)
                 else
                     pf_cap;
-                const min_chain_l: usize = if (eng.adaptive_chain) 1 else 2;
+                const min_chain_l: usize = if (eng.adaptive_chain or eng.one_submit) 1 else 2;
                 if (use_hit_overlap and eng.q4_mode and (!eng.body_on or eng.body_all_ts) and can_chain_pf and !gp_any and eng.ts_check_left == 0 and max_chain_here > 0 and eng.s_chain_plan >= 0 and eng.s_route_topk_m2 >= 0) {
                     while (n_chained < max_chain_here and n_chained < eng.chain_slots_alloc) {
                         const Lc = L + 1 + n_chained;
                         if (Lc < min_chain_l or Lc >= eng.mc.layers) break;
                         if (eng.hasHereticMoeColForLayer(Lc)) break;
-                        if (eng.hasLoraShGua(Lc) and eng.layers[Lc].s_sh_gua_m2_lora < 0) break;
+                        if (!eng.canChainLoraShGua(Lc)) break;
                         if (Lc + 1 == eng.mc.layers) {
-                            const lc_ple_ok = eng.adaptive_chain or !eng.layers[Lc].has_ple;
+                            const lc_ple_ok = eng.adaptive_chain or eng.one_submit or !eng.layers[Lc].has_ple;
                             if (want_logits and dry_n0 == 0 and dry_n1 == 0 and lc_ple_ok) {
                                 eng.recordChainFinalM2(n_chained);
                                 n_chained += 1;
                             }
                             break;
                         }
-                        if ((!eng.adaptive_chain and eng.layers[Lc].has_ple) or eng.layers[Lc + 1].has_ple) break;
+                        if ((!eng.adaptive_chain and !eng.one_submit and eng.layers[Lc].has_ple) or (!eng.one_submit and eng.layers[Lc + 1].has_ple)) break;
                         if (eng.hasHereticAttnColForLayer(Lc + 1)) break;
                         const lsn = eng.layers[Lc + 1];
                         if (lsn.is_linear and lsn.s_gdn_proj < 0) break;
-                        if (lsn.is_linear and eng.hasLoraInProjZ(lsn) and lsn.s_gdn_recur_m2_lora < 0) break;
+                        if (!eng.canChainLoraInProjZ(lsn)) break;
                         if (!lsn.is_linear and (lsn.s_qsa_qkv < 0 or lsn.s_qsa_prep_m2 < 0 or lsn.s_qsa_attn_m2 < 0)) break;
                         eng.recordChainLayerM2(Lc, n_chained);
                         n_chained += 1;

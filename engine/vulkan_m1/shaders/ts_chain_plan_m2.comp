@@ -34,9 +34,11 @@ layout(push_constant) uniform PC {
     uint sc_gu_gx;    // max_gu_rank / 32 (0 when layer has no sidecars)
     uint sc_dn_gx;    // max_dn_rank / 2  (0 when layer has no sidecars)
     uint lora_rank;   // LoRA max rank (0 when TF_VK_LORA is unset)
-    uint body_flags;  // bit 0: ternary dense body on; bit 1: ternary lm_head on
-    uint lm_spec_gx;  // (n_spec + 1) / 2 for P2731 special head rows
-    uint attn_rot_gx; // attn_out_dim / 2048 (e.g. 4096 / 2048 = 2)
+    uint body_flags;     // bit 0: ternary dense body on; bit 1: ternary lm_head on
+    uint lm_spec_gx;     // (n_spec + 1) / 2 for P2731 special head rows
+    uint attn_rot_gx;    // attn_out_dim / 2048 (e.g. 4096 / 2048 = 2)
+    uint ple_rot_gx;     // ple_dim / 2048 when next layer has ternary PLE (else 0)
+    uint sh_gua_lora_gx; // grid X for shared_gua_*_lora (0 => default M2 fused grid)
 } pc;
 
 void set_ind(uint base, uint idx, uint gx, uint gy, uint gz) {
@@ -136,6 +138,10 @@ void main() {
             set_ind(base, 33u, head_ts ? pc.lm_spec_gx : 0u, head_ts ? 1u : 0u, 1u);  // p2731_rows
             set_ind(base, 34u, 0u, 0u, 0u);
             set_ind(base, 35u, 0u, 0u, 0u);
+            set_ind(base, 36u, 0u, 0u, 0u);
+            set_ind(base, 37u, 0u, 0u, 0u);
+            set_ind(base, 38u, 0u, 0u, 0u);
+            set_ind(base, 39u, 0u, 0u, 0u);
         } else {
             set_ind(base,  0u, pc.D / pc.rot_in,         2u,              1u); // ts_rot_in
             set_ind(base,  1u, (pc.MI + 3u) / 4u,        n_uniq,          1u); // ts_gu_m2
@@ -164,7 +170,8 @@ void main() {
             set_ind(base, 24u, pc.sc_gu_gx,              n_uniq,          1u); // ts_sc_proj_m2 (mode 0)
             set_ind(base, 25u, pc.sc_dn_gx,              n_uniq,          1u); // ts_sc_proj_m2 (mode 1)
             set_ind(base, 26u, pc.lora_rank,             1u,              1u); // lora_a (M=2)
-            set_ind(base, 27u, body_ts ? ((pc.MI + 3u) / 4u) : ((pc.MI + 7u) / 8u), 1u, 1u); // shared_gua_*_m2_lora (M=2)
+            uint sg_lora_gx = (pc.sh_gua_lora_gx != 0u) ? pc.sh_gua_lora_gx : (body_ts ? ((pc.MI + 3u) / 4u) : ((pc.MI + 7u) / 8u));
+            set_ind(base, 27u, sg_lora_gx,               1u,              1u); // shared_gua_*_lora (M2 fused or fallback)
             set_ind(base, 28u, (pc.D + 63u) / 64u,       1u,              1u); // lora_b_add out_dim=D (M=2)
             set_ind(base, 29u, (pc.VH * 128u + 63u) / 64u, 1u,            1u); // lora_b_add out_dim=VW (M=2)
             set_ind(base, 30u, pc.lora_rank,             1u,              2u); // lora_a_pair (sh_gate + sh_up, M=2)
@@ -174,11 +181,19 @@ void main() {
             set_ind(base, 33u, (pc.layer == 39u && head_ts) ? pc.lm_spec_gx : 0u, 1u, 1u);               // p2731_rows
             set_ind(base, 34u, body_ts ? (pc.MI / 512u) : 0u, 2u, 1u);                                   // rot_sh_act (B=512, 2 tok)
             set_ind(base, 35u, body_ts ? (pc.LR / 256u) : 0u, 2u, 1u);                                   // rot_low (B=256, 2 tok)
+            // Layer-0 -> Layer-1 PLE + standalone writeback slots (36..39)
+            // body_flags bit 2: ple_key is P953; bit 3: ple_val is P953 (ple_val uses slot 5 or slot 10)
+            uint W = pc.D * pc.S;
+            bool ple_key_ts = (pc.body_flags & 4u) != 0u;
+            set_ind(base, 36u, pc.D / 128u,              pc.S,            2u);                           // writeback_m2 (when next has PLE)
+            set_ind(base, 37u, pc.ple_rot_gx,            2u,              1u);                           // body_rot_ple (B=2048, 2 tok)
+            set_ind(base, 38u, ple_key_ts ? ((W + 3u) / 4u) : ((W + 7u) / 8u), 1u, 1u);                  // ple_key_m2 (n=W)
+            set_ind(base, 39u, (W + 255u) / 256u,        1u,              1u);                           // ple_conv_m2
         }
         IND[base + 76u] = n_uniq;
     } else {
         for (uint e = 0u; e < 19u; ++e) set_ind(base, e, 0u, 0u, 0u);
-        for (uint e = 24u; e < 36u; ++e) set_ind(base, e, 0u, 0u, 0u);
+        for (uint e = 24u; e < 40u; ++e) set_ind(base, e, 0u, 0u, 0u);
         IND[base + 76u] = 0u;
     }
 }
