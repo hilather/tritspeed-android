@@ -916,12 +916,12 @@ test "cb8 gears (ptq1_cb8, ptq2_cb8, bitcos1_cb8) are bit-exact against fp16 ref
                         t.* = if (u < 355) 0 else if (u < 677) 1 else -1;
                     }
                 }
-                const i0: u8 = @intCast(rnd.uintLessThan(u32, 256));
-                const i1: u8 = @intCast(rnd.uintLessThan(u32, 256));
-                idx0[r * nb + b] = i0;
-                idx1[r * nb + b] = i1;
-                const blk0 = packPtq1Block(t0, cb0_f16[i0]);
-                const blk1 = packPtq1Block(t1, cb1_f16[i1]);
+                const ix0: u8 = @intCast(rnd.uintLessThan(u32, 256));
+                const ix1: u8 = @intCast(rnd.uintLessThan(u32, 256));
+                idx0[r * nb + b] = ix0;
+                idx1[r * nb + b] = ix1;
+                const blk0 = packPtq1Block(t0, cb0_f16[ix0]);
+                const blk1 = packPtq1Block(t1, cb1_f16[ix1]);
                 @memcpy(ptq1[(r * nb + b) * 28 ..][0..28], &blk0);
                 @memcpy(ptq2[(r * nb + b) * 56 ..][0..28], &blk0);
                 @memcpy(ptq2[(r * nb + b) * 56 + 28 ..][0..28], &blk1);
