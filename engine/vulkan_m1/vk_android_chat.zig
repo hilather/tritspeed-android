@@ -131,6 +131,7 @@ fn getenvSlice(name: [*:0]const u8) ?[]const u8 {
 fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
     return perf.computeLoadSig(.{
         .ts_pack = getenvSlice("TF_VK_TS_PACK"),
+        .bitcos_unpack = getenvSlice("TF_VK_BITCOS_UNPACK"),
         .heretic_edit = getenvSlice("TF_VK_HERETIC_EDIT"),
         .heretic_experts_only = getenvSlice("TF_VK_HERETIC_EXPERTS_ONLY"),
         .heretic_scale = getenvSlice("TF_VK_HERETIC_SCALE"),

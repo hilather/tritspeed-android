@@ -132,6 +132,8 @@ public final class PerfSettingsTest {
 
         // BITCOS opt-in pack wiring: default off, companion naming, preference + graceful fallback
         check(!EngineSetup.DEFAULT_BITCOS_PACK, "BITCOS must default OFF");
+        check(!EngineSetup.DEFAULT_BITCOS_UNPACK, "BITCOS unpack-on-load must default OFF");
+        check("bitcos_unpack".equals(EngineSetup.PREF_BITCOS_UNPACK), "BITCOS unpack pref key");
         check("experts_oneplane_bitcos.bin".equals(EngineSetup.bitcosPackName("experts_oneplane.bin")),
                 "oneplane bitcos companion name");
         check("experts_ts_bitcos.bin".equals(EngineSetup.bitcosPackName("experts_ts.bin")),

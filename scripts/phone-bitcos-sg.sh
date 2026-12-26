@@ -1,23 +1,27 @@
 #!/usr/bin/env bash
 # Interleaved, cooled S26 phone benchmark & 0-bit-exactness gate for lossless BITCOS Sinkguard packing.
 #
-# Compares Sinkguard BITCOS vs standard PTQ1 pack across mirrored ABBA rounds (default ROUNDS=2, < 25 min):
-#   1. short_chat : concise technical prompt (effort=off, max_tokens=96)   -> answer + read tok/s, RSS/PSS, LOGITS_SHA
-#   2. think_high : multi-step reasoning prompt (effort=high, max_tok=384) -> thinking-high answer tok/s, RSS/PSS, LOGITS_SHA
-#   3. doc_4k     : ~4,096-token synthetic technical doc (max_tok=64)      -> 4k read + answer tok/s, RSS/PSS, LOGITS_SHA
+# Compares three arms across mirrored rounds (odd: std -> bitcos_unpack -> bitcos; even: bitcos -> bitcos_unpack -> std,
+# default ROUNDS=2, < 25 min total):
+#   - std           : standard PTQ1 Sinkguard pack (TF_VK_BITCOS_UNPACK=0)
+#   - bitcos_unpack : BITCOS pack on disk, CPU-unpacked to ptq1_0 on first cache load (TF_VK_BITCOS_UNPACK=1) [GATED]
+#   - bitcos        : legacy GPU-BITCOS path (Coalesced-SLM *_bc.spv shaders, TF_VK_BITCOS_UNPACK=0)          [REFERENCE]
 #
-# Optional Twinplane A/B arm: if both TWINPLANE_STD and TWINPLANE_BC are set (paths on device),
-# runs an additional mirrored AB pair on short_chat + doc_4k for Twinplane too.
+# Workloads:
+#   1. short_chat : concise technical prompt (effort=off, max_tokens=96)
+#   2. think_high : multi-step reasoning prompt (effort=high, max_tokens=384)
+#   3. doc_4k     : ~4,096-token synthetic technical doc (effort=off, max_tokens=64, dynamic MAX_CTX >= 8192)
 #
 # Hard gate (exit 0 ONLY if ALL checks pass):
-#   - Every BITCOS run reports bitcos=1 and matches the standard pack's LOGITS_SHA identically.
-#   - Both answer tok/s and read tok/s for BITCOS are within 2% of standard (>= 0.98x) or better.
+#   - Every arm matches the standard pack's LOGITS_SHA identically (0-bit diff) with rc=0.
+#   - bitcos_unpack reports bitcos=1, varpool=0, bitcos_unpack=1 and reaches >= GATE_RATIO (0.98x) of std
+#     on both answer tok/s and read tok/s.
 #
 # Usage:
 #   MODEL_DIR=/sdcard/Android/data/io.hilather.tritspeed/files/Qwen4-35B-A3B-OnePlane \
 #     SG_STD=/sdcard/Android/data/io.hilather.tritspeed/files/Qwen4-35B-A3B-OnePlane/experts_oneplane.bin \
 #     SG_BC=/sdcard/Android/data/io.hilather.tritspeed/files/Qwen4-35B-A3B-OnePlane/experts_oneplane_bitcos.bin \
-#     [BODY_TS=/data/local/tmp/body_ts.bin] [ROUNDS=2] [COOLDOWN_S=35] [MAX_TEMP_C=36.0] \
+#     [BODY_TS=/data/local/tmp/body_ts.bin] [ROUNDS=2] [COOLDOWN_S=25] [MAX_TEMP_C=36.0] \
 #     [GPU_PREFILL_BATCH=1] [CACHE_MB=5000] [SKIP_BUILD=0] \
 #     bash scripts/phone-bitcos-sg.sh
 set -euo pipefail
@@ -30,7 +34,7 @@ fi
 
 PHONE_DIR="${PHONE_DIR:-/data/local/tmp/tritspeed-bitcos-sg}"
 ROUNDS="${ROUNDS:-2}"
-COOLDOWN_S="${COOLDOWN_S:-35}"
+COOLDOWN_S="${COOLDOWN_S:-25}"
 MAX_TEMP_C="${MAX_TEMP_C:-36.0}"
 MAX_COOL_WAIT_S="${MAX_COOL_WAIT_S:-120}"
 MIN_MEM_MB="${MIN_MEM_MB:-1500}"
@@ -42,7 +46,13 @@ RUN_MICROBENCH="${RUN_MICROBENCH:-0}"
 MAX_TOK_SHORT="${MAX_TOK_SHORT:-96}"
 MAX_TOK_THINK="${MAX_TOK_THINK:-384}"
 MAX_TOK_DOC4K="${MAX_TOK_DOC4K:-64}"
+MAX_CTX_SHORT="${MAX_CTX_SHORT:-2048}"
+MAX_CTX_THINK="${MAX_CTX_THINK:-2048}"
+MAX_CTX_DOC4K="${MAX_CTX_DOC4K:-8192}"
 GATE_RATIO="${GATE_RATIO:-0.98}"
+PROMPT_SHORT="${PROMPT_SHORT:-}"
+PROMPT_THINK="${PROMPT_THINK:-}"
+PROMPT_DOC4K="${PROMPT_DOC4K:-}"
 
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_DIR="${OUT_DIR:-$ROOT/.phone-bitcos-sg-$STAMP}"
@@ -85,7 +95,7 @@ fi
 
 SG_STD="${SG_STD:-}"
 if [ -z "$SG_STD" ]; then
-  for cand in "$MODEL_DIR/experts_oneplane.bin" "$MODEL_DIR/experts_ts.bin" /data/local/tmp/experts_oneplane.bin; do
+  for cand in "$MODEL_DIR/experts_oneplane.bin" "$MODEL_DIR/experts_ts.bin" /data/local/tmp/experts_oneplane.bin /data/local/tmp/experts_sg.bin; do
     if "${ADB_CMD[@]}" shell "[ -f '$cand' ]" 2>/dev/null; then
       SG_STD="$cand"
       break
@@ -94,7 +104,7 @@ if [ -z "$SG_STD" ]; then
 fi
 SG_BC="${SG_BC:-}"
 if [ -z "$SG_BC" ]; then
-  for cand in "$MODEL_DIR/experts_oneplane_bitcos.bin" "$MODEL_DIR/experts_ts_bitcos.bin" /data/local/tmp/experts_oneplane_bitcos.bin /data/local/tmp/experts_ts_bitcos.bin; do
+  for cand in "$MODEL_DIR/experts_oneplane_bitcos.bin" "$MODEL_DIR/experts_ts_bitcos.bin" /data/local/tmp/experts_oneplane_bitcos.bin /data/local/tmp/experts_sg_bitcos.bin /data/local/tmp/experts_ts_bitcos.bin; do
     if "${ADB_CMD[@]}" shell "[ -f '$cand' ]" 2>/dev/null; then
       SG_BC="$cand"
       break
@@ -120,74 +130,119 @@ TWINPLANE_MODEL_DIR="${TWINPLANE_MODEL_DIR:-$MODEL_DIR}"
 TWINPLANE_STD="${TWINPLANE_STD:-}"
 TWINPLANE_BC="${TWINPLANE_BC:-}"
 
-# Generate deterministic public synthetic prompts (short_chat, think_high, doc_4k).
-python3 - "$OUT_DIR" <<'PYEOF'
-import json, sys
+# Generate deterministic public synthetic prompts (short_chat, think_high, doc_4k) unless overridden,
+# and size TF_VK_MAX_CTX safely above prompt token count + max_tokens + 256 prompt_cap reserve.
+python3 - "$OUT_DIR" "$PROMPT_SHORT" "$PROMPT_THINK" "$PROMPT_DOC4K" \
+  "$MAX_TOK_SHORT" "$MAX_TOK_THINK" "$MAX_TOK_DOC4K" \
+  "$MAX_CTX_SHORT" "$MAX_CTX_THINK" "$MAX_CTX_DOC4K" <<'PYEOF'
+import json, re, shutil, sys
 from pathlib import Path
 
 out = Path(sys.argv[1])
+p_short_ov, p_think_ov, p_doc4k_ov = sys.argv[2:5]
+max_tok_s, max_tok_t, max_tok_d = map(int, sys.argv[5:8])
+min_ctx_s, min_ctx_t, min_ctx_d = map(int, sys.argv[8:11])
 
-short_msg = [{
-    "role": "user",
-    "content": (
-        "Explain in three concise bullet points how Vulkan storage buffer alignment "
-        "and subgroup reductions affect memory-bound compute shaders on mobile GPUs."
-    ),
-}]
-(out / "prompt_short.json").write_text(json.dumps(short_msg), encoding="utf-8")
+if p_short_ov:
+    shutil.copyfile(p_short_ov, out / "prompt_short.json")
+else:
+    short_msg = [{
+        "role": "user",
+        "content": (
+            "Explain in three concise bullet points how Vulkan storage buffer alignment "
+            "and subgroup reductions affect memory-bound compute shaders on mobile GPUs."
+        ),
+    }]
+    (out / "prompt_short.json").write_text(json.dumps(short_msg), encoding="utf-8")
 
-think_msg = [{
-    "role": "user",
-    "content": (
-        "A cache holds 6,998 variable-sized records averaging 696 KiB each across three 2,040 MiB buffers, "
-        "plus 53 fixed records of 1,344 KiB in a fourth buffer. "
-        "Compute the total MiB used, verify whether every buffer stays under 2,040 MiB under balanced placement, "
-        "and show how many additional 696 KiB records fit inside a 5,000 MiB total budget."
-    ),
-}]
-(out / "prompt_think.json").write_text(json.dumps(think_msg), encoding="utf-8")
+if p_think_ov:
+    shutil.copyfile(p_think_ov, out / "prompt_think.json")
+else:
+    think_msg = [{
+        "role": "user",
+        "content": (
+            "A cache holds 6,998 variable-sized records averaging 696 KiB each across three 2,040 MiB buffers, "
+            "plus 53 fixed records of 1,344 KiB in a fourth buffer. "
+            "Compute the total MiB used, verify whether every buffer stays under 2,040 MiB under balanced placement, "
+            "and show how many additional 696 KiB records fit inside a 5,000 MiB total budget."
+        ),
+    }]
+    (out / "prompt_think.json").write_text(json.dumps(think_msg), encoding="utf-8")
 
-# ~4,096-token deterministic synthetic technical document (68 sections x ~60 tokens each).
-domains = [
-    ("abyssal plains", "sediment transport", "turbidity currents", "continental rise"),
-    ("hydrothermal vents", "chemosynthesis", "sulfide chimneys", "mid-ocean ridge"),
-    ("thermohaline circulation", "deep water formation", "salinity gradients", "heat transport"),
-    ("carbonate compensation", "pelagic ooze", "calcite dissolution", "bathymetry"),
-    ("mesoscale eddies", "baroclinic instability", "geostrophic balance", "pycnocline tilt"),
-    ("internal tides", "topographic scattering", "diapycnal mixing", "abyssal stratification"),
-]
-sections = []
-for i in range(1, 69):
-    d = domains[(i - 1) % len(domains)]
-    sections.append(
-        f"Section {i:02d}: Autonomous glider transect {200 + i} surveyed {d[0]} to quantify how {d[1]} "
-        f"couples with {d[2]} along the {d[3]}. Conductivity, temperature, and pressure sensors logged "
-        f"hourly profiles at station S-{400 + i} across depths from 400 m to 3,600 m, showing steady "
-        f"seasonal stratification, reproducible acoustic backscatter, and bounded boundary-layer mixing."
+if p_doc4k_ov:
+    shutil.copyfile(p_doc4k_ov, out / "prompt_doc4k.json")
+else:
+    # ~4,100 Qwen BPE tokens (48 sections x ~85 BPE tokens/section; safely < 8192 - 256).
+    domains = [
+        ("abyssal plains", "sediment transport", "turbidity currents", "continental rise"),
+        ("hydrothermal vents", "chemosynthesis", "sulfide chimneys", "mid-ocean ridge"),
+        ("thermohaline circulation", "deep water formation", "salinity gradients", "heat transport"),
+        ("carbonate compensation", "pelagic ooze", "calcite dissolution", "bathymetry"),
+        ("mesoscale eddies", "baroclinic instability", "geostrophic balance", "pycnocline tilt"),
+        ("internal tides", "topographic scattering", "diapycnal mixing", "abyssal stratification"),
+    ]
+    sections = []
+    for i in range(1, 49):
+        d = domains[(i - 1) % len(domains)]
+        sections.append(
+            f"Section {i:02d}: Autonomous glider transect {200 + i} surveyed {d[0]} to quantify how {d[1]} "
+            f"couples with {d[2]} along the {d[3]}. Conductivity, temperature, and pressure sensors logged "
+            f"hourly profiles at station S-{400 + i} across depths from 400 m to 3,600 m, showing steady "
+            f"seasonal stratification, reproducible acoustic backscatter, and bounded boundary-layer mixing."
+        )
+    doc_prompt = (
+        "Read the 48 technical survey notes below and answer in two sentences: "
+        "(1) which station code corresponds to Section 35, and (2) which transect number corresponds to Section 46.\n\n"
+        + "\n".join(sections)
     )
-doc_prompt = (
-    "Read the 68 technical survey notes below and answer in two sentences: "
-    "(1) which station code corresponds to Section 47, and (2) which transect number corresponds to Section 62.\n\n"
-    + "\n".join(sections)
-)
-(out / "prompt_doc4k.json").write_text(
-    json.dumps([{"role": "user", "content": doc_prompt}]), encoding="utf-8"
-)
+    (out / "prompt_doc4k.json").write_text(
+        json.dumps([{"role": "user", "content": doc_prompt}]), encoding="utf-8"
+    )
+
+
+def safe_max_ctx(prompt_path: Path, max_tok: int, min_ctx: int) -> int:
+    raw = prompt_path.read_text(encoding="utf-8")
+    try:
+        msgs = json.loads(raw)
+        text = "\n".join(m.get("content", "") for m in msgs if isinstance(m, dict))
+    except Exception:
+        text = raw
+    # Conservative upper bound on BPE token count: handles technical subwords and single-digit tokens.
+    approx_words = len(re.findall(r"[A-Za-z]+|[0-9]|[^A-Za-z0-9\s]", text))
+    tok_upper = max((len(text) + 2) // 3, int(approx_words * 1.45))
+    # Engine enforces ids.len <= max_ctx - 256 and ctx_room = max_ctx - ids.len - 2; add 1024 headroom.
+    need = tok_upper + max_tok + 1024
+    rounded = ((need + 1023) // 1024) * 1024
+    return max(min_ctx, min(32768, rounded))
+
+
+ctx_map = {
+    "short_chat": safe_max_ctx(out / "prompt_short.json", max_tok_s, min_ctx_s),
+    "think_high": safe_max_ctx(out / "prompt_think.json", max_tok_t, min_ctx_t),
+    "doc_4k": safe_max_ctx(out / "prompt_doc4k.json", max_tok_d, min_ctx_d),
+}
+(out / "ctx_plan.json").write_text(json.dumps(ctx_map, indent=2), encoding="utf-8")
 PYEOF
+
+CTX_SHORT="$(python3 -c "import json; print(json.load(open('$OUT_DIR/ctx_plan.json'))['short_chat'])")"
+CTX_THINK="$(python3 -c "import json; print(json.load(open('$OUT_DIR/ctx_plan.json'))['think_high'])")"
+CTX_DOC4K="$(python3 -c "import json; print(json.load(open('$OUT_DIR/ctx_plan.json'))['doc_4k'])")"
+echo "=== Planned MAX_CTX: short_chat=$CTX_SHORT think_high=$CTX_THINK doc_4k=$CTX_DOC4K ==="
 
 "${ADB_CMD[@]}" push "$OUT_DIR/prompt_short.json" "$PHONE_DIR/prompt_short.json" >/dev/null
 "${ADB_CMD[@]}" push "$OUT_DIR/prompt_think.json" "$PHONE_DIR/prompt_think.json" >/dev/null
 "${ADB_CMD[@]}" push "$OUT_DIR/prompt_doc4k.json" "$PHONE_DIR/prompt_doc4k.json" >/dev/null
 
+# Drain upstream stdout completely in awk (no early `exit`) so `set -o pipefail` never trips on SIGPIPE.
 battery_temp_c() {
   "${ADB_CMD[@]}" shell "dumpsys battery" 2>/dev/null | tr -d '\r' | awk '
-    /^[[:space:]]*temperature:[[:space:]]*-?[0-9]+/ { printf "%.1f\n", $2 / 10.0; exit }
+    /^[[:space:]]*temperature:[[:space:]]*-?[0-9]+/ { if (!d) printf "%.1f\n", $2 / 10.0; d=1 }
   '
 }
 
 mem_avail_mb() {
   "${ADB_CMD[@]}" shell "cat /proc/meminfo" 2>/dev/null | tr -d '\r' | awk '
-    /^MemAvailable:/ { printf "%d\n", $2 / 1024; exit }
+    /^MemAvailable:/ { if (!d) printf "%d\n", $2 / 1024; d=1 }
   '
 }
 
@@ -215,12 +270,12 @@ cool_wait() {
   fi
 }
 
-# Run one arm on the device, sampling peak RSS/PSS/VmHWM live from /proc/<pid> every 0.25s.
+# Run one arm on the device, sampling peak RSS/PSS/VmHWM live from /proc/<pid> every 0.5s.
 run_arm() {
   local suite="$1"     # sg | tp
   local workload="$2"  # short_chat | think_high | doc_4k
   local round="$3"
-  local arm="$4"       # std | bitcos
+  local arm="$4"       # std | bitcos | bitcos_unpack
   local mdir="$5"
   local pack_path="$6"
   local prompt_dev="$7"
@@ -235,8 +290,13 @@ run_arm() {
   local t_before
   t_before="$(battery_temp_c || echo NA)"
 
+  local unpack_val="0"
+  if [ "$arm" = "bitcos_unpack" ]; then
+    unpack_val="1"
+  fi
+
   local env_str="LD_LIBRARY_PATH='$PHONE_DIR' TF_VK_PIPELINE_CACHE_DIR='$PHONE_DIR/pcache'"
-  env_str="$env_str TF_VK_TS_PACK='$pack_path'"
+  env_str="$env_str TF_VK_TS_PACK='$pack_path' TF_VK_BITCOS_UNPACK='$unpack_val'"
   env_str="$env_str TF_VK_LOGITS_SHA=1 TF_VK_MTP=1 TF_VK_GDN_CHUNK=16 TF_VK_PF_AUTO=1"
   env_str="$env_str TF_VK_REASONING_EFFORT='$effort' TF_VK_CHAT_MAX_TOKENS='$max_tok' TF_VK_MAX_CTX='$max_ctx'"
   env_str="$env_str TF_VK_PREFILL_CHUNK='$PREFILL_CHUNK' TF_VK_PREFILL_MOE_MB=1 TF_VK_PREFILL_PROF=1"
@@ -304,32 +364,49 @@ txt = open(err_path, encoding="utf-8", errors="replace").read()
 
 rec = {
     "label": label, "suite": suite, "workload": workload, "round": int(rnd), "arm": arm,
-    "bitcos": -1, "varpool": -1, "ready_rss_mb": None, "cache_mb": None,
-    "prefill_tokens": 0, "prefill_ms": 0, "read_tps": 0.0,
+    "bitcos": -1, "varpool": -1, "bitcos_unpack": -1,
+    "ready_rss_mb": None, "cache_mb": None,
+    "prefill_tokens": 0, "prefill_ms": 0, "read_tps": 0.0, "prefill_expert_loads": 0,
     "generated": 0, "decode_ms": 0, "answer_tps": 0.0, "mtp_acc": "NA",
-    "hits": 0, "misses": 0, "logits_sha": "MISSING",
+    "decode_steps": 0, "hits": 0, "misses": 0, "decode_misses": 0, "misses_per_step": 0.0,
+    "logits_sha": "MISSING",
     "peak_rss_mb": None, "peak_hwm_mb": None, "peak_pss_mb": None,
     "temp_before_c": "NA", "temp_after_c": "NA", "rc": -1,
 }
-m = re.search(r"VK_ENGINE_READY[^\n]*?cache_mb=(\d+)\s+rss_mb=(\d+)[^\n]*?bitcos=(\d+)\s+bitcos_varpool=(\d+)", txt)
+m = re.search(
+    r"VK_ENGINE_READY[^\n]*?cache_mb=(\d+)\s+rss_mb=(\d+)[^\n]*?bitcos=(\d+)\s+bitcos_varpool=(\d+)(?:\s+bitcos_unpack=(\d+))?",
+    txt,
+)
 if m:
-    rec["cache_mb"], rec["ready_rss_mb"], rec["bitcos"], rec["varpool"] = map(int, m.groups())
-m = re.search(r"VK_CHAT_PROFILE[^\n]*?prefill_tokens=(\d+)[^\n]*?prefill_ms=(\d+)\s+prefill_tps=([0-9.]+)", txt)
+    rec["cache_mb"] = int(m.group(1))
+    rec["ready_rss_mb"] = int(m.group(2))
+    rec["bitcos"] = int(m.group(3))
+    rec["varpool"] = int(m.group(4))
+    rec["bitcos_unpack"] = int(m.group(5)) if m.group(5) is not None else 0
+m = re.search(
+    r"VK_CHAT_PROFILE[^\n]*?prefill_tokens=(\d+)[^\n]*?prefill_ms=(\d+)\s+prefill_tps=([0-9.]+)(?:[^\n]*?prefill_expert_loads=(\d+))?",
+    txt,
+)
 if m:
     rec["prefill_tokens"], rec["prefill_ms"] = int(m.group(1)), int(m.group(2))
     rec["read_tps"] = float(m.group(3))
+    rec["prefill_expert_loads"] = int(m.group(4)) if m.group(4) is not None else 0
 m = re.search(
-    r"VK_CHAT_DONE\s+generated=(\d+)\s+decode_ms=(\d+)\s+\(([0-9.]+)\s+tok/s\)\s+mtp_acc=(\d+/\d+)\s+hits=(\d+)\s+misses=(\d+)\s+logits_sha=([0-9a-fA-F]+)",
+    r"VK_CHAT_DONE\s+generated=(\d+)\s+decode_ms=(\d+)\s+\(([0-9.]+)\s+tok/s\)\s+mtp_acc=(\d+)/(\d+)\s+hits=(\d+)\s+misses=(\d+)\s+logits_sha=([0-9a-fA-F]+)",
     txt,
 )
 if m:
     rec["generated"] = int(m.group(1))
     rec["decode_ms"] = int(m.group(2))
     rec["answer_tps"] = float(m.group(3))
-    rec["mtp_acc"] = m.group(4)
-    rec["hits"] = int(m.group(5))
-    rec["misses"] = int(m.group(6))
-    rec["logits_sha"] = m.group(7).lower()
+    mtp_acc_n, mtp_draft_n = int(m.group(4)), int(m.group(5))
+    rec["mtp_acc"] = f"{mtp_acc_n}/{mtp_draft_n}"
+    rec["decode_steps"] = mtp_draft_n if mtp_draft_n > 0 else rec["generated"]
+    rec["hits"] = int(m.group(6))
+    rec["misses"] = int(m.group(7))
+    rec["decode_misses"] = max(0, rec["misses"] - rec["prefill_expert_loads"])
+    rec["misses_per_step"] = round(rec["decode_misses"] / rec["decode_steps"], 2) if rec["decode_steps"] > 0 else 0.0
+    rec["logits_sha"] = m.group(8).lower()
 m = re.search(r"PHONE_MEM_PEAK\s+peak_rss_kb=(\d+)\s+peak_hwm_kb=(\d+)\s+peak_pss_kb=(\d+)\s+rc=(-?\d+)", txt)
 if m:
     rec["peak_rss_mb"] = round(int(m.group(1)) / 1024.0, 1)
@@ -344,10 +421,11 @@ with open(jsonl_path, "a", encoding="utf-8") as jf:
     jf.write(json.dumps(rec) + "\n")
 
 print(
-    f"BITCOS_RUN {label:28s} bitcos={rec['bitcos']} varpool={rec['varpool']} "
-    f"read={rec['read_tps']:6.2f} tok/s ({rec['prefill_tokens']}t) "
-    f"ans={rec['answer_tps']:6.2f} tok/s ({rec['generated']}t mtp={rec['mtp_acc']}) "
-    f"rss={rec['peak_rss_mb']}MB hwm={rec['peak_hwm_mb']}MB pss={rec['peak_pss_mb']}MB "
+    f"BITCOS_RUN {label:35s} bc={rec['bitcos']}/vp={rec['varpool']}/unp={rec['bitcos_unpack']} "
+    f"read={rec['read_tps']:6.2f} ({rec['prefill_tokens']}t) "
+    f"ans={rec['answer_tps']:6.2f} ({rec['generated']}t mtp={rec['mtp_acc']}) "
+    f"ready_rss={rec['ready_rss_mb']}MB max_rss={rec['peak_rss_mb']}MB cache_mb={rec['cache_mb']} "
+    f"miss/step={rec['misses_per_step']:.2f} "
     f"temp={rec['temp_before_c']}->{rec['temp_after_c']}C sha={rec['logits_sha']} rc={rec['rc']}"
 )
 PYEOF
@@ -371,15 +449,19 @@ run_suite_workload() {
 
   local r=1
   while [ "$r" -le "$n_rounds" ]; do
-    # Mirrored ABBA interleaving: odd rounds run std -> bitcos; even rounds run bitcos -> std.
+    # Mirrored 3-arm interleaving (ABC / CBA): every arm has mean position 2.0 across paired rounds.
     if [ $((r % 2)) -eq 1 ]; then
       cool_wait "${suite}_${workload}_r${r}_std"
       run_arm "$suite" "$workload" "$r" std "$mdir" "$std_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
+      cool_wait "${suite}_${workload}_r${r}_bitcos_unpack"
+      run_arm "$suite" "$workload" "$r" bitcos_unpack "$mdir" "$bc_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
       cool_wait "${suite}_${workload}_r${r}_bitcos"
       run_arm "$suite" "$workload" "$r" bitcos "$mdir" "$bc_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
     else
       cool_wait "${suite}_${workload}_r${r}_bitcos"
       run_arm "$suite" "$workload" "$r" bitcos "$mdir" "$bc_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
+      cool_wait "${suite}_${workload}_r${r}_bitcos_unpack"
+      run_arm "$suite" "$workload" "$r" bitcos_unpack "$mdir" "$bc_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
       cool_wait "${suite}_${workload}_r${r}_std"
       run_arm "$suite" "$workload" "$r" std "$mdir" "$std_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
     fi
@@ -387,15 +469,15 @@ run_suite_workload() {
   done
 }
 
-echo "=== Sinkguard BITCOS vs Standard (ROUNDS=$ROUNDS, GPU_PREFILL_BATCH=$GPU_PREFILL_BATCH, CACHE_MB=$CACHE_MB) ==="
-run_suite_workload sg short_chat "$MODEL_DIR" "$SG_STD" "$SG_BC" "$PHONE_DIR/prompt_short.json" off  "$MAX_TOK_SHORT" 2048 "$ROUNDS"
-run_suite_workload sg think_high "$MODEL_DIR" "$SG_STD" "$SG_BC" "$PHONE_DIR/prompt_think.json" high "$MAX_TOK_THINK" 2048 "$ROUNDS"
-run_suite_workload sg doc_4k     "$MODEL_DIR" "$SG_STD" "$SG_BC" "$PHONE_DIR/prompt_doc4k.json" off  "$MAX_TOK_DOC4K" 6144 "$ROUNDS"
+echo "=== Sinkguard 3-arm benchmark: std vs bitcos_unpack vs bitcos (ROUNDS=$ROUNDS, GPU_PREFILL_BATCH=$GPU_PREFILL_BATCH, CACHE_MB=$CACHE_MB) ==="
+run_suite_workload sg short_chat "$MODEL_DIR" "$SG_STD" "$SG_BC" "$PHONE_DIR/prompt_short.json" off  "$MAX_TOK_SHORT" "$CTX_SHORT" "$ROUNDS"
+run_suite_workload sg think_high "$MODEL_DIR" "$SG_STD" "$SG_BC" "$PHONE_DIR/prompt_think.json" high "$MAX_TOK_THINK" "$CTX_THINK" "$ROUNDS"
+run_suite_workload sg doc_4k     "$MODEL_DIR" "$SG_STD" "$SG_BC" "$PHONE_DIR/prompt_doc4k.json" off  "$MAX_TOK_DOC4K" "$CTX_DOC4K" "$ROUNDS"
 
 if [ -n "$TWINPLANE_STD" ] && [ -n "$TWINPLANE_BC" ]; then
-  echo "=== Optional Twinplane BITCOS vs Standard (1 mirrored AB round) ==="
-  run_suite_workload tp short_chat "$TWINPLANE_MODEL_DIR" "$TWINPLANE_STD" "$TWINPLANE_BC" "$PHONE_DIR/prompt_short.json" off "$MAX_TOK_SHORT" 2048 1
-  run_suite_workload tp doc_4k     "$TWINPLANE_MODEL_DIR" "$TWINPLANE_STD" "$TWINPLANE_BC" "$PHONE_DIR/prompt_doc4k.json" off "$MAX_TOK_DOC4K" 6144 1
+  echo "=== Optional Twinplane 3-arm benchmark (1 round) ==="
+  run_suite_workload tp short_chat "$TWINPLANE_MODEL_DIR" "$TWINPLANE_STD" "$TWINPLANE_BC" "$PHONE_DIR/prompt_short.json" off "$MAX_TOK_SHORT" "$CTX_SHORT" 1
+  run_suite_workload tp doc_4k     "$TWINPLANE_MODEL_DIR" "$TWINPLANE_STD" "$TWINPLANE_BC" "$PHONE_DIR/prompt_doc4k.json" off "$MAX_TOK_DOC4K" "$CTX_DOC4K" 1
 fi
 
 if [ "$RUN_MICROBENCH" = "1" ] && [ -x "$ROOT/.native/bitcos-bench" ]; then
@@ -404,7 +486,7 @@ if [ "$RUN_MICROBENCH" = "1" ] && [ -x "$ROOT/.native/bitcos-bench" ]; then
   "${ADB_CMD[@]}" shell "chmod 755 '$PHONE_DIR/bitcos-bench' && '$PHONE_DIR/bitcos-bench'" | tee "$OUT_DIR/bitcos-bench.txt"
 fi
 
-echo "=== Summary & Gate Verification (LOGITS_SHA identical + read/answer >= ${GATE_RATIO}x) ==="
+echo "=== Summary & Gate Verification (LOGITS_SHA identical + bitcos_unpack read/answer >= ${GATE_RATIO}x) ==="
 python3 - "$OUT_DIR/results.jsonl" "$GATE_RATIO" <<'PYEOF'
 import json, statistics, sys
 from collections import defaultdict
@@ -412,57 +494,75 @@ from collections import defaultdict
 rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
 gate_ratio = float(sys.argv[2])
 
-groups = defaultdict(lambda: {"std": [], "bitcos": []})
+groups = defaultdict(lambda: {"std": [], "bitcos_unpack": [], "bitcos": []})
 for r in rows:
     groups[(r["suite"], r["workload"])][r["arm"]].append(r)
+
+def _med(vals):
+    v = [x for x in vals if x is not None]
+    return statistics.median(v) if v else 0.0
 
 gate_ok = True
 for (suite, wl), arms in sorted(groups.items()):
     std_list = arms["std"]
+    unp_list = arms["bitcos_unpack"]
     bc_list = arms["bitcos"]
-    if not std_list or not bc_list:
-        print(f"FAIL {suite}/{wl}: missing arm data")
+    if not std_list or not unp_list:
+        print(f"FAIL {suite}/{wl}: missing std or bitcos_unpack arm data")
         gate_ok = False
         continue
 
     std_shas = {r["logits_sha"] for r in std_list}
+    unp_shas = {r["logits_sha"] for r in unp_list}
     bc_shas = {r["logits_sha"] for r in bc_list}
-    sha_ok = (len(std_shas) == 1 and std_shas == bc_shas and "missing" not in std_shas)
-    rc_ok = all(r["rc"] == 0 for r in std_list + bc_list)
-    bc_flag_ok = all(r["bitcos"] == 1 for r in bc_list) and all(r["bitcos"] == 0 for r in std_list)
-
-    def _med(vals):
-        v = [x for x in vals if x is not None]
-        return statistics.median(v) if v else 0.0
-
-    std_ans = _med(r["answer_tps"] for r in std_list)
-    bc_ans = _med(r["answer_tps"] for r in bc_list)
-    ans_ratio = (bc_ans / std_ans) if std_ans > 0 else 0.0
+    sha_ok = (len(std_shas) == 1 and std_shas == unp_shas and "missing" not in std_shas)
+    bc_sha_ok = (not bc_list) or (bc_shas == std_shas and all(r["rc"] == 0 for r in bc_list))
+    rc_ok = all(r["rc"] == 0 for r in std_list + unp_list)
+    flag_ok = (
+        all(r["bitcos"] == 0 and r["bitcos_unpack"] == 0 for r in std_list)
+        and all(r["bitcos"] == 1 and r["varpool"] == 0 and r["bitcos_unpack"] == 1 for r in unp_list)
+    )
 
     std_rd = _med(r["read_tps"] for r in std_list)
+    unp_rd = _med(r["read_tps"] for r in unp_list)
     bc_rd = _med(r["read_tps"] for r in bc_list)
-    rd_ratio = (bc_rd / std_rd) if std_rd > 0 else 1.0
+    unp_rd_ratio = (unp_rd / std_rd) if std_rd > 0 else 0.0
+    bc_rd_ratio = (bc_rd / std_rd) if std_rd > 0 else 0.0
 
-    std_rss = _med(r["peak_rss_mb"] for r in std_list)
-    bc_rss = _med(r["peak_rss_mb"] for r in bc_list)
-    std_pss = _med(r["peak_pss_mb"] for r in std_list)
-    bc_pss = _med(r["peak_pss_mb"] for r in bc_list)
+    std_ans = _med(r["answer_tps"] for r in std_list)
+    unp_ans = _med(r["answer_tps"] for r in unp_list)
+    bc_ans = _med(r["answer_tps"] for r in bc_list)
+    unp_ans_ratio = (unp_ans / std_ans) if std_ans > 0 else 0.0
+    bc_ans_ratio = (bc_ans / std_ans) if std_ans > 0 else 0.0
 
-    ans_ok = ans_ratio >= gate_ratio
-    # Gate read tok/s on multi-chunk prefill workloads (prefill_tokens >= 128).
-    need_rd_gate = max(r["prefill_tokens"] for r in std_list) >= 128
-    rd_ok = (rd_ratio >= gate_ratio) if need_rd_gate else True
-    ok = sha_ok and rc_ok and bc_flag_ok and ans_ok and rd_ok
+    for arm_name, lst, rd_r, ans_r in [
+        ("std", std_list, 1.0, 1.0),
+        ("bitcos_unpack", unp_list, unp_rd_ratio, unp_ans_ratio),
+        ("bitcos", bc_list, bc_rd_ratio, bc_ans_ratio),
+    ]:
+        if not lst:
+            continue
+        print(
+            f"  {suite}/{wl:10s} [{arm_name:13s}] "
+            f"read={_med(r['read_tps'] for r in lst):6.2f} ({rd_r:.4f}x) "
+            f"ans={_med(r['answer_tps'] for r in lst):6.2f} ({ans_r:.4f}x) "
+            f"ready_rss={_med(r['ready_rss_mb'] for r in lst):6.1f}MB "
+            f"max_rss={_med(r['peak_rss_mb'] for r in lst):6.1f}MB "
+            f"cache_mb={_med(r['cache_mb'] for r in lst):5.0f} "
+            f"miss/step={_med(r['misses_per_step'] for r in lst):5.2f} "
+            f"sha={','.join(sorted({r['logits_sha'] for r in lst}))}"
+        )
+
+    ans_ok = unp_ans_ratio >= gate_ratio
+    rd_ok = unp_rd_ratio >= gate_ratio
+    ok = sha_ok and bc_sha_ok and rc_ok and flag_ok and ans_ok and rd_ok
     if not ok:
         gate_ok = False
 
     print(
-        f"BITCOS_GATE {suite}/{wl:10s} "
-        f"read={std_rd:6.2f}->{bc_rd:6.2f} ({rd_ratio:.4f}x) "
-        f"ans={std_ans:6.2f}->{bc_ans:6.2f} ({ans_ratio:.4f}x) "
-        f"rss={std_rss:.1f}->{bc_rss:.1f}MB ({bc_rss - std_rss:+.1f}MB) "
-        f"pss={std_pss:.1f}->{bc_pss:.1f}MB ({bc_pss - std_pss:+.1f}MB) "
-        f"sha={'MATCH(' + next(iter(std_shas)) + ')' if sha_ok else 'MISMATCH'} "
+        f"BITCOS_GATE {suite}/{wl:10s} (bitcos_unpack vs std): "
+        f"read={unp_rd_ratio:.4f}x ans={unp_ans_ratio:.4f}x "
+        f"sha={'MATCH(' + next(iter(std_shas)) + ')' if (sha_ok and bc_sha_ok) else 'MISMATCH'} "
         f"-> {'PASS' if ok else 'FAIL'}"
     )
 

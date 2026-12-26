@@ -435,14 +435,91 @@ test "cross-language sidecar pack file matches Python reference" {
     const dn = try a.alloc(f32, D * MI);
     defer a.free(dn);
 
+    // Optional original PTQ1 pack (TS_SIDECAR_PTQ_DIR) to verify 0-bit byte equality of BITCOS unpack-on-load.
+    var ptq_data_opt: ?[]u8 = null;
+    defer if (ptq_data_opt) |pd| a.free(pd);
+    var ptq_hdr_opt: ?ts_pack.Header = null;
+    if (h.hasBitcos()) {
+        if (std.c.getenv("TS_SIDECAR_PTQ_DIR")) |pdir_c| {
+            const pdir = std.mem.span(pdir_c);
+            if (pdir.len > 0) {
+                var qbuf: [4096]u8 = undefined;
+                const qpath = try std.fmt.bufPrintSentinel(&qbuf, "{s}/experts_ts.bin", .{pdir}, 0);
+                const pd = try gears.readWholeFile(a, qpath.ptr);
+                ptq_data_opt = pd;
+                ptq_hdr_opt = try ts_pack.parseHeader(pd, pd.len);
+            }
+        }
+    }
+    const ptq_gu_b: usize = gears.Gear.ptq1_0.rowBytes(D) * (2 * MI);
+    const ptq_dn_b: usize = gears.Gear.ptq1_0.rowBytes(MI) * D;
+    const unpacked_vram = try a.alloc(u8, ptq_gu_b + ptq_dn_b + 256 * 1024);
+    defer a.free(unpacked_vram);
+    const unpacked_2ch = try a.alloc(u8, ptq_gu_b + ptq_dn_b + 256 * 1024);
+    defer a.free(unpacked_2ch);
+    const gu_rt = try a.alloc(f32, 2 * MI * D);
+    defer a.free(gu_rt);
+    const dn_rt = try a.alloc(f32, D * MI);
+    defer a.free(dn_rt);
+
     var off: usize = 0;
     const want_f32 = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(want_bytes)));
     var max_diff: f32 = 0.0;
+    var unpacked_checked: usize = 0;
     for (0..summary.total) |i| {
         const e = try ts_pack.parseEntry(&h, index, i);
         if (e.absent) continue;
         const rec = data[e.off..][0..e.recordBytes()];
         ts_pack.decodeRecord(&h, e, rec, gu, dn);
+
+        // Verify BITCOS unpack-on-load (both 1-chunk and 2-chunk O_DIRECT split) reproduces 0-bit identical ptq1_0 + sidecar bytes!
+        if (e.gate_up_gear == .bitcos1_0 and e.down_gear == .bitcos1_0) {
+            const vram_len: usize = ptq_gu_b + ptq_dn_b + (if (e.hasSidecar()) @as(usize, e.sidecar_bytes) else 0);
+            try std.testing.expect(ts_pack.unpackBitcosRecordToPtq1(&h, e, rec, unpacked_vram[0..vram_len]));
+
+            // Also mirror ExpertCache.loadOneProj 2-chunk 4 KB-aligned O_DIRECT split (ci=0 gate_up, ci=1 down+sidecar):
+            const tot_al: usize = (e.recordBytes() + 4095) & ~@as(usize, 4095);
+            const disk_rec_al = data[e.off..][0..tot_al];
+            const gu_read_len: usize = (@as(usize, e.gate_up_bytes) + 4095) & ~@as(usize, 4095);
+            try std.testing.expect(gears.decodeBitcos1_0ToPtq1_0(disk_rec_al[0..gu_read_len][0..e.gate_up_bytes], 2 * MI, D, unpacked_2ch[0..ptq_gu_b]));
+            const dn_pg_off: usize = @as(usize, e.gate_up_bytes) & ~@as(usize, 4095);
+            const dn_chunk = disk_rec_al[dn_pg_off..tot_al];
+            const rel_dn: usize = @as(usize, e.gate_up_bytes) - dn_pg_off;
+            try std.testing.expect(gears.decodeBitcos1_0ToPtq1_0(dn_chunk[rel_dn..][0..e.down_bytes], D, MI, unpacked_2ch[ptq_gu_b..][0..ptq_dn_b]));
+            if (e.hasSidecar()) {
+                const rel_sc: usize = @as(usize, e.sidecar_off) - dn_pg_off;
+                @memcpy(unpacked_2ch[ptq_gu_b + ptq_dn_b ..][0..e.sidecar_bytes], dn_chunk[rel_sc..][0..e.sidecar_bytes]);
+            }
+            try std.testing.expectEqualSlices(u8, unpacked_vram[0..vram_len], unpacked_2ch[0..vram_len]);
+
+            // Decoded weights from unpacked ptq1_0 must be 0-bit identical to BITCOS decodeRecord:
+            const ent_plain: ts_pack.Entry = .{
+                .off = 0,
+                .gate_up_bytes = @intCast(ptq_gu_b),
+                .down_bytes = @intCast(ptq_dn_b),
+                .gate_up_gear = .ptq1_0,
+                .down_gear = .ptq1_0,
+                .gu_rank = e.gu_rank,
+                .dn_rank = e.dn_rank,
+                .sidecar_off = if (e.hasSidecar()) @intCast(ptq_gu_b + ptq_dn_b) else 0,
+                .sidecar_bytes = e.sidecar_bytes,
+            };
+            ts_pack.decodeRecord(&h, ent_plain, unpacked_vram[0..vram_len], gu_rt, dn_rt);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(gu), std.mem.sliceAsBytes(gu_rt));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(dn), std.mem.sliceAsBytes(dn_rt));
+
+            // If original PTQ1 pack is supplied, assert 0-bit byte-for-byte equality of the entire record (weights + sidecar)!
+            if (ptq_data_opt) |pd| {
+                const ph = ptq_hdr_opt.?;
+                const pidx = pd[ph.index_off..][0..ph.index_bytes];
+                const pe = try ts_pack.parseEntry(&ph, pidx, i);
+                try std.testing.expect(!pe.absent);
+                try std.testing.expectEqual(vram_len, pe.recordBytes());
+                try std.testing.expectEqualSlices(u8, pd[pe.off..][0..vram_len], unpacked_vram[0..vram_len]);
+            }
+            unpacked_checked += 1;
+        }
+
         if (e.hasSidecar()) {
             const sc = rec[e.sidecar_off..][0..e.sidecar_bytes];
             applyToWeightsF32(D, MI, e.gu_rank, e.dn_rank, sc, gu, dn);
@@ -456,6 +533,7 @@ test "cross-language sidecar pack file matches Python reference" {
             off += 1;
         }
     }
+    if (h.hasBitcos()) try std.testing.expect(unpacked_checked > 0);
     try std.testing.expectEqual(want_f32.len, off);
     try std.testing.expect(max_diff < 1e-5);
 }

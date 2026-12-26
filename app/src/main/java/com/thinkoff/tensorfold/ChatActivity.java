@@ -1041,6 +1041,10 @@ public final class ChatActivity extends Activity {
             EngineSetup.prefs(this).edit().putBoolean(EngineSetup.PREF_BITCOS_PACK,
                     getIntent().getBooleanExtra("bitcos_pack", EngineSetup.DEFAULT_BITCOS_PACK)).apply();
         }
+        if (getIntent() != null && getIntent().hasExtra("bitcos_unpack")) {
+            EngineSetup.prefs(this).edit().putBoolean(EngineSetup.PREF_BITCOS_UNPACK,
+                    getIntent().getBooleanExtra("bitcos_unpack", EngineSetup.DEFAULT_BITCOS_UNPACK)).apply();
+        }
         reasoningEffort = EngineSetup.defaultReasoningEffort(this);
         applyEngineEnv(fastModeOn());
 

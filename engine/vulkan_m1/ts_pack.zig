@@ -308,6 +308,29 @@ pub fn decodeRecord(h: *const Header, e: Entry, rec: []const u8, gate_up: []f32,
     }
 }
 
+/// Unpack a BITCOS one-plane expert record (plus optional packed sidecar) into the plain `ptq1_0`
+/// VRAM record layout: `[ptq1 gate_up][ptq1 down][optional sidecar at ptq_gu + ptq_dn]`.
+/// Returns `false` if the entry is not a BITCOS one-plane record or fails bounds/header checks.
+pub fn unpackBitcosRecordToPtq1(h: *const Header, e: Entry, rec_disk: []const u8, dst_vram: []u8) bool {
+    if (e.absent or e.gate_up_gear != .bitcos1_0 or e.down_gear != .bitcos1_0) return false;
+    if (rec_disk.len < e.recordBytes()) return false;
+    const ptq_gu: usize = gears.Gear.ptq1_0.rowBytes(h.d_model) * (2 * @as(usize, h.d_ff));
+    const ptq_dn: usize = gears.Gear.ptq1_0.rowBytes(h.d_ff) * @as(usize, h.d_model);
+    const ptq_sc_off: usize = ptq_gu + ptq_dn;
+    const need_dst: usize = ptq_sc_off + (if (e.hasSidecar()) @as(usize, e.sidecar_bytes) else 0);
+    if (dst_vram.len < need_dst) return false;
+    if (!gears.decodeBitcos1_0ToPtq1_0(rec_disk[0..e.gate_up_bytes], 2 * @as(usize, h.d_ff), h.d_model, dst_vram[0..ptq_gu])) {
+        return false;
+    }
+    if (!gears.decodeBitcos1_0ToPtq1_0(rec_disk[e.gate_up_bytes..][0..e.down_bytes], h.d_model, h.d_ff, dst_vram[ptq_gu..][0..ptq_dn])) {
+        return false;
+    }
+    if (e.hasSidecar()) {
+        @memcpy(dst_vram[ptq_sc_off..][0..e.sidecar_bytes], rec_disk[e.sidecar_off..][0..e.sidecar_bytes]);
+    }
+    return true;
+}
+
 // ---------------------------------------------------------------- tests
 
 fn synthHeader(buf: *[header_bytes]u8, file_bytes: u64) void {
@@ -504,9 +527,54 @@ test "bitcos flag, variable-length bounds, and bit-exact record round-trip vs pt
     decodeRecord(&h, ent_bc, bc_rec, gu_b, dn_b);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(gu_a), std.mem.sliceAsBytes(gu_b));
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(dn_a), std.mem.sliceAsBytes(dn_b));
-    // Corrupting BITCOS header word must fail validateRecord.
+
+    // unpackBitcosRecordToPtq1 must reproduce the exact ptq1_0 record + sidecar bytes with 0 differing bits!
+    const sc_b: usize = @intCast(sidecarBytes(h.d_model, h.d_ff, 64, 16).?);
+    const sc_payload = try a.alloc(u8, sc_b);
+    defer a.free(sc_payload);
+    prng.random().bytes(sc_payload);
+    const bc_sc_rec = try a.alloc(u8, bc_gu.len + bc_dn.len + sc_b);
+    defer a.free(bc_sc_rec);
+    @memcpy(bc_sc_rec[0..bc_gu.len], bc_gu);
+    @memcpy(bc_sc_rec[bc_gu.len..][0..bc_dn.len], bc_dn);
+    @memcpy(bc_sc_rec[bc_gu.len + bc_dn.len ..][0..sc_b], sc_payload);
+    const ent_bc_sc: Entry = .{
+        .off = 8192,
+        .gate_up_bytes = @intCast(bc_gu.len),
+        .down_bytes = @intCast(bc_dn.len),
+        .gate_up_gear = .bitcos1_0,
+        .down_gear = .bitcos1_0,
+        .gu_rank = 64,
+        .dn_rank = 16,
+        .sidecar_off = @intCast(bc_gu.len + bc_dn.len),
+        .sidecar_bytes = @intCast(sc_b),
+    };
+    const unpacked_vram = try a.alloc(u8, gu_ptq1_bytes + dn_ptq1_bytes + sc_b);
+    defer a.free(unpacked_vram);
+    try std.testing.expect(unpackBitcosRecordToPtq1(&h, ent_bc_sc, bc_sc_rec, unpacked_vram));
+    // Verify 0-bit-diff against original canonical ptq1_0 weights and verbatim sidecar at ptq_gu + ptq_dn:
+    // (Note: random ptq_rec bytes can use non-canonical base-3 representations that map to the same trits,
+    // so check decoded floats are 0-bit identical AND a canonical re-pack is byte-for-byte identical!)
+    decodeRecord(&h, ent_ptq, unpacked_vram[0 .. gu_ptq1_bytes + dn_ptq1_bytes], gu_b, dn_b);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(gu_a), std.mem.sliceAsBytes(gu_b));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(dn_a), std.mem.sliceAsBytes(dn_b));
+    try std.testing.expectEqualSlices(u8, sc_payload, unpacked_vram[gu_ptq1_bytes + dn_ptq1_bytes ..][0..sc_b]);
+    // Re-encoding unpacked_vram (canonical ptq1_0) -> BITCOS -> unpack must be 100% byte-identical!
+    const bc_gu2 = try gears.encodeBitcos1_0FromPtq1(a, unpacked_vram[0..gu_ptq1_bytes], 2 * h.d_ff, h.d_model);
+    defer a.free(bc_gu2);
+    const bc_dn2 = try gears.encodeBitcos1_0FromPtq1(a, unpacked_vram[gu_ptq1_bytes..][0..dn_ptq1_bytes], h.d_model, h.d_ff);
+    defer a.free(bc_dn2);
+    try std.testing.expectEqualSlices(u8, bc_gu, bc_gu2);
+    try std.testing.expectEqualSlices(u8, bc_dn, bc_dn2);
+    const unpacked_vram2 = try a.alloc(u8, unpacked_vram.len);
+    defer a.free(unpacked_vram2);
+    try std.testing.expect(unpackBitcosRecordToPtq1(&h, ent_bc_sc, bc_sc_rec, unpacked_vram2));
+    try std.testing.expectEqualSlices(u8, unpacked_vram, unpacked_vram2);
+
+    // Corrupting BITCOS header word must fail validateRecord and unpackBitcosRecordToPtq1.
     bc_rec[0] ^= 1;
     try std.testing.expect(!validateRecord(&h, ent_bc, bc_rec));
+    try std.testing.expect(!unpackBitcosRecordToPtq1(&h, ent_bc, bc_rec, unpacked_vram));
 }
 
 test "sidecar flag, ranks, bounds, and non-empty sidecar check" {

@@ -7,6 +7,7 @@ const tensor_bytes = @import("tensor_bytes.zig");
 const ngram = @import("hybrid_ngram");
 const ple_decode = @import("ple_decode.zig");
 const ts_pack = @import("ts_pack.zig");
+const ts_gears = @import("ts_gears.zig");
 const ts_sidecar = @import("ts_sidecar.zig");
 const router_override = @import("router_override.zig");
 const ts_body = @import("ts_body.zig");
@@ -1030,10 +1031,22 @@ const TsPackInfo = struct {
     has_sidecars: bool = false,
     /// One-plane experts use variable-length BITCOS (`Gear.bitcos1_0`) records (`ts_pack.has_bitcos_flag`).
     has_bitcos: bool = false,
+    /// Opt-in (`TF_VK_BITCOS_UNPACK=1`, default OFF): decode BITCOS 1-plane records to plain `ptq1_0` on cache load.
+    bitcos_unpack: bool = false,
     layer_has_sc: [41]bool = @splat(false),
     max_gu_rank: u32 = 0,
     max_dn_rank: u32 = 0,
 };
+
+/// Opt-in CPU unpack of BITCOS 1-plane experts to plain `ptq1_0` on first cache load (default OFF).
+/// Keeps the on-disk & UFS flash I/O savings of BITCOS while running the standard fast `ptq1_0` GPU kernels.
+pub fn envBitcosUnpack() bool {
+    if (std.c.getenv("TF_VK_BITCOS_UNPACK")) |ep| {
+        const s = std.mem.span(ep);
+        return s.len > 0 and s[0] != '0';
+    }
+    return false;
+}
 
 fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPackInfo {
     const ep = std.c.getenv("TF_VK_TS_PACK") orelse return null;
@@ -1061,6 +1074,9 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
     const ents = try a.alloc(TsEnt, 41 * 256);
     errdefer a.free(ents);
     @memset(ents, .{ .off = 0, .gu = 0, .dn = 0, .two = false });
+    const bitcos_unpack: bool = h.hasBitcos() and envBitcosUnpack();
+    const ptq1_gu_b: usize = ts_gears.Gear.ptq1_0.rowBytes(d_model) * (2 * @as(usize, d_ff));
+    const ptq1_dn_b: usize = ts_gears.Gear.ptq1_0.rowBytes(d_ff) * @as(usize, d_model);
     var rec_max: usize = 0;
     var rec_max_one: usize = 0;
     var rec_max_two: usize = 0;
@@ -1117,13 +1133,18 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
             max_gu_rank = @max(max_gu_rank, e.gu_rank);
             max_dn_rank = @max(max_dn_rank, e.dn_rank);
         }
-        rec_max = @max(rec_max, rec_b);
-        if (one) rec_max_one = @max(rec_max_one, rec_b);
+        const vram_rec_b: usize = if (bitcos_unpack and one_bc)
+            ptq1_gu_b + ptq1_dn_b + (if (e.hasSidecar()) @as(usize, e.sidecar_bytes) else 0)
+        else
+            rec_b;
+        const vram_rec_al: usize = (vram_rec_b + 4095) & ~@as(usize, 4095);
+        rec_max = @max(rec_max, vram_rec_b);
+        if (one) rec_max_one = @max(rec_max_one, vram_rec_b);
         if (two) {
             rec_max_two = @max(rec_max_two, rec_b);
             n_two += 1;
         }
-        part_max = @max(part_max, @max(e.gate_up_bytes, e.down_bytes));
+        part_max = @max(part_max, @max(@max(e.gate_up_bytes, e.down_bytes), @max(rec_aligned, vram_rec_al)));
     }
     if (n_bitcos > 0 and n_ptq1 > 0) {
         std.debug.print("VK_TS_PACK mixes ptq1_0 ({d}) and bitcos1_0 ({d}) one-plane records\n", .{ n_ptq1, n_bitcos });
@@ -1180,11 +1201,12 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         });
     }
     if (h.hasBitcos()) {
-        std.debug.print("VK_TS_PACK bitcos: {d} 1p experts ({d} MiB packed, avg {d} KB, max {d} KB)\n", .{
+        std.debug.print("VK_TS_PACK bitcos: {d} 1p experts ({d} MiB packed, avg {d} KB, max {d} KB, unpack_on_load={})\n", .{
             n_bitcos,
             total_bitcos_aligned / (1024 * 1024),
             (total_bitcos_aligned / n_bitcos) / 1024,
             ((rec_max_one + 4095) & ~@as(usize, 4095)) / 1024,
+            bitcos_unpack,
         });
     }
     std.debug.print("VK_TS_PACK {s}: {d} layers, slot {d} KB, rot {d}/{d}, odirect={}\n", .{ std.mem.span(ep), h.n_layers, (rec_max + 4095) / 4096 * 4, rin, rmid, dfd >= 0 });
@@ -1211,6 +1233,7 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         .kept_entries = n - n_absent,
         .has_sidecars = h.hasSidecars(),
         .has_bitcos = h.hasBitcos(),
+        .bitcos_unpack = bitcos_unpack,
         .layer_has_sc = layer_has_sc,
         .max_gu_rank = max_gu_rank,
         .max_dn_rank = max_dn_rank,
@@ -1452,6 +1475,12 @@ const ExpertCache = struct {
     ts_on: bool = false,
     ts_has_sidecars: bool = false,
     ts_has_bitcos: bool = false,
+    /// When true, BITCOS 1-plane records are CPU-unpacked to plain `ptq1_0` on cache load.
+    ts_bitcos_unpack: bool = false,
+    ts_d_model: u32 = 0,
+    ts_d_ff: u32 = 0,
+    ts_ptq1_gu_bytes: u32 = 0,
+    ts_ptq1_dn_bytes: u32 = 0,
     /// Non-empty when BITCOS 1-plane experts fit 100% resident in variable-length packed W0/W1/W3 slots.
     ts_var_locs: []perf_runtime.TsSlotLoc = &.{},
     /// Maps each 1-plane expert key (layer*256 + eid) to its permanent variable-length slot (-1 otherwise).
@@ -1998,6 +2027,24 @@ const ExpertCache = struct {
         return perf_runtime.tsSlotLocation(sl, ec.slots, ec.slots_p2, ec.p2_w0_end, ec.p2_w1_end, ec.w_stride, ec.w_stride_p1);
     }
 
+    /// 4 KB-aligned record size in VRAM for ternary entry `e` (expanded `ptq1_0` size under `ts_bitcos_unpack`).
+    inline fn vramRecBytesAligned(ec: *const ExpertCache, e: TsEnt) usize {
+        if (ec.ts_bitcos_unpack and e.bitcos) {
+            const raw: usize = @as(usize, ec.ts_ptq1_gu_bytes) + @as(usize, ec.ts_ptq1_dn_bytes) +
+                (if (e.hasSidecar()) @as(usize, e.sc_bytes) else 0);
+            return (raw + 4095) & ~@as(usize, 4095);
+        }
+        return (e.recBytes() + 4095) & ~@as(usize, 4095);
+    }
+
+    /// Sidecar byte offset in VRAM for ternary entry `e` (`ptq1_gu + ptq1_dn` under `ts_bitcos_unpack`).
+    inline fn vramScOff(ec: *const ExpertCache, e: TsEnt) u32 {
+        if (ec.ts_bitcos_unpack and e.bitcos) {
+            return if (e.hasSidecar()) ec.ts_ptq1_gu_bytes + ec.ts_ptq1_dn_bytes else 0;
+        }
+        return e.sc_off;
+    }
+
     fn loadOneProj(ec: *ExpertCache, r: *reader_mod.Reader, m: MissProj, tid: usize) void {
         const sl = m.pslot;
         if (m.chunk_idx == 253) {
@@ -2014,6 +2061,72 @@ const ExpertCache = struct {
             // Even 4 KB-aligned split across n_chunks (proj_idx = ci | (n_chunks << 4)).
             const ci: usize = m.proj_idx & 0x0F;
             const nc: usize = @max(@as(usize, 1), @as(usize, m.proj_idx >> 4));
+            if (ec.ts_bitcos_unpack and e.bitcos) {
+                const loc = ec.slotLocation(sl);
+                const wbuf = switch (loc.buf_id) {
+                    0 => ec.b_w0,
+                    1 => ec.b_w1,
+                    2 => ec.b_w2,
+                    3 => ec.b_w3,
+                };
+                const dst_base: [*]u8 = if (m.is_stage)
+                    ec.stage_w.ptr + sl * ec.maxStride()
+                else
+                    wbuf.ptr + @as(usize, loc.words) * 4;
+                const ptq_gu: usize = ec.ts_ptq1_gu_bytes;
+                const ptq_dn: usize = ec.ts_ptq1_dn_bytes;
+                const ptq_sc_off: usize = ptq_gu + ptq_dn;
+                const pbuf_all = ec.pack_scratch[tid].?;
+                var ok = true;
+                if (nc <= 1) {
+                    const pbuf = pbuf_all[0..tot];
+                    ok = preadAll(ec.ts_dir_fd, pbuf, e.off);
+                    if (!ok and ec.ts_dir_fd != ec.ts_fd) ok = preadAll(ec.ts_fd, pbuf, e.off);
+                    if (ok) {
+                        ok = ts_gears.decodeBitcos1_0ToPtq1_0(pbuf[0..e.gu], 2 * @as(usize, ec.ts_d_ff), ec.ts_d_model, dst_base[0..ptq_gu]) and
+                            ts_gears.decodeBitcos1_0ToPtq1_0(pbuf[e.gu..][0..e.dn], ec.ts_d_model, ec.ts_d_ff, dst_base[ptq_gu..][0..ptq_dn]);
+                        if (ok and e.hasSidecar()) {
+                            @memcpy(dst_base[ptq_sc_off..][0..e.sc_bytes], pbuf[e.sc_off..][0..e.sc_bytes]);
+                        }
+                    }
+                } else if (ci == 0) {
+                    const gu_read_len: usize = (@as(usize, e.gu) + 4095) & ~@as(usize, 4095);
+                    const pbuf = pbuf_all[0..gu_read_len];
+                    ok = preadAll(ec.ts_dir_fd, pbuf, e.off);
+                    if (!ok and ec.ts_dir_fd != ec.ts_fd) ok = preadAll(ec.ts_fd, pbuf, e.off);
+                    if (ok) {
+                        ok = ts_gears.decodeBitcos1_0ToPtq1_0(pbuf[0..e.gu], 2 * @as(usize, ec.ts_d_ff), ec.ts_d_model, dst_base[0..ptq_gu]);
+                    }
+                } else {
+                    const dn_pg_off: usize = @as(usize, e.gu) & ~@as(usize, 4095);
+                    const dn_read_len: usize = tot - dn_pg_off;
+                    const rel_dn: usize = @as(usize, e.gu) - dn_pg_off;
+                    const pbuf = pbuf_all[0..dn_read_len];
+                    ok = preadAll(ec.ts_dir_fd, pbuf, e.off + dn_pg_off);
+                    if (!ok and ec.ts_dir_fd != ec.ts_fd) ok = preadAll(ec.ts_fd, pbuf, e.off + dn_pg_off);
+                    if (ok) {
+                        ok = ts_gears.decodeBitcos1_0ToPtq1_0(pbuf[rel_dn..][0..e.dn], ec.ts_d_model, ec.ts_d_ff, dst_base[ptq_gu..][0..ptq_dn]);
+                        if (ok and e.hasSidecar()) {
+                            const rel_sc: usize = @as(usize, e.sc_off) - dn_pg_off;
+                            @memcpy(dst_base[ptq_sc_off..][0..e.sc_bytes], pbuf[rel_sc..][0..e.sc_bytes]);
+                        }
+                    }
+                }
+                if (!ok) {
+                    std.debug.print("FATAL: bitcos unpack-on-load failed layer={d} eid={d} ci={d}/{d}\n", .{ m.layer, m.eid, ci, nc });
+                    ec.io_err.store(1, .release);
+                    return;
+                }
+                if (ci == 0 and !m.is_stage) {
+                    ec.b_ts_sinfo.asU32()[sl] = perf_runtime.encodeTsSinfo(loc, e.two);
+                    if (ec.ts_has_sidecars) {
+                        const sci = ec.b_ts_sc_info.asU32();
+                        sci[sl * 2 + 0] = ec.vramScOff(e) >> 2;
+                        sci[sl * 2 + 1] = @as(u32, e.gu_rank) | (@as(u32, e.dn_rank) << 16);
+                    }
+                }
+                return;
+            }
             const tot_pages = tot >> 12;
             const p0 = (tot_pages * ci) / nc;
             const p1 = (tot_pages * (ci + 1)) / nc;
@@ -2251,7 +2364,7 @@ const ExpertCache = struct {
         }
     }
 
-    fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32, exp_bits: u8, ts_stride: u32, ts_stride_one: u32, ts_stride_two: u32, ts_has_sidecars: bool, ts_has_bitcos: bool, ts_ents: []const TsEnt, n_one: u32, n_two: u32) !ExpertCache {
+    fn init(a: std.mem.Allocator, vk: *anyopaque, cache_mb: usize, mi: u32, d: u32, exp_bits: u8, ts_stride: u32, ts_stride_one: u32, ts_stride_two: u32, ts_has_sidecars: bool, ts_has_bitcos: bool, ts_bitcos_unpack: bool, ts_ents: []const TsEnt, n_one: u32, n_two: u32) !ExpertCache {
         const all_one_plane = ts_stride > 0 and n_two == 0;
         const gate_w: u32 = (mi * (d / 8)) * @as(u32, exp_bits);
         const up_w: u32 = gate_w;
@@ -2293,8 +2406,9 @@ const ExpertCache = struct {
 
         // Variable-length full-residency packed pool for BITCOS 1-plane experts:
         // packs every 1-plane expert tightly (4096-byte aligned) across W0/W1/W3 when all 1p + 2p fit in cache_mb.
+        // Skipped under `ts_bitcos_unpack` because VRAM holds fixed-stride `ptq1_0` records.
         var var_plan: ?perf_runtime.TsVarPoolPlan = null;
-        if (ts_has_bitcos and (aux_two or all_one_plane) and ts_ents.len > 0) {
+        if (ts_has_bitcos and !ts_bitcos_unpack and (aux_two or all_one_plane) and ts_ents.len > 0) {
             const w2_need: usize = if (n_two > 0) @as(usize, n_two) * @as(usize, w_stride_p1) else 0;
             if (w2_need <= max_ssbo_bytes) {
                 const one_sizes = try a.alloc(u32, ts_ents.len);
@@ -2449,6 +2563,11 @@ const ExpertCache = struct {
             .b_ts_sc_info = b_ts_sc_info,
             .ts_has_sidecars = ts_has_sidecars,
             .ts_has_bitcos = ts_has_bitcos,
+            .ts_bitcos_unpack = ts_bitcos_unpack,
+            .ts_d_model = d,
+            .ts_d_ff = mi,
+            .ts_ptq1_gu_bytes = if (ts_bitcos_unpack) @intCast(ts_gears.Gear.ptq1_0.rowBytes(d) * (2 * @as(usize, mi))) else 0,
+            .ts_ptq1_dn_bytes = if (ts_bitcos_unpack) @intCast(ts_gears.Gear.ptq1_0.rowBytes(mi) * @as(usize, d)) else 0,
             .ts_var_locs = if (var_plan) |vp| vp.locs else &.{},
             .ts_fixed_slot = if (var_plan) |vp| vp.key_to_fixed_slot else &.{},
             .key_to_slot = k2s_slice,
@@ -2595,7 +2714,11 @@ const ExpertCache = struct {
 
     inline fn enqueueExpertChunks(ec: *ExpertCache, layer: usize, eid: u32, pslot: usize, is_stage: bool, ts_chunks: u8, n_jobs: *usize) void {
         if (ec.ts_on) {
-            const nc: u8 = @max(@as(u8, 1), @min(@as(u8, 4), ts_chunks));
+            const e_enq = ec.ts_ents[layer * 256 + eid];
+            const nc: u8 = if (ec.ts_bitcos_unpack and e_enq.bitcos)
+                @max(@as(u8, 1), @min(@as(u8, 2), ts_chunks))
+            else
+                @max(@as(u8, 1), @min(@as(u8, 4), ts_chunks));
             if (ec.audit_on and !is_stage and pslot < ec.slot_pending.len) {
                 _ = ec.slot_pending[pslot].fetchAdd(nc, .acq_rel);
             }
@@ -2673,14 +2796,14 @@ const ExpertCache = struct {
                         2 => ec.b_w2,
                         3 => ec.b_w3,
                     };
-                    const copy_len: usize = if (ec.ts_on) ((ec.ts_ents[key].recBytes() + 4095) & ~@as(usize, 4095)) else loc_st.stride;
+                    const copy_len: usize = if (ec.ts_on) ec.vramRecBytesAligned(ec.ts_ents[key]) else loc_st.stride;
                     @memcpy(wbuf.ptr[@as(usize, loc_st.words) * 4 ..][0..copy_len], ec.stage_w[si * ec.maxStride() ..][0..copy_len]);
                     if (ec.ts_on) {
                         const ent_st = ec.ts_ents[key];
                         ec.b_ts_sinfo.asU32()[psu] = perf_runtime.encodeTsSinfo(loc_st, ent_st.two);
                         if (ec.ts_has_sidecars) {
                             const sci = ec.b_ts_sc_info.asU32();
-                            sci[psu * 2 + 0] = ent_st.sc_off >> 2;
+                            sci[psu * 2 + 0] = ec.vramScOff(ent_st) >> 2;
                             sci[psu * 2 + 1] = @as(u32, ent_st.gu_rank) | (@as(u32, ent_st.dn_rank) << 16);
                         }
                     }
@@ -3427,7 +3550,7 @@ const ExpertCache = struct {
             const in_main = (ec.slots_p2 == ec.slots) or (slot < ec.slots_p2);
             const sc_bad = if (ec.ts_has_sidecars) blk_sc: {
                 const sci = ec.b_ts_sc_info.asU32();
-                const want_off: u32 = ent.sc_off >> 2;
+                const want_off: u32 = ec.vramScOff(ent) >> 2;
                 const want_ranks: u32 = @as(u32, ent.gu_rank) | (@as(u32, ent.dn_rank) << 16);
                 break :blk_sc sci[slot * 2 + 0] != want_off or sci[slot * 2 + 1] != want_ranks;
             } else false;
@@ -4932,6 +5055,8 @@ pub const VkQwen4Engine = struct {
     s_ts_dn_spec_miss: i32 = -1,
     ts_has_sidecars: bool = false,
     ts_has_bitcos: bool = false,
+    ts_pack_bitcos: bool = false,
+    ts_bitcos_unpack: bool = false,
     ts_layer_has_sc: [41]bool = @splat(false),
     ts_max_gu_rank: u32 = 0,
     ts_max_dn_rank: u32 = 0,
@@ -5416,6 +5541,7 @@ pub const VkQwen4Engine = struct {
             if (ts_info) |t| t.stride_two else 0,
             if (ts_info) |t| t.has_sidecars else false,
             if (ts_info) |t| t.has_bitcos else false,
+            if (ts_info) |t| t.bitcos_unpack else false,
             if (ts_info) |t| t.ents else &.{},
             if (ts_info) |t| t.n_one else 0,
             if (ts_info) |t| t.n_two else 0,
@@ -5462,20 +5588,21 @@ pub const VkQwen4Engine = struct {
             @memcpy(b_ts_sin.ptr[0..D], @as([]const u8, @ptrCast(t.signs_in)));
             @memcpy(b_ts_smid.ptr[0..MI], @as([]const u8, @ptrCast(t.signs_mid)));
             ts_bufs = .{ b_ts_xr, b_moe_ys };
-            if (t.has_bitcos) {
+            const use_bc_pipes = t.has_bitcos and !t.bitcos_unpack;
+            if (use_bc_pipes) {
                 var bc_id: u32 = c.VK_PIPE_TS_GATE_UP_M2_BC;
                 while (bc_id <= c.VK_PIPE_TS_DOWN_MB_SC_BC) : (bc_id += 1) {
                     if (c.tf_vk_l0_compile_pipe(vk, bc_id) != 0) return error.VkPipeCompileFailed;
                 }
             }
-            const p_ts_gu_m2: u32 = if (t.has_bitcos) c.VK_PIPE_TS_GATE_UP_M2_BC else c.VK_PIPE_TS_GATE_UP_M2;
-            const p_ts_dn_m2: u32 = if (t.has_bitcos) c.VK_PIPE_TS_DOWN_M2_BC else c.VK_PIPE_TS_DOWN_M2;
-            const p_ts_gu_mb: u32 = if (t.has_bitcos) c.VK_PIPE_TS_GATE_UP_MB_BC else c.VK_PIPE_TS_GATE_UP_MB;
-            const p_ts_dn_mb: u32 = if (t.has_bitcos) c.VK_PIPE_TS_DOWN_MB_BC else c.VK_PIPE_TS_DOWN_MB;
-            const p_ts_gu_m2_sc: u32 = if (t.has_bitcos) c.VK_PIPE_TS_GATE_UP_M2_SC_BC else c.VK_PIPE_TS_GATE_UP_M2_SC;
-            const p_ts_dn_m2_sc: u32 = if (t.has_bitcos) c.VK_PIPE_TS_DOWN_M2_SC_BC else c.VK_PIPE_TS_DOWN_M2_SC;
-            const p_ts_gu_mb_sc: u32 = if (t.has_bitcos) c.VK_PIPE_TS_GATE_UP_MB_SC_BC else c.VK_PIPE_TS_GATE_UP_MB_SC;
-            const p_ts_dn_mb_sc: u32 = if (t.has_bitcos) c.VK_PIPE_TS_DOWN_MB_SC_BC else c.VK_PIPE_TS_DOWN_MB_SC;
+            const p_ts_gu_m2: u32 = if (use_bc_pipes) c.VK_PIPE_TS_GATE_UP_M2_BC else c.VK_PIPE_TS_GATE_UP_M2;
+            const p_ts_dn_m2: u32 = if (use_bc_pipes) c.VK_PIPE_TS_DOWN_M2_BC else c.VK_PIPE_TS_DOWN_M2;
+            const p_ts_gu_mb: u32 = if (use_bc_pipes) c.VK_PIPE_TS_GATE_UP_MB_BC else c.VK_PIPE_TS_GATE_UP_MB;
+            const p_ts_dn_mb: u32 = if (use_bc_pipes) c.VK_PIPE_TS_DOWN_MB_BC else c.VK_PIPE_TS_DOWN_MB;
+            const p_ts_gu_m2_sc: u32 = if (use_bc_pipes) c.VK_PIPE_TS_GATE_UP_M2_SC_BC else c.VK_PIPE_TS_GATE_UP_M2_SC;
+            const p_ts_dn_m2_sc: u32 = if (use_bc_pipes) c.VK_PIPE_TS_DOWN_M2_SC_BC else c.VK_PIPE_TS_DOWN_M2_SC;
+            const p_ts_gu_mb_sc: u32 = if (use_bc_pipes) c.VK_PIPE_TS_GATE_UP_MB_SC_BC else c.VK_PIPE_TS_GATE_UP_MB_SC;
+            const p_ts_dn_mb_sc: u32 = if (use_bc_pipes) c.VK_PIPE_TS_DOWN_MB_SC_BC else c.VK_PIPE_TS_DOWN_MB_SC;
             ts_sets[0] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mixed.id, b_ts_sin.id, b_ts_xr.id }, 3);
             ts_sets[1] = c.tf_vk_l0_make_set(vk, p_ts_gu_m2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, 8);
             ts_sets[2] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_F32, &[_]i32{ b_ts_h.id, b_ts_smid.id, b_ts_hr.id }, 3);
@@ -6736,10 +6863,11 @@ pub const VkQwen4Engine = struct {
                     ck.?.s_ts_rot_in_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mx.id, ts_sin_id, b_ts_xr_mb.id }, 3);
                     ck.?.s_ts_rot_mid_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_F32, &[_]i32{ b_ts_h_mb.id, ts_smid_id, b_ts_hr_mb.id }, 3);
                     ck.?.s_ts_rot_mid_pairs_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_F32_PAIRS, &[_]i32{ b_ts_h_mb.id, ts_smid_id, b_ts_hr_mb.id, b_mp.id }, 4);
-                    const p_mb_gu: u32 = if (ti.has_bitcos) c.VK_PIPE_TS_GATE_UP_MB_BC else c.VK_PIPE_TS_GATE_UP_MB;
-                    const p_mb_dn: u32 = if (ti.has_bitcos) c.VK_PIPE_TS_DOWN_MB_BC else c.VK_PIPE_TS_DOWN_MB;
-                    const p_mb_gu_sc: u32 = if (ti.has_bitcos) c.VK_PIPE_TS_GATE_UP_MB_SC_BC else c.VK_PIPE_TS_GATE_UP_MB_SC;
-                    const p_mb_dn_sc: u32 = if (ti.has_bitcos) c.VK_PIPE_TS_DOWN_MB_SC_BC else c.VK_PIPE_TS_DOWN_MB_SC;
+                    const use_bc_mb = ti.has_bitcos and !ti.bitcos_unpack;
+                    const p_mb_gu: u32 = if (use_bc_mb) c.VK_PIPE_TS_GATE_UP_MB_BC else c.VK_PIPE_TS_GATE_UP_MB;
+                    const p_mb_dn: u32 = if (use_bc_mb) c.VK_PIPE_TS_DOWN_MB_BC else c.VK_PIPE_TS_DOWN_MB;
+                    const p_mb_gu_sc: u32 = if (use_bc_mb) c.VK_PIPE_TS_GATE_UP_MB_SC_BC else c.VK_PIPE_TS_GATE_UP_MB_SC;
+                    const p_mb_dn_sc: u32 = if (use_bc_mb) c.VK_PIPE_TS_DOWN_MB_SC_BC else c.VK_PIPE_TS_DOWN_MB_SC;
                     ck.?.s_moe_gus_mb = c.tf_vk_l0_make_set(vk, p_mb_gu, &[_]i32{ b_ts_xr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id }, 9);
                     ck.?.s_moe_gus_mb_alt = c.tf_vk_l0_make_set(vk, p_mb_gu, &[_]i32{ b_ts_xr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id }, 9);
                     ck.?.s_moe_down_mb = c.tf_vk_l0_make_set(vk, p_mb_dn, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id }, 9);
@@ -6758,7 +6886,7 @@ pub const VkQwen4Engine = struct {
                         ck.?.s_moe_down_mb_sc_alt = c.tf_vk_l0_make_set(vk, p_mb_dn_sc, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_mb.id }, 11);
                     }
 
-                    if (envPrefillMoeIdot() and !ti.has_bitcos) {
+                    if (envPrefillMoeIdot() and !use_bc_mb) {
                         const t_id0: u64 = if (prof_open) nowNs() else 0;
                         if (c.tf_vk_l0_has_idot4x8(vk) != 0) {
                             const grain = envInt8Grain();
@@ -7043,7 +7171,9 @@ pub const VkQwen4Engine = struct {
             eng.s_ts_gu_spec_miss = ts_sets[8];
             eng.s_ts_dn_spec_miss = ts_sets[9];
             eng.ts_has_sidecars = t.has_sidecars;
-            eng.ts_has_bitcos = t.has_bitcos;
+            eng.ts_has_bitcos = t.has_bitcos and !t.bitcos_unpack;
+            eng.ts_pack_bitcos = t.has_bitcos;
+            eng.ts_bitcos_unpack = t.bitcos_unpack;
             eng.ts_layer_has_sc = t.layer_has_sc;
             eng.ts_max_gu_rank = t.max_gu_rank;
             eng.ts_max_dn_rank = t.max_dn_rank;
@@ -7831,7 +7961,7 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
-        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d} ternary_body={d} bitcos={d} bitcos_varpool={d}\n", .{ eng.mc.layers, eng.ec.slots, if (eng.ec.aux_two) eng.ec.slots - eng.ec.slots_p2 else eng.ec.slots_p2, if (eng.ec.aux_two) eng.ec.slots_p2 else eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill), @intFromBool(eng.body_on), @intFromBool(eng.ts_has_bitcos), @intFromBool(eng.ec.ts_var_locs.len > 0) });
+        std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d} ternary_body={d} bitcos={d} bitcos_varpool={d} bitcos_unpack={d}\n", .{ eng.mc.layers, eng.ec.slots, if (eng.ec.aux_two) eng.ec.slots - eng.ec.slots_p2 else eng.ec.slots_p2, if (eng.ec.aux_two) eng.ec.slots_p2 else eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill), @intFromBool(eng.body_on), @intFromBool(eng.ts_pack_bitcos), @intFromBool(eng.ec.ts_var_locs.len > 0), @intFromBool(eng.ts_bitcos_unpack) });
         return eng;
     }
 

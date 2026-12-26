@@ -475,12 +475,161 @@ def test_repack_roundtrip_and_savings() -> None:
         )
 
 
+def test_zig_decode_bitcos_to_ptq1_mirror() -> None:
+    """Bit-exact mirror of ts_gears.zig's `decodeBitcos1_0ToPtq1_0` and 2-chunk O_DIRECT unpack-on-load."""
+    # 1. Verify exact SIMD pack5/pack4 identity `q + ((q * 439 + 8043) >> 13)` against LUT5/LUT4 for all states.
+    for q in range(243):
+        got = q + ((q * 439 + 8043) >> 13)
+        assert got == int(repack.LUT5[q]), f"pack5 mismatch at q={q}: {got} vs {int(repack.LUT5[q])}"
+    for q in range(81):
+        q3 = q * 3
+        got = q3 + ((q3 * 439 + 8043) >> 13)
+        assert got == int(repack.LUT4[q]), f"pack4 mismatch at q={q}: {got} vs {int(repack.LUT4[q])}"
+
+    # 2. Build exact 256-entry UNPACK4_LUT and POP4 matching ts_gears.zig.
+    pop4 = [bin(nz).count("1") for nz in range(16)]
+    unpack4_lut = []
+    for nz in range(16):
+        for s in range(16):
+            t = [0, 0, 0, 0]
+            p = 0
+            for i in range(4):
+                if (nz >> i) & 1:
+                    t[i] = 2 if ((s >> p) & 1) else 0
+                    p += 1
+                else:
+                    t[i] = 1
+            unpack4_lut.append(bytes(t))
+
+    def decode_bc_to_ptq1_zig_mirror(bc: bytes, rows: int, cols: int) -> bytes:
+        assert cols % 128 == 0 and len(bc) % 4 == 0
+        nb = cols // 128
+        words = np.frombuffer(bc, "<u4")
+        total_words = int(words[0])
+        assert total_words == words.size
+        nz_base = 1 + rows
+        sc_base = nz_base + rows * nb * 4
+        sign_base = sc_base + (rows * nb + 1) // 2
+        sign_words = total_words - sign_base
+        assert sign_words >= 2
+        signs = bc[sign_base * 4 :]
+        out = bytearray(rows * nb * 28)
+
+        for r in range(rows):
+            sbit = int(words[1 + r])
+            for blk in range(nb):
+                trits = bytearray(128)
+                nz_off = nz_base + (r * nb + blk) * 4
+                for wi in range(4):
+                    nz = int(words[nz_off + wi])
+                    sw = sbit >> 5
+                    assert sw + 1 < sign_words
+                    so = sbit & 31
+                    s64 = int.from_bytes(signs[sw * 4 : sw * 4 + 8], "little") >> so
+                    pop_lo = bin(nz & 0xFFFF).count("1")
+                    pop_hi = bin(nz >> 16).count("1")
+                    sbit += pop_lo + pop_hi
+                    s_lo = s64 & 0xFFFFFFFF
+                    s_hi = (s64 >> pop_lo) & 0xFFFFFFFF
+
+                    a = [(nz >> (4 * k)) & 15 for k in range(4)]
+                    b = [(nz >> (16 + 4 * k)) & 15 for k in range(4)]
+                    tb = wi * 32
+                    for k in range(4):
+                        trits[tb + 4 * k : tb + 4 * k + 4] = unpack4_lut[(a[k] << 4) | (s_lo & 15)]
+                        s_lo >>= pop4[a[k]]
+                        trits[tb + 16 + 4 * k : tb + 20 + 4 * k] = unpack4_lut[(b[k] << 4) | (s_hi & 15)]
+                        s_hi >>= pop4[b[k]]
+
+                bo = (r * nb + blk) * 28
+                for m in range(16):
+                    q = ((((trits[m] * 3 + trits[16 + m]) * 3 + trits[32 + m]) * 3 + trits[48 + m]) * 3 + trits[64 + m])
+                    out[bo + m] = q + ((q * 439 + 8043) >> 13)
+                for m in range(8):
+                    q = ((((trits[80 + m] * 3 + trits[88 + m]) * 3 + trits[96 + m]) * 3 + trits[104 + m]) * 3 + trits[112 + m])
+                    out[bo + 16 + m] = q + ((q * 439 + 8043) >> 13)
+                for m in range(2):
+                    q = ((((trits[120 + m] * 3 + trits[122 + m]) * 3 + trits[124 + m]) * 3 + trits[126 + m]) * 3)
+                    out[bo + 24 + m] = q + ((q * 439 + 8043) >> 13)
+                sc_idx = r * nb + blk
+                sc_w = int(words[sc_base + (sc_idx >> 1)])
+                sc_u16 = (sc_w & 0xFFFF) if ((sc_idx & 1) == 0) else (sc_w >> 16)
+                out[bo + 26] = sc_u16 & 0xFF
+                out[bo + 27] = (sc_u16 >> 8) & 0xFF
+        return bytes(out)
+
+    # 3. Verify 0-bit byte equality against build_sinkguard_pack --self-test PTQ1 vs BITCOS (1-chunk and 2-chunk O_DIRECT split!)
+    with tempfile.TemporaryDirectory(prefix="tf_bitcos_unpack_mirror_") as td:
+        root = Path(td)
+        ptq_dir = root / "ptq"
+        bc_dir = root / "bc"
+        build_sg.self_test(str(ptq_dir), bitcos=False)
+        build_sg.self_test(str(bc_dir), bitcos=True)
+
+        ptq_bytes = (ptq_dir / "experts_ts.bin").read_bytes()
+        bc_bytes = (bc_dir / "experts_ts.bin").read_bytes()
+        hp = repack.parse_header(ptq_bytes[:4096], len(ptq_bytes))
+        hb = repack.parse_header(bc_bytes[:4096], len(bc_bytes))
+        idx_p = ptq_bytes[hp["index_off"] : hp["index_off"] + hp["index_bytes"]]
+        idx_b = bc_bytes[hb["index_off"] : hb["index_off"] + hb["index_bytes"]]
+        d_model, d_ff = hb["d_model"], hb["d_ff"]
+        ptq_gu_b = (2 * d_ff) * (d_model // 128) * 28
+        ptq_dn_b = d_model * (d_ff // 128) * 28
+
+        import struct
+
+        def _unpack_ent(idx_bytes: bytes, i: int) -> dict:
+            off, gu_b, dn_b, gu_g, dn_g, gu_r, dn_r, sc_off = struct.unpack_from("<QIIBBBBI", idx_bytes, i * 24)
+            sc_b = repack.sidecar_bytes(d_model, d_ff, gu_r, dn_r) if (gu_g != repack.ABSENT_GEAR) else 0
+            rec_b = (sc_off + sc_b) if sc_b > 0 else (gu_b + dn_b)
+            return {
+                "off": off, "gu_bytes": gu_b, "dn_bytes": dn_b,
+                "gu_gear": gu_g, "dn_gear": dn_g, "absent": gu_g == repack.ABSENT_GEAR,
+                "sc_off": sc_off, "sc_bytes": sc_b, "rec_bytes": rec_b,
+            }
+
+        checked = 0
+        for i in range(hb["n_layers"] * hb["n_experts"]):
+            ep = _unpack_ent(idx_p, i)
+            eb = _unpack_ent(idx_b, i)
+            if eb["absent"] or eb["gu_gear"] != repack.GEAR_BITCOS1_0:
+                continue
+            tot_al = repack._align(eb["rec_bytes"], 4096)
+            disk_al = bc_bytes[eb["off"] : eb["off"] + tot_al]
+
+            # 2-chunk 4 KB-aligned O_DIRECT split (mirrors ExpertCache.loadOneProj ci=0/ci=1)
+            gu_read_len = repack._align(eb["gu_bytes"], 4096)
+            dec_gu = decode_bc_to_ptq1_zig_mirror(disk_al[:gu_read_len][: eb["gu_bytes"]], 2 * d_ff, d_model)
+
+            dn_pg_off = eb["gu_bytes"] & ~4095
+            dn_chunk = disk_al[dn_pg_off:tot_al]
+            rel_dn = eb["gu_bytes"] - dn_pg_off
+            dec_dn = decode_bc_to_ptq1_zig_mirror(dn_chunk[rel_dn : rel_dn + eb["dn_bytes"]], d_model, d_ff)
+
+            sc_bytes_data = b""
+            if eb["sc_bytes"] > 0:
+                rel_sc = eb["sc_off"] - dn_pg_off
+                sc_bytes_data = dn_chunk[rel_sc : rel_sc + eb["sc_bytes"]]
+
+            vram_unpacked = dec_gu + dec_dn + sc_bytes_data
+            orig_ptq_rec = ptq_bytes[ep["off"] : ep["off"] + ep["rec_bytes"]]
+            assert vram_unpacked == orig_ptq_rec, f"expert {i} unpacked ptq1_0 + sidecar differed from original ptq1_0!"
+            checked += 1
+
+        assert checked == 8
+        print(
+            f"  [PASS] Zig decodeBitcos1_0ToPtq1_0 + 2-chunk O_DIRECT split mirror: "
+            f"{checked}/8 experts 0-bit identical to original ptq1_0 + sidecar bytes"
+        )
+
+
 def main() -> int:
     print("=== BITCOS repack & Coalesced-SLM shader simulation tests ===")
     test_bc_decode4_exhaustive()
     test_bc_excl_scan32()
     test_coalesced_slm_shader_bitexact()
     test_repack_roundtrip_and_savings()
+    test_zig_decode_bitcos_to_ptq1_mirror()
     print("ALL BITCOS PYTHON HOST TESTS PASSED!")
     return 0
 

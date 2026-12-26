@@ -40,6 +40,8 @@ final class EngineSetup {
     static final String PREF_HERETIC = "heretic_edit";           // default true: use the Heretic pack when present
     static final String PREF_BITCOS_PACK = "bitcos_pack";        // default false: opt-in lossless BITCOS 1-plane pack
     static final boolean DEFAULT_BITCOS_PACK = false;
+    static final String PREF_BITCOS_UNPACK = "bitcos_unpack";    // default false: opt-in CPU unpack BITCOS -> ptq1_0 on cache load
+    static final boolean DEFAULT_BITCOS_UNPACK = false;
     static final String PREF_PACE_MODE = "pace_mode";            // "auto" | "off" | "fixed"
     static final String PREF_PACE_FIXED_TPS = "pace_fixed_tps";  // 4..30, default 8
     static final String PREF_COOL_MODE = "cool_mode";            // Item 8: one-tap Cool mode (10 tok/s + 400 ms read pace)
@@ -391,6 +393,11 @@ final class EngineSetup {
         return prefs(c).getBoolean(PREF_BITCOS_PACK, DEFAULT_BITCOS_PACK);
     }
 
+    /** Opt-in CPU unpack of BITCOS 1-plane experts to plain ptq1_0 on first cache load (default off). */
+    static boolean bitcosUnpackOn(Context c) {
+        return prefs(c).getBoolean(PREF_BITCOS_UNPACK, DEFAULT_BITCOS_UNPACK);
+    }
+
     /** Companion BITCOS pack filename for a standard pack (e.g. experts_oneplane.bin -> experts_oneplane_bitcos.bin). */
     static String bitcosPackName(String baseName) {
         String name = (baseName == null || baseName.isEmpty()) ? TWINPLANE_PACK_NAME : baseName;
@@ -690,6 +697,8 @@ final class EngineSetup {
             }
             if (usePack) {
                 Os.setenv("TF_VK_TS_PACK", packFile.getAbsolutePath(), true);
+                if (bitcosUnpackOn(c)) Os.setenv("TF_VK_BITCOS_UNPACK", "1", true);
+                else Os.unsetenv("TF_VK_BITCOS_UNPACK");
                 Os.setenv("TF_VK_PREFILL_CHUNK", "512", true);
                 Os.setenv("TF_VK_PREFILL_MOE_MB", "1", true);
                 Os.setenv("TF_VK_PREFILL_MB", "1", true);
@@ -709,6 +718,7 @@ final class EngineSetup {
                 }
             } else {
                 Os.unsetenv("TF_VK_TS_PACK");
+                Os.unsetenv("TF_VK_BITCOS_UNPACK");
                 Os.unsetenv("TF_VK_HERETIC_EDIT");
                 Os.unsetenv("TF_VK_HERETIC_EXPERTS_ONLY");
                 Os.unsetenv("TF_VK_GDN_CHUNK");
