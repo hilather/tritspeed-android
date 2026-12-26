@@ -194,6 +194,8 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_end_slot(ctx: *anyopaque, slot: u32) c_int;
     pub extern "c" fn tf_vk_l0_submit_slot_async(ctx: *anyopaque, slot: u32) c_int;
     pub extern "c" fn tf_vk_l0_wait_slot(ctx: *anyopaque, slot: u32) c_int;
+    pub extern "c" fn tf_vk_l0_wait_slot_no_harvest(ctx: *anyopaque, slot: u32) c_int;
+    pub extern "c" fn tf_vk_l0_harvest_slot(ctx: *anyopaque, slot: u32) void;
     pub extern "c" fn tf_vk_l0_discard_slot(ctx: *anyopaque, slot: u32) void;
     pub extern "c" fn tf_vk_l0_ts_reset(ctx: *anyopaque, count: u32) void;
     pub extern "c" fn tf_vk_l0_ts(ctx: *anyopaque, idx: u32) void;
@@ -218,9 +220,17 @@ const c = struct {
         gpu_aux2_busy_ns: u64 = 0,
         gpu_main_busy_ns: u64 = 0,
     };
+    pub const TfVkDiag = extern struct {
+        late_pipe_compiles: u64 = 0,
+        slot_race_guards: u64 = 0,
+        ts_anomalies: u64 = 0,
+        step_main_gpu_ns: u64 = 0,
+    };
     pub extern "c" fn tf_vk_l0_host_timing_enabled(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_host_timing_reset(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_host_timing_get(ctx: *anyopaque, out: *TfVkHostTiming) void;
+    pub extern "c" fn tf_vk_l0_diag_get(ctx: *anyopaque, out: *TfVkDiag) void;
+    pub extern "c" fn tf_vk_l0_diag_mark_decode(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_gpu_timing_enabled(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_gpu_timing_step_mark(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_kprof_enabled(ctx: *anyopaque) c_int;
@@ -230,6 +240,7 @@ const c = struct {
     pub extern "c" fn tf_vk_pin_big_core(role: c_int) c_int;
     pub extern "c" fn tf_vk_cpu_tier_sample(out_cpu: ?*c_int, out_is_prime: ?*c_int) c_int;
     pub extern "c" fn tf_vk_thermal_status() c_int;
+    pub extern "c" fn tf_vk_gpu_cur_khz() u32;
     pub extern "c" fn tf_hmx_init() c_int;
     pub extern "c" fn tf_hmx_ready() c_int;
     pub extern "c" fn tf_hmx_shutdown() void;
@@ -5073,8 +5084,12 @@ pub const VkQwen4Engine = struct {
     chain_ctrl: perf_runtime.AdaptiveChainController = .{},
     adaptive_chain: bool = false,
     one_submit: bool = false,
-    one_submit_splits: u32 = 1,
-    one_submit_pipeline: bool = false,
+    one_submit_splits: u32 = perf_runtime.DEFAULT_ONE_SUBMIT_SPLITS,
+    one_submit_pipeline: bool = true,
+    one_submit_cold_probe: bool = true,
+    last_step_misses: u64 = 0,
+    last_os_exec: u32 = 0,
+    gpu_slowdown_guard: perf_runtime.GpuSlowdownGuard = .{},
     lora_chain: bool = false,
     ts_heretic_moe_folded: bool = false,
     heretic_folded_moe_col: bool = false,
@@ -5664,6 +5679,8 @@ pub const VkQwen4Engine = struct {
         const one_submit_cfg = os_mode_cfg.enabled;
         const one_submit_splits_cfg = os_mode_cfg.splits;
         const one_submit_pipe_cfg = os_mode_cfg.pipeline;
+        const one_submit_cold_probe_cfg = envHgFlag("TF_VK_ONE_SUBMIT_COLD_PROBE", one_submit_cfg);
+        const gpu_slowdown_guard_cfg = envHgFlag("TF_VK_GPU_SLOWDOWN_GUARD", one_submit_cfg);
         const lora_chain_cfg = envHgFlag("TF_VK_LORA_CHAIN", one_submit_cfg);
         const heretic_folded_req = envHgFlag("TF_VK_HERETIC_FOLDED_MOE_COL", false);
         const read_overlap_cfg = envHgFlag("TF_VK_READ_OVERLAP", false);
@@ -7360,6 +7377,8 @@ pub const VkQwen4Engine = struct {
             eng.one_submit = one_submit_cfg;
             eng.one_submit_splits = one_submit_splits_cfg;
             eng.one_submit_pipeline = one_submit_pipe_cfg;
+            eng.one_submit_cold_probe = one_submit_cold_probe_cfg;
+            eng.gpu_slowdown_guard = perf_runtime.GpuSlowdownGuard.init(gpu_slowdown_guard_cfg, one_submit_splits_cfg);
             eng.lora_chain = lora_chain_cfg;
             eng.heretic_hit_overlap = heretic_hit_ovl_cfg;
             eng.shared_overlap = shared_ovl_cfg;
@@ -7381,10 +7400,12 @@ pub const VkQwen4Engine = struct {
             eng.host_timing_on = host_timing_cfg or (c.tf_vk_l0_host_timing_enabled(vk) != 0);
             eng.gpu_timing_on = (c.tf_vk_l0_gpu_timing_enabled(vk) != 0);
             if (eng.one_submit or eng.lora_chain or eng.adaptive_chain or eng.heretic_hit_overlap or eng.shared_overlap or eng.wave_overlap or ec.fast_evict or eng.pin_big_core or eng.smart_sync or eng.host_timing_on or eng.gpu_timing_on) {
-                std.debug.print("VK_HOST_GAP_CFG one_submit={d} os_splits={d} os_pipe={d} lora_chain={d} adaptive_chain={d} chain_max={d} chain_slots={d} fast_evict={d} sample_k={d} pin_big={d} smart_sync={d} aux_min_hit={d} host_timing={d} gpu_timing={d} heretic_ovl={d} shared_ovl={d} wave_ovl={d} wave_min={d}\n", .{
+                std.debug.print("VK_HOST_GAP_CFG one_submit={d} os_splits={d} os_pipe={d} os_probe={d} os_guard={d} lora_chain={d} adaptive_chain={d} chain_max={d} chain_slots={d} fast_evict={d} sample_k={d} pin_big={d} smart_sync={d} aux_min_hit={d} host_timing={d} gpu_timing={d} heretic_ovl={d} shared_ovl={d} wave_ovl={d} wave_min={d}\n", .{
                     @intFromBool(eng.one_submit),
                     eng.one_submit_splits,
                     @intFromBool(eng.one_submit_pipeline),
+                    @intFromBool(eng.one_submit_cold_probe),
+                    @intFromBool(eng.gpu_slowdown_guard.enabled),
                     @intFromBool(eng.lora_chain),
                     @intFromBool(eng.adaptive_chain),
                     eng.chain_layers_max,
@@ -8382,6 +8403,9 @@ pub const VkQwen4Engine = struct {
         eng.mtp_pos = 0;
         eng.mtp_hi_misses = 0;
         eng.chain_ctrl.reset();
+        eng.last_step_misses = 0;
+        eng.last_os_exec = 0;
+        eng.gpu_slowdown_guard.resetTurn();
         eng.stepped_len = 0;
         eng.pf_gate.reset();
     }
@@ -10553,6 +10577,8 @@ pub const VkQwen4Engine = struct {
     }
 
     pub fn hostGapReset(eng: *VkQwen4Engine) void {
+        c.tf_vk_l0_diag_mark_decode(eng.vk);
+        eng.gpu_slowdown_guard.resetTurn();
         if (!eng.host_timing_on and !eng.gpu_timing_on) return;
         c.tf_vk_l0_host_timing_reset(eng.vk);
         eng.hg_steps = 0;
@@ -10660,21 +10686,33 @@ pub const VkQwen4Engine = struct {
                 prime_pct,
             },
         );
+        var diag: c.TfVkDiag = .{};
+        c.tf_vk_l0_diag_get(eng.vk, &diag);
         const os_chunks_avg: f64 = if (eng.hg_os_stats.tries > 0) @as(f64, @floatFromInt(eng.hg_os_stats.chunks_submitted)) / os_tries_d else 0.0;
+        const eff_splits_out: u32 = if (eng.gpu_slowdown_guard.enabled) eng.gpu_slowdown_guard.eff_splits else eng.one_submit_splits;
         std.debug.print(
-            "os_rec_avg={d:.1} os_exec_avg={d:.1} os_splits={d} os_chunks={d:.2} os_fb=gate:{d},depth:{d},heretic:{d},lora:{d},set:{d},miss0:{d},miss_mid:{d} aux_gpu_ms={d:.2} aux2_gpu_ms={d:.2} main_gpu_ms={d:.2}\n",
+            "os_rec_avg={d:.1} os_exec_avg={d:.1} os_splits={d} os_chunks={d:.2} os_elig={d} os_eng={d} os_full={d} os_probes={d} os_slow={d} os_fb=gate:{d},depth:{d},dry:{d},heretic:{d},lora:{d},set:{d},miss0:{d},miss_mid:{d} diag=lp:{d},rg:{d},ta:{d} aux_gpu_ms={d:.2} aux2_gpu_ms={d:.2} main_gpu_ms={d:.2}\n",
             .{
                 os_rec_avg,
                 os_exec_avg,
-                eng.one_submit_splits,
+                eff_splits_out,
                 os_chunks_avg,
+                eng.hg_os_stats.tries,
+                eng.hg_os_stats.engaged,
+                eng.hg_os_stats.hits,
+                eng.hg_os_stats.cold_probes,
+                eng.gpu_slowdown_guard.slowdown_events,
                 eng.hg_os_stats.fb_gate,
                 eng.hg_os_stats.fb_depth,
+                eng.hg_os_stats.fb_dry,
                 eng.hg_os_stats.fb_heretic,
                 eng.hg_os_stats.fb_lora,
                 eng.hg_os_stats.fb_set,
                 eng.hg_os_stats.fb_miss0,
                 eng.hg_os_stats.fb_miss_mid,
+                diag.late_pipe_compiles,
+                diag.slot_race_guards,
+                diag.ts_anomalies,
                 ms(ht.gpu_aux_busy_ns, denom),
                 ms(ht.gpu_aux2_busy_ns, denom),
                 ms(ht.gpu_main_busy_ns, denom),
@@ -11632,8 +11670,10 @@ pub const VkQwen4Engine = struct {
         const st_miss0 = eng.ec.misses;
         const lora_gp0 = loraGpuProfOn(eng);
         const gp0 = st_on and gpuProfOn();
+        const eff_splits: u32 = if (eng.gpu_slowdown_guard.enabled) eng.gpu_slowdown_guard.eff_splits else eng.one_submit_splits;
+        const os_effective_on: bool = eng.one_submit and (eff_splits > 0);
         const os_plan = perf_runtime.planOneSubmitDepth(.{
-            .one_submit = eng.one_submit,
+            .one_submit = os_effective_on,
             .ts_on = eng.ts_on,
             .hit_overlap = eng.hit_overlap,
             .has_heretic_moe_col = eng.hasHereticMoeCol(),
@@ -11653,12 +11693,17 @@ pub const VkQwen4Engine = struct {
             .chain_slots_alloc = eng.chain_slots_alloc,
         });
         const one_submit_depth: u32 = os_plan.depth;
+        var os_step_exec: u32 = 0;
+        var os_step_all_hit: bool = false;
+        var os_chain_wall_ns: u64 = 0;
+        var os_step_fb_cap: u32 = eng.chain_layers_max;
 
         var saved_ple_tail = eng.ple_tail_toks;
         var L: usize = 0;
         if (one_submit_depth > 0) {
-            // One-submit-per-step path (TF_VK_ONE_SUBMIT=1): join any prior bg prefetch, populate Layer-1
-            // PLE embeddings before begin, then record L=0 front + chain L=0..39 + final head in 1 submit.
+            // One-submit / pipelined split-submit path: join any prior bg prefetch, populate Layer-1
+            // PLE embeddings before begin, then execute L=0 front + chained layers in balanced chunks
+            // (with a compact cold-step probe when the prior step incurred demand misses).
             if (eng.ec.bg_active) {
                 const hg_w0: u64 = if (hg_on) nowNs() else 0;
                 eng.ec.waitBgPrefetch(&eng.r);
@@ -11680,9 +11725,25 @@ pub const VkQwen4Engine = struct {
             var os_chained: u32 = 0;
             var os_exec: u32 = 0;
             var os_chunks_sub: u32 = 0;
-            var os_rec_stop: perf_runtime.OneSubmitReason = if (@as(usize, one_submit_depth) < eng.mc.layers) .rec_depth_cap else .hit;
+            var os_rec_stop: perf_runtime.OneSubmitReason = if (os_plan.skip_reason == .rec_dry)
+                .rec_dry
+            else if (@as(usize, one_submit_depth) < eng.mc.layers)
+                .rec_depth_cap
+            else
+                .hit;
 
-            if (eng.one_submit_splits <= 1) {
+            const split_plan = perf_runtime.planAdaptiveOneSubmitChunks(
+                one_submit_depth,
+                eff_splits,
+                eng.one_submit_cold_probe,
+                eng.last_step_misses,
+                eng.last_os_exec,
+            );
+            if (split_plan.is_cold_probe) eng.hg_os_stats.cold_probes += 1;
+            if (split_plan.count >= 2) os_step_fb_cap = @min(os_step_fb_cap, split_plan.max_chunk_len);
+            const os_chain_t0: u64 = nowNs();
+
+            if (split_plan.count <= 1) {
                 if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
                 const cr = eng.recordOneSubmitChunk(0, one_submit_depth, true);
                 os_chained = cr.recorded;
@@ -11699,13 +11760,8 @@ pub const VkQwen4Engine = struct {
                 os_exec = eng.countOneSubmitExec(0, os_chained);
                 eng.bookkeepOneSubmitRange(0, os_exec);
             } else {
-                // Split-submit path (`TF_VK_ONE_SUBMIT=split` / `2..8`): partitions the 40-layer chain
-                // into K balanced chunks (~12-17 ms / ~300-383 dispatches per CB, well under Adreno's
-                // 1024-dispatch cliff and inside KGSL DVFS / WALT windows). In pipelined mode, Chunk k+1
-                // is pre-recorded into the alternating ring slot and Chunk k-1 bookkeeping runs while
-                // Chunk k executes on the GPU; any miss bails out immediately without submitting later chunks.
-                const split_plan = perf_runtime.planOneSubmitSplits(one_submit_depth, eng.one_submit_splits);
-                const use_pipe = eng.one_submit_pipeline and split_plan.count >= 2 and (c.tf_vk_l0_kprof_enabled(eng.vk) == 0);
+                const want_pipe = if (eff_splits <= 1) split_plan.is_cold_probe else eng.one_submit_pipeline;
+                const use_pipe = want_pipe and split_plan.count >= 2 and (c.tf_vk_l0_kprof_enabled(eng.vk) == 0);
                 if (!use_pipe) {
                     for (0..split_plan.count) |ci| {
                         const ch = split_plan.chunks[ci];
@@ -11780,34 +11836,48 @@ pub const VkQwen4Engine = struct {
                             have_next = true;
                         }
 
-                        if (c.tf_vk_l0_wait_slot(eng.vk, cur_slot) != 0) {
+                        if (c.tf_vk_l0_wait_slot_no_harvest(eng.vk, cur_slot) != 0) {
                             if (have_next) c.tf_vk_l0_discard_slot(eng.vk, next_slot);
                             return error.VkSubmitFailed;
                         }
-                        if (eng.ec.audit_on and cur_rec > 0) {
-                            const ind_all = eng.b_ind_chain.asU32();
-                            const u_all = eng.b_union_chain.asU32();
-                            eng.ec.auditCheckChainedBase(@as(usize, cur_start), cur_rec, ind_all[@as(usize, cur_start) * 160 ..], u_all[@as(usize, cur_start) * 64 ..]);
-                        }
-                        const c_exec = eng.countOneSubmitExec(cur_start, cur_rec);
-                        os_exec += c_exec;
+                        // IND[slot*160+76] is zero-absorbing across slots 0..39, so checking only the last
+                        // slot of cur_slot proves all cur_rec layers hit in 1 coherent read before submitting next_slot!
+                        const cur_all_hit: bool = (cur_rec == 0) or
+                            (eng.b_ind_chain.asU32()[(@as(usize, cur_start) + @as(usize, cur_rec) - 1) * 160 + 76] != 0);
 
-                        if (have_next and c_exec == cur_rec and next_cr.recorded > 0) {
+                        if (have_next and cur_all_hit and next_cr.recorded > 0) {
                             if (c.tf_vk_l0_submit_slot_async(eng.vk, next_slot) != 0) {
+                                c.tf_vk_l0_harvest_slot(eng.vk, cur_slot);
                                 c.tf_vk_l0_discard_slot(eng.vk, next_slot);
-                                eng.bookkeepOneSubmitRange(cur_start, c_exec);
+                                eng.bookkeepOneSubmitRange(cur_start, cur_rec);
                                 return error.VkSubmitFailed;
                             }
+                            // GPU is now executing next_slot; hide cur_slot timestamp harvest & audit behind it!
+                            c.tf_vk_l0_harvest_slot(eng.vk, cur_slot);
+                            if (eng.ec.audit_on and cur_rec > 0) {
+                                const ind_all = eng.b_ind_chain.asU32();
+                                const u_all = eng.b_union_chain.asU32();
+                                eng.ec.auditCheckChainedBase(@as(usize, cur_start), cur_rec, ind_all[@as(usize, cur_start) * 160 ..], u_all[@as(usize, cur_start) * 64 ..]);
+                            }
+                            os_exec += cur_rec;
                             os_chunks_sub += 1;
                             os_chained += next_cr.recorded;
                             if (st_on) step_timing.submits += 1;
                             pending_bk_start = cur_start;
-                            pending_bk_len = c_exec;
+                            pending_bk_len = cur_rec;
                             cur_slot = next_slot;
                             cur_start = next_start;
                             cur_rec = next_cr.recorded;
                             cur_stop = next_cr.stop_reason;
                         } else {
+                            c.tf_vk_l0_harvest_slot(eng.vk, cur_slot);
+                            if (eng.ec.audit_on and cur_rec > 0) {
+                                const ind_all = eng.b_ind_chain.asU32();
+                                const u_all = eng.b_union_chain.asU32();
+                                eng.ec.auditCheckChainedBase(@as(usize, cur_start), cur_rec, ind_all[@as(usize, cur_start) * 160 ..], u_all[@as(usize, cur_start) * 64 ..]);
+                            }
+                            const c_exec = eng.countOneSubmitExec(cur_start, cur_rec);
+                            os_exec += c_exec;
                             if (have_next) {
                                 c.tf_vk_l0_discard_slot(eng.vk, next_slot);
                                 if (cur_stop == .hit and c_exec == cur_rec and next_cr.stop_reason != .hit) {
@@ -11825,6 +11895,9 @@ pub const VkQwen4Engine = struct {
                     if (st_on) step_timing.front_ns += nowNs() - st_t0;
                 }
             }
+            os_chain_wall_ns = nowNs() - os_chain_t0;
+            os_step_exec = os_exec;
+            os_step_all_hit = (os_exec >= one_submit_depth);
             if (eng.adaptive_chain) {
                 eng.chain_ctrl.observe(os_chained, os_exec);
             }
@@ -11835,7 +11908,7 @@ pub const VkQwen4Engine = struct {
             _ = eng.hg_os_stats.recordTryChunks(@intCast(eng.mc.layers), os_chained, os_exec, os_chunks_sub, os_rec_stop);
             L = os_exec;
         } else {
-            if (eng.one_submit) {
+            if (os_effective_on) {
                 eng.hg_os_stats.recordSkip(os_plan.skip_reason);
             }
             if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
@@ -12158,8 +12231,12 @@ pub const VkQwen4Engine = struct {
                 // - High-confidence shared miss -> chain 1 layer; low-confidence single-token -> chain 2;
                 //   zero prefetches -> full chain_layers_max (6) layers!
                 const can_chain_pf = (!do_pf_l) or (eng.async_pf and eng.ec.n_bg > 0);
-                const fb_chain_cap: u32 = if (eng.one_submit and eng.one_submit_splits >= 2)
-                    perf_runtime.planOneSubmitSplits(eng.chain_layers_max, eng.one_submit_splits).max_chunk_len
+                const fb_chain_cap: u32 = if (os_effective_on and eff_splits >= 2)
+                    @min(os_step_fb_cap, perf_runtime.planOneSubmitSplits(eng.chain_layers_max, eff_splits).max_chunk_len)
+                else if (os_effective_on)
+                    os_step_fb_cap
+                else if (eng.one_submit and eff_splits == 0)
+                    @min(eng.chain_layers_max, @as(u32, 4))
                 else
                     eng.chain_layers_max;
                 const pf_cap: u32 = if (!do_pf_l)
@@ -12374,7 +12451,45 @@ pub const VkQwen4Engine = struct {
             }
         }
         if (eng.ts_check_left > 0) eng.ts_check_left -= 1;
-        eng.pf_gate.observeStep(eng.ec.misses -| st_miss0);
+        const step_misses = eng.ec.misses -| st_miss0;
+        eng.pf_gate.observeStep(step_misses);
+        eng.last_step_misses = step_misses;
+        eng.last_os_exec = os_step_exec;
+        if (eng.one_submit and eng.gpu_slowdown_guard.enabled) {
+            var diag: c.TfVkDiag = .{};
+            c.tf_vk_l0_diag_get(eng.vk, &diag);
+            const hw_gpu_ms: f64 = @as(f64, @floatFromInt(diag.step_main_gpu_ns)) / 1e6;
+            if (os_step_all_hit and step_misses == 0) {
+                const obs_ms: f64 = if (hw_gpu_ms >= 5.0) hw_gpu_ms else @as(f64, @floatFromInt(os_chain_wall_ns)) / 1e6;
+                const sd = eng.gpu_slowdown_guard.observeWarmStep(obs_ms, step_misses);
+                if (sd.triggered) {
+                    const th = c.tf_vk_thermal_status();
+                    const gkhz = c.tf_vk_gpu_cur_khz();
+                    const cause = perf_runtime.classifySlowdownCause(diag.late_pipe_compiles, diag.slot_race_guards, diag.ts_anomalies, th);
+                    std.debug.print(
+                        "VK_GPU_SLOWDOWN step={d} splits={d}->{d} pipe={d} step_ms={d:.2} base_ms={d:.2} ratio={d:.2} gpu_ms={d:.2} late_pipes={d} race_guards={d} ts_anom={d} thermal={d} gpu_khz={d} cause={s}\n",
+                        .{
+                            eng.hg_steps,
+                            sd.old_splits,
+                            sd.new_splits,
+                            @intFromBool(eng.one_submit_pipeline),
+                            sd.step_ms,
+                            sd.base_ms,
+                            sd.ratio,
+                            hw_gpu_ms,
+                            diag.late_pipe_compiles,
+                            diag.slot_race_guards,
+                            diag.ts_anomalies,
+                            th,
+                            gkhz,
+                            cause,
+                        },
+                    );
+                }
+            } else if (hw_gpu_ms >= 5.0) {
+                eng.gpu_slowdown_guard.observeGpuFloor(hw_gpu_ms);
+            }
+        }
         if (loraTimingOn(eng)) {
             lora_timing.path_tag = "m2";
             lora_timing.steps += 1;

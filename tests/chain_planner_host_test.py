@@ -235,14 +235,17 @@ def run_tests():
     test_one_submit_engages_after_cold_miss_storm()
     test_one_submit_fallback_reasons()
 
-    # 9. Round 3 split-submit planner, config parser, pipelined double-CB slot safety, and submit accounting
+    # 9. Round 3/4 split-submit planner, default-ON config parser, deferred-harvest double-CB slot safety,
+    #    cold-step adaptive probe, DRY 39-layer partial chain, GpuSlowdownGuard, and coprime eviction stride
     test_split_submit_config_and_planner()
     test_split_submit_pipelined_and_accounting()
+    test_round4_cold_probe_dry_and_per_step_fallback()
+    test_round4_gpu_slowdown_guard_and_coprime_evict()
 
-    # 10. Phone script multi-turn parser, 3-arm coverage, & TF_VK_ROUTER_OVERRIDE check
+    # 10. Phone script multi-turn parser (Sinkguard + Twinplane T1/T2, eligible/engaged/full, thinking=high)
     test_phone_script_parser()
 
-    print("PASS chain_planner_host_test (40-layer 1-submit & split-submit planner, double-CB pipeline, submit accounting, fallback counters, CPU fallback, PLE/LoRA slots, Heretic fold, GPU busy/idle ts, incremental StreamDecoder, twinplane read/compute overlap, phone parser)")
+    print("PASS chain_planner_host_test (default-ON split4, 40-layer 1-submit & split-submit planner, cold-step probe, DRY 39-layer chain, deferred-harvest double-CB pipeline, GpuSlowdownGuard, coprime fast_evict, eligible/engaged/full counters, CPU fallback, PLE/LoRA slots, Heretic fold, GPU busy/idle ts, incremental StreamDecoder, twinplane read/compute overlap, phone parser)")
 
 
 def test_gpu_ts_busy_idle():
@@ -632,7 +635,7 @@ def _plan_one_submit_depth(*, one_submit=True, ts_on=True, hit_overlap=True, has
                            q4_mode=True, body_on=False, body_all_ts=False, gp0=False, lora_gp0=False,
                            ts_check_left=0, s_chain_plan=1, s_route_topk_m2=2, want_logits=True,
                            dry_n0=0, dry_n1=0, n_layers=40, chain_layers_max=40, chain_slots_alloc=40):
-    """Exact mirror of perf_runtime.zig:planOneSubmitDepth."""
+    """Exact mirror of perf_runtime.zig:planOneSubmitDepth (Round 4: DRY / !want_logits -> n_layers - 1)."""
     if not one_submit:
         return 0, "disabled"
     if not ts_on or not hit_overlap or not q4_mode or s_chain_plan < 0 or s_route_topk_m2 < 0:
@@ -643,23 +646,28 @@ def _plan_one_submit_depth(*, one_submit=True, ts_on=True, hit_overlap=True, has
         return 0, "gate_heretic_col"
     if gp0 or lora_gp0 or ts_check_left > 0:
         return 0, "gate_prof_or_check"
-    if not want_logits or dry_n0 > 0 or dry_n1 > 0:
-        return 0, "gate_no_logits_or_dry"
     cap = min(n_layers, chain_layers_max, chain_slots_alloc)
     if cap == 0:
         return 0, "depth_cap"
+    if not want_logits or dry_n0 > 0 or dry_n1 > 0:
+        partial = min(cap, max(0, n_layers - 1))
+        if partial == 0:
+            return 0, "gate_no_logits_or_dry"
+        return partial, "rec_dry"
     return cap, "hit"
 
 
 class _OneSubmitStats:
-    """Exact mirror of perf_runtime.zig:OneSubmitStats."""
+    """Exact mirror of perf_runtime.zig:OneSubmitStats (tracks eligible=tries, engaged, full=hits)."""
 
     def __init__(self):
         self.hits = 0
+        self.engaged = 0
         self.tries = 0
         self.rec_sum = 0
         self.exec_sum = 0
-        self.fb = {k: 0 for k in ("gate", "depth", "heretic", "lora", "set", "miss0", "miss_mid")}
+        self.cold_probes = 0
+        self.fb = {k: 0 for k in ("gate", "depth", "dry", "heretic", "lora", "set", "miss0", "miss_mid")}
 
     def record_skip(self, reason):
         if reason in ("disabled", "hit"):
@@ -673,6 +681,8 @@ class _OneSubmitStats:
 
     def record_try(self, n_layers, os_chained, os_exec, rec_stop):
         self.tries += 1
+        if os_exec > 0:
+            self.engaged += 1
         self.rec_sum += os_chained
         self.exec_sum += os_exec
         if os_exec == n_layers:
@@ -684,6 +694,9 @@ class _OneSubmitStats:
                 return "miss_l0"
             self.fb["miss_mid"] += 1
             return "miss_mid"
+        if rec_stop == "rec_dry":
+            self.fb["dry"] += 1
+            return "rec_dry"
         if rec_stop == "rec_heretic":
             self.fb["heretic"] += 1
             return "rec_heretic"
@@ -818,19 +831,23 @@ def test_one_submit_engages_after_cold_miss_storm():
 
 
 def test_one_submit_fallback_reasons():
-    """Verify every pre-submit gate, recording-loop break, and planner-miss reason is classified accurately."""
+    """Verify every pre-submit gate, DRY partial-chain, recording-loop break, and planner-miss reason."""
     st = _OneSubmitStats()
     for kw, want_skip in [
         ({"ts_on": False}, "gate_no_ts_or_ovl"),
         ({"body_on": True, "body_all_ts": False}, "gate_body_mixed"),
         ({"has_heretic_moe_col": True}, "gate_heretic_col"),
         ({"ts_check_left": 1}, "gate_prof_or_check"),
-        ({"dry_n0": 3}, "gate_no_logits_or_dry"),
         ({"chain_layers_max": 0}, "depth_cap"),
     ]:
         depth, reason = _plan_one_submit_depth(**kw)
         assert depth == 0 and reason == want_skip, f"{kw}: got ({depth}, {reason})"
         st.record_skip(reason)
+
+    # DRY / !want_logits now chains layers 0..38 (39 layers) and falls back only at Layer 39!
+    dry_depth, dry_reason = _plan_one_submit_depth(dry_n0=3)
+    assert dry_depth == 39 and dry_reason == "rec_dry", (dry_depth, dry_reason)
+    assert st.record_try(40, 39, 39, dry_reason) == "rec_dry"
 
     assert st.record_try(40, 40, 40, "hit") == "hit"
     assert st.record_try(40, 40, 0, "hit") == "miss_l0"
@@ -840,10 +857,11 @@ def test_one_submit_fallback_reasons():
     assert st.record_try(40, 2, 2, "rec_lora") == "rec_lora"
     assert st.record_try(40, 1, 1, "rec_layer_set") == "rec_layer_set"
 
-    assert st.hits == 1 and st.tries == 7
+    assert st.hits == 1 and st.engaged == 7 and st.tries == 8
     assert st.fb == {
-        "gate": 4,
+        "gate": 3,
         "depth": 2,
+        "dry": 1,
         "heretic": 2,
         "lora": 1,
         "set": 1,
@@ -853,38 +871,39 @@ def test_one_submit_fallback_reasons():
 
 
 def _parse_one_submit_config(one_submit_env=None, splits_env=None, pipe_env=None):
-    """Exact mirror of perf_runtime.zig:parseOneSubmitConfig."""
+    """Exact mirror of perf_runtime.zig:parseOneSubmitConfig (Round 4: default ON split4, env opt-out)."""
     def _parse_split(s):
         if not s or not s.isdigit():
             return None
         v = int(s)
         return None if v == 0 else min(8, v)
 
-    raw = one_submit_env if one_submit_env else None
-    if raw is None or raw in ("0", "off", "false"):
-        return (False, 1, False)
-    splits = 1
-    pipeline = False
+    splits = 4
+    pipeline = True
     explicit_sync = False
-    if raw in ("1", "on", "true", "full"):
-        splits, pipeline = 1, False
-    elif raw == "split":
-        splits, pipeline = 3, True
-    elif raw == "sync":
-        splits, pipeline, explicit_sync = 3, False, True
-    elif raw.startswith("split") and len(raw) > 5:
-        n = _parse_split(raw[5:])
-        splits = max(2, n) if n is not None else 3
-        pipeline = True
-    elif raw.startswith("sync") and len(raw) > 4:
-        n = _parse_split(raw[4:])
-        splits = max(2, n) if n is not None else 3
-        pipeline, explicit_sync = False, True
-    else:
-        n = _parse_split(raw)
-        if n is not None:
-            splits = n
-            pipeline = n >= 2
+    raw = one_submit_env if one_submit_env else None
+    if raw is not None:
+        if raw in ("0", "off", "false"):
+            return (False, 1, False)
+        if raw in ("1", "on", "true", "full"):
+            splits, pipeline = 1, False
+        elif raw == "split":
+            splits, pipeline = 4, True
+        elif raw == "sync":
+            splits, pipeline, explicit_sync = 4, False, True
+        elif raw.startswith("split") and len(raw) > 5:
+            n = _parse_split(raw[5:])
+            splits = max(2, n) if n is not None else 4
+            pipeline = True
+        elif raw.startswith("sync") and len(raw) > 4:
+            n = _parse_split(raw[4:])
+            splits = max(2, n) if n is not None else 4
+            pipeline, explicit_sync = False, True
+        else:
+            n = _parse_split(raw)
+            if n is not None:
+                splits = n
+                pipeline = n >= 2
     if splits_env:
         n = _parse_split(splits_env)
         if n is not None:
@@ -898,6 +917,22 @@ def _parse_one_submit_config(one_submit_env=None, splits_env=None, pipe_env=None
     elif pipe_env:
         pipeline = pipe_env[0] != "0"
     return (True, splits, pipeline)
+
+
+def _plan_adaptive_one_submit_chunks(total_depth, req_splits, cold_probe_on, prev_step_misses, prev_os_exec):
+    """Exact mirror of perf_runtime.zig:planAdaptiveOneSubmitChunks."""
+    if not cold_probe_on or prev_step_misses == 0 or total_depth <= 6:
+        chunks, mx = _plan_one_submit_splits(total_depth, req_splits)
+        return chunks, mx, False
+    probe_len = min(total_depth, max(4, min(8, prev_os_exec + 2)))
+    rem = total_depth - probe_len
+    if rem == 0:
+        chunks, mx = _plan_one_submit_splits(total_depth, 1)
+        return chunks, mx, False
+    rem_k = min(7, max(1, req_splits - 1 if req_splits >= 2 else 3))
+    tail_chunks, tail_mx = _plan_one_submit_splits(rem, rem_k)
+    chunks = [(0, probe_len)] + [(probe_len + st, ln) for st, ln in tail_chunks]
+    return chunks, max(probe_len, tail_mx), True
 
 
 def _plan_one_submit_splits(total_depth, req_splits):
@@ -929,17 +964,20 @@ def _plan_one_submit_splits(total_depth, req_splits):
 
 
 def test_split_submit_config_and_planner():
-    """Verify parseOneSubmitConfig defaults OFF and planOneSubmitSplits balances chunks cleanly."""
-    assert _parse_one_submit_config() == (False, 1, False)
+    """Verify parseOneSubmitConfig defaults ON (split4) with env opt-out and planOneSubmitSplits balances chunks."""
+    assert _parse_one_submit_config() == (True, 4, True)
+    assert _parse_one_submit_config("") == (True, 4, True)
     assert _parse_one_submit_config("0", "4", "1") == (False, 1, False)
     assert _parse_one_submit_config("off", "3", "1") == (False, 1, False)
+    assert _parse_one_submit_config("false") == (False, 1, False)
     assert _parse_one_submit_config("1") == (True, 1, False)
-    assert _parse_one_submit_config("split") == (True, 3, True)
-    assert _parse_one_submit_config("split4") == (True, 4, True)
+    assert _parse_one_submit_config("split") == (True, 4, True)
+    assert _parse_one_submit_config("split3") == (True, 3, True)
     assert _parse_one_submit_config("4") == (True, 4, True)
     assert _parse_one_submit_config("2") == (True, 2, True)
-    assert _parse_one_submit_config("sync") == (True, 3, False)
-    assert _parse_one_submit_config("sync4") == (True, 4, False)
+    assert _parse_one_submit_config("sync") == (True, 4, False)
+    assert _parse_one_submit_config("sync3") == (True, 3, False)
+    assert _parse_one_submit_config(None, "3", "0") == (True, 3, False)
     assert _parse_one_submit_config("1", "4") == (True, 4, True)
     assert _parse_one_submit_config("split", "4", "0") == (True, 4, False)
     assert _parse_one_submit_config("1", "99", "1") == (True, 8, True)
@@ -959,16 +997,18 @@ def test_split_submit_config_and_planner():
             assert cur == d
 
 
-def _run_split_step_sim(picks0, picks1, k2s, *, req_splits=3, pipeline=True,
-                        stop_layer=None, stop_reason="hit", lora_rank=32):
-    """Exact mirror of vk_engine.zig split-submit (sync & pipelined double-CB) with slot-safety checks."""
+def _run_split_step_sim(picks0, picks1, k2s, *, req_splits=4, pipeline=True,
+                        stop_layer=None, stop_reason="hit", lora_rank=32,
+                        total_depth=40, cold_probe_on=False, prev_step_misses=0, prev_os_exec=0):
+    """Exact mirror of Round 4 vk_engine.zig split-submit (sync & deferred-harvest pipelined double-CB)."""
     n_layers = 40
     ind = [0] * (40 * 160)
     union_buf = [None] * (40 * 16)
     executed = []
     bookkept = []
-    # Ring slot state: "idle", "recording", "ready", "inflight"
+    # Ring slot state: "idle", "recording", "ready", "inflight" + harvest_pending flag!
     slot_state = ["idle", "idle"]
+    slot_harvest_pending = [False, False]
     slot_work = [None, None]
     submits = 0
     chunks_sub = 0
@@ -978,6 +1018,7 @@ def _run_split_step_sim(picks0, picks1, k2s, *, req_splits=3, pipeline=True,
 
     def begin_slot(s):
         assert slot_state[s] in ("idle", "ready"), f"slot {s} busy ({slot_state[s]}) on begin"
+        assert not slot_harvest_pending[s], f"slot {s} unharvested query before reset!"
         slot_state[s] = "recording"
         slot_work[s] = []
 
@@ -988,6 +1029,7 @@ def _run_split_step_sim(picks0, picks1, k2s, *, req_splits=3, pipeline=True,
     def discard_slot(s):
         assert slot_state[s] in ("ready", "idle")
         slot_state[s] = "idle"
+        slot_harvest_pending[s] = False
         slot_work[s] = None
 
     def submit_slot_async(s):
@@ -998,22 +1040,29 @@ def _run_split_step_sim(picks0, picks1, k2s, *, req_splits=3, pipeline=True,
         chunks_sub += 1
         max_cb_chained = max(max_cb_chained, len(slot_work[s]))
 
-    def wait_slot(s):
+    def wait_slot_no_harvest(s):
         assert slot_state[s] == "inflight"
-        # Execute GPU chain planners for this slot
         for Lc in slot_work[s]:
             ts_chain_plan_m2_sim(ind, union_buf, k2s, picks0[Lc], picks1[Lc], Lc, Lc, lora_rank=lora_rank)
             if ind[Lc * 160 + 76] > 0:
                 executed.append((Lc, tuple(picks0[Lc]), tuple(picks1[Lc])))
         slot_state[s] = "idle"
+        slot_harvest_pending[s] = True
         slot_work[s] = None
+
+    def harvest_slot(s):
+        slot_harvest_pending[s] = False
+
+    def wait_slot(s):
+        wait_slot_no_harvest(s)
+        harvest_slot(s)
 
     def record_chunk(s, start_l, max_len):
         rec = 0
         sr = "hit"
         while rec < max_len:
             Lc = start_l + rec
-            if Lc >= n_layers:
+            if Lc >= total_depth:
                 break
             if stop_layer is not None and Lc == stop_layer:
                 sr = stop_reason
@@ -1034,10 +1083,13 @@ def _run_split_step_sim(picks0, picks1, k2s, *, req_splits=3, pipeline=True,
         for off in range(exec_len):
             bookkept.append(start_l + off)
 
-    chunks, max_chunk = _plan_one_submit_splits(n_layers, req_splits)
-    os_rec_stop = "hit"
+    chunks, max_chunk, is_cold_probe = _plan_adaptive_one_submit_chunks(
+        total_depth, req_splits, cold_probe_on, prev_step_misses, prev_os_exec
+    )
+    os_rec_stop = "rec_dry" if total_depth == n_layers - 1 else ("rec_depth_cap" if total_depth < n_layers else "hit")
 
-    if not pipeline or len(chunks) < 2:
+    want_pipe = is_cold_probe if req_splits <= 1 else pipeline
+    if not want_pipe or len(chunks) < 2:
         for ci, (st, ln) in enumerate(chunks):
             rslot = ci & 1
             begin_slot(rslot)
@@ -1082,15 +1134,21 @@ def _run_split_step_sim(picks0, picks1, k2s, *, req_splits=3, pipeline=True,
                 next_rec, next_sr = record_chunk(next_slot, next_start, next_ln)
                 end_slot(next_slot)
                 have_next = True
-            wait_slot(cur_slot)
-            c_ex = count_exec(cur_start, cur_rec)
-            os_exec += c_ex
-            if have_next and c_ex == cur_rec and next_rec > 0:
+            wait_slot_no_harvest(cur_slot)
+            # Single-u32 zero-absorbing check mirrors vk_engine.zig!
+            cur_all_hit = (cur_rec == 0) or (ind[(cur_start + cur_rec - 1) * 160 + 76] != 0)
+            if have_next and cur_all_hit and next_rec > 0:
                 submit_slot_async(next_slot)
+                harvest_slot(cur_slot)
+                assert count_exec(cur_start, cur_rec) == cur_rec
+                os_exec += cur_rec
                 os_rec += next_rec
-                pending_bk = (cur_start, c_ex)
+                pending_bk = (cur_start, cur_rec)
                 cur_slot, cur_start, cur_rec, cur_stop = next_slot, next_start, next_rec, next_sr
             else:
+                harvest_slot(cur_slot)
+                c_ex = count_exec(cur_start, cur_rec)
+                os_exec += c_ex
                 if have_next:
                     discard_slot(next_slot)
                     if cur_stop == "hit" and c_ex == cur_rec and next_sr != "hit":
@@ -1102,8 +1160,9 @@ def _run_split_step_sim(picks0, picks1, k2s, *, req_splits=3, pipeline=True,
         if pending_bk[1] > 0:
             bookkeep(pending_bk[0], pending_bk[1])
 
-    # Ring slots must be completely idle at end of split phase!
+    # Ring slots AND deferred harvest flags must be completely clean at end of split phase!
     assert slot_state == ["idle", "idle"], f"leaked slot state: {slot_state}"
+    assert slot_harvest_pending == [False, False], f"leaked harvest: {slot_harvest_pending}"
     assert bookkept == list(range(os_exec)), f"bookkeeping order mismatch: {bookkept} vs 0..{os_exec}"
 
     stats = _OneSubmitStats()
@@ -1142,6 +1201,9 @@ def _run_split_step_sim(picks0, picks1, k2s, *, req_splits=3, pipeline=True,
         "executed": executed,
         "outcome": outcome,
         "hits": stats.hits,
+        "engaged": stats.engaged,
+        "eligible": stats.tries,
+        "is_cold_probe": is_cold_probe,
     }
 
 
@@ -1194,8 +1256,152 @@ def test_split_submit_pipelined_and_accounting():
         assert r["outcome"] == "rec_lora"
 
 
+def test_round4_cold_probe_dry_and_per_step_fallback():
+    """Verify cold-step adaptive probe, DRY 39-layer partial chain, and per-step fallback/recovery."""
+    picks0 = [[(L * 5 + i) % 256 for i in range(8)] for L in range(40)]
+    picks1 = [[(L * 5 + i + 3) % 256 for i in range(8)] for L in range(40)]
+    _, ref_exec, _ = run_step_sim(picks0, picks1, [1] * (40 * 256), one_submit=False, chain_max=0)
+
+    # 1. Cold Turn 1 / Twinplane step with miss at L=2: probe records ONLY 4 layers (not 40 or 10!),
+    #    engages on L=0..1, and falls back per-step at L=2 with exact execution parity!
+    for req_k in (1, 4):
+        k2s = [1] * (40 * 256)
+        k2s[2 * 256 + picks0[2][1]] = -1
+        r = _run_split_step_sim(picks0, picks1, k2s, req_splits=req_k, pipeline=True,
+                                cold_probe_on=True, prev_step_misses=45, prev_os_exec=1)
+        assert r["executed"] == ref_exec
+        assert r["is_cold_probe"] is True
+        assert r["chunks_sub"] == 1 and r["os_rec"] == 4 and r["os_exec"] == 2
+        assert r["eligible"] == 1 and r["engaged"] == 1 and r["hits"] == 0
+        assert r["outcome"] == "miss_mid"
+
+    # 2. Isolated zero-miss step RIGHT AFTER a cold miss step (per-step fallback, NOT per-turn!):
+    #    Chunk 0 probe (4 layers) hits all 4 -> pipelined continuation completes all 40/40 layers!
+    for req_k in (1, 4):
+        r_iso = _run_split_step_sim(picks0, picks1, [1] * (40 * 256), req_splits=req_k, pipeline=True,
+                                    cold_probe_on=True, prev_step_misses=45, prev_os_exec=1)
+        assert r_iso["executed"] == ref_exec
+        assert r_iso["is_cold_probe"] is True
+        assert r_iso["os_rec"] == 40 and r_iso["os_exec"] == 40
+        assert r_iso["eligible"] == 1 and r_iso["engaged"] == 1 and r_iso["hits"] == 1
+        assert r_iso["outcome"] == "hit"
+
+    # 3. Very next step (prev_step_misses == 0): immediately runs full warm balanced splits!
+    r_warm1 = _run_split_step_sim(picks0, picks1, [1] * (40 * 256), req_splits=1, pipeline=False,
+                                  cold_probe_on=True, prev_step_misses=0, prev_os_exec=40)
+    assert not r_warm1["is_cold_probe"] and r_warm1["submits"] == 1 and r_warm1["hits"] == 1
+    r_warm4 = _run_split_step_sim(picks0, picks1, [1] * (40 * 256), req_splits=4, pipeline=True,
+                                  cold_probe_on=True, prev_step_misses=0, prev_os_exec=40)
+    assert not r_warm4["is_cold_probe"] and r_warm4["submits"] == 4 and r_warm4["hits"] == 1
+
+    # 4. DRY repetition penalty active (dry_n0 > 0): chains layers 0..38 (39 layers!) and falls back
+    #    ONLY at Layer 39 so exact DRY + argmax run cleanly (4 split chunks + 1 final layer = 5 submits)!
+    r_dry = _run_split_step_sim(picks0, picks1, [1] * (40 * 256), req_splits=4, pipeline=True,
+                                total_depth=39)
+    assert r_dry["executed"] == ref_exec
+    assert r_dry["os_rec"] == 39 and r_dry["os_exec"] == 39
+    assert r_dry["submits"] == 5 and r_dry["engaged"] == 1 and r_dry["hits"] == 0
+    assert r_dry["outcome"] == "rec_dry"
+
+
+def test_round4_gpu_slowdown_guard_and_coprime_evict():
+    """Verify GpuSlowdownGuard escalation/cause-classification and coprime fast_evict on span=3633."""
+    import math
+
+    class _Guard:
+        def __init__(self, splits=3):
+            self.cfg = splits
+            self.eff = splits
+            self.base_ms = 0.0
+            self.base_samples = 0
+            self.consec_slow = 0
+            self.cooldown = 0
+            self.events = 0
+
+        def reset_turn(self):
+            self.eff = self.cfg
+            self.consec_slow = 0
+            self.cooldown = 0
+            self.events = 0
+
+        def observe_floor(self, gpu_ms):
+            if not (5.0 <= gpu_ms < 500.0):
+                return
+            if self.base_samples == 0 or gpu_ms < self.base_ms:
+                self.base_ms = gpu_ms
+                self.base_samples += 1
+            elif gpu_ms <= self.base_ms * 1.15:
+                self.base_ms = self.base_ms * 0.90 + gpu_ms * 0.10
+                self.base_samples += 1
+
+        def observe_warm(self, step_ms, misses):
+            if misses > 0 or not (5.0 <= step_ms < 2000.0):
+                self.consec_slow = 0
+                return None
+            if self.base_samples < 2:
+                if self.base_samples == 0 or step_ms < self.base_ms:
+                    self.base_ms = step_ms
+                self.base_samples += 1
+                return None
+            if self.cooldown > 0:
+                self.cooldown -= 1
+                if step_ms <= self.base_ms * 1.20:
+                    self.consec_slow = 0
+                return None
+            ratio = step_ms / self.base_ms
+            if ratio >= 1.45 and step_ms >= 30.0:
+                self.consec_slow += 1
+                if self.consec_slow >= 2:
+                    old_s = self.eff
+                    new_s = 0 if old_s == 0 else (4 if old_s < 4 else (8 if old_s < 8 else 0))
+                    self.eff = new_s
+                    self.consec_slow = 0
+                    self.cooldown = 4
+                    self.events += 1
+                    return (old_s, new_s, ratio)
+            else:
+                self.consec_slow = 0
+                if step_ms < self.base_ms:
+                    self.base_ms = step_ms
+                elif ratio <= 1.15:
+                    self.base_ms = self.base_ms * 0.95 + step_ms * 0.05
+            return None
+
+    # Reproduces S26 sinkguard_on_split_submit_r2: Turn 1 healthy ~47 ms -> Turn 2 doubled ~95 ms!
+    g = _Guard(splits=3)
+    g.observe_floor(47.0)
+    g.observe_floor(46.9)
+    g.reset_turn()
+    assert g.observe_warm(115.0, misses=50) is None  # cold UFS miss steps never false-trigger
+    assert g.observe_warm(94.9, misses=0) is None     # 1st slow step arms streak
+    ev1 = g.observe_warm(95.1, misses=0)              # 2nd slow step escalates 3 -> 4!
+    assert ev1 is not None and ev1[0] == 3 and ev1[1] == 4 and ev1[2] > 1.9
+    # If GPU recovers at K=4 (~49.3 ms), stays locked at K=4 with zero further events!
+    for _ in range(10):
+        assert g.observe_warm(49.3, misses=0) is None
+    assert g.eff == 4 and g.events == 1
+
+    # Coprime stride regression check for twinplane_on_one_submit_overlap_r1 (span=3633, sample_k=64):
+    span = 3633
+    sample_k = 64
+    # Old buggy stride = 3633 // 64 = 56 -> gcd(56, 3633) = 7 (only visits 519/3633 = 14.3% of slots!)
+    old_stride = span // sample_k
+    assert math.gcd(old_stride, span) == 7
+    # Fixed stride advances until gcd(stride, span) == 1 -> visits ALL 3633 slots!
+    stride = span // sample_k
+    while stride < span and math.gcd(stride, span) != 1:
+        stride += 1
+    assert math.gcd(stride, span) == 1
+    seen = set()
+    pos = 0
+    for _ in range(span):
+        seen.add(pos)
+        pos = (pos + stride) % span
+    assert len(seen) == span, f"coprime stride missed slots: {len(seen)}/{span}"
+
+
 def test_phone_script_parser():
-    """Verify phone-one-submit-ab.sh parses multi-turn VK_HOST_GAP + split-submit fields cleanly."""
+    """Verify Round 4 phone-one-submit-ab.sh parses Sinkguard/Twinplane T1+T2, eligible/engaged/full, and diag."""
     import subprocess
     import tempfile
 
@@ -1203,11 +1409,16 @@ def test_phone_script_parser():
     script_txt = open(script_path, encoding="utf-8").read()
     assert "TF_VK_ROUTER_OVERRIDE" in script_txt
     assert "ROUTER_OVERRIDE" in script_txt
-    assert "on_split_submit" in script_txt
-    assert "on_split_submit_overlap" in script_txt
-    assert "os_splits=" in script_txt
-    assert "os_chunks=" in script_txt
-    assert "os_fb=" in script_txt
+    assert "on_default" in script_txt
+    assert "on_default_overlap" in script_txt
+    assert "TWINPLANE_TURNS" in script_txt
+    assert "THINK_HIGH_CHECK" in script_txt
+    assert "eligible=$os_elig" in script_txt
+    assert "engaged=$os_eng" in script_txt
+    assert "full=$os_full" in script_txt
+    assert "os_slow=" in script_txt
+    assert "diag=" in script_txt
+
     # Extract the embedded Python snippet inside parse_log()
     start = script_txt.index("<<'PYEOF'\n") + len("<<'PYEOF'\n")
     end = script_txt.index("\nPYEOF", start)
@@ -1218,12 +1429,13 @@ def test_phone_script_parser():
 VK_ROUTER_OVERRIDE layers_replaced=40
 VK_CHAT_IDS { 1, 2, 3 }
 VK_CHAT_DONE generated=124 decode_ms=5400 (22.78 tok/s) mtp_acc=41/83 hits=41000 misses=3100 logits_sha=1122334455667788
-VK_HOST_GAP steps=83 tokens=124 begin_ms=0.02 rec_ms=0.65 end_ms=0.02 submit_ms=1.10 wait_ms=48.50 aux_ms=0.55 emb_ple_ms=2.50 plan_ms=0.02 ufs_io_ms=6.50 chain_post_ms=0.03 mtp_ms=3.40 post_step_ms=4.65 post_sha_ms=4.60 post_dec_ms=0.01 post_cb_ms=0.04 post_other_ms=0.00 submits=11.20 aux_submits=8.10 aux2_submits=0.00 submits_per_tok=12.92 ms_per_tok=43.90 gpu_busy_ms=51.10 gpu_idle_step_ms=7.80 gpu_idle_all_ms=15.00 gpu_wait_oh_ms=3.20 gpu_busy_per_tok=34.20 gpu_idle_per_tok=5.22 post_step_per_tok=3.11 post_sha_per_tok=3.08 post_dec_per_tok=0.01 post_cb_per_tok=0.03 flash_read_per_tok=4.35 one_submit=12/83 chain_exec=2450/4200 wave_splits=0 evict_scans=15.0 evict_slots=15 set_skip=0 prime_pct=100.0 os_rec_avg=13.5 os_exec_avg=4.2 os_splits=3 os_chunks=1.15 os_fb=gate:0,depth:0,heretic:0,lora:0,set:0,miss0:11,miss_mid:60 aux_gpu_ms=2.45 aux2_gpu_ms=0.00 main_gpu_ms=48.65
+VK_HOST_GAP steps=83 tokens=124 begin_ms=0.02 rec_ms=0.65 end_ms=0.02 submit_ms=1.10 wait_ms=48.50 aux_ms=0.55 emb_ple_ms=2.50 plan_ms=0.02 ufs_io_ms=6.50 chain_post_ms=0.03 mtp_ms=3.40 post_step_ms=4.65 post_sha_ms=4.60 post_dec_ms=0.01 post_cb_ms=0.04 post_other_ms=0.00 submits=11.20 aux_submits=8.10 aux2_submits=0.00 submits_per_tok=12.92 ms_per_tok=43.90 gpu_busy_ms=51.10 gpu_idle_step_ms=7.80 gpu_idle_all_ms=15.00 gpu_wait_oh_ms=3.20 gpu_busy_per_tok=34.20 gpu_idle_per_tok=5.22 post_step_per_tok=3.11 post_sha_per_tok=3.08 post_dec_per_tok=0.01 post_cb_per_tok=0.03 flash_read_per_tok=4.35 one_submit=12/83 chain_exec=2450/4200 wave_splits=0 evict_scans=15.0 evict_slots=15 set_skip=0 prime_pct=100.0 os_rec_avg=6.2 os_exec_avg=4.2 os_splits=4 os_chunks=1.15 os_elig=83 os_eng=61 os_full=12 os_probes=71 os_slow=0 os_fb=gate:0,depth:0,dry:0,heretic:0,lora:0,set:0,miss0:22,miss_mid:49 diag=lp:0,rg:0,ta:0 aux_gpu_ms=2.45 aux2_gpu_ms=0.00 main_gpu_ms=48.65
 
 === TURN 2 ===
+VK_GPU_SLOWDOWN step=2 splits=3->4 pipe=1 step_ms=94.50 base_ms=47.00 ratio=2.01 gpu_ms=94.50 late_pipes=0 race_guards=0 ts_anom=0 thermal=0 gpu_khz=550000 cause=dvfs_opp
 VK_CHAT_IDS { 1, 2, 3 }
 VK_CHAT_DONE generated=124 decode_ms=4100 (30.00 tok/s) mtp_acc=41/83 hits=44100 misses=0 logits_sha=1122334455667788
-VK_HOST_GAP steps=83 tokens=124 begin_ms=0.01 rec_ms=0.35 end_ms=0.01 submit_ms=0.25 wait_ms=51.80 aux_ms=0.00 emb_ple_ms=0.18 plan_ms=0.00 ufs_io_ms=0.00 chain_post_ms=0.04 mtp_ms=2.50 post_step_ms=4.62 post_sha_ms=4.59 post_dec_ms=0.01 post_cb_ms=0.02 post_other_ms=0.00 submits=3.99 aux_submits=0.00 aux2_submits=0.00 submits_per_tok=2.67 ms_per_tok=33.33 gpu_busy_ms=50.50 gpu_idle_step_ms=1.10 gpu_idle_all_ms=6.80 gpu_wait_oh_ms=0.90 gpu_busy_per_tok=33.80 gpu_idle_per_tok=0.74 post_step_per_tok=3.09 post_sha_per_tok=3.07 post_dec_per_tok=0.01 post_cb_per_tok=0.01 flash_read_per_tok=0.00 one_submit=83/83 chain_exec=3320/3320 wave_splits=0 evict_scans=0.0 evict_slots=0 set_skip=0 prime_pct=100.0 os_rec_avg=40.0 os_exec_avg=40.0 os_splits=3 os_chunks=3.00 os_fb=gate:0,depth:0,heretic:0,lora:0,set:0,miss0:0,miss_mid:0 aux_gpu_ms=0.00 aux2_gpu_ms=0.00 main_gpu_ms=50.50
+VK_HOST_GAP steps=83 tokens=124 begin_ms=0.01 rec_ms=0.35 end_ms=0.01 submit_ms=0.25 wait_ms=51.80 aux_ms=0.00 emb_ple_ms=0.18 plan_ms=0.00 ufs_io_ms=0.00 chain_post_ms=0.04 mtp_ms=2.50 post_step_ms=4.62 post_sha_ms=4.59 post_dec_ms=0.01 post_cb_ms=0.02 post_other_ms=0.00 submits=4.99 aux_submits=0.00 aux2_submits=0.00 submits_per_tok=3.34 ms_per_tok=33.33 gpu_busy_ms=50.50 gpu_idle_step_ms=1.10 gpu_idle_all_ms=6.80 gpu_wait_oh_ms=0.90 gpu_busy_per_tok=33.80 gpu_idle_per_tok=0.74 post_step_per_tok=3.09 post_sha_per_tok=3.07 post_dec_per_tok=0.01 post_cb_per_tok=0.01 flash_read_per_tok=0.00 one_submit=83/83 chain_exec=3320/3320 wave_splits=0 evict_scans=0.0 evict_slots=0 set_skip=0 prime_pct=100.0 os_rec_avg=40.0 os_exec_avg=40.0 os_splits=4 os_chunks=4.00 os_elig=83 os_eng=83 os_full=83 os_probes=0 os_slow=1 os_fb=gate:0,depth:0,dry:0,heretic:0,lora:0,set:0,miss0:0,miss_mid:0 diag=lp:0,rg:0,ta:0 aux_gpu_ms=0.00 aux2_gpu_ms=0.00 main_gpu_ms=50.50
 """
     with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False, encoding="utf-8") as tf:
         tf.write(mock_log)
@@ -1237,15 +1449,18 @@ VK_HOST_GAP steps=83 tokens=124 begin_ms=0.01 rec_ms=0.35 end_ms=0.01 submit_ms=
     assert len(lines) == 2, f"expected 2 turns, got {len(lines)}: {lines}"
     f1 = lines[0].split("|")
     f2 = lines[1].split("|")
-    assert f1[0] == "1" and f1[17] == "12/83" and f1[18] == "13.5" and f1[19] == "4.2"
-    assert f1[20] == "3" and f1[21] == "1.15"
-    assert f1[22] == "gate:0,depth:0,heretic:0,lora:0,set:0,miss0:11,miss_mid:60"
-    assert f1[23] == "2.45" and f1[24] == "0.00" and f1[25] == "48.65"
-    assert f1[26] == "3.40" and f1[27] == "4.60"
-    assert f2[0] == "2" and f2[17] == "83/83" and f2[18] == "40.0" and f2[19] == "40.0"
-    assert f2[20] == "3" and f2[21] == "3.00"
-    assert f2[22] == "gate:0,depth:0,heretic:0,lora:0,set:0,miss0:0,miss_mid:0"
-    assert f2[9] == "2.67" and f2[10] == "3.99" and f2[25] == "50.50" and f2[33] == "1122334455667788"
+    assert len(f1) == 43 and len(f2) == 43, (len(f1), len(f2))
+    assert f1[0] == "1" and f1[1] == "83" and f1[18] == "12/83"
+    assert f1[19] == "83" and f1[20] == "61" and f1[21] == "12" and f1[22] == "71" and f1[23] == "0"
+    assert f1[24] == "6.2" and f1[25] == "4.2" and f1[26] == "4" and f1[27] == "1.15"
+    assert f1[28] == "gate:0,depth:0,dry:0,heretic:0,lora:0,set:0,miss0:22,miss_mid:49"
+    assert f1[29] == "lp:0,rg:0,ta:0"
+    assert f1[30] == "2.45" and f1[31] == "0.00" and f1[32] == "48.65"
+    assert f1[33] == "3.40" and f1[34] == "4.60" and f1[42] == "0"
+    assert f2[0] == "2" and f2[1] == "83" and f2[18] == "83/83"
+    assert f2[19] == "83" and f2[20] == "83" and f2[21] == "83" and f2[22] == "0" and f2[23] == "1"
+    assert f2[26] == "4" and f2[27] == "4.00" and f2[29] == "lp:0,rg:0,ta:0"
+    assert f2[10] == "3.34" and f2[11] == "4.99" and f2[32] == "50.50" and f2[40] == "1122334455667788" and f2[42] == "1"
 
 
 if __name__ == "__main__":

@@ -220,6 +220,10 @@ int tf_vk_l0_begin_slot(void *ctx, uint32_t slot);
 int tf_vk_l0_end_slot(void *ctx, uint32_t slot);
 int tf_vk_l0_submit_slot_async(void *ctx, uint32_t slot);
 int tf_vk_l0_wait_slot(void *ctx, uint32_t slot);
+/* Deferred-harvest wait/harvest split: lets pipelined split-submit submit slot (1-s) immediately
+ * after fence completion, hiding vkGetQueryPoolResults behind the next chunk's GPU execution. */
+int tf_vk_l0_wait_slot_no_harvest(void *ctx, uint32_t slot);
+void tf_vk_l0_harvest_slot(void *ctx, uint32_t slot);
 void tf_vk_l0_discard_slot(void *ctx, uint32_t slot);
 int tf_vk_l0_rec_begin(void *ctx, uint32_t slot);
 int tf_vk_l0_rec_end(void *ctx);
@@ -249,9 +253,18 @@ typedef struct TfVkHostTiming {
     uint64_t gpu_main_busy_ns;
 } TfVkHostTiming;
 
+typedef struct TfVkDiag {
+    uint64_t late_pipe_compiles;
+    uint64_t slot_race_guards;
+    uint64_t ts_anomalies;
+    uint64_t step_main_gpu_ns;
+} TfVkDiag;
+
 int tf_vk_l0_host_timing_enabled(void *ctx);
 void tf_vk_l0_host_timing_reset(void *ctx);
 void tf_vk_l0_host_timing_get(void *ctx, TfVkHostTiming *out);
+void tf_vk_l0_diag_get(void *ctx, TfVkDiag *out);
+void tf_vk_l0_diag_mark_decode(void *ctx);
 int tf_vk_l0_gpu_timing_enabled(void *ctx);
 void tf_vk_l0_gpu_timing_step_mark(void *ctx);
 int tf_vk_l0_kprof_enabled(void *ctx);
@@ -261,5 +274,6 @@ void tf_vk_l0_kprof_dump(void *ctx, const char *tag, uint64_t units);
 int tf_vk_pin_big_core(int role);
 int tf_vk_cpu_tier_sample(int *out_cpu, int *out_is_prime);
 int tf_vk_thermal_status(void);
+uint32_t tf_vk_gpu_cur_khz(void);
 void tf_vk_install_sigusr1_noop(void);
 uint32_t tf_vk_sigusr1_count(void);

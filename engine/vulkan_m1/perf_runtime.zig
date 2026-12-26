@@ -871,6 +871,17 @@ pub fn pickEvictVictimLfu(
     return pickEvictVictimLfuRange(0, slots, slot_key, heat, pinned, perm_pinned, prot, here);
 }
 
+fn gcdUsize(a_in: usize, b_in: usize) usize {
+    var a = a_in;
+    var b = b_in;
+    while (b != 0) {
+        const t = a % b;
+        a = b;
+        b = t;
+    }
+    return a;
+}
+
 /// Fast O(1)-amortized free-slot cursor + bounded sampled LFU victim selector (`TF_VK_FAST_EVICT=1`).
 /// Eliminates O(N^2) linear scans during cold fill and cuts warm-eviction scan work by ~64x
 /// (scanning `sample_k` slots instead of all ~4,000 slots), while preserving strict pool isolation
@@ -913,16 +924,17 @@ pub fn pickEvictVictimLfuFast(
         }
     }
 
-    // 2. Bounded sampled LFU across [lo, hi) with coprime stride so every slot is covered uniformly.
+    // 2. Bounded sampled LFU across [lo, hi) with strictly coprime stride (gcd(stride, span) == 1)
+    // so every slot in the pool is visited uniformly (prevents e.g. span=3633, stride=56 -> gcd=7 thrash!).
     const k_lim = @min(span, @max(@as(usize, 16), sample_k));
     if (k_lim >= span) {
         if (out_visited) |vp| vp.* += span;
         return pickEvictVictimLfuRange(lo, hi, slot_key, heat, pinned, perm_pinned, prot, here);
     }
     var stride: usize = if (span > k_lim) span / k_lim else 1;
-    if (stride < 1) stride = 1;
-    // Ensure gcd(stride, span) == 1 when possible by nudging odd/coprime, else fallback stride=1.
-    if ((stride & 1) == 0 and (span & 1) == 0) stride += 1;
+    if (stride < 1 or stride >= span) stride = 1;
+    while (stride < span and gcdUsize(stride, span) != 1) : (stride += 1) {}
+    if (stride >= span) stride = 1;
     var pos: usize = if (sample_cursor.* >= lo and sample_cursor.* < hi) sample_cursor.* - lo else 0;
 
     var best: i32 = -1;
@@ -1061,7 +1073,7 @@ pub const AdaptiveChainController = struct {
     }
 };
 
-/// Mutually-exclusive outcome / fallback reason for each Submit #1 `TF_VK_ONE_SUBMIT=1` decode step.
+/// Mutually-exclusive outcome / fallback reason for each Submit #1 `TF_VK_ONE_SUBMIT` decode step.
 pub const OneSubmitReason = enum {
     disabled,
     hit,
@@ -1072,6 +1084,7 @@ pub const OneSubmitReason = enum {
     gate_no_logits_or_dry,
     depth_cap,
     rec_depth_cap,
+    rec_dry,
     rec_heretic,
     rec_lora,
     rec_layer_set,
@@ -1105,10 +1118,12 @@ pub const OneSubmitPlan = struct {
     skip_reason: OneSubmitReason = .disabled,
 };
 
-/// Computes Submit #1 chain depth for `TF_VK_ONE_SUBMIT=1`.
+/// Computes Submit #1 chain depth for `TF_VK_ONE_SUBMIT`.
 /// Deliberately bypasses `AdaptiveChainController` throttling so warm 0-miss steps engage the full
-/// 40-layer single-submit chain immediately on the very first resident step (even right after a
-/// cold-miss storm), while classifying every pre-submit guard skip for `VK_HOST_GAP` telemetry.
+/// 40-layer chain immediately on the very first resident step (even right after a cold-miss storm).
+/// When DRY repetition penalty is active (`dry_n0 > 0 or dry_n1 > 0`) or `!want_logits`, chains
+/// `0 .. n_layers - 2` (39 layers) and falls back cleanly on ONLY the final layer so DRY penalty
+/// and no-logits writeback remain 100% bit-exact.
 pub fn planOneSubmitDepth(in: OneSubmitPlanInput) OneSubmitPlan {
     if (!in.one_submit) return .{ .depth = 0, .skip_reason = .disabled };
     if (!in.ts_on or !in.hit_overlap or !in.q4_mode or in.s_chain_plan < 0 or in.s_route_topk_m2 < 0) {
@@ -1123,25 +1138,29 @@ pub fn planOneSubmitDepth(in: OneSubmitPlanInput) OneSubmitPlan {
     if (in.gp0 or in.lora_gp0 or in.ts_check_left > 0) {
         return .{ .depth = 0, .skip_reason = .gate_prof_or_check };
     }
-    if (!in.want_logits or in.dry_n0 > 0 or in.dry_n1 > 0) {
-        return .{ .depth = 0, .skip_reason = .gate_no_logits_or_dry };
-    }
     const cap: u32 = @min(in.n_layers, @min(in.chain_layers_max, in.chain_slots_alloc));
     if (cap == 0) return .{ .depth = 0, .skip_reason = .depth_cap };
+    if (!in.want_logits or in.dry_n0 > 0 or in.dry_n1 > 0) {
+        const max_non_final: u32 = if (in.n_layers > 0) in.n_layers - 1 else 0;
+        const partial: u32 = @min(cap, max_non_final);
+        if (partial == 0) return .{ .depth = 0, .skip_reason = .gate_no_logits_or_dry };
+        return .{ .depth = partial, .skip_reason = .rec_dry };
+    }
     return .{ .depth = cap, .skip_reason = .hit };
 }
 
 /// Maximum number of split submits supported by `TF_VK_ONE_SUBMIT=split` / `TF_VK_ONE_SUBMIT=2..8`.
 pub const MAX_ONE_SUBMIT_SPLITS: u32 = 8;
-/// Default chunk count for `TF_VK_ONE_SUBMIT=split` (3 main chunks: 13+14+13 = 40 layers, + 1 MTP = ~2.76 submits/tok).
-pub const DEFAULT_ONE_SUBMIT_SPLITS: u32 = 3;
+/// Default chunk count for `TF_VK_ONE_SUBMIT` (4 main chunks: 10+10+10+10 = 40 layers, <=300 dispatches/CB,
+/// ~11.8 ms/chunk on Adreno 840 — stays cleanly inside KGSL's 16 ms DVFS window with zero OPP doubling).
+pub const DEFAULT_ONE_SUBMIT_SPLITS: u32 = 4;
 
 /// Parsed configuration for `TF_VK_ONE_SUBMIT`, `TF_VK_ONE_SUBMIT_SPLITS`, and `TF_VK_ONE_SUBMIT_PIPE`.
-/// Always OFF (`enabled=false`) by default.
+/// Defaults ON to 4-way pipelined split-submit (`splits=4, pipeline=true`); set `TF_VK_ONE_SUBMIT=0|off|false` to disable.
 pub const OneSubmitModeConfig = struct {
-    enabled: bool = false,
-    splits: u32 = 1,
-    pipeline: bool = false,
+    enabled: bool = true,
+    splits: u32 = DEFAULT_ONE_SUBMIT_SPLITS,
+    pipeline: bool = true,
 };
 
 fn parseSplitCount(s: []const u8) ?u32 {
@@ -1152,9 +1171,10 @@ fn parseSplitCount(s: []const u8) ?u32 {
 }
 
 /// Parses `TF_VK_ONE_SUBMIT` (and optional `TF_VK_ONE_SUBMIT_SPLITS` / `TF_VK_ONE_SUBMIT_PIPE`).
-/// - unset / "" / "0" / "off" / "false" -> disabled
+/// - unset / ""                         -> default ON: 4-way pipelined split (`splits=4, pipeline=true`)
+/// - "0" / "off" / "false"              -> disabled (`enabled=false`, legacy `chain_max=4`)
 /// - "1" / "on" / "true" / "full"       -> Round 2 monolithic 1-submit (`splits=1, pipeline=false`)
-/// - "split"                            -> 3-way pipelined split (`splits=3, pipeline=true`)
+/// - "split"                            -> 4-way pipelined split (`splits=4, pipeline=true`)
 /// - "split2".."split8" or "2".."8"     -> N-way pipelined split (`splits=N, pipeline=true`)
 /// - "sync" / "sync2".."sync8"          -> N-way synchronous split (`pipeline=false`)
 pub fn parseOneSubmitConfig(
@@ -1162,43 +1182,47 @@ pub fn parseOneSubmitConfig(
     splits_env: ?[]const u8,
     pipe_env: ?[]const u8,
 ) OneSubmitModeConfig {
-    const raw = nonEmpty(one_submit_env) orelse return .{};
-    if (std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "off") or std.mem.eql(u8, raw, "false")) {
-        return .{};
-    }
-
-    var cfg: OneSubmitModeConfig = .{ .enabled = true, .splits = 1, .pipeline = false };
+    var cfg: OneSubmitModeConfig = .{
+        .enabled = true,
+        .splits = DEFAULT_ONE_SUBMIT_SPLITS,
+        .pipeline = true,
+    };
     var explicit_sync = false;
 
-    if (std.mem.eql(u8, raw, "1") or std.mem.eql(u8, raw, "on") or std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "full")) {
-        cfg.splits = 1;
-        cfg.pipeline = false;
-    } else if (std.mem.eql(u8, raw, "split")) {
-        cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
-        cfg.pipeline = true;
-    } else if (std.mem.eql(u8, raw, "sync")) {
-        cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
-        cfg.pipeline = false;
-        explicit_sync = true;
-    } else if (std.mem.startsWith(u8, raw, "split") and raw.len > 5) {
-        if (parseSplitCount(raw[5..])) |n| {
-            cfg.splits = @max(@as(u32, 2), n);
-            cfg.pipeline = true;
-        } else {
+    if (nonEmpty(one_submit_env)) |raw| {
+        if (std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "off") or std.mem.eql(u8, raw, "false")) {
+            return .{ .enabled = false, .splits = 1, .pipeline = false };
+        }
+        if (std.mem.eql(u8, raw, "1") or std.mem.eql(u8, raw, "on") or std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "full")) {
+            cfg.splits = 1;
+            cfg.pipeline = false;
+        } else if (std.mem.eql(u8, raw, "split")) {
             cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
             cfg.pipeline = true;
-        }
-    } else if (std.mem.startsWith(u8, raw, "sync") and raw.len > 4) {
-        if (parseSplitCount(raw[4..])) |n| {
-            cfg.splits = @max(@as(u32, 2), n);
-        } else {
+        } else if (std.mem.eql(u8, raw, "sync")) {
             cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
+            cfg.pipeline = false;
+            explicit_sync = true;
+        } else if (std.mem.startsWith(u8, raw, "split") and raw.len > 5) {
+            if (parseSplitCount(raw[5..])) |n| {
+                cfg.splits = @max(@as(u32, 2), n);
+                cfg.pipeline = true;
+            } else {
+                cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
+                cfg.pipeline = true;
+            }
+        } else if (std.mem.startsWith(u8, raw, "sync") and raw.len > 4) {
+            if (parseSplitCount(raw[4..])) |n| {
+                cfg.splits = @max(@as(u32, 2), n);
+            } else {
+                cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
+            }
+            cfg.pipeline = false;
+            explicit_sync = true;
+        } else if (parseSplitCount(raw)) |n| {
+            cfg.splits = n;
+            cfg.pipeline = (n >= 2);
         }
-        cfg.pipeline = false;
-        explicit_sync = true;
-    } else if (parseSplitCount(raw)) |n| {
-        cfg.splits = n;
-        cfg.pipeline = (n >= 2);
     }
 
     if (nonEmpty(splits_env)) |se| {
@@ -1227,6 +1251,7 @@ pub const OneSubmitChunk = struct {
 pub const OneSubmitSplitPlan = struct {
     count: u32 = 0,
     max_chunk_len: u32 = 0,
+    is_cold_probe: bool = false,
     chunks: [MAX_ONE_SUBMIT_SPLITS]OneSubmitChunk = @splat(.{}),
 };
 
@@ -1273,15 +1298,64 @@ pub fn planOneSubmitSplits(total_depth: u32, req_splits: u32) OneSubmitSplitPlan
     return plan;
 }
 
-/// Per-reason fallback counters for `TF_VK_ONE_SUBMIT=1|split`, printed on `VK_HOST_GAP`.
+/// Per-step miss-aware split planner (`TF_VK_ONE_SUBMIT_COLD_PROBE=1`, default ON).
+/// - When the previous step had zero demand misses (`prev_step_misses == 0`), returns the full warm
+///   balanced plan (`[40]` for K=1, `[10,10,10,10]` for K=4) with zero warm-up delay.
+/// - When the previous step incurred demand misses (`prev_step_misses > 0`, e.g. cold Turn 1 or evicting
+///   Twinplane), emits a compact front probe chunk (`4..8` layers sized to `prev_os_exec + 2`) followed
+///   by balanced continuation chunks covering all remaining layers up to `total_depth`.
+///   Cold misses bail out after only 4-6 recorded layers (cutting wasted 0-WG dispatches by 60-88%),
+///   while any step whose front probe hits all layers continues seamlessly through Layer 39 without CPU I/O.
+pub fn planAdaptiveOneSubmitChunks(
+    total_depth: u32,
+    req_splits: u32,
+    cold_probe_on: bool,
+    prev_step_misses: u64,
+    prev_os_exec: u32,
+) OneSubmitSplitPlan {
+    if (!cold_probe_on or prev_step_misses == 0 or total_depth <= 6) {
+        return planOneSubmitSplits(total_depth, req_splits);
+    }
+    const probe_raw: u32 = @max(@as(u32, 4), @min(@as(u32, 8), prev_os_exec + 2));
+    const probe_len: u32 = @min(total_depth, probe_raw);
+    const rem: u32 = total_depth - probe_len;
+    if (rem == 0) {
+        return planOneSubmitSplits(total_depth, 1);
+    }
+    const base_rem_k: u32 = if (req_splits >= 2) req_splits - 1 else 3;
+    const rem_k: u32 = @min(MAX_ONE_SUBMIT_SPLITS - 1, @max(@as(u32, 1), base_rem_k));
+    const tail = planOneSubmitSplits(rem, rem_k);
+
+    var plan: OneSubmitSplitPlan = .{
+        .count = 1 + tail.count,
+        .max_chunk_len = @max(probe_len, tail.max_chunk_len),
+        .is_cold_probe = true,
+    };
+    plan.chunks[0] = .{ .start = 0, .len = probe_len };
+    for (0..tail.count) |i| {
+        plan.chunks[1 + i] = .{
+            .start = probe_len + tail.chunks[i].start,
+            .len = tail.chunks[i].len,
+        };
+    }
+    return plan;
+}
+
+/// Per-reason eligibility, engagement, and fallback counters for `TF_VK_ONE_SUBMIT`, printed on `VK_HOST_GAP`.
+/// - `tries` (`eligible`): steps that passed eligibility gates and entered Submit #1 one-submit/split chaining.
+/// - `engaged`: eligible steps that actually executed >= 1 chained layer in Submit #1 (`os_exec > 0`).
+/// - `hits` (`full`): eligible steps that completed ALL `n_layers` without any CPU demand-miss fallback.
 pub const OneSubmitStats = struct {
     hits: u64 = 0,
+    engaged: u64 = 0,
     tries: u64 = 0,
     rec_sum: u64 = 0,
     exec_sum: u64 = 0,
     chunks_submitted: u64 = 0,
+    cold_probes: u64 = 0,
     fb_gate: u64 = 0,
     fb_depth: u64 = 0,
+    fb_dry: u64 = 0,
     fb_heretic: u64 = 0,
     fb_lora: u64 = 0,
     fb_set: u64 = 0,
@@ -1320,6 +1394,7 @@ pub const OneSubmitStats = struct {
         rec_stop: OneSubmitReason,
     ) OneSubmitReason {
         self.tries += 1;
+        if (os_exec > 0) self.engaged += 1;
         self.rec_sum += os_chained;
         self.exec_sum += os_exec;
         self.chunks_submitted += chunks_sub;
@@ -1336,6 +1411,10 @@ pub const OneSubmitStats = struct {
             return .miss_mid;
         }
         switch (rec_stop) {
+            .rec_dry => {
+                self.fb_dry += 1;
+                return .rec_dry;
+            },
             .rec_heretic => {
                 self.fb_heretic += 1;
                 return .rec_heretic;
@@ -1353,6 +1432,137 @@ pub const OneSubmitStats = struct {
                 return .rec_depth_cap;
             },
         }
+    }
+};
+
+/// Outcome returned by `GpuSlowdownGuard.observeStep` when an intermittent GPU doubling is detected.
+pub const SlowdownEvent = struct {
+    triggered: bool = false,
+    old_splits: u32 = 0,
+    new_splits: u32 = 0,
+    base_ms: f64 = 0.0,
+    step_ms: f64 = 0.0,
+    ratio: f64 = 1.0,
+};
+
+/// Classifies the primary cause of a detected GPU slowdown from hardware/driver diagnostic counters.
+pub fn classifySlowdownCause(late_pipes: u64, race_guards: u64, ts_anomalies: u64, thermal_st: i32) []const u8 {
+    if (late_pipes > 0) return "late_pipe";
+    if (race_guards > 0) return "slot_race";
+    if (ts_anomalies > 0) return "ts_anomaly";
+    if (thermal_st >= 2) return "thermal_opp";
+    return "dvfs_opp";
+}
+
+/// Guards against intermittent GPU/DDR DVFS OPP doubling on Adreno 840 (observed on K=1 in Round 2 and
+/// K=3 in Round 3: main_gpu_ms jumped ~49 ms -> ~95-100 ms when submit cadence crossed KGSL's 16 ms window).
+/// Anchors a healthy GPU-time floor across turns (seeded by Turn 1 main_gpu_ms or early warm steps) so even
+/// a Turn 2 that starts throttled on Step 0 is caught within 2 steps, logged with full diagnostics, and
+/// escalated to shorter submit chunks (`1/3 -> 4 -> 8 -> 0` base fallback) to wake KGSL/LPDDR5X OPP.
+pub const GpuSlowdownGuard = struct {
+    enabled: bool = true,
+    configured_splits: u32 = DEFAULT_ONE_SUBMIT_SPLITS,
+    eff_splits: u32 = DEFAULT_ONE_SUBMIT_SPLITS,
+    base_ms: f64 = 0.0,
+    base_samples: u32 = 0,
+    consec_slow: u32 = 0,
+    cooldown: u32 = 0,
+    slowdown_events: u64 = 0,
+    escalations: u64 = 0,
+    ratio_thresh: f64 = 1.45,
+    min_slow_ms: f64 = 30.0,
+
+    pub fn init(enabled: bool, configured_splits: u32) GpuSlowdownGuard {
+        return .{
+            .enabled = enabled,
+            .configured_splits = configured_splits,
+            .eff_splits = configured_splits,
+        };
+    }
+
+    /// Resets per-turn escalation/streak state while preserving `base_ms` across turns so Turn 2
+    /// immediately recognizes a 2x slowdown relative to Turn 1's healthy GPU time.
+    pub fn resetTurn(self: *GpuSlowdownGuard) void {
+        self.eff_splits = self.configured_splits;
+        self.consec_slow = 0;
+        self.cooldown = 0;
+        self.slowdown_events = 0;
+        self.escalations = 0;
+    }
+
+    /// Feeds pure GPU busy time from any decode step (including cold Turn 1 steps) to establish the
+    /// healthy hardware GPU-time floor without being polluted by CPU flash UFS I/O time.
+    pub fn observeGpuFloor(self: *GpuSlowdownGuard, gpu_ms: f64) void {
+        if (!self.enabled or !(gpu_ms >= 5.0 and gpu_ms < 500.0)) return;
+        if (self.base_samples == 0) {
+            self.base_ms = gpu_ms;
+            self.base_samples = 1;
+        } else if (gpu_ms < self.base_ms) {
+            self.base_ms = gpu_ms;
+            self.base_samples +|= 1;
+        } else if (gpu_ms <= self.base_ms * 1.15) {
+            self.base_ms = self.base_ms * 0.90 + gpu_ms * 0.10;
+            self.base_samples +|= 1;
+        }
+    }
+
+    /// Evaluates a zero-miss one-submit/split step's main GPU/wait time. Escalates `eff_splits`
+    /// (`1..3 -> 4 -> 8 -> 0` base fallback) if 2 consecutive warm steps exceed `ratio_thresh * base_ms`.
+    pub fn observeWarmStep(self: *GpuSlowdownGuard, step_ms: f64, step_misses: u64) SlowdownEvent {
+        if (!self.enabled or step_misses > 0 or !(step_ms >= 5.0 and step_ms < 2000.0)) {
+            self.consec_slow = 0;
+            return .{};
+        }
+        if (self.base_samples < 2) {
+            if (self.base_samples == 0 or step_ms < self.base_ms) {
+                self.base_ms = step_ms;
+            }
+            self.base_samples += 1;
+            return .{};
+        }
+        if (self.cooldown > 0) {
+            self.cooldown -= 1;
+            if (step_ms <= self.base_ms * 1.20) {
+                self.consec_slow = 0;
+            }
+            return .{};
+        }
+        const ratio = if (self.base_ms > 0.0) step_ms / self.base_ms else 1.0;
+        if (ratio >= self.ratio_thresh and step_ms >= self.min_slow_ms) {
+            self.consec_slow +|= 1;
+            if (self.consec_slow >= 2) {
+                const old_s = self.eff_splits;
+                const new_s: u32 = if (old_s == 0)
+                    0
+                else if (old_s < 4)
+                    4
+                else if (old_s < MAX_ONE_SUBMIT_SPLITS)
+                    MAX_ONE_SUBMIT_SPLITS
+                else
+                    0; // fallback to base chain_max=4 for remainder of turn
+                self.eff_splits = new_s;
+                self.consec_slow = 0;
+                self.cooldown = 4;
+                self.slowdown_events += 1;
+                if (new_s != old_s) self.escalations += 1;
+                return .{
+                    .triggered = true,
+                    .old_splits = old_s,
+                    .new_splits = new_s,
+                    .base_ms = self.base_ms,
+                    .step_ms = step_ms,
+                    .ratio = ratio,
+                };
+            }
+        } else {
+            self.consec_slow = 0;
+            if (step_ms < self.base_ms) {
+                self.base_ms = step_ms;
+            } else if (ratio <= 1.15) {
+                self.base_ms = self.base_ms * 0.95 + step_ms * 0.05;
+            }
+        }
+        return .{};
     }
 };
 
@@ -2133,9 +2343,16 @@ test "OneSubmitStats classifies every pre-submit, recording, and planner-miss fa
     var p_dry = base_in;
     p_dry.dry_n0 = 4;
     const r_dry = planOneSubmitDepth(p_dry);
-    try std.testing.expectEqual(@as(u32, 0), r_dry.depth);
-    try std.testing.expectEqual(OneSubmitReason.gate_no_logits_or_dry, r_dry.skip_reason);
-    st.recordSkip(r_dry.skip_reason);
+    try std.testing.expectEqual(@as(u32, 39), r_dry.depth);
+    try std.testing.expectEqual(OneSubmitReason.rec_dry, r_dry.skip_reason);
+    try std.testing.expectEqual(OneSubmitReason.rec_dry, st.recordTry(40, 39, 39, r_dry.skip_reason));
+
+    var p_no_ts = base_in;
+    p_no_ts.ts_on = false;
+    const r_nots = planOneSubmitDepth(p_no_ts);
+    try std.testing.expectEqual(@as(u32, 0), r_nots.depth);
+    try std.testing.expectEqual(OneSubmitReason.gate_no_ts_or_ovl, r_nots.skip_reason);
+    st.recordSkip(r_nots.skip_reason);
 
     var p_her = base_in;
     p_her.has_heretic_moe_col = true;
@@ -2158,9 +2375,11 @@ test "OneSubmitStats classifies every pre-submit, recording, and planner-miss fa
     try std.testing.expectEqual(OneSubmitReason.rec_heretic, st.recordTry(40, 8, 8, .rec_heretic));
 
     try std.testing.expectEqual(@as(u64, 1), st.hits);
-    try std.testing.expectEqual(@as(u64, 7), st.tries);
+    try std.testing.expectEqual(@as(u64, 7), st.engaged);
+    try std.testing.expectEqual(@as(u64, 8), st.tries);
     try std.testing.expectEqual(@as(u64, 1), st.fb_gate);
     try std.testing.expectEqual(@as(u64, 2), st.fb_depth);
+    try std.testing.expectEqual(@as(u64, 1), st.fb_dry);
     try std.testing.expectEqual(@as(u64, 2), st.fb_heretic);
     try std.testing.expectEqual(@as(u64, 1), st.fb_lora);
     try std.testing.expectEqual(@as(u64, 1), st.fb_set);
@@ -2269,41 +2488,149 @@ pub fn simulateSplitSubmitStep(
     return out;
 }
 
-test "parseOneSubmitConfig defaults OFF and parses monolithic, split, sync, and overrides" {
+test "parseOneSubmitConfig defaults ON (split4) with env opt-out and parses monolithic, split, sync, overrides" {
     const def = parseOneSubmitConfig(null, null, null);
-    try std.testing.expect(!def.enabled);
-    try std.testing.expectEqual(@as(u32, 1), def.splits);
-    try std.testing.expect(!def.pipeline);
+    try std.testing.expect(def.enabled);
+    try std.testing.expectEqual(@as(u32, 4), def.splits);
+    try std.testing.expect(def.pipeline);
 
+    const def_empty = parseOneSubmitConfig("", null, null);
+    try std.testing.expect(def_empty.enabled and def_empty.splits == 4 and def_empty.pipeline);
+
+    // Explicit opt-out
     try std.testing.expect(!parseOneSubmitConfig("0", null, null).enabled);
     try std.testing.expect(!parseOneSubmitConfig("off", "4", "1").enabled);
-    try std.testing.expect(!parseOneSubmitConfig("", "3", "1").enabled);
+    try std.testing.expect(!parseOneSubmitConfig("false", "3", "1").enabled);
 
     // Round 2 monolithic mode
     const r2 = parseOneSubmitConfig("1", null, null);
     try std.testing.expect(r2.enabled and r2.splits == 1 and !r2.pipeline);
 
-    // Default split mode -> 3 chunks, pipelined
+    // Default split mode -> 4 chunks, pipelined
     const sp = parseOneSubmitConfig("split", null, null);
-    try std.testing.expect(sp.enabled and sp.splits == 3 and sp.pipeline);
+    try std.testing.expect(sp.enabled and sp.splits == 4 and sp.pipeline);
 
     // Explicit N-way split / sync
-    const sp4 = parseOneSubmitConfig("split4", null, null);
-    try std.testing.expect(sp4.enabled and sp4.splits == 4 and sp4.pipeline);
+    const sp3 = parseOneSubmitConfig("split3", null, null);
+    try std.testing.expect(sp3.enabled and sp3.splits == 3 and sp3.pipeline);
     const n4 = parseOneSubmitConfig("4", null, null);
     try std.testing.expect(n4.enabled and n4.splits == 4 and n4.pipeline);
     const sy = parseOneSubmitConfig("sync", null, null);
-    try std.testing.expect(sy.enabled and sy.splits == 3 and !sy.pipeline);
-    const sy4 = parseOneSubmitConfig("sync4", null, null);
-    try std.testing.expect(sy4.enabled and sy4.splits == 4 and !sy4.pipeline);
+    try std.testing.expect(sy.enabled and sy.splits == 4 and !sy.pipeline);
+    const sy3 = parseOneSubmitConfig("sync3", null, null);
+    try std.testing.expect(sy3.enabled and sy3.splits == 3 and !sy3.pipeline);
 
-    // Explicit overrides & clamping
+    // Explicit overrides & clamping (including on default unset TF_VK_ONE_SUBMIT)
+    const def_ov = parseOneSubmitConfig(null, "3", "0");
+    try std.testing.expect(def_ov.enabled and def_ov.splits == 3 and !def_ov.pipeline);
     const ov = parseOneSubmitConfig("1", "4", null);
     try std.testing.expect(ov.enabled and ov.splits == 4 and ov.pipeline);
     const ov_nopipe = parseOneSubmitConfig("split", "4", "0");
     try std.testing.expect(ov_nopipe.enabled and ov_nopipe.splits == 4 and !ov_nopipe.pipeline);
     const ov_clamp = parseOneSubmitConfig("1", "99", "1");
     try std.testing.expect(ov_clamp.enabled and ov_clamp.splits == MAX_ONE_SUBMIT_SPLITS and ov_clamp.pipeline);
+}
+
+test "planAdaptiveOneSubmitChunks probes short on cold misses and runs full balanced splits when warm" {
+    const w4 = planAdaptiveOneSubmitChunks(40, 4, true, 0, 0);
+    try std.testing.expect(!w4.is_cold_probe);
+    try std.testing.expectEqual(@as(u32, 4), w4.count);
+    try std.testing.expectEqual(@as(u32, 10), w4.chunks[0].len);
+
+    const w1 = planAdaptiveOneSubmitChunks(40, 1, true, 0, 0);
+    try std.testing.expect(!w1.is_cold_probe);
+    try std.testing.expectEqual(@as(u32, 1), w1.count);
+    try std.testing.expectEqual(@as(u32, 40), w1.chunks[0].len);
+
+    // Cold Twinplane (prev_os_exec=1): 4-layer probe + tail summing to 40!
+    const c_tp = planAdaptiveOneSubmitChunks(40, 4, true, 50, 1);
+    try std.testing.expect(c_tp.is_cold_probe);
+    try std.testing.expectEqual(@as(u32, 4), c_tp.chunks[0].len);
+    var sum: u32 = 0;
+    for (0..c_tp.count) |i| {
+        try std.testing.expectEqual(sum, c_tp.chunks[i].start);
+        sum += c_tp.chunks[i].len;
+    }
+    try std.testing.expectEqual(@as(u32, 40), sum);
+
+    // Cold Sinkguard Turn 1 (prev_os_exec=4 -> probe 6 + tail covering 34 layers)
+    const c_sg = planAdaptiveOneSubmitChunks(40, 4, true, 40, 4);
+    try std.testing.expect(c_sg.is_cold_probe);
+    try std.testing.expectEqual(@as(u32, 6), c_sg.chunks[0].len);
+    sum = 0;
+    for (0..c_sg.count) |i| {
+        try std.testing.expectEqual(sum, c_sg.chunks[i].start);
+        sum += c_sg.chunks[i].len;
+    }
+    try std.testing.expectEqual(@as(u32, 40), sum);
+
+    // Cold probe disabled -> returns normal warm split plan even with misses.
+    const no_probe = planAdaptiveOneSubmitChunks(40, 4, false, 40, 0);
+    try std.testing.expect(!no_probe.is_cold_probe);
+    try std.testing.expectEqual(@as(u32, 10), no_probe.chunks[0].len);
+}
+
+test "GpuSlowdownGuard catches intermittent 2x doubling and escalates splits cleanly" {
+    var g = GpuSlowdownGuard.init(true, 3);
+    g.observeGpuFloor(47.0);
+    g.observeGpuFloor(46.8);
+    g.resetTurn();
+    try std.testing.expectEqual(@as(u32, 3), g.eff_splits);
+
+    // Cold steps with misses must NEVER trigger slowdown escalation.
+    try std.testing.expect(!g.observeWarmStep(110.0, 12).triggered);
+    try std.testing.expect(!g.observeWarmStep(120.0, 8).triggered);
+
+    // Two consecutive 2x warm steps (95 ms vs ~47 ms base) trigger escalation 3 -> 4!
+    try std.testing.expect(!g.observeWarmStep(94.5, 0).triggered);
+    const ev1 = g.observeWarmStep(95.2, 0);
+    try std.testing.expect(ev1.triggered);
+    try std.testing.expectEqual(@as(u32, 3), ev1.old_splits);
+    try std.testing.expectEqual(@as(u32, 4), ev1.new_splits);
+    try std.testing.expectEqual(@as(u32, 4), g.eff_splits);
+    try std.testing.expectEqual(@as(u64, 1), g.slowdown_events);
+
+    // After 4 cooldown steps, if still doubled, escalates 4 -> 8 -> 0 (base fallback).
+    for (0..4) |_| try std.testing.expect(!g.observeWarmStep(95.0, 0).triggered);
+    try std.testing.expect(!g.observeWarmStep(95.0, 0).triggered);
+    const ev2 = g.observeWarmStep(95.0, 0);
+    try std.testing.expect(ev2.triggered and ev2.old_splits == 4 and ev2.new_splits == 8);
+
+    for (0..4) |_| try std.testing.expect(!g.observeWarmStep(95.0, 0).triggered);
+    try std.testing.expect(!g.observeWarmStep(95.0, 0).triggered);
+    const ev3 = g.observeWarmStep(95.0, 0);
+    try std.testing.expect(ev3.triggered and ev3.old_splits == 8 and ev3.new_splits == 0);
+
+    try std.testing.expectEqualStrings("late_pipe", classifySlowdownCause(1, 0, 0, 0));
+    try std.testing.expectEqualStrings("slot_race", classifySlowdownCause(0, 1, 0, 0));
+    try std.testing.expectEqualStrings("ts_anomaly", classifySlowdownCause(0, 0, 1, 0));
+    try std.testing.expectEqualStrings("thermal_opp", classifySlowdownCause(0, 0, 0, 2));
+    try std.testing.expectEqualStrings("dvfs_opp", classifySlowdownCause(0, 0, 0, 0));
+}
+
+test "pickEvictVictimLfuFast coprime stride covers all 3633 slots (no gcd=7 cache thrash)" {
+    const span: usize = 3633;
+    const a = std.testing.allocator;
+    const slot_key = try a.alloc(i32, span);
+    defer a.free(slot_key);
+    const heat = try a.alloc(u32, HEAT_TOTAL_KEYS);
+    defer a.free(heat);
+    @memset(heat, 100 << 16);
+    for (0..span) |i| slot_key[i] = @intCast(i);
+    // Place a single ultra-cold victim at an index NOT divisible by 7 (index 1, heat=1).
+    heat[1] = 1 << 16;
+
+    var free_cur: usize = span;
+    var samp_cur: usize = 0;
+    var found_idx1 = false;
+    for (0..64) |_| {
+        const v = pickEvictVictimLfuFast(0, span, slot_key, heat, &.{}, &.{}, &.{}, 0, &free_cur, &samp_cur, 64, null);
+        if (v == 1) {
+            found_idx1 = true;
+            break;
+        }
+    }
+    try std.testing.expect(found_idx1);
 }
 
 test "planOneSubmitSplits balances 40 layers across 1..8 chunks with interior remainder placement" {

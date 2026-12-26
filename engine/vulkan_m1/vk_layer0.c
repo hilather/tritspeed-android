@@ -171,6 +171,12 @@ typedef struct {
     VkFence fence;
     VkFence fence_ring[2];
     int slot_in_record;
+    uint8_t slot_state[2];          /* 0=IDLE, 1=RECORDING, 2=READY, 3=INFLIGHT */
+    uint8_t slot_harvest_pending[2];
+    uint64_t slot_wait_start_ns[2];
+    uint64_t slot_wait_wall_ns[2];
+    int in_decode_phase;
+    TfVkDiag diag;
     VkQueryPool qpool;
     float ts_period;
     uint64_t ts_mask;
@@ -232,6 +238,7 @@ typedef struct {
     uint64_t gpu_ts_prev_end;
     int gpu_ts_have_step_prev;
     uint64_t gpu_ts_step_prev_end;
+    uint64_t gpu_ts_main_submit_ns;
     uint64_t gpu_ts_aux_submit_ns;
     uint64_t gpu_ts_aux2_submit_ns;
     /* Optional per-kernel GPU profiler (TF_VK_KERNEL_PROF=1 non-invasive, =2 serialized). */
@@ -449,6 +456,9 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
     const uint64_t t1 = l0_now_ns();
     c->lazy_pipe_count++;
     c->lazy_wall_ns += (t1 - t0);
+    if (c->in_decode_phase) {
+        c->diag.late_pipe_compiles++;
+    }
     int fb_hit = -1;
     uint64_t pipe_drv_ns = 0;
     if (c->has_fb_ext && (fb.flags & VK_PIPELINE_CREATION_FEEDBACK_VALID_BIT_EXT)) {
@@ -1409,6 +1419,14 @@ int32_t tf_vk_l0_make_set(void *opaque, uint32_t pipe_id, const int32_t *buf_ids
 int tf_vk_l0_begin(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
+    for (uint32_t rs = 0u; rs < 2u; ++rs) {
+        if (c->slot_state[rs] == 3u) {
+            c->diag.slot_race_guards++;
+            if (tf_vk_l0_wait_slot(opaque, rs) != 0) return -1;
+        } else if (c->slot_harvest_pending[rs]) {
+            tf_vk_l0_harvest_slot(opaque, rs);
+        }
+    }
     const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
     if (c->double_cb) {
         c->cmd_ring_idx ^= 1u;
@@ -1873,6 +1891,7 @@ int tf_vk_l0_submit_async(void *opaque) {
     };
     VkResult sr = vkQueueSubmit(c->queue, 1, &si, c->fence);
     if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkQueueSubmit=%d\n", (int) sr); return -1; }
+    if (c->gpu_ts_on) c->gpu_ts_main_submit_ns = l0_now_ns();
     if (c->kprof_on) c->kprof_submits++;
     if (c->ht_on) {
         const uint64_t t2 = l0_now_ns();
@@ -1890,7 +1909,11 @@ static uint64_t l0_gpu_ts_accum_interval(VkCtx *c, uint64_t raw_s, uint64_t raw_
     const uint64_t s = raw_s & mask;
     const uint64_t e = raw_e & mask;
     const uint64_t dur_ticks = (e - s) & mask;
-    if (dur_ticks == 0ULL || dur_ticks >= half) return 0ULL;
+    if (dur_ticks == 0ULL) return 0ULL;
+    if (dur_ticks >= half) {
+        c->diag.ts_anomalies++;
+        return 0ULL;
+    }
     const double period = (double)c->ts_period;
     const uint64_t dur_ns = (uint64_t)((double)dur_ticks * period + 0.5);
 
@@ -2000,6 +2023,11 @@ static void l0_post_wait_harvest(VkCtx *c, uint64_t wait_start_ns, uint64_t wait
                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
                 uint64_t d_main = l0_gpu_ts_accum_interval(c, q[0], q[1]);
                 c->ht.gpu_main_busy_ns += d_main;
+                c->diag.step_main_gpu_ns += d_main;
+                uint64_t since_sub = (wait_start_ns > c->gpu_ts_main_submit_ns) ? (wait_start_ns - c->gpu_ts_main_submit_ns) : 0ULL;
+                if (d_main > (wait_wall_ns + since_sub + 5000000ULL) * 2ULL) {
+                    c->diag.ts_anomalies++;
+                }
                 uint64_t active_in_wait = d_main + aux_spill_ns;
                 if (wait_wall_ns > active_in_wait) {
                     c->ht.gpu_wait_oh_ns += (wait_wall_ns - active_in_wait);
@@ -2092,12 +2120,20 @@ int tf_vk_l0_begin_slot(void *opaque, uint32_t slot) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
     const uint32_t s = slot & 1u;
+    if (c->slot_state[s] == 3u) {
+        c->diag.slot_race_guards++;
+        if (tf_vk_l0_wait_slot(opaque, s) != 0) return -1;
+    } else if (c->slot_harvest_pending[s]) {
+        tf_vk_l0_harvest_slot(opaque, s);
+    }
     const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
     c->cur_cmd = c->cmd_ring[s];
     c->slot_in_record = 1;
+    c->slot_state[s] = 1u;
     if (vkResetCommandBuffer(c->cur_cmd, 0) != VK_SUCCESS) {
         c->cur_cmd = c->cmd;
         c->slot_in_record = 0;
+        c->slot_state[s] = 0u;
         return -1;
     }
     VkCommandBufferBeginInfo bi = {
@@ -2107,6 +2143,7 @@ int tf_vk_l0_begin_slot(void *opaque, uint32_t slot) {
     if (vkBeginCommandBuffer(c->cur_cmd, &bi) != VK_SUCCESS) {
         c->cur_cmd = c->cmd;
         c->slot_in_record = 0;
+        c->slot_state[s] = 0u;
         return -1;
     }
     c->n_disp = 0;
@@ -2159,9 +2196,11 @@ int tf_vk_l0_end_slot(void *opaque, uint32_t slot) {
     c->last_set = -1;
     if (c->ht_on) c->ht.end_ns += l0_now_ns() - t0;
     if (er != VK_SUCCESS) {
+        c->slot_state[s] = 0u;
         fprintf(stderr, "VK_L0 slot=%u vkEndCommandBuffer=%d\n", s, (int)er);
         return -1;
     }
+    c->slot_state[s] = 2u;
     return 0;
 }
 
@@ -2169,6 +2208,12 @@ void tf_vk_l0_discard_slot(void *opaque, uint32_t slot) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return;
     const uint32_t s = slot & 1u;
+    if (c->slot_state[s] == 3u) {
+        c->diag.slot_race_guards++;
+        (void)tf_vk_l0_wait_slot(opaque, s);
+    }
+    c->slot_state[s] = 0u;
+    c->slot_harvest_pending[s] = 0u;
     c->gpu_ts_slot_has[s] = 0;
     c->gpu_ts_slot_pending[s] = 0;
     c->cur_cmd = c->cmd;
@@ -2182,6 +2227,10 @@ int tf_vk_l0_submit_slot_async(void *opaque, uint32_t slot) {
     if (!c) return -1;
     const uint32_t s = slot & 1u;
     if (c->auto_flush_failed) { c->auto_flush_failed = 0; return -1; }
+    if (c->slot_state[s] == 3u) {
+        c->diag.slot_race_guards++;
+        if (tf_vk_l0_wait_slot(opaque, s) != 0) return -1;
+    }
     const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
     if (vkResetFences(c->device, 1, &c->fence_ring[s]) != VK_SUCCESS) return -1;
     VkSubmitInfo si = {
@@ -2191,9 +2240,11 @@ int tf_vk_l0_submit_slot_async(void *opaque, uint32_t slot) {
     };
     VkResult sr = vkQueueSubmit(c->queue, 1, &si, c->fence_ring[s]);
     if (sr != VK_SUCCESS) {
+        c->slot_state[s] = 0u;
         fprintf(stderr, "VK_L0 slot=%u vkQueueSubmit=%d\n", s, (int)sr);
         return -1;
     }
+    c->slot_state[s] = 3u;
     c->gpu_ts_slot_pending[s] = c->gpu_ts_slot_has[s];
     c->gpu_ts_slot_has[s] = 0;
     if (c->gpu_ts_on) c->gpu_ts_slot_submit_ns[s] = l0_now_ns();
@@ -2213,7 +2264,11 @@ static void l0_post_wait_harvest_slot(VkCtx *c, uint32_t s, uint64_t wait_start_
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
             uint64_t d_main = l0_gpu_ts_accum_interval(c, q[0], q[1]);
             c->ht.gpu_main_busy_ns += d_main;
+            c->diag.step_main_gpu_ns += d_main;
             uint64_t since_sub = (wait_start_ns > c->gpu_ts_slot_submit_ns[s]) ? (wait_start_ns - c->gpu_ts_slot_submit_ns[s]) : 0ULL;
+            if (d_main > (wait_wall_ns + since_sub + 5000000ULL) * 2ULL) {
+                c->diag.ts_anomalies++;
+            }
             uint64_t rem_gpu = (d_main > since_sub) ? (d_main - since_sub) : 0ULL;
             if (wait_wall_ns > rem_gpu) {
                 c->ht.gpu_wait_oh_ns += (wait_wall_ns - rem_gpu);
@@ -2227,7 +2282,7 @@ static void l0_post_wait_harvest_slot(VkCtx *c, uint32_t s, uint64_t wait_start_
     }
 }
 
-int tf_vk_l0_wait_slot(void *opaque, uint32_t slot) {
+int tf_vk_l0_wait_slot_no_harvest(void *opaque, uint32_t slot) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
     const uint32_t s = slot & 1u;
@@ -2241,10 +2296,14 @@ int tf_vk_l0_wait_slot(void *opaque, uint32_t slot) {
             if (sr == VK_SUCCESS) {
                 const uint64_t w_ns = need_wall ? (l0_now_ns() - t_w0) : 0;
                 if (c->ht_on) c->ht.wait_ns += w_ns;
-                l0_post_wait_harvest_slot(c, s, t_w0, w_ns);
+                c->slot_state[s] = 0u;
+                c->slot_wait_start_ns[s] = t_w0;
+                c->slot_wait_wall_ns[s] = w_ns;
+                c->slot_harvest_pending[s] = 1u;
                 return 0;
             }
             if (sr != VK_NOT_READY) {
+                c->slot_state[s] = 0u;
                 fprintf(stderr, "VK_L0 slot=%u vkGetFenceStatus=%d\n", s, (int)sr);
                 return -1;
             }
@@ -2255,13 +2314,31 @@ int tf_vk_l0_wait_slot(void *opaque, uint32_t slot) {
         }
     }
     VkResult wr = vkWaitForFences(c->device, 1, &c->fence_ring[s], VK_TRUE, 10000000000ull);
+    c->slot_state[s] = 0u;
     if (wr != VK_SUCCESS) {
         fprintf(stderr, "VK_L0 slot=%u vkWaitForFences=%d\n", s, (int)wr);
         return -1;
     }
     const uint64_t w_ns = need_wall ? (l0_now_ns() - t_w0) : 0;
     if (c->ht_on) c->ht.wait_ns += w_ns;
-    l0_post_wait_harvest_slot(c, s, t_w0, w_ns);
+    c->slot_wait_start_ns[s] = t_w0;
+    c->slot_wait_wall_ns[s] = w_ns;
+    c->slot_harvest_pending[s] = 1u;
+    return 0;
+}
+
+void tf_vk_l0_harvest_slot(void *opaque, uint32_t slot) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return;
+    const uint32_t s = slot & 1u;
+    if (!c->slot_harvest_pending[s]) return;
+    c->slot_harvest_pending[s] = 0u;
+    l0_post_wait_harvest_slot(c, s, c->slot_wait_start_ns[s], c->slot_wait_wall_ns[s]);
+}
+
+int tf_vk_l0_wait_slot(void *opaque, uint32_t slot) {
+    if (tf_vk_l0_wait_slot_no_harvest(opaque, slot) != 0) return -1;
+    tf_vk_l0_harvest_slot(opaque, slot);
     return 0;
 }
 
@@ -2299,6 +2376,8 @@ void tf_vk_l0_host_timing_reset(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return;
     memset(&c->ht, 0, sizeof(c->ht));
+    memset(&c->diag, 0, sizeof(c->diag));
+    c->in_decode_phase = 1;
     c->gpu_ts_have_prev = 0;
     c->gpu_ts_have_step_prev = 0;
 }
@@ -2310,6 +2389,20 @@ void tf_vk_l0_host_timing_get(void *opaque, TfVkHostTiming *out) {
     *out = c->ht;
 }
 
+void tf_vk_l0_diag_get(void *opaque, TfVkDiag *out) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!out) return;
+    if (!c) { memset(out, 0, sizeof(*out)); return; }
+    *out = c->diag;
+}
+
+void tf_vk_l0_diag_mark_decode(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return;
+    memset(&c->diag, 0, sizeof(c->diag));
+    c->in_decode_phase = 1;
+}
+
 int tf_vk_l0_gpu_timing_enabled(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     return c ? c->gpu_ts_on : 0;
@@ -2319,6 +2412,7 @@ void tf_vk_l0_gpu_timing_step_mark(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return;
     c->gpu_ts_have_step_prev = 0;
+    c->diag.step_main_gpu_ns = 0ULL;
 }
 
 int tf_vk_l0_kprof_enabled(void *opaque) {
@@ -2522,6 +2616,25 @@ int tf_vk_thermal_status(void) {
     if (!mgr || !get_status) return 0;
     int32_t s = get_status(mgr);
     return s < 0 ? 0 : (int)s;
+}
+
+uint32_t tf_vk_gpu_cur_khz(void) {
+    static const char *const paths[] = {
+        "/sys/class/kgsl/kgsl-3d0/devfreq/cur_freq",
+        "/sys/class/kgsl/kgsl-3d0/gpuclk",
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); ++i) {
+        FILE *f = fopen(paths[i], "r");
+        if (!f) continue;
+        unsigned long long v = 0;
+        int ok = (fscanf(f, "%llu", &v) == 1);
+        fclose(f);
+        if (ok && v > 0ULL) {
+            if (v > 10000000ULL) v /= 1000ULL; /* Hz -> kHz */
+            return (v > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)v;
+        }
+    }
+    return 0u;
 }
 
 static volatile sig_atomic_t g_sigusr1_cnt = 0;
