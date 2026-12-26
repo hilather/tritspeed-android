@@ -38,6 +38,15 @@ int tf_hmx_gemm_ts_int8(
     (void)m; (void)k; (void)n; (void)p; (void)g; (void)pm;
     return -1;
 }
+int tf_hmx_expert_ts_int8(
+    const uint16_t *x, const int8_t *si, uint32_t sil, const int8_t *sm, uint32_t sml,
+    const uint8_t *rec, size_t rb, uint16_t *y,
+    uint32_t m, uint32_t d, uint32_t mi, uint32_t p, uint32_t ri, uint32_t rm, uint32_t g, uint32_t pm
+) {
+    (void)x; (void)si; (void)sil; (void)sm; (void)sml; (void)rec; (void)rb; (void)y;
+    (void)m; (void)d; (void)mi; (void)p; (void)ri; (void)rm; (void)g; (void)pm;
+    return -1;
+}
 
 #else
 
@@ -974,6 +983,52 @@ int tf_hmx_gemm_ts_int8(
     pra[4].buf.nLen = (size_t)c_len * sizeof(float);
 
     return p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 5, 4, 1, 0, 0), pra);
+}
+
+int tf_hmx_expert_ts_int8(
+    const uint16_t *X_bf16_rpcmem,
+    const int8_t *signs_in_rpcmem,
+    uint32_t signs_in_len,
+    const int8_t *signs_mid_rpcmem,
+    uint32_t signs_mid_len,
+    const uint8_t *Rec_ptq_rpcmem,
+    size_t rec_ptq_bytes,
+    uint16_t *Y_bf16_rpcmem,
+    uint32_t M,
+    uint32_t D,
+    uint32_t MI,
+    uint32_t planes,
+    uint32_t rot_in_dim,
+    uint32_t rot_mid_dim,
+    uint32_t grain,
+    uint32_t pass_mode
+) {
+    if (!g_ready || g_h == (remote_handle)-1 || !p_handle_invoke) return -1;
+    if (!X_bf16_rpcmem || !Rec_ptq_rpcmem || !Y_bf16_rpcmem || M == 0u) return -2;
+
+    uint32_t x_len = M * D;
+    uint32_t y_len = M * D;
+    uint32_t primIn[13] = {
+        x_len, signs_in_len, signs_mid_len, (uint32_t)rec_ptq_bytes, y_len,
+        M, D, MI, planes, rot_in_dim, rot_mid_dim, grain, pass_mode
+    };
+
+    remote_arg pra[6];
+    memset(pra, 0, sizeof(pra));
+    pra[0].buf.pv = primIn;
+    pra[0].buf.nLen = sizeof(primIn);
+    pra[1].buf.pv = (void *)X_bf16_rpcmem;
+    pra[1].buf.nLen = (size_t)x_len * sizeof(uint16_t);
+    pra[2].buf.pv = (void *)signs_in_rpcmem;
+    pra[2].buf.nLen = (size_t)signs_in_len;
+    pra[3].buf.pv = (void *)signs_mid_rpcmem;
+    pra[3].buf.nLen = (size_t)signs_mid_len;
+    pra[4].buf.pv = (void *)Rec_ptq_rpcmem;
+    pra[4].buf.nLen = rec_ptq_bytes;
+    pra[5].buf.pv = (void *)Y_bf16_rpcmem;
+    pra[5].buf.nLen = (size_t)y_len * sizeof(uint16_t);
+
+    return p_handle_invoke(g_h, REMOTE_SCALARS_MAKEX(0, 6, 5, 1, 0, 0), pra);
 }
 
 #endif

@@ -159,6 +159,10 @@ static int test_hmx_readout_and_scale_bit_exact(void) {
                 }
             }
         }
+        if (prof.npu_experts != 1u || prof.npu_rows != M) {
+            fprintf(stderr, "FAIL grouped prof mismatch exp=%u rows=%u\n", prof.npu_experts, prof.npu_rows);
+            return 1;
+        }
         ts_hmx_int8_shutdown();
         free(ys); free(x_g); free(y_ref);
         free(rec_mem);

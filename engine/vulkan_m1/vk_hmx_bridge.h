@@ -77,6 +77,26 @@ int tf_hmx_gemm_ts_int8(
     uint32_t pass_mode
 );
 
+/* PR 4 (method 6): single-RPC fused twinplane INT8 expert on Hexagon v81 CDSP (BF16 in -> BF16 out). */
+int tf_hmx_expert_ts_int8(
+    const uint16_t *X_bf16_rpcmem,
+    const int8_t *signs_in_rpcmem,
+    uint32_t signs_in_len,
+    const int8_t *signs_mid_rpcmem,
+    uint32_t signs_mid_len,
+    const uint8_t *Rec_ptq_rpcmem,
+    size_t rec_ptq_bytes,
+    uint16_t *Y_bf16_rpcmem,
+    uint32_t M,
+    uint32_t D,
+    uint32_t MI,
+    uint32_t planes,
+    uint32_t rot_in_dim,
+    uint32_t rot_mid_dim,
+    uint32_t grain,
+    uint32_t pass_mode
+);
+
 #ifdef __cplusplus
 }
 #endif

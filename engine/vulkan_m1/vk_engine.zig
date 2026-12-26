@@ -162,6 +162,7 @@ const c = struct {
         gpu_experts: u32 = 0,
         npu_rows: u32 = 0,
         zero_copy_ok: u32 = 0,
+        rpc_calls: u32 = 0,
     };
     pub const TsExpertRecord = extern struct {
         gate_up: [*]const u8,
@@ -9179,7 +9180,7 @@ pub const VkQwen4Engine = struct {
                             n_npu_e += 1;
                             continue;
                         }
-                        if (use_hmx_i8_here and do_prof) hmx_i8_prof.gpu_experts += 1;
+                        if (use_hmx_i8_here) hmx_i8_prof.gpu_experts += 1;
                         var pos_e: u32 = exp_off[e];
                         var rem_e: u32 = counts[e];
                         while (rem_e > 0) {
@@ -9299,14 +9300,14 @@ pub const VkQwen4Engine = struct {
                                 eng.hmx_int8_grain,
                                 eng.hmx_int8_pass_mode,
                                 ck.b_moe_ys_mb.asU16().ptr,
-                                if (do_prof) &hmx_i8_prof else null,
+                                &hmx_i8_prof,
                             );
                             if (rc_npu != 0) return error.HmxGemmFailed;
                         }
                         if (bi + 1 == n_batches) {
                             const tsync0: u64 = if (do_prof) nowNs() else 0;
                             if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
-                            if (do_prof) hmx_i8_prof.sync_ns += nowNs() - tsync0;
+                            hmx_i8_prof.sync_ns += nowNs() - tsync0;
                             gpu_in_flight = false;
                             if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                             eng.dispatchMoeCombine(ls.layer_idx, n_tok_c, true);
@@ -9371,7 +9372,7 @@ pub const VkQwen4Engine = struct {
                             n_npu_fb += 1;
                             continue;
                         }
-                        if (use_hmx_i8_fb and do_prof) hmx_i8_prof.gpu_experts += 1;
+                        if (use_hmx_i8_fb) hmx_i8_prof.gpu_experts += 1;
                         var pos_e: u32 = exp_off_fb[e];
                         var rem_e: u32 = counts[e];
                         const tile_cap_fb: u32 = if (eng.ts_on and eng.gpu_int8_v2) 8 else 4;
@@ -9536,7 +9537,7 @@ pub const VkQwen4Engine = struct {
                                 eng.hmx_int8_grain,
                                 eng.hmx_int8_pass_mode,
                                 ck.b_moe_ys_mb.asU16().ptr,
-                                if (do_prof) &hmx_i8_prof else null,
+                                &hmx_i8_prof,
                             );
                             if (rc_npu != 0) return error.HmxGemmFailed;
                         }
@@ -9686,20 +9687,31 @@ pub const VkQwen4Engine = struct {
                 (t_c_ns -| t_c_routed_ns) / 1_000_000,
                 t_mtp_ns / 1_000_000,
             });
-            if (eng.hmx_int8_on) {
-                std.debug.print("VK_HMX_INT8_PROF tok={d} quant={d}ms stage={d}ms int_sum={d}ms scale={d}ms sync={d}ms npu_exp={d} gpu_exp={d} npu_rows={d} zc={d}\n", .{
-                    toks.len,
-                    hmx_i8_prof.quant_ns / 1_000_000,
-                    hmx_i8_prof.stage_ns / 1_000_000,
-                    hmx_i8_prof.dsp_sum_ns / 1_000_000,
-                    hmx_i8_prof.scale_ns / 1_000_000,
-                    hmx_i8_prof.sync_ns / 1_000_000,
-                    hmx_i8_prof.npu_experts,
-                    hmx_i8_prof.gpu_experts,
-                    hmx_i8_prof.npu_rows,
-                    hmx_i8_prof.zero_copy_ok,
-                });
-            }
+        }
+        if (eng.hmx_int8_on and (hmx_i8_prof.npu_experts > 0 or hmx_i8_prof.gpu_experts > 0)) {
+            const avg_m_exp: f64 = if (hmx_i8_prof.npu_experts > 0)
+                @as(f64, @floatFromInt(hmx_i8_prof.npu_rows)) / @as(f64, @floatFromInt(hmx_i8_prof.npu_experts))
+            else
+                0.0;
+            const avg_m_call: f64 = if (hmx_i8_prof.rpc_calls > 0)
+                @as(f64, @floatFromInt(hmx_i8_prof.npu_rows)) / @as(f64, @floatFromInt(hmx_i8_prof.rpc_calls))
+            else
+                avg_m_exp;
+            std.debug.print("VK_HMX_INT8_PROF tok={d} calls={d} avg_m_call={d:.2} avg_m_exp={d:.2} quant={d}ms stage={d}ms int_sum={d}ms scale={d}ms sync={d}ms npu_exp={d} gpu_exp={d} npu_rows={d} zc={d}\n", .{
+                toks.len,
+                hmx_i8_prof.rpc_calls,
+                avg_m_call,
+                avg_m_exp,
+                hmx_i8_prof.quant_ns / 1_000_000,
+                hmx_i8_prof.stage_ns / 1_000_000,
+                hmx_i8_prof.dsp_sum_ns / 1_000_000,
+                hmx_i8_prof.scale_ns / 1_000_000,
+                hmx_i8_prof.sync_ns / 1_000_000,
+                hmx_i8_prof.npu_experts,
+                hmx_i8_prof.gpu_experts,
+                hmx_i8_prof.npu_rows,
+                hmx_i8_prof.zero_copy_ok,
+            });
         }
         if (exp_hist_mode > 0) {
             const ge16 = eh_row_b[4] + eh_row_b[5] + eh_row_b[6];
