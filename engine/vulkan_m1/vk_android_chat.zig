@@ -576,7 +576,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         if (std.c.getenv("TF_VK_DISABLE_PREFIX_REUSE")) |v| break :blk std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1';
         break :blk false;
     };
-    const cross_turn = !disable_reuse and engine_mod.envCrossTurnReuse();
+    const want_exact_reuse = engine_mod.envCrossTurnReuse();
+    try eng.syncExactMbPrefill(want_exact_reuse);
+    const cross_turn = !disable_reuse and want_exact_reuse;
     if (cross_turn) {
         if (try eng.tryRollbackSnapshot(ids)) |spos| {
             prefill_start = spos;

@@ -91,6 +91,8 @@ TS_PACK="${TS_PACK:-}"
 if [ -z "$TS_PACK" ] && "$ADB" shell "[ -f '$MODEL_DIR/experts_ts.bin' ]" 2>/dev/null; then
   TS_PACK="$MODEL_DIR/experts_ts.bin"
 fi
+HERETIC_EDIT="${HERETIC_EDIT:-}"
+HERETIC_EXPERTS_ONLY="${HERETIC_EXPERTS_ONLY:-1}"
 
 battery_temp_c() {
   local raw
@@ -276,6 +278,7 @@ base_env_for() {
   s="$s TF_VK_REASONING_EFFORT='$reasoning' TF_VK_CHAT_MAX_TOKENS='$max_tok' TF_VK_MAX_CTX='$max_ctx'"
   if [ "$CHUNK_ALIGN" = "1" ]; then s="$s TF_VK_CROSS_TURN_CHUNK_ALIGN=1"; fi
   if [ -n "$TS_PACK" ]; then s="$s TF_VK_TS_PACK='$TS_PACK'"; fi
+  if [ -n "$HERETIC_EDIT" ]; then s="$s TF_VK_HERETIC_EDIT='$HERETIC_EDIT' TF_VK_HERETIC_EXPERTS_ONLY='$HERETIC_EXPERTS_ONLY'"; fi
   if [ -n "$CACHE_MB" ]; then s="$s TF_VK_CACHE_MB='$CACHE_MB'"; fi
   if [ "$prefill_chunk" != "0" ]; then s="$s TF_VK_PREFILL_CHUNK='$prefill_chunk'"; fi
   echo "$s"
@@ -377,12 +380,12 @@ run_workload() {
 
   local benv temp0 temp1 run_rc st_path="$PHONE_DIR/reopen_${wl}.tfs"
 
-  # 1) Fresh full read of Turn 2 (TF_VK_DISABLE_PREFIX_REUSE=1)
+  # 1) Fresh full read of Turn 2 in exact-reuse mode (TF_VK_DISABLE_PREFIX_REUSE=1 TF_VK_CROSS_TURN_REUSE=1)
   cooldown_and_check
   benv="$(base_env_for "$reasoning" "$max_tok" "$max_ctx" "$prefill_chunk" "${wl}_fresh_t2")"
   temp0="$(battery_temp_c)"
   run_rc=0
-  run_phone_cmd "${wl}_off_fresh_t2" "$benv TF_VK_DISABLE_PREFIX_REUSE=1 TF_VK_CROSS_TURN_REUSE=0" "$PHONE_DIR/${wl}_t2.json" || run_rc=$?
+  run_phone_cmd "${wl}_off_fresh_t2" "$benv TF_VK_DISABLE_PREFIX_REUSE=1 TF_VK_CROSS_TURN_REUSE=1" "$PHONE_DIR/${wl}_t2.json" || run_rc=$?
   temp1="$(battery_temp_c)"
   evaluate_and_print "$wl" "$reasoning" off_fresh 2 "$run_rc" "$OUT_DIR/${wl}_off_fresh_t2.err" 1 "$temp0" "$temp1"
 
@@ -398,12 +401,12 @@ run_workload() {
     temp1="$(battery_temp_c)"
     evaluate_and_print "$wl" "$reasoning" on_reopen 2 "$run_rc" "$OUT_DIR/${wl}_on_reopen_t2.err" 1 "$temp0" "$temp1"
 
-    # 3) Fresh full read of Turn 3 (interleaved between reopen and multi-turn reuse)
+    # 3) Fresh full read of Turn 3 in exact-reuse mode (interleaved between reopen and multi-turn reuse)
     cooldown_and_check
     benv="$(base_env_for "$reasoning" "$max_tok" "$max_ctx" "$prefill_chunk" "${wl}_fresh_t3")"
     temp0="$(battery_temp_c)"
     run_rc=0
-    run_phone_cmd "${wl}_off_fresh_t3" "$benv TF_VK_DISABLE_PREFIX_REUSE=1 TF_VK_CROSS_TURN_REUSE=0" "$PHONE_DIR/${wl}_t3.json" || run_rc=$?
+    run_phone_cmd "${wl}_off_fresh_t3" "$benv TF_VK_DISABLE_PREFIX_REUSE=1 TF_VK_CROSS_TURN_REUSE=1" "$PHONE_DIR/${wl}_t3.json" || run_rc=$?
     temp1="$(battery_temp_c)"
     evaluate_and_print "$wl" "$reasoning" off_fresh 3 "$run_rc" "$OUT_DIR/${wl}_off_fresh_t3.err" 1 "$temp0" "$temp1"
 

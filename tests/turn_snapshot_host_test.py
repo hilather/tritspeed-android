@@ -250,13 +250,17 @@ class FakeEngine:
 
     def step_pair(self, tok0, tok1, accept):
         self.flush_gdn_pending()
+        # Model PR 60 fast moe_ptq_*_m2 having distinct 1-ULP FP32 arithmetic from prefill
+        # moe_ptq_*_mb_exact (M2_DECODE_SALT != 0): proves Turn 2 stays bit-exact without
+        # touching decode M2 shaders!
+        m2_salt = 0x2D4E6F81
         if accept:
-            self._apply_pair_gdn(tok0, tok1, chunk_salt=0)
+            self._apply_pair_gdn(tok0, tok1, chunk_salt=m2_salt)
             self.b_h[0:8] = self.kv_cache[self.pos - 2][1] + struct.pack("<I", (self.pos - 2) & 0xFFFFFFFF)
             self.b_h[8:16] = self.kv_cache[self.pos - 1][1] + struct.pack("<I", (self.pos - 1) & 0xFFFFFFFF)
         else:
             # Solo 1-token step: different GDN recurrence path from a 2-token pair!
-            solo_seed = (tok0 * 131 + 0x5A5A5 + self.pos) & 0xFFFFFFFF
+            solo_seed = (tok0 * 131 + 0x5A5A5 + self.pos + m2_salt) & 0xFFFFFFFF
             self._mix(self.gdn_conv, tok0)
             self._mix(self.gdn_state, solo_seed)
             self._mix(self.ple_tail, tok0)
@@ -362,7 +366,9 @@ class FakeEngine:
         n_new = seg_end - seg_start
         unit = 2 if self.has_mtp else 1
         hold_last_mtp = not want_logits
-        body = (n_new // unit) * unit if hold_last_mtp else ((n_new - 1) // unit) * unit
+        body = 0
+        if self.max_chunk > 0 and n_new > 0:
+            body = (n_new // unit) * unit if hold_last_mtp else ((n_new - 1) // unit) * unit
         done = 0
         while done < body:
             c = min(self.max_chunk, body - done)
@@ -374,7 +380,7 @@ class FakeEngine:
         last_stream = 1 if (self.has_mtp and body > 0) else 0
         i = seg_start + body
         while i < seg_end:
-            if hold_last_mtp:
+            if hold_last_mtp and self.max_chunk > 0:
                 self.phase1_step_pairs += 1
             if self.has_mtp and i + 1 < seg_end:
                 self.step_pair(ids[i], ids[i + 1], True)
@@ -473,7 +479,8 @@ class FakeEngine:
 
         if snap_target > 0:
             s1 = self.prefill_segment(ids, prefill_start, snap_target, want_logits=False)
-            assert self.gdn_pending is False, "Phase 1 must leave gdn_pending=False"
+            if self.max_chunk > 0:
+                assert self.gdn_pending is False, "Phase 1 must leave gdn_pending=False when chunked prefill is active"
             snapshot_saved = self.capture_snapshot(s1)
             if self.has_mtp:
                 self.mtp_absorb(s1, ids[snap_target])
@@ -606,11 +613,13 @@ def test_ts_moe_fp32_exactness():
         return tuple(fmaf(t0[j], d0, f32(t1[j] * d1)) for j in range(4))
 
     def ts_p2_accum(acc, w, x, s, dsum):
-        p = f32(w[0] * x[0])
-        p = fmaf(w[1], x[1], p)
-        p = fmaf(w[2], x[2], p)
-        p = fmaf(w[3], x[3], p)
-        return fmaf(-s, dsum, f32(acc + p))
+        # Round 2 direct-FMA exact lane update (5 FMAs into acc, matches ts_exact_dot.glsl)
+        a = fmaf(-s, dsum, acc)
+        a = fmaf(w[0], x[0], a)
+        a = fmaf(w[1], x[1], a)
+        a = fmaf(w[2], x[2], a)
+        a = fmaf(w[3], x[3], a)
+        return a
 
     # Build realistic 64-element (16 vec4) 2-plane ternary block + activations
     rng = 0x12345678
@@ -788,12 +797,18 @@ def test_torn_stderr_regression_and_static_guards():
     assert clean["snapshot_pos"] == "66" and clean["snapshot_saved"] == "132"
     assert clean["snaps_loaded"] == "1" and clean["logits_sha"] == "abcdef0123456789"
 
-    # Static guards against repo files
+    # Static guards against repo files (Round 2: exact math strictly scoped to lazy MB_EXACT prefill)
     sh_dir = os.path.join(REPO_ROOT, "engine", "vulkan_m1", "shaders")
     exact_glsl = open(os.path.join(sh_dir, "ts_exact_dot.glsl"), encoding="utf-8").read()
     assert "precise " in exact_glsl and "ts_p2_weight" in exact_glsl and "ts_p2_accum" in exact_glsl
+
+    # Decode M2 shader header must stay 100% PR 60 (zero ts_exact_dot / precise / NoContraction)
+    m2_common = open(os.path.join(sh_dir, "ts_m2_common.glsl"), encoding="utf-8").read()
+    assert "ts_exact_dot" not in m2_common, "ts_m2_common.glsl must not include ts_exact_dot.glsl (decode cost!)"
+    assert "precise " not in m2_common, "ts_m2_common.glsl must not add precise/NoContraction to decode!"
+
+    # MB prefill shaders + BITCOS helper must guard ts_exact_dot.glsl behind #ifdef TS_EXACT_MB
     for fname in (
-        "ts_m2_common.glsl",
         "ts_bitcos_common.glsl",
         "moe_ptq_gate_up_mb.comp",
         "moe_ptq_down_mb.comp",
@@ -801,7 +816,26 @@ def test_torn_stderr_regression_and_static_guards():
         "moe_ptq_down_mb_sc.comp",
     ):
         src = open(os.path.join(sh_dir, fname), encoding="utf-8").read()
+        assert "#ifdef TS_EXACT_MB" in src, f"{fname} must gate exact math behind #ifdef TS_EXACT_MB"
         assert '#include "ts_exact_dot.glsl"' in src, f"{fname} missing ts_exact_dot.glsl include"
+
+    toolchain_sh = open(os.path.join(REPO_ROOT, "engine", "vulkan_m1", "toolchain.sh"), encoding="utf-8").read()
+    assert "-DTS_EXACT_MB=1" in toolchain_sh and "_exact.spv" in toolchain_sh
+
+    vk_l0_c = open(os.path.join(REPO_ROOT, "engine", "vulkan_m1", "vk_layer0.c"), encoding="utf-8").read()
+    assert "VK_PIPE_TS_DOWN_MB_SC_BC_EXACT" in vk_l0_c
+
+    vk_eng = open(os.path.join(REPO_ROOT, "engine", "vulkan_m1", "vk_engine.zig"), encoding="utf-8").read()
+    for sym in (
+        "VK_PIPE_TS_GATE_UP_MB_EXACT",
+        "VK_PIPE_TS_DOWN_MB_SC_BC_EXACT",
+        "pub fn syncExactMbPrefill(",
+        "fn tsPipeGuMbPrefill(",
+        "fn tsPipeDnMbPrefill(",
+        "fn tsPipeGuMbScPrefill(",
+        "fn tsPipeDnMbScPrefill(",
+    ):
+        assert sym in vk_eng, f"vk_engine.zig missing {sym}"
 
     chat_zig = open(os.path.join(REPO_ROOT, "engine", "vulkan_m1", "vk_android_chat.zig"), encoding="utf-8").read()
     assert "fn writeStderrLine(" in chat_zig
@@ -809,6 +843,7 @@ def test_torn_stderr_regression_and_static_guards():
     assert 'writeStderrLine("VK_CHAT_DONE' in chat_zig
     assert 'writeStderrLine("VK_STATE_LOADED' in chat_zig
     assert "findExactSnapshotPos" in chat_zig
+    assert "syncExactMbPrefill(" in chat_zig
 
     build_sh = open(os.path.join(REPO_ROOT, "engine", "vulkan_m1", "build_android_lib.sh"), encoding="utf-8").read()
     assert "safe_utf8_prefix" in build_sh and "flush_turn_tail" in build_sh and "fflush(stderr)" in build_sh
@@ -983,7 +1018,18 @@ def run_tests():
     strict_eng.deserialize_state(raw_even)
     assert strict_eng.try_rollback(doc_t2) is None, "Unaligned pos=44 snapshot must be rejected when align=16"
 
-    # 6. chat_cli.c multi-token UTF-8 streaming test & torn-stderr / static guards
+    # 6. No-chunk fallback (max_chunk=0, all tokens run through M2 pairs): still bit-exact!
+    t1_nc = [100 + i for i in range(9)] + [IM_START, ASST, NL, THINK, NL]  # len=14, snap at 12
+    t2_nc = t1_nc[:-2] + [600, 601, 602, IM_END, NL, IM_START, USER, NL, 700, 701, IM_END, NL, IM_START, ASST, NL, THINK, NL]
+    ref_nc = FakeEngine(has_mtp=True, max_chunk=0)
+    _, _, _, ref_nc_t2 = ref_nc.run_turn(t2_nc, True, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
+    eng_nc = FakeEngine(has_mtp=True, max_chunk=0)
+    _, _, sv_nc, _ = eng_nc.run_turn(t1_nc, True, True, THINK, END_THINK, IM_START, [500, END_THINK, NL, 600, 601, 602])
+    assert sv_nc == 12
+    r_nc, sp_nc, _, l_nc = eng_nc.run_turn(t2_nc, True, True, THINK, END_THINK, IM_START, [])
+    assert r_nc == 12 and sp_nc == 12 and l_nc == ref_nc_t2
+
+    # 7. chat_cli.c multi-token UTF-8 streaming test & torn-stderr / static guards
     test_chat_cli_utf8_streaming()
     test_torn_stderr_regression_and_static_guards()
 

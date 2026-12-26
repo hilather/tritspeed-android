@@ -597,10 +597,14 @@ test "multi-turn exact cross-turn reuse matches fresh read bit-for-bit across th
         }
 
         // Token-pair step with distinct single-token (predicted0) vs pair-second-token (predicted1)
-        // GDN recurrence semantics, matching gdn_recur_pair.glsl.
+        // GDN recurrence semantics (matching gdn_recur_pair.glsl), AND distinct MoE kernel salt
+        // between prefill (`commit_both == true`, moe_ptq_*_mb_exact) and decode/tail
+        // (`commit_both == false`, PR 60 fast moe_ptq_*_m2). Proves Turn 2 stays bit-exact even
+        // though decode uses unmodified PR 60 M2 kernels.
         fn stepPair(self: *@This(), tok0: u32, tok1: u32, accept: bool, commit_both: bool) void {
             self.flushPending();
-            const tok0_seed: u32 = tok0 *% 131 +% self.pos *% 7 +% 1;
+            const kernel_salt: u32 = if (commit_both) 0 else 0x2D4E_6F81;
+            const tok0_seed: u32 = tok0 *% 131 +% self.pos *% 7 +% 1 +% kernel_salt;
             mix(&self.gdn_conv, tok0);
             mix(&self.gdn_state, tok0_seed);
             mix(&self.ple_tail, tok0);
@@ -617,7 +621,7 @@ test "multi-turn exact cross-turn reuse matches fresh read bit-for-bit across th
                 mix(&self.gdn_conv, tok1);
                 // Paired token 1 uses fused predicted1 (depends on tok0 + tok1), distinct from solo tok0!
                 // Like GPU gdn_recur_m2.comp, gdn_undo is write-only scratch derived from current state + tok1.
-                const pair1_seed: u32 = tok1 *% 37 +% tok0 *% 19 +% self.pos *% 11 +% 0x5A;
+                const pair1_seed: u32 = tok1 *% 37 +% tok0 *% 19 +% self.pos *% 11 +% 0x5A +% kernel_salt;
                 @memcpy(&self.gdn_undo, self.gdn_state[0..16]);
                 mix(&self.gdn_undo, pair1_seed);
                 self.gdn_pending = true;
