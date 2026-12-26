@@ -1,35 +1,31 @@
 #!/usr/bin/env bash
-# Round 4 (PR 75): Interleaved, cooled phone A/B benchmark & bit-exactness gate for:
-#   1) Base (`off_base`): explicit opt-out TF_VK_ONE_SUBMIT=0 (legacy chain_max=4 baseline).
-#   2) Default ON (`on_default` / `on_default_overlap`): TF_VK_ONE_SUBMIT unset -> default 4-way
-#      pipelined split-submit (10+10+10+10 = 40 layers, <=300 dispatches/CB, ~11.8 ms/chunk,
-#      per-step cold-probe + DRY 39-layer partial chain + deferred TS harvest + GpuSlowdownGuard).
-#   3) Monolithic 1-submit (`on_one_submit` / `on_one_submit_overlap`): TF_VK_ONE_SUBMIT=1
-#      (40 layers in 1 submit when warm + cold-probe on miss steps + GpuSlowdownGuard).
-#   4) Optional thinking=high exactness pair (`THINK_HIGH_CHECK=1`, default ON): verifies
-#      off_base vs on_default bit-exactness on both Sinkguard and Twinplane with thinking=high.
+# Round 5 (PR 75): Focused Twinplane Turn 2 A/B & bit-exactness gate (default MODE=focused),
+# plus full Round 4 Sinkguard+Twinplane suite via MODE=full.
 #
-# Covers Sinkguard AND Twinplane, Turns 1 AND 2 (cold Turn 1 + warm Turn 2), interleaved cooled pairs.
+# Default focused rerun (MODE=focused):
+#   - Twinplane, 2 turns (Turn 1 warms cache, Turn 2 is the exact warm Twinplane Turn 2 target).
+#   - Interleaved cooled reps (REPS=6, >=6) of:
+#       1) off_base                  (TF_VK_ONE_SUBMIT=0)
+#       2) on_one_submit_overlap     (TF_VK_ONE_SUBMIT=1 TF_VK_READ_OVERLAP=1)
+#       3) on_one_submit_forced_slow (TF_VK_ONE_SUBMIT=1 TF_VK_READ_OVERLAP=1 TF_VK_FORCE_OS_SLOW=10)
+#          for FORCED_SLOW_REPS=2 (configurable) to exercise GpuSlowdownGuard mid-turn escalation
+#          (splits=1->4 pipelined + deferred TS harvest) on purpose!
+#   - Merges stderr into stdout INSIDE adb shell (`2>&1` on device) so adbd shell_v2 never
+#     interleaves stdout/stderr across separate USB streams.
+#   - Verifies engine-computed `top1_sha`, normalized `VK_CHAT_IDS` parity, `TOP1_SRC`
+#     (CPU BF16 argmax of the hashed `b_logits` vs GPU `b_am_out` on every step), `LOGITS_SHA`,
+#     and forced `os_slow >= 1` trigger; prints per-arm hashes and a final `GATE: PASS|FAIL` line.
 #
-# Prints on EVERY turn of EVERY run:
-#   eligible (os_elig), engaged (os_eng), full (os_full), steps, one_submit, os_probes, os_slow,
-#   diag (late_pipes, slot_race_guards, ts_anomalies), submits_per_tok, main_gpu, wait_ms, ms_per_tok,
-#   mtp_ms, post_sha_ms, gpu_busy_tok, gpu_idle_tok, flash_read_tok, os_splits/os_chunks/os_rec/os_exec/os_fb,
-#   LOGITS_SHA, top1_sha, temp_c, and bit_exact (hard non-zero exit gate on any SHA mismatch).
-#
-# Runtime budget: ~14 min (< 25 min) on Galaxy S26 (12 core 2-turn runs + 4 thinking=high runs, COOLDOWN_S=30).
-#
-# Usage:
-#   MODEL_DIR=/sdcard/tritspeed/qwen4-35b-a3b \
-#     SINKGUARD_PACK=/sdcard/tritspeed/sinkguard/experts_ts.bin \
-#     ROUTER_OVERRIDE=/sdcard/tritspeed/sinkguard/router_override.safetensors \
-#     TWINPLANE_PACK=/sdcard/tritspeed/twinplane/experts_ts.bin \
-#     [TWINPLANE_HERETIC=/sdcard/tritspeed/twinplane/heretic_experts.tshe] \
-#     [TWINPLANE_FOLDED_PACK=/sdcard/tritspeed/twinplane/experts_ts_folded.bin] \
-#     [LORA_PATH=/sdcard/tritspeed/adapter.safetensors] \
-#     [EXTRA_SPLIT_MODE=] [INCLUDE_READ_OVERLAP=0] [THINK_HIGH_CHECK=1] \
-#     [SINKGUARD_TURNS=2] [TWINPLANE_TURNS=2] [PF_AUTO=1] [RUN_KPROF=0] [COOLDOWN_S=30] [SKIP_BUILD=0] \
+# Usage (focused rerun, default):
+#   MODEL_DIR=/sdcard/Android/data/io.hilather.tritspeed/files/Qwen4-35B-A3B-Heretic-NVFP4 \
+#     TWINPLANE_PACK=/sdcard/Android/data/io.hilather.tritspeed/files/Qwen4-35B-A3B-Heretic-NVFP4/experts_ts.bin \
+#     TWINPLANE_HERETIC=/sdcard/Android/data/io.hilather.tritspeed/files/Qwen4-35B-A3B-Heretic-NVFP4/heretic_experts.tshe \
+#     LORA_PATH=/sdcard/Android/data/io.hilather.tritspeed/files/Qwen4-35B-A3B-Heretic-NVFP4/adapter.safetensors \
+#     REPS=6 FORCED_SLOW_REPS=2 FORCE_OS_SLOW_STEP=10 COOLDOWN_S=20 \
 #     bash scripts/phone-one-submit-ab.sh
+#
+# Usage (full Sinkguard + Twinplane suite):
+#   MODE=full SINKGUARD_PACK=... TWINPLANE_PACK=... bash scripts/phone-one-submit-ab.sh
 set -euo pipefail
 
 ROOT="$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)"
@@ -39,7 +35,12 @@ if [ ! -f "$TSA_DIR/scripts/build-native.sh" ] && [ -f "$ROOT/tsa/scripts/build-
 fi
 ADB="${ADB:-adb}"
 PHONE_DIR="${PHONE_DIR:-/data/local/tmp/tritspeed-one-submit}"
-COOLDOWN_S="${COOLDOWN_S:-30}"
+MODE="${MODE:-focused}"
+REPS="${REPS:-6}"
+FORCED_SLOW_REPS="${FORCED_SLOW_REPS:-2}"
+FORCE_OS_SLOW_STEP="${FORCE_OS_SLOW_STEP:-10}"
+INCLUDE_DEFAULT="${INCLUDE_DEFAULT:-0}"
+COOLDOWN_S="${COOLDOWN_S:-20}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 RUN_KPROF="${RUN_KPROF:-0}"
 SPLIT_MODE="${SPLIT_MODE:-}"
@@ -125,13 +126,21 @@ if [ -n "$SINKGUARD_PACK" ] && [ -z "$SINKGUARD_ROUTER_OVERRIDE" ]; then
   done
 fi
 
-# Always run sinkguard FIRST, then twinplane.
 MODELS_LIST=""
-if [ -n "$SINKGUARD_PACK" ]; then MODELS_LIST="$MODELS_LIST sinkguard"; fi
-if [ -n "$TWINPLANE_PACK" ]; then MODELS_LIST="$MODELS_LIST twinplane"; fi
-if [ -z "$MODELS_LIST" ]; then
-  echo "ERROR: Set SINKGUARD_PACK and/or TWINPLANE_PACK to experts_ts.bin paths on the phone." >&2
-  exit 1
+if [ "$MODE" = "focused" ]; then
+  if [ -z "$TWINPLANE_PACK" ]; then
+    echo "ERROR: MODE=focused requires TWINPLANE_PACK (or \$MODEL_DIR/experts_ts.bin on phone)." >&2
+    exit 1
+  fi
+  MODELS_LIST="twinplane"
+else
+  # Always run sinkguard FIRST, then twinplane.
+  if [ -n "$SINKGUARD_PACK" ]; then MODELS_LIST="$MODELS_LIST sinkguard"; fi
+  if [ -n "$TWINPLANE_PACK" ]; then MODELS_LIST="$MODELS_LIST twinplane"; fi
+  if [ -z "$MODELS_LIST" ]; then
+    echo "ERROR: Set SINKGUARD_PACK and/or TWINPLANE_PACK to experts_ts.bin paths on the phone." >&2
+    exit 1
+  fi
 fi
 
 PROMPT_JSON='[{"role":"user","content":"Explain in four concise sentences how deep-ocean hydrothermal vents support ecosystems without sunlight."}]'
@@ -182,7 +191,21 @@ def grab(block, pat, default="na"):
 
 for turn_id, block in turns:
     ids_m = re.search(r"VK_CHAT_IDS\s+\{\s*([^}]*)\}", block)
-    top1_sha = hashlib.sha256(ids_m.group(1).encode("utf-8")).hexdigest()[:16] if ids_m else "na"
+    if ids_m:
+        # Canonicalize token IDs (decimal integers separated by ',') so whitespace or
+        # legacy stdout/stderr newlines inside VK_CHAT_IDS can never perturb the hash.
+        ids_norm = ",".join(re.findall(r"\d+", ids_m.group(1)))
+        ids_sha = hashlib.sha256(ids_norm.encode("utf-8")).hexdigest()[:16]
+    else:
+        ids_sha = "na"
+    done_tsha = grab(block, r"VK_CHAT_DONE[^\n]*\btop1_sha=([0-9a-f]+)")
+    top1_src = grab(block, r"VK_CHAT_DONE[^\n]*\btop1_src=([^\s]+)")
+    if done_tsha != "na":
+        top1_sha = done_tsha
+        ids_match = "1" if (ids_sha == "na" or ids_sha == done_tsha) else "0"
+    else:
+        top1_sha = ids_sha
+        ids_match = "1"
     slow_logs = str(len(re.findall(r"VK_GPU_SLOWDOWN\b", block)))
     print("|".join([
         turn_id,
@@ -228,6 +251,8 @@ for turn_id, block in turns:
         grab(block, r"VK_CHAT_DONE[^\n]*\blogits_sha=([0-9a-f]+)"),
         top1_sha,
         slow_logs,
+        top1_src,
+        ids_match,
     ]))
 PYEOF
 }
@@ -235,11 +260,13 @@ PYEOF
 declare -A BASE_LOGITS_SHA
 declare -A BASE_TOP1_SHA
 MISMATCHES=0
+TOTAL_ARMS=0
+FORCED_SLOW_VERIFIED=0
 FIRST_RUN=1
 
 run_arm() {
   local model="$1" arm="$2" rep="$3" reasoning_ovr="${4:-$REASONING}" turns_ovr="${5:-}" max_tok_ovr="${6:-$MAX_TOKENS}"
-  local pack_path="" heretic_env="" router_env="" arm_env="" is_non_exact=0 n_turns=1
+  local pack_path="" heretic_env="" router_env="" arm_env="" is_non_exact=0 expect_slow=0 n_turns=1
   case "$model" in
     sinkguard)
       pack_path="$SINKGUARD_PACK"
@@ -290,6 +317,10 @@ run_arm() {
     on_one_submit_overlap)
       arm_env="TF_VK_HOST_GAP_ALL=1 TF_VK_ONE_SUBMIT=1 TF_VK_LORA_CHAIN=1 TF_VK_READ_OVERLAP=1 TF_VK_FAST_DECODE=1 TF_VK_CACHED_LOGITS=1 TF_VK_HERETIC_FOLDED_MOE_COL=0"
       ;;
+    on_one_submit_forced_slow)
+      arm_env="TF_VK_HOST_GAP_ALL=1 TF_VK_ONE_SUBMIT=1 TF_VK_FORCE_OS_SLOW='$FORCE_OS_SLOW_STEP' TF_VK_LORA_CHAIN=1 TF_VK_READ_OVERLAP=1 TF_VK_FAST_DECODE=1 TF_VK_CACHED_LOGITS=1 TF_VK_HERETIC_FOLDED_MOE_COL=0"
+      expect_slow=1
+      ;;
     on_split_submit_overlap_extra)
       arm_env="TF_VK_HOST_GAP_ALL=1 TF_VK_ONE_SUBMIT='$EXTRA_SPLIT_MODE' TF_VK_LORA_CHAIN=1 TF_VK_READ_OVERLAP=1 TF_VK_FAST_DECODE=1 TF_VK_CACHED_LOGITS=1 TF_VK_HERETIC_FOLDED_MOE_COL=0"
       ;;
@@ -327,7 +358,7 @@ run_arm() {
 
   # On 2-turn runs (both sinkguard and twinplane), pass the same prompt twice in one process:
   #   Turn 1 = cold cache
-  #   Turn 2 = warm resident cache after eng.reset() (identical LOGITS_SHA to Turn 1!)
+  #   Turn 2 = warm resident cache after eng.reset() (identical LOGITS_SHA & top1_sha to Turn 1!)
   local prompt_args="'$PROMPT_JSON'"
   if [ "$n_turns" -ge 2 ]; then
     prompt_args="'$PROMPT_JSON' '$PROMPT_JSON'"
@@ -335,17 +366,37 @@ run_arm() {
 
   local temp0 temp1 run_rc=0
   temp0="$(battery_temp_c)"
-  "$ADB" shell "$env_str '$PHONE_DIR/fold8-vk-chat' '$MODEL_DIR' $prompt_args" >"$log_file" 2>&1 || run_rc=$?
+  # Merge stderr into stdout INSIDE the device shell (`2>&1` on phone) so adbd shell_v2 carries
+  # one ordered stream and stdout newlines never interleave into stderr VK_CHAT_IDS / VK_CHAT_PROFILE lines
+  # (host `2>&1` only captures any adb client-side transport errors).
+  "$ADB" shell "$env_str '$PHONE_DIR/fold8-vk-chat' '$MODEL_DIR' $prompt_args 2>&1" >"$log_file" 2>&1 || run_rc=$?
   temp1="$(battery_temp_c)"
 
   local parsed_lines
   parsed_lines="$(parse_log "$log_file")"
-  while IFS='|' read -r turn_id steps_n ms_tok gbusy_tok gidle_tok post_tok psha_tok pdec_tok pcb_tok flash_tok sub_tok sub_step aux_step aux2_step wait_step gbusy_step gidle_step gwoh_step one_sub os_elig os_eng os_full os_probes os_slow os_rec os_exec os_splits os_chunks os_fb diag_str aux_gpu aux2_gpu main_gpu mtp_step sha_step chain_ex wsplits dec_tps gen_n misses lsha tsha slow_logs; do
+  while IFS='|' read -r turn_id steps_n ms_tok gbusy_tok gidle_tok post_tok psha_tok pdec_tok pcb_tok flash_tok sub_tok sub_step aux_step aux2_step wait_step gbusy_step gidle_step gwoh_step one_sub os_elig os_eng os_full os_probes os_slow os_rec os_exec os_splits os_chunks os_fb diag_str aux_gpu aux2_gpu main_gpu mtp_step sha_step chain_ex wsplits dec_tps gen_n misses lsha tsha slow_logs top1_src ids_match; do
     [ -z "$turn_id" ] && continue
+    TOTAL_ARMS=$((TOTAL_ARMS + 1))
     local bkey="${model}_${reasoning_ovr}_t${turn_id}"
     local status="BASE"
-    if [ "$run_rc" -ne 0 ] || [ "$lsha" = "na" ]; then
+    local src_bad=0
+    if [ "$top1_src" != "na" ] && [ "$top1_src" != "off" ]; then
+      case "$top1_src" in
+        ok\([1-9]*\)) src_bad=0 ;;
+        *) src_bad=1 ;;
+      esac
+    fi
+    if [ "$run_rc" -ne 0 ] || [ "$lsha" = "na" ] || [ "$tsha" = "na" ]; then
       status="RUN_FAIL(rc=$run_rc)"
+      MISMATCHES=$((MISMATCHES + 1))
+    elif [ "$src_bad" = "1" ]; then
+      status="TOP1_SRC_FAIL($top1_src)"
+      MISMATCHES=$((MISMATCHES + 1))
+    elif [ "$ids_match" != "1" ]; then
+      status="IDS_LOG_MISMATCH"
+      MISMATCHES=$((MISMATCHES + 1))
+    elif [ "$expect_slow" = "1" ] && { [ "$os_slow" = "na" ] || [ "$os_slow" -lt 1 ] || [ "$slow_logs" -lt 1 ]; }; then
+      status="FORCED_SLOW_NOT_TRIGGERED(os_slow=$os_slow,logs=$slow_logs)"
       MISMATCHES=$((MISMATCHES + 1))
     elif [ "$is_non_exact" = "1" ]; then
       status="NON_EXACT_FOLD"
@@ -363,61 +414,89 @@ run_arm() {
     else
       if [ "$lsha" = "${BASE_LOGITS_SHA[$bkey]:-}" ] && [ "$tsha" = "${BASE_TOP1_SHA[$bkey]:-}" ]; then
         status="OK"
+        if [ "$expect_slow" = "1" ]; then
+          FORCED_SLOW_VERIFIED=$((FORCED_SLOW_VERIFIED + 1))
+        fi
       else
         status="MISMATCH"
         MISMATCHES=$((MISMATCHES + 1))
       fi
     fi
 
-    echo "AB_SUMMARY model=$model think=$reasoning_ovr turn=$turn_id arm=$arm rep=$rep steps=$steps_n eligible=$os_elig engaged=$os_eng full=$os_full one_submit=$one_sub os_probes=$os_probes os_slow=$os_slow slow_logs=$slow_logs submits_per_tok=$sub_tok main_gpu=$main_gpu wait_ms=$wait_step ms_per_tok=$ms_tok LOGITS_SHA=$lsha top1_sha=$tsha bit_exact=$status submits_step=$sub_step aux=$aux_step aux2=$aux2_step aux_gpu=$aux_gpu aux2_gpu=$aux2_gpu gbusy_step=$gbusy_step gidle_step=$gidle_step gwoh_step=$gwoh_step mtp_ms=$mtp_step post_sha_ms=$sha_step gpu_busy_tok=$gbusy_tok gpu_idle_tok=$gidle_tok post_step_tok=$post_tok(sha=$psha_tok,dec=$pdec_tok,cb=$pcb_tok) flash_read_tok=$flash_tok os_splits=$os_splits os_chunks=$os_chunks os_rec=$os_rec os_exec=$os_exec os_fb=$os_fb diag=$diag_str chain_exec=$chain_ex wave_splits=$wsplits decode_tps=$dec_tps generated=$gen_n misses=$misses temp_c=${temp0}->${temp1}"
+    echo "AB_SUMMARY model=$model think=$reasoning_ovr turn=$turn_id arm=$arm rep=$rep steps=$steps_n eligible=$os_elig engaged=$os_eng full=$os_full one_submit=$one_sub os_probes=$os_probes os_slow=$os_slow slow_logs=$slow_logs submits_per_tok=$sub_tok main_gpu=$main_gpu wait_ms=$wait_step ms_per_tok=$ms_tok LOGITS_SHA=$lsha top1_sha=$tsha top1_src=$top1_src bit_exact=$status submits_step=$sub_step aux=$aux_step aux2=$aux2_step aux_gpu=$aux_gpu aux2_gpu=$aux2_gpu gbusy_step=$gbusy_step gidle_step=$gidle_step gwoh_step=$gwoh_step mtp_ms=$mtp_step post_sha_ms=$sha_step gpu_busy_tok=$gbusy_tok gpu_idle_tok=$gidle_tok post_step_tok=$post_tok(sha=$psha_tok,dec=$pdec_tok,cb=$pcb_tok) flash_read_tok=$flash_tok os_splits=$os_splits os_chunks=$os_chunks os_rec=$os_rec os_exec=$os_exec os_fb=$os_fb diag=$diag_str chain_exec=$chain_ex wave_splits=$wsplits decode_tps=$dec_tps generated=$gen_n misses=$misses temp_c=${temp0}->${temp1}"
   done <<<"$parsed_lines"
 }
 
-echo "# PR 75 round-4 A/B (base / default-ON split4 / one_submit R4; MODEL_DIR=$MODEL_DIR MODELS='$MODELS_LIST' SPLIT_MODE=${SPLIT_MODE:-default} COOLDOWN_S=$COOLDOWN_S ROUTER_OVERRIDE=${SINKGUARD_ROUTER_OVERRIDE:-none} PF_AUTO=$PF_AUTO SG_TURNS=$SINKGUARD_TURNS TP_TURNS=$TWINPLANE_TURNS THINK_HIGH_CHECK=$THINK_HIGH_CHECK LORA=${LORA_PATH:-none} OUT_DIR=$OUT_DIR)"
-for model in $MODELS_LIST; do
-  if [ "$model" = "sinkguard" ]; then
-    # Sinkguard: interleaved base / default-ON split4 / monolithic 1-submit x 2 reps (cold Turn 1 + warm Turn 2)
-    for rep in 1 2; do
-      run_arm sinkguard off_base "$rep"
-      run_arm sinkguard on_default "$rep"
-      run_arm sinkguard on_one_submit "$rep"
-      if [ -n "$EXTRA_SPLIT_MODE" ]; then
-        run_arm sinkguard on_split_submit_extra "$rep"
-      fi
-    done
-    if [ "$THINK_HIGH_CHECK" = "1" ] && [ "$REASONING" = "off" ]; then
-      run_arm sinkguard off_base 1 high 1 "$MAX_TOKENS_THINK"
-      run_arm sinkguard on_default 1 high 1 "$MAX_TOKENS_THINK"
-    fi
-  else
-    # Twinplane: interleaved base / default-ON split4+overlap / monolithic 1-submit+overlap x 2 reps (Turns 1 + 2)
-    for rep in 1 2; do
-      run_arm twinplane off_base "$rep"
-      if [ "$INCLUDE_READ_OVERLAP" = "1" ]; then
-        run_arm twinplane on_read_overlap "$rep"
-      fi
-      run_arm twinplane on_default_overlap "$rep"
-      run_arm twinplane on_one_submit_overlap "$rep"
-      if [ -n "$EXTRA_SPLIT_MODE" ]; then
-        run_arm twinplane on_split_submit_overlap_extra "$rep"
-      fi
-    done
-    if [ "$THINK_HIGH_CHECK" = "1" ] && [ "$REASONING" = "off" ]; then
-      run_arm twinplane off_base 1 high 1 "$MAX_TOKENS_THINK"
-      run_arm twinplane on_default_overlap 1 high 1 "$MAX_TOKENS_THINK"
-    fi
-    # Optional non-byte-identical Heretic folded arm on twinplane (explicitly labelled, outside byte-exact gate)
-    if [ -n "$TWINPLANE_FOLDED_PACK" ]; then
-      run_arm twinplane on_heretic_folded_nonexact 1
-    fi
-  fi
-  if [ "$RUN_KPROF" = "1" ]; then
-    run_arm "$model" diag_kprof_base 1
-  fi
-done
+echo "# PR 75 round-5 A/B (MODE=$MODE REPS=$REPS FORCED_SLOW_REPS=$FORCED_SLOW_REPS FORCE_OS_SLOW_STEP=$FORCE_OS_SLOW_STEP MODEL_DIR=$MODEL_DIR MODELS='$MODELS_LIST' SPLIT_MODE=${SPLIT_MODE:-default} COOLDOWN_S=$COOLDOWN_S ROUTER_OVERRIDE=${SINKGUARD_ROUTER_OVERRIDE:-none} PF_AUTO=$PF_AUTO SG_TURNS=$SINKGUARD_TURNS TP_TURNS=$TWINPLANE_TURNS THINK_HIGH_CHECK=$THINK_HIGH_CHECK LORA=${LORA_PATH:-none} OUT_DIR=$OUT_DIR)"
 
-echo "# Logs saved in $OUT_DIR (mismatches=$MISMATCHES)"
-if [ "$MISMATCHES" -gt 0 ]; then
-  echo "ERROR: $MISMATCHES byte-exact arm(s) failed LOGITS_SHA / top1_sha check!" >&2
+if [ "$MODE" = "focused" ]; then
+  # Focused Round 5 rerun: Twinplane Turn 2 (2-turn runs), base vs one_submit x REPS (>=6)
+  # plus forced-os_slow arm (TF_VK_FORCE_OS_SLOW) exercising GpuSlowdownGuard mid-turn on purpose.
+  rep=1
+  while [ "$rep" -le "$REPS" ]; do
+    run_arm twinplane off_base "$rep"
+    if [ "$INCLUDE_DEFAULT" = "1" ]; then
+      run_arm twinplane on_default_overlap "$rep"
+    fi
+    run_arm twinplane on_one_submit_overlap "$rep"
+    if [ "$rep" -le "$FORCED_SLOW_REPS" ]; then
+      run_arm twinplane on_one_submit_forced_slow "$rep"
+    fi
+    rep=$((rep + 1))
+  done
+  if [ "$RUN_KPROF" = "1" ]; then
+    run_arm twinplane diag_kprof_base 1
+  fi
+else
+  for model in $MODELS_LIST; do
+    if [ "$model" = "sinkguard" ]; then
+      # Sinkguard: interleaved base / default-ON split4 / monolithic 1-submit x 2 reps (cold Turn 1 + warm Turn 2)
+      for rep in 1 2; do
+        run_arm sinkguard off_base "$rep"
+        run_arm sinkguard on_default "$rep"
+        run_arm sinkguard on_one_submit "$rep"
+        if [ -n "$EXTRA_SPLIT_MODE" ]; then
+          run_arm sinkguard on_split_submit_extra "$rep"
+        fi
+      done
+      if [ "$THINK_HIGH_CHECK" = "1" ] && [ "$REASONING" = "off" ]; then
+        run_arm sinkguard off_base 1 high 1 "$MAX_TOKENS_THINK"
+        run_arm sinkguard on_default 1 high 1 "$MAX_TOKENS_THINK"
+      fi
+    else
+      # Twinplane: interleaved base / default-ON split4+overlap / monolithic 1-submit+overlap x 2 reps (Turns 1 + 2)
+      for rep in 1 2; do
+        run_arm twinplane off_base "$rep"
+        if [ "$INCLUDE_READ_OVERLAP" = "1" ]; then
+          run_arm twinplane on_read_overlap "$rep"
+        fi
+        run_arm twinplane on_default_overlap "$rep"
+        run_arm twinplane on_one_submit_overlap "$rep"
+        if [ "$rep" -le "$FORCED_SLOW_REPS" ]; then
+          run_arm twinplane on_one_submit_forced_slow "$rep"
+        fi
+        if [ -n "$EXTRA_SPLIT_MODE" ]; then
+          run_arm twinplane on_split_submit_overlap_extra "$rep"
+        fi
+      done
+      if [ "$THINK_HIGH_CHECK" = "1" ] && [ "$REASONING" = "off" ]; then
+        run_arm twinplane off_base 1 high 1 "$MAX_TOKENS_THINK"
+        run_arm twinplane on_default_overlap 1 high 1 "$MAX_TOKENS_THINK"
+      fi
+      # Optional non-byte-identical Heretic folded arm on twinplane (explicitly labelled, outside byte-exact gate)
+      if [ -n "$TWINPLANE_FOLDED_PACK" ]; then
+        run_arm twinplane on_heretic_folded_nonexact 1
+      fi
+    fi
+    if [ "$RUN_KPROF" = "1" ]; then
+      run_arm "$model" diag_kprof_base 1
+    fi
+  done
+fi
+
+echo "# Logs saved in $OUT_DIR (arms=$TOTAL_ARMS mismatches=$MISMATCHES forced_slow_verified=$FORCED_SLOW_VERIFIED)"
+if [ "$MISMATCHES" -gt 0 ] || [ "$TOTAL_ARMS" -eq 0 ]; then
+  echo "GATE: FAIL mode=$MODE arms=$TOTAL_ARMS mismatches=$MISMATCHES forced_slow_verified=$FORCED_SLOW_VERIFIED"
   exit 1
 fi
+echo "GATE: PASS mode=$MODE arms=$TOTAL_ARMS mismatches=0 forced_slow_verified=$FORCED_SLOW_VERIFIED"

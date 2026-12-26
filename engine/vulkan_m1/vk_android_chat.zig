@@ -146,6 +146,7 @@ fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
     const f_osp = getenvSlice("TF_VK_ONE_SUBMIT_PIPE");
     const f_oscp = getenvSlice("TF_VK_ONE_SUBMIT_COLD_PROBE");
     const f_gsg = getenvSlice("TF_VK_GPU_SLOWDOWN_GUARD");
+    const f_fos = getenvSlice("TF_VK_FORCE_OS_SLOW");
     const f_lc = getenvSlice("TF_VK_LORA_CHAIN");
     const f_hf = getenvSlice("TF_VK_HERETIC_FOLDED_MOE_COL");
     const f_hg = getenvSlice("TF_VK_HOST_GAP_ALL");
@@ -156,12 +157,12 @@ fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
     const f_wo = getenvSlice("TF_VK_WAVE_OVERLAP");
     const f_gt = getenvSlice("TF_VK_GPU_TIMING");
     const f_kp = getenvSlice("TF_VK_KERNEL_PROF");
-    if (f_os == null and f_oss == null and f_osp == null and f_oscp == null and f_gsg == null and
+    if (f_os == null and f_oss == null and f_osp == null and f_oscp == null and f_gsg == null and f_fos == null and
         f_lc == null and f_hf == null and f_hg == null and
         f_cl == null and f_ro == null and f_ho == null and f_so == null and
         f_wo == null and f_gt == null and f_kp == null) return base;
     var h = std.hash.Wyhash.init(base);
-    inline for (.{ f_os, f_oss, f_osp, f_oscp, f_gsg, f_lc, f_hf, f_hg, f_cl, f_ro, f_ho, f_so, f_wo, f_gt, f_kp }) |opt| {
+    inline for (.{ f_os, f_oss, f_osp, f_oscp, f_gsg, f_fos, f_lc, f_hf, f_hg, f_cl, f_ro, f_ho, f_so, f_wo, f_gt, f_kp }) |opt| {
         if (opt) |s| h.update(s);
         h.update(&[_]u8{0xff});
     }
@@ -648,6 +649,30 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         if (std.c.getenv("TF_VK_LOGITS_SHA")) |ep| break :blk std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1';
         break :blk false;
     };
+    var top1_src_checked: u64 = 0;
+    var top1_src_mismatches: u64 = 0;
+    const checkTop1Src = struct {
+        fn call(
+            logits_slice: []const u16,
+            gpu_id: u32,
+            step_i: u64,
+            slot_i: u32,
+            checked: *u64,
+            mismatches: *u64,
+        ) void {
+            checked.* += 1;
+            const cpu = perf.argmaxBf16(logits_slice);
+            if (cpu.id != gpu_id or cpu.nonfinite) {
+                if (mismatches.* == 0) {
+                    std.debug.print(
+                        "VK_TOP1_SRC_MISMATCH step={d} slot={d} gpu_id={d} logits_id={d} nonfinite={d}\n",
+                        .{ step_i, slot_i, gpu_id, cpu.id, @intFromBool(cpu.nonfinite) },
+                    );
+                }
+                mismatches.* += 1;
+            }
+        }
+    }.call;
 
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
@@ -691,7 +716,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     last_stream_idx = 1;
                     if (do_sha) {
                         eng.invalidateLogits();
-                        sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[eng.VOCAB .. 2 * eng.VOCAB]));
+                        const ls1 = eng.b_logits.asU16()[eng.VOCAB .. 2 * eng.VOCAB];
+                        sha.update(std.mem.sliceAsBytes(ls1));
+                        checkTop1Src(ls1, next_tok, 0, 1, &top1_src_checked, &top1_src_mismatches);
                     }
                 } else {
                     try eng.mtpAbsorb(1, ids[i + 2]);
@@ -704,7 +731,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 last_stream_idx = 0;
                 if (do_sha) {
                     eng.invalidateLogits();
-                    sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+                    const ls0 = eng.b_logits.asU16()[0..eng.VOCAB];
+                    sha.update(std.mem.sliceAsBytes(ls0));
+                    checkTop1Src(ls0, next_tok, 0, 0, &top1_src_checked, &top1_src_mismatches);
                 }
                 i += 1;
             }
@@ -723,7 +752,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         }
         if (do_sha) {
             eng.invalidateLogits();
-            sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+            const ls0 = eng.b_logits.asU16()[0..eng.VOCAB];
+            sha.update(std.mem.sliceAsBytes(ls0));
+            checkTop1Src(ls0, next_tok, 0, 0, &top1_src_checked, &top1_src_mismatches);
         }
     }
     const t_prefilled = nowNs();
@@ -935,7 +966,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     const pr = try eng.stepPair(next_tok, next_tok, false, true);
                     if (do_sha) {
                         eng.invalidateLogits();
-                        sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+                        const ls0 = eng.b_logits.asU16()[0..eng.VOCAB];
+                        sha.update(std.mem.sliceAsBytes(ls0));
+                        checkTop1Src(ls0, pr.id0, spec_steps + 1, 0, &top1_src_checked, &top1_src_mismatches);
                     }
                     next_tok = pr.id0;
                     n_drafts = 0;
@@ -959,7 +992,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 if (do_sha) {
                     eng.invalidateLogits();
                     for (0..k) |ti| {
-                        sha.update(std.mem.sliceAsBytes(logits_all[ti * eng.VOCAB .. (ti + 1) * eng.VOCAB]));
+                        const lsi = logits_all[ti * eng.VOCAB .. (ti + 1) * eng.VOCAB];
+                        sha.update(std.mem.sliceAsBytes(lsi));
+                        checkTop1Src(lsi, sr.ids[ti], spec_steps, @intCast(ti), &top1_src_checked, &top1_src_mismatches);
                     }
                 }
 
@@ -1117,7 +1152,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             if (do_sha) {
                 const hg_s0: u64 = if (eng.host_timing_on) nowNs() else 0;
                 eng.invalidateLogits();
-                sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
+                const ls0 = logits_all[0..eng.VOCAB];
+                sha.update(std.mem.sliceAsBytes(ls0));
+                checkTop1Src(ls0, pr.id0, decode_steps, 0, &top1_src_checked, &top1_src_mismatches);
                 if (eng.host_timing_on) hg_sha_ns += nowNs() -| hg_s0;
             }
 
@@ -1139,7 +1176,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 }
                 if (do_sha) {
                     const hg_s1: u64 = if (eng.host_timing_on) nowNs() else 0;
-                    sha.update(std.mem.sliceAsBytes(logits_all[eng.VOCAB .. 2 * eng.VOCAB]));
+                    const ls1 = logits_all[eng.VOCAB .. 2 * eng.VOCAB];
+                    sha.update(std.mem.sliceAsBytes(ls1));
+                    checkTop1Src(ls1, pr.id1, decode_steps, 1, &top1_src_checked, &top1_src_mismatches);
                     if (eng.host_timing_on) hg_sha_ns += nowNs() -| hg_s1;
                 }
                 if (chain_probe and has_d2) {
@@ -1238,7 +1277,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             next_tok = try eng.step(next_tok, true);
             if (do_sha) {
                 eng.invalidateLogits();
-                sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+                const ls0 = eng.b_logits.asU16()[0..eng.VOCAB];
+                sha.update(std.mem.sliceAsBytes(ls0));
+                checkTop1Src(ls0, next_tok, @intCast(step_idx + 1), 0, &top1_src_checked, &top1_src_mismatches);
             }
         }
     }
@@ -1278,9 +1319,22 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             i, think_ms, first_answer_ms, prefill_ms, acc_think, acc_think + rej_think, t_acc - acc_think, (t_acc + t_rej) - (acc_think + rej_think),
         });
     } else std.debug.print("VK_THINK_SPLIT think_tokens=none generated={d}\n", .{gen_n});
-    std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
-        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
-    });
+    const top1_digest = perf.canonicalIdsSha256(generated.items);
+    if (do_sha) {
+        if (top1_src_mismatches == 0) {
+            std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x} top1_sha={x} top1_src=ok({d})\n", .{
+                gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8], top1_digest[0..8], top1_src_checked,
+            });
+        } else {
+            std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x} top1_sha={x} top1_src=MISMATCH({d}/{d})\n", .{
+                gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8], top1_digest[0..8], top1_src_mismatches, top1_src_checked,
+            });
+        }
+    } else {
+        std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x} top1_sha={x} top1_src=off\n", .{
+            gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8], top1_digest[0..8],
+        });
+    }
     eng.printCacheAuditSummary();
     eng.hostGapDump(@max(@as(u64, 1), decode_steps), gen_n, dec_ms);
     eng.kprofDump("decode", @max(@as(u64, 1), decode_steps));

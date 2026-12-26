@@ -235,17 +235,19 @@ def run_tests():
     test_one_submit_engages_after_cold_miss_storm()
     test_one_submit_fallback_reasons()
 
-    # 9. Round 3/4 split-submit planner, default-ON config parser, deferred-harvest double-CB slot safety,
-    #    cold-step adaptive probe, DRY 39-layer partial chain, GpuSlowdownGuard, and coprime eviction stride
+    # 9. Round 3/4/5 split-submit planner, default-ON config parser, deferred-harvest double-CB slot safety,
+    #    cold-step adaptive probe, DRY 39-layer partial chain, GpuSlowdownGuard, coprime eviction stride,
+    #    and forced-os_slow mid-turn top1 + LOGITS_SHA + TOP1_SRC parity
     test_split_submit_config_and_planner()
     test_split_submit_pipelined_and_accounting()
     test_round4_cold_probe_dry_and_per_step_fallback()
     test_round4_gpu_slowdown_guard_and_coprime_evict()
+    test_forced_os_slow_mid_turn_top1_and_logits_parity()
 
-    # 10. Phone script multi-turn parser (Sinkguard + Twinplane T1/T2, eligible/engaged/full, thinking=high)
+    # 10. Phone script multi-turn parser (focused Twinplane T2 rerun, forced-os_slow, TOP1_SRC, newline-safe VK_CHAT_IDS)
     test_phone_script_parser()
 
-    print("PASS chain_planner_host_test (default-ON split4, 40-layer 1-submit & split-submit planner, cold-step probe, DRY 39-layer chain, deferred-harvest double-CB pipeline, GpuSlowdownGuard, coprime fast_evict, eligible/engaged/full counters, CPU fallback, PLE/LoRA slots, Heretic fold, GPU busy/idle ts, incremental StreamDecoder, twinplane read/compute overlap, phone parser)")
+    print("PASS chain_planner_host_test (default-ON split4, 40-layer 1-submit & split-submit planner, cold-step probe, DRY 39-layer chain, deferred-harvest double-CB pipeline, GpuSlowdownGuard, forced-os_slow mid-turn top1/logits/TOP1_SRC parity, coprime fast_evict, eligible/engaged/full counters, CPU fallback, PLE/LoRA slots, Heretic fold, GPU busy/idle ts, incremental StreamDecoder, twinplane read/compute overlap, phone parser)")
 
 
 def test_gpu_ts_busy_idle():
@@ -1400,8 +1402,233 @@ def test_round4_gpu_slowdown_guard_and_coprime_evict():
     assert len(seen) == span, f"coprime stride missed slots: {len(seen)}/{span}"
 
 
+def test_forced_os_slow_mid_turn_top1_and_logits_parity():
+    """Force GpuSlowdownGuard mid-turn (via force_step + fake submit delay) and check top1, LOGITS_SHA, and TOP1_SRC vs base."""
+    import hashlib
+    import random
+    import struct
+
+    def f32_to_bf16(x):
+        return (struct.unpack("<I", struct.pack("<f", x))[0] >> 16) & 0xFFFF
+
+    def bf16_to_f32(b):
+        return struct.unpack("<f", struct.pack("<I", (b & 0xFFFF) << 16))[0]
+
+    def argmax_bf16_exact(logits_u16):
+        """Exact mirror of argmax_p1.comp + argmax_p2.comp + perf_runtime.zig:argmaxBf16."""
+        bv = float("-inf")
+        bi = 0xFFFFFFFF
+        nf = False
+        for i, bits in enumerate(logits_u16):
+            fb = (bits & 0xFFFF) << 16
+            if (fb & 0x7F800000) == 0x7F800000:
+                nf = True
+            v = bf16_to_f32(bits)
+            if v > bv or (v == bv and i < bi):
+                bv = v
+                bi = i
+        return bi, nf
+
+    class _GuardR5:
+        def __init__(self, splits, force_step=0):
+            self.cfg = splits
+            self.eff = splits
+            self.force_step = force_step
+            self.force_fired = False
+            self.step_seq = 0
+            self.base_ms = 0.0
+            self.base_samples = 0
+            self.consec_slow = 0
+            self.cooldown = 0
+            self.events = 0
+            self.transitions = []
+
+        @staticmethod
+        def _next_splits(old_s):
+            return 0 if old_s == 0 else (4 if old_s < 4 else (8 if old_s < 8 else 0))
+
+        def observe_floor(self, gpu_ms):
+            if not (5.0 <= gpu_ms < 500.0):
+                return
+            if self.base_samples == 0 or gpu_ms < self.base_ms:
+                self.base_ms = gpu_ms
+                self.base_samples += 1
+            elif gpu_ms <= self.base_ms * 1.15:
+                self.base_ms = self.base_ms * 0.90 + gpu_ms * 0.10
+                self.base_samples += 1
+
+        def step(self, obs_ms, misses, os_all_hit):
+            self.step_seq += 1
+            if self.force_step > 0 and not self.force_fired and self.step_seq >= self.force_step:
+                self.force_fired = True
+                old_s = self.eff
+                self.eff = self._next_splits(old_s)
+                self.consec_slow = 0
+                self.cooldown = 4
+                self.events += 1
+                self.transitions.append((self.step_seq, old_s, self.eff, "forced_os_slow"))
+                self.observe_floor(obs_ms)
+                return True
+            if not os_all_hit or misses > 0:
+                self.consec_slow = 0
+                self.observe_floor(obs_ms)
+                return False
+            if self.base_samples < 2:
+                if self.base_samples == 0 or obs_ms < self.base_ms:
+                    self.base_ms = obs_ms
+                self.base_samples += 1
+                return False
+            if self.cooldown > 0:
+                self.cooldown -= 1
+                return False
+            if self.base_ms > 0.0 and (obs_ms / self.base_ms) >= 1.45 and obs_ms >= 30.0:
+                self.consec_slow += 1
+                if self.consec_slow >= 2:
+                    old_s = self.eff
+                    self.eff = self._next_splits(old_s)
+                    self.consec_slow = 0
+                    self.cooldown = 4
+                    self.events += 1
+                    self.transitions.append((self.step_seq, old_s, self.eff, "dvfs_opp"))
+                    return True
+            else:
+                self.consec_slow = 0
+            return False
+
+    VOCAB = 64
+    N_STEPS = 24
+    rng = random.Random(20261226)
+    # Build deterministic 24-step Twinplane Turn 2 trace: mix of warm 0-miss steps and cold-miss steps
+    # plus fake submit delays on steps 10..11 and 17..18 to exercise full 1 -> 4 -> 8 -> 0 escalation!
+    step_specs = []
+    for s in range(N_STEPS):
+        picks0 = [[(s * 7 + L * 5 + i) % 256 for i in range(8)] for L in range(40)]
+        picks1 = [[(s * 7 + L * 5 + i + 3) % 256 for i in range(8)] for L in range(40)]
+        # Warm 0-miss steps on 0, 3, 4, 8..22; misses on others; fake submit delays after cooldown drains
+        miss_layers = () if (s in (0, 3, 4) or 8 <= s <= 22) else (2, 19)
+        fake_delay_ms = 95.0 if s in (12, 13, 19, 20) else 46.0
+        # Deterministic draft token that accepts on ~half the steps
+        step_specs.append((picks0, picks1, miss_layers, fake_delay_ms))
+
+    def compute_step_logits(executed_layers, tok0, tok1):
+        # Deterministically synthesize BF16 logits strictly from the executed layer sequence + input tokens
+        # so any wrong/skipped/reordered layer or stale buffer immediately changes logits AND argmax!
+        h = hashlib.sha256(repr((tok0, tok1, executed_layers)).encode()).digest()
+        sr = random.Random(int.from_bytes(h[:8], "little"))
+        l0 = [f32_to_bf16(sr.uniform(-4.0, 4.0)) for _ in range(VOCAB)]
+        l1 = [f32_to_bf16(sr.uniform(-4.0, 4.0)) for _ in range(VOCAB)]
+        # Inject an explicit tie on step-dependent indices to verify exact smaller-index tie-breaking
+        l0[7] = l0[19]
+        return l0, l1
+
+    def run_turn(*, one_submit, init_splits, pipeline, force_step=0, corrupt_am_step=None):
+        guard = _GuardR5(init_splits, force_step=force_step)
+        guard.observe_floor(46.0)
+        guard.observe_floor(45.8)
+        sha_logits = hashlib.sha256()
+        generated = []
+        top1_src_checked = 0
+        top1_src_mismatches = 0
+        next_tok = 11
+        draft_tok = 0
+        prev_misses = 0
+        prev_os_exec = 0
+
+        for step_idx, (picks0, picks1, miss_layers, obs_ms) in enumerate(step_specs):
+            generated.append(next_tok)
+            k2s = [1] * (40 * 256)
+            for ml in miss_layers:
+                k2s[ml * 256 + picks0[ml][0]] = -1
+
+            eff_s = guard.eff if one_submit else 0
+            if one_submit and eff_s > 0:
+                use_pipe = pipeline or (init_splits <= 1 and eff_s >= 2)
+                res = _run_split_step_sim(
+                    picks0, picks1, k2s,
+                    req_splits=eff_s, pipeline=use_pipe,
+                    cold_probe_on=True, prev_step_misses=prev_misses, prev_os_exec=prev_os_exec,
+                )
+                executed = res["executed"]
+                os_all_hit = (res["os_exec"] == 40)
+                prev_os_exec = res["os_exec"]
+            else:
+                _, executed, _ = run_step_sim(picks0, picks1, k2s, one_submit=False, chain_max=4)
+                os_all_hit = False
+                prev_os_exec = 0
+
+            # Compute logits and exact GPU argmax (b_am_out)
+            l0, l1 = compute_step_logits(executed, next_tok, draft_tok)
+            id0_gpu, nf0 = argmax_bf16_exact(l0)
+            id1_gpu, nf1 = argmax_bf16_exact(l1)
+            assert not nf0 and not nf1
+            if corrupt_am_step is not None and step_idx == corrupt_am_step:
+                id0_gpu = (id0_gpu + 1) % VOCAB  # simulate corrupted b_am_out with unchanged b_logits!
+
+            # Full-turn LOGITS_SHA + TOP1_SRC check (exact mirror of vk_android_chat.zig)
+            sha_logits.update(struct.pack(f"<{VOCAB}H", *l0))
+            id0_cpu, _ = argmax_bf16_exact(l0)
+            top1_src_checked += 1
+            if id0_cpu != id0_gpu:
+                top1_src_mismatches += 1
+
+            accepted = (draft_tok == id0_gpu)
+            if accepted:
+                generated.append(id0_gpu)
+                sha_logits.update(struct.pack(f"<{VOCAB}H", *l1))
+                id1_cpu, _ = argmax_bf16_exact(l1)
+                top1_src_checked += 1
+                if id1_cpu != id1_gpu:
+                    top1_src_mismatches += 1
+                next_tok = id1_gpu
+            else:
+                next_tok = id0_gpu
+            # Deterministic drafter predicting next_tok on even steps to exercise both accept & reject
+            draft_tok = (next_tok + 1) % VOCAB if (step_idx % 2 == 1) else next_tok
+
+            prev_misses = len(miss_layers)
+            if one_submit:
+                guard.step(obs_ms, prev_misses, os_all_hit)
+
+        top1_sha = hashlib.sha256(",".join(str(x) for x in generated).encode()).hexdigest()[:16]
+        return {
+            "logits_sha": sha_logits.hexdigest()[:16],
+            "top1_sha": top1_sha,
+            "generated": generated,
+            "top1_src_checked": top1_src_checked,
+            "top1_src_mismatches": top1_src_mismatches,
+            "guard_events": guard.events,
+            "transitions": guard.transitions,
+        }
+
+    base = run_turn(one_submit=False, init_splits=1, pipeline=False)
+    # Arm 1: one_submit (splits=1) with forced_os_slow at step 4 (1->4 pipelined) + fake delay (4->8->0)!
+    arm_os = run_turn(one_submit=True, init_splits=1, pipeline=False, force_step=4)
+    assert arm_os["guard_events"] >= 3, f"expected full 1->4->8->0 ladder, got {arm_os['transitions']}"
+    assert arm_os["transitions"][0] == (4, 1, 4, "forced_os_slow"), arm_os["transitions"]
+    assert arm_os["transitions"][1][1:3] == (4, 8), arm_os["transitions"]
+    assert arm_os["transitions"][2][1:3] == (8, 0), arm_os["transitions"]
+    assert arm_os["logits_sha"] == base["logits_sha"]
+    assert arm_os["top1_sha"] == base["top1_sha"]
+    assert arm_os["generated"] == base["generated"]
+    assert arm_os["top1_src_mismatches"] == 0 and arm_os["top1_src_checked"] >= N_STEPS
+
+    # Arm 2: split4 (splits=4, pipelined) with forced_os_slow at step 5 (4->8) + fake delay (8->0)!
+    arm_s4 = run_turn(one_submit=True, init_splits=4, pipeline=True, force_step=5)
+    assert arm_s4["guard_events"] >= 2, arm_s4["transitions"]
+    assert arm_s4["transitions"][0] == (5, 4, 8, "forced_os_slow"), arm_s4["transitions"]
+    assert arm_s4["logits_sha"] == base["logits_sha"]
+    assert arm_s4["top1_sha"] == base["top1_sha"]
+    assert arm_s4["top1_src_mismatches"] == 0
+
+    # Negative test: corrupt b_am_out on step 6 while b_logits stays intact -> TOP1_SRC MUST catch it!
+    arm_bad = run_turn(one_submit=True, init_splits=1, pipeline=False, force_step=4, corrupt_am_step=6)
+    assert arm_bad["top1_src_mismatches"] >= 1, "TOP1_SRC failed to catch corrupted GPU argmax!"
+    assert arm_bad["top1_sha"] != base["top1_sha"]
+
+
 def test_phone_script_parser():
-    """Verify Round 4 phone-one-submit-ab.sh parses Sinkguard/Twinplane T1+T2, eligible/engaged/full, and diag."""
+    """Verify Round 5 phone-one-submit-ab.sh: focused rerun, forced_os_slow, TOP1_SRC, device-side 2>&1, and newline-safe VK_CHAT_IDS."""
+    import hashlib
     import subprocess
     import tempfile
 
@@ -1409,14 +1636,19 @@ def test_phone_script_parser():
     script_txt = open(script_path, encoding="utf-8").read()
     assert "TF_VK_ROUTER_OVERRIDE" in script_txt
     assert "ROUTER_OVERRIDE" in script_txt
-    assert "on_default" in script_txt
-    assert "on_default_overlap" in script_txt
-    assert "TWINPLANE_TURNS" in script_txt
-    assert "THINK_HIGH_CHECK" in script_txt
+    assert "MODE=\"${MODE:-focused}\"" in script_txt
+    assert "REPS=\"${REPS:-6}\"" in script_txt
+    assert "on_one_submit_forced_slow" in script_txt
+    assert "TF_VK_FORCE_OS_SLOW" in script_txt
+    assert "GATE: PASS" in script_txt
+    assert "GATE: FAIL" in script_txt
+    # Device-side 2>&1 merges stdout/stderr before adbd shell_v2 transport (fixes Round 4 log interleaving!)
+    assert "$prompt_args 2>&1\" >\"$log_file\" 2>&1" in script_txt
     assert "eligible=$os_elig" in script_txt
     assert "engaged=$os_eng" in script_txt
     assert "full=$os_full" in script_txt
     assert "os_slow=" in script_txt
+    assert "top1_src=" in script_txt
     assert "diag=" in script_txt
 
     # Extract the embedded Python snippet inside parse_log()
@@ -1424,17 +1656,23 @@ def test_phone_script_parser():
     end = script_txt.index("\nPYEOF", start)
     py_snippet = script_txt[start:end]
 
-    mock_log = """
+    want_sha_123 = hashlib.sha256(b"1,2,3").hexdigest()[:16]
+
+    # Turn 1: clean new-format log with engine top1_sha & top1_src=ok(124)
+    # Turn 2: Round-4 regression case — injected stdout '\n' inside VK_CHAT_IDS (between 2 and 3)
+    #         plus VK_GPU_SLOWDOWN; canonical top1_sha MUST STILL MATCH Turn 1!
+    mock_log = f"""
 === TURN 1 ===
 VK_ROUTER_OVERRIDE layers_replaced=40
-VK_CHAT_IDS { 1, 2, 3 }
-VK_CHAT_DONE generated=124 decode_ms=5400 (22.78 tok/s) mtp_acc=41/83 hits=41000 misses=3100 logits_sha=1122334455667788
+VK_CHAT_IDS {{ 1, 2, 3 }}
+VK_CHAT_DONE generated=124 decode_ms=5400 (22.78 tok/s) mtp_acc=41/83 hits=41000 misses=3100 logits_sha=1122334455667788 top1_sha={want_sha_123} top1_src=ok(124)
 VK_HOST_GAP steps=83 tokens=124 begin_ms=0.02 rec_ms=0.65 end_ms=0.02 submit_ms=1.10 wait_ms=48.50 aux_ms=0.55 emb_ple_ms=2.50 plan_ms=0.02 ufs_io_ms=6.50 chain_post_ms=0.03 mtp_ms=3.40 post_step_ms=4.65 post_sha_ms=4.60 post_dec_ms=0.01 post_cb_ms=0.04 post_other_ms=0.00 submits=11.20 aux_submits=8.10 aux2_submits=0.00 submits_per_tok=12.92 ms_per_tok=43.90 gpu_busy_ms=51.10 gpu_idle_step_ms=7.80 gpu_idle_all_ms=15.00 gpu_wait_oh_ms=3.20 gpu_busy_per_tok=34.20 gpu_idle_per_tok=5.22 post_step_per_tok=3.11 post_sha_per_tok=3.08 post_dec_per_tok=0.01 post_cb_per_tok=0.03 flash_read_per_tok=4.35 one_submit=12/83 chain_exec=2450/4200 wave_splits=0 evict_scans=15.0 evict_slots=15 set_skip=0 prime_pct=100.0 os_rec_avg=6.2 os_exec_avg=4.2 os_splits=4 os_chunks=1.15 os_elig=83 os_eng=61 os_full=12 os_probes=71 os_slow=0 os_fb=gate:0,depth:0,dry:0,heretic:0,lora:0,set:0,miss0:22,miss_mid:49 diag=lp:0,rg:0,ta:0 aux_gpu_ms=2.45 aux2_gpu_ms=0.00 main_gpu_ms=48.65
 
 === TURN 2 ===
-VK_GPU_SLOWDOWN step=2 splits=3->4 pipe=1 step_ms=94.50 base_ms=47.00 ratio=2.01 gpu_ms=94.50 late_pipes=0 race_guards=0 ts_anom=0 thermal=0 gpu_khz=550000 cause=dvfs_opp
-VK_CHAT_IDS { 1, 2, 3 }
-VK_CHAT_DONE generated=124 decode_ms=4100 (30.00 tok/s) mtp_acc=41/83 hits=44100 misses=0 logits_sha=1122334455667788
+VK_GPU_SLOWDOWN step=10 splits=1->4 pipe=1 step_ms=48.50 base_ms=46.00 ratio=1.05 gpu_ms=48.50 late_pipes=0 race_guards=0 ts_anom=0 thermal=0 gpu_khz=550000 cause=forced_os_slow
+VK_CHAT_IDS {{ 1, 2
+, 3 }}
+VK_CHAT_DONE generated=124 decode_ms=4100 (30.00 tok/s) mtp_acc=41/83 hits=44100 misses=0 logits_sha=1122334455667788 top1_sha={want_sha_123} top1_src=ok(124)
 VK_HOST_GAP steps=83 tokens=124 begin_ms=0.01 rec_ms=0.35 end_ms=0.01 submit_ms=0.25 wait_ms=51.80 aux_ms=0.00 emb_ple_ms=0.18 plan_ms=0.00 ufs_io_ms=0.00 chain_post_ms=0.04 mtp_ms=2.50 post_step_ms=4.62 post_sha_ms=4.59 post_dec_ms=0.01 post_cb_ms=0.02 post_other_ms=0.00 submits=4.99 aux_submits=0.00 aux2_submits=0.00 submits_per_tok=3.34 ms_per_tok=33.33 gpu_busy_ms=50.50 gpu_idle_step_ms=1.10 gpu_idle_all_ms=6.80 gpu_wait_oh_ms=0.90 gpu_busy_per_tok=33.80 gpu_idle_per_tok=0.74 post_step_per_tok=3.09 post_sha_per_tok=3.07 post_dec_per_tok=0.01 post_cb_per_tok=0.01 flash_read_per_tok=0.00 one_submit=83/83 chain_exec=3320/3320 wave_splits=0 evict_scans=0.0 evict_slots=0 set_skip=0 prime_pct=100.0 os_rec_avg=40.0 os_exec_avg=40.0 os_splits=4 os_chunks=4.00 os_elig=83 os_eng=83 os_full=83 os_probes=0 os_slow=1 os_fb=gate:0,depth:0,dry:0,heretic:0,lora:0,set:0,miss0:0,miss_mid:0 diag=lp:0,rg:0,ta:0 aux_gpu_ms=0.00 aux2_gpu_ms=0.00 main_gpu_ms=50.50
 """
     with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False, encoding="utf-8") as tf:
@@ -1449,18 +1687,50 @@ VK_HOST_GAP steps=83 tokens=124 begin_ms=0.01 rec_ms=0.35 end_ms=0.01 submit_ms=
     assert len(lines) == 2, f"expected 2 turns, got {len(lines)}: {lines}"
     f1 = lines[0].split("|")
     f2 = lines[1].split("|")
-    assert len(f1) == 43 and len(f2) == 43, (len(f1), len(f2))
+    assert len(f1) == 45 and len(f2) == 45, (len(f1), len(f2))
     assert f1[0] == "1" and f1[1] == "83" and f1[18] == "12/83"
     assert f1[19] == "83" and f1[20] == "61" and f1[21] == "12" and f1[22] == "71" and f1[23] == "0"
-    assert f1[24] == "6.2" and f1[25] == "4.2" and f1[26] == "4" and f1[27] == "1.15"
-    assert f1[28] == "gate:0,depth:0,dry:0,heretic:0,lora:0,set:0,miss0:22,miss_mid:49"
-    assert f1[29] == "lp:0,rg:0,ta:0"
-    assert f1[30] == "2.45" and f1[31] == "0.00" and f1[32] == "48.65"
-    assert f1[33] == "3.40" and f1[34] == "4.60" and f1[42] == "0"
-    assert f2[0] == "2" and f2[1] == "83" and f2[18] == "83/83"
-    assert f2[19] == "83" and f2[20] == "83" and f2[21] == "83" and f2[22] == "0" and f2[23] == "1"
-    assert f2[26] == "4" and f2[27] == "4.00" and f2[29] == "lp:0,rg:0,ta:0"
-    assert f2[10] == "3.34" and f2[11] == "4.99" and f2[32] == "50.50" and f2[40] == "1122334455667788" and f2[42] == "1"
+    assert f1[41] == want_sha_123 and f1[43] == "ok(124)" and f1[44] == "1"
+    assert f2[0] == "2" and f2[23] == "1" and f2[26] == "4" and f2[40] == "1122334455667788"
+    assert f2[41] == want_sha_123 and f2[42] == "1" and f2[43] == "ok(124)" and f2[44] == "1"
+
+    # Legacy log (without engine top1_sha on VK_CHAT_DONE) with injected newline also normalizes cleanly!
+    legacy_log = """
+=== TURN 1 ===
+VK_CHAT_IDS { 1, 2, 3 }
+VK_CHAT_DONE generated=3 decode_ms=100 (30.00 tok/s) mtp_acc=1/2 hits=100 misses=0 logits_sha=abcdef0123456789
+=== TURN 2 ===
+VK_CHAT_IDS { 1, 2
+, 3 }
+VK_CHAT_DONE generated=3 decode_ms=100 (30.00 tok/s) mtp_acc=1/2 hits=100 misses=0 logits_sha=abcdef0123456789
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False, encoding="utf-8") as tf2:
+        tf2.write(legacy_log)
+        tmp_log2 = tf2.name
+    try:
+        res2 = subprocess.run([sys.executable, "-I", "-B", "-c", py_snippet, tmp_log2],
+                              check=True, capture_output=True, text=True)
+    finally:
+        os.unlink(tmp_log2)
+    l2 = [ln.split("|") for ln in res2.stdout.strip().splitlines() if ln]
+    assert l2[0][41] == want_sha_123 and l2[1][41] == want_sha_123 and l2[1][44] == "1"
+
+    # Negative check: TOP1_SRC mismatch and VK_CHAT_IDS vs VK_CHAT_DONE top1_sha discrepancy are surfaced!
+    bad_log = f"""
+=== TURN 1 ===
+VK_CHAT_IDS {{ 1, 2, 999 }}
+VK_CHAT_DONE generated=3 decode_ms=100 (30.00 tok/s) mtp_acc=1/2 hits=100 misses=0 logits_sha=abcdef0123456789 top1_sha={want_sha_123} top1_src=MISMATCH(1/3)
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False, encoding="utf-8") as tf3:
+        tf3.write(bad_log)
+        tmp_log3 = tf3.name
+    try:
+        res3 = subprocess.run([sys.executable, "-I", "-B", "-c", py_snippet, tmp_log3],
+                              check=True, capture_output=True, text=True)
+    finally:
+        os.unlink(tmp_log3)
+    f3 = res3.stdout.strip().split("|")
+    assert f3[43] == "MISMATCH(1/3)" and f3[44] == "0", (f3[43], f3[44])
 
 
 if __name__ == "__main__":

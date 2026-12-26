@@ -5680,7 +5680,8 @@ pub const VkQwen4Engine = struct {
         const one_submit_splits_cfg = os_mode_cfg.splits;
         const one_submit_pipe_cfg = os_mode_cfg.pipeline;
         const one_submit_cold_probe_cfg = envHgFlag("TF_VK_ONE_SUBMIT_COLD_PROBE", one_submit_cfg);
-        const gpu_slowdown_guard_cfg = envHgFlag("TF_VK_GPU_SLOWDOWN_GUARD", one_submit_cfg);
+        const force_os_slow_cfg = perf_runtime.parseForceOsSlow(envSliceOpt("TF_VK_FORCE_OS_SLOW"));
+        const gpu_slowdown_guard_cfg = envHgFlag("TF_VK_GPU_SLOWDOWN_GUARD", one_submit_cfg) or (force_os_slow_cfg > 0);
         const lora_chain_cfg = envHgFlag("TF_VK_LORA_CHAIN", one_submit_cfg);
         const heretic_folded_req = envHgFlag("TF_VK_HERETIC_FOLDED_MOE_COL", false);
         const read_overlap_cfg = envHgFlag("TF_VK_READ_OVERLAP", false);
@@ -7378,7 +7379,7 @@ pub const VkQwen4Engine = struct {
             eng.one_submit_splits = one_submit_splits_cfg;
             eng.one_submit_pipeline = one_submit_pipe_cfg;
             eng.one_submit_cold_probe = one_submit_cold_probe_cfg;
-            eng.gpu_slowdown_guard = perf_runtime.GpuSlowdownGuard.init(gpu_slowdown_guard_cfg, one_submit_splits_cfg);
+            eng.gpu_slowdown_guard = perf_runtime.GpuSlowdownGuard.initWithForce(gpu_slowdown_guard_cfg, one_submit_splits_cfg, force_os_slow_cfg);
             eng.lora_chain = lora_chain_cfg;
             eng.heretic_hit_overlap = heretic_hit_ovl_cfg;
             eng.shared_overlap = shared_ovl_cfg;
@@ -7400,12 +7401,13 @@ pub const VkQwen4Engine = struct {
             eng.host_timing_on = host_timing_cfg or (c.tf_vk_l0_host_timing_enabled(vk) != 0);
             eng.gpu_timing_on = (c.tf_vk_l0_gpu_timing_enabled(vk) != 0);
             if (eng.one_submit or eng.lora_chain or eng.adaptive_chain or eng.heretic_hit_overlap or eng.shared_overlap or eng.wave_overlap or ec.fast_evict or eng.pin_big_core or eng.smart_sync or eng.host_timing_on or eng.gpu_timing_on) {
-                std.debug.print("VK_HOST_GAP_CFG one_submit={d} os_splits={d} os_pipe={d} os_probe={d} os_guard={d} lora_chain={d} adaptive_chain={d} chain_max={d} chain_slots={d} fast_evict={d} sample_k={d} pin_big={d} smart_sync={d} aux_min_hit={d} host_timing={d} gpu_timing={d} heretic_ovl={d} shared_ovl={d} wave_ovl={d} wave_min={d}\n", .{
+                std.debug.print("VK_HOST_GAP_CFG one_submit={d} os_splits={d} os_pipe={d} os_probe={d} os_guard={d} os_force_slow={d} lora_chain={d} adaptive_chain={d} chain_max={d} chain_slots={d} fast_evict={d} sample_k={d} pin_big={d} smart_sync={d} aux_min_hit={d} host_timing={d} gpu_timing={d} heretic_ovl={d} shared_ovl={d} wave_ovl={d} wave_min={d}\n", .{
                     @intFromBool(eng.one_submit),
                     eng.one_submit_splits,
                     @intFromBool(eng.one_submit_pipeline),
                     @intFromBool(eng.one_submit_cold_probe),
                     @intFromBool(eng.gpu_slowdown_guard.enabled),
+                    eng.gpu_slowdown_guard.force_step,
                     @intFromBool(eng.lora_chain),
                     @intFromBool(eng.adaptive_chain),
                     eng.chain_layers_max,
@@ -11760,7 +11762,8 @@ pub const VkQwen4Engine = struct {
                 os_exec = eng.countOneSubmitExec(0, os_chained);
                 eng.bookkeepOneSubmitRange(0, os_exec);
             } else {
-                const want_pipe = if (eff_splits <= 1) split_plan.is_cold_probe else eng.one_submit_pipeline;
+                const escalated_pipe = (eng.one_submit_splits <= 1 and eff_splits >= 2);
+                const want_pipe = if (eff_splits <= 1) split_plan.is_cold_probe else (eng.one_submit_pipeline or escalated_pipe);
                 const use_pipe = want_pipe and split_plan.count >= 2 and (c.tf_vk_l0_kprof_enabled(eng.vk) == 0);
                 if (!use_pipe) {
                     for (0..split_plan.count) |ci| {
@@ -12459,35 +12462,50 @@ pub const VkQwen4Engine = struct {
             var diag: c.TfVkDiag = .{};
             c.tf_vk_l0_diag_get(eng.vk, &diag);
             const hw_gpu_ms: f64 = @as(f64, @floatFromInt(diag.step_main_gpu_ns)) / 1e6;
-            if (os_step_all_hit and step_misses == 0) {
-                const obs_ms: f64 = if (hw_gpu_ms >= 5.0) hw_gpu_ms else @as(f64, @floatFromInt(os_chain_wall_ns)) / 1e6;
-                const sd = eng.gpu_slowdown_guard.observeWarmStep(obs_ms, step_misses);
-                if (sd.triggered) {
-                    const th = c.tf_vk_thermal_status();
-                    const gkhz = c.tf_vk_gpu_cur_khz();
-                    const cause = perf_runtime.classifySlowdownCause(diag.late_pipe_compiles, diag.slot_race_guards, diag.ts_anomalies, th);
-                    std.debug.print(
-                        "VK_GPU_SLOWDOWN step={d} splits={d}->{d} pipe={d} step_ms={d:.2} base_ms={d:.2} ratio={d:.2} gpu_ms={d:.2} late_pipes={d} race_guards={d} ts_anom={d} thermal={d} gpu_khz={d} cause={s}\n",
-                        .{
-                            eng.hg_steps,
-                            sd.old_splits,
-                            sd.new_splits,
-                            @intFromBool(eng.one_submit_pipeline),
-                            sd.step_ms,
-                            sd.base_ms,
-                            sd.ratio,
-                            hw_gpu_ms,
-                            diag.late_pipe_compiles,
-                            diag.slot_race_guards,
-                            diag.ts_anomalies,
-                            th,
-                            gkhz,
-                            cause,
-                        },
-                    );
+            const obs_ms: f64 = if (hw_gpu_ms >= 5.0) hw_gpu_ms else @as(f64, @floatFromInt(os_chain_wall_ns)) / 1e6;
+            const guard_step = eng.gpu_slowdown_guard.nextStepIndex();
+            var sd: perf_runtime.SlowdownEvent = .{};
+            var forced_event = false;
+            if (want_logits) {
+                sd = eng.gpu_slowdown_guard.forceTriggerStep(guard_step, obs_ms);
+                forced_event = sd.triggered;
+            }
+            if (!sd.triggered) {
+                if (os_step_all_hit and step_misses == 0) {
+                    sd = eng.gpu_slowdown_guard.observeWarmStep(obs_ms, step_misses);
+                } else if (hw_gpu_ms >= 5.0) {
+                    eng.gpu_slowdown_guard.observeGpuFloor(hw_gpu_ms);
                 }
             } else if (hw_gpu_ms >= 5.0) {
                 eng.gpu_slowdown_guard.observeGpuFloor(hw_gpu_ms);
+            }
+            if (sd.triggered) {
+                const th = c.tf_vk_thermal_status();
+                const gkhz = c.tf_vk_gpu_cur_khz();
+                const cause: []const u8 = if (forced_event)
+                    "forced_os_slow"
+                else
+                    perf_runtime.classifySlowdownCause(diag.late_pipe_compiles, diag.slot_race_guards, diag.ts_anomalies, th);
+                const eff_pipe_now = eng.one_submit_pipeline or (eng.one_submit_splits <= 1 and sd.new_splits >= 2);
+                std.debug.print(
+                    "VK_GPU_SLOWDOWN step={d} splits={d}->{d} pipe={d} step_ms={d:.2} base_ms={d:.2} ratio={d:.2} gpu_ms={d:.2} late_pipes={d} race_guards={d} ts_anom={d} thermal={d} gpu_khz={d} cause={s}\n",
+                    .{
+                        if (eng.hg_steps > 0) eng.hg_steps else guard_step,
+                        sd.old_splits,
+                        sd.new_splits,
+                        @intFromBool(eff_pipe_now),
+                        sd.step_ms,
+                        sd.base_ms,
+                        sd.ratio,
+                        hw_gpu_ms,
+                        diag.late_pipe_compiles,
+                        diag.slot_race_guards,
+                        diag.ts_anomalies,
+                        th,
+                        gkhz,
+                        cause,
+                    },
+                );
             }
         }
         if (loraTimingOn(eng)) {

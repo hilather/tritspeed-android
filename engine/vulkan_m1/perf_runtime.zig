@@ -1454,6 +1454,15 @@ pub fn classifySlowdownCause(late_pipes: u64, race_guards: u64, ts_anomalies: u6
     return "dvfs_opp";
 }
 
+/// Parses `TF_VK_FORCE_OS_SLOW` (0/off/false/unset = disabled, on/true = step 1, N >= 1 = force-trigger
+/// `GpuSlowdownGuard` on decode step N of every turn so the mid-turn split escalation path is exercised).
+pub fn parseForceOsSlow(raw_env: ?[]const u8) u32 {
+    const raw = nonEmpty(raw_env) orelse return 0;
+    if (std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "off") or std.mem.eql(u8, raw, "false")) return 0;
+    if (std.mem.eql(u8, raw, "on") or std.mem.eql(u8, raw, "true")) return 1;
+    return std.fmt.parseInt(u32, raw, 10) catch 0;
+}
+
 /// Guards against intermittent GPU/DDR DVFS OPP doubling on Adreno 840 (observed on K=1 in Round 2 and
 /// K=3 in Round 3: main_gpu_ms jumped ~49 ms -> ~95-100 ms when submit cadence crossed KGSL's 16 ms window).
 /// Anchors a healthy GPU-time floor across turns (seeded by Turn 1 main_gpu_ms or early warm steps) so even
@@ -1471,16 +1480,24 @@ pub const GpuSlowdownGuard = struct {
     escalations: u64 = 0,
     ratio_thresh: f64 = 1.45,
     min_slow_ms: f64 = 30.0,
+    force_step: u32 = 0,
+    force_fired: bool = false,
+    step_seq: u64 = 0,
 
     pub fn init(enabled: bool, configured_splits: u32) GpuSlowdownGuard {
+        return initWithForce(enabled, configured_splits, 0);
+    }
+
+    pub fn initWithForce(enabled: bool, configured_splits: u32, force_step: u32) GpuSlowdownGuard {
         return .{
-            .enabled = enabled,
+            .enabled = enabled or (force_step > 0),
             .configured_splits = configured_splits,
             .eff_splits = configured_splits,
+            .force_step = force_step,
         };
     }
 
-    /// Resets per-turn escalation/streak state while preserving `base_ms` across turns so Turn 2
+    /// Resets per-turn escalation/streak/force state while preserving `base_ms` across turns so Turn 2
     /// immediately recognizes a 2x slowdown relative to Turn 1's healthy GPU time.
     pub fn resetTurn(self: *GpuSlowdownGuard) void {
         self.eff_splits = self.configured_splits;
@@ -1488,6 +1505,49 @@ pub const GpuSlowdownGuard = struct {
         self.cooldown = 0;
         self.slowdown_events = 0;
         self.escalations = 0;
+        self.force_fired = false;
+        self.step_seq = 0;
+    }
+
+    pub fn nextStepIndex(self: *GpuSlowdownGuard) u64 {
+        self.step_seq += 1;
+        return self.step_seq;
+    }
+
+    pub fn nextEscalatedSplits(old_s: u32) u32 {
+        return if (old_s == 0)
+            0
+        else if (old_s < 4)
+            4
+        else if (old_s < MAX_ONE_SUBMIT_SPLITS)
+            MAX_ONE_SUBMIT_SPLITS
+        else
+            0; // fallback to base chain_max=4 for remainder of turn
+    }
+
+    /// Deterministically triggers one slowdown escalation on decode step >= `force_step` (for
+    /// `TF_VK_FORCE_OS_SLOW=<N>` A/B testing & host verification of the mid-turn split switch path).
+    pub fn forceTriggerStep(self: *GpuSlowdownGuard, step_idx: u64, obs_ms: f64) SlowdownEvent {
+        if (!self.enabled or self.force_step == 0 or self.force_fired or step_idx < @as(u64, self.force_step)) {
+            return .{};
+        }
+        self.force_fired = true;
+        const old_s = self.eff_splits;
+        const new_s = nextEscalatedSplits(old_s);
+        self.eff_splits = new_s;
+        self.consec_slow = 0;
+        self.cooldown = 4;
+        self.slowdown_events += 1;
+        if (new_s != old_s) self.escalations += 1;
+        const ratio = if (self.base_ms > 0.0 and obs_ms > 0.0) obs_ms / self.base_ms else 1.0;
+        return .{
+            .triggered = true,
+            .old_splits = old_s,
+            .new_splits = new_s,
+            .base_ms = self.base_ms,
+            .step_ms = obs_ms,
+            .ratio = ratio,
+        };
     }
 
     /// Feeds pure GPU busy time from any decode step (including cold Turn 1 steps) to establish the
@@ -1532,14 +1592,7 @@ pub const GpuSlowdownGuard = struct {
             self.consec_slow +|= 1;
             if (self.consec_slow >= 2) {
                 const old_s = self.eff_splits;
-                const new_s: u32 = if (old_s == 0)
-                    0
-                else if (old_s < 4)
-                    4
-                else if (old_s < MAX_ONE_SUBMIT_SPLITS)
-                    MAX_ONE_SUBMIT_SPLITS
-                else
-                    0; // fallback to base chain_max=4 for remainder of turn
+                const new_s = nextEscalatedSplits(old_s);
                 self.eff_splits = new_s;
                 self.consec_slow = 0;
                 self.cooldown = 4;
@@ -1565,6 +1618,48 @@ pub const GpuSlowdownGuard = struct {
         return .{};
     }
 };
+
+pub const ArgmaxBf16Result = struct {
+    id: u32,
+    nonfinite: bool,
+};
+
+/// Exact CPU mirror of `argmax_p1.comp` + `argmax_p2.comp` over BF16 logits
+/// (strict smaller-index tie-break + IEEE-754 exponent-all-ones nonfinite detection).
+/// Used by the `TOP1_SRC` gate when `TF_VK_LOGITS_SHA=1` to verify that every GPU-selected
+/// token matches the exact `b_logits` slice hashed into `LOGITS_SHA`.
+pub fn argmaxBf16(logits: []const u16) ArgmaxBf16Result {
+    var bv: f32 = @bitCast(@as(u32, 0xff80_0000)); // -inf
+    var bi: u32 = std.math.maxInt(u32);
+    var nf: bool = false;
+    for (logits, 0..) |bits, idx| {
+        const fbits: u32 = @as(u32, bits) << 16;
+        if ((fbits & 0x7f80_0000) == 0x7f80_0000) nf = true;
+        const v: f32 = @bitCast(fbits);
+        const i_u32: u32 = @intCast(idx);
+        if (v > bv or (v == bv and i_u32 < bi)) {
+            bv = v;
+            bi = i_u32;
+        }
+    }
+    return .{ .id = bi, .nonfinite = nf };
+}
+
+/// Computes SHA-256 over the canonical comma-separated decimal token ID sequence
+/// (`"id0,id1,..."`, zero whitespace). Emitted directly by `vk_android_chat.zig` on
+/// `VK_CHAT_DONE` so `top1_sha` is immune to stdout/stderr stream interleaving.
+pub fn canonicalIdsSha256(ids: []const u32) [32]u8 {
+    var h = std.crypto.hash.sha2.Sha256.init(.{});
+    var num_buf: [16]u8 = undefined;
+    for (ids, 0..) |tid, i| {
+        if (i > 0) h.update(",");
+        const s = std.fmt.bufPrint(&num_buf, "{d}", .{tid}) catch unreachable;
+        h.update(s);
+    }
+    var out: [32]u8 = undefined;
+    h.final(&out);
+    return out;
+}
 
 /// Adaptive flash-idle gate for the speculative prefetch router (`s_pf_router_logits`).
 /// When enabled (`TF_VK_PF_AUTO=1` or `=N` consecutive zero-miss steps), pauses the next-layer
@@ -2734,4 +2829,77 @@ test "simulateSplitSubmitStep preserves exactness, cuts CB size, and bails out e
     try std.testing.expectEqual(@as(u32, 4), r_m39.submits);
     try std.testing.expectEqual(@as(u32, 39), r_m39.os_layers_executed);
     try std.testing.expectEqual(ref.state_hash, r_m39.state_hash);
+}
+
+test "parseForceOsSlow and GpuSlowdownGuard forceTriggerStep switch splits mid-turn and re-arm on Turn 2" {
+    try std.testing.expectEqual(@as(u32, 0), parseForceOsSlow(null));
+    try std.testing.expectEqual(@as(u32, 0), parseForceOsSlow(""));
+    try std.testing.expectEqual(@as(u32, 0), parseForceOsSlow("0"));
+    try std.testing.expectEqual(@as(u32, 0), parseForceOsSlow("off"));
+    try std.testing.expectEqual(@as(u32, 0), parseForceOsSlow("false"));
+    try std.testing.expectEqual(@as(u32, 1), parseForceOsSlow("on"));
+    try std.testing.expectEqual(@as(u32, 1), parseForceOsSlow("true"));
+    try std.testing.expectEqual(@as(u32, 10), parseForceOsSlow("10"));
+    try std.testing.expectEqual(@as(u32, 0), parseForceOsSlow("bogus"));
+
+    var g = GpuSlowdownGuard.initWithForce(true, 1, 5);
+    g.observeGpuFloor(46.0);
+    g.observeGpuFloor(45.5);
+    // Steps 1..4 do not trigger; step 5 deterministically escalates 1 -> 4!
+    for (1..5) |_| {
+        const s = g.nextStepIndex();
+        try std.testing.expect(!g.forceTriggerStep(s, 48.0).triggered);
+    }
+    const ev = g.forceTriggerStep(g.nextStepIndex(), 48.0);
+    try std.testing.expect(ev.triggered);
+    try std.testing.expectEqual(@as(u32, 1), ev.old_splits);
+    try std.testing.expectEqual(@as(u32, 4), ev.new_splits);
+    try std.testing.expectEqual(@as(u32, 4), g.eff_splits);
+    try std.testing.expectEqual(@as(u64, 1), g.slowdown_events);
+    // Does not fire a second time in the same turn.
+    try std.testing.expect(!g.forceTriggerStep(g.nextStepIndex(), 48.0).triggered);
+
+    // Turn 2 resetTurn restores configured_splits and re-arms forceTriggerStep for Turn 2!
+    g.resetTurn();
+    try std.testing.expectEqual(@as(u32, 1), g.eff_splits);
+    try std.testing.expectEqual(@as(u64, 0), g.slowdown_events);
+    for (1..5) |_| {
+        try std.testing.expect(!g.forceTriggerStep(g.nextStepIndex(), 50.0).triggered);
+    }
+    const ev2 = g.forceTriggerStep(g.nextStepIndex(), 50.0);
+    try std.testing.expect(ev2.triggered and ev2.old_splits == 1 and ev2.new_splits == 4);
+}
+
+test "argmaxBf16 matches GPU tie-break/nonfinite rules and canonicalIdsSha256 matches canonical digest" {
+    // BF16 bit patterns: -2.0=0xc000, -0.0=0x8000, +0.0=0x0000, 1.5=0x3fc0, 2.0=0x4000, +inf=0x7f80, NaN=0x7fc0
+    const logits_tie = [_]u16{ 0xc000, 0x3fc0, 0x4000, 0x4000, 0x0000 };
+    const r_tie = argmaxBf16(&logits_tie);
+    try std.testing.expectEqual(@as(u32, 2), r_tie.id);
+    try std.testing.expect(!r_tie.nonfinite);
+
+    // -0.0 vs +0.0 tie breaks to smaller index (index 0)
+    const logits_zero = [_]u16{ 0x8000, 0x0000 };
+    const r_zero = argmaxBf16(&logits_zero);
+    try std.testing.expectEqual(@as(u32, 0), r_zero.id);
+    try std.testing.expect(!r_zero.nonfinite);
+
+    // All -inf breaks to index 0 and flags nonfinite
+    const logits_ninf = [_]u16{ 0xff80, 0xff80 };
+    const r_ninf = argmaxBf16(&logits_ninf);
+    try std.testing.expectEqual(@as(u32, 0), r_ninf.id);
+    try std.testing.expect(r_ninf.nonfinite);
+
+    // NaN flags nonfinite while preserving finite winner
+    const logits_nan = [_]u16{ 0x3fc0, 0x7fc0, 0x4000 };
+    const r_nan = argmaxBf16(&logits_nan);
+    try std.testing.expectEqual(@as(u32, 2), r_nan.id);
+    try std.testing.expect(r_nan.nonfinite);
+
+    // Canonical SHA-256 vectors match Python hashlib.sha256("1,2,3") and hashlib.sha256("32354,15550,10880")
+    const d_empty = canonicalIdsSha256(&.{});
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 227, 176, 196, 66, 152, 252, 28, 20 }, d_empty[0..8]);
+    const d_123 = canonicalIdsSha256(&[_]u32{ 1, 2, 3 });
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 138, 106, 225, 81, 34, 0, 18, 41 }, d_123[0..8]);
+    const d_tp = canonicalIdsSha256(&[_]u32{ 32354, 15550, 10880 });
+    try std.testing.expectEqualSlices(u8, &[_]u8{ 246, 145, 170, 78, 40, 45, 221, 168 }, d_tp[0..8]);
 }
