@@ -308,6 +308,484 @@ pub fn decodeRecord(h: *const Header, e: Entry, rec: []const u8, gate_up: []f32,
     }
 }
 
+/// Unpack a BITCOS one-plane expert record (plus optional packed sidecar) into the plain `ptq1_0`
+/// VRAM record layout: `[ptq1 gate_up][ptq1 down][optional sidecar at ptq_gu + ptq_dn]`.
+/// Returns `false` if the entry is not a BITCOS one-plane record or fails bounds/header checks.
+pub fn unpackBitcosRecordToPtq1(h: *const Header, e: Entry, rec_disk: []const u8, dst_vram: []u8) bool {
+    if (e.absent or e.gate_up_gear != .bitcos1_0 or e.down_gear != .bitcos1_0) return false;
+    if (rec_disk.len < e.recordBytes()) return false;
+    const ptq_gu: usize = gears.Gear.ptq1_0.rowBytes(h.d_model) * (2 * @as(usize, h.d_ff));
+    const ptq_dn: usize = gears.Gear.ptq1_0.rowBytes(h.d_ff) * @as(usize, h.d_model);
+    const ptq_sc_off: usize = ptq_gu + ptq_dn;
+    const need_dst: usize = ptq_sc_off + (if (e.hasSidecar()) @as(usize, e.sidecar_bytes) else 0);
+    if (dst_vram.len < need_dst) return false;
+    if (!gears.decodeBitcos1_0ToPtq1_0(rec_disk[0..e.gate_up_bytes], 2 * @as(usize, h.d_ff), h.d_model, dst_vram[0..ptq_gu])) {
+        return false;
+    }
+    if (!gears.decodeBitcos1_0ToPtq1_0(rec_disk[e.gate_up_bytes..][0..e.down_bytes], h.d_model, h.d_ff, dst_vram[ptq_gu..][0..ptq_dn])) {
+        return false;
+    }
+    if (e.hasSidecar()) {
+        @memcpy(dst_vram[ptq_sc_off..][0..e.sidecar_bytes], rec_disk[e.sidecar_off..][0..e.sidecar_bytes]);
+    }
+    return true;
+}
+
+inline fn pipeNowNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+fn pipePreadAll(fd: std.c.fd_t, dst: []u8, off: u64) bool {
+    var done: usize = 0;
+    while (done < dst.len) {
+        const n = std.c.pread(fd, dst.ptr + done, dst.len - done, @intCast(off + done));
+        if (n < 0) {
+            if (std.c._errno().* == @intFromEnum(std.c.E.INTR)) continue;
+            return false;
+        }
+        if (n == 0) return false;
+        done += @intCast(n);
+    }
+    return true;
+}
+
+/// Lock-free pipelined multi-core I/O + parallel row-stripe SIMD BITCOS->`ptq1_0` unpacker.
+///
+/// Designed for `TF_VK_BITCOS_UNPACK=2` inside `ExpertCache` and directly unit-tested under
+/// `zig test -lc engine/vulkan_m1/ts_pack.zig`:
+/// - For small batches (`M <= 2`, decode demand & prefetch): splits each BITCOS record into up to
+///   4 parallel 4 KB-aligned `O_DIRECT` chunks (matching `std`'s QD=4/QD=8) and fans out decoding
+///   into 6 parallel SIMD row stripes (`4` for `gate_up` + `2` for `down` + sidecar) directly into
+///   the mapped GPU VRAM slot via 4 KB aligned write-combining bursts.
+/// - For large batches (`M >= 5`, prefill `demandChunk`): issues single contiguous `O_DIRECT` reads
+///   with I/O-priority scheduling (`io_cap`) so UFS stays saturated while idle cores decode already-read
+///   records concurrently; tail experts (`i >= M - 2`) fan out to 6 stripes to hide batch-tail latency.
+/// - Acquire-release ordering (`rem_io` -> `dec_jobs.ready` -> `rem_dec` -> `sinfo/sc_info` ->
+///   `slot_pending` -> `done_experts`) guarantees zero races between slot decode and GPU submission.
+pub const BitcosPipe = struct {
+    pub const MAX_EXPERTS: usize = 64;
+    pub const MAX_IO_JOBS: usize = 64;
+    pub const MAX_DEC_JOBS: usize = 256;
+    pub const MAX_BUFS: usize = 24;
+
+    pub const ExpertTask = struct {
+        file_off: u64 = 0,
+        disk_aligned: usize = 0,
+        gu_bytes: u32 = 0,
+        dn_bytes: u32 = 0,
+        sc_off: u32 = 0,
+        sc_bytes: u32 = 0,
+        d_model: u32 = 0,
+        d_ff: u32 = 0,
+        ptq_gu_bytes: usize = 0,
+        ptq_dn_bytes: usize = 0,
+        dst_ptr: ?[*]u8 = null,
+        slot_idx: usize = 0,
+        is_bitcos: bool = true,
+        is_stage: bool = false,
+        sinfo_val: u32 = 0,
+        sc_off_words: u32 = 0,
+        sc_ranks: u32 = 0,
+        n_io_chunks: u8 = 1,
+        n_gu_stripes: u8 = 4,
+        n_dn_stripes: u8 = 2,
+        buf_idx: i16 = -1,
+        io_failed: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+        rem_io: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        rem_dec: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    };
+
+    pub const IoJob = struct {
+        exp_idx: u16 = 0,
+        chunk_idx: u8 = 0,
+        n_chunks: u8 = 1,
+    };
+
+    pub const DecJob = struct {
+        exp_idx: u16 = 0,
+        is_down: u8 = 0,
+        copy_sc: u8 = 0,
+        row_begin: u32 = 0,
+        row_end: u32 = 0,
+        ready: std.atomic.Value(u8) = std.atomic.Value(u8).init(0),
+    };
+
+    pub const RunCtx = struct {
+        dir_fd: std.c.fd_t,
+        buf_fd: std.c.fd_t,
+        pipe_bufs: []const []align(4096) u8,
+        pack_scratch_tid: []align(4096) u8,
+        sinfo_out: ?[]u32 = null,
+        sc_info_out: ?[]u32 = null,
+        has_sidecars: bool = false,
+        slot_pending: []std.atomic.Value(u32) = &.{},
+        diag_on: bool = false,
+    };
+
+    pub const DiagDelta = struct {
+        io_ns: u64 = 0,
+        decode_ns: u64 = 0,
+        stage_ns: u64 = 0,
+    };
+
+    experts: [MAX_EXPERTS]ExpertTask = @splat(.{}),
+    io_jobs: [MAX_IO_JOBS]IoJob = @splat(.{}),
+    dec_jobs: [MAX_DEC_JOBS]DecJob = @splat(.{}),
+    n_experts: usize = 0,
+    n_io_jobs: usize = 0,
+    dynamic_bufs: bool = false,
+    io_cap: u32 = 8,
+    free_bufs: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    io_next: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    io_inflight: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    dec_reserve: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    dec_published: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    dec_head: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    done_experts: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+    io_err: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+
+    pub fn reset(self: *BitcosPipe) void {
+        self.n_experts = 0;
+        self.n_io_jobs = 0;
+        self.dynamic_bufs = false;
+    }
+
+    pub fn addExpert(self: *BitcosPipe, task: ExpertTask) void {
+        std.debug.assert(self.n_experts < MAX_EXPERTS);
+        self.experts[self.n_experts] = task;
+        self.n_experts += 1;
+    }
+
+    /// Finalize chunking, striping, buffer assignment, and atomic counters before publishing a generation.
+    pub fn prepare(self: *BitcosPipe, n_bufs: usize, total_workers: usize) void {
+        const m = self.n_experts;
+        var n_bc: usize = 0;
+        for (self.experts[0..m]) |*e| {
+            if (e.is_bitcos) n_bc += 1;
+        }
+        const capped_bufs: usize = @min(n_bufs, MAX_BUFS);
+        self.dynamic_bufs = (n_bc > capped_bufs);
+        const init_mask: u32 = if (capped_bufs == 0)
+            0
+        else if (capped_bufs >= 32)
+            0xFFFF_FFFF
+        else
+            (@as(u32, 1) << @intCast(capped_bufs)) - 1;
+        self.free_bufs.store(init_mask, .monotonic);
+        self.n_io_jobs = 0;
+
+        var bc_cursor: usize = 0;
+        var total_dec_slots: usize = 0;
+        for (self.experts[0..m], 0..) |*e, ei| {
+            const tot_pages: usize = @max(@as(usize, 1), e.disk_aligned >> 12);
+            e.io_failed.store(0, .monotonic);
+            if (e.is_bitcos) {
+                var n_io: u8 = 1;
+                if (self.dynamic_bufs) {
+                    e.buf_idx = -1;
+                    n_io = 1;
+                } else {
+                    e.buf_idx = @intCast(bc_cursor);
+                    bc_cursor += 1;
+                    const want_io: usize = if (m <= 2) 4 else if (m <= 4) 2 else 1;
+                    n_io = @intCast(@max(@as(usize, 1), @min(want_io, tot_pages)));
+                }
+                const is_tail_or_small = (m <= 2) or (ei + 2 >= m);
+                const want_gu: usize = if (is_tail_or_small) 4 else 2;
+                const want_dn: usize = if (is_tail_or_small) 2 else 1;
+                const gu_rows: usize = 2 * @as(usize, e.d_ff);
+                const dn_rows: usize = @as(usize, e.d_model);
+                const n_gu: u8 = @intCast(@max(@as(usize, 1), @min(want_gu, gu_rows)));
+                const n_dn: u8 = @intCast(@max(@as(usize, 1), @min(want_dn, dn_rows)));
+                e.n_io_chunks = n_io;
+                e.n_gu_stripes = n_gu;
+                e.n_dn_stripes = n_dn;
+                e.rem_io.store(n_io, .monotonic);
+                e.rem_dec.store(@as(u32, n_gu) + @as(u32, n_dn), .monotonic);
+                total_dec_slots += @as(usize, n_gu) + @as(usize, n_dn);
+            } else {
+                const want_io: usize = if (m == 1) 4 else if (m <= 4) 2 else 1;
+                const n_io: u8 = @intCast(@max(@as(usize, 1), @min(want_io, tot_pages)));
+                e.buf_idx = -1;
+                e.n_io_chunks = n_io;
+                e.n_gu_stripes = 0;
+                e.n_dn_stripes = 0;
+                e.rem_io.store(n_io, .monotonic);
+                e.rem_dec.store(0, .monotonic);
+            }
+            for (0..e.n_io_chunks) |ci| {
+                std.debug.assert(self.n_io_jobs < MAX_IO_JOBS);
+                self.io_jobs[self.n_io_jobs] = .{
+                    .exp_idx = @intCast(ei),
+                    .chunk_idx = @intCast(ci),
+                    .n_chunks = e.n_io_chunks,
+                };
+                self.n_io_jobs += 1;
+            }
+        }
+        std.debug.assert(total_dec_slots <= MAX_DEC_JOBS);
+        for (0..total_dec_slots) |di| {
+            self.dec_jobs[di].ready.store(0, .monotonic);
+        }
+        self.io_next.store(0, .monotonic);
+        self.io_inflight.store(0, .monotonic);
+        self.dec_reserve.store(0, .monotonic);
+        self.dec_published.store(0, .monotonic);
+        self.dec_head.store(0, .monotonic);
+        self.done_experts.store(0, .monotonic);
+        self.io_err.store(0, .monotonic);
+        self.io_cap = if (total_workers >= 4 and m >= 4)
+            @intCast(total_workers - 2)
+        else
+            @intCast(@max(@as(usize, 1), total_workers));
+    }
+
+    pub inline fn isDone(self: *const BitcosPipe) bool {
+        return self.done_experts.load(.acquire) >= self.n_experts;
+    }
+
+    fn tryPopBuf(self: *BitcosPipe) ?u16 {
+        while (true) {
+            const m = self.free_bufs.load(.acquire);
+            if (m == 0) return null;
+            const bit: u5 = @intCast(@ctz(m));
+            const next = m & ~(@as(u32, 1) << bit);
+            if (self.free_bufs.cmpxchgWeak(m, next, .acq_rel, .acquire) == null) {
+                return @intCast(bit);
+            }
+        }
+    }
+
+    fn releaseBuf(self: *BitcosPipe, b: i16) void {
+        if (b < 0) return;
+        const bit: u5 = @intCast(b);
+        _ = self.free_bufs.fetchOr(@as(u32, 1) << bit, .release);
+    }
+
+    fn tryClaimIo(self: *BitcosPipe) ?usize {
+        while (true) {
+            const idx = self.io_next.load(.acquire);
+            if (idx >= self.n_io_jobs) return null;
+            if (self.io_next.cmpxchgWeak(idx, idx + 1, .acq_rel, .acquire) == null) {
+                return idx;
+            }
+        }
+    }
+
+    fn tryClaimDec(self: *BitcosPipe) ?usize {
+        while (true) {
+            const idx = self.dec_head.load(.acquire);
+            const res = self.dec_reserve.load(.acquire);
+            if (idx >= res) return null;
+            if (self.dec_jobs[idx].ready.load(.acquire) == 0) return null;
+            if (self.dec_head.cmpxchgWeak(idx, idx + 1, .acq_rel, .acquire) == null) {
+                return idx;
+            }
+        }
+    }
+
+    fn spawnDecodeJobs(self: *BitcosPipe, exp_idx: u16) void {
+        const exp = &self.experts[exp_idx];
+        const n_gu: usize = exp.n_gu_stripes;
+        const n_dn: usize = exp.n_dn_stripes;
+        const total_s: u32 = @intCast(n_gu + n_dn);
+        const base: usize = self.dec_reserve.fetchAdd(total_s, .acq_rel);
+        const gu_rows: usize = 2 * @as(usize, exp.d_ff);
+        const dn_rows: usize = @as(usize, exp.d_model);
+        for (0..n_gu) |s| {
+            const dj = &self.dec_jobs[base + s];
+            dj.exp_idx = exp_idx;
+            dj.is_down = 0;
+            dj.copy_sc = 0;
+            dj.row_begin = @intCast((gu_rows * s) / n_gu);
+            dj.row_end = @intCast((gu_rows * (s + 1)) / n_gu);
+            dj.ready.store(1, .release);
+        }
+        for (0..n_dn) |s| {
+            const dj = &self.dec_jobs[base + n_gu + s];
+            dj.exp_idx = exp_idx;
+            dj.is_down = 1;
+            dj.copy_sc = if (s + 1 == n_dn and exp.sc_bytes > 0) 1 else 0;
+            dj.row_begin = @intCast((dn_rows * s) / n_dn);
+            dj.row_end = @intCast((dn_rows * (s + 1)) / n_dn);
+            dj.ready.store(1, .release);
+        }
+        _ = self.dec_published.fetchAdd(total_s, .release);
+    }
+
+    fn finishExpert(self: *BitcosPipe, ctx: RunCtx, exp: *const ExpertTask) void {
+        if (!exp.is_stage and exp.io_failed.load(.acquire) == 0) {
+            if (ctx.sinfo_out) |si| si[exp.slot_idx] = exp.sinfo_val;
+            if (ctx.has_sidecars) {
+                if (ctx.sc_info_out) |sci| {
+                    sci[exp.slot_idx * 2 + 0] = exp.sc_off_words;
+                    sci[exp.slot_idx * 2 + 1] = exp.sc_ranks;
+                }
+            }
+        }
+        if (!exp.is_stage and exp.slot_idx < ctx.slot_pending.len) {
+            _ = ctx.slot_pending[exp.slot_idx].fetchSub(1, .acq_rel);
+        }
+        if (self.dynamic_bufs and exp.is_bitcos and exp.buf_idx >= 0) {
+            self.releaseBuf(exp.buf_idx);
+        }
+        _ = self.done_experts.fetchAdd(1, .release);
+    }
+
+    fn runOneIo(self: *BitcosPipe, ctx: RunCtx, io_idx: usize, dyn_buf: i16, delta: *DiagDelta) void {
+        const ij = self.io_jobs[io_idx];
+        const exp = &self.experts[ij.exp_idx];
+        if (!exp.is_bitcos and dyn_buf >= 0) {
+            self.releaseBuf(dyn_buf);
+        } else if (exp.is_bitcos and self.dynamic_bufs) {
+            exp.buf_idx = dyn_buf;
+        }
+        const tot_pages: usize = exp.disk_aligned >> 12;
+        const p0: usize = (tot_pages * ij.chunk_idx) / ij.n_chunks;
+        const p1: usize = (tot_pages * (ij.chunk_idx + 1)) / ij.n_chunks;
+        const part_off: usize = p0 << 12;
+        const part_len: usize = (p1 - p0) << 12;
+
+        _ = self.io_inflight.fetchAdd(1, .acq_rel);
+        var ok = true;
+        if (part_len > 0) {
+            if (exp.is_bitcos) {
+                const dst_read = ctx.pipe_bufs[@intCast(exp.buf_idx)][part_off..][0..part_len];
+                const t0: u64 = if (ctx.diag_on) pipeNowNs() else 0;
+                ok = pipePreadAll(ctx.dir_fd, dst_read, exp.file_off + part_off);
+                if (!ok and ctx.dir_fd != ctx.buf_fd) {
+                    ok = pipePreadAll(ctx.buf_fd, dst_read, exp.file_off + part_off);
+                }
+                if (ctx.diag_on) delta.io_ns += pipeNowNs() - t0;
+            } else {
+                const pbuf = ctx.pack_scratch_tid[0..part_len];
+                const t0: u64 = if (ctx.diag_on) pipeNowNs() else 0;
+                ok = pipePreadAll(ctx.dir_fd, pbuf, exp.file_off + part_off);
+                if (!ok and ctx.dir_fd != ctx.buf_fd) {
+                    ok = pipePreadAll(ctx.buf_fd, pbuf, exp.file_off + part_off);
+                }
+                const t1: u64 = if (ctx.diag_on) pipeNowNs() else 0;
+                if (ctx.diag_on) delta.io_ns += t1 - t0;
+                if (ok) {
+                    @memcpy(exp.dst_ptr.?[part_off..][0..part_len], pbuf);
+                    if (ctx.diag_on) delta.stage_ns += pipeNowNs() - t1;
+                }
+            }
+        }
+        _ = self.io_inflight.fetchSub(1, .acq_rel);
+
+        if (!ok) {
+            exp.io_failed.store(1, .release);
+            self.io_err.store(1, .release);
+        }
+        if (exp.rem_io.fetchSub(1, .acq_rel) == 1) {
+            if (exp.is_bitcos and exp.io_failed.load(.acquire) == 0) {
+                self.spawnDecodeJobs(ij.exp_idx);
+            } else {
+                self.finishExpert(ctx, exp);
+            }
+        }
+    }
+
+    fn runOneDec(self: *BitcosPipe, ctx: RunCtx, dec_idx: usize, delta: *DiagDelta) void {
+        const dj = self.dec_jobs[dec_idx];
+        const exp = &self.experts[dj.exp_idx];
+        const pbuf = ctx.pipe_bufs[@intCast(exp.buf_idx)];
+        const dst_base = exp.dst_ptr.?;
+        var stage_local: u64 = 0;
+        const stage_ptr: ?*u64 = if (ctx.diag_on) &stage_local else null;
+        const t0: u64 = if (ctx.diag_on) pipeNowNs() else 0;
+        var ok = true;
+        if (dj.is_down == 0) {
+            const row_b = gears.Gear.ptq1_0.rowBytes(exp.d_model);
+            const dst_slice = dst_base[@as(usize, dj.row_begin) * row_b .. @as(usize, dj.row_end) * row_b];
+            ok = gears.decodeBitcos1_0ToPtq1_0RowsSimd(
+                pbuf[0..exp.gu_bytes],
+                2 * @as(usize, exp.d_ff),
+                exp.d_model,
+                dj.row_begin,
+                dj.row_end,
+                dst_slice,
+                stage_ptr,
+            );
+        } else {
+            const row_b = gears.Gear.ptq1_0.rowBytes(exp.d_ff);
+            const dst_slice = dst_base[exp.ptq_gu_bytes + @as(usize, dj.row_begin) * row_b .. exp.ptq_gu_bytes + @as(usize, dj.row_end) * row_b];
+            ok = gears.decodeBitcos1_0ToPtq1_0RowsSimd(
+                pbuf[exp.gu_bytes..][0..exp.dn_bytes],
+                exp.d_model,
+                exp.d_ff,
+                dj.row_begin,
+                dj.row_end,
+                dst_slice,
+                stage_ptr,
+            );
+            if (ok and dj.copy_sc != 0 and exp.sc_bytes > 0) {
+                const ts0: u64 = if (ctx.diag_on) pipeNowNs() else 0;
+                @memcpy(
+                    dst_base[exp.ptq_gu_bytes + exp.ptq_dn_bytes ..][0..exp.sc_bytes],
+                    pbuf[exp.sc_off..][0..exp.sc_bytes],
+                );
+                if (ctx.diag_on) stage_local += pipeNowNs() - ts0;
+            }
+        }
+        if (ctx.diag_on) {
+            const elapsed = pipeNowNs() - t0;
+            delta.stage_ns += stage_local;
+            delta.decode_ns += elapsed -| stage_local;
+        }
+        if (!ok) {
+            exp.io_failed.store(1, .release);
+            self.io_err.store(1, .release);
+        }
+        if (exp.rem_dec.fetchSub(1, .acq_rel) == 1) {
+            self.finishExpert(ctx, exp);
+        }
+    }
+
+    fn tryDoOneIo(self: *BitcosPipe, ctx: RunCtx, delta: *DiagDelta) bool {
+        var dyn_buf: i16 = -1;
+        if (self.dynamic_bufs) {
+            const b = self.tryPopBuf() orelse return false;
+            dyn_buf = @intCast(b);
+        }
+        const io_idx = self.tryClaimIo() orelse {
+            if (dyn_buf >= 0) self.releaseBuf(dyn_buf);
+            return false;
+        };
+        self.runOneIo(ctx, io_idx, dyn_buf, delta);
+        return true;
+    }
+
+    /// Worker loop: runs until all `n_experts` in the current batch complete.
+    /// Prioritizes keeping up to `io_cap` UFS reads in flight while draining ready SIMD decode stripes.
+    pub fn runWorker(self: *BitcosPipe, ctx: RunCtx) DiagDelta {
+        var delta: DiagDelta = .{};
+        while (self.done_experts.load(.acquire) < self.n_experts) {
+            const has_io = self.io_next.load(.acquire) < self.n_io_jobs;
+            const has_dec = self.dec_head.load(.acquire) < self.dec_published.load(.acquire);
+            const want_io = has_io and (!has_dec or self.io_inflight.load(.acquire) < self.io_cap);
+
+            if (want_io) {
+                if (self.tryDoOneIo(ctx, &delta)) continue;
+            }
+            if (has_dec) {
+                if (self.tryClaimDec()) |dec_idx| {
+                    self.runOneDec(ctx, dec_idx, &delta);
+                    continue;
+                }
+            }
+            if (has_io) {
+                if (self.tryDoOneIo(ctx, &delta)) continue;
+            }
+            std.atomic.spinLoopHint();
+        }
+        return delta;
+    }
+};
+
 // ---------------------------------------------------------------- tests
 
 fn synthHeader(buf: *[header_bytes]u8, file_bytes: u64) void {
@@ -504,9 +982,54 @@ test "bitcos flag, variable-length bounds, and bit-exact record round-trip vs pt
     decodeRecord(&h, ent_bc, bc_rec, gu_b, dn_b);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(gu_a), std.mem.sliceAsBytes(gu_b));
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(dn_a), std.mem.sliceAsBytes(dn_b));
-    // Corrupting BITCOS header word must fail validateRecord.
+
+    // unpackBitcosRecordToPtq1 must reproduce the exact ptq1_0 record + sidecar bytes with 0 differing bits!
+    const sc_b: usize = @intCast(sidecarBytes(h.d_model, h.d_ff, 64, 16).?);
+    const sc_payload = try a.alloc(u8, sc_b);
+    defer a.free(sc_payload);
+    prng.random().bytes(sc_payload);
+    const bc_sc_rec = try a.alloc(u8, bc_gu.len + bc_dn.len + sc_b);
+    defer a.free(bc_sc_rec);
+    @memcpy(bc_sc_rec[0..bc_gu.len], bc_gu);
+    @memcpy(bc_sc_rec[bc_gu.len..][0..bc_dn.len], bc_dn);
+    @memcpy(bc_sc_rec[bc_gu.len + bc_dn.len ..][0..sc_b], sc_payload);
+    const ent_bc_sc: Entry = .{
+        .off = 8192,
+        .gate_up_bytes = @intCast(bc_gu.len),
+        .down_bytes = @intCast(bc_dn.len),
+        .gate_up_gear = .bitcos1_0,
+        .down_gear = .bitcos1_0,
+        .gu_rank = 64,
+        .dn_rank = 16,
+        .sidecar_off = @intCast(bc_gu.len + bc_dn.len),
+        .sidecar_bytes = @intCast(sc_b),
+    };
+    const unpacked_vram = try a.alloc(u8, gu_ptq1_bytes + dn_ptq1_bytes + sc_b);
+    defer a.free(unpacked_vram);
+    try std.testing.expect(unpackBitcosRecordToPtq1(&h, ent_bc_sc, bc_sc_rec, unpacked_vram));
+    // Verify 0-bit-diff against original canonical ptq1_0 weights and verbatim sidecar at ptq_gu + ptq_dn:
+    // (Note: random ptq_rec bytes can use non-canonical base-3 representations that map to the same trits,
+    // so check decoded floats are 0-bit identical AND a canonical re-pack is byte-for-byte identical!)
+    decodeRecord(&h, ent_ptq, unpacked_vram[0 .. gu_ptq1_bytes + dn_ptq1_bytes], gu_b, dn_b);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(gu_a), std.mem.sliceAsBytes(gu_b));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(dn_a), std.mem.sliceAsBytes(dn_b));
+    try std.testing.expectEqualSlices(u8, sc_payload, unpacked_vram[gu_ptq1_bytes + dn_ptq1_bytes ..][0..sc_b]);
+    // Re-encoding unpacked_vram (canonical ptq1_0) -> BITCOS -> unpack must be 100% byte-identical!
+    const bc_gu2 = try gears.encodeBitcos1_0FromPtq1(a, unpacked_vram[0..gu_ptq1_bytes], 2 * h.d_ff, h.d_model);
+    defer a.free(bc_gu2);
+    const bc_dn2 = try gears.encodeBitcos1_0FromPtq1(a, unpacked_vram[gu_ptq1_bytes..][0..dn_ptq1_bytes], h.d_model, h.d_ff);
+    defer a.free(bc_dn2);
+    try std.testing.expectEqualSlices(u8, bc_gu, bc_gu2);
+    try std.testing.expectEqualSlices(u8, bc_dn, bc_dn2);
+    const unpacked_vram2 = try a.alloc(u8, unpacked_vram.len);
+    defer a.free(unpacked_vram2);
+    try std.testing.expect(unpackBitcosRecordToPtq1(&h, ent_bc_sc, bc_sc_rec, unpacked_vram2));
+    try std.testing.expectEqualSlices(u8, unpacked_vram, unpacked_vram2);
+
+    // Corrupting BITCOS header word must fail validateRecord and unpackBitcosRecordToPtq1.
     bc_rec[0] ^= 1;
     try std.testing.expect(!validateRecord(&h, ent_bc, bc_rec));
+    try std.testing.expect(!unpackBitcosRecordToPtq1(&h, ent_bc, bc_rec, unpacked_vram));
 }
 
 test "sidecar flag, ranks, bounds, and non-empty sidecar check" {
@@ -694,4 +1217,519 @@ test "synthetic pack decodes like the GGUF" {
         try std.testing.expect(s == 1 or s == 0xFF);
     };
     std.debug.print("ts_pack: {d} experts decode identically to the GGUF\n", .{@as(usize, h.n_layers) * h.n_experts});
+}
+
+test "BitcosPipe multi-threaded 0-bit equality across M=1,2,4,20 (dynamic buffer recycling + mixed 2p)" {
+    const a = std.testing.allocator;
+    const d_model: u32 = 512;
+    const d_ff: u32 = 256;
+    const ptq_gu_b: usize = gears.Gear.ptq1_0.rowBytes(d_model) * (2 * @as(usize, d_ff));
+    const ptq_dn_b: usize = gears.Gear.ptq1_0.rowBytes(d_ff) * @as(usize, d_model);
+    const sc_b: usize = @intCast(sidecarBytes(d_model, d_ff, 64, 16).?);
+    const vram_rec_al: usize = ((ptq_gu_b + ptq_dn_b + sc_b) + 4095) & ~@as(usize, 4095);
+    const two_gu_b: usize = gears.Gear.ptq2_0.rowBytes(d_model) * (2 * @as(usize, d_ff));
+    const two_dn_b: usize = gears.Gear.ptq2_0.rowBytes(d_ff) * @as(usize, d_model);
+    const two_rec_al: usize = (two_gu_b + two_dn_b + 4095) & ~@as(usize, 4095);
+    const slot_stride: usize = @max(vram_rec_al, two_rec_al);
+
+    const n_total: usize = 20;
+    const want_slots = try a.alloc(u8, n_total * slot_stride);
+    defer a.free(want_slots);
+    @memset(want_slots, 0);
+
+    var prng = std.Random.DefaultPrng.init(0xB17C05_3333);
+    const rnd = prng.random();
+
+    // Build a temp file holding 18 BITCOS+sidecar records and 2 two-plane records at 4 KB-aligned offsets.
+    const tmp_path: [*:0]const u8 = "/tmp/tf-bitcos-pipe-test.bin";
+    const wfd = std.c.open(tmp_path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(wfd >= 0);
+    defer {
+        _ = std.c.close(wfd);
+        _ = std.c.unlink(tmp_path);
+    }
+
+    var tasks: [n_total]BitcosPipe.ExpertTask = @splat(.{});
+    var file_cur: u64 = 0;
+    var max_bc_disk: usize = 0;
+    const gu_tmp = try a.alloc(u8, ptq_gu_b);
+    defer a.free(gu_tmp);
+    const dn_tmp = try a.alloc(u8, ptq_dn_b);
+    defer a.free(dn_tmp);
+
+    for (0..n_total) |i| {
+        const is_two = (i == 3 or i == 15);
+        if (is_two) {
+            const raw = want_slots[i * slot_stride ..][0..two_rec_al];
+            rnd.bytes(raw[0 .. two_gu_b + two_dn_b]);
+            var off_w: usize = 0;
+            while (off_w < two_rec_al) {
+                const nw = std.c.pwrite(wfd, raw.ptr + off_w, two_rec_al - off_w, @intCast(file_cur + off_w));
+                try std.testing.expect(nw > 0);
+                off_w += @intCast(nw);
+            }
+            tasks[i] = .{
+                .file_off = file_cur,
+                .disk_aligned = two_rec_al,
+                .gu_bytes = @intCast(two_gu_b),
+                .dn_bytes = @intCast(two_dn_b),
+                .d_model = d_model,
+                .d_ff = d_ff,
+                .ptq_gu_bytes = ptq_gu_b,
+                .ptq_dn_bytes = ptq_dn_b,
+                .slot_idx = i,
+                .is_bitcos = false,
+                .sinfo_val = @intCast(0x4000_0000 | (i * 100)),
+                .sc_off_words = 0,
+                .sc_ranks = 0,
+            };
+            file_cur += two_rec_al;
+        } else {
+            // Generate canonical ptq1_0 via encode -> decode round-trip so want_slots has canonical bytes.
+            rnd.bytes(gu_tmp);
+            rnd.bytes(dn_tmp);
+            const bc_gu = try gears.encodeBitcos1_0FromPtq1(a, gu_tmp, 2 * @as(usize, d_ff), d_model);
+            defer a.free(bc_gu);
+            const bc_dn = try gears.encodeBitcos1_0FromPtq1(a, dn_tmp, d_model, d_ff);
+            defer a.free(bc_dn);
+            const dst_want = want_slots[i * slot_stride ..][0..vram_rec_al];
+            try std.testing.expect(gears.decodeBitcos1_0ToPtq1_0(bc_gu, 2 * @as(usize, d_ff), d_model, dst_want[0..ptq_gu_b]));
+            try std.testing.expect(gears.decodeBitcos1_0ToPtq1_0(bc_dn, d_model, d_ff, dst_want[ptq_gu_b..][0..ptq_dn_b]));
+            rnd.bytes(dst_want[ptq_gu_b + ptq_dn_b ..][0..sc_b]);
+
+            const rec_b = bc_gu.len + bc_dn.len + sc_b;
+            const rec_al = (rec_b + 4095) & ~@as(usize, 4095);
+            max_bc_disk = @max(max_bc_disk, rec_al);
+            const disk_buf = try a.alloc(u8, rec_al);
+            defer a.free(disk_buf);
+            @memset(disk_buf, 0);
+            @memcpy(disk_buf[0..bc_gu.len], bc_gu);
+            @memcpy(disk_buf[bc_gu.len..][0..bc_dn.len], bc_dn);
+            @memcpy(disk_buf[bc_gu.len + bc_dn.len ..][0..sc_b], dst_want[ptq_gu_b + ptq_dn_b ..][0..sc_b]);
+            var off_w: usize = 0;
+            while (off_w < rec_al) {
+                const nw = std.c.pwrite(wfd, disk_buf.ptr + off_w, rec_al - off_w, @intCast(file_cur + off_w));
+                try std.testing.expect(nw > 0);
+                off_w += @intCast(nw);
+            }
+            tasks[i] = .{
+                .file_off = file_cur,
+                .disk_aligned = rec_al,
+                .gu_bytes = @intCast(bc_gu.len),
+                .dn_bytes = @intCast(bc_dn.len),
+                .sc_off = @intCast(bc_gu.len + bc_dn.len),
+                .sc_bytes = @intCast(sc_b),
+                .d_model = d_model,
+                .d_ff = d_ff,
+                .ptq_gu_bytes = ptq_gu_b,
+                .ptq_dn_bytes = ptq_dn_b,
+                .slot_idx = i,
+                .is_bitcos = true,
+                .sinfo_val = @intCast(i * 100 + 7),
+                .sc_off_words = @intCast((ptq_gu_b + ptq_dn_b) >> 2),
+                .sc_ranks = 64 | (16 << 16),
+            };
+            file_cur += rec_al;
+        }
+    }
+
+    // Use only 6 pipe_bufs across 8 threads -> forces dynamic buffer recycling on M=20!
+    const n_threads: usize = 8;
+    const n_bufs: usize = 10; // > n_threads to guarantee deadlock freedom!
+    var pipe_bufs: [n_bufs][]align(4096) u8 = undefined;
+    for (&pipe_bufs) |*b| b.* = try a.alignedAlloc(u8, .fromByteUnits(4096), max_bc_disk);
+    defer for (pipe_bufs) |b| a.free(b);
+    var pack_scratch: [n_threads][]align(4096) u8 = undefined;
+    for (&pack_scratch) |*s| s.* = try a.alignedAlloc(u8, .fromByteUnits(4096), slot_stride);
+    defer for (pack_scratch) |s| a.free(s);
+
+    const got_slots = try a.alloc(u8, n_total * slot_stride);
+    defer a.free(got_slots);
+    var sinfo: [n_total]u32 = @splat(0);
+    var sc_info: [n_total * 2]u32 = @splat(0);
+    var slot_pending: [n_total]std.atomic.Value(u32) = undefined;
+    for (&slot_pending) |*p| p.* = std.atomic.Value(u32).init(0);
+
+    var pipe: BitcosPipe = .{};
+    for ([_]usize{ 1, 2, 4, n_total }) |batch_m| {
+        @memset(got_slots, 0xCC);
+        @memset(&sinfo, 0);
+        @memset(&sc_info, 0);
+        pipe.reset();
+        for (0..batch_m) |i| {
+            var t = tasks[i];
+            t.dst_ptr = got_slots.ptr + i * slot_stride;
+            slot_pending[i].store(1, .release);
+            pipe.addExpert(t);
+        }
+        pipe.prepare(n_bufs, n_threads);
+
+        const WorkerArgs = struct {
+            pipe: *BitcosPipe,
+            ctx: BitcosPipe.RunCtx,
+            delta: BitcosPipe.DiagDelta = .{},
+            fn run(self: *@This()) void {
+                self.delta = self.pipe.runWorker(self.ctx);
+            }
+        };
+        var wargs: [n_threads]WorkerArgs = undefined;
+        var threads: [n_threads - 1]std.Thread = undefined;
+        for (0..n_threads) |ti| {
+            wargs[ti] = .{
+                .pipe = &pipe,
+                .ctx = .{
+                    .dir_fd = wfd,
+                    .buf_fd = wfd,
+                    .pipe_bufs = &pipe_bufs,
+                    .pack_scratch_tid = pack_scratch[ti],
+                    .sinfo_out = &sinfo,
+                    .sc_info_out = &sc_info,
+                    .has_sidecars = true,
+                    .slot_pending = &slot_pending,
+                    .diag_on = true,
+                },
+            };
+        }
+        for (1..n_threads) |ti| {
+            threads[ti - 1] = try std.Thread.spawn(.{}, WorkerArgs.run, .{&wargs[ti]});
+        }
+        wargs[0].run();
+        for (&threads) |*th| th.join();
+
+        try std.testing.expectEqual(@as(u32, 0), pipe.io_err.load(.acquire));
+        try std.testing.expect(pipe.isDone());
+        var sum_io: u64 = 0;
+        var sum_dec: u64 = 0;
+        var sum_st: u64 = 0;
+        for (wargs) |wa| {
+            sum_io += wa.delta.io_ns;
+            sum_dec += wa.delta.decode_ns;
+            sum_st += wa.delta.stage_ns;
+        }
+        try std.testing.expect(sum_io > 0 and sum_dec > 0 and sum_st > 0);
+        for (0..batch_m) |i| {
+            try std.testing.expectEqual(@as(u32, 0), slot_pending[i].load(.acquire));
+            try std.testing.expectEqual(tasks[i].sinfo_val, sinfo[i]);
+            try std.testing.expectEqual(tasks[i].sc_off_words, sc_info[i * 2 + 0]);
+            try std.testing.expectEqual(tasks[i].sc_ranks, sc_info[i * 2 + 1]);
+            const cmp_len: usize = if (tasks[i].is_bitcos) ptq_gu_b + ptq_dn_b + sc_b else two_gu_b + two_dn_b;
+            try std.testing.expectEqualSlices(
+                u8,
+                want_slots[i * slot_stride ..][0..cmp_len],
+                got_slots[i * slot_stride ..][0..cmp_len],
+            );
+        }
+    }
+}
+
+test "BitcosPipe async ordering and slot-load vs GPU-reader race freedom" {
+    const a = std.testing.allocator;
+    const d_model: u32 = 256;
+    const d_ff: u32 = 256;
+    const ptq_gu_b: usize = gears.Gear.ptq1_0.rowBytes(d_model) * (2 * @as(usize, d_ff));
+    const ptq_dn_b: usize = gears.Gear.ptq1_0.rowBytes(d_ff) * @as(usize, d_model);
+    const sc_b: usize = @intCast(sidecarBytes(d_model, d_ff, 32, 8).?);
+    const rec_vram: usize = ptq_gu_b + ptq_dn_b + sc_b;
+    const slot_stride: usize = (rec_vram + 4095) & ~@as(usize, 4095);
+
+    const n_keys: usize = 8;
+    const n_slots: usize = 4; // Force continuous eviction + reuse across async prefetch generations!
+    const want_keys = try a.alloc(u8, n_keys * slot_stride);
+    defer a.free(want_keys);
+    @memset(want_keys, 0);
+
+    var prng = std.Random.DefaultPrng.init(0xACED_CAFE);
+    const rnd = prng.random();
+
+    const tmp_path: [*:0]const u8 = "/tmp/tf-bitcos-race-test.bin";
+    const wfd = std.c.open(tmp_path, .{ .ACCMODE = .RDWR, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o600));
+    try std.testing.expect(wfd >= 0);
+    defer {
+        _ = std.c.close(wfd);
+        _ = std.c.unlink(tmp_path);
+    }
+
+    var key_tasks: [n_keys]BitcosPipe.ExpertTask = @splat(.{});
+    var file_cur: u64 = 0;
+    var max_disk: usize = 0;
+    const gu_tmp = try a.alloc(u8, ptq_gu_b);
+    defer a.free(gu_tmp);
+    const dn_tmp = try a.alloc(u8, ptq_dn_b);
+    defer a.free(dn_tmp);
+
+    for (0..n_keys) |k| {
+        rnd.bytes(gu_tmp);
+        rnd.bytes(dn_tmp);
+        const bc_gu = try gears.encodeBitcos1_0FromPtq1(a, gu_tmp, 2 * @as(usize, d_ff), d_model);
+        defer a.free(bc_gu);
+        const bc_dn = try gears.encodeBitcos1_0FromPtq1(a, dn_tmp, d_model, d_ff);
+        defer a.free(bc_dn);
+        const wk = want_keys[k * slot_stride ..][0..slot_stride];
+        try std.testing.expect(gears.decodeBitcos1_0ToPtq1_0Simd(bc_gu, 2 * @as(usize, d_ff), d_model, wk[0..ptq_gu_b]));
+        try std.testing.expect(gears.decodeBitcos1_0ToPtq1_0Simd(bc_dn, d_model, d_ff, wk[ptq_gu_b..][0..ptq_dn_b]));
+        rnd.bytes(wk[ptq_gu_b + ptq_dn_b ..][0..sc_b]);
+
+        const rec_b = bc_gu.len + bc_dn.len + sc_b;
+        const rec_al = (rec_b + 4095) & ~@as(usize, 4095);
+        max_disk = @max(max_disk, rec_al);
+        const dbuf = try a.alloc(u8, rec_al);
+        defer a.free(dbuf);
+        @memset(dbuf, 0);
+        @memcpy(dbuf[0..bc_gu.len], bc_gu);
+        @memcpy(dbuf[bc_gu.len..][0..bc_dn.len], bc_dn);
+        @memcpy(dbuf[bc_gu.len + bc_dn.len ..][0..sc_b], wk[ptq_gu_b + ptq_dn_b ..][0..sc_b]);
+        var off_w: usize = 0;
+        while (off_w < rec_al) {
+            const nw = std.c.pwrite(wfd, dbuf.ptr + off_w, rec_al - off_w, @intCast(file_cur + off_w));
+            try std.testing.expect(nw > 0);
+            off_w += @intCast(nw);
+        }
+        key_tasks[k] = .{
+            .file_off = file_cur,
+            .disk_aligned = rec_al,
+            .gu_bytes = @intCast(bc_gu.len),
+            .dn_bytes = @intCast(bc_dn.len),
+            .sc_off = @intCast(bc_gu.len + bc_dn.len),
+            .sc_bytes = @intCast(sc_b),
+            .d_model = d_model,
+            .d_ff = d_ff,
+            .ptq_gu_bytes = ptq_gu_b,
+            .ptq_dn_bytes = ptq_dn_b,
+            .is_bitcos = true,
+            .sc_off_words = @intCast((ptq_gu_b + ptq_dn_b) >> 2),
+            .sc_ranks = 32 | (8 << 16),
+        };
+        file_cur += rec_al;
+    }
+
+    // Persistent worker pool using the exact `pipe_gate` enter / close-and-drain protocol as ExpertCache,
+    // plus a concurrent simulated GPU reader verifying zero torn reads and zero pending-slot visibility!
+    const n_bg: usize = 4;
+    const n_bufs: usize = 8;
+    var pipe_bufs: [n_bufs][]align(4096) u8 = undefined;
+    for (&pipe_bufs) |*b| b.* = try a.alignedAlloc(u8, .fromByteUnits(4096), max_disk);
+    defer for (pipe_bufs) |b| a.free(b);
+    var scratch: [n_bg + 1][]align(4096) u8 = undefined;
+    for (&scratch) |*s| s.* = try a.alignedAlloc(u8, .fromByteUnits(4096), slot_stride);
+    defer for (scratch) |s| a.free(s);
+
+    const vram_slots = try a.alloc(u8, n_slots * slot_stride);
+    defer a.free(vram_slots);
+    @memset(vram_slots, 0);
+    var sinfo: [n_slots]u32 = @splat(0);
+    var sc_info: [n_slots * 2]u32 = @splat(0);
+    var slot_pending: [n_slots]std.atomic.Value(u32) = undefined;
+    for (&slot_pending) |*p| p.* = std.atomic.Value(u32).init(0);
+
+    // Simulated GPU submit/reader synchronization:
+    // - While a victim slot is being prefetched/decoded, its key is unpublished (`slot_key == -1`)
+    //   and the GPU is ONLY submitted slots that are published and NOT targeted by any active load.
+    const Shared = struct {
+        pipe: BitcosPipe = .{},
+        pipe_gate: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+        gen: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        stop: std.atomic.Value(bool) = std.atomic.Value(bool).init(false),
+        gpu_cmd_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        gpu_done_seq: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        gpu_read_slot: usize = 0,
+        gpu_expect_key: usize = 0,
+        gpu_mismatches: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
+        fd: std.c.fd_t,
+        pipe_bufs: []const []align(4096) u8,
+        scratch: []const []align(4096) u8,
+        vram_slots: []u8,
+        want_keys: []const u8,
+        slot_stride: usize,
+        rec_vram: usize,
+        sinfo: []u32,
+        sc_info: []u32,
+        slot_pending: []std.atomic.Value(u32),
+
+        fn enterGate(self: *@This(), g: u32) bool {
+            while (true) {
+                const v = self.pipe_gate.load(.acquire);
+                if (@as(u32, @intCast(v >> 32)) != g or (v & 1) == 0) return false;
+                if (self.pipe_gate.cmpxchgWeak(v, v + 2, .acq_rel, .acquire) == null) return true;
+            }
+        }
+        fn leaveGate(self: *@This()) void {
+            _ = self.pipe_gate.fetchSub(2, .acq_rel);
+        }
+        fn closeAndDrainGate(self: *@This()) void {
+            _ = self.pipe_gate.fetchAnd(~@as(u64, 1), .acq_rel);
+            while (((self.pipe_gate.load(.acquire) >> 1) & 0x7FFF_FFFF) != 0) {
+                std.atomic.spinLoopHint();
+            }
+        }
+        fn bgWorker(self: *@This(), tid: usize) void {
+            var last_g: u32 = 0;
+            while (!self.stop.load(.acquire)) {
+                const g = self.gen.load(.acquire);
+                if (g == last_g) {
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
+                last_g = g;
+                if (!self.enterGate(g)) continue;
+                defer self.leaveGate();
+                _ = self.pipe.runWorker(.{
+                    .dir_fd = self.fd,
+                    .buf_fd = self.fd,
+                    .pipe_bufs = self.pipe_bufs,
+                    .pack_scratch_tid = self.scratch[tid],
+                    .sinfo_out = self.sinfo,
+                    .sc_info_out = self.sc_info,
+                    .has_sidecars = true,
+                    .slot_pending = self.slot_pending,
+                    .diag_on = false,
+                });
+            }
+        }
+        fn gpuReader(self: *@This()) void {
+            var seen_seq: u32 = 0;
+            while (!self.stop.load(.acquire)) {
+                const seq = self.gpu_cmd_seq.load(.acquire);
+                if (seq == seen_seq) {
+                    std.atomic.spinLoopHint();
+                    continue;
+                }
+                seen_seq = seq;
+                const sl = self.gpu_read_slot;
+                const k = self.gpu_expect_key;
+                var bad = (self.slot_pending[sl].load(.acquire) != 0);
+                if (self.sinfo[sl] != @as(u32, @intCast(k * 1000 + sl))) bad = true;
+                if (!bad) {
+                    const got = self.vram_slots[sl * self.slot_stride ..][0..self.rec_vram];
+                    const want = self.want_keys[k * self.slot_stride ..][0..self.rec_vram];
+                    if (!std.mem.eql(u8, got, want)) bad = true;
+                }
+                if (bad) _ = self.gpu_mismatches.fetchAdd(1, .release);
+                self.gpu_done_seq.store(seq, .release);
+            }
+        }
+    };
+
+    var sh: Shared = .{
+        .fd = wfd,
+        .pipe_bufs = &pipe_bufs,
+        .scratch = &scratch,
+        .vram_slots = vram_slots,
+        .want_keys = want_keys,
+        .slot_stride = slot_stride,
+        .rec_vram = rec_vram,
+        .sinfo = &sinfo,
+        .sc_info = &sc_info,
+        .slot_pending = &slot_pending,
+    };
+    var bg_threads: [n_bg]std.Thread = undefined;
+    for (0..n_bg) |i| {
+        bg_threads[i] = try std.Thread.spawn(.{}, Shared.bgWorker, .{ &sh, i + 1 });
+    }
+    const gpu_th = try std.Thread.spawn(.{}, Shared.gpuReader, .{&sh});
+    defer {
+        sh.stop.store(true, .release);
+        for (&bg_threads) |*th| th.join();
+        gpu_th.join();
+    }
+
+    // Run 64 rapid overlapped async prefetch + GPU-read cycles:
+    // While the GPU reads `cur_slot` (just published), background workers simultaneously overwrite
+    // the disjoint `next_slot` with a new BITCOS expert! Verify 0 torn reads & 0 races.
+    var slot_key: [n_slots]i32 = @splat(-1);
+    var gen_cur: u32 = 0;
+    var cmd_seq: u32 = 0;
+    var cur_slot: usize = 0;
+    var cur_key: usize = 0;
+
+    // Seed initial slot 0 with key 0 synchronously.
+    sh.pipe.reset();
+    var t0 = key_tasks[0];
+    t0.slot_idx = 0;
+    t0.dst_ptr = vram_slots.ptr;
+    t0.sinfo_val = 0;
+    slot_pending[0].store(1, .release);
+    sh.pipe.addExpert(t0);
+    sh.pipe.prepare(n_bufs, n_bg + 1);
+    gen_cur += 1;
+    sh.pipe_gate.store((@as(u64, gen_cur) << 32) | 1, .release);
+    sh.gen.store(gen_cur, .release);
+    if (sh.enterGate(gen_cur)) {
+        _ = sh.pipe.runWorker(.{
+            .dir_fd = wfd,
+            .buf_fd = wfd,
+            .pipe_bufs = &pipe_bufs,
+            .pack_scratch_tid = scratch[0],
+            .sinfo_out = &sinfo,
+            .sc_info_out = &sc_info,
+            .has_sidecars = true,
+            .slot_pending = &slot_pending,
+            .diag_on = false,
+        });
+        sh.leaveGate();
+    }
+    while (!sh.pipe.isDone()) std.atomic.spinLoopHint();
+    sh.closeAndDrainGate();
+    slot_key[0] = 0;
+
+    for (1..65) |step| {
+        const next_slot: usize = step % n_slots;
+        const next_key: usize = step % n_keys;
+        // 1) Unpublish victim slot BEFORE starting async prefetch (so GPU can never see it while loading).
+        slot_key[next_slot] = -1;
+        @memset(vram_slots[next_slot * slot_stride ..][0..rec_vram], 0xEE); // poison before decode
+        slot_pending[next_slot].store(1, .release);
+
+        sh.pipe.reset();
+        var tn = key_tasks[next_key];
+        tn.slot_idx = next_slot;
+        tn.dst_ptr = vram_slots.ptr + next_slot * slot_stride;
+        tn.sinfo_val = @intCast(next_key * 1000 + next_slot);
+        sh.pipe.addExpert(tn);
+        sh.pipe.prepare(n_bufs, n_bg + 1);
+        gen_cur += 1;
+        sh.pipe_gate.store((@as(u64, gen_cur) << 32) | 1, .release);
+        sh.gen.store(gen_cur, .release);
+
+        // 2) Concurrently submit `cur_slot` (published & disjoint from unpublished `next_slot`!) to simulated GPU reader!
+        try std.testing.expectEqual(@as(i32, @intCast(cur_key)), slot_key[cur_slot]);
+        try std.testing.expectEqual(@as(i32, -1), slot_key[next_slot]);
+        sh.gpu_read_slot = cur_slot;
+        sh.gpu_expect_key = cur_key;
+        cmd_seq += 1;
+        sh.gpu_cmd_seq.store(cmd_seq, .release);
+
+        // 3) Wait for GPU read of `cur_slot` AND finish async prefetch of `next_slot`.
+        while (sh.gpu_done_seq.load(.acquire) < cmd_seq) std.atomic.spinLoopHint();
+        if (sh.enterGate(gen_cur)) {
+            _ = sh.pipe.runWorker(.{
+                .dir_fd = wfd,
+                .buf_fd = wfd,
+                .pipe_bufs = &pipe_bufs,
+                .pack_scratch_tid = scratch[0],
+                .sinfo_out = &sinfo,
+                .sc_info_out = &sc_info,
+                .has_sidecars = true,
+                .slot_pending = &slot_pending,
+                .diag_on = false,
+            });
+            sh.leaveGate();
+        }
+        while (!sh.pipe.isDone()) std.atomic.spinLoopHint();
+        sh.closeAndDrainGate();
+        try std.testing.expectEqual(@as(u32, 0), sh.pipe.io_err.load(.acquire));
+        try std.testing.expectEqual(@as(u32, 0), slot_pending[next_slot].load(.acquire));
+
+        // 4) Publish `next_slot` only after closeAndDrainGate()!
+        slot_key[next_slot] = @intCast(next_key);
+        cur_slot = next_slot;
+        cur_key = next_key;
+    }
+
+    // Final GPU read of the last published slot.
+    sh.gpu_read_slot = cur_slot;
+    sh.gpu_expect_key = cur_key;
+    cmd_seq += 1;
+    sh.gpu_cmd_seq.store(cmd_seq, .release);
+    while (sh.gpu_done_seq.load(.acquire) < cmd_seq) std.atomic.spinLoopHint();
+    try std.testing.expectEqual(@as(u32, 0), sh.gpu_mismatches.load(.acquire));
 }

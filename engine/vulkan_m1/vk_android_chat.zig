@@ -131,6 +131,7 @@ fn getenvSlice(name: [*:0]const u8) ?[]const u8 {
 fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
     return perf.computeLoadSig(.{
         .ts_pack = getenvSlice("TF_VK_TS_PACK"),
+        .bitcos_unpack = getenvSlice("TF_VK_BITCOS_UNPACK"),
         .heretic_edit = getenvSlice("TF_VK_HERETIC_EDIT"),
         .heretic_experts_only = getenvSlice("TF_VK_HERETIC_EXPERTS_ONLY"),
         .heretic_scale = getenvSlice("TF_VK_HERETIC_SCALE"),
@@ -626,6 +627,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
     const loads_pre = eng.ec.loads;
+    eng.resetMissDiagPhase();
     var chunked_tokens: usize = 0;
     const chunk_max: usize = eng.prefillChunkTokens();
     var ck_i: usize = prefill_start;
@@ -705,6 +707,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         chunked_tokens,
         eng.ec.loads - loads_pre,
     });
+    eng.printMissDiagPhase("prefill");
+    eng.resetMissDiagPhase();
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
@@ -1181,5 +1185,6 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
+    eng.printMissDiagPhase("decode");
     eng.printCacheAuditSummary();
 }

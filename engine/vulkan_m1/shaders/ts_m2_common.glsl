@@ -163,41 +163,51 @@ void rows4_dot(uvec4 row_w, uint nb, uint planes, uint buf_id, bool two, LaneMap
 #ifdef TS_BITCOS_1P
 #include "ts_bitcos_common.glsl"
 
-#define TS_ROW_BC_M2(BUF, NZP, SCP, BLK, SBIT, TWO, RA_C, RB_C)                                     \
-    {                                                                                               \
-        vec4 _t;                                                                                    \
-        float _d;                                                                                   \
-        TS_BC_DECODE_ROW_BLK(BUF, NZP, SCP, BLK, SBIT, sign_base, w_idx, b_off, pmask, _t, _d)      \
-        RA_C = fma(dot(_t, xa) - sa, _d, RA_C);                                                     \
-        if (TWO) RB_C = fma(dot(_t, xb) - sb, _d, RB_C);                                            \
+#define TS_ROWS4_BC_PAIR(BUF, NZ_PA, NZ_PB, SC_PA, SC_PB, SBITA, SBITB, TWO, END_BAR, RA0, RA1, RB0, RB1) \
+    for (uint blk0 = 0u; blk0 < nb; blk0 += 16u) {                                                        \
+        uint chunk_nb = min(16u, nb - blk0);                                                              \
+        TS_BC_STAGE_PAIR_CHUNK(BUF, NZ_PA, NZ_PB, SC_PA, SC_PB, blk0, chunk_nb, SBITA, SBITB, sign_base, hid, lane) \
+        barrier();                                                                                        \
+        for (uint b = 0u; b < chunk_nb; ++b) {                                                            \
+            uint blk = blk0 + b;                                                                          \
+            vec4 xa = XV(xa4 + blk * 32u + lane);                                                         \
+            vec4 xb = TWO ? XV(xb4 + blk * 32u + lane) : vec4(0.0);                                       \
+            float sa = (xa.x + xa.y) + (xa.z + xa.w);                                                     \
+            float sb = TWO ? ((xb.x + xb.y) + (xb.z + xb.w)) : 0.0;                                       \
+            {                                                                                             \
+                vec4 _t; float _d;                                                                        \
+                TS_BC_DECODE_SLM_ROW(hid, 0u, 0u, 0u, b, w_idx, b_off, pmask, _t, _d)                     \
+                RA0 = fma(dot(_t, xa) - sa, _d, RA0);                                                     \
+                if (TWO) RB0 = fma(dot(_t, xb) - sb, _d, RB0);                                            \
+            }                                                                                             \
+            {                                                                                             \
+                vec4 _t; float _d;                                                                        \
+                TS_BC_DECODE_SLM_ROW(hid, 64u, 16u, 66u, b, w_idx, b_off, pmask, _t, _d)                  \
+                RA1 = fma(dot(_t, xa) - sa, _d, RA1);                                                     \
+                if (TWO) RB1 = fma(dot(_t, xb) - sb, _d, RB1);                                            \
+            }                                                                                             \
+        }                                                                                                 \
+        if ((END_BAR) || (blk0 + 16u < nb)) barrier();                                                    \
     }
 
-#define TS_ROWS4_BC_BODY(TWO, BUF)                                                                  \
-    uint nb4 = nb * 4u;                                                                             \
-    uint sc_rw = nb >> 1u;                                                                          \
-    uint nz_base = mat_base + 1u + n_rows;                                                          \
-    uint sc_base = nz_base + n_rows * nb4;                                                          \
-    uint sign_base = sc_base + n_rows * sc_rw;                                                      \
-    uvec4 nz_p = uvec4(nz_base) + rows * nb4;                                                       \
-    uvec4 sc_p = uvec4(sc_base) + rows * sc_rw;                                                     \
-    uint sbit0 = TS_LOAD_W(BUF, mat_base + 1u + rows.x);                                            \
-    uint sbit1 = TS_LOAD_W(BUF, mat_base + 1u + rows.y);                                            \
-    uint sbit2 = TS_LOAD_W(BUF, mat_base + 1u + rows.z);                                            \
-    uint sbit3 = TS_LOAD_W(BUF, mat_base + 1u + rows.w);                                            \
-    uint w_idx = lane >> 3u;                                                                        \
-    uint b_off = (lane & 7u) << 2u;                                                                 \
-    uint pmask = (1u << b_off) - 1u;                                                                \
-    for (uint blk = 0u; blk < nb; ++blk) {                                                          \
-        vec4 xa = XV(xa4 + blk * 32u + lane);                                                       \
-        vec4 xb = TWO ? XV(xb4 + blk * 32u + lane) : vec4(0.0);                                     \
-        float sa = (xa.x + xa.y) + (xa.z + xa.w);                                                   \
-        float sb = TWO ? ((xb.x + xb.y) + (xb.z + xb.w)) : 0.0;                                     \
-        uint bo = blk * 4u;                                                                         \
-        TS_ROW_BC_M2(BUF, nz_p.x + bo, sc_p.x, blk, sbit0, TWO, ra.x, rb.x)                         \
-        TS_ROW_BC_M2(BUF, nz_p.y + bo, sc_p.y, blk, sbit1, TWO, ra.y, rb.y)                         \
-        TS_ROW_BC_M2(BUF, nz_p.z + bo, sc_p.z, blk, sbit2, TWO, ra.z, rb.z)                         \
-        TS_ROW_BC_M2(BUF, nz_p.w + bo, sc_p.w, blk, sbit3, TWO, ra.w, rb.w)                         \
-    }
+#define TS_ROWS4_BC_BODY(TWO, BUF)                                                                        \
+    uint hid = gl_LocalInvocationID.x >> 5u;                                                              \
+    uint nb4 = nb * 4u;                                                                                   \
+    uint sc_rw = nb >> 1u;                                                                                \
+    uint nz_base = mat_base + 1u + n_rows;                                                                \
+    uint sc_base = nz_base + n_rows * nb4;                                                                \
+    uint sign_base = sc_base + n_rows * sc_rw;                                                            \
+    uvec4 nz_p = uvec4(nz_base) + rows * nb4;                                                             \
+    uvec4 sc_p = uvec4(sc_base) + rows * sc_rw;                                                           \
+    uint sbit0 = TS_LOAD_W(BUF, mat_base + 1u + rows.x);                                                  \
+    uint sbit1 = TS_LOAD_W(BUF, mat_base + 1u + rows.y);                                                  \
+    uint sbit2 = TS_LOAD_W(BUF, mat_base + 1u + rows.z);                                                  \
+    uint sbit3 = TS_LOAD_W(BUF, mat_base + 1u + rows.w);                                                  \
+    uint w_idx = lane >> 3u;                                                                              \
+    uint b_off = (lane & 7u) << 2u;                                                                       \
+    uint pmask = (1u << b_off) - 1u;                                                                      \
+    TS_ROWS4_BC_PAIR(BUF, nz_p.x, nz_p.y, sc_p.x, sc_p.y, sbit0, sbit1, TWO, true,  ra.x, ra.y, rb.x, rb.y) \
+    TS_ROWS4_BC_PAIR(BUF, nz_p.z, nz_p.w, sc_p.z, sc_p.w, sbit2, sbit3, TWO, false, ra.z, ra.w, rb.z, rb.w)
 
 void rows4_bc_two_b0(uint mat_base, uint n_rows, uvec4 rows, uint nb, uint lane, uint xa4, uint xb4, inout vec4 ra, inout vec4 rb) { TS_ROWS4_BC_BODY(true,  0u) }
 void rows4_bc_two_b1(uint mat_base, uint n_rows, uvec4 rows, uint nb, uint lane, uint xa4, uint xb4, inout vec4 ra, inout vec4 rb) { TS_ROWS4_BC_BODY(true,  1u) }

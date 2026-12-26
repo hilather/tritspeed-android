@@ -539,6 +539,98 @@ int main(void) {
         fails += compare_exact("moe_ptq_down_mb_sc_bc", ys_p_p, ys_b_p, 16 * D * 2, 1);
     }
 
+    // --- 9: Non-multiple-of-4/8 odd-tail `n` uniform-barrier check across M2 + MB BITCOS ---
+    {
+        // MI_ODD=5 (< 8) and D_ODD=9 (< 16) force half 1 inactive (active_half=false) AND clamped rows
+        // on the tail workgroup of gate_up_m2, down_m2, gate_up_mb, and down_mb!
+        const uint32_t MI_ODD = 5u;
+        const uint32_t D_ODD = 9u;
+        const uint32_t OFF_GU = 2u * 1024u * 1024u;
+        const uint32_t OFF_DN = 3u * 1024u * 1024u;
+
+        int8_t *ot_gu = (int8_t *)malloc((size_t)(2u * MI_ODD) * D);
+        uint16_t *os_gu = (uint16_t *)malloc((size_t)(2u * MI_ODD) * NB_GU * 2u);
+        int8_t *ot_dn = (int8_t *)malloc((size_t)D_ODD * MI);
+        uint16_t *os_dn = (uint16_t *)malloc((size_t)D_ODD * NB_DN * 2u);
+        fill_trits(ot_gu, os_gu, 2u * MI_ODD, D, 507u, 1);
+        fill_trits(ot_dn, os_dn, D_ODD, MI, 507u, 1);
+
+        size_t op_gu_b, ob_gu_b, op_dn_b, ob_dn_b;
+        uint8_t *op_gu = encode_ptq1_matrix(ot_gu, os_gu, 2u * MI_ODD, D, &op_gu_b);
+        uint8_t *ob_gu = encode_bitcos1_matrix(ot_gu, os_gu, 2u * MI_ODD, D, &ob_gu_b);
+        uint8_t *op_dn = encode_ptq1_matrix(ot_dn, os_dn, D_ODD, MI, &op_dn_b);
+        uint8_t *ob_dn = encode_bitcos1_matrix(ot_dn, os_dn, D_ODD, MI, &ob_dn_b);
+
+        // Slot 4: odd gate_up matrix (2*MI_ODD x D) in W0.
+        memcpy(p_wp[0] + OFF_GU, op_gu, op_gu_b);
+        memcpy(b_wp[0] + OFF_GU, ob_gu, ob_gu_b);
+        p_sinfo[4] = encode_sinfo(OFF_GU / 4u, 0u, 0);
+        b_sinfo[4] = encode_sinfo(OFF_GU / 4u, 0u, 0);
+
+        // Slot 5: odd down matrix (D_ODD x MI) in W0. Since D_ODD < 128, ptq1_0 down reads at rec_base + 0;
+        // bitcos1_0 down reads at rec_base + W[rec_base], so prefix a 1-word header stub (value 1) before ob_dn.
+        uint32_t stub_words = 1u;
+        memcpy(p_wp[0] + OFF_DN, op_dn, op_dn_b);
+        memcpy(b_wp[0] + OFF_DN, &stub_words, 4u);
+        memcpy(b_wp[0] + OFF_DN + 4u, ob_dn, ob_dn_b);
+        p_sinfo[5] = encode_sinfo(OFF_DN / 4u, 0u, 0);
+        b_sinfo[5] = encode_sinfo(OFF_DN / 4u, 0u, 0);
+
+        free(ot_gu); free(os_gu); free(ot_dn); free(os_dn);
+        free(op_gu); free(ob_gu); free(op_dn); free(ob_dn);
+
+        // Reuse union[0] / tile[0] for slot 4 (gate_up) and union[1] / tile[1] for slot 5 (down).
+        const uint32_t u_odd_gu[1][4] = { { 4u, 0u, 0u, 0u } };
+        const uint32_t u_odd_dn[1][4] = { { 5u, 0u, 0u, 0u } };
+        const uint32_t t_odd_gu[1][4] = { { 4u, 0u, 4u, 0u } };
+        const uint32_t t_odd_dn[1][4] = { { 5u, 0u, 4u, 0u } };
+
+        int32_t s_gu_m2_p = tf_vk_l0_make_set(vk,  0, (int32_t[]){ b_x, p_w[0], p_w[1], b_union, b_p_sinfo, b_h_p, p_w[2], p_w[3] }, 8);
+        int32_t s_gu_m2_b = tf_vk_l0_make_set(vk,  8, (int32_t[]){ b_x, b_w[0], b_w[1], b_union, b_b_sinfo, b_h_b, b_w[2], b_w[3] }, 8);
+        int32_t s_dn_m2_p = tf_vk_l0_make_set(vk,  1, (int32_t[]){ b_hr, p_w[0], p_w[1], b_union, b_p_sinfo, b_ys_p, p_w[2], p_w[3] }, 8);
+        int32_t s_dn_m2_b = tf_vk_l0_make_set(vk,  9, (int32_t[]){ b_hr, b_w[0], b_w[1], b_union, b_b_sinfo, b_ys_b, b_w[2], b_w[3] }, 8);
+        int32_t s_gu_mb_p = tf_vk_l0_make_set(vk,  4, (int32_t[]){ b_x, p_w[0], p_w[1], b_tiles, b_pairs, b_p_sinfo, b_h_p, p_w[2], p_w[3] }, 9);
+        int32_t s_gu_mb_b = tf_vk_l0_make_set(vk, 12, (int32_t[]){ b_x, b_w[0], b_w[1], b_tiles, b_pairs, b_b_sinfo, b_h_b, b_w[2], b_w[3] }, 9);
+        int32_t s_dn_mb_p = tf_vk_l0_make_set(vk,  5, (int32_t[]){ b_hr, p_w[0], p_w[1], b_tiles, b_pairs, b_p_sinfo, b_ys_p, p_w[2], p_w[3] }, 9);
+        int32_t s_dn_mb_b = tf_vk_l0_make_set(vk, 13, (int32_t[]){ b_hr, b_w[0], b_w[1], b_tiles, b_pairs, b_b_sinfo, b_ys_b, b_w[2], b_w[3] }, 9);
+
+        memcpy(um, u_odd_gu, sizeof(u_odd_gu));
+        memset(h_p_p, 0, 16 * MI_ODD * 4); memset(h_b_p, 0, 16 * MI_ODD * 4);
+        PcTsM2 pc_gu_odd = { 1, TOPK, MI_ODD, D };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, 0, s_gu_m2_p, &pc_gu_odd, sizeof(pc_gu_odd), (MI_ODD + 3) / 4, 1, 1);
+        tf_vk_l0_dispatch(vk, 8, s_gu_m2_b, &pc_gu_odd, sizeof(pc_gu_odd), (MI_ODD + 3) / 4, 1, 1);
+        if (tf_vk_l0_submit_wait(vk) != 0) { fprintf(stderr, "submit failed (odd gu M2)\n"); return 2; }
+        fails += compare_exact("moe_ptq_gate_up_m2_bc_odd", h_p_p, h_b_p, 16 * MI_ODD * 4, 0);
+
+        memcpy(um, u_odd_dn, sizeof(u_odd_dn));
+        memset(ys_p_p, 0, 16 * D_ODD * 2); memset(ys_b_p, 0, 16 * D_ODD * 2);
+        PcTsM2 pc_dn_odd = { 1, TOPK, D_ODD, MI };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, 1, s_dn_m2_p, &pc_dn_odd, sizeof(pc_dn_odd), (D_ODD + 7) / 8, 1, 1);
+        tf_vk_l0_dispatch(vk, 9, s_dn_m2_b, &pc_dn_odd, sizeof(pc_dn_odd), (D_ODD + 7) / 8, 1, 1);
+        if (tf_vk_l0_submit_wait(vk) != 0) { fprintf(stderr, "submit failed (odd dn M2)\n"); return 2; }
+        fails += compare_exact("moe_ptq_down_m2_bc_odd", ys_p_p, ys_b_p, 16 * D_ODD * 2, 1);
+
+        memcpy(tm, t_odd_gu, sizeof(t_odd_gu));
+        memset(h_p_p, 0, 16 * MI_ODD * 4); memset(h_b_p, 0, 16 * MI_ODD * 4);
+        PcTsMb pc_gu_mb_odd = { 1, MI_ODD, D, 0 };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk,  4, s_gu_mb_p, &pc_gu_mb_odd, sizeof(pc_gu_mb_odd), (MI_ODD + 1) / 2, 1, 1);
+        tf_vk_l0_dispatch(vk, 12, s_gu_mb_b, &pc_gu_mb_odd, sizeof(pc_gu_mb_odd), (MI_ODD + 1) / 2, 1, 1);
+        if (tf_vk_l0_submit_wait(vk) != 0) { fprintf(stderr, "submit failed (odd gu MB)\n"); return 2; }
+        fails += compare_exact("moe_ptq_gate_up_mb_bc_odd", h_p_p, h_b_p, 16 * MI_ODD * 4, 0);
+
+        memcpy(tm, t_odd_dn, sizeof(t_odd_dn));
+        memset(ys_p_p, 0, 16 * D_ODD * 2); memset(ys_b_p, 0, 16 * D_ODD * 2);
+        PcTsMb pc_dn_mb_odd = { 1, D_ODD, MI, 0 };
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk,  5, s_dn_mb_p, &pc_dn_mb_odd, sizeof(pc_dn_mb_odd), (D_ODD + 3) / 4, 1, 1);
+        tf_vk_l0_dispatch(vk, 13, s_dn_mb_b, &pc_dn_mb_odd, sizeof(pc_dn_mb_odd), (D_ODD + 3) / 4, 1, 1);
+        if (tf_vk_l0_submit_wait(vk) != 0) { fprintf(stderr, "submit failed (odd dn MB)\n"); return 2; }
+        fails += compare_exact("moe_ptq_down_mb_bc_odd", ys_p_p, ys_b_p, 16 * D_ODD * 2, 1);
+    }
+
     tf_vk_l0_close(vk);
     for (int i = 0; i < 18; ++i) free(spv_mem[i]);
     if (fails == 0) {

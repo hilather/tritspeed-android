@@ -38,6 +38,10 @@ final class EngineSetup {
     static final String PREF_PIN_PCT = "expert_pin_pct";         // 0..80, default 50
     static final String PREF_TOP6 = "experts_top6";              // default false: top-8 experts
     static final String PREF_HERETIC = "heretic_edit";           // default true: use the Heretic pack when present
+    static final String PREF_BITCOS_PACK = "bitcos_pack";        // default false: opt-in lossless BITCOS 1-plane pack
+    static final boolean DEFAULT_BITCOS_PACK = false;
+    static final String PREF_BITCOS_UNPACK = "bitcos_unpack";    // default false: opt-in CPU unpack BITCOS -> ptq1_0 on cache load
+    static final boolean DEFAULT_BITCOS_UNPACK = false;
     static final String PREF_PACE_MODE = "pace_mode";            // "auto" | "off" | "fixed"
     static final String PREF_PACE_FIXED_TPS = "pace_fixed_tps";  // 4..30, default 8
     static final String PREF_COOL_MODE = "cool_mode";            // Item 8: one-tap Cool mode (10 tok/s + 400 ms read pace)
@@ -58,6 +62,7 @@ final class EngineSetup {
     static final int MAX_CACHE_12GB_NPU_MB = 3584;
     static final String TWINPLANE_PACK_NAME = "experts_ts.bin";
     static final String TWINPLANE_FALLBACK_PATH = "/data/local/tmp/experts_ts.bin";
+    static final String TWINPLANE_BITCOS_FALLBACK_PATH = "/data/local/tmp/experts_ts_bitcos.bin";
     static final String TERNARY_BODY_PACK_NAME = "body_ts.bin";
     static final String HERETIC_EXPERTS_PACK_NAME = "heretic_experts.tshe";
     static final String HERETIC_EXPERTS_ALT_NAME = "heretic_qwen4_nocol_experts_only.tshe";
@@ -383,15 +388,55 @@ final class EngineSetup {
         return (int) Math.min(cap, memAvailMb - reserve);
     }
 
+    /** Opt-in lossless BITCOS 1-plane expert pack (default off until phone exactness + speed gate passes). */
+    static boolean bitcosPackOn(Context c) {
+        return prefs(c).getBoolean(PREF_BITCOS_PACK, DEFAULT_BITCOS_PACK);
+    }
+
+    /** Opt-in CPU unpack of BITCOS 1-plane experts to plain ptq1_0 on first cache load (default off). */
+    static boolean bitcosUnpackOn(Context c) {
+        return prefs(c).getBoolean(PREF_BITCOS_UNPACK, DEFAULT_BITCOS_UNPACK);
+    }
+
+    /** Companion BITCOS pack filename for a standard pack (e.g. experts_oneplane.bin -> experts_oneplane_bitcos.bin). */
+    static String bitcosPackName(String baseName) {
+        String name = (baseName == null || baseName.isEmpty()) ? TWINPLANE_PACK_NAME : baseName;
+        if (name.endsWith("_bitcos.bin")) return name;
+        if (name.endsWith(".bin")) return name.substring(0, name.length() - 4) + "_bitcos.bin";
+        return name + "_bitcos.bin";
+    }
+
     /** Pure-Java helper: locates the active model's pack file (from manifest) in modelDir, with optional fallback. */
     static File resolveModelPack(ModelCatalog.ModelEntry entry, File modelDir, File twinplaneFallbackFile) {
+        return resolveModelPack(entry, modelDir, twinplaneFallbackFile, false, null);
+    }
+
+    /** Pure-Java helper: resolves the active model's pack, preferring the companion BITCOS pack when {@code wantBitcos} is true. */
+    static File resolveModelPack(ModelCatalog.ModelEntry entry, File modelDir, File twinplaneFallbackFile,
+                                 boolean wantBitcos) {
+        return resolveModelPack(entry, modelDir, twinplaneFallbackFile, wantBitcos, null);
+    }
+
+    static File resolveModelPack(ModelCatalog.ModelEntry entry, File modelDir, File twinplaneFallbackFile,
+                                 boolean wantBitcos, File twinplaneBitcosFallbackFile) {
         String packName = (entry != null && entry.packFile != null && !entry.packFile.isEmpty())
                 ? entry.packFile : TWINPLANE_PACK_NAME;
+        boolean allowFallback = (entry == null || entry.packKind == ModelCatalog.PackKind.TWINPLANE);
+        if (wantBitcos) {
+            if (modelDir != null) {
+                File bcLocal = new File(modelDir, bitcosPackName(packName));
+                if (bcLocal.isFile() && bcLocal.canRead() && bcLocal.length() > 0L) return bcLocal;
+            }
+            if (allowFallback && twinplaneBitcosFallbackFile != null
+                    && twinplaneBitcosFallbackFile.isFile() && twinplaneBitcosFallbackFile.canRead()
+                    && twinplaneBitcosFallbackFile.length() > 0L) {
+                return twinplaneBitcosFallbackFile;
+            }
+        }
         if (modelDir != null) {
             File local = new File(modelDir, packName);
             if (local.isFile() && local.canRead() && local.length() > 0L) return local;
         }
-        boolean allowFallback = (entry == null || entry.packKind == ModelCatalog.PackKind.TWINPLANE);
         if (allowFallback && twinplaneFallbackFile != null
                 && twinplaneFallbackFile.isFile() && twinplaneFallbackFile.canRead() && twinplaneFallbackFile.length() > 0L) {
             return twinplaneFallbackFile;
@@ -401,12 +446,13 @@ final class EngineSetup {
 
     /** Pure-Java helper: locates a readable experts_ts.bin in modelDir first, then fallbackFile. */
     static File resolveTwinplanePack(File modelDir, File fallbackFile) {
-        return resolveModelPack(null, modelDir, fallbackFile);
+        return resolveModelPack(null, modelDir, fallbackFile, false, null);
     }
 
     static File activeModelPackFile(Context c) {
         ModelCatalog.ModelEntry active = activeModel(c);
-        return resolveModelPack(active, modelDir(c), new File(TWINPLANE_FALLBACK_PATH));
+        return resolveModelPack(active, modelDir(c), new File(TWINPLANE_FALLBACK_PATH),
+                bitcosPackOn(c), new File(TWINPLANE_BITCOS_FALLBACK_PATH));
     }
 
     static File twinplanePackFile(Context c) {
@@ -621,7 +667,9 @@ final class EngineSetup {
         boolean allowHeretic = active == null ? hereticOn(c) : (active.hereticEdit && hereticOn(c));
         boolean isOnePlane = active != null && active.packKind == ModelCatalog.PackKind.ONEPLANE;
         boolean effectiveTwoBit = !isOnePlane && twoBitExperts;
-        File packFile = effectiveTwoBit ? null : resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
+        boolean wantBitcos = bitcosPackOn(c);
+        File packFile = effectiveTwoBit ? null : resolveModelPack(active, activeDir,
+                new File(TWINPLANE_FALLBACK_PATH), wantBitcos, new File(TWINPLANE_BITCOS_FALLBACK_PATH));
         boolean usePack = (packFile != null);
         File ternaryBodyFile = resolveTernaryBodyPack(active, activeDir);
         boolean useTernaryBody = (ternaryBodyFile != null);
@@ -649,6 +697,8 @@ final class EngineSetup {
             }
             if (usePack) {
                 Os.setenv("TF_VK_TS_PACK", packFile.getAbsolutePath(), true);
+                if (bitcosUnpackOn(c)) Os.setenv("TF_VK_BITCOS_UNPACK", "2", true);
+                else Os.unsetenv("TF_VK_BITCOS_UNPACK");
                 Os.setenv("TF_VK_PREFILL_CHUNK", "512", true);
                 Os.setenv("TF_VK_PREFILL_MOE_MB", "1", true);
                 Os.setenv("TF_VK_PREFILL_MB", "1", true);
@@ -668,6 +718,7 @@ final class EngineSetup {
                 }
             } else {
                 Os.unsetenv("TF_VK_TS_PACK");
+                Os.unsetenv("TF_VK_BITCOS_UNPACK");
                 Os.unsetenv("TF_VK_HERETIC_EDIT");
                 Os.unsetenv("TF_VK_HERETIC_EXPERTS_ONLY");
                 Os.unsetenv("TF_VK_GDN_CHUNK");

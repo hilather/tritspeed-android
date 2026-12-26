@@ -1042,6 +1042,7 @@ test "5e: Permanent pinned slots are never evicted under heavy synthetic expert 
 /// unrelated or no-op env values never triggers a spurious engine reload.
 pub const LoadSigInput = struct {
     ts_pack: ?[]const u8 = null,
+    bitcos_unpack: ?[]const u8 = null,
     heretic_edit: ?[]const u8 = null,
     heretic_experts_only: ?[]const u8 = null,
     heretic_scale: ?[]const u8 = null,
@@ -1068,6 +1069,13 @@ pub fn computeLoadSig(in: LoadSigInput) u64 {
     if (nonEmpty(in.ts_pack)) |p| {
         h.update(&[_]u8{1});
         h.update(p);
+        if (nonEmpty(in.bitcos_unpack)) |bu| {
+            if (bu[0] == '2') {
+                h.update(&[_]u8{0xfd});
+            } else if (bu[0] != '0') {
+                h.update(&[_]u8{0xfc});
+            }
+        }
     } else {
         h.update(&[_]u8{0});
     }
@@ -1182,6 +1190,16 @@ test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
     const l_b = computeLoadSig(.{ .lora_path = "/m/lora_b.safetensors" });
     try std.testing.expectEqual(l_a, l_a0);
     try std.testing.expect(l_a != base and l_b != base and l_a != l_b and l_a1 != l_a);
+
+    // bitcos_unpack only matters when ts_pack is active; "0" / "" / null normalize identically, and "1" != "2"
+    try std.testing.expectEqual(base, computeLoadSig(.{ .ts_pack = "", .bitcos_unpack = "1" }));
+    try std.testing.expectEqual(base, computeLoadSig(.{ .ts_pack = "", .bitcos_unpack = "2" }));
+    const tp_0 = computeLoadSig(.{ .ts_pack = "/m/experts_oneplane_bitcos.bin" });
+    const tp_off = computeLoadSig(.{ .ts_pack = "/m/experts_oneplane_bitcos.bin", .bitcos_unpack = "0" });
+    const tp_on = computeLoadSig(.{ .ts_pack = "/m/experts_oneplane_bitcos.bin", .bitcos_unpack = "1" });
+    const tp_fast = computeLoadSig(.{ .ts_pack = "/m/experts_oneplane_bitcos.bin", .bitcos_unpack = "2" });
+    try std.testing.expectEqual(tp_0, tp_off);
+    try std.testing.expect(tp_on != tp_0 and tp_fast != tp_0 and tp_fast != tp_on);
 }
 
 test "resolveTopK normalizes defaults and redundant norm_k" {

@@ -169,7 +169,13 @@ void main() {
     if (tid >= pc.n_tiles) return;
 
     uint col = gl_WorkGroupID.x * 2u + (t >> 5u);
+#ifdef TS_BITCOS_1P
+    bool active_half = (col < pc.n);
+    uint col_s = active_half ? col : (pc.n - 1u);
+#else
     if (col >= pc.n) return;
+    uint col_s = col;
+#endif
     uint lane = t & 31u;
 
     uvec4 tile = TILES[tid];
@@ -193,22 +199,23 @@ void main() {
     float g0, g1, g2, g3, u0, u1, u2, u3;
 #ifdef TS_BITCOS_1P
     if (planes == 1u) {
-        run_mb_bc_2rows(base, 2u * pc.n, col, pc.n + col, nb, buf_id, cnt, lane,
+        run_mb_bc_2rows(base, 2u * pc.n, col_s, pc.n + col_s, nb, buf_id, cnt, lane,
                         pr0.x * x_stride4, pr1.x * x_stride4, pr2.x * x_stride4, pr3.x * x_stride4,
                         g0, g1, g2, g3, u0, u1, u2, u3);
     } else {
         uint row_words = nb * 7u * planes;
-        uint rg = base + col * row_words;
-        uint ru = base + (pc.n + col) * row_words;
+        uint rg = base + col_s * row_words;
+        uint ru = base + (pc.n + col_s) * row_words;
         LaneMap m = lane_map(lane);
         run_mb(rg, ru, nb, planes, buf_id, cnt, m, lane,
                pr0.x * x_stride4, pr1.x * x_stride4, pr2.x * x_stride4, pr3.x * x_stride4,
                g0, g1, g2, g3, u0, u1, u2, u3);
     }
+    if (!active_half) return;
 #else
     uint row_words = nb * 7u * planes;
-    uint rg = base + col * row_words;
-    uint ru = base + (pc.n + col) * row_words;
+    uint rg = base + col_s * row_words;
+    uint ru = base + (pc.n + col_s) * row_words;
     LaneMap m = lane_map(lane);
     run_mb(rg, ru, nb, planes, buf_id, cnt, m, lane,
            pr0.x * x_stride4, pr1.x * x_stride4, pr2.x * x_stride4, pr3.x * x_stride4,
