@@ -1,9 +1,9 @@
-//! Cross-turn think-opener snapshot ring and prefix/rollback helpers.
-//! With thinking off, Qwen4's prompt already reuses the full prefix via exact suffix reuse.
-//! With thinking on, past answers are re-rendered with `preserve_thinking=false` (stripping
-//! `<think>...</think>`), so exact suffix reuse fails at the trailing `<think>` opener.
-//! Keeps at most MAX_SNAPSHOTS (2) snapshots of non-KV recurrent/conv/PLE/MTP state right
-//! before the `<think>` opener so later turns roll back there instead of re-reading from token 0.
+//! Cross-turn exact prefill snapshot ring and prefix/rollback helpers.
+//! Keeps at most MAX_SNAPSHOTS (2) snapshots of non-KV recurrent/conv/PLE/MTP state at clean
+//! even prefill-only boundaries (before `<think>` when thinking is enabled, or at the prefill
+//! body end before any speculative decoded answer tokens when thinking is off) so later turns
+//! roll back and re-read from an exact prefill boundary instead of re-reading from token 0 or
+//! reusing non-exact decoded KV/GDN state.
 const std = @import("std");
 
 pub const MAX_SNAPSHOTS: usize = 2;
@@ -174,15 +174,24 @@ pub const SnapshotRing = struct {
     }
 
     /// Finds the newest valid snapshot with `snap.pos <= lcp` and `snap.pos < prompt_len`,
-    /// compatible with the engine's MTP state (`has_mtp`, and when MTP is active `mtp_pos + 1 == pos`).
+    /// compatible with the engine's MTP state (`has_mtp`, and when MTP is active `mtp_pos + 1 == pos`),
+    /// and aligned to `align_tokens` (e.g. 2 for M=2 GDN pair parity, or `chunk_max` in chunk-aligned mode).
     /// Prefers the highest `pos` (longest reuse), breaking ties by newest `seq`.
-    pub fn findBestRollback(self: *const SnapshotRing, lcp: usize, prompt_len: usize, engine_has_mtp: bool) ?usize {
+    pub fn findBestRollbackAligned(
+        self: *const SnapshotRing,
+        lcp: usize,
+        prompt_len: usize,
+        engine_has_mtp: bool,
+        align_tokens: usize,
+    ) ?usize {
         if (lcp == 0 or prompt_len <= 1) return null;
         const max_pos: usize = @min(lcp, prompt_len - 1);
+        const step_align: usize = @max(@as(usize, 1), align_tokens);
         var best: ?usize = null;
         for (self.slots, 0..) |s, i| {
             if (!s.valid) continue;
             if (s.meta.pos == 0 or s.meta.pos > max_pos) continue;
+            if (s.meta.pos % step_align != 0) continue;
             if (s.meta.has_mtp != engine_has_mtp) continue;
             if (engine_has_mtp and s.meta.mtp_pos + 1 != s.meta.pos) continue;
             if (best) |bi| {
@@ -195,6 +204,10 @@ pub const SnapshotRing = struct {
             }
         }
         return best;
+    }
+
+    pub fn findBestRollback(self: *const SnapshotRing, lcp: usize, prompt_len: usize, engine_has_mtp: bool) ?usize {
+        return self.findBestRollbackAligned(lcp, prompt_len, engine_has_mtp, if (engine_has_mtp) 2 else 1);
     }
 
     /// Restores the raw slices of `slot_idx` into `dst_parts` (which must sum to `slot.data_len`),
@@ -297,6 +310,41 @@ pub fn findThinkOpenerPos(
     return null;
 }
 
+/// Computes the bit-exact snapshot capture boundary for a turn's prompt `prompt_ids`.
+///
+/// - When `thinking_enabled` is true, scans for the trailing open `<think>` opener via
+///   `findThinkOpenerPos` (so Turn N+1's `preserve_thinking=false` LCP stays at or above the
+///   snapshot). Falls back to `prompt_ids.len - 1` if no open `<think>` opener exists.
+/// - When `thinking_enabled` is false, targets `prompt_ids.len - 1` (the exact prefill body end,
+///   strictly before the final logits step and before any speculative decoded answer tokens, which
+///   cannot be reused bit-exactly against a fresh full read because decode `stepPair` breaks GDN
+///   pair parity and mixes single/paired steps).
+/// - Rounds down to a multiple of `align_tokens` (`>= 1`; 2 for M=2 GDN pair parity under exact
+///   prefill kernels, or `chunk_max` e.g. 512 when chunk-aligned snapshots are required).
+/// - Always returns `0 < target < prompt_ids.len` when non-null (or `null` if aligned target == 0).
+pub fn findExactSnapshotPos(
+    prompt_ids: []const u32,
+    thinking_enabled: bool,
+    think_start_id: ?u32,
+    think_end_id: ?u32,
+    im_start_id: ?u32,
+    align_tokens: usize,
+) ?usize {
+    if (prompt_ids.len <= 1) return null;
+    const raw_cap: usize = blk: {
+        if (thinking_enabled) {
+            if (findThinkOpenerPos(prompt_ids, think_start_id, think_end_id, im_start_id, false)) |tp| {
+                break :blk tp;
+            }
+        }
+        break :blk prompt_ids.len - 1;
+    };
+    const step_align: usize = @max(@as(usize, 1), align_tokens);
+    const aligned: usize = (raw_cap / step_align) * step_align;
+    if (aligned == 0 or aligned >= prompt_ids.len) return null;
+    return aligned;
+}
+
 // ============================================================================
 // Host unit tests (fake KV/GDN/conv/undo/PLE/MTP state, zero Vulkan required)
 // ============================================================================
@@ -347,6 +395,31 @@ test "findThinkOpenerPos matches open <think> opener only and aligns pair parity
     try std.testing.expectEqual(@as(?usize, null), findThinkOpenerPos(&p_short0, THINK, END_THINK, IM_START, true));
     try std.testing.expectEqual(@as(?usize, null), findThinkOpenerPos(&p_short1, THINK, END_THINK, IM_START, true));
     try std.testing.expectEqual(@as(?usize, 1), findThinkOpenerPos(&p_short1, THINK, END_THINK, IM_START, false));
+}
+
+test "findExactSnapshotPos handles thinking on/off, pair parity, and chunk alignment" {
+    const IM_START: u32 = 151644;
+    const THINK: u32 = 151667;
+    const END_THINK: u32 = 151668;
+
+    // Thinking HIGH with <think> as last token (Qwen4 template): aligns down to even
+    const p_high_even = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK }; // len=7, think at 6
+    try std.testing.expectEqual(@as(?usize, 6), findExactSnapshotPos(&p_high_even, true, THINK, END_THINK, IM_START, 2));
+    const p_high_odd = [_]u32{ 10, 20, 30, 40, IM_START, 77091, 198, THINK }; // len=8, think at 7 -> 6
+    try std.testing.expectEqual(@as(?usize, 6), findExactSnapshotPos(&p_high_odd, true, THINK, END_THINK, IM_START, 2));
+    try std.testing.expectEqual(@as(?usize, 7), findExactSnapshotPos(&p_high_odd, true, THINK, END_THINK, IM_START, 1));
+
+    // Thinking OFF: snapshots at exact prefill body end (before final logits step and decoded tokens)
+    const p_off_odd = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK, 271, END_THINK, 271, 42 }; // len=11 -> raw_cap=10 -> 10
+    try std.testing.expectEqual(@as(?usize, 10), findExactSnapshotPos(&p_off_odd, false, THINK, END_THINK, IM_START, 2));
+    const p_off_even = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK, 271, END_THINK, 271 }; // len=10 -> raw_cap=9 -> 8
+    try std.testing.expectEqual(@as(?usize, 8), findExactSnapshotPos(&p_off_even, false, THINK, END_THINK, IM_START, 2));
+
+    // Chunk-aligned mode (align_tokens = 4): snaps to last full chunk boundary
+    try std.testing.expectEqual(@as(?usize, 8), findExactSnapshotPos(&p_off_odd, false, THINK, END_THINK, IM_START, 4));
+    try std.testing.expectEqual(@as(?usize, 4), findExactSnapshotPos(&p_high_odd, true, THINK, END_THINK, IM_START, 4));
+    // Prompt shorter than chunk_align -> null (falls back to clean full read)
+    try std.testing.expectEqual(@as(?usize, null), findExactSnapshotPos(&p_high_odd, true, THINK, END_THINK, IM_START, 16));
 }
 
 test "SnapshotRing captures, evicts oldest past MAX_SNAPSHOTS=2, rolls back fake GDN/MTP state, and invalidates newer branches" {
@@ -437,9 +510,12 @@ test "SnapshotRing captures, evicts oldest past MAX_SNAPSHOTS=2, rolls back fake
     try std.testing.expect(ring.findBestRollback(24, 24, true) == null);
     // MTP mismatch must NOT match
     try std.testing.expect(ring.findBestRollback(24, 30, false) == null);
+    // Chunk alignment guard: pos=24 matches align=8, does NOT match align=16
+    try std.testing.expect(ring.findBestRollbackAligned(24, 30, true, 8) != null);
+    try std.testing.expect(ring.findBestRollbackAligned(24, 30, true, 16) == null);
 }
 
-test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact; thinking off uses exact suffix reuse with zero snapshots" {
+test "multi-turn exact cross-turn reuse matches fresh read bit-for-bit across thinking ON/OFF, speculative decode rejects, and chunk alignment" {
     const IM_START: u32 = 151644;
     const IM_END: u32 = 151645;
     const THINK: u32 = 151667;
@@ -470,11 +546,14 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
         kv_val: [256]u32 = @splat(0),
         mtp_kv_tok: [256]u32 = @splat(0),
         mtp_kv_h: [256][8]u8 = @splat(@as([8]u8, @splat(0))),
+        chunk_max: usize = 16,
+        align_tokens: usize = 2,
 
         const TurnResult = struct {
             prefix_reused: usize,
             snapshot_pos: usize,
             snapshot_saved: usize,
+            snap_gdn_pending: bool,
             digest: u32,
         };
 
@@ -517,11 +596,13 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
             }
         }
 
-        fn stepPair(self: *@This(), tok0: u32, tok1: u32, accept: bool) void {
+        // Token-pair step with distinct single-token (predicted0) vs pair-second-token (predicted1)
+        // GDN recurrence semantics, matching gdn_recur_pair.glsl.
+        fn stepPair(self: *@This(), tok0: u32, tok1: u32, accept: bool, commit_both: bool) void {
             self.flushPending();
-            const pair_seed: u32 = tok0 *% 131 +% (if (accept) tok1 else tok0) *% 17 +% self.pos;
+            const tok0_seed: u32 = tok0 *% 131 +% self.pos *% 7 +% 1;
             mix(&self.gdn_conv, tok0);
-            mix(&self.gdn_state, pair_seed);
+            mix(&self.gdn_state, tok0_seed);
             mix(&self.ple_tail, tok0);
             self.ple_tail_toks = .{ self.ple_tail_toks[1], tok0 };
             self.kv_tok[self.pos] = tok0;
@@ -534,14 +615,23 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
                 self.cur_bank ^= 1;
                 self.conv_bank = self.cur_bank;
                 mix(&self.gdn_conv, tok1);
-                mix(&self.gdn_undo, tok1 *% 37 +% self.pos);
+                // Paired token 1 uses fused predicted1 (depends on tok0 + tok1), distinct from solo tok0!
+                // Like GPU gdn_recur_m2.comp, gdn_undo is write-only scratch derived from current state + tok1.
+                const pair1_seed: u32 = tok1 *% 37 +% tok0 *% 19 +% self.pos *% 11 +% 0x5A;
+                @memcpy(&self.gdn_undo, self.gdn_state[0..16]);
+                mix(&self.gdn_undo, pair1_seed);
                 self.gdn_pending = true;
                 self.gdn_pending_undo = 1;
+                if (commit_both) self.flushPending();
                 mix(&self.ple_tail, tok1);
                 self.ple_tail_toks = .{ self.ple_tail_toks[1], tok1 };
                 self.kv_tok[self.pos] = tok1;
-                self.kv_val[self.pos] = std.mem.readInt(u32, self.gdn_state[4..8], .little);
-                @memcpy(self.b_h[8..16], self.gdn_state[8..16]);
+                var st_eff = self.gdn_state;
+                if (self.gdn_pending) {
+                    for (&st_eff, 0..) |*b, idx| b.* ^= self.gdn_undo[idx % self.gdn_undo.len];
+                }
+                self.kv_val[self.pos] = std.mem.readInt(u32, st_eff[4..8], .little);
+                @memcpy(self.b_h[8..16], st_eff[8..16]);
                 self.stepped_ids[self.pos] = tok1;
                 self.pos += 1;
                 self.stepped_len = self.pos;
@@ -566,23 +656,83 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
             self.mtp_pos += 1;
         }
 
-        fn prefillSeg(self: *@This(), ids: []const u32, seg_start: usize, seg_end: usize) u32 {
-            var i: usize = seg_start;
+        fn prefillChunk(self: *@This(), toks: []const u32, mtp_next: ?u32) void {
+            self.flushPending();
+            var i: usize = 0;
+            while (i < toks.len) : (i += 2) {
+                self.stepPair(toks[i], toks[i + 1], true, true);
+                self.mtpAbsorb(0, toks[i + 1]);
+                if (i + 2 < toks.len) {
+                    self.mtpAbsorb(1, toks[i + 2]);
+                } else if (mtp_next) |mn| {
+                    self.mtpAbsorb(1, mn);
+                }
+            }
+        }
+
+        fn prefillSeg(self: *@This(), ids: []const u32, seg_start: usize, seg_end: usize, want_logits: bool, hold_last_mtp: bool) u32 {
+            var ck_i: usize = seg_start;
             var last_stream: u32 = 0;
+            if (self.chunk_max > 0 and seg_end > seg_start) {
+                const n_new = seg_end - seg_start;
+                const body = if (want_logits) 2 * ((n_new - 1) / 2) else 2 * (n_new / 2);
+                const body_end = seg_start + body;
+                while (ck_i < body_end) {
+                    const n = @min(self.chunk_max, body_end - ck_i);
+                    const mn: ?u32 = if (hold_last_mtp and ck_i + n == seg_end) null else ids[ck_i + n];
+                    self.prefillChunk(ids[ck_i .. ck_i + n], mn);
+                    ck_i += n;
+                }
+                if (body > 0 and ck_i == seg_end) last_stream = 1;
+            }
+            var i: usize = ck_i;
             while (i < seg_end) {
                 if (i + 1 < seg_end) {
-                    self.stepPair(ids[i], ids[i + 1], true);
+                    const is_last = (i + 2 == seg_end);
+                    self.stepPair(ids[i], ids[i + 1], true, false);
                     self.mtpAbsorb(0, ids[i + 1]);
-                    if (i + 2 < seg_end) self.mtpAbsorb(1, ids[i + 2]);
-                    last_stream = 1;
+                    if (is_last) {
+                        last_stream = 1;
+                    } else {
+                        self.mtpAbsorb(1, ids[i + 2]);
+                    }
                     i += 2;
                 } else {
-                    self.stepPair(ids[i], ids[i], false);
+                    self.stepPair(ids[i], ids[i], false, false);
                     last_stream = 0;
                     i += 1;
                 }
             }
             return last_stream;
+        }
+
+        // Simulate speculative decode with alternating reject (1 tok) and accept (2 tok) steps,
+        // matching real MTP decode where GDN pair boundaries diverge from fresh prefill.
+        fn decodeGen(self: *@This(), gen: []const u32, first_stream: u32) void {
+            if (gen.len == 0) {
+                self.mtpSave(first_stream);
+                return;
+            }
+            self.mtpAbsorb(first_stream, gen[0]);
+            var i: usize = 0;
+            var step_n: usize = 0;
+            var last_s: u32 = 0;
+            while (i < gen.len) : (step_n += 1) {
+                const do_accept = (step_n % 2 == 1) and (i + 1 < gen.len);
+                if (do_accept) {
+                    self.stepPair(gen[i], gen[i + 1], true, false);
+                    self.mtpAbsorb(0, gen[i + 1]);
+                    if (i + 2 < gen.len) self.mtpAbsorb(1, gen[i + 2]);
+                    last_s = 1;
+                    i += 2;
+                } else {
+                    self.stepPair(gen[i], gen[i], false, false);
+                    if (i + 1 < gen.len) self.mtpAbsorb(0, gen[i + 1]);
+                    last_s = 0;
+                    i += 1;
+                }
+            }
+            self.mtpSave(last_s);
         }
 
         fn digest(self: *const @This()) u32 {
@@ -616,16 +766,12 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
             var prefill_start: usize = 0;
             var snapshot_pos: usize = 0;
             var snapshot_saved: usize = 0;
+            var snap_gdn_pending = false;
             const prev_len: usize = self.stepped_len;
 
-            if (!disable_reuse and prev_len > 0 and ids.len > prev_len and self.pos == prev_len and
-                std.mem.eql(u32, ids[0..prev_len], self.stepped_ids[0..prev_len]) and self.mtp_pos + 1 == prev_len)
-            {
-                prefill_start = prev_len;
-                self.mtpAbsorbSaved(ids[prefill_start]);
-            } else if (!disable_reuse and cross_turn and self.ring.count() > 0) {
+            if (!disable_reuse and cross_turn) {
                 const lcp = longestCommonPrefix(ids, self.stepped_ids[0..@min(@as(usize, self.stepped_len), @as(usize, self.pos))]);
-                if (self.ring.findBestRollback(lcp, ids.len, true)) |sidx| {
+                if (self.ring.findBestRollbackAligned(lcp, ids.len, true, self.align_tokens)) |sidx| {
                     const smeta = self.ring.slots[sidx].meta;
                     const pend = smeta.gdn_pending or smeta.gdn_pending_undo > 0;
                     const meta = if (pend)
@@ -646,13 +792,18 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
                 } else {
                     self.reset();
                 }
+            } else if (!disable_reuse and prev_len > 0 and ids.len > prev_len and self.pos == prev_len and
+                std.mem.eql(u32, ids[0..prev_len], self.stepped_ids[0..prev_len]) and self.mtp_pos + 1 == prev_len)
+            {
+                prefill_start = prev_len;
+                self.mtpAbsorbSaved(ids[prefill_start]);
             } else {
                 self.reset();
             }
 
             const snap_target: usize = blk: {
-                if (!disable_reuse and cross_turn and thinking_enabled) {
-                    if (findThinkOpenerPos(ids, THINK, END_THINK, IM_START, true)) |st| {
+                if (!disable_reuse and cross_turn) {
+                    if (findExactSnapshotPos(ids, thinking_enabled, THINK, END_THINK, IM_START, self.align_tokens)) |st| {
                         if (st > prefill_start) break :blk st;
                     }
                 }
@@ -661,8 +812,9 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
 
             var last_stream: u32 = 0;
             if (snap_target > 0) {
-                const s1 = self.prefillSeg(ids, prefill_start, snap_target);
+                const s1 = self.prefillSeg(ids, prefill_start, snap_target, false, true);
                 const pend = self.gdn_pending or self.gdn_pending_undo > 0;
+                snap_gdn_pending = pend;
                 const mh = self.b_h[@as(usize, s1) * 8 ..][0..8];
                 const meta: SnapshotMeta = .{
                     .pos = self.pos,
@@ -681,23 +833,18 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
                 }
                 snapshot_saved = self.pos;
                 self.mtpAbsorb(s1, ids[snap_target]);
-                last_stream = self.prefillSeg(ids, snap_target, ids.len);
+                last_stream = self.prefillSeg(ids, snap_target, ids.len, true, false);
             } else {
-                last_stream = self.prefillSeg(ids, prefill_start, ids.len);
+                last_stream = self.prefillSeg(ids, prefill_start, ids.len, true, false);
             }
 
             const d = self.digest();
-            if (gen.len > 0) {
-                self.mtpAbsorb(last_stream, gen[0]);
-                const gen_stream = self.prefillSeg(gen, 0, gen.len);
-                self.mtpSave(gen_stream);
-            } else {
-                self.mtpSave(last_stream);
-            }
+            self.decodeGen(gen, last_stream);
             return .{
                 .prefix_reused = prefill_start,
                 .snapshot_pos = snapshot_pos,
                 .snapshot_saved = snapshot_saved,
+                .snap_gdn_pending = snap_gdn_pending,
                 .digest = d,
             };
         }
@@ -723,7 +870,6 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
         const t1_ids = t1_buf[0..n1];
         const t1_gen = [_]u32{ 500, 501, 502, END_THINK, NL, 600, 601, 602 };
 
-        // Turn 2 strips Turn 1's `<think>...</think>` block (preserve_thinking=false)
         @memcpy(t2_buf[0..prefix_len], t1_buf[0..prefix_len]);
         var n2: usize = prefix_len;
         for ([_]u32{ 600, 601, 602, IM_END, NL, IM_START, USER, NL, 700, 701, IM_END, NL, IM_START, ASST, NL, THINK, NL }) |tok| {
@@ -733,8 +879,7 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
         const t2_ids = t2_buf[0..n2];
         const t2_gen = [_]u32{ 510, 511, END_THINK, NL, 800, 801 };
 
-        // Turn 3 strips Turn 2's `<think>...</think>` block
-        const t2_prefix_len = n2 - 2; // before trailing `<think>\n`
+        const t2_prefix_len = n2 - 2;
         @memcpy(t3_buf[0..t2_prefix_len], t2_buf[0..t2_prefix_len]);
         var n3: usize = t2_prefix_len;
         for ([_]u32{ 800, 801, IM_END, NL, IM_START, USER, NL, 900, 901, IM_END, NL, IM_START, ASST, NL, THINK, NL }) |tok| {
@@ -753,12 +898,14 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
         const r1 = try eng.runTurn(a, t1_ids, &t1_gen, true, true, false);
         try std.testing.expectEqual(@as(usize, 0), r1.prefix_reused);
         try std.testing.expectEqual(prefix_len & ~@as(usize, 1), r1.snapshot_saved);
+        try std.testing.expect(!r1.snap_gdn_pending); // Phase 1 ended cleanly on prefillChunk (no stepPair peel-off!)
 
         const r2 = try eng.runTurn(a, t2_ids, &t2_gen, true, true, false);
         try std.testing.expect(r2.prefix_reused > 0);
         try std.testing.expectEqual(prefix_len & ~@as(usize, 1), r2.prefix_reused);
         try std.testing.expectEqual(r2.prefix_reused, r2.snapshot_pos);
         try std.testing.expect(r2.snapshot_saved > r2.snapshot_pos);
+        try std.testing.expect(!r2.snap_gdn_pending);
         try std.testing.expectEqual(ref_t2.digest, r2.digest);
 
         const r3 = try eng.runTurn(a, t3_ids, &.{}, true, true, false);
@@ -767,8 +914,8 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
         try std.testing.expectEqual(@as(u32, MAX_SNAPSHOTS), eng.ring.count());
         try std.testing.expectEqual(ref_t3.digest, r3.digest);
 
-        // Switching thinking ON (Turn 1) -> thinking OFF (Turn 2) still rolls back to Turn 1's snapshot
-        // and does NOT capture a new snapshot on Turn 2.
+        // Switching thinking ON (Turn 1) -> thinking OFF (Turn 2) rolls back to Turn 1's snapshot
+        // and captures Turn 2's clean prefill-end snapshot, staying 100% bit-exact.
         var sw: FakeEng = .{};
         defer sw.ring.deinit(a);
         _ = try sw.runTurn(a, t1_ids, &t1_gen, true, true, false);
@@ -783,16 +930,19 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
         const ref_sw = try ref.runTurn(a, t2_off_buf[0..n2_off], &.{}, false, false, true);
         try std.testing.expectEqual(prefix_len & ~@as(usize, 1), sw_r2.prefix_reused);
         try std.testing.expectEqual(sw_r2.prefix_reused, sw_r2.snapshot_pos);
-        try std.testing.expectEqual(@as(usize, 0), sw_r2.snapshot_saved);
+        try std.testing.expect(sw_r2.snapshot_saved > sw_r2.snapshot_pos);
         try std.testing.expectEqual(ref_sw.digest, sw_r2.digest);
     }
 
-    // 2) Thinking OFF, 3 turns: exact suffix reuse handles every turn with ZERO snapshots captured!
+    // 2) Thinking OFF with speculative decode rejects:
+    //    - Naive suffix reuse (cross_turn=false) reuses decoded tokens and DIVERGES from fresh read!
+    //    - Exact snapshot reuse (cross_turn=true) rolls back to the even prefill-end snapshot and
+    //      re-reads the decoded answer tokens, matching fresh read BIT-EXACTLY for both even and odd Turn 1!
     {
-        const t1_off = [_]u32{ 10, 20, 30, 40, 50, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2 };
-        const a1_off = [_]u32{ 600, 601 };
-        const t2_off = t1_off ++ a1_off ++ [_]u32{ IM_END, NL, IM_START, USER, NL, 700, 701, IM_END, NL, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2 };
-        const a2_off = [_]u32{ 800, 801 };
+        const t1_odd = [_]u32{ 10, 20, 30, 40, 50, 60, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2 }; // len=13 (odd)
+        const a1_off = [_]u32{ 600, 601, 602, 603 };
+        const t2_off = t1_odd ++ a1_off ++ [_]u32{ IM_END, NL, IM_START, USER, NL, 700, 701, IM_END, NL, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2 };
+        const a2_off = [_]u32{ 800, 801, 802 };
         const t3_off = t2_off ++ a2_off ++ [_]u32{ IM_END, NL, IM_START, USER, NL, 900, 901, IM_END, NL, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2 };
 
         var ref: FakeEng = .{};
@@ -800,26 +950,68 @@ test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact;
         const ref_t2 = try ref.runTurn(a, &t2_off, &.{}, false, false, true);
         const ref_t3 = try ref.runTurn(a, &t3_off, &.{}, false, false, true);
 
+        // Demonstrate that reusing decoded tokens (cross_turn=false) diverges from fresh read:
+        var legacy: FakeEng = .{};
+        defer legacy.ring.deinit(a);
+        _ = try legacy.runTurn(a, &t1_odd, &a1_off, false, false, false);
+        const leg_t2 = try legacy.runTurn(a, &t2_off, &a2_off, false, false, false);
+        try std.testing.expectEqual(t1_odd.len + a1_off.len, leg_t2.prefix_reused);
+        try std.testing.expect(leg_t2.digest != ref_t2.digest);
+
+        // Exact cross_turn=true rolls back to prefill-end even snapshot (12 on T1, 32 on T2) and matches 100%!
         var eng: FakeEng = .{};
         defer eng.ring.deinit(a);
-        const r1 = try eng.runTurn(a, &t1_off, &a1_off, false, true, false);
+        const r1 = try eng.runTurn(a, &t1_odd, &a1_off, false, true, false);
         try std.testing.expectEqual(@as(usize, 0), r1.prefix_reused);
-        try std.testing.expectEqual(@as(usize, 0), r1.snapshot_saved);
-        try std.testing.expectEqual(@as(u32, 0), eng.ring.count());
+        try std.testing.expectEqual(@as(usize, 12), r1.snapshot_saved);
+        try std.testing.expect(!r1.snap_gdn_pending);
 
         const r2 = try eng.runTurn(a, &t2_off, &a2_off, false, true, false);
-        try std.testing.expectEqual(t1_off.len + a1_off.len, r2.prefix_reused);
-        try std.testing.expectEqual(@as(usize, 0), r2.snapshot_pos);
-        try std.testing.expectEqual(@as(usize, 0), r2.snapshot_saved);
-        try std.testing.expectEqual(@as(u32, 0), eng.ring.count());
+        try std.testing.expectEqual(@as(usize, 12), r2.prefix_reused);
+        try std.testing.expectEqual(@as(usize, 12), r2.snapshot_pos);
+        try std.testing.expectEqual(2 * ((t2_off.len - 1) / 2), r2.snapshot_saved);
         try std.testing.expectEqual(ref_t2.digest, r2.digest);
 
         const r3 = try eng.runTurn(a, &t3_off, &.{}, false, true, false);
-        try std.testing.expectEqual(t2_off.len + a2_off.len, r3.prefix_reused);
-        try std.testing.expectEqual(@as(usize, 0), r3.snapshot_pos);
-        try std.testing.expectEqual(@as(usize, 0), r3.snapshot_saved);
-        try std.testing.expectEqual(@as(u32, 0), eng.ring.count());
+        try std.testing.expectEqual(r2.snapshot_saved, r3.prefix_reused);
+        try std.testing.expectEqual(r3.prefix_reused, r3.snapshot_pos);
         try std.testing.expectEqual(ref_t3.digest, r3.digest);
+    }
+
+    // 3) Chunk-aligned mode (align_tokens = chunk_max = 16): snaps at multiples of 16 and stays bit-exact.
+    {
+        var t1_buf: [48]u32 = undefined;
+        for (0..38) |k| t1_buf[k] = @intCast(200 + k);
+        t1_buf[38] = IM_START;
+        t1_buf[39] = ASST;
+        t1_buf[40] = NL;
+        t1_buf[41] = THINK; // len=42 -> snap at 32 (multiple of 16)
+        const t1_ids = t1_buf[0..42];
+        const t1_gen = [_]u32{ 500, END_THINK, NL, 600, 601 };
+
+        var t2_buf: [80]u32 = undefined;
+        @memcpy(t2_buf[0..41], t1_buf[0..41]);
+        var n2: usize = 41;
+        for ([_]u32{ 600, 601, IM_END, NL, IM_START, USER, NL, 700, 701, IM_END, NL, IM_START, ASST, NL, THINK }) |tok| {
+            t2_buf[n2] = tok;
+            n2 += 1;
+        }
+        const t2_ids = t2_buf[0..n2]; // len=56 -> snap at 48 (multiple of 16)
+
+        var ref: FakeEng = .{ .chunk_max = 16, .align_tokens = 16 };
+        defer ref.ring.deinit(a);
+        const ref_t2 = try ref.runTurn(a, t2_ids, &.{}, true, false, true);
+
+        var eng: FakeEng = .{ .chunk_max = 16, .align_tokens = 16 };
+        defer eng.ring.deinit(a);
+        const r1 = try eng.runTurn(a, t1_ids, &t1_gen, true, true, false);
+        try std.testing.expectEqual(@as(usize, 32), r1.snapshot_saved);
+
+        const r2 = try eng.runTurn(a, t2_ids, &.{}, true, true, false);
+        try std.testing.expectEqual(@as(usize, 32), r2.prefix_reused);
+        try std.testing.expectEqual(@as(usize, 32), r2.snapshot_pos);
+        try std.testing.expectEqual(@as(usize, 48), r2.snapshot_saved);
+        try std.testing.expectEqual(ref_t2.digest, r2.digest);
     }
 }
 

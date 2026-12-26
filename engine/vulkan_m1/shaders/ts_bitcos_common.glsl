@@ -43,6 +43,8 @@
         OUT_D = unpackHalf2x16((((BLK) & 1u) != 0u) ? (_scw >> 16u) : _scw).x;                       \
     }
 
+#include "ts_exact_dot.glsl"
+
 #ifdef TS_BITCOS_MB
 #define TS_MB_BC_2ROWS_BODY(CNT, BUF)                                                                \
     uint nb4 = nb * 4u;                                                                              \
@@ -61,26 +63,26 @@
     uint pmask = (1u << b_off) - 1u;                                                                 \
     for (uint blk = 0u; blk < nb; ++blk) {                                                           \
         uint xoff = blk * 32u + lane;                                                                \
-        vec4 x0 = X4[xb0 + xoff]; float s0 = (x0.x + x0.y) + (x0.z + x0.w);                          \
-        vec4 x1 = (CNT >= 2u) ? X4[xb1 + xoff] : vec4(0.0); float s1 = (CNT >= 2u) ? ((x1.x + x1.y) + (x1.z + x1.w)) : 0.0; \
-        vec4 x2 = (CNT >= 3u) ? X4[xb2 + xoff] : vec4(0.0); float s2 = (CNT >= 3u) ? ((x2.x + x2.y) + (x2.z + x2.w)) : 0.0; \
-        vec4 x3 = (CNT >= 4u) ? X4[xb3 + xoff] : vec4(0.0); float s3 = (CNT >= 4u) ? ((x3.x + x3.y) + (x3.z + x3.w)) : 0.0; \
+        vec4 x0 = X4[xb0 + xoff]; float s0 = ts_sum4(x0);                                            \
+        vec4 x1 = (CNT >= 2u) ? X4[xb1 + xoff] : vec4(0.0); float s1 = (CNT >= 2u) ? ts_sum4(x1) : 0.0; \
+        vec4 x2 = (CNT >= 3u) ? X4[xb2 + xoff] : vec4(0.0); float s2 = (CNT >= 3u) ? ts_sum4(x2) : 0.0; \
+        vec4 x3 = (CNT >= 4u) ? X4[xb3 + xoff] : vec4(0.0); float s3 = (CNT >= 4u) ? ts_sum4(x3) : 0.0; \
         uint bo = blk * 4u;                                                                          \
         {                                                                                            \
             vec4 t; float d;                                                                         \
             TS_BC_DECODE_ROW_BLK(BUF, nz_p0 + bo, sc_p0, blk, sbit0, sign_base, w_idx, b_off, pmask, t, d) \
-            a0 = fma(dot(t, x0) - s0, d, a0);                                                        \
-            if (CNT >= 2u) a1 = fma(dot(t, x1) - s1, d, a1);                                         \
-            if (CNT >= 3u) a2 = fma(dot(t, x2) - s2, d, a2);                                         \
-            if (CNT >= 4u) a3 = fma(dot(t, x3) - s3, d, a3);                                         \
+            a0 = ts_p1_accum(a0, t, x0, s0, d);                                                      \
+            if (CNT >= 2u) a1 = ts_p1_accum(a1, t, x1, s1, d);                                       \
+            if (CNT >= 3u) a2 = ts_p1_accum(a2, t, x2, s2, d);                                       \
+            if (CNT >= 4u) a3 = ts_p1_accum(a3, t, x3, s3, d);                                       \
         }                                                                                            \
         {                                                                                            \
             vec4 t; float d;                                                                         \
             TS_BC_DECODE_ROW_BLK(BUF, nz_p1 + bo, sc_p1, blk, sbit1, sign_base, w_idx, b_off, pmask, t, d) \
-            b0 = fma(dot(t, x0) - s0, d, b0);                                                        \
-            if (CNT >= 2u) b1 = fma(dot(t, x1) - s1, d, b1);                                         \
-            if (CNT >= 3u) b2 = fma(dot(t, x2) - s2, d, b2);                                         \
-            if (CNT >= 4u) b3 = fma(dot(t, x3) - s3, d, b3);                                         \
+            b0 = ts_p1_accum(b0, t, x0, s0, d);                                                      \
+            if (CNT >= 2u) b1 = ts_p1_accum(b1, t, x1, s1, d);                                       \
+            if (CNT >= 3u) b2 = ts_p1_accum(b2, t, x2, s2, d);                                       \
+            if (CNT >= 4u) b3 = ts_p1_accum(b3, t, x3, s3, d);                                       \
         }                                                                                            \
     }
 

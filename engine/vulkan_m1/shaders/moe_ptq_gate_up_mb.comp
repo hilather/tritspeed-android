@@ -65,6 +65,8 @@ vec4 lane_trits_swar(uint wv, LaneMap m) {
     return vec4(float(e & 3u), float(o & 3u), float((e >> 16u) & 3u), float((o >> 16u) & 3u));
 }
 
+#include "ts_exact_dot.glsl"
+
 #define TS_LOAD_W(BUF, IDX) ((BUF == 0u) ? W0[IDX] : (BUF == 1u) ? W1[IDX] : (BUF == 2u) ? W2[IDX] : W3[IDX])
 
 #ifdef TS_BITCOS_1P
@@ -76,57 +78,54 @@ vec4 lane_trits_swar(uint wv, LaneMap m) {
     uint bw = 7u * PL;                                                                                              \
     for (uint blk = 0u; blk < nb; ++blk) {                                                                          \
         uint xoff = blk * 32u + lane;                                                                               \
-        vec4 x0 = X4[xb0 + xoff]; float s0 = (x0.x + x0.y) + (x0.z + x0.w);                                        \
-        vec4 x1 = (CNT >= 2u) ? X4[xb1 + xoff] : vec4(0.0); float s1 = (CNT >= 2u) ? ((x1.x + x1.y) + (x1.z + x1.w)) : 0.0; \
-        vec4 x2 = (CNT >= 3u) ? X4[xb2 + xoff] : vec4(0.0); float s2 = (CNT >= 3u) ? ((x2.x + x2.y) + (x2.z + x2.w)) : 0.0; \
-        vec4 x3 = (CNT >= 4u) ? X4[xb3 + xoff] : vec4(0.0); float s3 = (CNT >= 4u) ? ((x3.x + x3.y) + (x3.z + x3.w)) : 0.0; \
+        vec4 x0 = X4[xb0 + xoff]; float s0 = ts_sum4(x0);                                                           \
+        vec4 x1 = (CNT >= 2u) ? X4[xb1 + xoff] : vec4(0.0); float s1 = (CNT >= 2u) ? ts_sum4(x1) : 0.0;             \
+        vec4 x2 = (CNT >= 3u) ? X4[xb2 + xoff] : vec4(0.0); float s2 = (CNT >= 3u) ? ts_sum4(x2) : 0.0;             \
+        vec4 x3 = (CNT >= 4u) ? X4[xb3 + xoff] : vec4(0.0); float s3 = (CNT >= 4u) ? ts_sum4(x3) : 0.0;             \
         uint bo = blk * bw;                                                                                         \
-        if (PL == 2u && CNT >= 2u) {                                                                                \
+        if (PL == 2u) {                                                                                             \
             {                                                                                                       \
                 uint b = rg + bo;                                                                                   \
                 float d0 = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                         \
                 float d1 = unpackHalf2x16(TS_LOAD_W(BUF, b + 13u) >> 16u).x;                                        \
-                vec4 w = fma(lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m), vec4(d0),                              \
-                             lane_trits_swar(TS_LOAD_W(BUF, b + 7u + m.word), m) * d1);                             \
-                float ds = d0 + d1;                                                                                 \
-                g0 += fma(-s0, ds, dot(w, x0));                                                                     \
-                g1 += fma(-s1, ds, dot(w, x1));                                                                     \
-                if (CNT >= 3u) g2 += fma(-s2, ds, dot(w, x2));                                                      \
-                if (CNT >= 4u) g3 += fma(-s3, ds, dot(w, x3));                                                      \
+                vec4 w = ts_p2_weight(lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m), d0,                           \
+                                      lane_trits_swar(TS_LOAD_W(BUF, b + 7u + m.word), m), d1);                     \
+                float ds = ts_p2_dsum(d0, d1);                                                                      \
+                g0 = ts_p2_accum(g0, w, x0, s0, ds);                                                                \
+                if (CNT >= 2u) g1 = ts_p2_accum(g1, w, x1, s1, ds);                                                 \
+                if (CNT >= 3u) g2 = ts_p2_accum(g2, w, x2, s2, ds);                                                 \
+                if (CNT >= 4u) g3 = ts_p2_accum(g3, w, x3, s3, ds);                                                 \
             }                                                                                                       \
             {                                                                                                       \
                 uint b = ru + bo;                                                                                   \
                 float d0 = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                         \
                 float d1 = unpackHalf2x16(TS_LOAD_W(BUF, b + 13u) >> 16u).x;                                        \
-                vec4 w = fma(lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m), vec4(d0),                              \
-                             lane_trits_swar(TS_LOAD_W(BUF, b + 7u + m.word), m) * d1);                             \
-                float ds = d0 + d1;                                                                                 \
-                u0 += fma(-s0, ds, dot(w, x0));                                                                     \
-                u1 += fma(-s1, ds, dot(w, x1));                                                                     \
-                if (CNT >= 3u) u2 += fma(-s2, ds, dot(w, x2));                                                      \
-                if (CNT >= 4u) u3 += fma(-s3, ds, dot(w, x3));                                                      \
+                vec4 w = ts_p2_weight(lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m), d0,                           \
+                                      lane_trits_swar(TS_LOAD_W(BUF, b + 7u + m.word), m), d1);                     \
+                float ds = ts_p2_dsum(d0, d1);                                                                      \
+                u0 = ts_p2_accum(u0, w, x0, s0, ds);                                                                \
+                if (CNT >= 2u) u1 = ts_p2_accum(u1, w, x1, s1, ds);                                                 \
+                if (CNT >= 3u) u2 = ts_p2_accum(u2, w, x2, s2, ds);                                                 \
+                if (CNT >= 4u) u3 = ts_p2_accum(u3, w, x3, s3, ds);                                                 \
             }                                                                                                       \
         } else {                                                                                                    \
-            for (uint p = 0u; p < PL; ++p) {                                                                        \
-                uint po = bo + 7u * p;                                                                              \
-                {                                                                                                   \
-                    uint b = rg + po;                                                                               \
-                    float d = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                      \
-                    vec4 t = lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m);                                        \
-                    g0 = fma(dot(t, x0) - s0, d, g0);                                                               \
-                    if (CNT >= 2u) g1 = fma(dot(t, x1) - s1, d, g1);                                                \
-                    if (CNT >= 3u) g2 = fma(dot(t, x2) - s2, d, g2);                                                \
-                    if (CNT >= 4u) g3 = fma(dot(t, x3) - s3, d, g3);                                                \
-                }                                                                                                   \
-                {                                                                                                   \
-                    uint b = ru + po;                                                                               \
-                    float d = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                      \
-                    vec4 t = lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m);                                        \
-                    u0 = fma(dot(t, x0) - s0, d, u0);                                                               \
-                    if (CNT >= 2u) u1 = fma(dot(t, x1) - s1, d, u1);                                                \
-                    if (CNT >= 3u) u2 = fma(dot(t, x2) - s2, d, u2);                                                \
-                    if (CNT >= 4u) u3 = fma(dot(t, x3) - s3, d, u3);                                                \
-                }                                                                                                   \
+            {                                                                                                       \
+                uint b = rg + bo;                                                                                   \
+                float d = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                          \
+                vec4 t = lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m);                                            \
+                g0 = ts_p1_accum(g0, t, x0, s0, d);                                                                 \
+                if (CNT >= 2u) g1 = ts_p1_accum(g1, t, x1, s1, d);                                                  \
+                if (CNT >= 3u) g2 = ts_p1_accum(g2, t, x2, s2, d);                                                  \
+                if (CNT >= 4u) g3 = ts_p1_accum(g3, t, x3, s3, d);                                                  \
+            }                                                                                                       \
+            {                                                                                                       \
+                uint b = ru + bo;                                                                                   \
+                float d = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                          \
+                vec4 t = lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m);                                            \
+                u0 = ts_p1_accum(u0, t, x0, s0, d);                                                                 \
+                if (CNT >= 2u) u1 = ts_p1_accum(u1, t, x1, s1, d);                                                  \
+                if (CNT >= 3u) u2 = ts_p1_accum(u2, t, x2, s2, d);                                                  \
+                if (CNT >= 4u) u3 = ts_p1_accum(u3, t, x3, s3, d);                                                  \
             }                                                                                                       \
         }                                                                                                           \
     }

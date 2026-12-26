@@ -4748,11 +4748,22 @@ pub fn envMtpAllowed() bool {
     return true;
 }
 
-/// Opt-in cross-turn think-opener snapshot reuse (TF_VK_CROSS_TURN_REUSE=1, default off).
-/// Only captures snapshots when thinking is enabled and a trailing `<think>` opener is present
-/// (thinking-off chats already reuse the full prefix via exact suffix reuse).
+/// Opt-in bit-exact cross-turn snapshot reuse (TF_VK_CROSS_TURN_REUSE=1, default off).
+/// Captures clean prefill-only snapshots (before `<think>` when thinking is on, or at the even
+/// prefill body end before decoded answer tokens when thinking is off) and rolls back on later
+/// turns so reused turns match a fresh full read bit-for-bit.
 pub fn envCrossTurnReuse() bool {
     if (std.c.getenv("TF_VK_CROSS_TURN_REUSE")) |ep| {
+        const s = std.mem.span(ep);
+        return s.len > 0 and s[0] != '0';
+    }
+    return false;
+}
+
+/// Opt-in full-chunk alignment for cross-turn snapshots (TF_VK_CROSS_TURN_CHUNK_ALIGN=1).
+/// Automatically enabled when a chunk-schedule-sensitive / non-exact prefill mode is active.
+pub fn envCrossTurnChunkAlign() bool {
+    if (std.c.getenv("TF_VK_CROSS_TURN_CHUNK_ALIGN")) |ep| {
         const s = std.mem.span(ep);
         return s.len > 0 and s[0] != '0';
     }
@@ -7919,6 +7930,20 @@ pub const VkQwen4Engine = struct {
         return eng.snap_ring.count();
     }
 
+    /// Required token-index alignment for bit-exact cross-turn snapshots:
+    /// - `chunk_max` (e.g. 512) when a chunk-size-thresholded / non-exact prefill path is active
+    ///   (HMX, INT8 coop body, INT8 IDOT MoE, FP16 coop QSA, WY chunk GDN) or
+    ///   `TF_VK_CROSS_TURN_CHUNK_ALIGN=1`.
+    /// - `2` when MTP M=2 prefill is active under exact kernels (matching GDN pair parity).
+    /// - `1` when MTP is inactive.
+    pub fn snapshotAlignTokens(eng: *const VkQwen4Engine) usize {
+        if (eng.ck) |k| {
+            const chunk_sensitive = eng.hmx_prefill or k.coop_body_on or k.moe_idot_on or k.qsa_coop_on or (k.gdn_mb_on and !k.gpu_batch_on and envGdnChunk() != 0);
+            if (chunk_sensitive or envCrossTurnChunkAlign()) return @as(usize, k.max_tok);
+        }
+        return if (eng.has_mtp) 2 else 1;
+    }
+
     fn snapshotPayloadBytes(eng: *const VkQwen4Engine, pending: bool) usize {
         var total: usize = 0;
         for (0..eng.mc.layers) |L| {
@@ -8020,7 +8045,7 @@ pub const VkQwen4Engine = struct {
         const prev_len: usize = @min(@as(usize, eng.stepped_len), @as(usize, eng.pos));
         if (prev_len == 0 or prompt_ids.len <= 1) return null;
         const lcp = turn_snapshot.longestCommonPrefix(prompt_ids, eng.stepped_ids[0..prev_len]);
-        const slot_idx = eng.snap_ring.findBestRollback(lcp, prompt_ids.len, eng.has_mtp) orelse return null;
+        const slot_idx = eng.snap_ring.findBestRollbackAligned(lcp, prompt_ids.len, eng.has_mtp, eng.snapshotAlignTokens()) orelse return null;
         const smeta = eng.snap_ring.slots[slot_idx].meta;
         if (smeta.pos > eng.pos) return null;
 
@@ -12114,11 +12139,10 @@ pub const VkQwen4Engine = struct {
     /// Layer-major prefill of `toks` (no logits). Leaves the engine exactly where the token-major loop
     /// would: same KV / GDN / PLE state, pos, cur_bank and stepped ids; with the draft head loaded it also
     /// runs the same mtpAbsorb calls (stream 0 with the pair's second token, stream 1 with the token after
-    /// the pair, `mtp_next` for the last pair). Every unit (pair with the draft head, token without) runs
-    /// the identical decode kernels with identical inputs, so results are bit-identical to stepPair/step;
-    /// only the expert reads change: per layer, the union of the chunk's picks is loaded once.
+    /// the pair, `mtp_next` for the last pair — or skipped when `mtp_next == null` so a clean snapshot can
+    /// be captured at `eng.pos` with `eng.mtp_pos == eng.pos - 1` and `eng.b_h[1]` holding `h[eng.pos - 1]`).
     /// toks.len must be a multiple of the unit size and <= prefillChunkTokens().
-    pub fn prefillChunk(eng: *VkQwen4Engine, toks: []const u32, mtp_next: u32) !void {
+    pub fn prefillChunk(eng: *VkQwen4Engine, toks: []const u32, mtp_next: ?u32) !void {
         eng.syncSpecToM2();
         eng.flushGdnPending();
         if (std.c.getenv("TF_VK_CK_SUBMIT_UNITS")) |v| ck_submit_units = @max(@as(usize, 1), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 64);
@@ -12248,8 +12272,10 @@ pub const VkQwen4Engine = struct {
                 n_emb_reqs += 1;
             }
             if (has_mtp_stage) {
-                emb_reqs[n_emb_reqs] = .{ .tok = mtp_next, .ti = @intCast(n_tok_all - 1), .is_mtp_tail = true };
-                n_emb_reqs += 1;
+                if (mtp_next) |mn| {
+                    emb_reqs[n_emb_reqs] = .{ .tok = mn, .ti = @intCast(n_tok_all - 1), .is_mtp_tail = true };
+                    n_emb_reqs += 1;
+                }
             }
             std.mem.sortUnstable(EmbReq, emb_reqs[0..n_emb_reqs], {}, struct {
                 fn lt(_: void, a: EmbReq, b: EmbReq) bool {
@@ -12489,10 +12515,12 @@ pub const VkQwen4Engine = struct {
                     const raw = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, tok) * D2, D2, emb[0..D2]);
                     for (0..eng.S) |s_idx| @memcpy(dst[s_idx * D2 ..][0..D2], raw);
                     if (ut == 2 and eng.mtp != null and ck.s_mtp_emb_in >= 0) {
-                        const next_t = if (ti + 1 < toks.len) toks[ti + 1] else mtp_next;
-                        const mdst = ck.b_mtp_emb_ck.ptr[ti * D2 ..][0..D2];
-                        const mraw = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, next_t) * D2, D2, mdst);
-                        if (mraw.ptr != mdst.ptr) @memcpy(mdst, mraw);
+                        const next_opt: ?u32 = if (ti + 1 < toks.len) toks[ti + 1] else mtp_next;
+                        if (next_opt) |next_t| {
+                            const mdst = ck.b_mtp_emb_ck.ptr[ti * D2 ..][0..D2];
+                            const mraw = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, next_t) * D2, D2, mdst);
+                            if (mraw.ptr != mdst.ptr) @memcpy(mdst, mraw);
+                        }
                     }
                     if (eng.mc.ple[1]) {
                         var ple_ids: [16]usize = undefined;
@@ -13893,7 +13921,8 @@ pub const VkQwen4Engine = struct {
         if (ut == 2 and eng.mtp != null) {
             if (ck.s_mtp_emb_in >= 0) {
                 const ms = eng.mtp.?;
-                if (eng.mtp_pos + toks.len > eng.MAX_CTX) return error.ContextOverflow;
+                const n_abs: usize = if (mtp_next != null) toks.len else toks.len - 1;
+                if (eng.mtp_pos + n_abs > eng.MAX_CTX) return error.ContextOverflow;
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 for (0..n_units) |u| {
                     eng.copyBytes(ck.s_h_in, u * ck.h_bytes, 0, ck.h_bytes);
@@ -13902,20 +13931,26 @@ pub const VkQwen4Engine = struct {
                     eng.recordMtpAbsorb(ms.s_pre_norm0);
                     eng.mtp_pos += 1;
                     c.tf_vk_l0_barrier(vk);
-                    eng.copyBytes(ck.s_mtp_emb_in, (2 * u + 1) * D2, 0, D2);
-                    c.tf_vk_l0_barrier(vk);
-                    eng.recordMtpAbsorb(ms.s_pre_norm1);
-                    eng.mtp_pos += 1;
-                    c.tf_vk_l0_barrier(vk);
+                    if (u + 1 < n_units or mtp_next != null) {
+                        eng.copyBytes(ck.s_mtp_emb_in, (2 * u + 1) * D2, 0, D2);
+                        c.tf_vk_l0_barrier(vk);
+                        eng.recordMtpAbsorb(ms.s_pre_norm1);
+                        eng.mtp_pos += 1;
+                        c.tf_vk_l0_barrier(vk);
+                    }
                 }
                 if (c.tf_vk_l0_submit_wait(vk) != 0) {
-                return error.VkSubmitFailed;
-            }
+                    return error.VkSubmitFailed;
+                }
             } else {
                 for (0..n_units) |u| {
                     @memcpy(eng.b_h.ptr[0..ck.h_bytes], ck.b_h.ptr[u * ck.h_bytes ..][0..ck.h_bytes]);
                     try eng.mtpAbsorb(0, toks[2 * u + 1]);
-                    try eng.mtpAbsorb(1, if (2 * u + 2 < toks.len) toks[2 * u + 2] else mtp_next);
+                    if (u + 1 < n_units) {
+                        try eng.mtpAbsorb(1, toks[2 * u + 2]);
+                    } else if (mtp_next) |mn| {
+                        try eng.mtpAbsorb(1, mn);
+                    }
                 }
             }
         } else if (ut == 1) {

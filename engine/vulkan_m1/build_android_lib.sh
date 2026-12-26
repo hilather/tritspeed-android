@@ -53,14 +53,47 @@ extern int tf_chat_generate_messages(const char*, const uint8_t*, size_t, void(*
 extern int64_t tf_vk_state_save(const char*);
 extern int64_t tf_vk_state_load(const char*);
 extern int64_t tf_vk_state_load_status(void);
-static size_t prev_len = 0;
+static uint8_t *last_buf = NULL;
+static size_t last_len = 0;
+static size_t last_cap = 0;
+static size_t emitted_len = 0;
+/* Hold back trailing UTF-8 replacement chars (U+FFFD = EF BF BD) until the next token completes
+   a multi-token UTF-8 character (e.g. '÷' split across 2 BPE tokens), then flush any remainder at turn end. */
+static size_t safe_utf8_prefix(const uint8_t *bytes, size_t n) {
+    while (n >= 3 && bytes[n - 3] == 0xEF && bytes[n - 2] == 0xBF && bytes[n - 1] == 0xBD) {
+        n -= 3;
+    }
+    return n;
+}
 static void on_tok(void *opaque, const uint8_t *bytes, size_t n) {
     (void)opaque;
-    if (n > prev_len) {
-        fwrite(bytes + prev_len, 1, n - prev_len, stdout);
-        fflush(stdout);
+    if (n > last_cap) {
+        size_t nc = n + 256;
+        uint8_t *nb = (uint8_t *)realloc(last_buf, nc);
+        if (nb) {
+            last_buf = nb;
+            last_cap = nc;
+        }
     }
-    prev_len = n;
+    if (last_buf && n <= last_cap) {
+        if (n > 0) memcpy(last_buf, bytes, n);
+        last_len = n;
+    }
+    size_t safe = safe_utf8_prefix(bytes, n);
+    if (safe > emitted_len) {
+        fwrite(bytes + emitted_len, 1, safe - emitted_len, stdout);
+        fflush(stdout);
+        emitted_len = safe;
+    }
+}
+static void flush_turn_tail(void) {
+    if (last_buf && last_len > emitted_len) {
+        fwrite(last_buf + emitted_len, 1, last_len - emitted_len, stdout);
+    }
+    fputc('\n', stdout);
+    fflush(stdout);
+    emitted_len = 0;
+    last_len = 0;
 }
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: fold8-vk-chat <model_dir> <messages_json> [messages_json_turn2]\n"); return 2; }
@@ -68,18 +101,21 @@ int main(int argc, char **argv) {
     unsigned turn_delay = (td && atoi(td) > 0) ? (unsigned)atoi(td) : 0u;
     /* TF_VK_STATE_LOAD / TF_VK_STATE_SAVE: restore a saved reading state before the first turn, save after the last. */
     const char *sl = getenv("TF_VK_STATE_LOAD");
-    if (sl && *sl) fprintf(stderr, "VK_CLI_STATE_LOAD rc=%lld\n", (long long)tf_vk_state_load(sl));
+    if (sl && *sl) { fprintf(stderr, "VK_CLI_STATE_LOAD rc=%lld\n", (long long)tf_vk_state_load(sl)); fflush(stderr); }
     for (int i = 2; i < argc; ++i) {
         if (i > 2 && turn_delay > 0) sleep(turn_delay);
-        prev_len = 0;
+        emitted_len = 0;
+        last_len = 0;
         fprintf(stderr, "\n=== TURN %d ===\n", i - 1);
+        fflush(stderr);
         int rc = tf_chat_generate_messages(argv[1], (const uint8_t*)argv[i], strlen(argv[i]), on_tok, NULL);
-        fprintf(stdout, "\n");
-        if (rc != 0) return rc;
+        flush_turn_tail();
+        if (rc != 0) { free(last_buf); return rc; }
     }
     const char *ss = getenv("TF_VK_STATE_SAVE");
-    if (sl && *sl) fprintf(stderr, "VK_CLI_STATE_LOAD_STATUS %lld\n", (long long)tf_vk_state_load_status());
-    if (ss && *ss) fprintf(stderr, "VK_CLI_STATE_SAVE rc=%lld\n", (long long)tf_vk_state_save(ss));
+    if (sl && *sl) { fprintf(stderr, "VK_CLI_STATE_LOAD_STATUS %lld\n", (long long)tf_vk_state_load_status()); fflush(stderr); }
+    if (ss && *ss) { fprintf(stderr, "VK_CLI_STATE_SAVE rc=%lld\n", (long long)tf_vk_state_save(ss)); fflush(stderr); }
+    free(last_buf);
     return 0;
 }
 CLI
