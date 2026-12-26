@@ -803,13 +803,16 @@ test "variable-length BITCOS full-residency pool packs Sinkguard under 5000 MiB 
 /// Shared eviction victim selector used by both ExpertCache and host unit tests.
 /// Never returns a slot marked `pinned[i]`, `perm_pinned[i]`, listed in `prot`, or
 /// currently in flight (`is_inflight_fn(inflight_ctx, i) != 0`).
-pub fn pickEvictVictimLfuRangeGuarded(
+/// When `decode_prot` is non-empty, skips decode-protected slots on the first pass and
+/// falls back to the coldest decode-protected slot only if no unprotected slot is available.
+pub fn pickEvictVictimLfuRangeProtected(
     lo: usize,
     hi: usize,
     slot_key: []const i32,
     heat: []const u32,
     pinned: []const bool,
     perm_pinned: []const bool,
+    decode_prot: []const bool,
     prot: []const i32,
     here: u64,
     inflight_ctx: ?*const anyopaque,
@@ -818,6 +821,9 @@ pub fn pickEvictVictimLfuRangeGuarded(
     var best: i32 = -1;
     var best_heat: u64 = 0;
     var best_wait: u64 = 1;
+    var best_dp: i32 = -1;
+    var best_dp_heat: u64 = 0;
+    var best_dp_wait: u64 = 1;
     const groups: u64 = 41;
     var wait_lut: [41]u64 = undefined;
     for (0..41) |lk| {
@@ -825,12 +831,14 @@ pub fn pickEvictVictimLfuRangeGuarded(
     }
     const has_pin = pinned.len >= hi;
     const has_perm = perm_pinned.len >= hi;
+    const has_dp = decode_prot.len > 0;
     for (lo..hi) |i| {
         if ((has_pin and pinned[i]) or (!has_pin and pinned.len > i and pinned[i])) continue;
         if ((has_perm and perm_pinned[i]) or (!has_perm and perm_pinned.len > i and perm_pinned[i])) continue;
         if (is_inflight_fn) |chk| {
             if (chk(inflight_ctx, @intCast(i)) != 0) continue;
         }
+        const is_dp = has_dp and decode_prot.len > i and decode_prot[i];
         const k = slot_key[i];
         const si: i32 = @intCast(i);
         if (k < 0) {
@@ -839,14 +847,33 @@ pub fn pickEvictVictimLfuRangeGuarded(
                 is_prot = true;
                 break;
             };
-            if (!is_prot) return si;
+            if (!is_prot) {
+                if (!is_dp) return si;
+                if (best_dp < 0) {
+                    best_dp = si;
+                    best_dp_heat = 0;
+                    best_dp_wait = 1;
+                }
+            }
             continue;
         }
         const ku: usize = @intCast(k);
         const h: u64 = heat[ku];
         const lk: usize = ku >> 8;
         const wait: u64 = if (lk < 41) wait_lut[lk] else groups + ((@as(u64, lk) + groups - here - 1) % groups) + 1;
-        if (best < 0 or h * best_wait < best_heat * wait) {
+        if (is_dp) {
+            if (best_dp < 0 or h * best_dp_wait < best_dp_heat * wait) {
+                var is_prot = false;
+                for (prot) |ps| if (ps == si) {
+                    is_prot = true;
+                    break;
+                };
+                if (is_prot) continue;
+                best_dp = si;
+                best_dp_heat = h;
+                best_dp_wait = wait;
+            }
+        } else if (best < 0 or h * best_wait < best_heat * wait) {
             var is_prot = false;
             for (prot) |ps| if (ps == si) {
                 is_prot = true;
@@ -859,6 +886,7 @@ pub fn pickEvictVictimLfuRangeGuarded(
         }
     }
     if (best >= 0) return best;
+    if (best_dp >= 0) return best_dp;
     for (lo..hi) |i| {
         if (perm_pinned.len > i and perm_pinned[i]) continue;
         if (is_inflight_fn) |chk| {
@@ -867,6 +895,21 @@ pub fn pickEvictVictimLfuRangeGuarded(
         return @intCast(i);
     }
     return @intCast(lo);
+}
+
+pub fn pickEvictVictimLfuRangeGuarded(
+    lo: usize,
+    hi: usize,
+    slot_key: []const i32,
+    heat: []const u32,
+    pinned: []const bool,
+    perm_pinned: []const bool,
+    prot: []const i32,
+    here: u64,
+    inflight_ctx: ?*const anyopaque,
+    is_inflight_fn: ?*const fn (?*const anyopaque, u32) callconv(.c) c_int,
+) i32 {
+    return pickEvictVictimLfuRangeProtected(lo, hi, slot_key, heat, pinned, perm_pinned, &.{}, prot, here, inflight_ctx, is_inflight_fn);
 }
 
 pub fn pickEvictVictimLfuRange(
@@ -1476,4 +1519,293 @@ test "pickEvictVictimLfuRangeGuarded never evicts in-flight slots" {
     };
     const v = pickEvictVictimLfuRangeGuarded(0, slots, &slot_key, &heat, &.{}, &.{}, &.{}, 0, null, &FakeInf.chk);
     try std.testing.expect(v == 2 or v == 3);
+}
+
+// ---------- Long-Read Decode-Hot Protection & Post-Prefill Cache Re-Warm (TF_VK_REWARM=1) ----------
+
+/// Strictly below `pf_guard`'s `1 << 16` threshold so prefill-only experts never block decode prefetching
+/// or outrank decode-hot experts (`>= 1 << 16`).
+pub const PREFILL_HEAT_CAP: u32 = 0x7FFF;
+pub const PREFILL_DEMOTED_HEAT: u32 = 1 << 12;
+
+/// Tiered log2 frequency weight within the prefill heat band `[0 .. PREFILL_HEAT_CAP]`:
+/// universal Zipf-head experts (33+ hits/chunk) outrank 1-2 hit document-tail experts.
+pub fn prefillHeatBump(count: u16) u32 {
+    if (count == 0) return 0;
+    if (count <= 2) return 1 << 10;
+    if (count <= 8) return 2 << 10;
+    if (count <= 32) return 4 << 10;
+    return 8 << 10;
+}
+
+/// Update LFU heat for an expert touched during chunked prefill when `TF_VK_REWARM=1`.
+/// Experts with `decode_heat > 0` retain their decode-class heat untouched; prefill-only experts
+/// stay capped at `PREFILL_HEAT_CAP` (`< 1 << 16`).
+pub fn applyPrefillHeat(cur_heat: u32, decode_heat_val: u32, count: u16) u32 {
+    if (decode_heat_val > 0) return cur_heat;
+    return @min(PREFILL_HEAT_CAP, cur_heat +| prefillHeatBump(count));
+}
+
+/// Protect up to `protect_pct`% of resident slots in `[lo..hi)` with highest `decode_heat > 0`
+/// from prefill eviction, leaving at least `min_unprot` slots evictable so prefill never starves.
+pub fn markDecodeProtectedSlots(
+    a: std.mem.Allocator,
+    lo: usize,
+    hi: usize,
+    protect_pct: u32,
+    min_unprot: usize,
+    slot_key: []const i32,
+    decode_heat: []const u32,
+    perm_pinned: []const bool,
+    decode_prot: []bool,
+) !usize {
+    if (hi <= lo or protect_pct == 0 or decode_prot.len < hi) return 0;
+    const pool_sz = hi - lo;
+    if (pool_sz <= min_unprot) return 0;
+    const cap = @min((pool_sz * @min(protect_pct, 80)) / 100, pool_sz - min_unprot);
+    if (cap == 0) return 0;
+
+    const SlotScore = struct { slot: usize, score: u32 };
+    var cands: std.ArrayList(SlotScore) = .empty;
+    defer cands.deinit(a);
+
+    for (lo..hi) |sl| {
+        if (perm_pinned.len > sl and perm_pinned[sl]) continue;
+        const k = slot_key[sl];
+        if (k < 0) continue;
+        const ku: usize = @intCast(k);
+        if (ku >= decode_heat.len) continue;
+        const dh = decode_heat[ku];
+        if (dh == 0) continue;
+        try cands.append(a, .{ .slot = sl, .score = dh });
+    }
+    if (cands.items.len == 0) return 0;
+
+    std.mem.sort(SlotScore, cands.items, {}, struct {
+        fn lt(_: void, x: SlotScore, y: SlotScore) bool {
+            if (x.score != y.score) return x.score > y.score;
+            return x.slot < y.slot;
+        }
+    }.lt);
+
+    const take = @min(cap, cands.items.len);
+    for (cands.items[0..take]) |c| {
+        decode_prot[c.slot] = true;
+    }
+    return take;
+}
+
+/// At the end of a long prefill: release prefill-time `decode_prot` marks and demote prefill-only
+/// resident slots (`decode_heat == 0`, layers `0..39`) to `<= PREFILL_DEMOTED_HEAT` (`< 1 << 16`)
+/// so `pf_guard` immediately allows decode prefetching on step 1 while preserving relative Zipf rank.
+pub fn demotePrefillOnlySlots(
+    slot_key: []const i32,
+    heat: []u32,
+    decode_heat: []const u32,
+    decode_prot: []bool,
+) usize {
+    if (decode_prot.len > 0) @memset(decode_prot, false);
+    var demoted: usize = 0;
+    for (slot_key) |k| {
+        if (k < 0) continue;
+        const ku: usize = @intCast(k);
+        if (ku >= 40 * HEAT_EXPERTS or ku >= heat.len or ku >= decode_heat.len) continue;
+        if (decode_heat[ku] == 0 and heat[ku] > PREFILL_DEMOTED_HEAT) {
+            heat[ku] = PREFILL_DEMOTED_HEAT;
+            demoted += 1;
+        }
+    }
+    return demoted;
+}
+
+pub const RewarmSource = enum(u8) {
+    none = 0,
+    decode_heat = 1,
+    heat_file = 2,
+    prefill_zipf = 3,
+};
+
+pub const RewarmEntry = struct {
+    key: u32,
+    score: u64,
+};
+
+pub const RewarmPlanResult = struct {
+    keys: []u32,
+    source: RewarmSource,
+};
+
+/// Build an ordered post-prefill re-warm list of up to `max_take` missing (non-resident, non-absent)
+/// experts. Priority order:
+///   1. Live `decode_heat` + persistent `decode_heat_total` (from decode turns / `expert_heat.bin`),
+///      prioritizing MTP layer 40 (`key >= 40*256`) so single-submit MTP chaining warms immediately.
+///   2. Cold-start fallback (when no decode heat exists): `prefill_counts_sum` across chunks (`>= 4`
+///      token hits), bringing back universally hot experts evicted by the final prefill chunk.
+/// The selected top-`max_take` keys are returned sorted ascending by `key` (layer 0..40 order)
+/// so `PfQueue` streams each layer's experts right ahead of the decode sweep.
+pub fn buildRewarmPlan(
+    a: std.mem.Allocator,
+    n_layers: usize,
+    max_take: usize,
+    key_to_slot: []const i32,
+    absent_mask: ?[]const bool,
+    decode_heat: []const u32,
+    decode_heat_total: []const u64,
+    prefill_counts_sum: []const u32,
+) !RewarmPlanResult {
+    if (max_take == 0) return .{ .keys = try a.alloc(u32, 0), .source = .none };
+    const lim_keys = @min(n_layers * HEAT_EXPERTS, key_to_slot.len);
+    var list: std.ArrayList(RewarmEntry) = .empty;
+    defer list.deinit(a);
+
+    var src: RewarmSource = .none;
+    var has_live_decode = false;
+    var has_file_heat = false;
+    for (0..lim_keys) |k| {
+        if (key_to_slot[k] >= 0) continue;
+        if (absent_mask) |am| {
+            if (k < am.len and am[k]) continue;
+        }
+        const dh: u64 = if (k < decode_heat.len) decode_heat[k] else 0;
+        const dt: u64 = if (k < decode_heat_total.len) decode_heat_total[k] else 0;
+        if (dh == 0 and dt == 0) continue;
+        if (dh > 0) has_live_decode = true;
+        if (dt > 0) has_file_heat = true;
+        var sc: u64 = (dh << 16) +| dt;
+        if (k >= 40 * HEAT_EXPERTS) sc +|= (@as(u64, 1) << 48);
+        try list.append(a, .{ .key = @intCast(k), .score = sc });
+    }
+    if (list.items.len > 0) {
+        src = if (has_live_decode) .decode_heat else if (has_file_heat) .heat_file else .decode_heat;
+    } else if (prefill_counts_sum.len > 0) {
+        const p_lim = @min(lim_keys, prefill_counts_sum.len);
+        for (0..p_lim) |k| {
+            if (key_to_slot[k] >= 0) continue;
+            if (absent_mask) |am| {
+                if (k < am.len and am[k]) continue;
+            }
+            const pc = prefill_counts_sum[k];
+            if (pc < 4) continue;
+            try list.append(a, .{ .key = @intCast(k), .score = pc });
+        }
+        if (list.items.len > 0) src = .prefill_zipf;
+    }
+
+    if (list.items.len == 0) {
+        return .{ .keys = try a.alloc(u32, 0), .source = .none };
+    }
+
+    std.mem.sort(RewarmEntry, list.items, {}, struct {
+        fn lt(_: void, x: RewarmEntry, y: RewarmEntry) bool {
+            if (x.score != y.score) return x.score > y.score;
+            return x.key < y.key;
+        }
+    }.lt);
+    const take = @min(max_take, list.items.len);
+    const out = try a.alloc(u32, take);
+    for (0..take) |i| out[i] = list.items[i].key;
+    std.mem.sort(u32, out, {}, std.sort.asc(u32));
+    return .{ .keys = out, .source = src };
+}
+
+test "prefill heat cap stays strictly below pf_guard threshold and ranks Zipf-hot over tail" {
+    var h_tail: u32 = 0;
+    var h_zipf: u32 = 0;
+    for (0..8) |_| {
+        h_tail = applyPrefillHeat(h_tail, 0, 1);
+        h_zipf = applyPrefillHeat(h_zipf, 0, 64);
+    }
+    try std.testing.expect(h_tail < (@as(u32, 1) << 16));
+    try std.testing.expect(h_zipf < (@as(u32, 1) << 16));
+    try std.testing.expect(h_zipf > h_tail);
+    try std.testing.expectEqual(PREFILL_HEAT_CAP, h_zipf);
+    // Decode-hot expert keeps its decode heat untouched during prefill.
+    try std.testing.expectEqual(@as(u32, 5 << 16), applyPrefillHeat(5 << 16, 1 << 16, 64));
+}
+
+test "decode-hot protection preserves top decode slots during prefill and gracefully falls back" {
+    const a = std.testing.allocator;
+    const slots = 10;
+    const slot_key = [_]i32{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+    var heat: [HEAT_TOTAL_KEYS]u32 = @splat(1 << 14);
+    var decode_heat: [HEAT_TOTAL_KEYS]u32 = @splat(0);
+    // Slots 0..3 are decode-hot (even if their transient heat decayed below prefill slots!).
+    decode_heat[0] = 500;
+    decode_heat[1] = 400;
+    decode_heat[2] = 300;
+    decode_heat[3] = 200;
+    heat[0] = 1;
+    heat[1] = 2;
+    heat[2] = 3;
+    heat[3] = 4;
+    var decode_prot: [slots]bool = @splat(false);
+
+    const n_prot = try markDecodeProtectedSlots(a, 0, slots, 40, 4, &slot_key, &decode_heat, &.{}, &decode_prot);
+    try std.testing.expectEqual(@as(usize, 4), n_prot);
+    try std.testing.expect(decode_prot[0] and decode_prot[1] and decode_prot[2] and decode_prot[3]);
+    // Victim selector must evict from unprotected slots 4..9, NOT 0..3!
+    const v1 = pickEvictVictimLfuRangeProtected(0, slots, &slot_key, &heat, &.{}, &.{}, &decode_prot, &.{}, 0, null, null);
+    try std.testing.expect(v1 >= 4);
+
+    // If all unprotected slots are pinned, fallback gracefully picks coldest decode_prot slot (0).
+    const pinned = [_]bool{ false, false, false, false, true, true, true, true, true, true };
+    const v2 = pickEvictVictimLfuRangeProtected(0, slots, &slot_key, &heat, &pinned, &.{}, &decode_prot, &.{}, 0, null, null);
+    try std.testing.expectEqual(@as(i32, 0), v2);
+
+    // End-of-prefill demotion clears decode_prot and caps prefill-only slots below pf_guard.
+    heat[5] = 0x7FFF;
+    heat[0] = 3 << 16;
+    const dem = demotePrefillOnlySlots(&slot_key, &heat, &decode_heat, &decode_prot);
+    try std.testing.expect(dem >= 1);
+    try std.testing.expect(!decode_prot[0]);
+    try std.testing.expectEqual(PREFILL_DEMOTED_HEAT, heat[5]);
+    try std.testing.expectEqual(@as(u32, 3 << 16), heat[0]);
+}
+
+test "buildRewarmPlan prioritizes MTP and decode heat, skips resident/absent, falls back to prefill Zipf" {
+    const a = std.testing.allocator;
+    var k2s: [HEAT_TOTAL_KEYS]i32 = @splat(-1);
+    var absent: [HEAT_TOTAL_KEYS]bool = @splat(false);
+    var dheat: [HEAT_TOTAL_KEYS]u32 = @splat(0);
+    var dtotal: [HEAT_TOTAL_KEYS]u64 = @splat(0);
+    var psum: [HEAT_TOTAL_KEYS]u32 = @splat(0);
+
+    k2s[0 * 256 + 1] = 0; // already resident -> skip
+    absent[0 * 256 + 2] = true; // absent -> skip
+    dheat[0 * 256 + 1] = 999;
+    dheat[0 * 256 + 2] = 999;
+    dheat[5 * 256 + 7] = 50;
+    dheat[1 * 256 + 3] = 80;
+    dheat[40 * 256 + 9] = 10; // MTP layer 40 -> top priority!
+
+    const p1 = try buildRewarmPlan(a, 41, 2, &k2s, &absent, &dheat, &dtotal, &psum);
+    defer a.free(p1.keys);
+    try std.testing.expectEqual(RewarmSource.decode_heat, p1.source);
+    try std.testing.expectEqual(@as(usize, 2), p1.keys.len);
+    // Selected: 40*256+9 (MTP) and 1*256+3 (highest non-MTP), returned sorted ascending by key!
+    try std.testing.expectEqual(@as(u32, 1 * 256 + 3), p1.keys[0]);
+    try std.testing.expectEqual(@as(u32, 40 * 256 + 9), p1.keys[1]);
+
+    // Persistent heat_file source when live decode_heat is empty.
+    @memset(&dheat, 0);
+    dtotal[4 * 256 + 1] = 120;
+    dtotal[1 * 256 + 2] = 90;
+    const pf = try buildRewarmPlan(a, 41, 4, &k2s, &absent, &dheat, &dtotal, &psum);
+    defer a.free(pf.keys);
+    try std.testing.expectEqual(RewarmSource.heat_file, pf.source);
+    try std.testing.expectEqual(@as(usize, 2), pf.keys.len);
+    try std.testing.expectEqual(@as(u32, 1 * 256 + 2), pf.keys[0]);
+    try std.testing.expectEqual(@as(u32, 4 * 256 + 1), pf.keys[1]);
+
+    // Cold-start fallback when no decode heat or heat file exists: uses prefill_counts_sum >= 4.
+    @memset(&dtotal, 0);
+    psum[3 * 256 + 4] = 2; // too rare (<4)
+    psum[2 * 256 + 5] = 40;
+    psum[0 * 256 + 6] = 20;
+    const p2 = try buildRewarmPlan(a, 41, 4, &k2s, &absent, &dheat, &dtotal, &psum);
+    defer a.free(p2.keys);
+    try std.testing.expectEqual(RewarmSource.prefill_zipf, p2.source);
+    try std.testing.expectEqual(@as(usize, 2), p2.keys.len);
+    try std.testing.expectEqual(@as(u32, 0 * 256 + 6), p2.keys[0]);
+    try std.testing.expectEqual(@as(u32, 2 * 256 + 5), p2.keys[1]);
 }

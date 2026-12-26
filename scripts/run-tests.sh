@@ -270,6 +270,12 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     echo "c test tests/pf_queue_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror -pthread tests/pf_queue_test.c engine/vulkan_m1/pf_queue.c -o "$out/pf_queue_test"
     "$out/pf_queue_test"
+    echo "c test tests/rewarm_policy_test.c"
+    "$ZIG" cc -O2 -Wall -Wextra -Werror -pthread tests/rewarm_policy_test.c engine/vulkan_m1/pf_queue.c -o "$out/rewarm_policy_test"
+    "$out/rewarm_policy_test"
+    echo "c test tests/qsa_split_kv_test.c (CPU reference + 64/32-lane emulation)"
+    "$ZIG" cc -O2 -Wall -Wextra -Werror -DSPLIT_KV_TEST_CPU_ONLY tests/qsa_split_kv_test.c -lm -o "$out/qsa_split_kv_cpu_test"
+    "$out/qsa_split_kv_cpu_test"
     if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_idot_v2_mb.spv ] && [ -f /usr/lib/libvulkan.so -o -f /usr/lib/x86_64-linux-gnu/libvulkan.so.1 -o -f /usr/lib/libvulkan.so.1 ]; then
         vk_inc=""
         if [ ! -f /usr/include/vulkan/vulkan.h ]; then
@@ -319,6 +325,11 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
             echo "c test tests/ts_bitcos_vk_test.c"
             "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/ts_bitcos_vk_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_bitcos_vk_test"
             env $vk_env "$out/ts_bitcos_vk_test"
+        fi
+        if [ -f engine/vulkan_m1/shaders/spv/qsa_attn_split_qk.spv ] && [ -f engine/vulkan_m1/shaders/spv/qsa_attn_split_v.spv ] && [ -f tests/qsa_split_kv_test.c ]; then
+            echo "c test tests/qsa_split_kv_test.c (Vulkan 0-bit)"
+            "$ZIG" cc -O2 -Wall -Wextra -Werror -DSLAB_BYTES='(64ull*1024ull*1024ull)' $vk_inc tests/qsa_split_kv_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/qsa_split_kv_test"
+            env $vk_env "$out/qsa_split_kv_test"
         fi
     fi
 else
