@@ -695,6 +695,7 @@ int main(void) {
         int32_t s_dnsc8 = make_set_ok(vk, VK_PIPE_TS_DOWN_MB_M16_SC,    (int32_t[]){ bh1, bw[0], bw[1], bt8, bpairs, bsinfo, by1, bw[2], bw[3], bscinfo, bz1 }, 11);
 
         int32_t s_pgu8_abi = make_set_ok(vk, VK_PIPE_TS_SC_PROJ_MB_M16, (int32_t[]){ bx,  bw[0], bw[1], bw[2], bw[3], bt8, bpairs, bsinfo, bscinfo, bz2 }, 10);
+        int32_t s_pdn8_abi = make_set_ok(vk, VK_PIPE_TS_SC_PROJ_MB_M16, (int32_t[]){ bh1, bw[0], bw[1], bw[2], bw[3], bt8, bpairs, bsinfo, bscinfo, bz2 }, 10);
 
         memset(pz0, 0, (size_t)N_PAIRS * 128u * 4u);
         memset(pz1, 0, (size_t)N_PAIRS * 128u * 4u);
@@ -711,6 +712,8 @@ int main(void) {
         tf_vk_l0_dispatch(vk, VK_PIPE_TS_SC_PROJ_MB_M16,    s_pgu8_abi, &pp_gu8, sizeof(pp_gu8), MAX_GU_RANK >> 5u, nt8, 1u);
         tf_vk_l0_dispatch(vk, VK_PIPE_TS_GATE_UP_MB_M16_SC, s_gusc8,    &pc_gu8, sizeof(pc_gu8), (MI + 7u) / 8u,    nt8, 1u);
         tf_vk_l0_dispatch(vk, VK_PIPE_TS_SC_PROJ_MB,        s_pdn8,     &pp_dn8, sizeof(pp_dn8), MAX_DN_RANK >> 1u, nt8, 1u);
+        /* desk fix: bz1 also holds the down-proj z written above, so mirror it into bz2 before comparing */
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_SC_PROJ_MB_M16,    s_pdn8_abi, &pp_dn8, sizeof(pp_dn8), MAX_DN_RANK >> 1u, nt8, 1u);
         tf_vk_l0_dispatch(vk, VK_PIPE_TS_DOWN_MB_M16_SC,    s_dnsc8,    &pc_dn8, sizeof(pc_dn8), (D + 15u) / 16u,   nt8, 1u);
         if (tf_vk_l0_submit_wait(vk) != 0) return 2;
 
