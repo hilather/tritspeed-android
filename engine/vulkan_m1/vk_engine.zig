@@ -15,6 +15,7 @@ const lora = @import("lora_adapter.zig");
 const batch_selftest = @import("vk_batch_selftest.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
+pub const miss_diag = @import("miss_diag.zig");
 
 const c = struct {
     pub const VK_PIPE_HC_WB_NORM: u32 = 0;
@@ -1287,7 +1288,7 @@ fn envBoolQ2Pack() bool {
     return false;
 }
 
-fn preadAligned(fd: std.c.fd_t, dst: []u8, off: u64, scratch: []align(4096) u8) bool {
+fn preadAlignedTimed(fd: std.c.fd_t, dst: []u8, off: u64, scratch: []align(4096) u8, stage_ns_out: ?*u64) bool {
     const lo = off & ~@as(u64, 4095);
     const lead: usize = @intCast(off - lo);
     const need = lead + dst.len;
@@ -1306,7 +1307,9 @@ fn preadAligned(fd: std.c.fd_t, dst: []u8, off: u64, scratch: []align(4096) u8) 
         }
         done += @intCast(n);
     }
+    const t_st0: u64 = if (stage_ns_out != null) nowNs() else 0;
     @memcpy(dst, scratch[lead..][0..dst.len]);
+    if (stage_ns_out) |sp| sp.* += nowNs() -| t_st0;
     return true;
 }
 
@@ -1535,6 +1538,9 @@ const ExpertCache = struct {
     audit_pool_mismatches: u64 = 0,
     audit_overlap_hits: u64 = 0,
     audit_logged: u32 = 0,
+    // Opt-in per-miss & prefetch timing diagnostics (`TF_VK_MISS_DIAG=1`; zero overhead when off).
+    diag_on: bool = false,
+    diag: miss_diag.MissDiag = .{},
 
     fn startWorkers(ec: *ExpertCache, a: std.mem.Allocator, dir: []const u8, r: *reader_mod.Reader) !void {
         ec.r_ptr = r;
@@ -2036,9 +2042,12 @@ const ExpertCache = struct {
             // True O_DIRECT flash read: try direct-to-VRAM once; on Android/Adreno KGSL VM_PFNMAP memory
             // O_DIRECT into VkDeviceMemory returns EFAULT, so immediately switch to aligned O_DIRECT into
             // pack_scratch[tid] + fast Oryon memcpy (2.3-3.1x faster than silent buffered pread fallback!).
+            const diag_on = ec.diag_on;
             var ok = false;
             if (!m.is_stage and ec.ts_direct_vram_ok.load(.monotonic) != 0 and (@intFromPtr(dst.ptr) & 4095) == 0 and (part_len & 4095) == 0) {
+                const t_io0: u64 = if (diag_on) nowNs() else 0;
                 ok = preadAll(ec.ts_dir_fd, dst, e.off + part_off);
+                if (diag_on and ok) ec.diag.recordIoNs(nowNs() -| t_io0);
                 if (!ok and ec.ts_dir_fd != ec.ts_fd) {
                     if (ec.ts_direct_vram_ok.swap(0, .acq_rel) != 0) {
                         std.debug.print("VK_TS_ODIRECT direct_vram=0 -> aligned O_DIRECT scratch+memcpy\n", .{});
@@ -2047,11 +2056,17 @@ const ExpertCache = struct {
             }
             if (!ok) {
                 const pbuf = ec.pack_scratch[tid].?[0..part_len];
+                const t_io0: u64 = if (diag_on) nowNs() else 0;
                 if ((part_len & 4095) == 0) {
                     ok = preadAll(ec.ts_dir_fd, pbuf, e.off + part_off);
                 }
                 if (!ok and ec.ts_dir_fd != ec.ts_fd) ok = preadAll(ec.ts_fd, pbuf, e.off + part_off);
-                if (ok) @memcpy(dst, pbuf);
+                const t_st0: u64 = if (diag_on) nowNs() else 0;
+                if (diag_on and ok) ec.diag.recordIoNs(t_st0 -| t_io0);
+                if (ok) {
+                    @memcpy(dst, pbuf);
+                    if (diag_on) ec.diag.recordStageNs(nowNs() -| t_st0);
+                }
             }
             if (!ok) {
                 std.debug.print("FATAL: ternary pack read failed layer={d} eid={d}\n", .{ m.layer, m.eid });
@@ -2071,6 +2086,8 @@ const ExpertCache = struct {
         if (m.chunk_idx == 254) {
             const pbuf = ec.pack_scratch[tid].?;
             const off: u64 = Q2_PACK_HEADER_BYTES + (@as(u64, m.layer) * 256 + m.eid) * @as(u64, ec.q2_pack_rec_stride);
+            const diag_on = ec.diag_on;
+            const t_io0: u64 = if (diag_on) nowNs() else 0;
             var ok = false;
             if (ec.q2_pack_odirect) {
                 ok = preadAll(ec.q2_pack_dir_fd, pbuf, off);
@@ -2081,6 +2098,8 @@ const ExpertCache = struct {
                 ec.io_err.store(1, .release);
                 return;
             }
+            const t_st0: u64 = if (diag_on) nowNs() else 0;
+            if (diag_on) ec.diag.recordIoNs(t_st0 -| t_io0);
             const wdst: []u8 = if (m.is_stage)
                 ec.stage_w[sl * ec.w_stride ..][0..ec.w_stride]
             else blk: {
@@ -2105,6 +2124,7 @@ const ExpertCache = struct {
                 ec.b_gs_up.asF32()[sl] = g1;
                 ec.b_gs_down.asF32()[sl] = g2;
             }
+            if (diag_on) ec.diag.recordStageNs(nowNs() -| t_st0);
             return;
         }
         const w_off: u32 = switch (m.proj_idx) {
@@ -2147,11 +2167,14 @@ const ExpertCache = struct {
 
         const loc = &ec.proj_locs[(m.layer * 256 + m.eid) * 3 + m.proj_idx];
         if (loc.file_idx < ec.n_shards) {
+            const diag_on = ec.diag_on;
             const bfd = ec.buf_fds[loc.file_idx];
             if (m.chunk_idx == 255) {
+                const t_io0: u64 = if (diag_on) nowNs() else 0;
+                var st_ns: u64 = 0;
                 var ok_s = false;
                 if (ec.use_odirect[loc.file_idx]) {
-                    ok_s = preadAligned(ec.dir_fds[loc.file_idx], sdst, loc.s_off, ec.worker_scratch[tid].?);
+                    ok_s = preadAlignedTimed(ec.dir_fds[loc.file_idx], sdst, loc.s_off, ec.worker_scratch[tid].?, if (diag_on) &st_ns else null);
                 }
                 if (!ok_s) ok_s = preadAll(bfd, sdst, loc.s_off);
                 var ok_g = loc.has_gs;
@@ -2164,6 +2187,11 @@ const ExpertCache = struct {
                     }
                 }
                 if (ok_s and ok_g) {
+                    if (diag_on) {
+                        const tot_ns = nowNs() -| t_io0;
+                        ec.diag.recordIoNs(tot_ns -| st_ns);
+                        ec.diag.recordStageNs(st_ns);
+                    }
                     gs_ptr.* = loc.gs_val;
                     return;
                 }
@@ -2178,32 +2206,42 @@ const ExpertCache = struct {
                 const src_len = (c_len * 4) / @as(usize, ec.exp_bits);
                 const w_file_off = loc.w_off + (c_off * 4) / @as(usize, ec.exp_bits);
                 const scratch = ec.worker_scratch[tid].?;
-                var ok_w = false;
+                const t_io0: u64 = if (diag_on) nowNs() else 0;
+                var raw_opt: ?[]const u8 = null;
                 if (ec.use_odirect[loc.file_idx]) {
-                    if (preadAlignedIntoScratch(ec.dir_fds[loc.file_idx], src_len, w_file_off, scratch)) |raw| {
-                        if (ec.exp_bits == 2) transcodeFp4ToQ2(w_slice, raw) else transcodeFp4ToQ3(w_slice, raw);
-                        ok_w = true;
-                    }
+                    raw_opt = preadAlignedIntoScratch(ec.dir_fds[loc.file_idx], src_len, w_file_off, scratch);
                 }
-                if (!ok_w) {
-                    const raw = scratch[0..src_len];
-                    if (preadAll(bfd, raw, w_file_off)) {
-                        if (ec.exp_bits == 2) transcodeFp4ToQ2(w_slice, raw) else transcodeFp4ToQ3(w_slice, raw);
-                        ok_w = true;
-                    }
+                if (raw_opt == null) {
+                    const raw_buf = scratch[0..src_len];
+                    if (preadAll(bfd, raw_buf, w_file_off)) raw_opt = raw_buf;
                 }
-                if (ok_w) return;
+                if (raw_opt) |raw| {
+                    const t_st0: u64 = if (diag_on) nowNs() else 0;
+                    if (diag_on) ec.diag.recordIoNs(t_st0 -| t_io0);
+                    if (ec.exp_bits == 2) transcodeFp4ToQ2(w_slice, raw) else transcodeFp4ToQ3(w_slice, raw);
+                    if (diag_on) ec.diag.recordStageNs(nowNs() -| t_st0);
+                    return;
+                }
                 std.debug.print("FATAL: expert q{d} weight pread failed layer={d} eid={d} proj={d} chunk={d}\n", .{ ec.exp_bits, m.layer, m.eid, m.proj_idx, m.chunk_idx });
                 ec.io_err.store(1, .release);
                 return;
             }
             const w_file_off = loc.w_off + c_off;
+            const t_io0: u64 = if (diag_on) nowNs() else 0;
+            var st_ns: u64 = 0;
             var ok_w = false;
             if (ec.use_odirect[loc.file_idx]) {
-                ok_w = preadAligned(ec.dir_fds[loc.file_idx], w_slice, w_file_off, ec.worker_scratch[tid].?);
+                ok_w = preadAlignedTimed(ec.dir_fds[loc.file_idx], w_slice, w_file_off, ec.worker_scratch[tid].?, if (diag_on) &st_ns else null);
             }
             if (!ok_w) ok_w = preadAll(bfd, w_slice, w_file_off);
-            if (ok_w) return;
+            if (ok_w) {
+                if (diag_on) {
+                    const tot_ns = nowNs() -| t_io0;
+                    ec.diag.recordIoNs(tot_ns -| st_ns);
+                    ec.diag.recordStageNs(st_ns);
+                }
+                return;
+            }
             std.debug.print("FATAL: expert weight pread failed layer={d} eid={d} proj={d} chunk={d}\n", .{ m.layer, m.eid, m.proj_idx, m.chunk_idx });
             ec.io_err.store(1, .release);
             return;
@@ -2232,6 +2270,7 @@ const ExpertCache = struct {
             if (ec.stop.load(.acquire)) return;
             last_gen = cur;
             const r = ec.r_ptr.?;
+            const diag_w = ec.diag_on;
             while (true) {
                 const s = ec.job_state.load(.acquire);
                 const g: u32 = @intCast(s >> 32);
@@ -2243,7 +2282,9 @@ const ExpertCache = struct {
                     if (ec.ple_mode.load(.acquire) != 0) {
                         ec.loadOnePle(r, ec.ple_jobs[idx]);
                     } else {
+                        const t_w0: u64 = if (diag_w) nowNs() else 0;
                         ec.loadOneProj(r, ec.miss_jobs[idx], tid);
+                        if (diag_w) ec.diag.recordBgWorkerNs(nowNs() -| t_w0);
                     }
                     _ = ec.done_cnt.fetchAdd(1, .release);
                 }
@@ -2462,6 +2503,7 @@ const ExpertCache = struct {
             .emb_cache_vals = emb_cache_vals,
             .audit_on = audit_on,
             .slot_pending = slot_pending,
+            .diag_on = miss_diag.envMissDiag(),
         };
     }
 
@@ -2644,6 +2686,7 @@ const ExpertCache = struct {
                 ec.hits += 1;
             }
         }
+        if (ec.diag_on) ec.diag.noteLayerHits(layer, picks, protected[0..picks.len], true);
         const smap = ec.b_slot_map.asU32();
         var n_jobs: usize = 0;
         for (picks, 0..) |eid, i| {
@@ -2666,6 +2709,7 @@ const ExpertCache = struct {
                 ec.key_to_slot[key] = pslot;
                 protected[i] = pslot;
                 if (st_idx) |si| {
+                    const t_st0: u64 = if (ec.diag_on) nowNs() else 0;
                     const loc_st = ec.slotLocation(psu);
                     const wbuf = switch (loc_st.buf_id) {
                         0 => ec.b_w0,
@@ -2688,6 +2732,7 @@ const ExpertCache = struct {
                     ec.b_gs_gate.asF32()[psu] = ec.stage_gs[si][0];
                     ec.b_gs_up.asF32()[psu] = ec.stage_gs[si][1];
                     ec.b_gs_down.asF32()[psu] = ec.stage_gs[si][2];
+                    if (ec.diag_on) ec.diag.recordStageNs(nowNs() -| t_st0);
                     ec.stage_key[si] = -1;
                     ec.hits += 1;
                 } else {
@@ -2741,6 +2786,7 @@ const ExpertCache = struct {
                 ec.hits += 1;
             }
         }
+        if (ec.diag_on) ec.diag.noteLayerHits(layer, uniq_eids[0..n_uniq], protected[0..n_uniq], true);
         const smap = ec.b_slot_map.asU32();
         const umap = ec.b_union.asU32();
         var n_jobs: usize = 0;
@@ -2825,6 +2871,7 @@ const ExpertCache = struct {
                 n_miss += 1;
             }
         }
+        if (ec.diag_on) ec.diag.noteLayerHits(layer, uniq_eids[0..n_uniq], protected[0..n_uniq], true);
         const smap = ec.b_slot_map.asU32();
         const u_hit = ec.b_union_hit.asU32();
         const u_miss = ec.b_union.asU32();
@@ -2928,6 +2975,7 @@ const ExpertCache = struct {
                 st.n_rem += 1;
             }
         }
+        if (ec.diag_on) ec.diag.noteLayerHits(layer, st.uniq_eids[0..st.n_uniq], st.protected[0..st.n_uniq], st.n_rem == 0);
         if (st.n_rem == 0) {
             for (0..st.n_uniq) |i| ec.last_protected_m2[i] = st.protected[i];
             ec.last_protected_m2_cnt = st.n_uniq;
@@ -2952,6 +3000,7 @@ const ExpertCache = struct {
                 n_true_miss += 1;
             }
         }
+        if (ec.diag_on) ec.diag.noteLayerHits(layer, st.uniq_eids[0..st.n_uniq], st.protected[0..st.n_uniq], true);
         const smap = ec.b_slot_map.asU32();
         const u_miss = ec.b_union.asU32();
         const ts_chunks: u8 = if (n_true_miss == 1) 4 else 2;
@@ -3051,6 +3100,7 @@ const ExpertCache = struct {
                 n_miss += 1;
             }
         }
+        if (ec.diag_on) ec.diag.noteLayerHits(layer, uniq_eids[0..n_uniq], protected[0..n_uniq], true);
 
         const smap = ec.b_slot_map.asU32();
         const th = b_tiles_hit.asU32();
@@ -3132,6 +3182,7 @@ const ExpertCache = struct {
                 ec.hits += 1;
             }
         }
+        if (ec.diag_on) ec.diag.noteChunkHits(layer, eids, ec.key_to_slot);
         const per_exp: usize = if (ec.ts_on) 2 else if (ec.q2_pack_buf_fd >= 0 and layer < ec.q2_pack_layers) 1 else 3 * (ec.io_chunks + 1);
         const max_batch: usize = ec.miss_jobs.len / per_exp;
         var n_jobs: usize = 0;
@@ -3185,6 +3236,9 @@ const ExpertCache = struct {
                 ec.touchLru(pslot);
                 if (ec.evict_lfu) ec.heat[key] +|= (1 << 14);
             }
+            if (ec.diag_on) ec.diag.setLastPrefetchKeys(ec.bg_pf_keys[0..ec.bg_pf_cnt]);
+        } else if (ec.diag_on) {
+            ec.diag.clearLastPrefetchKeys();
         }
         ec.bg_active = false;
         ec.bg_pf_cnt = 0;
@@ -3193,6 +3247,9 @@ const ExpertCache = struct {
 
     fn waitBgPrefetch(ec: *ExpertCache, r: *reader_mod.Reader) void {
         if (!ec.bg_active) return;
+        const diag_on = ec.diag_on;
+        const already_done: bool = if (diag_on) (ec.done_cnt.load(.acquire) >= ec.bg_n_jobs) else false;
+        const t0: u64 = if (diag_on) nowNs() else 0;
         const g = ec.bg_gen;
         const nj32: u32 = @intCast(ec.bg_n_jobs);
         while (true) {
@@ -3209,14 +3266,19 @@ const ExpertCache = struct {
             std.atomic.spinLoopHint();
         }
         ec.finishBgPrefetch();
+        if (diag_on) {
+            ec.diag.notePrefetchWaitDone(already_done, nowNs() -| t0);
+        }
     }
 
     fn pollBgPrefetch(ec: *ExpertCache) bool {
         if (!ec.bg_active) return false;
         if (ec.done_cnt.load(.acquire) >= ec.bg_n_jobs) {
+            if (ec.diag_on) ec.diag.notePrefetchPollDone();
             ec.finishBgPrefetch();
             return false;
         }
+        if (ec.diag_on) ec.diag.notePrefetchPollLate();
         return true;
     }
 
@@ -3344,6 +3406,7 @@ const ExpertCache = struct {
             ec.loads += 1;
         }
         if (use_async) {
+            if (ec.diag_on) ec.diag.notePrefetchIssued(n_enq);
             ec.io_err.store(0, .release);
             ec.cur_gen +%= 1;
             if (ec.cur_gen == 0) ec.cur_gen = 1;
@@ -3358,7 +3421,8 @@ const ExpertCache = struct {
             ec.gen.store(g, .release);
             futexWakeAll(&ec.gen);
         } else {
-            if (ec.runJobs(r, n_jobs)) |_| {
+            if (ec.runJobsNonDemand(r, n_jobs)) |_| {
+                var sync_keys: [miss_diag.MAX_TRACKED_PF_KEYS]usize = @splat(0);
                 for (0..n_enq) |si| {
                     const eid = plan.pf_eids[si];
                     const pslot = plan.pf_slots[si];
@@ -3368,8 +3432,20 @@ const ExpertCache = struct {
                     ec.key_to_slot[key] = pslot;
                     ec.touchLru(pslot);
                     if (ec.evict_lfu) ec.heat[key] +|= (1 << 14);
+                    if (ec.diag_on and si < sync_keys.len) sync_keys[si] = key;
                 }
-            } else |_| {}
+                if (ec.diag_on) {
+                    ec.diag.notePrefetchIssued(n_enq);
+                    ec.diag.notePrefetchPollDone();
+                    ec.diag.setLastPrefetchKeys(sync_keys[0..@min(n_enq, sync_keys.len)]);
+                }
+            } else |_| {
+                if (ec.diag_on) {
+                    ec.diag.notePrefetchIssued(n_enq);
+                    ec.diag.notePrefetchPollDone();
+                    ec.diag.clearLastPrefetchKeys();
+                }
+            }
         }
     }
 
@@ -3526,8 +3602,20 @@ const ExpertCache = struct {
     }
 
     fn runJobs(ec: *ExpertCache, r: *reader_mod.Reader, n_jobs: usize) !void {
+        return ec.runJobsInner(r, n_jobs, true);
+    }
+
+    fn runJobsNonDemand(ec: *ExpertCache, r: *reader_mod.Reader, n_jobs: usize) !void {
+        return ec.runJobsInner(r, n_jobs, false);
+    }
+
+    fn runJobsInner(ec: *ExpertCache, r: *reader_mod.Reader, n_jobs: usize, count_demand: bool) !void {
         if (ec.bg_active) ec.waitBgPrefetch(r);
         if (n_jobs == 0) return;
+        const t_blk0: u64 = if (count_demand and ec.diag_on) nowNs() else 0;
+        defer if (count_demand and ec.diag_on) {
+            ec.diag.recordDemandBlockNs(nowNs() -| t_blk0);
+        };
         ec.io_err.store(0, .release);
         if (ec.n_bg == 0 or n_jobs == 1) {
             for (0..n_jobs) |i| ec.loadOneProj(r, ec.miss_jobs[i], 0);
@@ -3688,7 +3776,7 @@ const ExpertCache = struct {
             ec.loads += 1;
             ec.enqueueExpert(next_layer, eid, si, true, &n_jobs);
         }
-        ec.runJobs(r, n_jobs) catch {
+        ec.runJobsNonDemand(r, n_jobs) catch {
             ec.stage_count = 0;
         };
     }
@@ -10090,7 +10178,7 @@ pub const VkQwen4Engine = struct {
                 if (slot >= eng.ec.slots - min_free) break;
             }
             if (n_jobs + max_jobs_per_exp > eng.ec.miss_jobs.len) {
-                eng.ec.runJobs(&eng.r, n_jobs) catch {
+                eng.ec.runJobsNonDemand(&eng.r, n_jobs) catch {
                     rollbackList(&eng.ec, batch_slots.items);
                     pinned_n = batch_start;
                     io_failed = true;
@@ -10113,7 +10201,7 @@ pub const VkQwen4Engine = struct {
             pinned_n += 1;
         }
         if (!io_failed and n_jobs > 0) {
-            eng.ec.runJobs(&eng.r, n_jobs) catch {
+            eng.ec.runJobsNonDemand(&eng.r, n_jobs) catch {
                 rollbackList(&eng.ec, batch_slots.items);
                 pinned_n = batch_start;
             };
@@ -10124,6 +10212,30 @@ pub const VkQwen4Engine = struct {
 
     pub fn printCacheAuditSummary(eng: *const VkQwen4Engine) void {
         eng.ec.printAuditSummary();
+    }
+
+    /// Refresh `diag_on` from `TF_VK_MISS_DIAG` between turns (drains any active bg prefetch first).
+    pub fn refreshMissDiagFromEnv(eng: *VkQwen4Engine) void {
+        if (eng.ec.bg_active) eng.ec.waitBgPrefetch(&eng.r);
+        eng.ec.diag_on = miss_diag.envMissDiag();
+    }
+
+    pub fn resetMissDiagPhase(eng: *VkQwen4Engine) void {
+        if (!eng.ec.diag_on) return;
+        eng.ec.diag.resetPhase(eng.ec.hits, eng.ec.misses, eng.ec.loads);
+    }
+
+    pub fn finishMissDiagPhase(eng: *VkQwen4Engine, phase: []const u8) miss_diag.PhaseSnapshot {
+        if (!eng.ec.diag_on) return .{};
+        const snap = eng.ec.diag.snapshot(eng.ec.hits, eng.ec.misses, eng.ec.loads);
+        miss_diag.MissDiag.printPhase(snap, phase);
+        eng.ec.diag.resetPhase(eng.ec.hits, eng.ec.misses, eng.ec.loads);
+        return snap;
+    }
+
+    pub fn printMissDiagSummary(eng: *const VkQwen4Engine, prefill: miss_diag.PhaseSnapshot, decode: miss_diag.PhaseSnapshot) void {
+        if (!eng.ec.diag_on) return;
+        miss_diag.MissDiag.printSummary(prefill, decode);
     }
 
     pub fn saveHeatFile(eng: *VkQwen4Engine, a: std.mem.Allocator) void {
@@ -11142,8 +11254,10 @@ pub const VkQwen4Engine = struct {
 
             const pf_plan = if (has_pf_cand and !eng.ec.bg_active)
                 eng.ec.planPrefetchNextM2(L + 1, saved_pf0[0..eng.TK], saved_pf1[0..eng.TK], eng.pf_max, eng.pf_guard, eng.pf_shared_only)
-            else
-                ExpertCache.PrefetchPlan{};
+            else blk_pf_skip: {
+                if (eng.ec.diag_on and has_pf_cand and eng.ec.bg_active) eng.ec.diag.notePrefetchSkippedBusy();
+                break :blk_pf_skip ExpertCache.PrefetchPlan{};
+            };
             const do_pf_l = (pf_plan.n_enq > 0);
             var n_chained: u32 = 0;
             if (L + 1 < eng.mc.layers) {
@@ -11294,6 +11408,13 @@ pub const VkQwen4Engine = struct {
                         if (eng.ec.evict_lfu) eng.ec.heat[key] +|= cnt << 16;
                         eng.ec.heat_total[key] +|= cnt;
                         eng.ec.hits += 1;
+                    }
+                    if (eng.ec.diag_on and eng.ec.diag.hasPendingPrefetchForLayer(Lc)) {
+                        for (0..ok_u) |ui| {
+                            const eid = ind[ci * 160 + 80 + ui] & 0xffff;
+                            eng.ec.diag.noteSingleHit(Lc, Lc * 256 + eid);
+                        }
+                        eng.ec.diag.clearLastPrefetchKeys();
                     }
                     advance += 1;
                 }
@@ -14062,6 +14183,13 @@ pub const VkQwen4Engine = struct {
             eng.ec.bumpHeat(40, key);
             eng.ec.heat_total[key] +|= 1;
             eng.ec.hits += 1;
+        }
+        if (eng.ec.diag_on and eng.ec.diag.hasPendingPrefetchForLayer(40)) {
+            for (0..ok_u) |ui| {
+                const eid = ind[80 + ui] & 0xffff;
+                eng.ec.diag.noteSingleHit(40, 40 * 256 + eid);
+            }
+            eng.ec.diag.clearLastPrefetchKeys();
         }
         const am_out = eng.b_am_out.asU32();
         if (am_out[1] != 0) return error.NonfiniteLogit;
