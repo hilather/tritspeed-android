@@ -1051,6 +1051,7 @@ pub const LoadSigInput = struct {
     heat_file: ?[]const u8 = null,
     lora_path: ?[]const u8 = null,
     lora_bf16: ?[]const u8 = null,
+    ts_scale_cb8: ?[]const u8 = null,
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -1114,6 +1115,9 @@ pub fn computeLoadSig(in: LoadSigInput) u64 {
         h.update(&[_]u8{0xff});
     }
 
+    if (truthyEnv(in.ts_scale_cb8)) {
+        h.update(&[_]u8{ 0xfd, 1 });
+    }
     return h.final();
 }
 

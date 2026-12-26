@@ -428,6 +428,14 @@ test "cross-language sidecar pack file matches Python reference" {
     const summary = try ts_pack.validateIndex(&h, index);
     try std.testing.expect(summary.with_sidecar > 0);
 
+    var scale_cbs: []f32 = &.{};
+    defer if (scale_cbs.len > 0) a.free(scale_cbs);
+    if (h.hasScaleCb8()) {
+        const cb_bytes = h.scaleCbBytes().?;
+        scale_cbs = try a.alloc(f32, @intCast(cb_bytes / 2));
+        try ts_pack.loadScaleCodebooks(&h, data[h.scale_cb_off..][0..@intCast(cb_bytes)], scale_cbs);
+    }
+
     const D: usize = h.d_model;
     const MI: usize = h.d_ff;
     const gu = try a.alloc(f32, 2 * MI * D);
@@ -442,7 +450,13 @@ test "cross-language sidecar pack file matches Python reference" {
         const e = try ts_pack.parseEntry(&h, index, i);
         if (e.absent) continue;
         const rec = data[e.off..][0..e.recordBytes()];
-        ts_pack.decodeRecord(&h, e, rec, gu, dn);
+        try std.testing.expect(ts_pack.validateRecord(&h, e, rec));
+        const li = i / h.n_experts;
+        const lcb: ?*const [gears.SCALE_CB_PLANES][gears.SCALE_CB_ENTRIES]f32 = if (h.hasScaleCb8())
+            @ptrCast(scale_cbs[li * gears.SCALE_CB_PLANES * gears.SCALE_CB_ENTRIES ..][0 .. gears.SCALE_CB_PLANES * gears.SCALE_CB_ENTRIES])
+        else
+            null;
+        ts_pack.decodeRecordWithCb(&h, e, rec, lcb, gu, dn);
         if (e.hasSidecar()) {
             const sc = rec[e.sidecar_off..][0..e.sidecar_bytes];
             applyToWeightsF32(D, MI, e.gu_rank, e.dn_rank, sc, gu, dn);

@@ -28,10 +28,15 @@ pub const Header = struct {
     source_sig: [32]u8,
     /// Bit 0 (has_absent_flag): some experts are dropped (pruned) and stored as absent index entries.
     /// Bit 1 (has_sidecars_flag): some experts carry packed per-expert sidecars inside their records.
-    /// Bit 2 (has_bitcos_flag): one-plane experts use variable-length BITCOS (`Gear.bitcos1_0`) matrices.
+    /// Bit 2 (has_bitcos_flag): one-plane experts use variable-length BITCOS (`Gear.bitcos1_0` / `Gear.bitcos1_cb8`) matrices.
+    /// Bit 3 (has_scale_cb8_flag): expert scales are 8-bit indices into a per-layer-per-plane 256-entry FP16 codebook.
     flags: u32 = 0,
     /// Present experts when `flags` has has_absent_flag; 0 otherwise.
     kept_entries: u32 = 0,
+    /// Byte offset of `[n_layers][scale_cb_planes][256]` little-endian FP16 scale codebooks, or 0 when unset.
+    scale_cb_off: u64 = 0,
+    /// Number of codebook planes per layer (2 when `has_scale_cb8_flag` is set; 0 otherwise).
+    scale_cb_planes: u32 = 0,
 
     pub fn hasSidecars(h: *const Header) bool {
         return (h.flags & has_sidecars_flag) != 0;
@@ -40,15 +45,27 @@ pub const Header = struct {
     pub fn hasBitcos(h: *const Header) bool {
         return (h.flags & has_bitcos_flag) != 0;
     }
+
+    pub fn hasScaleCb8(h: *const Header) bool {
+        return (h.flags & has_scale_cb8_flag) != 0;
+    }
+
+    pub fn scaleCbBytes(h: *const Header) ?u64 {
+        if (!h.hasScaleCb8()) return 0;
+        const lp = std.math.mul(u64, h.n_layers, h.scale_cb_planes) catch return null;
+        return std.math.mul(u64, lp, gears.SCALE_CB_ENTRIES * 2) catch return null;
+    }
 };
 
 /// Header flag: the pack holds absent (dropped) experts.
 pub const has_absent_flag: u32 = 1;
 /// Header flag: index bytes 18..24 carry (gu_rank: u8, dn_rank: u8, sidecar_off: u32) for packed sidecars.
 pub const has_sidecars_flag: u32 = 2;
-/// Header flag: one-plane experts use variable-length BITCOS (`Gear.bitcos1_0`) records.
+/// Header flag: one-plane experts use variable-length BITCOS (`Gear.bitcos1_0` or `Gear.bitcos1_cb8`) records.
 pub const has_bitcos_flag: u32 = 4;
-pub const known_flags: u32 = has_absent_flag | has_sidecars_flag | has_bitcos_flag;
+/// Header flag: expert scales use 8-bit indices into a per-layer-per-plane 256-entry FP16 codebook.
+pub const has_scale_cb8_flag: u32 = 8;
+pub const known_flags: u32 = has_absent_flag | has_sidecars_flag | has_bitcos_flag | has_scale_cb8_flag;
 /// Gear byte of an absent entry (both gears), with offset and byte counts 0.
 pub const absent_gear_byte: u8 = 0xFF;
 
@@ -119,6 +136,7 @@ pub const IndexSummary = struct {
     kept: usize,
     with_sidecar: usize,
     with_bitcos: usize = 0,
+    with_scale_cb8: usize = 0,
 };
 
 pub const Error = error{ BadMagic, BadVersion, BadHeader, BadIndex, ShortRead, OpenFailed };
@@ -156,9 +174,17 @@ pub fn parseHeader(b: []const u8, file_bytes: u64) Error!Header {
         .source_sig = b[188..220].*,
         .flags = rd32(b, 220),
         .kept_entries = rd32(b, 224),
+        .scale_cb_off = rd64(b, 228),
+        .scale_cb_planes = rd32(b, 236),
     };
     if (h.flags & ~known_flags != 0) return error.BadHeader;
     if ((h.flags & has_absent_flag == 0) != (h.kept_entries == 0)) return error.BadHeader;
+    if (!h.hasScaleCb8()) {
+        if (h.scale_cb_off != 0 or h.scale_cb_planes != 0) return error.BadHeader;
+    } else {
+        if (h.scale_cb_planes != gears.SCALE_CB_PLANES or h.scale_cb_off == 0 or (h.scale_cb_off & 1) != 0)
+            return error.BadHeader;
+    }
     for (0..9) |i| h.codebooks.lm9[i] = rdf32(b, 64 + 4 * i);
     for (0..16) |i| h.codebooks.lm16[i] = rdf32(b, 100 + 4 * i);
     for (h.codebooks.lm9) |v| if (!std.math.isFinite(v)) return error.BadHeader;
@@ -181,6 +207,11 @@ pub fn parseHeader(b: []const u8, file_bytes: u64) Error!Header {
         return error.BadHeader;
     if (h.rot_mid_off != 0 and (h.rot_mid_off < index_end or !inRange(h.rot_mid_off, h.rot_mid_dim, h.data_off)))
         return error.BadHeader;
+    if (h.hasScaleCb8()) {
+        const cb_bytes = h.scaleCbBytes() orelse return error.BadHeader;
+        if (h.scale_cb_off < index_end or !inRange(h.scale_cb_off, cb_bytes, h.data_off))
+            return error.BadHeader;
+    }
     return h;
 }
 
@@ -202,7 +233,10 @@ pub fn parseEntry(h: *const Header, index: []const u8, i: usize) Error!Entry {
     }
     const gu_g = std.enums.fromInt(gears.Gear, index[at + 16]) orelse return error.BadIndex;
     const dn_g = std.enums.fromInt(gears.Gear, index[at + 17]) orelse return error.BadIndex;
-    if ((gu_g == .bitcos1_0 or dn_g == .bitcos1_0) and (h.flags & has_bitcos_flag == 0)) return error.BadIndex;
+    if ((gu_g == .bitcos1_0 or dn_g == .bitcos1_0 or gu_g == .bitcos1_cb8 or dn_g == .bitcos1_cb8) and (h.flags & has_bitcos_flag == 0))
+        return error.BadIndex;
+    if ((gu_g.usesScaleCb8() or dn_g.usesScaleCb8()) and (h.flags & has_scale_cb8_flag == 0))
+        return error.BadIndex;
     var e: Entry = .{
         .off = rd64(index, at),
         .gate_up_bytes = rd32(index, at + 8),
@@ -215,6 +249,11 @@ pub fn parseEntry(h: *const Header, index: []const u8, i: usize) Error!Entry {
         const min_gu = gears.minBitcosBytes(2 * @as(u64, h.d_ff), h.d_model) orelse return error.BadIndex;
         const max_gu = gears.maxBitcosBytes(2 * @as(u64, h.d_ff), h.d_model) orelse return error.BadIndex;
         if (e.gate_up_bytes < min_gu or e.gate_up_bytes > max_gu) return error.BadIndex;
+    } else if (gu_g == .bitcos1_cb8) {
+        if (e.gate_up_bytes % 4 != 0) return error.BadIndex;
+        const min_gu = gears.minBitcosCb8Bytes(2 * @as(u64, h.d_ff), h.d_model) orelse return error.BadIndex;
+        const max_gu = gears.maxBitcosCb8Bytes(2 * @as(u64, h.d_ff), h.d_model) orelse return error.BadIndex;
+        if (e.gate_up_bytes < min_gu or e.gate_up_bytes > max_gu) return error.BadIndex;
     } else {
         const want_gu = std.math.mul(u64, @as(u64, gu_g.rowBytes(h.d_model)), 2 * @as(u64, h.d_ff)) catch return error.BadIndex;
         if (e.gate_up_bytes != want_gu) return error.BadIndex;
@@ -223,6 +262,11 @@ pub fn parseEntry(h: *const Header, index: []const u8, i: usize) Error!Entry {
         if (e.down_bytes % 4 != 0) return error.BadIndex;
         const min_dn = gears.minBitcosBytes(h.d_model, h.d_ff) orelse return error.BadIndex;
         const max_dn = gears.maxBitcosBytes(h.d_model, h.d_ff) orelse return error.BadIndex;
+        if (e.down_bytes < min_dn or e.down_bytes > max_dn) return error.BadIndex;
+    } else if (dn_g == .bitcos1_cb8) {
+        if (e.down_bytes % 4 != 0) return error.BadIndex;
+        const min_dn = gears.minBitcosCb8Bytes(h.d_model, h.d_ff) orelse return error.BadIndex;
+        const max_dn = gears.maxBitcosCb8Bytes(h.d_model, h.d_ff) orelse return error.BadIndex;
         if (e.down_bytes < min_dn or e.down_bytes > max_dn) return error.BadIndex;
     } else {
         const want_dn = std.math.mul(u64, @as(u64, dn_g.rowBytes(h.d_ff)), h.d_model) catch return error.BadIndex;
@@ -263,49 +307,100 @@ pub fn validateIndex(h: *const Header, index: []const u8) Error!IndexSummary {
     var kept: usize = 0;
     var with_sidecar: usize = 0;
     var with_bitcos: usize = 0;
+    var with_scale_cb8: usize = 0;
     for (0..total) |i| {
         const e = try parseEntry(h, index, i);
         if (!e.absent) {
             kept += 1;
             if (e.hasSidecar()) with_sidecar += 1;
-            if (e.gate_up_gear == .bitcos1_0 or e.down_gear == .bitcos1_0) with_bitcos += 1;
+            if (e.gate_up_gear == .bitcos1_0 or e.down_gear == .bitcos1_0 or e.gate_up_gear == .bitcos1_cb8 or e.down_gear == .bitcos1_cb8)
+                with_bitcos += 1;
+            if (e.gate_up_gear.usesScaleCb8() or e.down_gear.usesScaleCb8())
+                with_scale_cb8 += 1;
         }
     }
     if ((h.flags & has_absent_flag) != 0 and kept != h.kept_entries) return error.BadIndex;
     if ((h.flags & has_sidecars_flag) != 0 and with_sidecar == 0) return error.BadIndex;
     if ((h.flags & has_bitcos_flag) != 0 and with_bitcos == 0) return error.BadIndex;
-    return .{ .total = total, .kept = kept, .with_sidecar = with_sidecar, .with_bitcos = with_bitcos };
+    if ((h.flags & has_scale_cb8_flag) != 0 and with_scale_cb8 == 0) return error.BadIndex;
+    return .{ .total = total, .kept = kept, .with_sidecar = with_sidecar, .with_bitcos = with_bitcos, .with_scale_cb8 = with_scale_cb8 };
 }
 
-/// Validate one expert's raw record bytes (including full BITCOS matrix integrity when applicable).
-/// Safe to call in ReleaseFast builds before `decodeRecord`.
+/// Parse raw FP16 scale codebook bytes `[n_layers * scale_cb_planes * 256 * 2]` into validated finite f32 entries.
+pub fn loadScaleCodebooks(h: *const Header, raw_f16: []const u8, out_f32: []f32) Error!void {
+    const want = h.scaleCbBytes() orelse return error.BadHeader;
+    if (raw_f16.len != want or out_f32.len * 2 != want) return error.BadHeader;
+    if (!gears.decodeScaleCbF16(raw_f16, out_f32)) return error.BadHeader;
+}
+
+/// Validate one expert's raw record bytes (including full BITCOS / BITCOS+CB8 matrix integrity when applicable).
+/// Safe to call in ReleaseFast builds before `decodeRecord` / `decodeRecordWithCb`.
 pub fn validateRecord(h: *const Header, e: Entry, rec: []const u8) bool {
     if (e.absent) return true;
     if (rec.len < e.recordBytes()) return false;
     if (e.gate_up_gear == .bitcos1_0) {
         if (!gears.validateBitcos1_0Matrix(rec[0..e.gate_up_bytes], 2 * @as(usize, h.d_ff), h.d_model)) return false;
+    } else if (e.gate_up_gear == .bitcos1_cb8) {
+        if (!gears.validateBitcos1Cb8Matrix(rec[0..e.gate_up_bytes], 2 * @as(usize, h.d_ff), h.d_model)) return false;
     }
     if (e.down_gear == .bitcos1_0) {
         if (!gears.validateBitcos1_0Matrix(rec[e.gate_up_bytes..][0..e.down_bytes], h.d_model, h.d_ff)) return false;
+    } else if (e.down_gear == .bitcos1_cb8) {
+        if (!gears.validateBitcos1Cb8Matrix(rec[e.gate_up_bytes..][0..e.down_bytes], h.d_model, h.d_ff)) return false;
     }
     return true;
+}
+
+fn decodePartWithCb(
+    h: *const Header,
+    g: gears.Gear,
+    raw: []const u8,
+    rows: usize,
+    cols: usize,
+    layer_cb: ?*const [gears.SCALE_CB_PLANES][gears.SCALE_CB_ENTRIES]f32,
+    out: []f32,
+) void {
+    switch (g) {
+        .bitcos1_0 => gears.decodeBitcos1_0Matrix(raw, rows, cols, out),
+        .bitcos1_cb8 => gears.decodeBitcos1Cb8Matrix(raw, &layer_cb.?[0], rows, cols, out),
+        .ptq1_cb8 => {
+            const rb = g.rowBytes(cols);
+            const cb0 = &layer_cb.?[0];
+            for (0..rows) |r| {
+                gears.decodePtq1Cb8Row(raw[r * rb ..][0..rb], cb0, out[r * cols ..][0..cols]);
+            }
+        },
+        .ptq2_cb8 => {
+            const rb = g.rowBytes(cols);
+            const cb0 = &layer_cb.?[0];
+            const cb1 = &layer_cb.?[1];
+            for (0..rows) |r| {
+                gears.decodePtq2Cb8Row(raw[r * rb ..][0..rb], cb0, cb1, out[r * cols ..][0..cols]);
+            }
+        },
+        else => gears.decodeRow(g, raw, &h.codebooks, out),
+    }
+}
+
+/// Decode one expert's record with an optional per-layer 2-plane scale codebook (required for `*_cb8` gears).
+pub fn decodeRecordWithCb(
+    h: *const Header,
+    e: Entry,
+    rec: []const u8,
+    layer_cb: ?*const [gears.SCALE_CB_PLANES][gears.SCALE_CB_ENTRIES]f32,
+    gate_up: []f32,
+    down: []f32,
+) void {
+    std.debug.assert(rec.len >= e.recordBytes());
+    std.debug.assert(gate_up.len == 2 * @as(usize, h.d_ff) * h.d_model and down.len == @as(usize, h.d_model) * h.d_ff);
+    decodePartWithCb(h, e.gate_up_gear, rec[0..e.gate_up_bytes], 2 * @as(usize, h.d_ff), h.d_model, layer_cb, gate_up);
+    decodePartWithCb(h, e.down_gear, rec[e.gate_up_bytes..][0..e.down_bytes], h.d_model, h.d_ff, layer_cb, down);
 }
 
 /// Decode one expert's record: gate_up into `gate_up` (2*d_ff rows of d_model), down into `down` (d_model rows of
 /// d_ff), row-major, as the GGUF stores them.
 pub fn decodeRecord(h: *const Header, e: Entry, rec: []const u8, gate_up: []f32, down: []f32) void {
-    std.debug.assert(rec.len >= e.recordBytes());
-    std.debug.assert(gate_up.len == 2 * @as(usize, h.d_ff) * h.d_model and down.len == @as(usize, h.d_model) * h.d_ff);
-    if (e.gate_up_gear == .bitcos1_0) {
-        gears.decodeBitcos1_0Matrix(rec[0..e.gate_up_bytes], 2 * @as(usize, h.d_ff), h.d_model, gate_up);
-    } else {
-        gears.decodeRow(e.gate_up_gear, rec[0..e.gate_up_bytes], &h.codebooks, gate_up);
-    }
-    if (e.down_gear == .bitcos1_0) {
-        gears.decodeBitcos1_0Matrix(rec[e.gate_up_bytes..][0..e.down_bytes], h.d_model, h.d_ff, down);
-    } else {
-        gears.decodeRow(e.down_gear, rec[e.gate_up_bytes..][0..e.down_bytes], &h.codebooks, down);
-    }
+    decodeRecordWithCb(h, e, rec, null, gate_up, down);
 }
 
 // ---------------------------------------------------------------- tests
@@ -390,8 +485,113 @@ test "absent (pruned) entries need the header flag and a clean all-zero entry" {
     idx[17] = absent_gear_byte;
     std.mem.writeInt(u32, idx[8..12], 4096, .little); // absent but with bytes
     try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
-    std.mem.writeInt(u32, b[220..224], 8, .little); // unknown flag bit
+    std.mem.writeInt(u32, b[220..224], 16, .little); // unknown flag bit
     try std.testing.expectError(error.BadHeader, parseHeader(&b, 1 << 22));
+}
+
+test "scale_cb8 flag, header checks, and bit-exact record round-trip" {
+    const a = std.testing.allocator;
+    var b: [header_bytes]u8 = undefined;
+    synthHeader(&b, 1 << 22);
+    // Shift data_off to leave room for 2 layers * 2 planes * 256 * 2 = 2048 bytes of scale codebooks
+    const cb_off: u64 = 4096 + 8 * index_entry_bytes;
+    std.mem.writeInt(u64, b[48..56], 8192, .little);
+    // Non-zero scale_cb fields without flag must fail
+    std.mem.writeInt(u64, b[228..236], cb_off, .little);
+    try std.testing.expectError(error.BadHeader, parseHeader(&b, 1 << 22));
+    // Flag set without valid planes/offset must fail
+    std.mem.writeInt(u32, b[220..224], has_scale_cb8_flag, .little);
+    try std.testing.expectError(error.BadHeader, parseHeader(&b, 1 << 22));
+    std.mem.writeInt(u32, b[236..240], 2, .little);
+    const h = try parseHeader(&b, 1 << 22);
+    try std.testing.expect(h.hasScaleCb8());
+    try std.testing.expectEqual(@as(?u64, 2 * 2 * 256 * 2), h.scaleCbBytes());
+
+    const gu_cb1: u32 = @intCast(gears.Gear.ptq1_cb8.rowBytes(h.d_model) * 2 * h.d_ff);
+    const dn_cb1: u32 = @intCast(gears.Gear.ptq1_cb8.rowBytes(h.d_ff) * h.d_model);
+    const gu_cb2: u32 = @intCast(gears.Gear.ptq2_cb8.rowBytes(h.d_model) * 2 * h.d_ff);
+    const dn_cb2: u32 = @intCast(gears.Gear.ptq2_cb8.rowBytes(h.d_ff) * h.d_model);
+
+    var idx: [8 * index_entry_bytes]u8 = @splat(0);
+    for (0..8) |i| {
+        const at = i * index_entry_bytes;
+        std.mem.writeInt(u64, idx[at..][0..8], 8192 + @as(u64, i) * 524288, .little);
+        if (i == 0) {
+            std.mem.writeInt(u32, idx[at + 8 ..][0..4], gu_cb2, .little);
+            std.mem.writeInt(u32, idx[at + 12 ..][0..4], dn_cb2, .little);
+            idx[at + 16] = @intFromEnum(gears.Gear.ptq2_cb8);
+            idx[at + 17] = @intFromEnum(gears.Gear.ptq2_cb8);
+        } else {
+            std.mem.writeInt(u32, idx[at + 8 ..][0..4], gu_cb1, .little);
+            std.mem.writeInt(u32, idx[at + 12 ..][0..4], dn_cb1, .little);
+            idx[at + 16] = @intFromEnum(gears.Gear.ptq1_cb8);
+            idx[at + 17] = @intFromEnum(gears.Gear.ptq1_cb8);
+        }
+    }
+    const sum = try validateIndex(&h, &idx);
+    try std.testing.expectEqual(@as(usize, 8), sum.with_scale_cb8);
+
+    // Build a synthetic codebook and verify decodeRecordWithCb matches ptq1_0 / ptq2_0 bit-for-bit
+    var cb_f16: [2][256]f16 = undefined;
+    var cb_f32: [2][256]f32 = undefined;
+    for (0..256) |i| {
+        cb_f16[0][i] = @floatCast(0.005 + 0.0005 * @as(f32, @floatFromInt(i)));
+        cb_f16[1][i] = @floatCast(0.002 + 0.0002 * @as(f32, @floatFromInt(i)));
+        cb_f32[0][i] = @floatCast(cb_f16[0][i]);
+        cb_f32[1][i] = @floatCast(cb_f16[1][i]);
+    }
+    const nb_gu = h.d_model / 128;
+    const nb_dn = h.d_ff / 128;
+    const gu_ptq1 = try a.alloc(u8, 2 * h.d_ff * nb_gu * 28);
+    defer a.free(gu_ptq1);
+    const dn_ptq1 = try a.alloc(u8, h.d_model * nb_dn * 28);
+    defer a.free(dn_ptq1);
+    const gu_idx = try a.alloc(u8, 2 * h.d_ff * nb_gu);
+    defer a.free(gu_idx);
+    const dn_idx = try a.alloc(u8, h.d_model * nb_dn);
+    defer a.free(dn_idx);
+
+    var prng = std.Random.DefaultPrng.init(0xCB8_7E57);
+    prng.random().bytes(gu_ptq1);
+    prng.random().bytes(dn_ptq1);
+    for (gu_idx, 0..) |*ix, bi| {
+        ix.* = @intCast(bi & 255);
+        std.mem.writeInt(u16, gu_ptq1[bi * 28 + 26 ..][0..2], @bitCast(cb_f16[0][ix.*]), .little);
+    }
+    for (dn_idx, 0..) |*ix, bi| {
+        ix.* = @intCast((bi * 3) & 255);
+        std.mem.writeInt(u16, dn_ptq1[bi * 28 + 26 ..][0..2], @bitCast(cb_f16[0][ix.*]), .little);
+    }
+
+    const gu_cb_raw = try gears.encodePtq1Cb8FromPtq1(a, gu_ptq1, gu_idx, 2 * h.d_ff, h.d_model);
+    defer a.free(gu_cb_raw);
+    const dn_cb_raw = try gears.encodePtq1Cb8FromPtq1(a, dn_ptq1, dn_idx, h.d_model, h.d_ff);
+    defer a.free(dn_cb_raw);
+    const rec_ref = try a.alloc(u8, gu_ptq1.len + dn_ptq1.len);
+    defer a.free(rec_ref);
+    @memcpy(rec_ref[0..gu_ptq1.len], gu_ptq1);
+    @memcpy(rec_ref[gu_ptq1.len..], dn_ptq1);
+    const rec_cb = try a.alloc(u8, gu_cb_raw.len + dn_cb_raw.len);
+    defer a.free(rec_cb);
+    @memcpy(rec_cb[0..gu_cb_raw.len], gu_cb_raw);
+    @memcpy(rec_cb[gu_cb_raw.len..], dn_cb_raw);
+
+    const ent_ref: Entry = .{ .off = 8192, .gate_up_bytes = @intCast(gu_ptq1.len), .down_bytes = @intCast(dn_ptq1.len), .gate_up_gear = .ptq1_0, .down_gear = .ptq1_0 };
+    const ent_cb: Entry = .{ .off = 8192, .gate_up_bytes = @intCast(gu_cb_raw.len), .down_bytes = @intCast(dn_cb_raw.len), .gate_up_gear = .ptq1_cb8, .down_gear = .ptq1_cb8 };
+
+    const gu_a = try a.alloc(f32, 2 * @as(usize, h.d_ff) * h.d_model);
+    defer a.free(gu_a);
+    const dn_a = try a.alloc(f32, @as(usize, h.d_model) * h.d_ff);
+    defer a.free(dn_a);
+    const gu_b = try a.alloc(f32, 2 * @as(usize, h.d_ff) * h.d_model);
+    defer a.free(gu_b);
+    const dn_b = try a.alloc(f32, @as(usize, h.d_model) * h.d_ff);
+    defer a.free(dn_b);
+
+    decodeRecord(&h, ent_ref, rec_ref, gu_a, dn_a);
+    decodeRecordWithCb(&h, ent_cb, rec_cb, &cb_f32, gu_b, dn_b);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(gu_a), std.mem.sliceAsBytes(gu_b));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(dn_a), std.mem.sliceAsBytes(dn_b));
 }
 
 test "bitcos flag, variable-length bounds, and bit-exact record round-trip vs ptq1_0" {
