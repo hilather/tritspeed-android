@@ -221,7 +221,353 @@ def run_tests():
     # 4. Also run pack-time Heretic fold self-test!
     fold_heretic_moe_col.run_self_test()
 
-    print("PASS chain_planner_host_test (40-layer 1-submit, L=0/1/17/38/39/multi CPU fallback, PLE slots 36..39, LoRA slots 26..30, Heretic fold)")
+    # 5. GPU timestamp busy/idle interval-union & 48-bit counter wrap (mirror of l0_gpu_ts_accum_interval)
+    test_gpu_ts_busy_idle()
+
+    # 6. O(1) incremental StreamDecoder UTF-8 & <think>/</think> exactness (mirror of think_template.zig)
+    test_incremental_stream_decoder()
+
+    # 7. Twinplane exact read/compute overlap: Heretic hit-overlap, shared-overlap, and 2-wave miss streaming
+    test_twinplane_read_overlap()
+
+    print("PASS chain_planner_host_test (40-layer 1-submit, CPU fallback, PLE/LoRA slots, Heretic fold, GPU busy/idle ts, incremental StreamDecoder, twinplane read/compute overlap)")
+
+
+def test_gpu_ts_busy_idle():
+    """Exact mirror of l0_gpu_ts_accum_interval in vk_layer0.c."""
+    class Tracker:
+        def __init__(self, bits=48, period=1.0):
+            self.mask = (1 << bits) - 1
+            self.half = (self.mask >> 1) + 1
+            self.period = period
+            self.have_prev = False
+            self.prev_end = 0
+            self.have_step_prev = False
+            self.step_prev_end = 0
+            self.busy_ns = 0
+            self.idle_all_ns = 0
+            self.idle_step_ns = 0
+
+        def step_mark(self):
+            self.have_step_prev = False
+
+        def add(self, raw_s, raw_e):
+            m, h = self.mask, self.half
+            s, e = raw_s & m, raw_e & m
+            dur = (e - s) & m
+            if dur == 0 or dur >= h:
+                return 0
+            dur_ns = int(dur * self.period + 0.5)
+            if not self.have_prev:
+                self.busy_ns += dur_ns
+                self.prev_end = e
+                self.have_prev = True
+            else:
+                gap = (s - self.prev_end) & m
+                if gap < h:
+                    self.idle_all_ns += int(gap * self.period + 0.5)
+                    self.busy_ns += dur_ns
+                    self.prev_end = e
+                else:
+                    ext = (e - self.prev_end) & m
+                    if 0 < ext < h:
+                        self.busy_ns += int(ext * self.period + 0.5)
+                        self.prev_end = e
+            if not self.have_step_prev:
+                self.step_prev_end = e
+                self.have_step_prev = True
+            else:
+                sgap = (s - self.step_prev_end) & m
+                if sgap < h:
+                    self.idle_step_ns += int(sgap * self.period + 0.5)
+                    self.step_prev_end = e
+                else:
+                    sext = (e - self.step_prev_end) & m
+                    if 0 < sext < h:
+                        self.step_prev_end = e
+            return dur_ns
+
+    # Step 1: disjoint submits [100, 200] and [250, 350] -> busy=200, step_idle=50, all_idle=50
+    tr = Tracker(bits=48, period=1.0)
+    tr.step_mark()
+    tr.add(100, 200)
+    tr.add(250, 350)
+    assert tr.busy_ns == 200 and tr.idle_step_ns == 50 and tr.idle_all_ns == 50
+    # Step 2 (500 ns post-step gap): aux [850, 1000] overlaps main [920, 1100] -> busy += 250, step_idle += 0, all_idle += 500
+    tr.step_mark()
+    tr.add(850, 1000)
+    tr.add(920, 1100)
+    assert tr.busy_ns == 450, tr.busy_ns
+    assert tr.idle_step_ns == 50, tr.idle_step_ns
+    assert tr.idle_all_ns == 550, tr.idle_all_ns
+    # Contained interval [950, 1050] adds 0 busy and 0 idle
+    tr.add(950, 1050)
+    assert tr.busy_ns == 450 and tr.idle_step_ns == 50 and tr.idle_all_ns == 550
+
+    # 48-bit wrap-around: [2^48 - 100, 200] (dur=300), gap 50 -> [250, 450] (dur=200)
+    tr2 = Tracker(bits=48, period=2.0)
+    tr2.step_mark()
+    tr2.add((1 << 48) - 100, 200)
+    tr2.add(250, 450)
+    assert tr2.busy_ns == 1000 and tr2.idle_step_ns == 100 and tr2.idle_all_ns == 100
+
+
+def test_incremental_stream_decoder():
+    """Exact mirror of think_template.zig:StreamDecoder (incremental UTF-8 & <think>/</think> parity)."""
+    def utf8_scan(b, i):
+        c = b[i]
+        if c < 0x80:
+            return 1, c
+        lo, hi = 0x80, 0xBF
+        if 0xC2 <= c <= 0xDF:
+            need, cp = 1, c & 0x1F
+        elif 0xE0 <= c <= 0xEF:
+            need, cp = 2, c & 0x0F
+        elif 0xF0 <= c <= 0xF4:
+            need, cp = 3, c & 0x07
+        else:
+            return 1, None
+        if c == 0xE0:
+            lo = 0xA0
+        elif c == 0xED:
+            hi = 0x9F
+        elif c == 0xF0:
+            lo = 0x90
+        elif c == 0xF4:
+            hi = 0x8F
+        for j in range(1, need + 1):
+            if i + j >= len(b) or b[i + j] < lo or b[i + j] > hi:
+                return j, None
+            cp = (cp << 6) | (b[i + j] & 0x3F)
+            lo, hi = 0x80, 0xBF
+        return need + 1, cp
+
+    def lead_need(c):
+        if 0xC2 <= c <= 0xDF:
+            return 2
+        if 0xE0 <= c <= 0xEF:
+            return 3
+        if 0xF0 <= c <= 0xF4:
+            return 4
+        return 1
+
+    def append_lossy(raw):
+        out = bytearray()
+        i = 0
+        while i < len(raw):
+            ln, cp = utf8_scan(raw, i)
+            if cp is None:
+                out.extend("\uFFFD".encode("utf-8"))
+            else:
+                out.extend(raw[i : i + ln])
+            i += ln
+        return bytes(out)
+
+    THINK_S, THINK_E, SPECIAL_SKIP = 1000, 1001, 1002
+    vocab = {
+        0: b"Hello",
+        1: b" ",
+        2: b"\xF0",          # 1/4 of 😀
+        3: b"\x9F",          # 2/4 of 😀
+        4: b"\x98",          # 3/4 of 😀
+        5: b"\x80",          # 4/4 of 😀 (also stray continuation alone!)
+        6: b"\xE4\xBD",      # 2/3 of 你
+        7: b"\xA0",          # 3/3 of 你
+        8: b"\xF0\x80",      # invalid overlong/out-of-range
+        9: b"\xC0\xAF",      # invalid 2-byte
+        10: b"\xED\xA0\x80", # UTF-16 surrogate (invalid)
+        11: b"world!",
+    }
+
+    def full_decode(ids, thinking_enabled):
+        out = bytearray()
+        if thinking_enabled and (not ids or ids[0] != THINK_S):
+            out.extend(b"<think>")
+        seg = bytearray()
+        for tid in ids:
+            if tid in (THINK_S, THINK_E):
+                if seg:
+                    out.extend(append_lossy(seg))
+                    seg.clear()
+                out.extend(b"<think>" if tid == THINK_S else b"</think>")
+            elif tid == SPECIAL_SKIP:
+                continue
+            else:
+                seg.extend(vocab[tid])
+        if seg:
+            out.extend(append_lossy(seg))
+        return bytes(out)
+
+    # Incremental decoder state
+    for thinking_enabled in (False, True):
+        prefix = bytearray()
+        raw_tail = bytearray()
+        started = False
+        inc_end = 0
+
+        def inc_decode(ids):
+            nonlocal started, inc_end
+            if not started and thinking_enabled:
+                started = True
+                if not ids or ids[0] != THINK_S:
+                    prefix.extend(b"<think>")
+            for idx in range(inc_end, len(ids)):
+                tid = ids[idx]
+                if tid in (THINK_S, THINK_E):
+                    if raw_tail:
+                        prefix.extend(append_lossy(raw_tail))
+                        raw_tail.clear()
+                    prefix.extend(b"<think>" if tid == THINK_S else b"</think>")
+                elif tid == SPECIAL_SKIP:
+                    continue
+                else:
+                    raw_tail.extend(vocab[tid])
+                    m = len(raw_tail)
+                    i = 0
+                    while i < m:
+                        ln, cp = utf8_scan(raw_tail, i)
+                        if cp is not None:
+                            prefix.extend(raw_tail[i : i + ln])
+                            i += ln
+                        else:
+                            if i + ln == m and ln < lead_need(raw_tail[i]):
+                                break
+                            prefix.extend("\uFFFD".encode("utf-8"))
+                            i += ln
+                    if i > 0:
+                        del raw_tail[:i]
+            inc_end = len(ids)
+            return bytes(prefix) + (append_lossy(raw_tail) if raw_tail else b"")
+
+        seq = [0, 1, 2, 3, 4, 5, SPECIAL_SKIP, 6, 7, 8, 9, 10, 5, 6, THINK_E, 0, 1, 11, 2, 3]
+        for k in range(1, len(seq) + 1):
+            sub = seq[:k]
+            got = inc_decode(sub)
+            want = full_decode(sub, thinking_enabled)
+            assert got == want, f"thinking={thinking_enabled} k={k}: {got!r} != {want!r}"
+
+
+def test_twinplane_read_overlap():
+    """Verify exact 0-bit parity of Heretic hit-overlap, shared-overlap, and 2-wave miss streaming."""
+    import random
+    rng = random.Random(20261226)
+    MI, D, TK = 16, 8, 8
+
+    def choose_wave_split(n_miss, miss_job_end, n_jobs, wave_min_miss=3):
+        if n_miss < 2 or n_jobs == 0:
+            return 0, 0
+        n_ready = 0
+        while n_ready < n_miss and miss_job_end[n_ready] == 0:
+            n_ready += 1
+        if 0 < n_ready < n_miss:
+            return n_ready, 0
+        if n_miss < max(2, wave_min_miss) or n_jobs < 2:
+            return 0, 0
+        w1_n = n_miss // 2
+        w1_jobs = miss_job_end[w1_n - 1]
+        if w1_jobs == 0 or w1_jobs >= n_jobs:
+            return 0, 0
+        return w1_n, w1_jobs
+
+    # Unit check choose_wave_split
+    assert choose_wave_split(4, [2, 4, 6, 8], 8, 3) == (2, 4)
+    assert choose_wave_split(2, [2, 4], 4, 3) == (0, 0)
+    assert choose_wave_split(3, [0, 0, 4], 4, 3) == (2, 0)
+    assert choose_wave_split(5, [2, 4, 6, 8, 10], 10, 3) == (2, 4)
+
+    # Random expert weights, Heretic moe_col_scale, and shared expert output
+    up_w = [[rng.uniform(-1.0, 1.0) for _ in range(MI)] for _ in range(256)]
+    dn_w = [[rng.uniform(-1.0, 1.0) for _ in range(D)] for _ in range(256)]
+    col_sc = [[rng.uniform(0.5, 1.5) for _ in range(MI)] for _ in range(256)]
+    sh_out = [[rng.uniform(-0.5, 0.5) for _ in range(D)] for _ in range(2)]
+
+    for case_hits in (0, 1, 4, 8, 12):  # covers all-miss (shared_overlap), low-hit, split+wave, all-hit
+        picks0 = rng.sample(range(256), TK)
+        picks1 = rng.sample(range(256), TK)
+        # Build unique union
+        uniq = []
+        for s0, e in enumerate(picks0):
+            uniq.append([e, s0, -1])
+        for s1, e in enumerate(picks1):
+            for u in uniq:
+                if u[0] == e:
+                    u[2] = s1
+                    break
+            else:
+                uniq.append([e, -1, s1])
+        hits = uniq[: min(case_hits, len(uniq))]
+        misses = uniq[min(case_hits, len(uniq)) :]
+
+        def run_up(h_buf, subset):
+            for e, s0, s1 in subset:
+                if s0 >= 0:
+                    h_buf[s0] = list(up_w[e])
+                if s1 >= 0:
+                    h_buf[TK + s1] = list(up_w[e])
+
+        def run_heretic_col_all16(h_buf):
+            for tok, picks in ((0, picks0), (1, picks1)):
+                for sl, e in enumerate(picks):
+                    row = tok * TK + sl
+                    h_buf[row] = [h_buf[row][c] * col_sc[e][c] for c in range(MI)]
+
+        def run_down(h_buf, y_buf, subset):
+            for e, s0, s1 in subset:
+                if s0 >= 0:
+                    acc = sum(h_buf[s0])
+                    y_buf[s0] = [acc * dn_w[e][d] for d in range(D)]
+                if s1 >= 0:
+                    acc = sum(h_buf[TK + s1])
+                    y_buf[TK + s1] = [acc * dn_w[e][d] for d in range(D)]
+
+        def combine(y_buf, sh_buf):
+            out = []
+            for tok in range(2):
+                vec = list(sh_buf[tok])
+                for sl in range(TK):
+                    for d in range(D):
+                        vec[d] += y_buf[tok * TK + sl][d]
+                out.append(vec)
+            return out
+
+        # Reference: synchronous recordMoeM2 (all experts at once)
+        h_ref = [[999.0] * MI for _ in range(2 * TK)]  # poison stale buffer!
+        y_ref = [[-999.0] * D for _ in range(2 * TK)]
+        run_up(h_ref, uniq)
+        run_heretic_col_all16(h_ref)
+        run_down(h_ref, y_ref, uniq)
+        ref_out = combine(y_ref, sh_out)
+
+        # Overlapped: cmd_aux (hits + shared) -> cmd_aux2 (wave1 misses) -> cmd (wave2 misses + combine)
+        h_ovl = [[777.0] * MI for _ in range(2 * TK)]  # different poison stale buffer!
+        y_ovl = [[-777.0] * D for _ in range(2 * TK)]
+        sh_ovl = [[0.0] * D for _ in range(2)]
+        if misses:
+            # cmd_aux runs hits (even 0 hits -> shared_overlap!) + shared expert
+            if hits:
+                run_up(h_ovl, hits)
+                run_heretic_col_all16(h_ovl)
+                run_down(h_ovl, y_ovl, hits)
+            sh_ovl = [list(sh_out[0]), list(sh_out[1])]
+            # Wave split on misses
+            je = [(i + 1) * 2 for i in range(len(misses))]
+            w1_n, _ = choose_wave_split(len(misses), je, len(misses) * 2, wave_min_miss=3)
+            w1 = misses[:w1_n]
+            w2 = misses[w1_n:]
+            if w1:
+                run_up(h_ovl, w1)
+                run_heretic_col_all16(h_ovl)
+                run_down(h_ovl, y_ovl, w1)
+            run_up(h_ovl, w2)
+            run_heretic_col_all16(h_ovl)
+            run_down(h_ovl, y_ovl, w2)
+        else:
+            run_up(h_ovl, hits)
+            run_heretic_col_all16(h_ovl)
+            run_down(h_ovl, y_ovl, hits)
+            sh_ovl = [list(sh_out[0]), list(sh_out[1])]
+        ovl_out = combine(y_ovl, sh_ovl)
+        assert ovl_out == ref_out, f"case_hits={case_hits} mismatch: {ovl_out} != {ref_out}"
 
 
 if __name__ == "__main__":

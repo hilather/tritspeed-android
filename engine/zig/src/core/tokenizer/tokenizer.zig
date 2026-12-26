@@ -392,6 +392,21 @@ pub const Tokenizer = struct {
         var ctx = steps.Context{ .a = arena.allocator(), .matcher = .{ .a = arena.allocator() }, .raw_bytes = true };
         return try d.decode(a, &ctx, &.{piece});
     }
+
+    /// Exact raw decoded bytes for a single token matching `decode(a, &.{id}, true)` (skips special tokens).
+    /// Returns null for non-token-local decoders so callers can fall back to full `decode`.
+    pub fn tokenRawBytesSkipSpecial(t: *const Tokenizer, a: Allocator, id: u32) Error!?[]u8 {
+        const d = if (t.decoder) |*decoder| decoder else return null;
+        if (!d.tokenLocal()) return null;
+        const piece = t.id_to_token.get(id) orelse return try a.dupe(u8, "");
+        if (t.specials.contains(piece)) return try a.dupe(u8, "");
+        var stack: [scratch_stack_bytes]u8 = undefined;
+        var fallback = std.heap.BufferFirstAllocator.init(&stack, t.allocator);
+        var arena = std.heap.ArenaAllocator.init(fallback.allocator());
+        defer arena.deinit();
+        var ctx = steps.Context{ .a = arena.allocator(), .matcher = .{ .a = arena.allocator() }, .raw_bytes = true };
+        return try d.decode(a, &ctx, &.{piece});
+    }
 };
 
 /// Loads `path/tokenizer.json`, `path/spiece.model`, a .json or .model file; a Qwen2 slow export is converted.

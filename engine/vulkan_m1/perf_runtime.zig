@@ -1686,3 +1686,54 @@ test "simulateOneSubmitStep chains all 40 layers in 1 submit and falls back clea
     try std.testing.expectEqual(@as(u32, 37), res_multi.layers_chained);
     try std.testing.expectEqual(ref.state_hash, res_multi.state_hash);
 }
+
+/// 2-Wave demand miss split decision for `TF_VK_WAVE_OVERLAP=1`.
+/// Given `n_miss` miss entries (ordered with any 0-job bg-prefetched hits first) and cumulative
+/// `miss_job_end[i]` (jobs needed to finish entries `0..=i`), returns Wave-1 count & job boundary.
+pub const WaveSplit = struct {
+    w1_n: usize = 0,
+    w1_jobs: usize = 0,
+};
+
+pub fn chooseWaveSplit(n_miss: usize, miss_job_end: *const [16]u16, n_jobs: usize, wave_min_miss: usize) WaveSplit {
+    if (n_miss < 2 or n_jobs == 0) return .{};
+    const lim = @min(n_miss, 16);
+    var n_ready: usize = 0;
+    while (n_ready < lim and miss_job_end[n_ready] == 0) : (n_ready += 1) {}
+    if (n_ready > 0 and n_ready < lim) {
+        // Bg-prefetched experts are already in VRAM (0 I/O jobs): dispatch them on cmd_aux2 immediately
+        // while CPU reads all remaining true misses!
+        return .{ .w1_n = n_ready, .w1_jobs = 0 };
+    }
+    const min_m = @max(@as(usize, 2), wave_min_miss);
+    if (lim < min_m or n_jobs < 2) return .{};
+    const w1_n = lim / 2;
+    const w1_jobs: usize = miss_job_end[w1_n - 1];
+    if (w1_jobs == 0 or w1_jobs >= n_jobs) return .{};
+    return .{ .w1_n = w1_n, .w1_jobs = w1_jobs };
+}
+
+test "chooseWaveSplit dispatches bg-ready hits immediately and halves multi-miss batches" {
+    // 4 true misses, 2 chunks each -> split 2 + 2 (4 + 4 jobs)
+    var je4: [16]u16 = @splat(0);
+    je4[0] = 2;
+    je4[1] = 4;
+    je4[2] = 6;
+    je4[3] = 8;
+    const s4 = chooseWaveSplit(4, &je4, 8, 3);
+    try std.testing.expectEqual(@as(usize, 2), s4.w1_n);
+    try std.testing.expectEqual(@as(usize, 4), s4.w1_jobs);
+
+    // Below wave_min_miss (2 misses, min=3) -> no split
+    const s2 = chooseWaveSplit(2, &je4, 4, 3);
+    try std.testing.expectEqual(@as(usize, 0), s2.w1_n);
+
+    // 2 bg-prefetched ready hits (0 jobs) + 1 true miss (4 jobs) -> immediate 0-job Wave 1!
+    var je_bg: [16]u16 = @splat(0);
+    je_bg[0] = 0;
+    je_bg[1] = 0;
+    je_bg[2] = 4;
+    const s_bg = chooseWaveSplit(3, &je_bg, 4, 3);
+    try std.testing.expectEqual(@as(usize, 2), s_bg.w1_n);
+    try std.testing.expectEqual(@as(usize, 0), s_bg.w1_jobs);
+}

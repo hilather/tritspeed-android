@@ -173,6 +173,11 @@ int tf_vk_l0_flush_pipe_cache(void *ctx);
 
 /* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT storage buffer. Returns handle >= 0 or -1. */
 int32_t tf_vk_l0_alloc(void *ctx, size_t bytes, void **out_mapped);
+/* Allocate a storage buffer preferring HOST_CACHED memory for fast CPU readback (e.g. b_logits SHA-256).
+ * Falls back to tf_vk_l0_alloc if no HOST_CACHED type is exposed. */
+int32_t tf_vk_l0_alloc_cached(void *ctx, size_t bytes, void **out_mapped, int *out_cached, int *out_coherent);
+/* Invalidate CPU cache lines for a non-coherent HOST_CACHED buffer before host reads (no-op if coherent). */
+void tf_vk_l0_invalidate_buf(void *ctx, int32_t buf_id);
 
 /* Allocate and write a descriptor set once at init. Returns set_id >= 0 or -1. */
 int32_t tf_vk_l0_make_set(void *ctx, uint32_t pipe_id, const int32_t *buf_ids, uint32_t count);
@@ -182,6 +187,8 @@ int32_t tf_vk_l0_make_set_ranged(void *ctx, uint32_t pipe_id, const int32_t *buf
 int tf_vk_l0_begin(void *ctx);
 int tf_vk_l0_begin_aux(void *ctx);
 int tf_vk_l0_submit_aux(void *ctx);
+int tf_vk_l0_begin_aux2(void *ctx);
+int tf_vk_l0_submit_aux2(void *ctx);
 void tf_vk_l0_dispatch(void *ctx, uint32_t pipe_id, int32_t set_id,
                        const void *pc, uint32_t pc_bytes,
                        uint32_t gx, uint32_t gy, uint32_t gz);
@@ -223,11 +230,23 @@ typedef struct TfVkHostTiming {
     uint64_t submits;
     uint64_t aux_submits;
     uint64_t set_binds_skipped;
+    /* GPU hardware timestamp split (populated when TF_VK_GPU_TIMING=1 or TF_VK_KERNEL_PROF=1|2). */
+    uint64_t gpu_busy_ns;
+    uint64_t gpu_idle_step_ns;
+    uint64_t gpu_idle_all_ns;
+    uint64_t gpu_wait_oh_ns;
+    uint64_t gpu_submits_timed;
+    uint64_t aux2_submits;
 } TfVkHostTiming;
 
 int tf_vk_l0_host_timing_enabled(void *ctx);
 void tf_vk_l0_host_timing_reset(void *ctx);
 void tf_vk_l0_host_timing_get(void *ctx, TfVkHostTiming *out);
+int tf_vk_l0_gpu_timing_enabled(void *ctx);
+void tf_vk_l0_gpu_timing_step_mark(void *ctx);
+void tf_vk_l0_kprof_set_names(void *ctx, const char *const *names, uint32_t count);
+void tf_vk_l0_kprof_reset(void *ctx);
+void tf_vk_l0_kprof_dump(void *ctx, const char *tag, uint64_t units);
 int tf_vk_pin_big_core(int role);
 int tf_vk_cpu_tier_sample(int *out_cpu, int *out_is_prime);
 int tf_vk_thermal_status(void);
