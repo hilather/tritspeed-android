@@ -75,6 +75,11 @@ static int l0_pipe_requires_coop_f16(uint32_t pipe_id) {
     return pipe_id == VK_PIPE_QSA_ATTN_COOP_F16;
 }
 
+static int l0_pipe_requires_sg64(uint32_t pipe_id) {
+    return pipe_id == VK_PIPE_QSA_ATTN_CHUNK_MB_SG64 ||
+           pipe_id == VK_PIPE_P953_GEMV_SN64_MB_R2_SG64;
+}
+
 static uint32_t l0_pipe_dyn_mask(uint32_t pipe_id) {
     if (pipe_id == VK_PIPE_GDN_RECUR_M2_DYN) {
         /* Dynamic offsets on X (binding 0), FRONT (binding 1), OUT (binding 6). */
@@ -216,14 +221,16 @@ int tf_vk_l0_has_coop_s8_body(void *opaque) {
     return c ? c->has_coop_s8_body : 0;
 }
 
+/* Returns 1 ONLY when Vulkan subgroup size control is enabled for compute and can pin
+ * gl_SubgroupSize to 64. Devices without subgroup size control (or with maxSubgroupSize < 64)
+ * return 0 so callers select universal shaders with runtime gl_SubgroupSize checks and
+ * shared-memory fallback instead of FORCE_SG64 variants that assume wave64 unconditionally. */
 int tf_vk_l0_has_sg64(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return 0;
-    if (c->sg_ctrl_enabled && ((c->sg_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) &&
-        c->sg_min <= 64u && c->sg_max >= 64u) {
-        return 1;
-    }
-    return c->sg_size >= 64u ? 1 : 0;
+    return (c->sg_ctrl_enabled &&
+            ((c->sg_stages & VK_SHADER_STAGE_COMPUTE_BIT) != 0) &&
+            c->sg_min <= 64u && c->sg_max >= 64u) ? 1 : 0;
 }
 
 int tf_vk_l0_has_coop_f16_attn(void *opaque) {
@@ -321,6 +328,7 @@ static int l0_ensure_pipe(VkCtx *c, uint32_t pipe_id) {
     if (!c->has_idot4x8 && l0_pipe_requires_idot4x8(pipe_id)) return -1;
     if (!c->has_coop_s8_body && l0_pipe_requires_coop_s8(pipe_id)) return -1;
     if (!c->has_coop_f16_attn && l0_pipe_requires_coop_f16(pipe_id)) return -1;
+    if (!tf_vk_l0_has_sg64(c) && l0_pipe_requires_sg64(pipe_id)) return -1;
 
     const uint64_t t0 = l0_now_ns();
     VkShaderModuleCreateInfo smci = {

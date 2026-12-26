@@ -394,16 +394,36 @@ static int test_sn64_suite(const TfVkSpv *pipes, const TfVkSpv *sg64_pipe, const
     printf("  %-4s %-44s (N=%u K=%u off=%u tok=%u act=%u r1=%zu r2=%zu cpu64=%zu)\n",
            fail == 0 ? "PASS" : "FAIL", label, N, K, tok_off, n_tok, act_mode, d_r1, d_r2, d_cpu);
 
-    /* If host has 64-lane subgroups, also verify the zero-SLM/zero-barrier _sg64 shader directly. */
+    /* If host has subgroupSizeControl + 64-lane support, compile & verify _sg64 at its real pipe slot
+     * (VK_PIPE_P953_GEMV_SN64_MB_R2_SG64) so l0_ensure_pipe attaches requiredSubgroupSize=64.
+     * On 32-lane or non-subgroup-control hosts, verify l0_ensure_pipe cleanly rejects _sg64 (-1). */
     static int printed_sg32_note = 0;
     if (!has_sg64 && !printed_sg32_note) {
         printed_sg32_note = 1;
-        printf("  INFO host GPU subgroupSize < 64 (32-lane desktop fallback): verifying exact hw0+hw1 reduction tree via p953_gemv_sn64_mb_r2.spv + CPU 64-lane fmaf() reference; skipping native _sg64.spv dispatch.\n");
+        printf("  INFO host GPU lacks sg64 subgroupSizeControl (32-lane / no-ctrl fallback): verifying exact hw0+hw1 reduction tree via p953_gemv_sn64_mb_r2.spv + CPU 64-lane fmaf() reference; checking _sg64 guard.\n");
+        if (sg64_pipe) {
+            TfVkSpv sg_arr[VK_PIPE_COUNT];
+            memset(sg_arr, 0, sizeof(sg_arr));
+            sg_arr[VK_PIPE_P953_GEMV_SN64_MB_R2_SG64] = *sg64_pipe;
+            void *vk64 = tf_vk_l0_open_ephemeral(sg_arr, VK_PIPE_COUNT);
+            if (!vk64) { fprintf(stderr, "sg64 guard open failed\n"); exit(2); }
+            int rc_guard = tf_vk_l0_compile_pipe(vk64, VK_PIPE_P953_GEMV_SN64_MB_R2_SG64);
+            printf("  %-4s %-44s (compile _sg64 without sg64 ctrl -> rc=%d, expect -1)\n",
+                   rc_guard == -1 ? "PASS" : "FAIL", "sg64_guard (rejects _sg64 without sg64 ctrl)", rc_guard);
+            if (rc_guard != -1) fail++;
+            tf_vk_l0_close(vk64);
+        }
     }
     if (has_sg64 && sg64_pipe) {
-        TfVkSpv sg_arr[1] = { *sg64_pipe };
-        void *vk64 = tf_vk_l0_open_ephemeral(sg_arr, 1);
+        TfVkSpv sg_arr[VK_PIPE_COUNT];
+        memset(sg_arr, 0, sizeof(sg_arr));
+        sg_arr[VK_PIPE_P953_GEMV_SN64_MB_R2_SG64] = *sg64_pipe;
+        void *vk64 = tf_vk_l0_open_ephemeral(sg_arr, VK_PIPE_COUNT);
         if (!vk64) { fprintf(stderr, "sg64 open failed\n"); exit(2); }
+        if (tf_vk_l0_compile_pipe(vk64, VK_PIPE_P953_GEMV_SN64_MB_R2_SG64) != 0) {
+            fprintf(stderr, "sg64 lazy compile failed\n");
+            exit(2);
+        }
         void *mx64, *mw64, *my64;
         int32_t bx64 = alloc_ok(vk64, (size_t)tot_tok * K * 4u, &mx64);
         int32_t bw64 = alloc_ok(vk64, (size_t)N * rb, &mw64);
@@ -412,9 +432,9 @@ static int test_sn64_suite(const TfVkSpv *pipes, const TfVkSpv *sg64_pipe, const
         memcpy(mw64, mw, (size_t)N * rb);
         fill_u16_sentinel((uint16_t *)my64, (size_t)tot_tok * y_stride);
         int32_t b64[4] = { bx64, bw64, bw64, by64 };
-        int32_t s64 = make_set_ok(vk64, 0, b64, 4);
+        int32_t s64 = make_set_ok(vk64, VK_PIPE_P953_GEMV_SN64_MB_R2_SG64, b64, 4);
         if (tf_vk_l0_begin(vk64) != 0) exit(2);
-        tf_vk_l0_dispatch(vk64, 0, s64, &pc_mb, sizeof(pc_mb), (N + 3u) / 4u, (n_tok + 3u) / 4u, 1u);
+        tf_vk_l0_dispatch(vk64, VK_PIPE_P953_GEMV_SN64_MB_R2_SG64, s64, &pc_mb, sizeof(pc_mb), (N + 3u) / 4u, (n_tok + 3u) / 4u, 1u);
         if (tf_vk_l0_submit_wait(vk64) != 0) exit(2);
         size_t d_sg = cmp_u16_strict("R2_SG64 vs sn_m2", (const uint16_t *)my64, my_m2, (size_t)tot_tok * y_stride, 1);
         printf("  %-4s %-44s (native sg64 zero-SLM/barrier diffs=%zu)\n",

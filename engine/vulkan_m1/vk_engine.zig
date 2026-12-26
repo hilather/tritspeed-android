@@ -4324,16 +4324,12 @@ pub fn envPrefillGpuBatch() bool {
 
 /// Select bit-exact 64-lane/row small-N P953 batched GEMV for hc_attn_down, hc_mlp_down, and
 /// unfused QSA K/V projections so GPU batched P953 prefill matches recordFrontM2 (p953_gemv_sn_m2)
-/// with 0-bit-diff. Opt-in (default 0 = off / 32-lane P953_GEMV_MB):
-///   1 / true / r1 : Round 1 1r x 4m kernel (p953_gemv_sn64_mb)
-///   2 / r2        : Round 2 fast 4r x 4m kernel (p953_gemv_sn64_mb_r2[_sg64], 4x X4 reuse, 0 SLM/barriers on sg64)
+/// with 0-bit-diff. Default 2 (Round 2 fast 4r x 4m); raw 32-lane batching is opt-in only:
+///   0 / false / off / raw : opt-in 32-lane P953_GEMV_MB (non-exact raw)
+///   1 / r1                : Round 1 1r x 4m kernel (p953_gemv_sn64_mb)
+///   2 / r2 / true / unset : Round 2 fast 4r x 4m kernel (p953_gemv_sn64_mb_r2[_sg64], 4x X4 reuse, 0 SLM/barriers on sg64)
 pub fn envP953Sn64MbMode() u8 {
-    if (std.c.getenv("TF_VK_P953_SN64_MB")) |ep| {
-        const s = std.mem.span(ep);
-        if (std.mem.eql(u8, s, "2") or std.mem.eql(u8, s, "r2")) return 2;
-        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "r1")) return 1;
-    }
-    return 0;
+    return batch_selftest.envP953Sn64MbMode();
 }
 
 /// Per-kernel fallback switches under TF_VK_GPU_PREFILL_BATCH=1 for surgical bisection on device.
@@ -6333,7 +6329,7 @@ pub const VkQwen4Engine = struct {
                 ck.?.s_mtp_emb_in = c.tf_vk_l0_make_set(vk, P, &[_]i32{ b_mec.id, ms_ck.b_emb.id }, 2);
             }
             const gpu_batch_shapes_ok = q4_mode and want_mtp and (D % 512 == 0) and (VW % 512 == 0) and ((NQ * HD) % 512 == 0) and (W % 512 == 0);
-            const body_mb_default = body_on and (std.c.getenv("TF_VK_PREFILL_MB") == null);
+            const body_mb_default = body_on and (std.c.getenv("TF_VK_PREFILL_MB") == null) and (std.c.getenv("TF_VK_GPU_PREFILL_BATCH") == null);
             const want_gpu_batch = !want_hmx_prefill and (envPrefillGpuBatch() or body_mb_default) and gpu_batch_shapes_ok and (units * ut <= 1024);
             if ((want_hmx_prefill or want_gpu_batch) and units * ut <= 1024) {
                 const max_t: usize = @as(usize, units) * ut;
@@ -6371,8 +6367,7 @@ pub const VkQwen4Engine = struct {
                     ck.?.s_body_rot_mixed_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_hm.id, body_sign_2048_id, b_rmb.id }, 3);
                     ck.?.s_body_rot_attn_out_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_ha.id, body_sign_2048_id, b_rmb.id }, 3);
                 }
-                const batch_fb = if (want_gpu_batch) envBatchFallback() else BatchFallback{};
-                ck.?.batch_fb = batch_fb;
+                var batch_fb = if (want_gpu_batch) envBatchFallback() else BatchFallback{};
                 if (want_gpu_batch and body_on) {
                     const req_mode = envP953Sn64MbMode();
                     if (req_mode == 2) {
@@ -6385,19 +6380,36 @@ pub const VkQwen4Engine = struct {
                             ck.?.p953_sn64_mb_mode = 2;
                             ck.?.p953_sn64_mb_pipe = c.VK_PIPE_P953_GEMV_SN64_MB_R2;
                             std.debug.print("VK_P953_SN64_MB on: mode=r2 (4r x 4m 64-lane bit-exact P953 small-N batched GEMV, sg64=0)\n", .{});
+                        } else if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_SN64_MB) == 0) {
+                            ck.?.p953_sn64_mb_mode = 1;
+                            ck.?.p953_sn64_mb_pipe = c.VK_PIPE_P953_GEMV_SN64_MB;
+                            std.debug.print("VK_P953_SN64_MB warn: R2 lazy pipeline compile failed; falling back to exact R1 (1r x 4m)\n", .{});
                         } else {
-                            std.debug.print("VK_P953_SN64_MB warn: R2 lazy pipeline compile failed; falling back to 32-lane P953_GEMV_MB\n", .{});
+                            batch_fb.hc_a1 = true;
+                            batch_fb.hc_a5 = true;
+                            batch_fb.a2 = true;
+                            std.debug.print("VK_P953_SN64_MB warn: exact lazy pipeline compile failed; falling back to exact unbatched M2 for HC/A2\n", .{});
                         }
                     } else if (req_mode == 1) {
                         if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_SN64_MB) == 0) {
                             ck.?.p953_sn64_mb_mode = 1;
                             ck.?.p953_sn64_mb_pipe = c.VK_PIPE_P953_GEMV_SN64_MB;
                             std.debug.print("VK_P953_SN64_MB on: mode=r1 (1r x 4m 64-lane bit-exact P953 small-N batched GEMV)\n", .{});
+                        } else if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_SN64_MB_R2) == 0) {
+                            ck.?.p953_sn64_mb_mode = 2;
+                            ck.?.p953_sn64_mb_pipe = c.VK_PIPE_P953_GEMV_SN64_MB_R2;
+                            std.debug.print("VK_P953_SN64_MB warn: R1 lazy pipeline compile failed; falling back to exact R2 (sg64=0)\n", .{});
                         } else {
-                            std.debug.print("VK_P953_SN64_MB warn: R1 lazy pipeline compile failed; falling back to 32-lane P953_GEMV_MB\n", .{});
+                            batch_fb.hc_a1 = true;
+                            batch_fb.hc_a5 = true;
+                            batch_fb.a2 = true;
+                            std.debug.print("VK_P953_SN64_MB warn: exact lazy pipeline compile failed; falling back to exact unbatched M2 for HC/A2\n", .{});
                         }
+                    } else {
+                        std.debug.print("VK_P953_SN64_MB off: mode=raw (opt-in 32-lane P953_GEMV_MB, non-exact)\n", .{});
                     }
                 }
+                ck.?.batch_fb = batch_fb;
                 const p953_sn_mb_pipe: u32 = ck.?.p953_sn64_mb_pipe;
                 if (want_gpu_batch) {
                     for (&layers) |*ls_b| {
@@ -12854,8 +12866,8 @@ pub const VkQwen4Engine = struct {
                             } else {
                                 if (ls.ts_q or ls.ts_k or ls.ts_v) eng.bodyRot(eng.s_body_rot_mixed, eng.D, 2048, 2);
                                 eng.dispatchDenseM2Nb(ls.ts_q, false, ls.s_q, eng.NQ * 2 * eng.HD, eng.D, 0, 0, eng.QSA_PW);
-                                eng.dispatchDenseM2Nb(ls.ts_k, false, ls.s_k, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD, 0, eng.QSA_PW);
-                                eng.dispatchDenseM2Nb(ls.ts_v, false, ls.s_v, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, 0, eng.QSA_PW);
+                                eng.dispatchDenseM2Nb(ls.ts_k, true, ls.s_k, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD, 0, eng.QSA_PW);
+                                eng.dispatchDenseM2Nb(ls.ts_v, true, ls.s_v, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, 0, eng.QSA_PW);
                                 c.tf_vk_l0_barrier(vk);
                             }
                             eng.copyBytes(ck.s_fb_qsa_in_out, 0, u * proj_u_b, proj_u_b);

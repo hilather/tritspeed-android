@@ -105,6 +105,28 @@ pub fn envModeOverride() ModeOverride {
     return .auto;
 }
 
+/// Parse `TF_VK_P953_SN64_MB` mode for small-N P953 batched GEMV (`hc_attn_down`, `hc_mlp_down`,
+/// and unfused QSA K/V projections). Defaults to `2` (Round 2 fast 4r x 4m bit-exact 64-lane
+/// kernel); raw 32-lane non-exact batching (`0`) is strictly opt-in only.
+///   0 / false / off / raw : opt-in raw 32-lane `P953_GEMV_MB` (non-exact)
+///   1 / r1                : Round 1 1r x 4m 64-lane exact (`p953_gemv_sn64_mb`)
+///   2 / r2 / true / on / unset / unknown : Round 2 4r x 4m 64-lane exact (`p953_gemv_sn64_mb_r2[_sg64]`)
+pub fn parseP953Sn64MbMode(raw: ?[]const u8) u8 {
+    const s = std.mem.trim(u8, raw orelse return 2, " \t\r\n");
+    if (s.len == 0) return 2;
+    if (std.mem.eql(u8, s, "0") or std.mem.eql(u8, s, "false") or
+        std.mem.eql(u8, s, "off") or std.mem.eql(u8, s, "raw")) return 0;
+    if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "r1")) return 1;
+    return 2;
+}
+
+pub fn envP953Sn64MbMode() u8 {
+    if (std.c.getenv("TF_VK_P953_SN64_MB")) |ep| {
+        return parseP953Sn64MbMode(std.mem.span(ep));
+    }
+    return parseP953Sn64MbMode(null);
+}
+
 /// Deterministic Xorshift32 PRNG for reproducible on-device inputs.
 pub const Rng = struct {
     state: u32 = 0x20261223,
@@ -1085,6 +1107,26 @@ test "mode override parsing" {
     try std.testing.expectEqual(ModeOverride.m2_dyn, parseModeOverride("dyn"));
     try std.testing.expectEqual(ModeOverride.m2_copy, parseModeOverride("m2_copy"));
     try std.testing.expectEqual(ModeOverride.m2_copy, parseModeOverride("m2"));
+}
+
+test "p953 sn64 mb mode defaults to 2 (r2 exact) and keeps raw opt-in only" {
+    try std.testing.expectEqual(@as(u8, 2), parseP953Sn64MbMode(null));
+    try std.testing.expectEqual(@as(u8, 2), parseP953Sn64MbMode(""));
+    try std.testing.expectEqual(@as(u8, 2), parseP953Sn64MbMode("   "));
+    try std.testing.expectEqual(@as(u8, 2), parseP953Sn64MbMode("2"));
+    try std.testing.expectEqual(@as(u8, 2), parseP953Sn64MbMode("r2"));
+    try std.testing.expectEqual(@as(u8, 2), parseP953Sn64MbMode("true"));
+    try std.testing.expectEqual(@as(u8, 2), parseP953Sn64MbMode("on"));
+    try std.testing.expectEqual(@as(u8, 2), parseP953Sn64MbMode("unknown"));
+    try std.testing.expectEqual(@as(u8, 1), parseP953Sn64MbMode("1"));
+    try std.testing.expectEqual(@as(u8, 1), parseP953Sn64MbMode("r1"));
+    try std.testing.expectEqual(@as(u8, 0), parseP953Sn64MbMode("0"));
+    try std.testing.expectEqual(@as(u8, 0), parseP953Sn64MbMode("false"));
+    try std.testing.expectEqual(@as(u8, 0), parseP953Sn64MbMode("off"));
+    try std.testing.expectEqual(@as(u8, 0), parseP953Sn64MbMode("raw"));
+    if (std.c.getenv("TF_VK_P953_SN64_MB") == null) {
+        try std.testing.expectEqual(@as(u8, 2), envP953Sn64MbMode());
+    }
 }
 
 test "compareBf16 and compareF32 report exact bit diffs and max abs diff" {
