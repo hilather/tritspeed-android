@@ -492,6 +492,41 @@ test "cross-language sidecar pack file matches Python reference" {
             }
             try std.testing.expectEqualSlices(u8, unpacked_vram[0..vram_len], unpacked_2ch[0..vram_len]);
 
+            // Also verify Round 3 SIMD row-stripe decode (4 stripes gate_up + 2 stripes down + sidecar) matches 0-bit identical!
+            @memset(unpacked_2ch[0..vram_len], 0xDD);
+            const gu_rb = gears.Gear.ptq1_0.rowBytes(D);
+            const dn_rb = gears.Gear.ptq1_0.rowBytes(MI);
+            for (0..4) |s| {
+                const r0 = (2 * MI * s) / 4;
+                const r1 = (2 * MI * (s + 1)) / 4;
+                try std.testing.expect(gears.decodeBitcos1_0ToPtq1_0RowsSimd(
+                    rec[0..e.gate_up_bytes],
+                    2 * MI,
+                    D,
+                    r0,
+                    r1,
+                    unpacked_2ch[r0 * gu_rb .. r1 * gu_rb],
+                    null,
+                ));
+            }
+            for (0..2) |s| {
+                const r0 = (D * s) / 2;
+                const r1 = (D * (s + 1)) / 2;
+                try std.testing.expect(gears.decodeBitcos1_0ToPtq1_0RowsSimd(
+                    rec[e.gate_up_bytes..][0..e.down_bytes],
+                    D,
+                    MI,
+                    r0,
+                    r1,
+                    unpacked_2ch[ptq_gu_b + r0 * dn_rb .. ptq_gu_b + r1 * dn_rb],
+                    null,
+                ));
+            }
+            if (e.hasSidecar()) {
+                @memcpy(unpacked_2ch[ptq_gu_b + ptq_dn_b ..][0..e.sidecar_bytes], rec[e.sidecar_off..][0..e.sidecar_bytes]);
+            }
+            try std.testing.expectEqualSlices(u8, unpacked_vram[0..vram_len], unpacked_2ch[0..vram_len]);
+
             // Decoded weights from unpacked ptq1_0 must be 0-bit identical to BITCOS decodeRecord:
             const ent_plain: ts_pack.Entry = .{
                 .off = 0,

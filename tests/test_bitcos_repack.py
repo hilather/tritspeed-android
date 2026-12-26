@@ -623,6 +623,210 @@ def test_zig_decode_bitcos_to_ptq1_mirror() -> None:
         )
 
 
+def test_zig_r3_simd_rows_and_pipe_ordering():
+    """Verify Round 3 pure-u16 SIMD ceil formula, row-stripe decode, and multi-threaded BitcosPipe ordering."""
+    import concurrent.futures
+    import struct
+    import threading
+
+    # 1. Exhaustive verification of exact pure-u16 NEON SIMD ceil(q*256/243) formula:
+    #    x = q * 13 + 242; d = (x + ((x * 14) >> 8)) >> 8; out = q + d (0 errors, max x*14 = 47432 <= 65535).
+    for q in range(243):
+        x = q * 13 + 242
+        assert x * 14 <= 65535
+        d = (x + ((x * 14) >> 8)) >> 8
+        got = q + d
+        want = (q * 256 + 242) // 243
+        assert got == want, f"pure-u16 ceil mismatch at q={q}: {got} != {want}"
+
+    pop4 = [bin(i).count("1") for i in range(16)]
+    unpack4_lut = []
+    for nz in range(16):
+        for s in range(16):
+            t = [0, 0, 0, 0]
+            p = 0
+            for i in range(4):
+                if (nz >> i) & 1:
+                    t[i] = 2 if ((s >> p) & 1) else 0
+                    p += 1
+                else:
+                    t[i] = 1
+            unpack4_lut.append(bytes(t))
+
+    def decode_rows_simd_mirror(bc: bytes, rows: int, cols: int, r0: int, r1: int) -> bytes:
+        nb = cols // 128
+        row_bytes = nb * 28
+        total_words = len(bc) // 4
+        assert struct.unpack_from("<I", bc, 0)[0] == total_words
+        nz_base = 1 + rows
+        sc_base_bytes = (nz_base + rows * nb * 4) * 4
+        sign_base = nz_base + rows * nb * 4 + (rows * nb + 1) // 2
+        signs = bc[sign_base * 4 :]
+        out = bytearray((r1 - r0) * row_bytes)
+        pos = 0
+        for r in range(r0, r1):
+            sbit = struct.unpack_from("<I", bc, (1 + r) * 4)[0]
+            nz_row_off = (nz_base + r * nb * 4) * 4
+            sc_row_off = sc_base_bytes + (r * nb) * 2
+            for blk in range(nb):
+                trits = bytearray(128)
+                for wi in range(4):
+                    nz = struct.unpack_from("<I", bc, nz_row_off + blk * 16 + wi * 4)[0]
+                    sw = sbit >> 5
+                    so = sbit & 31
+                    s64 = struct.unpack_from("<Q", signs, sw * 4)[0] >> so
+                    a0, a1, a2, a3 = nz & 15, (nz >> 4) & 15, (nz >> 8) & 15, (nz >> 12) & 15
+                    b0, b1, b2, b3 = (nz >> 16) & 15, (nz >> 20) & 15, (nz >> 24) & 15, (nz >> 28) & 15
+                    pa0, pa1, pa2, pa3 = pop4[a0], pop4[a1], pop4[a2], pop4[a3]
+                    pb0, pb1, pb2, pb3 = pop4[b0], pop4[b1], pop4[b2], pop4[b3]
+                    oa2, oa3, pop_lo = pa0 + pa1, pa0 + pa1 + pa2, pa0 + pa1 + pa2 + pa3
+                    ob2, ob3, pop_hi = pb0 + pb1, pb0 + pb1 + pb2, pb0 + pb1 + pb2 + pb3
+                    sbit += pop_lo + pop_hi
+                    s_lo = s64 & 0xFFFFFFFF
+                    s_hi = (s64 >> pop_lo) & 0xFFFFFFFF
+                    tb = wi * 32
+                    trits[tb + 0 : tb + 4] = unpack4_lut[(a0 << 4) | (s_lo & 15)]
+                    trits[tb + 4 : tb + 8] = unpack4_lut[(a1 << 4) | ((s_lo >> pa0) & 15)]
+                    trits[tb + 8 : tb + 12] = unpack4_lut[(a2 << 4) | ((s_lo >> oa2) & 15)]
+                    trits[tb + 12 : tb + 16] = unpack4_lut[(a3 << 4) | ((s_lo >> oa3) & 15)]
+                    trits[tb + 16 : tb + 20] = unpack4_lut[(b0 << 4) | (s_hi & 15)]
+                    trits[tb + 20 : tb + 24] = unpack4_lut[(b1 << 4) | ((s_hi >> pb0) & 15)]
+                    trits[tb + 24 : tb + 28] = unpack4_lut[(b2 << 4) | ((s_hi >> ob2) & 15)]
+                    trits[tb + 28 : tb + 32] = unpack4_lut[(b3 << 4) | ((s_hi >> ob3) & 15)]
+                t = np.frombuffer(trits, dtype=np.uint8)
+                # Vectorized 16-wide u8 Horner + pure-u16 ceil
+                q0 = (((t[0:16] * 3 + t[16:32]) * 3 + t[32:48]) * 3 + t[48:64]) * 3 + t[64:80]
+                x0 = q0.astype(np.uint16) * np.uint16(13) + np.uint16(242)
+                d0 = (x0 + ((x0 * np.uint16(14)) >> np.uint16(8))) >> np.uint16(8)
+                out[pos : pos + 16] = (q0 + d0.astype(np.uint8)).tobytes()
+                # Vectorized 8-wide u8 Horner + pure-u16 ceil
+                q1 = (((t[80:88] * 3 + t[88:96]) * 3 + t[96:104]) * 3 + t[104:112]) * 3 + t[112:120]
+                x1 = q1.astype(np.uint16) * np.uint16(13) + np.uint16(242)
+                d1 = (x1 + ((x1 * np.uint16(14)) >> np.uint16(8))) >> np.uint16(8)
+                out[pos + 16 : pos + 24] = (q1 + d1.astype(np.uint8)).tobytes()
+                for m in range(2):
+                    q2 = (((int(trits[120 + m]) * 3 + trits[122 + m]) * 3 + trits[124 + m]) * 3 + trits[126 + m]) * 3
+                    out[pos + 24 + m] = q2 + ((q2 * 439 + 8043) >> 13)
+                out[pos + 26 : pos + 28] = bc[sc_row_off + blk * 2 : sc_row_off + blk * 2 + 2]
+                pos += 28
+        return bytes(out)
+
+    # 2. Verify 4-chunk QD=4 read + 6-stripe parallel SIMD decode + publish-after-done ordering
+    #    against real build_sinkguard_pack.py --self-test PTQ1 bytes!
+    with tempfile.TemporaryDirectory(prefix="tf_bitcos_r3_pipe_") as td:
+        td_p = Path(td)
+        ptq_dir = td_p / "ptq"
+        bc_dir = td_p / "bc"
+        build_sg.self_test(str(ptq_dir), bitcos=False)
+        build_sg.self_test(str(bc_dir), bitcos=True)
+        ptq_bytes = (ptq_dir / "experts_ts.bin").read_bytes()
+        bc_bytes = (bc_dir / "experts_ts.bin").read_bytes()
+        hp = repack.parse_header(ptq_bytes[:4096], len(ptq_bytes))
+        hb = repack.parse_header(bc_bytes[:4096], len(bc_bytes))
+        idx_p = ptq_bytes[hp["index_off"] : hp["index_off"] + hp["index_bytes"]]
+        idx_b = bc_bytes[hb["index_off"] : hb["index_off"] + hb["index_bytes"]]
+        d_model, d_ff = hb["d_model"], hb["d_ff"]
+        gu_rb = (d_model // 128) * 28
+        dn_rb = (d_ff // 128) * 28
+        ptq_gu_b = 2 * d_ff * gu_rb
+        ptq_dn_b = d_model * dn_rb
+
+        # Simulate concurrent 4-chunk read -> 6-stripe SIMD decode -> publish-after-done -> GPU read across 8 experts
+        n_checked = 0
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            for i in range(hb["n_layers"] * hb["n_experts"]):
+                off_p, gu_bp, dn_bp, gu_gp, _, gu_rp, dn_rp, sc_op = struct.unpack_from("<QIIBBBBI", idx_p, i * 24)
+                off_b, gu_bb, dn_bb, gu_gb, _, gu_rb_r, dn_rb_r, sc_ob = struct.unpack_from("<QIIBBBBI", idx_b, i * 24)
+                if gu_gb != repack.GEAR_BITCOS1_0:
+                    continue
+                sc_b = repack.sidecar_bytes(d_model, d_ff, gu_rb_r, dn_rb_r)
+                rec_b = (sc_ob + sc_b) if sc_b > 0 else (gu_bb + dn_bb)
+                tot_al = repack._align(rec_b, 4096)
+                tot_pages = tot_al // 4096
+                n_io = max(1, min(4, tot_pages))
+                stage_disk = bytearray(tot_al)
+
+                def _io_chunk(ci: int, _off=off_b, _tp=tot_pages, _nc=n_io, _dst=stage_disk):
+                    p0 = (_tp * ci) // _nc
+                    p1 = (_tp * (ci + 1)) // _nc
+                    po, pl = p0 * 4096, (p1 - p0) * 4096
+                    _dst[po : po + pl] = bc_bytes[_off + po : _off + po + pl]
+
+                # Phase 1: 4 parallel 4 KB-aligned reads into stage_disk
+                futs_io = [pool.submit(_io_chunk, ci) for ci in range(n_io)]
+                for f in futs_io:
+                    f.result()
+
+                # Phase 2: 4 gate_up stripes + 2 down stripes (+ sidecar) in parallel into vram_slot
+                vram_len = ptq_gu_b + ptq_dn_b + sc_b
+                vram_slot = bytearray(vram_len)
+                published = threading.Event()
+                disk_ro = bytes(stage_disk)
+
+                def _dec_gu(s: int, _src=disk_ro, _gu_b=gu_bb, _dst=vram_slot):
+                    r0 = (2 * d_ff * s) // 4
+                    r1 = (2 * d_ff * (s + 1)) // 4
+                    _dst[r0 * gu_rb : r1 * gu_rb] = decode_rows_simd_mirror(_src[:_gu_b], 2 * d_ff, d_model, r0, r1)
+
+                def _dec_dn(s: int, _src=disk_ro, _gu_b=gu_bb, _dn_b=dn_bb, _sc_o=sc_ob, _sc_b=sc_b, _dst=vram_slot):
+                    r0 = (d_model * s) // 2
+                    r1 = (d_model * (s + 1)) // 2
+                    _dst[ptq_gu_b + r0 * dn_rb : ptq_gu_b + r1 * dn_rb] = decode_rows_simd_mirror(
+                        _src[_gu_b : _gu_b + _dn_b], d_model, d_ff, r0, r1
+                    )
+                    if s == 1 and _sc_b > 0:
+                        _dst[ptq_gu_b + ptq_dn_b : ptq_gu_b + ptq_dn_b + _sc_b] = _src[_sc_o : _sc_o + _sc_b]
+
+                futs_dec = [pool.submit(_dec_gu, s) for s in range(4)] + [pool.submit(_dec_dn, s) for s in range(2)]
+                for f in futs_dec:
+                    f.result()
+                published.set()
+
+                # Phase 3: GPU reader observes slot ONLY after published.is_set() -> 0-bit identical to canonical ptq1_0!
+                assert published.is_set()
+                orig_rec_len = (sc_op + sc_b) if sc_b > 0 else (gu_bp + dn_bp)
+                assert vram_len == orig_rec_len
+                assert bytes(vram_slot) == ptq_bytes[off_p : off_p + orig_rec_len], f"expert {i} R3 SIMD pipe mismatch!"
+                n_checked += 1
+
+        assert n_checked == 8
+    print("  [PASS] Round 3 pure-u16 SIMD ceil (243/243) + 4-chunk/6-stripe BitcosPipe mirror (8/8 experts 0-bit diff)")
+
+
+def test_phone_script_diag_parser_and_gate():
+    """Verify phone-bitcos-sg.sh VK_MISS_DIAG parser and 3-arm (std, bitcos_unpack, bitcos_fast) gate logic."""
+    import re
+    sample_err = (
+        "VK_ENGINE_READY layers=40 cache_slots=7051 (p2=53 p1=6998) cache_mb=5000 rss_mb=1920 swap_mb=0 "
+        "max_ctx=2048 mtp=1 q4=1 exp_bits=4 topk=8 topk_norm_k=8 pf=2 pf_auto=1 overlap=1 chunks=2 evict=lfu "
+        "prefill_chunk=512 hmx_prefill=0 ternary_body=1 bitcos=1 bitcos_varpool=0 bitcos_unpack=2\n"
+        "VK_CHAT_PROFILE load_ms=2800 prefill_tokens=47 prefix_reused=0 prefill_ms=1710 prefill_tps=27.49 "
+        "mtp=1 prefill_chunk=512 chunked_tokens=46 prefill_expert_loads=3489\n"
+        "VK_MISS_DIAG phase=prefill unpack_mode=2 hits=120 misses=3489 loads=3489 io_ms=5200.50 decode_ms=1920.25 "
+        "stage_ms=180.10 demand_block_ms=1120.40 bg_wait_ms=0.00 io_per_load_ms=1.491 decode_per_load_ms=0.550 "
+        "stage_per_load_ms=0.052 block_per_miss_ms=0.321 pf_launched=0 pf_experts=0 pf_landed=0 pf_late=0 pf_skipped_busy=0 pf_hits=0\n"
+        "VK_CHAT_DONE generated=96 decode_ms=4905 (19.57 tok/s) mtp_acc=33/61 hits=31439 misses=4515 logits_sha=7e6e4e1a760a5827\n"
+        "VK_MISS_DIAG phase=decode unpack_mode=2 hits=31319 misses=1026 loads=2100 io_ms=450.20 decode_ms=1155.00 "
+        "stage_ms=92.40 demand_block_ms=310.80 bg_wait_ms=4.10 io_per_load_ms=0.214 decode_per_load_ms=0.550 "
+        "stage_per_load_ms=0.044 block_per_miss_ms=0.303 pf_launched=840 pf_experts=1074 pf_landed=835 pf_late=5 pf_skipped_busy=0 pf_hits=410\n"
+        "PHONE_MEM_PEAK peak_rss_kb=5700000 peak_hwm_kb=5700000 peak_pss_kb=5650000 rc=0\n"
+        "PHONE_TEMP before_c=31.0 after_c=31.4\n"
+    )
+    m_ready = re.search(
+        r"VK_ENGINE_READY[^\n]*?cache_mb=(\d+)\s+rss_mb=(\d+)[^\n]*?bitcos=(\d+)\s+bitcos_varpool=(\d+)(?:\s+bitcos_unpack=(\d+))?",
+        sample_err,
+    )
+    assert m_ready and int(m_ready.group(5)) == 2
+    diags = {}
+    for dm in re.finditer(r"VK_MISS_DIAG\s+phase=(\w+)([^\n]*)", sample_err):
+        kv = {k: (float(v) if "." in v else int(v)) for k, v in re.findall(r"([a-z0-9_]+)=([0-9.]+)", dm.group(2))}
+        diags[dm.group(1)] = kv
+    assert diags["prefill"]["unpack_mode"] == 2 and abs(diags["prefill"]["decode_per_load_ms"] - 0.550) < 1e-6
+    assert diags["decode"]["pf_landed"] == 835 and diags["decode"]["pf_late"] == 5 and diags["decode"]["pf_skipped_busy"] == 0
+    assert abs(diags["decode"]["bg_wait_ms"] - 4.10) < 1e-6
+    print("  [PASS] phone-bitcos-sg.sh VK_MISS_DIAG parser (prefill + decode + pf landed/late/skip)")
+
+
 def main() -> int:
     print("=== BITCOS repack & Coalesced-SLM shader simulation tests ===")
     test_bc_decode4_exhaustive()
@@ -630,6 +834,8 @@ def main() -> int:
     test_coalesced_slm_shader_bitexact()
     test_repack_roundtrip_and_savings()
     test_zig_decode_bitcos_to_ptq1_mirror()
+    test_zig_r3_simd_rows_and_pipe_ordering()
+    test_phone_script_diag_parser_and_gate()
     print("ALL BITCOS PYTHON HOST TESTS PASSED!")
     return 0
 

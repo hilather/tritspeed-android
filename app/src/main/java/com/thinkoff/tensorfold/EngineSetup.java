@@ -697,7 +697,7 @@ final class EngineSetup {
             }
             if (usePack) {
                 Os.setenv("TF_VK_TS_PACK", packFile.getAbsolutePath(), true);
-                if (bitcosUnpackOn(c)) Os.setenv("TF_VK_BITCOS_UNPACK", "1", true);
+                if (bitcosUnpackOn(c)) Os.setenv("TF_VK_BITCOS_UNPACK", "2", true);
                 else Os.unsetenv("TF_VK_BITCOS_UNPACK");
                 Os.setenv("TF_VK_PREFILL_CHUNK", "512", true);
                 Os.setenv("TF_VK_PREFILL_MOE_MB", "1", true);

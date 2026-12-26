@@ -505,14 +505,36 @@ const bitcos_unpack4_lut: [256]u32 = blk_lut: {
     break :blk_lut tbl;
 };
 
+inline fn monoNs() u64 {
+    var ts: std.c.timespec = undefined;
+    _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
+    return @as(u64, @intCast(ts.sec)) * 1_000_000_000 + @as(u64, @intCast(ts.nsec));
+}
+
+noinline fn flushPtqStage(dst: []u8, src: []const u8, stage_ns_out: ?*u64) void {
+    if (stage_ns_out) |p| {
+        const t0 = monoNs();
+        @memcpy(dst, src);
+        p.* += monoNs() - t0;
+    } else {
+        @memcpy(dst, src);
+    }
+}
+
 /// Fast, bit-exact transcode of a `rows x cols` BITCOS (`bitcos1_0`) matrix into plain `ptq1_0`
-/// block bytes (`rows * (cols / 128) * 28` bytes).
+/// block bytes (`rows * (cols / 128) * 28` bytes). Round 2 baseline path.
 ///
 /// Output bytes are 0-bit identical to canonical `ptq1_0` (`ceil(q * 256 / 243)` for 5-trit and
 /// 4-trit bytes, exact raw fp16 block scales). Staging each row in an L1-cached stack buffer before
 /// `@memcpy` into `dst` avoids slow byte-wise stores when `dst` resides in write-combining /
 /// `HOST_COHERENT` Vulkan VRAM. Returns `false` if `bc` fails bounds or header checks.
 pub fn decodeBitcos1_0ToPtq1_0(bc: []const u8, rows: usize, cols: usize, dst: []u8) bool {
+    return decodeBitcos1_0ToPtq1_0Timed(bc, rows, cols, dst, null);
+}
+
+/// Same Round 2 baseline decoder as `decodeBitcos1_0ToPtq1_0`, optionally accumulating the
+/// `row_stage -> dst` VRAM flush time into `stage_ns_out` for diagnostics.
+pub fn decodeBitcos1_0ToPtq1_0Timed(bc: []const u8, rows: usize, cols: usize, dst: []u8, stage_ns_out: ?*u64) bool {
     if (rows == 0 or cols == 0 or (cols & 127) != 0) return false;
     const nb: usize = cols >> 7;
     const row_bytes: usize = nb * 28;
@@ -583,7 +605,7 @@ pub fn decodeBitcos1_0ToPtq1_0(bc: []const u8, rows: usize, cols: usize, dst: []
             }
 
             if (stage_off + 28 > row_stage.len) {
-                @memcpy(dst_row[dst_flush_off..][0..stage_off], row_stage[0..stage_off]);
+                flushPtqStage(dst_row[dst_flush_off..][0..stage_off], row_stage[0..stage_off], stage_ns_out);
                 dst_flush_off += stage_off;
                 stage_off = 0;
             }
@@ -608,10 +630,195 @@ pub fn decodeBitcos1_0ToPtq1_0(bc: []const u8, rows: usize, cols: usize, dst: []
             stage_off += 28;
         }
         if (stage_off > 0) {
-            @memcpy(dst_row[dst_flush_off..][0..stage_off], row_stage[0..stage_off]);
+            flushPtqStage(dst_row[dst_flush_off..][0..stage_off], row_stage[0..stage_off], stage_ns_out);
         }
     }
     return true;
+}
+
+/// Round 3 SIMD/NEON row-range BITCOS -> `ptq1_0` decoder for rows `[row_begin, row_end)`.
+///
+/// Key optimizations over `decodeBitcos1_0ToPtq1_0`:
+///   1. Row-stripe parallelism: any `[row_begin, row_end)` slice decodes independently using `row_sign_bit[r]`.
+///   2. Zero ARM64 GPR<->NEON `fmov/cnt/addv` cross-domain stalls: reuses `bitcos_pop4` for both parallel
+///      nibble shift offsets (breaking the 4-stage serial shift chain) and `sbit` advancement.
+///   3. 16-wide `@Vector(16, u8)` + 8-wide `@Vector(8, u8)` Horner base-3 packing (no `u32` widening) and
+///      exact pure-`u16` `ceil(q*256/243) == q + ((x + ((x*14)>>8))>>8)` where `x = q*13 + 242` (verified
+///      0-bit-exact across all 243 states, max `x*14 = 47,432 <= 65,535`).
+///   4. 4 KB cross-row L1 staging buffer flushed once per multi-row batch (e.g., 3,584 B = 56x64B aligned
+///      write-combining bursts for both `gate_up` and `down`, cutting WC flushes 9x-36x).
+pub fn decodeBitcos1_0ToPtq1_0RowsSimd(
+    bc: []const u8,
+    rows: usize,
+    cols: usize,
+    row_begin: usize,
+    row_end: usize,
+    dst_rows: []u8,
+    stage_ns_out: ?*u64,
+) bool {
+    if (rows == 0 or cols == 0 or (cols & 127) != 0) return false;
+    if (row_begin > row_end or row_end > rows) return false;
+    const nb: usize = cols >> 7;
+    const row_bytes: usize = nb * 28;
+    const n_rows: usize = row_end - row_begin;
+    const want_dst: usize = std.math.mul(usize, n_rows, row_bytes) catch return false;
+    if (dst_rows.len != want_dst) return false;
+    if (bc.len < 12 or (bc.len & 3) != 0) return false;
+
+    const total_words: usize = bc.len >> 2;
+    if (readU32Le(bc, 0) != total_words) return false;
+    const fixed_u64 = bitcosFixedWords(rows, cols) orelse return false;
+    const sign_base: usize = std.math.cast(usize, fixed_u64) orelse return false;
+    if (total_words < sign_base + 2) return false;
+    const sign_words: usize = total_words - sign_base;
+    if (n_rows == 0) return true;
+
+    const nz_base: usize = 1 + rows;
+    const sc_base_bytes: usize = (nz_base + rows * nb * 4) * 4;
+    const signs = bc[sign_base * 4 ..];
+    const sign_limit_bits: usize = (sign_words - 1) * 32;
+    const max_safe_row_sbit: usize = sign_limit_bits -| cols;
+
+    var stage: [4096]u8 align(64) = undefined;
+    var trits: [128]u8 align(16) = undefined;
+    var stage_off: usize = 0;
+    var dst_off: usize = 0;
+    const fast_row_flush = (row_bytes <= stage.len);
+
+    const V16u8 = @Vector(16, u8);
+    const V16u16 = @Vector(16, u16);
+    const V16sh = @Vector(16, u4);
+    const V8u8 = @Vector(8, u8);
+    const V8u16 = @Vector(8, u16);
+    const V8sh = @Vector(8, u4);
+    const c13_16: V16u16 = @splat(13);
+    const c242_16: V16u16 = @splat(242);
+    const c14_16: V16u16 = @splat(14);
+    const sh8_16: V16sh = @splat(8);
+    const c13_8: V8u16 = @splat(13);
+    const c242_8: V8u16 = @splat(242);
+    const c14_8: V8u16 = @splat(14);
+    const sh8_8: V8sh = @splat(8);
+
+    for (row_begin..row_end) |r| {
+        if (fast_row_flush and stage_off + row_bytes > stage.len) {
+            flushPtqStage(dst_rows[dst_off..][0..stage_off], stage[0..stage_off], stage_ns_out);
+            dst_off += stage_off;
+            stage_off = 0;
+        }
+        var sbit: usize = readU32Le(bc, 1 + r);
+        const row_safe = (sbit < max_safe_row_sbit);
+        const nz_row_off: usize = (nz_base + r * nb * 4) * 4;
+        const sc_row_off: usize = sc_base_bytes + (r * nb) * 2;
+
+        for (0..nb) |blk| {
+            const nz_b = bc[nz_row_off + blk * 16 ..][0..16];
+            inline for (0..4) |wi| {
+                const nz: u32 = std.mem.readInt(u32, nz_b[wi * 4 ..][0..4], .little);
+                const sw: usize = sbit >> 5;
+                if (!row_safe and sw + 1 >= sign_words) return false;
+                const so: u6 = @intCast(sbit & 31);
+                const s64: u64 = std.mem.readInt(u64, signs[sw * 4 ..][0..8], .little) >> so;
+
+                const a0: usize = nz & 15;
+                const a1: usize = (nz >> 4) & 15;
+                const a2: usize = (nz >> 8) & 15;
+                const a3: usize = (nz >> 12) & 15;
+                const b0: usize = (nz >> 16) & 15;
+                const b1: usize = (nz >> 20) & 15;
+                const b2: usize = (nz >> 24) & 15;
+                const b3: usize = (nz >> 28) & 15;
+
+                const pa0: u5 = bitcos_pop4[a0];
+                const pa1: u5 = bitcos_pop4[a1];
+                const pa2: u5 = bitcos_pop4[a2];
+                const pa3: u5 = bitcos_pop4[a3];
+                const oa2: u5 = pa0 + pa1;
+                const oa3: u5 = oa2 + pa2;
+                const pop_lo: u6 = @as(u6, oa3) + @as(u6, pa3);
+
+                const pb0: u5 = bitcos_pop4[b0];
+                const pb1: u5 = bitcos_pop4[b1];
+                const pb2: u5 = bitcos_pop4[b2];
+                const pb3: u5 = bitcos_pop4[b3];
+                const ob2: u5 = pb0 + pb1;
+                const ob3: u5 = ob2 + pb2;
+                const pop_hi: u6 = @as(u6, ob3) + @as(u6, pb3);
+                sbit += @as(usize, pop_lo) + @as(usize, pop_hi);
+
+                const s_lo: u32 = @truncate(s64);
+                const s_hi: u32 = @truncate(s64 >> pop_lo);
+
+                const t_base: usize = wi * 32;
+                const w0: u64 = @as(u64, bitcos_unpack4_lut[(a0 << 4) | @as(usize, s_lo & 15)]) |
+                    (@as(u64, bitcos_unpack4_lut[(a1 << 4) | @as(usize, (s_lo >> pa0) & 15)]) << 32);
+                const w1: u64 = @as(u64, bitcos_unpack4_lut[(a2 << 4) | @as(usize, (s_lo >> oa2) & 15)]) |
+                    (@as(u64, bitcos_unpack4_lut[(a3 << 4) | @as(usize, (s_lo >> oa3) & 15)]) << 32);
+                const w2: u64 = @as(u64, bitcos_unpack4_lut[(b0 << 4) | @as(usize, s_hi & 15)]) |
+                    (@as(u64, bitcos_unpack4_lut[(b1 << 4) | @as(usize, (s_hi >> pb0) & 15)]) << 32);
+                const w3: u64 = @as(u64, bitcos_unpack4_lut[(b2 << 4) | @as(usize, (s_hi >> ob2) & 15)]) |
+                    (@as(u64, bitcos_unpack4_lut[(b3 << 4) | @as(usize, (s_hi >> ob3) & 15)]) << 32);
+                std.mem.writeInt(u64, trits[t_base + 0 ..][0..8], w0, .little);
+                std.mem.writeInt(u64, trits[t_base + 8 ..][0..8], w1, .little);
+                std.mem.writeInt(u64, trits[t_base + 16 ..][0..8], w2, .little);
+                std.mem.writeInt(u64, trits[t_base + 24 ..][0..8], w3, .little);
+            }
+
+            if (!fast_row_flush and stage_off + 28 > stage.len) {
+                flushPtqStage(dst_rows[dst_off..][0..stage_off], stage[0..stage_off], stage_ns_out);
+                dst_off += stage_off;
+                stage_off = 0;
+            }
+            const out = stage[stage_off..][0..28];
+
+            // Part 0: 16 bytes via 16-wide u8 Horner + exact pure-u16 ceil(q*256/243).
+            const t0: V16u8 = trits[0..16].*;
+            const t1: V16u8 = trits[16..32].*;
+            const t2: V16u8 = trits[32..48].*;
+            const t3: V16u8 = trits[48..64].*;
+            const t4: V16u8 = trits[64..80].*;
+            var q0: V16u8 = t0 +% t0 +% t0 +% t1;
+            q0 = q0 +% q0 +% q0 +% t2;
+            q0 = q0 +% q0 +% q0 +% t3;
+            q0 = q0 +% q0 +% q0 +% t4;
+            const q0_16: V16u16 = q0;
+            const x0: V16u16 = q0_16 *% c13_16 +% c242_16;
+            const d0: V16u16 = (x0 +% ((x0 *% c14_16) >> sh8_16)) >> sh8_16;
+            out[0..16].* = q0 +% @as(V16u8, @truncate(d0));
+
+            // Part 1: 8 bytes via 8-wide u8 Horner + exact pure-u16 ceil(q*256/243).
+            const u0: V8u8 = trits[80..88].*;
+            const u1: V8u8 = trits[88..96].*;
+            const u2: V8u8 = trits[96..104].*;
+            const u3: V8u8 = trits[104..112].*;
+            const u4: V8u8 = trits[112..120].*;
+            var q1: V8u8 = u0 +% u0 +% u0 +% u1;
+            q1 = q1 +% q1 +% q1 +% u2;
+            q1 = q1 +% q1 +% q1 +% u3;
+            q1 = q1 +% q1 +% q1 +% u4;
+            const q1_16: V8u16 = q1;
+            const x1: V8u16 = q1_16 *% c13_8 +% c242_8;
+            const d1: V8u16 = (x1 +% ((x1 *% c14_8) >> sh8_8)) >> sh8_8;
+            out[16..24].* = q1 +% @as(V8u8, @truncate(d1));
+
+            // Part 2: 2 bytes (4 trits each) + raw fp16 scale.
+            const q2a: u32 = (((@as(u32, trits[120]) * 3 + trits[122]) * 3 + trits[124]) * 3 + trits[126]) * 3;
+            const q2b: u32 = (((@as(u32, trits[121]) * 3 + trits[123]) * 3 + trits[125]) * 3 + trits[127]) * 3;
+            out[24] = @intCast(q2a + ((q2a * 439 + 8043) >> 13));
+            out[25] = @intCast(q2b + ((q2b * 439 + 8043) >> 13));
+            @memcpy(out[26..28], bc[sc_row_off + blk * 2 ..][0..2]);
+            stage_off += 28;
+        }
+    }
+    if (stage_off > 0) {
+        flushPtqStage(dst_rows[dst_off..][0..stage_off], stage[0..stage_off], stage_ns_out);
+    }
+    return true;
+}
+
+/// Whole-matrix convenience wrapper for `decodeBitcos1_0ToPtq1_0RowsSimd`.
+pub fn decodeBitcos1_0ToPtq1_0Simd(bc: []const u8, rows: usize, cols: usize, dst: []u8) bool {
+    return decodeBitcos1_0ToPtq1_0RowsSimd(bc, rows, cols, 0, rows, dst, null);
 }
 
 // ---------------------------------------------------------------- tests (no files needed)
@@ -724,10 +931,13 @@ test "bitcos1_0 round-trip is bit-exact against ptq1_0 across edge cases" {
     writeU32Le(bad, bad.len / 4 - 1, 1);
     try std.testing.expect(!validateBitcos1_0Matrix(bad, rows, cols));
 
-    // Fast decodeBitcos1_0ToPtq1_0 must reproduce the original ptq1_0 bytes with 0 differing bits!
+    // Fast decodeBitcos1_0ToPtq1_0 and SIMD decodeBitcos1_0ToPtq1_0Simd must reproduce the original ptq1_0 bytes with 0 differing bits!
     const decoded_ptq1 = try a.alloc(u8, ptq1.len);
     defer a.free(decoded_ptq1);
     try std.testing.expect(decodeBitcos1_0ToPtq1_0(bc, rows, cols, decoded_ptq1));
+    try std.testing.expectEqualSlices(u8, ptq1, decoded_ptq1);
+    @memset(decoded_ptq1, 0x55);
+    try std.testing.expect(decodeBitcos1_0ToPtq1_0Simd(bc, rows, cols, decoded_ptq1));
     try std.testing.expectEqualSlices(u8, ptq1, decoded_ptq1);
 
     // Reject bad header word, truncated buffer, wrong dst len, or out-of-bounds row_sign_bit.
@@ -773,6 +983,67 @@ test "decodeBitcos1_0ToPtq1_0 matches canonical ptq1_0 bytes on Sinkguard shapes
         defer a.free(rt);
         try std.testing.expect(decodeBitcos1_0ToPtq1_0(bc, tc.rows, tc.cols, rt));
         try std.testing.expectEqualSlices(u8, ptq, rt);
+
+        // Round 3 SIMD whole-matrix and arbitrary row-stripe decode must match canonical ptq1_0 bytes with 0 differing bits!
+        const rt_simd = try a.alloc(u8, ptq.len);
+        defer a.free(rt_simd);
+        try std.testing.expect(decodeBitcos1_0ToPtq1_0Simd(bc, tc.rows, tc.cols, rt_simd));
+        try std.testing.expectEqualSlices(u8, ptq, rt_simd);
+
+        const row_b = nb * 28;
+        for ([_]usize{ 1, 2, 3, 4, 7 }) |n_stripes| {
+            @memset(rt_simd, 0xAA);
+            var stage_ns: u64 = 0;
+            for (0..n_stripes) |si| {
+                const r0 = (tc.rows * si) / n_stripes;
+                const r1 = (tc.rows * (si + 1)) / n_stripes;
+                try std.testing.expect(decodeBitcos1_0ToPtq1_0RowsSimd(
+                    bc,
+                    tc.rows,
+                    tc.cols,
+                    r0,
+                    r1,
+                    rt_simd[r0 * row_b .. r1 * row_b],
+                    &stage_ns,
+                ));
+            }
+            try std.testing.expectEqualSlices(u8, ptq, rt_simd);
+        }
+    }
+
+    // Exercise wide K=20480 (row_bytes = 4480 > 4096 stage buf) to cover the !fast_row_flush path + invalid range rejection.
+    {
+        const rows_w: usize = 2;
+        const cols_w: usize = 20480;
+        const nb_w = cols_w / 128;
+        const ptq_w = try a.alloc(u8, rows_w * nb_w * 28);
+        defer a.free(ptq_w);
+        for (0..rows_w) |r| {
+            for (0..nb_w) |b| {
+                var trits: [128]i8 = undefined;
+                for (&trits) |*t| {
+                    const u = rnd.uintLessThan(u32, 1000);
+                    t.* = if (u < 507) 0 else if (u < 753) 1 else -1;
+                }
+                const sc_bits: u16 = @as(u16, @intCast(rnd.uintLessThan(u32, 0x3C00))) | 0x0400;
+                const blk = packPtq1Block(trits, @bitCast(sc_bits));
+                @memcpy(ptq_w[(r * nb_w + b) * 28 ..][0..28], &blk);
+            }
+        }
+        const bc_w = try encodeBitcos1_0FromPtq1(a, ptq_w, rows_w, cols_w);
+        defer a.free(bc_w);
+        const rt_w = try a.alloc(u8, ptq_w.len);
+        defer a.free(rt_w);
+        try std.testing.expect(decodeBitcos1_0ToPtq1_0Simd(bc_w, rows_w, cols_w, rt_w));
+        try std.testing.expectEqualSlices(u8, ptq_w, rt_w);
+        // Reject invalid row range, wrong dst length, or corrupt row_sign_bit.
+        try std.testing.expect(!decodeBitcos1_0ToPtq1_0RowsSimd(bc_w, rows_w, cols_w, 2, 1, rt_w[0..0], null));
+        try std.testing.expect(!decodeBitcos1_0ToPtq1_0RowsSimd(bc_w, rows_w, cols_w, 0, 3, rt_w, null));
+        try std.testing.expect(!decodeBitcos1_0ToPtq1_0RowsSimd(bc_w, rows_w, cols_w, 0, 1, rt_w[0 .. nb_w * 28 - 1], null));
+        const bad_w = try a.dupe(u8, bc_w);
+        defer a.free(bad_w);
+        writeU32Le(bad_w, 2, 0xFFFF_FFF0);
+        try std.testing.expect(!decodeBitcos1_0ToPtq1_0RowsSimd(bad_w, rows_w, cols_w, 1, 2, rt_w[0 .. nb_w * 28], null));
     }
 }
 

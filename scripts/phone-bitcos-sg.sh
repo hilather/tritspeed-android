@@ -1,11 +1,14 @@
 #!/usr/bin/env bash
-# Interleaved, cooled S26 phone benchmark & 0-bit-exactness gate for lossless BITCOS Sinkguard packing.
+# Interleaved, cooled, diagnostic S26 phone benchmark & 0-bit-exactness gate for lossless BITCOS Sinkguard packing.
 #
-# Compares three arms across mirrored rounds (odd: std -> bitcos_unpack -> bitcos; even: bitcos -> bitcos_unpack -> std,
-# default ROUNDS=2, < 25 min total):
+# Compares three arms across mirrored rounds (odd: std -> bitcos_unpack -> bitcos_fast;
+# even: bitcos_fast -> bitcos_unpack -> std; default ROUNDS=2, ~16-20 min total, < 25 min):
 #   - std           : standard PTQ1 Sinkguard pack (TF_VK_BITCOS_UNPACK=0)
-#   - bitcos_unpack : BITCOS pack on disk, CPU-unpacked to ptq1_0 on first cache load (TF_VK_BITCOS_UNPACK=1) [GATED]
-#   - bitcos        : legacy GPU-BITCOS path (Coalesced-SLM *_bc.spv shaders, TF_VK_BITCOS_UNPACK=0)          [REFERENCE]
+#   - bitcos_unpack : Round 2 sync 2-chunk scalar unpack-on-load (TF_VK_BITCOS_UNPACK=1) [ROUND 2 BASELINE]
+#   - bitcos_fast   : Round 3 pipelined multi-core QD=4 + SIMD row-stripe unpack (TF_VK_BITCOS_UNPACK=2) [GATED]
+#
+# Enables TF_VK_BITCOS_DIAG=1 on every arm to print per-miss decode/IO/stage/demand-block ms and
+# prefetch landed/late/skipped/hit counts for both prefill and decode, and keeps all *.err profiles in OUT_DIR.
 #
 # Workloads:
 #   1. short_chat : concise technical prompt (effort=off, max_tokens=96)
@@ -14,14 +17,14 @@
 #
 # Hard gate (exit 0 ONLY if ALL checks pass):
 #   - Every arm matches the standard pack's LOGITS_SHA identically (0-bit diff) with rc=0.
-#   - bitcos_unpack reports bitcos=1, varpool=0, bitcos_unpack=1 and reaches >= GATE_RATIO (0.98x) of std
+#   - bitcos_fast reports bitcos=1, varpool=0, bitcos_unpack=2 and reaches >= GATE_RATIO (0.98x) of std
 #     on both answer tok/s and read tok/s.
 #
 # Usage:
 #   MODEL_DIR=/sdcard/Android/data/io.hilather.tritspeed/files/Qwen4-35B-A3B-OnePlane \
 #     SG_STD=/sdcard/Android/data/io.hilather.tritspeed/files/Qwen4-35B-A3B-OnePlane/experts_oneplane.bin \
 #     SG_BC=/sdcard/Android/data/io.hilather.tritspeed/files/Qwen4-35B-A3B-OnePlane/experts_oneplane_bitcos.bin \
-#     [BODY_TS=/data/local/tmp/body_ts.bin] [ROUNDS=2] [COOLDOWN_S=25] [MAX_TEMP_C=36.0] \
+#     [BODY_TS=/data/local/tmp/body_ts.bin] [ROUNDS=2] [COOLDOWN_S=20] [MAX_TEMP_C=36.0] \
 #     [GPU_PREFILL_BATCH=1] [CACHE_MB=5000] [SKIP_BUILD=0] \
 #     bash scripts/phone-bitcos-sg.sh
 set -euo pipefail
@@ -34,7 +37,7 @@ fi
 
 PHONE_DIR="${PHONE_DIR:-/data/local/tmp/tritspeed-bitcos-sg}"
 ROUNDS="${ROUNDS:-2}"
-COOLDOWN_S="${COOLDOWN_S:-25}"
+COOLDOWN_S="${COOLDOWN_S:-20}"
 MAX_TEMP_C="${MAX_TEMP_C:-36.0}"
 MAX_COOL_WAIT_S="${MAX_COOL_WAIT_S:-120}"
 MIN_MEM_MB="${MIN_MEM_MB:-1500}"
@@ -57,6 +60,7 @@ PROMPT_DOC4K="${PROMPT_DOC4K:-}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_DIR="${OUT_DIR:-$ROOT/.phone-bitcos-sg-$STAMP}"
 mkdir -p "$OUT_DIR"
+echo "=== Output & kept .err profiles dir: $OUT_DIR ==="
 
 if [ "$SKIP_BUILD" != "1" ]; then
   sh "$ROOT/scripts/build-native.sh"
@@ -275,7 +279,7 @@ run_arm() {
   local suite="$1"     # sg | tp
   local workload="$2"  # short_chat | think_high | doc_4k
   local round="$3"
-  local arm="$4"       # std | bitcos | bitcos_unpack
+  local arm="$4"       # std | bitcos_unpack | bitcos_fast | bitcos
   local mdir="$5"
   local pack_path="$6"
   local prompt_dev="$7"
@@ -293,10 +297,12 @@ run_arm() {
   local unpack_val="0"
   if [ "$arm" = "bitcos_unpack" ]; then
     unpack_val="1"
+  elif [ "$arm" = "bitcos_fast" ]; then
+    unpack_val="2"
   fi
 
   local env_str="LD_LIBRARY_PATH='$PHONE_DIR' TF_VK_PIPELINE_CACHE_DIR='$PHONE_DIR/pcache'"
-  env_str="$env_str TF_VK_TS_PACK='$pack_path' TF_VK_BITCOS_UNPACK='$unpack_val'"
+  env_str="$env_str TF_VK_TS_PACK='$pack_path' TF_VK_BITCOS_UNPACK='$unpack_val' TF_VK_BITCOS_DIAG=1"
   env_str="$env_str TF_VK_LOGITS_SHA=1 TF_VK_MTP=1 TF_VK_GDN_CHUNK=16 TF_VK_PF_AUTO=1"
   env_str="$env_str TF_VK_REASONING_EFFORT='$effort' TF_VK_CHAT_MAX_TOKENS='$max_tok' TF_VK_MAX_CTX='$max_ctx'"
   env_str="$env_str TF_VK_PREFILL_CHUNK='$PREFILL_CHUNK' TF_VK_PREFILL_MOE_MB=1 TF_VK_PREFILL_PROF=1"
@@ -321,27 +327,29 @@ run_arm() {
     peak_hwm=0
     peak_pss=0
     while kill -0 \"\$pid\" 2>/dev/null; do
-      if [ -r \"/proc/\$pid/status\" ]; then
-        r=0
-        h=0
-        while read k v rest; do
-          case \"\$k\" in
-            VmRSS:) r=\"\$v\" ;;
-            VmHWM:) h=\"\$v\" ;;
-          esac
-        done < \"/proc/\$pid/status\" 2>/dev/null || true
-        [ \"\${r:-0}\" -gt \"\$peak_rss\" ] 2>/dev/null && peak_rss=\$r
-        [ \"\${h:-0}\" -gt \"\$peak_hwm\" ] 2>/dev/null && peak_hwm=\$h
-      fi
-      if [ -r \"/proc/\$pid/smaps_rollup\" ]; then
-        p=0
-        while read k v rest; do
-          case \"\$k\" in
-            Pss:) p=\"\$v\"; break ;;
-          esac
-        done < \"/proc/\$pid/smaps_rollup\" 2>/dev/null || true
-        [ \"\${p:-0}\" -gt \"\$peak_pss\" ] 2>/dev/null && peak_pss=\$p
-      fi
+      {
+        if [ -r \"/proc/\$pid/status\" ]; then
+          r=0
+          h=0
+          while read k v rest; do
+            case \"\$k\" in
+              VmRSS:) r=\"\$v\" ;;
+              VmHWM:) h=\"\$v\" ;;
+            esac
+          done < \"/proc/\$pid/status\"
+          [ \"\${r:-0}\" -gt \"\$peak_rss\" ] && peak_rss=\$r
+          [ \"\${h:-0}\" -gt \"\$peak_hwm\" ] && peak_hwm=\$h
+        fi
+        if [ -r \"/proc/\$pid/smaps_rollup\" ]; then
+          p=0
+          while read k v rest; do
+            case \"\$k\" in
+              Pss:) p=\"\$v\"; break ;;
+            esac
+          done < \"/proc/\$pid/smaps_rollup\"
+          [ \"\${p:-0}\" -gt \"\$peak_pss\" ] && peak_pss=\$p
+        fi
+      } 2>/dev/null || true
       sleep 0.5
     done
     wait \"\$pid\"
@@ -364,6 +372,7 @@ txt = open(err_path, encoding="utf-8", errors="replace").read()
 
 rec = {
     "label": label, "suite": suite, "workload": workload, "round": int(rnd), "arm": arm,
+    "err_file": err_path,
     "bitcos": -1, "varpool": -1, "bitcos_unpack": -1,
     "ready_rss_mb": None, "cache_mb": None,
     "prefill_tokens": 0, "prefill_ms": 0, "read_tps": 0.0, "prefill_expert_loads": 0,
@@ -372,6 +381,7 @@ rec = {
     "logits_sha": "MISSING",
     "peak_rss_mb": None, "peak_hwm_mb": None, "peak_pss_mb": None,
     "temp_before_c": "NA", "temp_after_c": "NA", "rc": -1,
+    "diag_prefill": {}, "diag_decode": {},
 }
 m = re.search(
     r"VK_ENGINE_READY[^\n]*?cache_mb=(\d+)\s+rss_mb=(\d+)[^\n]*?bitcos=(\d+)\s+bitcos_varpool=(\d+)(?:\s+bitcos_unpack=(\d+))?",
@@ -407,6 +417,15 @@ if m:
     rec["decode_misses"] = max(0, rec["misses"] - rec["prefill_expert_loads"])
     rec["misses_per_step"] = round(rec["decode_misses"] / rec["decode_steps"], 2) if rec["decode_steps"] > 0 else 0.0
     rec["logits_sha"] = m.group(8).lower()
+for dm in re.finditer(r"VK_MISS_DIAG\s+phase=(\w+)([^\n]*)", txt):
+    phase = dm.group(1)
+    kv = {}
+    for k, v in re.findall(r"([a-z0-9_]+)=([0-9.]+)", dm.group(2)):
+        kv[k] = float(v) if "." in v else int(v)
+    if phase == "prefill":
+        rec["diag_prefill"] = kv
+    elif phase == "decode":
+        rec["diag_decode"] = kv
 m = re.search(r"PHONE_MEM_PEAK\s+peak_rss_kb=(\d+)\s+peak_hwm_kb=(\d+)\s+peak_pss_kb=(\d+)\s+rc=(-?\d+)", txt)
 if m:
     rec["peak_rss_mb"] = round(int(m.group(1)) / 1024.0, 1)
@@ -421,13 +440,26 @@ with open(jsonl_path, "a", encoding="utf-8") as jf:
     jf.write(json.dumps(rec) + "\n")
 
 print(
-    f"BITCOS_RUN {label:35s} bc={rec['bitcos']}/vp={rec['varpool']}/unp={rec['bitcos_unpack']} "
+    f"BITCOS_RUN  {label:35s} bc={rec['bitcos']}/vp={rec['varpool']}/unp={rec['bitcos_unpack']} "
     f"read={rec['read_tps']:6.2f} ({rec['prefill_tokens']}t) "
     f"ans={rec['answer_tps']:6.2f} ({rec['generated']}t mtp={rec['mtp_acc']}) "
     f"ready_rss={rec['ready_rss_mb']}MB max_rss={rec['peak_rss_mb']}MB cache_mb={rec['cache_mb']} "
     f"miss/step={rec['misses_per_step']:.2f} "
     f"temp={rec['temp_before_c']}->{rec['temp_after_c']}C sha={rec['logits_sha']} rc={rec['rc']}"
 )
+dd = rec["diag_decode"]
+dp = rec["diag_prefill"]
+if dd or dp:
+    print(
+        f"BITCOS_DIAG {label:35s} "
+        f"dec[io={dd.get('io_per_load_ms', 0.0):.3f} dec={dd.get('decode_per_load_ms', 0.0):.3f} "
+        f"stg={dd.get('stage_per_load_ms', 0.0):.3f} blk/m={dd.get('block_per_miss_ms', 0.0):.3f}ms "
+        f"tot_blk={dd.get('demand_block_ms', 0.0):.1f}ms bgw={dd.get('bg_wait_ms', 0.0):.1f}ms "
+        f"pf={dd.get('pf_landed', 0)}/{dd.get('pf_late', 0)}/{dd.get('pf_skipped_busy', 0)}/{dd.get('pf_hits', 0)}] "
+        f"pre[io={dp.get('io_per_load_ms', 0.0):.3f} dec={dp.get('decode_per_load_ms', 0.0):.3f} "
+        f"stg={dp.get('stage_per_load_ms', 0.0):.3f} blk/m={dp.get('block_per_miss_ms', 0.0):.3f}ms "
+        f"tot_blk={dp.get('demand_block_ms', 0.0):.1f}ms]"
+    )
 PYEOF
 }
 
@@ -455,11 +487,11 @@ run_suite_workload() {
       run_arm "$suite" "$workload" "$r" std "$mdir" "$std_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
       cool_wait "${suite}_${workload}_r${r}_bitcos_unpack"
       run_arm "$suite" "$workload" "$r" bitcos_unpack "$mdir" "$bc_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
-      cool_wait "${suite}_${workload}_r${r}_bitcos"
-      run_arm "$suite" "$workload" "$r" bitcos "$mdir" "$bc_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
+      cool_wait "${suite}_${workload}_r${r}_bitcos_fast"
+      run_arm "$suite" "$workload" "$r" bitcos_fast "$mdir" "$bc_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
     else
-      cool_wait "${suite}_${workload}_r${r}_bitcos"
-      run_arm "$suite" "$workload" "$r" bitcos "$mdir" "$bc_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
+      cool_wait "${suite}_${workload}_r${r}_bitcos_fast"
+      run_arm "$suite" "$workload" "$r" bitcos_fast "$mdir" "$bc_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
       cool_wait "${suite}_${workload}_r${r}_bitcos_unpack"
       run_arm "$suite" "$workload" "$r" bitcos_unpack "$mdir" "$bc_pack" "$prompt_dev" "$effort" "$max_tok" "$max_ctx"
       cool_wait "${suite}_${workload}_r${r}_std"
@@ -469,7 +501,7 @@ run_suite_workload() {
   done
 }
 
-echo "=== Sinkguard 3-arm benchmark: std vs bitcos_unpack vs bitcos (ROUNDS=$ROUNDS, GPU_PREFILL_BATCH=$GPU_PREFILL_BATCH, CACHE_MB=$CACHE_MB) ==="
+echo "=== Sinkguard 3-arm diagnostic benchmark: std vs bitcos_unpack (R2) vs bitcos_fast (R3) (ROUNDS=$ROUNDS, GPU_PREFILL_BATCH=$GPU_PREFILL_BATCH, CACHE_MB=$CACHE_MB) ==="
 run_suite_workload sg short_chat "$MODEL_DIR" "$SG_STD" "$SG_BC" "$PHONE_DIR/prompt_short.json" off  "$MAX_TOK_SHORT" "$CTX_SHORT" "$ROUNDS"
 run_suite_workload sg think_high "$MODEL_DIR" "$SG_STD" "$SG_BC" "$PHONE_DIR/prompt_think.json" high "$MAX_TOK_THINK" "$CTX_THINK" "$ROUNDS"
 run_suite_workload sg doc_4k     "$MODEL_DIR" "$SG_STD" "$SG_BC" "$PHONE_DIR/prompt_doc4k.json" off  "$MAX_TOK_DOC4K" "$CTX_DOC4K" "$ROUNDS"
@@ -486,7 +518,8 @@ if [ "$RUN_MICROBENCH" = "1" ] && [ -x "$ROOT/.native/bitcos-bench" ]; then
   "${ADB_CMD[@]}" shell "chmod 755 '$PHONE_DIR/bitcos-bench' && '$PHONE_DIR/bitcos-bench'" | tee "$OUT_DIR/bitcos-bench.txt"
 fi
 
-echo "=== Summary & Gate Verification (LOGITS_SHA identical + bitcos_unpack read/answer >= ${GATE_RATIO}x) ==="
+echo "=== Summary & Gate Verification (LOGITS_SHA identical + bitcos_fast read/answer >= ${GATE_RATIO}x) ==="
+echo "=== Kept .err profiles in: $OUT_DIR ==="
 python3 - "$OUT_DIR/results.jsonl" "$GATE_RATIO" <<'PYEOF'
 import json, statistics, sys
 from collections import defaultdict
@@ -494,9 +527,10 @@ from collections import defaultdict
 rows = [json.loads(line) for line in open(sys.argv[1], encoding="utf-8") if line.strip()]
 gate_ratio = float(sys.argv[2])
 
-groups = defaultdict(lambda: {"std": [], "bitcos_unpack": [], "bitcos": []})
+groups = defaultdict(lambda: {"std": [], "bitcos_unpack": [], "bitcos_fast": []})
 for r in rows:
-    groups[(r["suite"], r["workload"])][r["arm"]].append(r)
+    if r["arm"] in groups[(r["suite"], r["workload"])]:
+        groups[(r["suite"], r["workload"])][r["arm"]].append(r)
 
 def _med(vals):
     v = [x for x in vals if x is not None]
@@ -505,43 +539,58 @@ def _med(vals):
 gate_ok = True
 for (suite, wl), arms in sorted(groups.items()):
     std_list = arms["std"]
-    unp_list = arms["bitcos_unpack"]
-    bc_list = arms["bitcos"]
-    if not std_list or not unp_list:
-        print(f"FAIL {suite}/{wl}: missing std or bitcos_unpack arm data")
+    r2_list = arms["bitcos_unpack"]
+    r3_list = arms["bitcos_fast"]
+    if not std_list or not r3_list:
+        print(f"FAIL {suite}/{wl}: missing std or bitcos_fast arm data")
         gate_ok = False
         continue
 
     std_shas = {r["logits_sha"] for r in std_list}
-    unp_shas = {r["logits_sha"] for r in unp_list}
-    bc_shas = {r["logits_sha"] for r in bc_list}
-    sha_ok = (len(std_shas) == 1 and std_shas == unp_shas and "missing" not in std_shas)
-    bc_sha_ok = (not bc_list) or (bc_shas == std_shas and all(r["rc"] == 0 for r in bc_list))
-    rc_ok = all(r["rc"] == 0 for r in std_list + unp_list)
+    r2_shas = {r["logits_sha"] for r in r2_list}
+    r3_shas = {r["logits_sha"] for r in r3_list}
+    sha_ok = (len(std_shas) == 1 and std_shas == r3_shas and "missing" not in std_shas)
+    r2_sha_ok = (not r2_list) or (r2_shas == std_shas and all(r["rc"] == 0 for r in r2_list))
+    rc_ok = all(r["rc"] == 0 for r in std_list + r3_list)
     flag_ok = (
         all(r["bitcos"] == 0 and r["bitcos_unpack"] == 0 for r in std_list)
-        and all(r["bitcos"] == 1 and r["varpool"] == 0 and r["bitcos_unpack"] == 1 for r in unp_list)
+        and all(r["bitcos"] == 1 and r["varpool"] == 0 and r["bitcos_unpack"] == 2 for r in r3_list)
+        and all(r["bitcos"] == 1 and r["varpool"] == 0 and r["bitcos_unpack"] == 1 for r in r2_list)
     )
 
     std_rd = _med(r["read_tps"] for r in std_list)
-    unp_rd = _med(r["read_tps"] for r in unp_list)
-    bc_rd = _med(r["read_tps"] for r in bc_list)
-    unp_rd_ratio = (unp_rd / std_rd) if std_rd > 0 else 0.0
-    bc_rd_ratio = (bc_rd / std_rd) if std_rd > 0 else 0.0
+    r2_rd = _med(r["read_tps"] for r in r2_list)
+    r3_rd = _med(r["read_tps"] for r in r3_list)
+    r2_rd_ratio = (r2_rd / std_rd) if std_rd > 0 else 0.0
+    r3_rd_ratio = (r3_rd / std_rd) if std_rd > 0 else 0.0
 
     std_ans = _med(r["answer_tps"] for r in std_list)
-    unp_ans = _med(r["answer_tps"] for r in unp_list)
-    bc_ans = _med(r["answer_tps"] for r in bc_list)
-    unp_ans_ratio = (unp_ans / std_ans) if std_ans > 0 else 0.0
-    bc_ans_ratio = (bc_ans / std_ans) if std_ans > 0 else 0.0
+    r2_ans = _med(r["answer_tps"] for r in r2_list)
+    r3_ans = _med(r["answer_tps"] for r in r3_list)
+    r2_ans_ratio = (r2_ans / std_ans) if std_ans > 0 else 0.0
+    r3_ans_ratio = (r3_ans / std_ans) if std_ans > 0 else 0.0
 
     for arm_name, lst, rd_r, ans_r in [
         ("std", std_list, 1.0, 1.0),
-        ("bitcos_unpack", unp_list, unp_rd_ratio, unp_ans_ratio),
-        ("bitcos", bc_list, bc_rd_ratio, bc_ans_ratio),
+        ("bitcos_unpack", r2_list, r2_rd_ratio, r2_ans_ratio),
+        ("bitcos_fast", r3_list, r3_rd_ratio, r3_ans_ratio),
     ]:
         if not lst:
             continue
+        dd_io = _med(r["diag_decode"].get("io_per_load_ms", 0.0) for r in lst)
+        dd_dec = _med(r["diag_decode"].get("decode_per_load_ms", 0.0) for r in lst)
+        dd_stg = _med(r["diag_decode"].get("stage_per_load_ms", 0.0) for r in lst)
+        dd_blk = _med(r["diag_decode"].get("block_per_miss_ms", 0.0) for r in lst)
+        dd_tot_blk = _med(r["diag_decode"].get("demand_block_ms", 0.0) for r in lst)
+        dd_bgw = _med(r["diag_decode"].get("bg_wait_ms", 0.0) for r in lst)
+        dd_land = _med(r["diag_decode"].get("pf_landed", 0) for r in lst)
+        dd_late = _med(r["diag_decode"].get("pf_late", 0) for r in lst)
+        dd_skip = _med(r["diag_decode"].get("pf_skipped_busy", 0) for r in lst)
+        dd_pfh = _med(r["diag_decode"].get("pf_hits", 0) for r in lst)
+        dp_io = _med(r["diag_prefill"].get("io_per_load_ms", 0.0) for r in lst)
+        dp_dec = _med(r["diag_prefill"].get("decode_per_load_ms", 0.0) for r in lst)
+        dp_stg = _med(r["diag_prefill"].get("stage_per_load_ms", 0.0) for r in lst)
+        dp_tot_blk = _med(r["diag_prefill"].get("demand_block_ms", 0.0) for r in lst)
         print(
             f"  {suite}/{wl:10s} [{arm_name:13s}] "
             f"read={_med(r['read_tps'] for r in lst):6.2f} ({rd_r:.4f}x) "
@@ -552,17 +601,24 @@ for (suite, wl), arms in sorted(groups.items()):
             f"miss/step={_med(r['misses_per_step'] for r in lst):5.2f} "
             f"sha={','.join(sorted({r['logits_sha'] for r in lst}))}"
         )
+        print(
+            f"    diag dec[io={dd_io:.3f} dec={dd_dec:.3f} stg={dd_stg:.3f} blk/m={dd_blk:.3f}ms "
+            f"tot_blk={dd_tot_blk:.1f}ms bgw={dd_bgw:.1f}ms "
+            f"pf(land/late/skip/hit)={dd_land:.0f}/{dd_late:.0f}/{dd_skip:.0f}/{dd_pfh:.0f}] "
+            f"pre[io={dp_io:.3f} dec={dp_dec:.3f} stg={dp_stg:.3f}ms tot_blk={dp_tot_blk:.1f}ms]"
+        )
 
-    ans_ok = unp_ans_ratio >= gate_ratio
-    rd_ok = unp_rd_ratio >= gate_ratio
-    ok = sha_ok and bc_sha_ok and rc_ok and flag_ok and ans_ok and rd_ok
+    ans_ok = r3_ans_ratio >= gate_ratio
+    rd_ok = r3_rd_ratio >= gate_ratio
+    ok = sha_ok and r2_sha_ok and rc_ok and flag_ok and ans_ok and rd_ok
     if not ok:
         gate_ok = False
 
     print(
-        f"BITCOS_GATE {suite}/{wl:10s} (bitcos_unpack vs std): "
-        f"read={unp_rd_ratio:.4f}x ans={unp_ans_ratio:.4f}x "
-        f"sha={'MATCH(' + next(iter(std_shas)) + ')' if (sha_ok and bc_sha_ok) else 'MISMATCH'} "
+        f"BITCOS_GATE {suite}/{wl:10s} (bitcos_fast vs std): "
+        f"read={r3_rd_ratio:.4f}x ans={r3_ans_ratio:.4f}x "
+        f"(R2 unpack: read={r2_rd_ratio:.4f}x ans={r2_ans_ratio:.4f}x) "
+        f"sha={'MATCH(' + next(iter(std_shas)) + ')' if (sha_ok and r2_sha_ok) else 'MISMATCH'} "
         f"-> {'PASS' if ok else 'FAIL'}"
     )
 
