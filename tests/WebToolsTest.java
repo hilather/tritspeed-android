@@ -425,11 +425,13 @@ public final class WebToolsTest {
         check(oldTool.contains("[End of web content"), "untrusted closing footer must stay intact: " + oldTool);
         check(curTool.equals(bigPage), "current turn tool result must not be trimmed");
 
-        // Dynamic promptBudget scales above 1728 when webMaxChars > 4000 while keeping reply + template room
+        // EngineSetup.promptBudget always uses win - max(256, reply) - 64 (no 1792 cap)
+        int expected512 = 4096 - 512 - 64;
         int bDefault = EngineSetup.promptBudget(512, 4000);
         int bLarge = EngineSetup.promptBudget(512, 12000);
-        check(bDefault == EngineSetup.promptBudget(512) && bDefault == 1728, "default budget: " + bDefault);
-        check(bLarge > bDefault && bLarge <= 4096 - 512 - 64, "large budget: " + bLarge);
+        check(bDefault == EngineSetup.promptBudget(512) && bDefault == expected512, "default budget: " + bDefault);
+        check(bLarge == expected512, "large webMaxChars budget: " + bLarge);
+        check(EngineSetup.promptBudget(128, 4000) == 4096 - 256 - 64, "small reply floored to 256");
     }
 
     // 9. Auto-fetch top-2 folding, budget trimming, and structured lookup steps
