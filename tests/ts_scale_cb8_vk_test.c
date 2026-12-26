@@ -296,14 +296,63 @@ static void expand_ptq2_cb8_to_ptq2(const uint8_t *src, const uint16_t cb0[256],
     }
 }
 
-static void expand_bitcos1_cb8_to_ptq1(const uint8_t *src, const uint16_t cb0[256], size_t rows, size_t cols, uint8_t *dst) {
+static void expand_ptq1_cb8_rows_to_ptq1(const uint8_t *src, const uint16_t cb0[256], size_t rows, size_t cols, size_t r0, size_t r1, uint8_t *dst_rows) {
+    (void)rows;
+    size_t nb = cols / 128u;
+    size_t row_b = cb8_row_words(nb) * 4u;
+    size_t body_b = nb * 24u;
+    size_t sc_off = body_b + nb * 2u;
+    for (size_t r = r0; r < r1; ++r) {
+        const uint8_t *sr = src + r * row_b;
+        uint8_t *dr = dst_rows + (r - r0) * nb * 28u;
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t *ob = dr + b * 28u;
+            memcpy(ob, sr + b * 24u, 24u);
+            ob[24] = sr[body_b + b * 2u + 0u];
+            ob[25] = sr[body_b + b * 2u + 1u];
+            uint16_t d = cb0[sr[sc_off + b]];
+            ob[26] = (uint8_t)(d & 0xFFu);
+            ob[27] = (uint8_t)(d >> 8u);
+        }
+    }
+}
+
+static void expand_ptq2_cb8_rows_to_ptq2(const uint8_t *src, const uint16_t cb0[256], const uint16_t cb1[256], size_t rows, size_t cols, size_t r0, size_t r1, uint8_t *dst_rows) {
+    (void)rows;
+    size_t nb = cols / 128u;
+    size_t p_b = cb8_row_words(nb) * 4u;
+    size_t body_b = nb * 24u;
+    size_t sc_off = body_b + nb * 2u;
+    for (size_t r = r0; r < r1; ++r) {
+        const uint8_t *s0 = src + r * 2u * p_b;
+        const uint8_t *s1 = s0 + p_b;
+        uint8_t *dr = dst_rows + (r - r0) * nb * 56u;
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t *ob = dr + b * 56u;
+            memcpy(ob, s0 + b * 24u, 24u);
+            ob[24] = s0[body_b + b * 2u + 0u];
+            ob[25] = s0[body_b + b * 2u + 1u];
+            uint16_t d0 = cb0[s0[sc_off + b]];
+            ob[26] = (uint8_t)(d0 & 0xFFu);
+            ob[27] = (uint8_t)(d0 >> 8u);
+            memcpy(ob + 28u, s1 + b * 24u, 24u);
+            ob[52] = s1[body_b + b * 2u + 0u];
+            ob[53] = s1[body_b + b * 2u + 1u];
+            uint16_t d1 = cb1[s1[sc_off + b]];
+            ob[54] = (uint8_t)(d1 & 0xFFu);
+            ob[55] = (uint8_t)(d1 >> 8u);
+        }
+    }
+}
+
+static void expand_bitcos1_cb8_rows_to_ptq1(const uint8_t *src, const uint16_t cb0[256], size_t rows, size_t cols, size_t r0, size_t r1, uint8_t *dst_rows) {
     const uint32_t *w = (const uint32_t *)src;
     size_t nb = cols / 128u;
     size_t nz_base = 1u + rows;
     size_t sc_base = nz_base + rows * nb * 4u;
     size_t sign_base = sc_base + ((rows * nb + 3u) >> 2u);
     int8_t trits[128];
-    for (size_t r = 0; r < rows; ++r) {
+    for (size_t r = r0; r < r1; ++r) {
         uint32_t sbit = w[1u + r];
         for (size_t b = 0; b < nb; ++b) {
             size_t sc_idx = r * nb + b;
@@ -320,9 +369,13 @@ static void expand_bitcos1_cb8_to_ptq1(const uint8_t *src, const uint16_t cb0[25
                     }
                 }
             }
-            pack_ptq1_block(trits, cb0[cb_i], dst + (r * nb + b) * 28u);
+            pack_ptq1_block(trits, cb0[cb_i], dst_rows + ((r - r0) * nb + b) * 28u);
         }
     }
+}
+
+static void expand_bitcos1_cb8_to_ptq1(const uint8_t *src, const uint16_t cb0[256], size_t rows, size_t cols, uint8_t *dst) {
+    expand_bitcos1_cb8_rows_to_ptq1(src, cb0, rows, cols, 0u, rows, dst);
 }
 
 static size_t sidecar_size(uint32_t gu_r, uint32_t dn_r) {
@@ -844,6 +897,24 @@ int main(void) {
                 fprintf(stderr, "FAIL [L%u e%d ptq_cb8_expand]: expanded bytes != FP16 reference\n", L, e);
                 fails++;
             }
+            /* Also verify 4-chunk row-range resident decode parity (2-way gate_up + 2-way down) == 0 differing bits! */
+            memset(exp_gu, 0xA5, r_gu_b);
+            memset(exp_dn, 0x5A, r_dn_b);
+            if (raw[e].two) {
+                expand_ptq2_cb8_rows_to_ptq2(c_base, cb0, cb1, 2 * MI, D, 0u, MI, exp_gu);
+                expand_ptq2_cb8_rows_to_ptq2(c_base, cb0, cb1, 2 * MI, D, MI, 2 * MI, exp_gu + r_gu_b / 2u);
+                expand_ptq2_cb8_rows_to_ptq2(c_base + c_gu_len, cb0, cb1, D, MI, 0u, D / 2u, exp_dn);
+                expand_ptq2_cb8_rows_to_ptq2(c_base + c_gu_len, cb0, cb1, D, MI, D / 2u, D, exp_dn + r_dn_b / 2u);
+            } else {
+                expand_ptq1_cb8_rows_to_ptq1(c_base, cb0, 2 * MI, D, 0u, MI, exp_gu);
+                expand_ptq1_cb8_rows_to_ptq1(c_base, cb0, 2 * MI, D, MI, 2 * MI, exp_gu + r_gu_b / 2u);
+                expand_ptq1_cb8_rows_to_ptq1(c_base + c_gu_len, cb0, D, MI, 0u, D / 2u, exp_dn);
+                expand_ptq1_cb8_rows_to_ptq1(c_base + c_gu_len, cb0, D, MI, D / 2u, D, exp_dn + r_dn_b / 2u);
+            }
+            if (memcmp(exp_gu, r_gu, r_gu_b) != 0 || memcmp(exp_dn, r_dn, r_dn_b) != 0) {
+                fprintf(stderr, "FAIL [L%u e%d ptq_cb8_resident_rowrange]: 4-chunk bytes != FP16 reference\n", L, e);
+                fails++;
+            }
             if (!raw[e].two) {
                 const uint8_t *b_base = b_wp[raw[e].buf_id] + off;
                 uint32_t b_gu_words = 0;
@@ -852,6 +923,16 @@ int main(void) {
                 expand_bitcos1_cb8_to_ptq1(b_base + (size_t)b_gu_words * 4u, cb0, D, MI, exp_dn);
                 if (memcmp(exp_gu, r_gu, r_gu_b) != 0 || memcmp(exp_dn, r_dn, r_dn_b) != 0) {
                     fprintf(stderr, "FAIL [L%u e%d bitcos_cb8_expand]: expanded bytes != FP16 reference\n", L, e);
+                    fails++;
+                }
+                memset(exp_gu, 0xCC, r_gu_b);
+                memset(exp_dn, 0x33, r_dn_b);
+                expand_bitcos1_cb8_rows_to_ptq1(b_base, cb0, 2 * MI, D, 0u, MI, exp_gu);
+                expand_bitcos1_cb8_rows_to_ptq1(b_base, cb0, 2 * MI, D, MI, 2 * MI, exp_gu + r_gu_b / 2u);
+                expand_bitcos1_cb8_rows_to_ptq1(b_base + (size_t)b_gu_words * 4u, cb0, D, MI, 0u, D / 2u, exp_dn);
+                expand_bitcos1_cb8_rows_to_ptq1(b_base + (size_t)b_gu_words * 4u, cb0, D, MI, D / 2u, D, exp_dn + r_dn_b / 2u);
+                if (memcmp(exp_gu, r_gu, r_gu_b) != 0 || memcmp(exp_dn, r_dn, r_dn_b) != 0) {
+                    fprintf(stderr, "FAIL [L%u e%d bitcos_cb8_resident_rowrange]: 4-chunk bytes != FP16 reference\n", L, e);
                     fails++;
                 }
             }

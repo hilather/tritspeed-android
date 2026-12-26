@@ -1,16 +1,19 @@
 #!/bin/sh
 # Interleaved, thermally-cooled Galaxy S26 benchmark:
-#   FP16 baseline vs CB8 (old GPU-LUT path) vs CB8 expand-on-load (new zero-overhead FP16-expand path).
+#   FP16 baseline vs CB8 expand-on-load (Round 2) vs CB8 resident-RAM (Round 3, parallel NEON row-range decode)
+#   [+ optional old GPU-LUT path via INCLUDE_OLD_CB8=1].
 #
 # Measures per run:
 #   - Prompt read speed (prefill_tps) & answer speed (decode_tps)
 #   - Ready RSS (VK_ENGINE_READY rss_mb), peak VmHWM / VmRSS MiB, and system MemAvailable delta
 #   - Expert pool stats: cache_slots, cache_mb, hits, misses, mtp_acc
+#   - Resident-CB8 per-miss decode counters (VK_CB8_RESIDENT_STATS):
+#       res_ram_mb, flash_loads, ram_hits, decode_ms, avg_decode_us
 #   - LOGITS_SHA on EVERY run (TF_VK_LOGITS_SHA=1)
-#   - Phase 0 0-ULP on-device parity: ref_check == cb8_check == cb8exp_check (plus VK_TS_CHECK=2)
+#   - Phase 0 0-ULP on-device parity: ref_check == cb8_check == cb8exp_check == cb8res_check (plus VK_TS_CHECK=2)
 #
-# Speed gate: CB8 expand-on-load median prefill_tps and decode_tps >= 0.980x of FP16 baseline.
-# Runtime budget: ~10-14 min (< 25 min) with default REPS=3, COOL_SEC=40, MAX_COOL_SEC=75.
+# Speed gate: CB8 expand-on-load >= 0.980x of FP16; resident-CB8 saves ~150-165 MiB RAM (PTQ+CB8) or ~405 MiB (BITCOS+CB8).
+# Runtime budget: ~13-17 min (< 25 min) with default REPS=3, COOL_SEC=40, MAX_COOL_SEC=70 (INCLUDE_OLD_CB8=0).
 #
 # Usage:
 #   MODEL_DIR=/data/local/tmp/qwen4 \
@@ -21,7 +24,9 @@
 #   sh scripts/bench-scale-cb8-phone.sh
 #
 # Optional arms / controls:
-#   SINK_BC_CB8_PACK=...         # optional BITCOS+CB8 interleaved arm (old GPU-LUT + expand-on-load)
+#   INCLUDE_OLD_CB8=0            # set 1 to also include Round 1 GPU-LUT arm in Phase 1 (~18-21 min total)
+#   CB8_GPU_MB=48                # TF_VK_TS_CB8_GPU_MB for resident-CB8 arm (Tier-1 FP16 GPU slot window MiB)
+#   SINK_BC_CB8_PACK=...         # optional BITCOS+CB8 interleaved arm (expand-on-load + resident-CB8)
 #   TWIN_FP16_PACK=...           # optional Twinplane FP16 pack
 #   TWIN_CB8_PACK=...            # optional Twinplane CB8 pack
 #   PROMPT_FILE=...              # optional local JSON messages file (auto-sizes TF_VK_MAX_CTX)
@@ -29,12 +34,12 @@
 #   PIPE_CACHE_DIR=...           # on-device VkPipelineCache dir (default: ${BIN_DIR}/vk_pipe_cache_cb8; "" disables)
 #   ADB="adb"                    # or "adb -s <serial>"
 #   BIN_DIR=/data/local/tmp      # directory with fold8-vk-chat + libtensorfold_vulkan.so
-#   REPS=3                       # 3-arm Latin-square interleaved reps (9 runs)
+#   REPS=3                       # 3-arm Latin-square interleaved reps (9 runs, ~14 min)
 #   TWIN_REPS=2                  # interleaved reps for Twinplane arm
 #   MAX_TOKENS=128               # generated tokens per timed run
 #   COOL_SEC=40                  # minimum cooldown seconds between runs
 #   MAX_TEMP_C=36                # wait until battery temp <= MAX_TEMP_C (up to MAX_COOL_SEC)
-#   MAX_COOL_SEC=75              # cap cooldown wait per gap so total time stays < 25 min
+#   MAX_COOL_SEC=70              # cap cooldown wait per gap so total time stays < 25 min
 #   PREFILL_IDOT=0               # set 1 to benchmark with TF_VK_PREFILL_MOE_IDOT=1
 #   CACHE_MB=5000                # TF_VK_CACHE_MB (default 5000)
 #   DRY_RUN=0                    # set 1 to print schedule without executing adb
@@ -60,10 +65,12 @@ TWIN_REPS="${TWIN_REPS:-2}"
 MAX_TOKENS="${MAX_TOKENS:-128}"
 COOL_SEC="${COOL_SEC:-40}"
 MAX_TEMP_C="${MAX_TEMP_C:-36}"
-MAX_COOL_SEC="${MAX_COOL_SEC:-75}"
+MAX_COOL_SEC="${MAX_COOL_SEC:-70}"
 PREFILL_CHUNK="${PREFILL_CHUNK:-512}"
 PREFILL_IDOT="${PREFILL_IDOT:-0}"
 CACHE_MB="${CACHE_MB:-5000}"
+CB8_GPU_MB="${CB8_GPU_MB:-48}"
+INCLUDE_OLD_CB8="${INCLUDE_OLD_CB8:-0}"
 DRY_RUN="${DRY_RUN:-0}"
 
 TS="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -103,7 +110,7 @@ if [ -z "$SINK_FP16_PACK" ] || [ -z "$SINK_CB8_PACK" ]; then
     exit 1
 fi
 
-printf "arm\trep\ttemp_c\tprefill_tps\tdecode_tps\tready_rss_mb\tpeak_hwm_mb\tpeak_rss_mb\tmem_avail_drop_mb\tcache_slots\tcache_mb\thits\tmisses\tmtp_acc\tlogits_sha\n" > "$CSV_FILE"
+printf "arm\trep\ttemp_c\tprefill_tps\tdecode_tps\tready_rss_mb\tpeak_hwm_mb\tpeak_rss_mb\tmem_avail_drop_mb\tcache_slots\tcache_mb\thits\tmisses\tmtp_acc\tlogits_sha\tres_ram_mb\tflash_loads\tram_hits\tdecode_ms\tavg_decode_us\n" > "$CSV_FILE"
 
 # Safe under set -o pipefail: drains stdin completely (no head -n 1, no awk exit) so dumpsys never gets SIGPIPE.
 device_temp_c() {
@@ -168,14 +175,18 @@ run_one() {
     pack_path="$3"
     cb8_flag="$4"
     expand_flag="$5"
-    max_tok="$6"
-    ts_check="$7"
+    resident_flag="$6"
+    max_tok="$7"
+    ts_check="$8"
 
     temp_c=$(device_temp_c)
     run_log="$LOG_DIR/${arm}_r${rep}.log"
 
     env_str="LD_LIBRARY_PATH=${BIN_DIR} TF_VK_TS_PACK=${pack_path}"
-    env_str="${env_str} TF_VK_TS_SCALE_CB8=${cb8_flag} TF_VK_TS_SCALE_CB8_EXPAND=${expand_flag}"
+    env_str="${env_str} TF_VK_TS_SCALE_CB8=${cb8_flag} TF_VK_TS_SCALE_CB8_EXPAND=${expand_flag} TF_VK_TS_SCALE_CB8_RESIDENT=${resident_flag}"
+    if [ "$resident_flag" = "1" ]; then
+        env_str="${env_str} TF_VK_TS_CB8_GPU_MB=${CB8_GPU_MB}"
+    fi
     env_str="${env_str} TF_VK_LOGITS_SHA=1 TF_VK_CHAT_MAX_TOKENS=${max_tok} TF_VK_MAX_CTX=${EFF_MAX_CTX}"
     env_str="${env_str} TF_VK_CACHE_MB=${CACHE_MB} TF_VK_HMX_PREFILL=0"
     env_str="${env_str} TF_VK_PREFILL_CHUNK=${PREFILL_CHUNK} TF_VK_PREFILL_MB=1 TF_VK_PREFILL_MOE_MB=1 TF_VK_GDN_CHUNK=16"
@@ -221,7 +232,7 @@ exit \$rc
 "
 
     if [ "$DRY_RUN" = "1" ]; then
-        echo "[DRY_RUN] arm=${arm} rep=${rep} pack=${pack_path} cb8=${cb8_flag} expand=${expand_flag} max_tok=${max_tok} max_ctx=${EFF_MAX_CTX} ts_check=${ts_check}"
+        echo "[DRY_RUN] arm=${arm} rep=${rep} pack=${pack_path} cb8=${cb8_flag} expand=${expand_flag} resident=${resident_flag} gpu_mb=${CB8_GPU_MB} max_tok=${max_tok} max_ctx=${EFF_MAX_CTX} ts_check=${ts_check}"
         return 0
     fi
 
@@ -248,6 +259,11 @@ exit \$rc
     hwm_kb=$(awk '/CB8_BENCH_MEM/{for(i=1;i<=NF;i++) if($i ~ /^hwm_kb=/){sub(/^hwm_kb=/,"",$i); v=$i}} END{if(v!="") print v}' "$run_log")
     rss_kb=$(awk '/CB8_BENCH_MEM/{for(i=1;i<=NF;i++) if($i ~ /^rss_kb=/){sub(/^rss_kb=/,"",$i); v=$i}} END{if(v!="") print v}' "$run_log")
     drop_kb=$(awk '/CB8_BENCH_MEM/{for(i=1;i<=NF;i++) if($i ~ /^ma_drop_kb=/){sub(/^ma_drop_kb=/,"",$i); v=$i}} END{if(v!="") print v}' "$run_log")
+    res_ram_mb=$(awk '/VK_CB8_RESIDENT_STATS/{for(i=1;i<=NF;i++) if($i ~ /^res_ram_mb=/){sub(/^res_ram_mb=/,"",$i); v=$i}} END{if(v!="") print v}' "$run_log")
+    flash_loads=$(awk '/VK_CB8_RESIDENT_STATS/{for(i=1;i<=NF;i++) if($i ~ /^flash_loads=/){sub(/^flash_loads=/,"",$i); v=$i}} END{if(v!="") print v}' "$run_log")
+    ram_hits=$(awk '/VK_CB8_RESIDENT_STATS/{for(i=1;i<=NF;i++) if($i ~ /^ram_hits=/){sub(/^ram_hits=/,"",$i); v=$i}} END{if(v!="") print v}' "$run_log")
+    decode_ms=$(awk '/VK_CB8_RESIDENT_STATS/{for(i=1;i<=NF;i++) if($i ~ /^decode_ms=/){sub(/^decode_ms=/,"",$i); v=$i}} END{if(v!="") print v}' "$run_log")
+    avg_dec_us=$(awk '/VK_CB8_RESIDENT_STATS/{for(i=1;i<=NF;i++) if($i ~ /^avg_decode_us=/){sub(/^avg_decode_us=/,"",$i); v=$i}} END{if(v!="") print v}' "$run_log")
 
     prefill_tps="${prefill_tps:-NA}"
     decode_tps="${decode_tps:-NA}"
@@ -258,16 +274,22 @@ exit \$rc
     misses="${misses:-0}"
     mtp_acc="${mtp_acc:-NA}"
     lsha="${lsha:-MISSING}"
+    res_ram_mb="${res_ram_mb:-0.0}"
+    flash_loads="${flash_loads:-0}"
+    ram_hits="${ram_hits:-0}"
+    decode_ms="${decode_ms:-0.0}"
+    avg_dec_us="${avg_dec_us:-0.0}"
     hwm_mb=$(awk -v k="${hwm_kb:-0}" 'BEGIN{printf "%.1f", k/1024.0}')
     rss_mb=$(awk -v k="${rss_kb:-0}" 'BEGIN{printf "%.1f", k/1024.0}')
     drop_mb=$(awk -v k="${drop_kb:-0}" 'BEGIN{printf "%.1f", k/1024.0}')
 
-    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
+    printf "%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n" \
         "$arm" "$rep" "$temp_c" "$prefill_tps" "$decode_tps" "$ready_rss_mb" "$hwm_mb" "$rss_mb" "$drop_mb" \
-        "$cache_slots" "$cache_mb_rep" "$hits" "$misses" "$mtp_acc" "$lsha" >> "$CSV_FILE"
-    printf "  %-18s rep=%-2s T=%-4sC  read=%-6s  ans=%-6s  ready=%-5s  peak=%-7s MiB  slots=%-5s cache=%-4sMB  hits/miss=%s/%s  sha=%s\n" \
+        "$cache_slots" "$cache_mb_rep" "$hits" "$misses" "$mtp_acc" "$lsha" \
+        "$res_ram_mb" "$flash_loads" "$ram_hits" "$decode_ms" "$avg_dec_us" >> "$CSV_FILE"
+    printf "  %-18s rep=%-2s T=%-4sC  read=%-6s  ans=%-6s  ready=%-5s  peak=%-7s MiB  slots=%-5s  hits/miss=%s/%s  resMB=%-6s fl/rh=%s/%s dec=%sms(%sus)  sha=%s\n" \
         "$arm" "$rep" "$temp_c" "$prefill_tps" "$decode_tps" "$ready_rss_mb" "$hwm_mb" \
-        "$cache_slots" "$cache_mb_rep" "$hits" "$misses" "$lsha"
+        "$cache_slots" "$hits" "$misses" "$res_ram_mb" "$flash_loads" "$ram_hits" "$decode_ms" "$avg_dec_us" "$lsha"
 
     if [ "$ts_check" != "0" ]; then
         if grep -Eq "VK_TS_CHECK.*FAIL|CORRUPT_RECORD" "$run_log"; then
@@ -277,46 +299,51 @@ exit \$rc
     fi
 }
 
-echo "=== CB8 Scale Codebook Phone Benchmark — Round 2 (${TS}) ==="
+echo "=== CB8 Scale Codebook Phone Benchmark — Round 3 (${TS}) ==="
 echo "Logs: ${LOG_DIR}"
-echo "Model: ${MODEL_DIR}  Body: ${BODY_TS:-Q4_default}  IDOT=${PREFILL_IDOT}  Cache=${CACHE_MB}MB  MaxCtx=${EFF_MAX_CTX}  PipeCache=${PIPE_CACHE_DIR:-off}"
+echo "Model: ${MODEL_DIR}  Body: ${BODY_TS:-Q4_default}  IDOT=${PREFILL_IDOT}  Cache=${CACHE_MB}MB  ResGpuMB=${CB8_GPU_MB}MB  MaxCtx=${EFF_MAX_CTX}  PipeCache=${PIPE_CACHE_DIR:-off}"
 echo ""
 
-# Phase 0: On-device CPU-reference check (TS_CHECK=2) + 0-ULP parity pair (ref_check == cb8_check == cb8exp_check)
+# Phase 0: On-device CPU-reference check (TS_CHECK=2) + 0-ULP parity pair (ref_check == cb8_check == cb8exp_check == cb8res_check)
 # Also warms the persistent VkPipelineCache so Phase 1 timed runs do not pay cold JIT compile thermal spikes.
 echo "--- Phase 0: On-device correctness & 0-ULP parity (TS_CHECK=2, MAX_TOKENS=16) ---"
 if [ -n "$SINK_REF_PACK" ]; then
-    run_one "sink_ref_check"    "0" "$SINK_REF_PACK" "0" "0" "16" "2"
+    run_one "sink_ref_check"    "0" "$SINK_REF_PACK" "0" "0" "0" "16" "2"
 fi
-run_one "sink_cb8_check"        "0" "$SINK_CB8_PACK" "1" "0" "16" "2"
-run_one "sink_cb8exp_check"     "0" "$SINK_CB8_PACK" "1" "1" "16" "2"
+run_one "sink_cb8_check"        "0" "$SINK_CB8_PACK" "1" "0" "0" "16" "2"
+run_one "sink_cb8exp_check"     "0" "$SINK_CB8_PACK" "1" "1" "0" "16" "2"
+run_one "sink_cb8res_check"     "0" "$SINK_CB8_PACK" "1" "0" "1" "16" "2"
 if [ -n "$SINK_BC_CB8_PACK" ]; then
-    run_one "sink_bccb8_check"    "0" "$SINK_BC_CB8_PACK" "1" "0" "16" "2"
-    run_one "sink_bccb8exp_check" "0" "$SINK_BC_CB8_PACK" "1" "1" "16" "2"
+    run_one "sink_bccb8exp_check" "0" "$SINK_BC_CB8_PACK" "1" "1" "0" "16" "2"
+    run_one "sink_bccb8res_check" "0" "$SINK_BC_CB8_PACK" "1" "0" "1" "16" "2"
 fi
 cooldown
 
-# Phase 1: Sinkguard 3-arm Latin-square interleaved benchmark (fp16, cb8 old GPU-LUT, cb8_expand new mode)
+# Phase 1: Sinkguard 3-arm Latin-square interleaved benchmark (fp16, cb8_expand, cb8_resident [+ optional old cb8])
 echo ""
-echo "--- Phase 1: Sinkguard interleaved 3-arm A/B/C (REPS=${REPS}, MAX_TOKENS=${MAX_TOKENS}) ---"
+echo "--- Phase 1: Sinkguard interleaved A/B/C (REPS=${REPS}, MAX_TOKENS=${MAX_TOKENS}, INCLUDE_OLD_CB8=${INCLUDE_OLD_CB8}) ---"
 i=1
 while [ "$i" -le "$REPS" ]; do
     rot=$(( (i - 1) % 3 ))
     if [ "$rot" -eq 0 ]; then
-        run_one "sink_fp16"       "$i" "$SINK_FP16_PACK" "0" "0" "$MAX_TOKENS" "0"; cooldown
-        run_one "sink_cb8"        "$i" "$SINK_CB8_PACK"  "1" "0" "$MAX_TOKENS" "0"; cooldown
-        run_one "sink_cb8_expand" "$i" "$SINK_CB8_PACK"  "1" "1" "$MAX_TOKENS" "0"; cooldown
+        run_one "sink_fp16"         "$i" "$SINK_FP16_PACK" "0" "0" "0" "$MAX_TOKENS" "0"; cooldown
+        run_one "sink_cb8_expand"   "$i" "$SINK_CB8_PACK"  "1" "1" "0" "$MAX_TOKENS" "0"; cooldown
+        run_one "sink_cb8_resident" "$i" "$SINK_CB8_PACK"  "1" "0" "1" "$MAX_TOKENS" "0"; cooldown
     elif [ "$rot" -eq 1 ]; then
-        run_one "sink_cb8"        "$i" "$SINK_CB8_PACK"  "1" "0" "$MAX_TOKENS" "0"; cooldown
-        run_one "sink_cb8_expand" "$i" "$SINK_CB8_PACK"  "1" "1" "$MAX_TOKENS" "0"; cooldown
-        run_one "sink_fp16"       "$i" "$SINK_FP16_PACK" "0" "0" "$MAX_TOKENS" "0"; cooldown
+        run_one "sink_cb8_expand"   "$i" "$SINK_CB8_PACK"  "1" "1" "0" "$MAX_TOKENS" "0"; cooldown
+        run_one "sink_cb8_resident" "$i" "$SINK_CB8_PACK"  "1" "0" "1" "$MAX_TOKENS" "0"; cooldown
+        run_one "sink_fp16"         "$i" "$SINK_FP16_PACK" "0" "0" "0" "$MAX_TOKENS" "0"; cooldown
     else
-        run_one "sink_cb8_expand" "$i" "$SINK_CB8_PACK"  "1" "1" "$MAX_TOKENS" "0"; cooldown
-        run_one "sink_fp16"       "$i" "$SINK_FP16_PACK" "0" "0" "$MAX_TOKENS" "0"; cooldown
-        run_one "sink_cb8"        "$i" "$SINK_CB8_PACK"  "1" "0" "$MAX_TOKENS" "0"; cooldown
+        run_one "sink_cb8_resident" "$i" "$SINK_CB8_PACK"  "1" "0" "1" "$MAX_TOKENS" "0"; cooldown
+        run_one "sink_fp16"         "$i" "$SINK_FP16_PACK" "0" "0" "0" "$MAX_TOKENS" "0"; cooldown
+        run_one "sink_cb8_expand"   "$i" "$SINK_CB8_PACK"  "1" "1" "0" "$MAX_TOKENS" "0"; cooldown
+    fi
+    if [ "$INCLUDE_OLD_CB8" = "1" ]; then
+        run_one "sink_cb8"          "$i" "$SINK_CB8_PACK"  "1" "0" "0" "$MAX_TOKENS" "0"; cooldown
     fi
     if [ -n "$SINK_BC_CB8_PACK" ]; then
-        run_one "sink_bc_cb8_expand" "$i" "$SINK_BC_CB8_PACK" "1" "1" "$MAX_TOKENS" "0"; cooldown
+        run_one "sink_bc_cb8_expand"   "$i" "$SINK_BC_CB8_PACK" "1" "1" "0" "$MAX_TOKENS" "0"; cooldown
+        run_one "sink_bc_cb8_resident" "$i" "$SINK_BC_CB8_PACK" "1" "0" "1" "$MAX_TOKENS" "0"; cooldown
     fi
     i=$((i + 1))
 done
@@ -328,13 +355,13 @@ if [ -n "$TWIN_FP16_PACK" ] && [ -n "$TWIN_CB8_PACK" ]; then
     i=1
     while [ "$i" -le "$TWIN_REPS" ]; do
         if [ $((i % 2)) -eq 1 ]; then
-            run_one "twin_fp16"       "$i" "$TWIN_FP16_PACK" "0" "0" "$MAX_TOKENS" "0"; cooldown
-            run_one "twin_cb8"        "$i" "$TWIN_CB8_PACK"  "1" "0" "$MAX_TOKENS" "0"; cooldown
-            run_one "twin_cb8_expand" "$i" "$TWIN_CB8_PACK"  "1" "1" "$MAX_TOKENS" "0"; cooldown
+            run_one "twin_fp16"         "$i" "$TWIN_FP16_PACK" "0" "0" "0" "$MAX_TOKENS" "0"; cooldown
+            run_one "twin_cb8_expand"   "$i" "$TWIN_CB8_PACK"  "1" "1" "0" "$MAX_TOKENS" "0"; cooldown
+            run_one "twin_cb8_resident" "$i" "$TWIN_CB8_PACK"  "1" "0" "1" "$MAX_TOKENS" "0"; cooldown
         else
-            run_one "twin_cb8_expand" "$i" "$TWIN_CB8_PACK"  "1" "1" "$MAX_TOKENS" "0"; cooldown
-            run_one "twin_cb8"        "$i" "$TWIN_CB8_PACK"  "1" "0" "$MAX_TOKENS" "0"; cooldown
-            run_one "twin_fp16"       "$i" "$TWIN_FP16_PACK" "0" "0" "$MAX_TOKENS" "0"; cooldown
+            run_one "twin_cb8_resident" "$i" "$TWIN_CB8_PACK"  "1" "0" "1" "$MAX_TOKENS" "0"; cooldown
+            run_one "twin_cb8_expand"   "$i" "$TWIN_CB8_PACK"  "1" "1" "0" "$MAX_TOKENS" "0"; cooldown
+            run_one "twin_fp16"         "$i" "$TWIN_FP16_PACK" "0" "0" "0" "$MAX_TOKENS" "0"; cooldown
         fi
         i=$((i + 1))
     done
@@ -370,27 +397,37 @@ NR > 1 {
     ms[a, k] = $13 + 0.0;
     if (k == 1) sha[a] = $15;
     else if (sha[a] != $15) sha_bad[a] = 1;
+    rmb[a, k] = $16 + 0.0;
+    fl[a, k] = $17 + 0.0;
+    rh[a, k] = $18 + 0.0;
+    dms[a, k] = $19 + 0.0;
+    aus[a, k] = $20 + 0.0;
 }
 END {
-    arms[1] = "sink_ref_check";
-    arms[2] = "sink_cb8_check";
-    arms[3] = "sink_cb8exp_check";
-    arms[4] = "sink_fp16";
-    arms[5] = "sink_cb8";
-    arms[6] = "sink_cb8_expand";
-    arms[7] = "sink_bc_cb8_expand";
-    arms[8] = "twin_fp16";
-    arms[9] = "twin_cb8";
-    arms[10] = "twin_cb8_expand";
-    printf "%-18s %2s %8s %8s %9s %9s %6s %7s %8s %7s  %s\n",
-        "ARM", "N", "READ_TPS", "ANS_TPS", "READY_MB", "PEAK_MB", "SLOTS", "CACHEMB", "HITS", "MISSES", "LOGITS_SHA";
-    for (ai = 1; ai <= 10; ai++) {
+    arms[1]  = "sink_ref_check";
+    arms[2]  = "sink_cb8_check";
+    arms[3]  = "sink_cb8exp_check";
+    arms[4]  = "sink_cb8res_check";
+    arms[5]  = "sink_fp16";
+    arms[6]  = "sink_cb8";
+    arms[7]  = "sink_cb8_expand";
+    arms[8]  = "sink_cb8_resident";
+    arms[9]  = "sink_bc_cb8_expand";
+    arms[10] = "sink_bc_cb8_resident";
+    arms[11] = "twin_fp16";
+    arms[12] = "twin_cb8_expand";
+    arms[13] = "twin_cb8_resident";
+    printf "%-20s %2s %8s %8s %9s %9s %6s %8s %7s %7s %7s %7s %8s %7s  %s\n",
+        "ARM", "N", "READ_TPS", "ANS_TPS", "READY_MB", "PEAK_MB", "SLOTS", "HITS", "MISSES", "RES_MB", "FLASH_L", "RAM_HIT", "DEC_MS", "AVG_US", "LOGITS_SHA";
+    for (ai = 1; ai <= 13; ai++) {
         a = arms[ai];
         n = cnt[a] + 0;
         if (n == 0) continue;
         for (i = 1; i <= n; i++) {
             apf[i] = pf[a,i]; adc[i] = dc[a,i]; arr[i] = rr[a,i];
             ahw[i] = hw[a,i]; aht[i] = ht[a,i]; ams[i] = ms[a,i];
+            armb[i] = rmb[a,i]; afl[i] = fl[a,i]; arh[i] = rh[a,i];
+            adms[i] = dms[a,i]; aaus[i] = aus[a,i];
         }
         mpf[a] = median(apf, n);
         mdc[a] = median(adc, n);
@@ -398,13 +435,18 @@ END {
         mhw[a] = median(ahw, n);
         mht[a] = median(aht, n);
         mms[a] = median(ams, n);
+        mrmb[a] = median(armb, n);
+        mfl[a] = median(afl, n);
+        mrh[a] = median(arh, n);
+        mdms[a] = median(adms, n);
+        maus[a] = median(aaus, n);
         st = sha_bad[a] ? "DRIFT!" : sha[a];
-        printf "%-18s %2d %8.2f %8.2f %9.1f %9.1f %6s %7s %8.0f %7.0f  %s\n",
-            a, n, mpf[a], mdc[a], mrr[a], mhw[a], slots[a], cmb[a], mht[a], mms[a], st;
+        printf "%-20s %2d %8.2f %8.2f %9.1f %9.1f %6s %8.0f %7.0f %7.1f %7.0f %7.0f %8.1f %7.1f  %s\n",
+            a, n, mpf[a], mdc[a], mrr[a], mhw[a], slots[a], mht[a], mms[a], mrmb[a], mfl[a], mrh[a], mdms[a], maus[a], st;
     }
     if (cnt["sink_cb8_check"] > 0 && cnt["sink_ref_check"] > 0) {
         ok1 = (sha["sink_cb8_check"] == sha["sink_ref_check"]);
-        printf "\nPARITY (old GPU-LUT):   %s (cb8_check=%s vs ref_check=%s)\n",
+        printf "\nPARITY (old GPU-LUT):    %s (cb8_check=%s vs ref_check=%s)\n",
             ok1 ? "PASS" : "FAIL", sha["sink_cb8_check"], sha["sink_ref_check"];
     }
     if (cnt["sink_cb8exp_check"] > 0 && cnt["sink_ref_check"] > 0) {
@@ -412,10 +454,15 @@ END {
         printf "PARITY (expand-on-load): %s (cb8exp_check=%s vs ref_check=%s)\n",
             ok2 ? "PASS" : "FAIL", sha["sink_cb8exp_check"], sha["sink_ref_check"];
     }
-    if (cnt["sink_cb8_expand"] > 0 && cnt["sink_cb8"] > 0) {
-        ok3 = (sha["sink_cb8_expand"] == sha["sink_cb8"]);
-        printf "PARITY (timed arms):     %s (cb8_expand=%s vs cb8=%s)\n",
-            ok3 ? "PASS" : "FAIL", sha["sink_cb8_expand"], sha["sink_cb8"];
+    if (cnt["sink_cb8res_check"] > 0 && cnt["sink_ref_check"] > 0) {
+        ok2b = (sha["sink_cb8res_check"] == sha["sink_ref_check"]);
+        printf "PARITY (resident-cb8):   %s (cb8res_check=%s vs ref_check=%s)\n",
+            ok2b ? "PASS" : "FAIL", sha["sink_cb8res_check"], sha["sink_ref_check"];
+    }
+    if (cnt["sink_cb8_resident"] > 0 && cnt["sink_cb8_expand"] > 0) {
+        ok3 = (sha["sink_cb8_resident"] == sha["sink_cb8_expand"]);
+        printf "PARITY (timed arms):     %s (cb8_resident=%s vs cb8_expand=%s)\n",
+            ok3 ? "PASS" : "FAIL", sha["sink_cb8_resident"], sha["sink_cb8_expand"];
     }
     if (cnt["sink_fp16"] > 0 && cnt["sink_cb8"] > 0) {
         r_pf = mpf["sink_cb8"] / mpf["sink_fp16"];
@@ -427,15 +474,22 @@ END {
         r_pf = mpf["sink_cb8_expand"] / mpf["sink_fp16"];
         r_dc = mdc["sink_cb8_expand"] / mdc["sink_fp16"];
         verdict = (r_pf >= 0.98 && r_dc >= 0.98) ? "PASS (>= 0.98x)" : "FAIL (< 0.98x)";
-        printf "SINKGUARD CB8_EXPAND (new) vs FP16:       read=%.3fx (%+.2f%%)  ans=%.3fx (%+.2f%%)  peak=%+.1f MiB  GATE=%s\n",
+        printf "SINKGUARD CB8_EXPAND (r2) vs FP16:        read=%.3fx (%+.2f%%)  ans=%.3fx (%+.2f%%)  peak=%+.1f MiB  GATE=%s\n",
             r_pf, (r_pf - 1.0)*100.0, r_dc, (r_dc - 1.0)*100.0, mhw["sink_cb8_expand"] - mhw["sink_fp16"], verdict;
     }
-    if (cnt["twin_fp16"] > 0 && cnt["twin_cb8_expand"] > 0) {
-        r_pf = mpf["twin_cb8_expand"] / mpf["twin_fp16"];
-        r_dc = mdc["twin_cb8_expand"] / mdc["twin_fp16"];
-        verdict = (r_pf >= 0.98 && r_dc >= 0.98) ? "PASS (>= 0.98x)" : "FAIL (< 0.98x)";
-        printf "TWINPLANE CB8_EXPAND (new) vs FP16:       read=%.3fx (%+.2f%%)  ans=%.3fx (%+.2f%%)  peak=%+.1f MiB  GATE=%s\n",
-            r_pf, (r_pf - 1.0)*100.0, r_dc, (r_dc - 1.0)*100.0, mhw["twin_cb8_expand"] - mhw["twin_fp16"], verdict;
+    if (cnt["sink_fp16"] > 0 && cnt["sink_cb8_resident"] > 0) {
+        r_pf = mpf["sink_cb8_resident"] / mpf["sink_fp16"];
+        r_dc = mdc["sink_cb8_resident"] / mdc["sink_fp16"];
+        printf "SINKGUARD CB8_RESIDENT (r3) vs FP16:      read=%.3fx (%+.2f%%)  ans=%.3fx (%+.2f%%)  peak=%+.1f MiB  resMB=%.1f  flash=%.0f  ram_hits=%.0f  dec=%.1fms (%.1fus/miss)\n",
+            r_pf, (r_pf - 1.0)*100.0, r_dc, (r_dc - 1.0)*100.0, mhw["sink_cb8_resident"] - mhw["sink_fp16"],
+            mrmb["sink_cb8_resident"], mfl["sink_cb8_resident"], mrh["sink_cb8_resident"], mdms["sink_cb8_resident"], maus["sink_cb8_resident"];
+    }
+    if (cnt["twin_fp16"] > 0 && cnt["twin_cb8_resident"] > 0) {
+        r_pf = mpf["twin_cb8_resident"] / mpf["twin_fp16"];
+        r_dc = mdc["twin_cb8_resident"] / mdc["twin_fp16"];
+        printf "TWINPLANE CB8_RESIDENT (r3) vs FP16:      read=%.3fx (%+.2f%%)  ans=%.3fx (%+.2f%%)  peak=%+.1f MiB  resMB=%.1f  flash=%.0f  ram_hits=%.0f  dec=%.1fms\n",
+            r_pf, (r_pf - 1.0)*100.0, r_dc, (r_dc - 1.0)*100.0, mhw["twin_cb8_resident"] - mhw["twin_fp16"],
+            mrmb["twin_cb8_resident"], mfl["twin_cb8_resident"], mrh["twin_cb8_resident"], mdms["twin_cb8_resident"];
     }
 }
 ' "$CSV_FILE"

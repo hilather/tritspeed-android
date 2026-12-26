@@ -394,6 +394,93 @@ pub fn expandRecordToPtq(
     return true;
 }
 
+fn expandPartRowsToPtq(
+    two: bool,
+    bitcos: bool,
+    src_part: []const u8,
+    cb0_f16: *const [gears.SCALE_CB_ENTRIES]u16,
+    cb1_f16: *const [gears.SCALE_CB_ENTRIES]u16,
+    rows: usize,
+    cols: usize,
+    r0: usize,
+    r1: usize,
+    dst_part: []u8,
+) bool {
+    const nb = cols / 128;
+    const row_b: usize = nb * (if (two) @as(usize, 56) else 28);
+    const d_slice = dst_part[r0 * row_b ..][0 .. (r1 - r0) * row_b];
+    if (bitcos) {
+        if (two) return false;
+        return gears.expandBitcos1Cb8RowsToPtq1(src_part, cb0_f16, rows, cols, r0, r1, d_slice);
+    } else if (two) {
+        gears.expandPtq2Cb8RowsToPtq2(src_part, cb0_f16, cb1_f16, rows, cols, r0, r1, d_slice);
+        return true;
+    } else {
+        gears.expandPtq1Cb8RowsToPtq1(src_part, cb0_f16, rows, cols, r0, r1, d_slice);
+        return true;
+    }
+}
+
+/// Expand chunk `ci` of `nc` (`nc` in `{1, 2, 4}`, `ci < nc`) of an unpadded resident CB8 (or BITCOS+CB8)
+/// expert record into its disjoint byte slice of an FP16 `ptq1_0`/`ptq2_0` (+ sidecar) GPU slot `dst`.
+/// Safe for concurrent lock-free execution across worker threads for distinct `ci` values.
+pub fn expandRecordChunkToPtq(
+    d_model: u32,
+    d_ff: u32,
+    two: bool,
+    bitcos: bool,
+    gu_bytes: usize,
+    dn_bytes: usize,
+    sc_off: usize,
+    sc_bytes: usize,
+    src_rec: []const u8,
+    cb0_f16: *const [gears.SCALE_CB_ENTRIES]u16,
+    cb1_f16: *const [gears.SCALE_CB_ENTRIES]u16,
+    ci: usize,
+    nc: usize,
+    dst: []u8,
+) bool {
+    if (ci >= nc or (nc != 1 and nc != 2 and nc != 4)) return false;
+    const gu_rows: usize = 2 * @as(usize, d_ff);
+    const dn_rows: usize = @as(usize, d_model);
+    const exp_gu = expandedPtqPartBytes(two, gu_rows, @as(usize, d_model));
+    const exp_dn = expandedPtqPartBytes(two, dn_rows, @as(usize, d_ff));
+    const need_src = gu_bytes + dn_bytes + sc_bytes;
+    if (src_rec.len < need_src or dst.len < exp_gu + exp_dn + sc_bytes) return false;
+    if (sc_bytes > 0 and (sc_off + sc_bytes > src_rec.len)) return false;
+
+    const src_gu = src_rec[0..gu_bytes];
+    const src_dn = src_rec[gu_bytes..][0..dn_bytes];
+
+    if (nc == 1) {
+        if (!expandPartRowsToPtq(two, bitcos, src_gu, cb0_f16, cb1_f16, gu_rows, @as(usize, d_model), 0, gu_rows, dst[0..exp_gu])) return false;
+        if (!expandPartRowsToPtq(two, bitcos, src_dn, cb0_f16, cb1_f16, dn_rows, @as(usize, d_ff), 0, dn_rows, dst[exp_gu..][0..exp_dn])) return false;
+        if (sc_bytes > 0) @memcpy(dst[exp_gu + exp_dn ..][0..sc_bytes], src_rec[sc_off..][0..sc_bytes]);
+        return true;
+    }
+    if (nc == 2) {
+        if (ci == 0) {
+            return expandPartRowsToPtq(two, bitcos, src_gu, cb0_f16, cb1_f16, gu_rows, @as(usize, d_model), 0, gu_rows, dst[0..exp_gu]);
+        }
+        if (!expandPartRowsToPtq(two, bitcos, src_dn, cb0_f16, cb1_f16, dn_rows, @as(usize, d_ff), 0, dn_rows, dst[exp_gu..][0..exp_dn])) return false;
+        if (sc_bytes > 0) @memcpy(dst[exp_gu + exp_dn ..][0..sc_bytes], src_rec[sc_off..][0..sc_bytes]);
+        return true;
+    }
+    // nc == 4: 2-way row split on gate_up (ci=0,1) + 2-way row split on down (ci=2,3) + sidecar copy on ci=3.
+    const gu_mid = gu_rows / 2;
+    const dn_mid = dn_rows / 2;
+    return switch (ci) {
+        0 => expandPartRowsToPtq(two, bitcos, src_gu, cb0_f16, cb1_f16, gu_rows, @as(usize, d_model), 0, gu_mid, dst[0..exp_gu]),
+        1 => expandPartRowsToPtq(two, bitcos, src_gu, cb0_f16, cb1_f16, gu_rows, @as(usize, d_model), gu_mid, gu_rows, dst[0..exp_gu]),
+        2 => expandPartRowsToPtq(two, bitcos, src_dn, cb0_f16, cb1_f16, dn_rows, @as(usize, d_ff), 0, dn_mid, dst[exp_gu..][0..exp_dn]),
+        else => blk: {
+            if (!expandPartRowsToPtq(two, bitcos, src_dn, cb0_f16, cb1_f16, dn_rows, @as(usize, d_ff), dn_mid, dn_rows, dst[exp_gu..][0..exp_dn])) break :blk false;
+            if (sc_bytes > 0) @memcpy(dst[exp_gu + exp_dn ..][0..sc_bytes], src_rec[sc_off..][0..sc_bytes]);
+            break :blk true;
+        },
+    };
+}
+
 /// Validate one expert's raw record bytes (including full BITCOS / BITCOS+CB8 matrix integrity when applicable).
 /// Safe to call in ReleaseFast builds before `decodeRecord` / `decodeRecordWithCb`.
 pub fn validateRecord(h: *const Header, e: Entry, rec: []const u8) bool {
@@ -764,6 +851,101 @@ test "scale_cb8 flag, header checks, and bit-exact record round-trip" {
     defer a.free(rec2_exp);
     try std.testing.expect(expandRecordToPtq(h.d_model, h.d_ff, ent2_cb, rec2_cb, &cb0_u16, &cb1_u16, rec2_exp));
     try std.testing.expectEqualSlices(u8, rec2_ref, rec2_exp);
+
+    // Verify 4-chunk parallel row-range resident decode matches full FP16 expand 0-bit byte-for-byte
+    // for ptq1_cb8 + sidecar, ptq2_cb8, and bitcos1_cb8 + sidecar!
+    const rec1_chunk4 = try a.alloc(u8, rec_exp.len);
+    defer a.free(rec1_chunk4);
+    @memset(rec1_chunk4, 0xA5);
+    for (0..4) |ci| {
+        try std.testing.expect(expandRecordChunkToPtq(
+            h.d_model,
+            h.d_ff,
+            false,
+            false,
+            ent_cb_sc.gate_up_bytes,
+            ent_cb_sc.down_bytes,
+            ent_cb_sc.sidecar_off,
+            ent_cb_sc.sidecar_bytes,
+            rec_cb_sc,
+            &cb0_u16,
+            &cb1_u16,
+            ci,
+            4,
+            rec1_chunk4,
+        ));
+    }
+    try std.testing.expectEqualSlices(u8, rec_exp, rec1_chunk4);
+
+    const rec2_chunk4 = try a.alloc(u8, rec2_exp.len);
+    defer a.free(rec2_chunk4);
+    @memset(rec2_chunk4, 0x5A);
+    for (0..4) |ci| {
+        try std.testing.expect(expandRecordChunkToPtq(
+            h.d_model,
+            h.d_ff,
+            true,
+            false,
+            ent2_cb.gate_up_bytes,
+            ent2_cb.down_bytes,
+            0,
+            0,
+            rec2_cb,
+            &cb0_u16,
+            &cb1_u16,
+            ci,
+            4,
+            rec2_chunk4,
+        ));
+    }
+    try std.testing.expectEqualSlices(u8, rec2_exp, rec2_chunk4);
+
+    // Also check bitcos1_cb8 + sidecar 4-chunk parallel decode == full expandRecordToPtq (0-bit identical!)
+    const gu_bc_cb = try gears.encodeBitcos1Cb8FromPtq1(a, gu_ptq1, gu_idx, 2 * h.d_ff, h.d_model);
+    defer a.free(gu_bc_cb);
+    const dn_bc_cb = try gears.encodeBitcos1Cb8FromPtq1(a, dn_ptq1, dn_idx, h.d_model, h.d_ff);
+    defer a.free(dn_bc_cb);
+    const rec_bc_sc = try a.alloc(u8, gu_bc_cb.len + dn_bc_cb.len + sc_len);
+    defer a.free(rec_bc_sc);
+    @memcpy(rec_bc_sc[0..gu_bc_cb.len], gu_bc_cb);
+    @memcpy(rec_bc_sc[gu_bc_cb.len..][0..dn_bc_cb.len], dn_bc_cb);
+    @memcpy(rec_bc_sc[gu_bc_cb.len + dn_bc_cb.len ..], sc_pat);
+    const ent_bc_sc: Entry = .{
+        .off = 8192,
+        .gate_up_bytes = @intCast(gu_bc_cb.len),
+        .down_bytes = @intCast(dn_bc_cb.len),
+        .gate_up_gear = .bitcos1_cb8,
+        .down_gear = .bitcos1_cb8,
+        .gu_rank = 64,
+        .dn_rank = 16,
+        .sidecar_off = @intCast(gu_bc_cb.len + dn_bc_cb.len),
+        .sidecar_bytes = @intCast(sc_len),
+    };
+    const rec_bc_full = try a.alloc(u8, rec_exp.len);
+    defer a.free(rec_bc_full);
+    const rec_bc_chunk4 = try a.alloc(u8, rec_exp.len);
+    defer a.free(rec_bc_chunk4);
+    @memset(rec_bc_chunk4, 0xCC);
+    try std.testing.expect(expandRecordToPtq(h.d_model, h.d_ff, ent_bc_sc, rec_bc_sc, &cb0_u16, &cb1_u16, rec_bc_full));
+    for (0..4) |ci| {
+        try std.testing.expect(expandRecordChunkToPtq(
+            h.d_model,
+            h.d_ff,
+            false,
+            true,
+            ent_bc_sc.gate_up_bytes,
+            ent_bc_sc.down_bytes,
+            ent_bc_sc.sidecar_off,
+            ent_bc_sc.sidecar_bytes,
+            rec_bc_sc,
+            &cb0_u16,
+            &cb1_u16,
+            ci,
+            4,
+            rec_bc_chunk4,
+        ));
+    }
+    try std.testing.expectEqualSlices(u8, rec_bc_full, rec_bc_chunk4);
 }
 
 test "bitcos flag, variable-length bounds, and bit-exact record round-trip vs ptq1_0" {

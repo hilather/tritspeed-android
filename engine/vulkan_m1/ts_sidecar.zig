@@ -488,6 +488,30 @@ test "cross-language sidecar pack file matches Python reference" {
             defer a.free(exp_rec);
             try std.testing.expect(ts_pack.expandRecordToPtq(h.d_model, h.d_ff, e, rec, cb0_f16, cb1_f16, exp_rec));
 
+            // Also verify 4-chunk row-range resident decode matches full FP16 expand 0-bit byte-for-byte!
+            const res_rec = try a.alloc(u8, exp_rec.len);
+            defer a.free(res_rec);
+            @memset(res_rec, 0xEE);
+            for (0..4) |ci| {
+                try std.testing.expect(ts_pack.expandRecordChunkToPtq(
+                    h.d_model,
+                    h.d_ff,
+                    two,
+                    e.gate_up_gear.isVariableLength(),
+                    e.gate_up_bytes,
+                    e.down_bytes,
+                    e.sidecar_off,
+                    e.sidecar_bytes,
+                    rec,
+                    cb0_f16,
+                    cb1_f16,
+                    ci,
+                    4,
+                    res_rec,
+                ));
+            }
+            try std.testing.expectEqualSlices(u8, exp_rec, res_rec);
+
             // 0-bit float decode equality against decodeRecordWithCb
             const exp_ent: ts_pack.Entry = .{
                 .off = 0,

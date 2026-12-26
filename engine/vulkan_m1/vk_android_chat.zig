@@ -142,6 +142,8 @@ fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
         .lora_bf16 = getenvSlice("TF_VK_LORA_BF16"),
         .ts_scale_cb8 = getenvSlice("TF_VK_TS_SCALE_CB8"),
         .ts_scale_cb8_expand = getenvSlice("TF_VK_TS_SCALE_CB8_EXPAND"),
+        .ts_scale_cb8_resident = getenvSlice("TF_VK_TS_SCALE_CB8_RESIDENT"),
+        .ts_cb8_gpu_mb = getenvSlice("TF_VK_TS_CB8_GPU_MB"),
     });
 }
 var live_stats: perf.LiveStats = .{};
@@ -1184,4 +1186,5 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
     eng.printCacheAuditSummary();
+    eng.printCb8ResidentSummary();
 }

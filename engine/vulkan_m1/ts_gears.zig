@@ -588,6 +588,69 @@ const base3_lut4: [81]u8 = blk: {
     break :blk lut;
 };
 
+/// Expand rows `[r0..r1)` of a `rows x cols` `ptq1_cb8` matrix directly into plain `ptq1_0` rows
+/// (`(r1 - r0) * (cols/128) * 28` bytes), using 128-bit/64-bit SIMD vector copies (ARM64 NEON on aarch64)
+/// and 4-block unrolling to read 4 scale indices (1 u32) and 4 tails (1 u64) per iteration.
+/// Byte-for-byte identical to a `ptq1_0` reference pack holding the codebook-rounded scales.
+pub fn expandPtq1Cb8RowsToPtq1(
+    src: []const u8,
+    cb0_f16: *const [SCALE_CB_ENTRIES]u16,
+    rows: usize,
+    cols: usize,
+    r0: usize,
+    r1: usize,
+    dst_rows: []u8,
+) void {
+    std.debug.assert(rows > 0 and cols > 0 and cols % 256 == 0);
+    std.debug.assert(r0 <= r1 and r1 <= rows);
+    const n_rows = r1 - r0;
+    if (n_rows == 0) return;
+    const nb = cols / 128;
+    const src_row_b = ptq1Cb8RowWords(cols) * 4;
+    const dst_row_b = nb * 28;
+    std.debug.assert(src.len >= rows * src_row_b and dst_rows.len >= n_rows * dst_row_b);
+    const body_b = nb * 24;
+    const sc_off = body_b + nb * 2;
+    const V16 = @Vector(16, u8);
+    const V8 = @Vector(8, u8);
+
+    for (r0..r1) |r| {
+        const srow = src[r * src_row_b ..][0..src_row_b];
+        const drow = dst_rows[(r - r0) * dst_row_b ..][0..dst_row_b];
+        const tails = srow[body_b..][0 .. nb * 2];
+        const sc_idxs = srow[sc_off..][0..nb];
+
+        var b: usize = 0;
+        while (b + 4 <= nb) : (b += 4) {
+            const sc4 = std.mem.readInt(u32, srow[sc_off + b ..][0..4], .little);
+            const t4 = std.mem.readInt(u64, tails[b * 2 ..][0..8], .little);
+            inline for (0..4) |k| {
+                const sb = srow[(b + k) * 24 ..][0..24];
+                const db = drow[(b + k) * 28 ..][0..28];
+                const v16: V16 = sb[0..16].*;
+                const v8: V8 = sb[16..24].*;
+                db[0..16].* = @as([16]u8, v16);
+                db[16..24].* = @as([8]u8, v8);
+                const tail_u16: u16 = @truncate(t4 >> (k * 16));
+                const sc_i: u8 = @truncate(sc4 >> (k * 8));
+                const packed_ts: u32 = @as(u32, tail_u16) | (@as(u32, cb0_f16[sc_i]) << 16);
+                std.mem.writeInt(u32, db[24..28], packed_ts, .little);
+            }
+        }
+        while (b < nb) : (b += 1) {
+            const sb = srow[b * 24 ..][0..24];
+            const db = drow[b * 28 ..][0..28];
+            const v16: V16 = sb[0..16].*;
+            const v8: V8 = sb[16..24].*;
+            db[0..16].* = @as([16]u8, v16);
+            db[16..24].* = @as([8]u8, v8);
+            const tail_u16 = std.mem.readInt(u16, tails[b * 2 ..][0..2], .little);
+            const packed_ts: u32 = @as(u32, tail_u16) | (@as(u32, cb0_f16[sc_idxs[b]]) << 16);
+            std.mem.writeInt(u32, db[24..28], packed_ts, .little);
+        }
+    }
+}
+
 /// Expand a `rows x cols` `ptq1_cb8` matrix directly into a plain `ptq1_0` matrix (`rows * (cols/128) * 28` bytes),
 /// replacing 8-bit codebook indices with their raw FP16 scales from `cb0_f16`. Byte-for-byte identical to a
 /// `ptq1_0` reference pack holding the codebook-rounded scales.
@@ -598,24 +661,89 @@ pub fn expandPtq1Cb8MatrixToPtq1(
     cols: usize,
     dst: []u8,
 ) void {
+    expandPtq1Cb8RowsToPtq1(src, cb0_f16, rows, cols, 0, rows, dst);
+}
+
+/// Expand rows `[r0..r1)` of a `rows x cols` `ptq2_cb8` matrix directly into plain `ptq2_0` rows
+/// (`(r1 - r0) * (cols/128) * 56` bytes), interleaving plane 0 (`cb0_f16`) and plane 1 (`cb1_f16`)
+/// using 128-bit/64-bit SIMD copies (NEON on aarch64) and 4-block unrolling.
+pub fn expandPtq2Cb8RowsToPtq2(
+    src: []const u8,
+    cb0_f16: *const [SCALE_CB_ENTRIES]u16,
+    cb1_f16: *const [SCALE_CB_ENTRIES]u16,
+    rows: usize,
+    cols: usize,
+    r0: usize,
+    r1: usize,
+    dst_rows: []u8,
+) void {
     std.debug.assert(rows > 0 and cols > 0 and cols % 256 == 0);
+    std.debug.assert(r0 <= r1 and r1 <= rows);
+    const n_rows = r1 - r0;
+    if (n_rows == 0) return;
     const nb = cols / 128;
-    const src_row_b = ptq1Cb8RowWords(cols) * 4;
-    const dst_row_b = nb * 28;
-    std.debug.assert(src.len >= rows * src_row_b and dst.len >= rows * dst_row_b);
+    const plane_b = ptq1Cb8RowWords(cols) * 4;
+    const src_row_b = plane_b * 2;
+    const dst_row_b = nb * 56;
+    std.debug.assert(src.len >= rows * src_row_b and dst_rows.len >= n_rows * dst_row_b);
     const body_b = nb * 24;
     const sc_off = body_b + nb * 2;
-    for (0..rows) |r| {
-        const srow = src[r * src_row_b ..][0..src_row_b];
-        const drow = dst[r * dst_row_b ..][0..dst_row_b];
-        const tails = srow[body_b..][0 .. nb * 2];
-        const sc_idxs = srow[sc_off..][0..nb];
-        for (0..nb) |b| {
-            const out_blk = drow[b * 28 ..][0..28];
-            @memcpy(out_blk[0..24], srow[b * 24 ..][0..24]);
-            out_blk[24] = tails[b * 2];
-            out_blk[25] = tails[b * 2 + 1];
-            std.mem.writeInt(u16, out_blk[26..28], cb0_f16[sc_idxs[b]], .little);
+    const V16 = @Vector(16, u8);
+    const V8 = @Vector(8, u8);
+
+    for (r0..r1) |r| {
+        const s0 = src[r * src_row_b ..][0..plane_b];
+        const s1 = src[r * src_row_b + plane_b ..][0..plane_b];
+        const drow = dst_rows[(r - r0) * dst_row_b ..][0..dst_row_b];
+        const tail0 = s0[body_b..][0 .. nb * 2];
+        const idx0_row = s0[sc_off..][0..nb];
+        const tail1 = s1[body_b..][0 .. nb * 2];
+        const idx1_row = s1[sc_off..][0..nb];
+
+        var b: usize = 0;
+        while (b + 4 <= nb) : (b += 4) {
+            const sc4_0 = std.mem.readInt(u32, s0[sc_off + b ..][0..4], .little);
+            const t4_0 = std.mem.readInt(u64, tail0[b * 2 ..][0..8], .little);
+            const sc4_1 = std.mem.readInt(u32, s1[sc_off + b ..][0..4], .little);
+            const t4_1 = std.mem.readInt(u64, tail1[b * 2 ..][0..8], .little);
+            inline for (0..4) |k| {
+                const db = drow[(b + k) * 56 ..][0..56];
+                const sb0 = s0[(b + k) * 24 ..][0..24];
+                const v0_16: V16 = sb0[0..16].*;
+                const v0_8: V8 = sb0[16..24].*;
+                db[0..16].* = @as([16]u8, v0_16);
+                db[16..24].* = @as([8]u8, v0_8);
+                const tu0: u16 = @truncate(t4_0 >> (k * 16));
+                const si0: u8 = @truncate(sc4_0 >> (k * 8));
+                std.mem.writeInt(u32, db[24..28], @as(u32, tu0) | (@as(u32, cb0_f16[si0]) << 16), .little);
+
+                const sb1 = s1[(b + k) * 24 ..][0..24];
+                const v1_16: V16 = sb1[0..16].*;
+                const v1_8: V8 = sb1[16..24].*;
+                db[28..44].* = @as([16]u8, v1_16);
+                db[44..52].* = @as([8]u8, v1_8);
+                const tu1: u16 = @truncate(t4_1 >> (k * 16));
+                const si1: u8 = @truncate(sc4_1 >> (k * 8));
+                std.mem.writeInt(u32, db[52..56], @as(u32, tu1) | (@as(u32, cb1_f16[si1]) << 16), .little);
+            }
+        }
+        while (b < nb) : (b += 1) {
+            const db = drow[b * 56 ..][0..56];
+            const sb0 = s0[b * 24 ..][0..24];
+            const v0_16: V16 = sb0[0..16].*;
+            const v0_8: V8 = sb0[16..24].*;
+            db[0..16].* = @as([16]u8, v0_16);
+            db[16..24].* = @as([8]u8, v0_8);
+            const tu0 = std.mem.readInt(u16, tail0[b * 2 ..][0..2], .little);
+            std.mem.writeInt(u32, db[24..28], @as(u32, tu0) | (@as(u32, cb0_f16[idx0_row[b]]) << 16), .little);
+
+            const sb1 = s1[b * 24 ..][0..24];
+            const v1_16: V16 = sb1[0..16].*;
+            const v1_8: V8 = sb1[16..24].*;
+            db[28..44].* = @as([16]u8, v1_16);
+            db[44..52].* = @as([8]u8, v1_8);
+            const tu1 = std.mem.readInt(u16, tail1[b * 2 ..][0..2], .little);
+            std.mem.writeInt(u32, db[52..56], @as(u32, tu1) | (@as(u32, cb1_f16[idx1_row[b]]) << 16), .little);
         }
     }
 }
@@ -631,34 +759,115 @@ pub fn expandPtq2Cb8MatrixToPtq2(
     cols: usize,
     dst: []u8,
 ) void {
-    std.debug.assert(rows > 0 and cols > 0 and cols % 256 == 0);
+    expandPtq2Cb8RowsToPtq2(src, cb0_f16, cb1_f16, rows, cols, 0, rows, dst);
+}
+
+/// Expand rows `[r0..r1)` of a `rows x cols` `bitcos1_cb8` variable-length matrix directly into plain
+/// `ptq1_0` rows (`(r1 - r0) * (cols/128) * 28` bytes), using per-row `row_sign_bit[r]` offsets for
+/// lock-free parallel row-range decoding across worker threads, sparse `@ctz` bit-iteration, and SIMD
+/// (NEON `@Vector(16, u8)` / `@Vector(8, u8)`) base-3 index packing. Returns false on corrupt headers/bounds.
+pub fn expandBitcos1Cb8RowsToPtq1(
+    src: []const u8,
+    cb0_f16: *const [SCALE_CB_ENTRIES]u16,
+    rows: usize,
+    cols: usize,
+    r0: usize,
+    r1: usize,
+    dst_rows: []u8,
+) bool {
+    if (rows == 0 or cols == 0 or cols % 128 != 0) return false;
+    if (r0 > r1 or r1 > rows) return false;
+    if (src.len % 4 != 0) return false;
+    const min_b = minBitcosCb8Bytes(rows, cols) orelse return false;
+    const max_b = maxBitcosCb8Bytes(rows, cols) orelse return false;
+    if (src.len < min_b or src.len > max_b) return false;
+    const total_words = src.len / 4;
+    if (readU32Le(src, 0) != total_words) return false;
+
+    const n_rows = r1 - r0;
     const nb = cols / 128;
-    const plane_b = ptq1Cb8RowWords(cols) * 4;
-    const src_row_b = plane_b * 2;
-    const dst_row_b = nb * 56;
-    std.debug.assert(src.len >= rows * src_row_b and dst.len >= rows * dst_row_b);
-    const body_b = nb * 24;
-    const sc_off = body_b + nb * 2;
-    for (0..rows) |r| {
-        const s0 = src[r * src_row_b ..][0..plane_b];
-        const s1 = src[r * src_row_b + plane_b ..][0..plane_b];
-        const drow = dst[r * dst_row_b ..][0..dst_row_b];
-        const tail0 = s0[body_b..][0 .. nb * 2];
-        const idx0_row = s0[sc_off..][0..nb];
-        const tail1 = s1[body_b..][0 .. nb * 2];
-        const idx1_row = s1[sc_off..][0..nb];
-        for (0..nb) |b| {
-            const out_blk = drow[b * 56 ..][0..56];
-            @memcpy(out_blk[0..24], s0[b * 24 ..][0..24]);
-            out_blk[24] = tail0[b * 2];
-            out_blk[25] = tail0[b * 2 + 1];
-            std.mem.writeInt(u16, out_blk[26..28], cb0_f16[idx0_row[b]], .little);
-            @memcpy(out_blk[28..52], s1[b * 24 ..][0..24]);
-            out_blk[52] = tail1[b * 2];
-            out_blk[53] = tail1[b * 2 + 1];
-            std.mem.writeInt(u16, out_blk[54..56], cb1_f16[idx1_row[b]], .little);
+    const dst_need = n_rows * nb * 28;
+    if (dst_rows.len < dst_need) return false;
+    if (n_rows == 0) return true;
+
+    const nz_base: usize = 1 + rows;
+    const sc_base: usize = nz_base + rows * nb * 4;
+    const sign_base: usize = sc_base + (rows * nb + 3) / 4;
+    const sign_words = total_words - sign_base;
+    if (sign_words < 2) return false;
+    const max_sign_bits: usize = (sign_words - 1) * 32;
+
+    const V16 = @Vector(16, u8);
+    const V8 = @Vector(8, u8);
+    const v16_81: V16 = @splat(81);
+    const v16_27: V16 = @splat(27);
+    const v16_9: V16 = @splat(9);
+    const v16_3: V16 = @splat(3);
+    const v8_81: V8 = @splat(81);
+    const v8_27: V8 = @splat(27);
+    const v8_9: V8 = @splat(9);
+    const v8_3: V8 = @splat(3);
+
+    var digits: [128]u8 = undefined;
+    for (r0..r1) |r| {
+        var sbit: usize = readU32Le(src, 1 + r);
+        if (sbit > max_sign_bits) return false;
+        var cur_w_idx: usize = sbit >> 5;
+        var cur_sw: u32 = readU32Le(src, sign_base + cur_w_idx);
+        const nz_row = nz_base + r * nb * 4;
+        const drow = dst_rows[(r - r0) * nb * 28 ..][0 .. nb * 28];
+        for (0..nb) |blk| {
+            const sc_idx = r * nb + blk;
+            const sc_w = readU32Le(src, sc_base + (sc_idx >> 2));
+            const cb_idx: u8 = @truncate(sc_w >> @intCast((sc_idx & 3) * 8));
+            const sc_u16: u16 = cb0_f16[cb_idx];
+
+            @memset(&digits, 1);
+            for (0..4) |wi| {
+                const nz = readU32Le(src, nz_row + blk * 4 + wi);
+                if (nz == 0) continue;
+                const pop: usize = @popCount(nz);
+                if (sbit + pop > max_sign_bits) return false;
+                var m_nz = nz;
+                while (m_nz != 0) {
+                    const bi: usize = @ctz(m_nz);
+                    m_nz &= m_nz - 1;
+                    const w_idx = sbit >> 5;
+                    if (w_idx != cur_w_idx) {
+                        cur_w_idx = w_idx;
+                        cur_sw = readU32Le(src, sign_base + cur_w_idx);
+                    }
+                    const sb: u8 = @truncate((cur_sw >> @intCast(sbit & 31)) & 1);
+                    digits[wi * 32 + bi] = sb << 1; // 0 => -1, 2 => +1
+                    sbit += 1;
+                }
+            }
+
+            const out_blk = drow[blk * 28 ..][0..28];
+            const d0_16: V16 = digits[0..16].*;
+            const d1_16: V16 = digits[16..32].*;
+            const d2_16: V16 = digits[32..48].*;
+            const d3_16: V16 = digits[48..64].*;
+            const d4_16: V16 = digits[64..80].*;
+            const ix16: [16]u8 = @as([16]u8, d0_16 * v16_81 + d1_16 * v16_27 + d2_16 * v16_9 + d3_16 * v16_3 + d4_16);
+            inline for (0..16) |m| out_blk[m] = base3_lut5[ix16[m]];
+
+            const d0_8: V8 = digits[80..88].*;
+            const d1_8: V8 = digits[88..96].*;
+            const d2_8: V8 = digits[96..104].*;
+            const d3_8: V8 = digits[104..112].*;
+            const d4_8: V8 = digits[112..120].*;
+            const ix8: [8]u8 = @as([8]u8, d0_8 * v8_81 + d1_8 * v8_27 + d2_8 * v8_9 + d3_8 * v8_3 + d4_8);
+            inline for (0..8) |m| out_blk[16 + m] = base3_lut5[ix8[m]];
+
+            inline for (0..2) |m| {
+                const ix = @as(usize, digits[120 + m]) * 27 + @as(usize, digits[122 + m]) * 9 + @as(usize, digits[124 + m]) * 3 + digits[126 + m];
+                out_blk[24 + m] = base3_lut4[ix];
+            }
+            std.mem.writeInt(u16, out_blk[26..28], sc_u16, .little);
         }
     }
+    return true;
 }
 
 /// Expand a `rows x cols` `bitcos1_cb8` variable-length matrix directly into a plain `ptq1_0` matrix
@@ -671,74 +880,7 @@ pub fn expandBitcos1Cb8MatrixToPtq1(
     cols: usize,
     dst: []u8,
 ) bool {
-    if (rows == 0 or cols == 0 or cols % 128 != 0) return false;
-    if (src.len % 4 != 0) return false;
-    const min_b = minBitcosCb8Bytes(rows, cols) orelse return false;
-    const max_b = maxBitcosCb8Bytes(rows, cols) orelse return false;
-    if (src.len < min_b or src.len > max_b) return false;
-    const total_words = src.len / 4;
-    if (readU32Le(src, 0) != total_words) return false;
-
-    const nb = cols / 128;
-    const dst_need = rows * nb * 28;
-    if (dst.len < dst_need) return false;
-
-    const nz_base: usize = 1 + rows;
-    const sc_base: usize = nz_base + rows * nb * 4;
-    const sign_base: usize = sc_base + (rows * nb + 3) / 4;
-    const sign_words = total_words - sign_base;
-    if (sign_words < 2) return false;
-    const max_sign_bits: usize = (sign_words - 1) * 32;
-
-    var digits: [128]u8 = undefined;
-    for (0..rows) |r| {
-        var sbit: usize = readU32Le(src, 1 + r);
-        if (sbit > max_sign_bits) return false;
-        const nz_row = nz_base + r * nb * 4;
-        const drow = dst[r * nb * 28 ..][0 .. nb * 28];
-        for (0..nb) |blk| {
-            const sc_idx = r * nb + blk;
-            const sc_w = readU32Le(src, sc_base + (sc_idx >> 2));
-            const cb_idx: u8 = @truncate(sc_w >> @intCast((sc_idx & 3) * 8));
-            const sc_u16: u16 = cb0_f16[cb_idx];
-
-            for (0..4) |wi| {
-                const nz = readU32Le(src, nz_row + blk * 4 + wi);
-                const pop: usize = @popCount(nz);
-                if (sbit + pop > max_sign_bits) return false;
-                if (nz == 0) {
-                    @memset(digits[wi * 32 ..][0..32], 1);
-                } else {
-                    for (0..32) |bi| {
-                        if (((nz >> @intCast(bi)) & 1) == 0) {
-                            digits[wi * 32 + bi] = 1;
-                        } else {
-                            const sw = readU32Le(src, sign_base + (sbit >> 5));
-                            const sb: u8 = @truncate((sw >> @intCast(sbit & 31)) & 1);
-                            digits[wi * 32 + bi] = sb << 1; // 0 => -1, 2 => +1
-                            sbit += 1;
-                        }
-                    }
-                }
-            }
-
-            const out_blk = drow[blk * 28 ..][0..28];
-            for (0..16) |m| {
-                const ix = @as(usize, digits[m]) * 81 + @as(usize, digits[16 + m]) * 27 + @as(usize, digits[32 + m]) * 9 + @as(usize, digits[48 + m]) * 3 + digits[64 + m];
-                out_blk[m] = base3_lut5[ix];
-            }
-            for (0..8) |m| {
-                const ix = @as(usize, digits[80 + m]) * 81 + @as(usize, digits[88 + m]) * 27 + @as(usize, digits[96 + m]) * 9 + @as(usize, digits[104 + m]) * 3 + digits[112 + m];
-                out_blk[16 + m] = base3_lut5[ix];
-            }
-            for (0..2) |m| {
-                const ix = @as(usize, digits[120 + m]) * 27 + @as(usize, digits[122 + m]) * 9 + @as(usize, digits[124 + m]) * 3 + digits[126 + m];
-                out_blk[24 + m] = base3_lut4[ix];
-            }
-            std.mem.writeInt(u16, out_blk[26..28], sc_u16, .little);
-        }
-    }
-    return true;
+    return expandBitcos1Cb8RowsToPtq1(src, cb0_f16, rows, cols, 0, rows, dst);
 }
 
 /// Decode one plane of a `ptq1_cb8` / `ptq2_cb8` row (`ptq1Cb8RowWords(out.len) * 4` bytes) with codebook `cb`.
@@ -1208,6 +1350,27 @@ test "cb8 gears (ptq1_cb8, ptq2_cb8, bitcos1_cb8) are bit-exact against fp16 ref
         defer a.free(bad_bc);
         writeU32Le(bad_bc, 0, readU32Le(bad_bc, 0) + 1);
         try std.testing.expect(!expandBitcos1Cb8MatrixToPtq1(bad_bc, &cb0_u16, rows, cols, exp_bc_ptq1));
+
+        // Row-range parallel split parity: arbitrary row splits (2-way, 4-way, uneven 1+2+3+3) must produce
+        // 0-bit byte-for-byte identical output to full-matrix FP16 expand for ptq1_cb8, ptq2_cb8, and bitcos1_cb8!
+        const split_exp_p1 = try a.alloc(u8, rows * nb * 28);
+        defer a.free(split_exp_p1);
+        const split_exp_p2 = try a.alloc(u8, rows * nb * 56);
+        defer a.free(split_exp_p2);
+        const split_exp_bc = try a.alloc(u8, rows * nb * 28);
+        defer a.free(split_exp_bc);
+        const ranges = [_][2]usize{ .{ 0, 1 }, .{ 1, 3 }, .{ 3, 6 }, .{ 6, rows } };
+        for (ranges) |rg| {
+            const r_start = rg[0];
+            const r_end = rg[1];
+            const n_r = r_end - r_start;
+            expandPtq1Cb8RowsToPtq1(p1_cb8, &cb0_u16, rows, cols, r_start, r_end, split_exp_p1[r_start * nb * 28 ..][0 .. n_r * nb * 28]);
+            expandPtq2Cb8RowsToPtq2(p2_cb8, &cb0_u16, &cb1_u16, rows, cols, r_start, r_end, split_exp_p2[r_start * nb * 56 ..][0 .. n_r * nb * 56]);
+            try std.testing.expect(expandBitcos1Cb8RowsToPtq1(bc_cb8, &cb0_u16, rows, cols, r_start, r_end, split_exp_bc[r_start * nb * 28 ..][0 .. n_r * nb * 28]));
+        }
+        try std.testing.expectEqualSlices(u8, exp_ptq1, split_exp_p1);
+        try std.testing.expectEqualSlices(u8, exp_ptq2, split_exp_p2);
+        try std.testing.expectEqualSlices(u8, exp_bc_ptq1, split_exp_bc);
     }
 
     // Verify decodeScaleCbF16Raw rejects NaN/Inf and preserves raw u16 bits for finite values.

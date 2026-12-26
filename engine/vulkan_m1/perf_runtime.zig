@@ -1053,6 +1053,8 @@ pub const LoadSigInput = struct {
     lora_bf16: ?[]const u8 = null,
     ts_scale_cb8: ?[]const u8 = null,
     ts_scale_cb8_expand: ?[]const u8 = null,
+    ts_scale_cb8_resident: ?[]const u8 = null,
+    ts_cb8_gpu_mb: ?[]const u8 = null,
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -1121,6 +1123,13 @@ pub fn computeLoadSig(in: LoadSigInput) u64 {
     }
     if (truthyEnv(in.ts_scale_cb8_expand)) {
         h.update(&[_]u8{ 0xfc, 1 });
+    }
+    if (truthyEnv(in.ts_scale_cb8_resident)) {
+        h.update(&[_]u8{ 0xfb, 1 });
+        if (nonEmpty(in.ts_cb8_gpu_mb)) |gm| {
+            h.update(&[_]u8{0xfa});
+            h.update(gm);
+        }
     }
     return h.final();
 }
@@ -1191,12 +1200,127 @@ test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
     try std.testing.expectEqual(l_a, l_a0);
     try std.testing.expect(l_a != base and l_b != base and l_a != l_b and l_a1 != l_a);
 
-    // ts_scale_cb8 and ts_scale_cb8_expand normalize empty/"0" to unset and hash distinctly when enabled
-    try std.testing.expectEqual(base, computeLoadSig(.{ .ts_scale_cb8 = "", .ts_scale_cb8_expand = "0" }));
+    // ts_scale_cb8, ts_scale_cb8_expand, and ts_scale_cb8_resident normalize empty/"0" to unset and hash distinctly
+    try std.testing.expectEqual(base, computeLoadSig(.{ .ts_scale_cb8 = "", .ts_scale_cb8_expand = "0", .ts_scale_cb8_resident = "0", .ts_cb8_gpu_mb = "64" }));
     const cb8_on = computeLoadSig(.{ .ts_scale_cb8 = "1" });
     const cb8_exp = computeLoadSig(.{ .ts_scale_cb8 = "1", .ts_scale_cb8_expand = "1" });
     const cb8_exp_only = computeLoadSig(.{ .ts_scale_cb8_expand = "1" });
+    const cb8_res = computeLoadSig(.{ .ts_scale_cb8_resident = "1" });
+    const cb8_res_64 = computeLoadSig(.{ .ts_scale_cb8_resident = "1", .ts_cb8_gpu_mb = "64" });
     try std.testing.expect(cb8_on != base and cb8_exp != cb8_on and cb8_exp_only != base and cb8_exp != cb8_exp_only);
+    try std.testing.expect(cb8_res != base and cb8_res != cb8_on and cb8_res != cb8_exp and cb8_res_64 != cb8_res);
+}
+
+pub const Cb8ResidentPlan = struct {
+    /// True when every kept expert's unpadded compact CB8 record fits inside `budget_bytes` (zero Tier-2 evictions).
+    full_resident: bool,
+    /// Total unpadded arena bytes to allocate when `full_resident == true` (else fixed-slot evicting arena bytes).
+    arena_bytes: usize,
+    /// Number of Tier-2 slots (equals `n_kept` when `full_resident`, else fixed slots fitting in `budget_bytes`).
+    n_slots: u32,
+    /// Fixed slot stride when `full_resident == false` (0 when `full_resident == true`).
+    slot_stride: u32,
+    /// Per-key byte offset into the compact arena when `full_resident == true` (std.math.maxInt(u64) for absent).
+    /// Empty slice when `full_resident == false`.
+    key_off: []u64,
+
+    pub fn deinit(self: *Cb8ResidentPlan, a: std.mem.Allocator) void {
+        if (self.key_off.len > 0) a.free(self.key_off);
+    }
+};
+
+/// Plan the Tier-2 compact resident CB8 RAM store inside `budget_bytes`.
+/// When all kept experts' exact unpadded CB8 records (`rec_bytes_per_key[k]`, 0 for absent) fit in
+/// `budget_bytes`, packs them tightly with 64-byte cache-line alignment (eliminating 4 KiB O_DIRECT padding
+/// waste!) and zero Tier-2 eviction. Otherwise falls back to a fixed-stride evicting Tier-2 slab capped
+/// strictly to `budget_bytes`.
+pub fn planCb8ResidentArena(
+    a: std.mem.Allocator,
+    budget_bytes: usize,
+    rec_bytes_per_key: []const u32,
+) !Cb8ResidentPlan {
+    var total_packed: usize = 0;
+    var n_kept: u32 = 0;
+    var max_rec: u32 = 0;
+    for (rec_bytes_per_key) |sz| {
+        if (sz == 0) continue;
+        const aligned64: usize = (@as(usize, sz) + 63) & ~@as(usize, 63);
+        total_packed += aligned64;
+        n_kept += 1;
+        if (sz > max_rec) max_rec = sz;
+    }
+    if (n_kept == 0) {
+        return .{ .full_resident = true, .arena_bytes = 0, .n_slots = 0, .slot_stride = 0, .key_off = &.{} };
+    }
+    if (total_packed <= budget_bytes) {
+        const key_off = try a.alloc(u64, rec_bytes_per_key.len);
+        @memset(key_off, std.math.maxInt(u64));
+        var cur: u64 = 0;
+        for (rec_bytes_per_key, 0..) |sz, k| {
+            if (sz == 0) continue;
+            key_off[k] = cur;
+            cur += (@as(u64, sz) + 63) & ~@as(u64, 63);
+        }
+        return .{
+            .full_resident = true,
+            .arena_bytes = @intCast(cur),
+            .n_slots = n_kept,
+            .slot_stride = 0,
+            .key_off = key_off,
+        };
+    }
+    const stride: u32 = (max_rec + 63) & ~@as(u32, 63);
+    const fit_slots: u32 = if (stride > 0) @intCast(budget_bytes / stride) else 0;
+    const n_slots: u32 = @min(n_kept, fit_slots);
+    return .{
+        .full_resident = false,
+        .arena_bytes = @as(usize, n_slots) * @as(usize, stride),
+        .n_slots = n_slots,
+        .slot_stride = stride,
+        .key_off = &.{},
+    };
+}
+
+test "planCb8ResidentArena packs Sinkguard CB8 with ~198 MiB gross RAM saving vs FP16 and falls back cleanly on tight budgets" {
+    const a = std.testing.allocator;
+    const mb: usize = 1024 * 1024;
+    const n_keys: usize = 41 * 256;
+    const recs = try a.alloc(u32, n_keys);
+    defer a.free(recs);
+    @memset(recs, 0);
+    // Exact Sinkguard PTQ+CB8 unpadded record sizes:
+    // 6,870 1p+45k sidecar (708,800 B), 128 L40 1p bare (663,552 B), 53 2p sinks (1,327,104 B).
+    var idx: usize = 0;
+    for (0..6870) |_| {
+        recs[idx] = 708_800;
+        idx += 1;
+    }
+    for (0..128) |_| {
+        recs[idx] = 663_552;
+        idx += 1;
+    }
+    for (0..53) |_| {
+        recs[idx] = 1_327_104;
+        idx += 1;
+    }
+
+    // 5000 MiB total budget minus 48 MiB GPU FP16 window = 4952 MiB Tier-2 budget -> fits 100% resident!
+    var full = try planCb8ResidentArena(a, (5000 - 48) * mb, recs);
+    defer full.deinit(a);
+    try std.testing.expect(full.full_resident);
+    try std.testing.expectEqual(@as(u32, 7051), full.n_slots);
+    // Unpadded compact CB8 arena is ~4792 MiB vs FP16 4990 MiB -> >197 MiB gross saving (>149 MiB net after 48 MiB GPU window!)
+    const fp16_pool_bytes: usize = 6998 * 737_280 + 53 * 1_376_256;
+    try std.testing.expect(full.arena_bytes + 48 * mb < fp16_pool_bytes - 145 * mb);
+    try std.testing.expectEqual(@as(u64, 0), full.key_off[0]);
+    try std.testing.expectEqual(std.math.maxInt(u64), full.key_off[n_keys - 1]);
+
+    // Tight 8 GB phone budget (1280 - 48 = 1232 MiB) -> falls back cleanly to fixed-stride evicting Tier-2!
+    var tight = try planCb8ResidentArena(a, (1280 - 48) * mb, recs);
+    defer tight.deinit(a);
+    try std.testing.expect(!tight.full_resident);
+    try std.testing.expect(tight.arena_bytes <= (1280 - 48) * mb);
+    try std.testing.expect(tight.n_slots > 0 and tight.n_slots < 7051);
 }
 
 test "resolveTopK normalizes defaults and redundant norm_k" {

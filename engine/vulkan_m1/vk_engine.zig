@@ -1075,6 +1075,9 @@ const TsPackInfo = struct {
     has_scale_cb8: bool = false,
     /// Expand CB8 (and BITCOS+CB8) records to plain FP16 `ptq1_0`/`ptq2_0` on cache load (`TF_VK_TS_SCALE_CB8_EXPAND=1`).
     cb8_expand: bool = false,
+    /// Two-tier Resident-CB8 mode (`TF_VK_TS_SCALE_CB8_RESIDENT=1`): keeps compact unpadded CB8 records resident in
+    /// Tier-2 RAM and decodes per-miss via parallel NEON row-ranges into a small Tier-1 GPU FP16 slot window.
+    cb8_resident: bool = false,
     /// Decoded FP32 scale codebook table (`n_layers * 2 * 256` floats) when `has_scale_cb8` is true.
     scale_cb: []f32 = &.{},
     /// Raw little-endian FP16 codebook bits (`n_layers * 2 * 256` u16) when `cb8_expand` is true.
@@ -1084,11 +1087,11 @@ const TsPackInfo = struct {
     max_dn_rank: u32 = 0,
 
     inline fn gpuScaleCb8(t: TsPackInfo) bool {
-        return t.has_scale_cb8 and !t.cb8_expand;
+        return t.has_scale_cb8 and !t.cb8_expand and !t.cb8_resident;
     }
 
     inline fn gpuBitcos(t: TsPackInfo) bool {
-        return t.has_bitcos and !t.cb8_expand;
+        return t.has_bitcos and !t.cb8_expand and !t.cb8_resident;
     }
 };
 
@@ -1106,9 +1109,10 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
     var hb: [ts_pack.header_bytes]u8 = undefined;
     if (!preadAll(fd, &hb, 0)) return error.TsPackOpen;
     const h = try ts_pack.parseHeader(&hb, @intCast(fsz_raw));
-    const expand_cb8 = h.hasScaleCb8() and envTsScaleCb8Expand();
+    const resident_cb8 = h.hasScaleCb8() and envTsScaleCb8Resident();
+    const expand_cb8 = resident_cb8 or (h.hasScaleCb8() and envTsScaleCb8Expand());
     if (h.hasScaleCb8() and !envTsScaleCb8() and !expand_cb8) {
-        std.debug.print("VK_TS_PACK pack uses 8-bit scale codebooks (cb8) but TF_VK_TS_SCALE_CB8 is off (set TF_VK_TS_SCALE_CB8=1 or TF_VK_TS_SCALE_CB8_EXPAND=1 to enable)\n", .{});
+        std.debug.print("VK_TS_PACK pack uses 8-bit scale codebooks (cb8) but TF_VK_TS_SCALE_CB8 is off (set TF_VK_TS_SCALE_CB8=1, TF_VK_TS_SCALE_CB8_EXPAND=1, or TF_VK_TS_SCALE_CB8_RESIDENT=1 to enable)\n", .{});
         return error.TsPackCb8Disabled;
     }
     if (h.d_model != d_model or h.d_ff != d_ff or h.n_experts != n_exp or h.n_layers != 41) {
@@ -1246,7 +1250,7 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
             ts_gears.SCALE_CB_ENTRIES,
             cb_bytes / 1024,
             (scale_cb.len * 4) / 1024,
-            if (expand_cb8) "expand_to_fp16" else "gpu_lut",
+            if (resident_cb8) "resident_cb8" else if (expand_cb8) "expand_to_fp16" else "gpu_lut",
         });
     }
     const dfd = openDirect(ep);
@@ -1314,6 +1318,7 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         .has_bitcos = h.hasBitcos(),
         .has_scale_cb8 = h.hasScaleCb8(),
         .cb8_expand = expand_cb8,
+        .cb8_resident = resident_cb8,
         .scale_cb = scale_cb,
         .scale_cb_f16 = scale_cb_f16,
         .layer_has_sc = layer_has_sc,
@@ -1496,6 +1501,190 @@ fn preadAlignedIntoScratch(fd: std.c.fd_t, len: usize, off: u64, scratch: []alig
     return scratch[lead..][0..len];
 }
 
+const Cb8ResidentStore = struct {
+    enabled: bool = false,
+    full_resident: bool = false,
+    gpu_mb: usize = 0,
+    arena: []align(4096) u8 = &.{},
+    key_off: []u64 = &.{},
+    key_to_rslot: []i32 = &.{},
+    rslot_key: []i32 = &.{},
+    rslot_batch: []u32 = &.{},
+    batch_id: u32 = 1,
+    slot_stride: usize = 0,
+    n_slots: u32 = 0,
+    evict_hand: u32 = 0,
+    key_state: []std.atomic.Value(u8) = &.{},
+    key_parts: []std.atomic.Value(u8) = &.{},
+    flash_loads: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    ram_hits: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    decode_jobs: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    decode_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    flash_ns: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    resident_count: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+    resident_bytes: std.atomic.Value(u64) = std.atomic.Value(u64).init(0),
+
+    fn init(a: std.mem.Allocator, budget_bytes: usize, gpu_mb: usize, ts_ents: []const TsEnt) !Cb8ResidentStore {
+        const rec_sizes = try a.alloc(u32, ts_ents.len);
+        defer a.free(rec_sizes);
+        for (ts_ents, 0..) |te, k| {
+            rec_sizes[k] = if (te.absent) 0 else @intCast(te.recBytes());
+        }
+        var plan = try perf_runtime.planCb8ResidentArena(a, budget_bytes, rec_sizes);
+        errdefer plan.deinit(a);
+
+        // Allocate demand-paged anonymous RAM arena (bionic/glibc mmap for >= 128 KiB; untouched until written).
+        const arena: []align(4096) u8 = if (plan.arena_bytes > 0)
+            try a.alignedAlloc(u8, .fromByteUnits(4096), plan.arena_bytes)
+        else
+            &.{};
+        errdefer if (arena.len > 0) a.free(arena);
+
+        const key_state = try a.alloc(std.atomic.Value(u8), ts_ents.len);
+        errdefer a.free(key_state);
+        for (key_state) |*v| v.* = std.atomic.Value(u8).init(0);
+
+        const key_parts = try a.alloc(std.atomic.Value(u8), ts_ents.len);
+        errdefer a.free(key_parts);
+        for (key_parts) |*v| v.* = std.atomic.Value(u8).init(0);
+
+        var key_to_rslot: []i32 = &.{};
+        var rslot_key: []i32 = &.{};
+        var rslot_batch: []u32 = &.{};
+        if (!plan.full_resident and plan.n_slots >= 32) {
+            key_to_rslot = try a.alloc(i32, ts_ents.len);
+            errdefer a.free(key_to_rslot);
+            @memset(key_to_rslot, -1);
+            rslot_key = try a.alloc(i32, plan.n_slots);
+            errdefer a.free(rslot_key);
+            @memset(rslot_key, -1);
+            rslot_batch = try a.alloc(u32, plan.n_slots);
+            errdefer a.free(rslot_batch);
+            @memset(rslot_batch, 0);
+        }
+        const key_off = plan.key_off;
+        plan.key_off = &.{}; // transfer ownership
+
+        std.debug.print("VK_TS_CB8_RESIDENT mode={s} gpu_mb={d} tier2_cap_mb={d:.1} tier2_slots={d}\n", .{
+            if (plan.full_resident) "full_resident" else "evicting",
+            gpu_mb,
+            @as(f64, @floatFromInt(arena.len)) / (1024.0 * 1024.0),
+            plan.n_slots,
+        });
+        return .{
+            .enabled = true,
+            .full_resident = plan.full_resident,
+            .gpu_mb = gpu_mb,
+            .arena = arena,
+            .key_off = key_off,
+            .key_to_rslot = key_to_rslot,
+            .rslot_key = rslot_key,
+            .rslot_batch = rslot_batch,
+            .slot_stride = plan.slot_stride,
+            .n_slots = plan.n_slots,
+            .key_state = key_state,
+            .key_parts = key_parts,
+        };
+    }
+
+    fn deinit(self: *Cb8ResidentStore, a: std.mem.Allocator) void {
+        if (self.arena.len > 0) a.free(self.arena);
+        if (self.key_off.len > 0) a.free(self.key_off);
+        if (self.key_to_rslot.len > 0) a.free(self.key_to_rslot);
+        if (self.rslot_key.len > 0) a.free(self.rslot_key);
+        if (self.rslot_batch.len > 0) a.free(self.rslot_batch);
+        if (self.key_state.len > 0) a.free(self.key_state);
+        if (self.key_parts.len > 0) a.free(self.key_parts);
+        self.* = .{};
+    }
+
+    inline fn beginBatch(self: *Cb8ResidentStore) void {
+        self.batch_id +%= 1;
+        if (self.batch_id == 0) {
+            self.batch_id = 1;
+            if (self.rslot_batch.len > 0) @memset(self.rslot_batch, 0);
+        }
+    }
+
+    inline fn touchForBatch(self: *Cb8ResidentStore, key: usize) void {
+        if (self.full_resident or self.key_to_rslot.len == 0 or key >= self.key_to_rslot.len) return;
+        const rs = self.key_to_rslot[key];
+        if (rs >= 0) self.rslot_batch[@intCast(rs)] = self.batch_id;
+    }
+
+    inline fn isReady(self: *const Cb8ResidentStore, key: usize) bool {
+        if (!self.enabled or key >= self.key_state.len) return false;
+        return self.key_state[key].load(.acquire) == 2;
+    }
+
+    /// Host-thread only: prepare Tier-2 destination slot for a cold flash miss (single-writer lock-free).
+    fn prepareColdSlot(self: *Cb8ResidentStore, key: usize) void {
+        if (!self.enabled or key >= self.key_state.len) return;
+        self.key_parts[key].store(0, .release);
+        if (self.full_resident) {
+            self.key_state[key].store(1, .release);
+            return;
+        }
+        if (self.rslot_key.len == 0) return;
+        if (self.key_to_rslot[key] < 0) {
+            var chosen: ?usize = null;
+            for (0..self.n_slots) |_| {
+                const rs: usize = self.evict_hand;
+                self.evict_hand = if (self.evict_hand + 1 >= self.n_slots) 0 else self.evict_hand + 1;
+                if (self.rslot_batch[rs] != self.batch_id) {
+                    chosen = rs;
+                    break;
+                }
+            }
+            if (chosen) |rs| {
+                const old_k = self.rslot_key[rs];
+                if (old_k >= 0) {
+                    const ok_u: usize = @intCast(old_k);
+                    self.key_state[ok_u].store(0, .release);
+                    self.key_to_rslot[ok_u] = -1;
+                }
+                self.rslot_key[rs] = @intCast(key);
+                self.key_to_rslot[key] = @intCast(rs);
+                self.rslot_batch[rs] = self.batch_id;
+            }
+        } else {
+            self.rslot_batch[@intCast(self.key_to_rslot[key])] = self.batch_id;
+        }
+        self.key_state[key].store(1, .release);
+    }
+
+    inline fn recordSlice(self: *const Cb8ResidentStore, key: usize, rec_len: usize) ?[]u8 {
+        if (!self.enabled or self.arena.len == 0 or key >= self.key_state.len) return null;
+        if (self.full_resident) {
+            const off = self.key_off[key];
+            if (off == std.math.maxInt(u64) or off + rec_len > self.arena.len) return null;
+            return self.arena[@intCast(off)..][0..rec_len];
+        }
+        if (self.key_to_rslot.len == 0) return null;
+        const rs = self.key_to_rslot[key];
+        if (rs < 0) return null;
+        const off: usize = @as(usize, @intCast(rs)) * self.slot_stride;
+        if (off + rec_len > self.arena.len) return null;
+        return self.arena[off..][0..rec_len];
+    }
+
+    inline fn markReady(self: *Cb8ResidentStore, key: usize, rec_len: usize) void {
+        if (!self.enabled or key >= self.key_state.len) return;
+        if (self.key_state[key].swap(2, .acq_rel) != 2) {
+            if (self.full_resident) {
+                _ = self.resident_count.fetchAdd(1, .monotonic);
+                _ = self.resident_bytes.fetchAdd(rec_len, .monotonic);
+            } else {
+                const cur_cnt = self.resident_count.load(.monotonic);
+                if (cur_cnt < self.n_slots) {
+                    _ = self.resident_count.fetchAdd(1, .monotonic);
+                    _ = self.resident_bytes.fetchAdd(rec_len, .monotonic);
+                }
+            }
+        }
+    }
+};
+
 const ExpertCache = struct {
     const max_bg_workers: usize = 15;
     const max_shards: usize = 64;
@@ -1558,6 +1747,8 @@ const ExpertCache = struct {
     ts_has_sidecars: bool = false,
     ts_has_bitcos: bool = false,
     ts_cb8_expand: bool = false,
+    ts_cb8_resident: bool = false,
+    cb8_res: Cb8ResidentStore = .{},
     ts_d_model: u32 = 0,
     ts_d_ff: u32 = 0,
     ts_scale_cb_f16: []u16 = &.{},
@@ -2135,9 +2326,10 @@ const ExpertCache = struct {
                 ec.io_err.store(1, .release);
                 return;
             }
-            // Even 4 KB-aligned split across n_chunks (proj_idx = ci | (n_chunks << 4)).
+            // Even 4 KB-aligned split across n_chunks (proj_idx = ci | (n_chunks << 4) | (from_res << 7)).
             const ci: usize = m.proj_idx & 0x0F;
-            const nc: usize = @max(@as(usize, 1), @as(usize, m.proj_idx >> 4));
+            const nc: usize = @max(@as(usize, 1), @as(usize, (m.proj_idx >> 4) & 0x07));
+            const from_res: bool = (m.proj_idx & 0x80) != 0;
             const loc = ec.slotLocation(sl);
             const wbuf = switch (loc.buf_id) {
                 0 => ec.b_w0,
@@ -2145,6 +2337,157 @@ const ExpertCache = struct {
                 2 => ec.b_w2,
                 3 => ec.b_w3,
             };
+
+            if (ec.ts_cb8_resident) {
+                const key = m.layer * 256 + m.eid;
+                const rec_len = e.recBytes();
+                const slot_tot: usize = (ec.slotRecBytes(e) + 4095) & ~@as(usize, 4095);
+                const slot_dst: []u8 = if (m.is_stage)
+                    ec.stage_w[sl * ec.maxStride() ..][0..slot_tot]
+                else
+                    wbuf.ptr[@as(usize, loc.words) * 4 ..][0..slot_tot];
+                const gu_rows: usize = 2 * @as(usize, ec.ts_d_ff);
+                const dn_rows: usize = @as(usize, ec.ts_d_model);
+                const exp_gu = ts_pack.expandedPtqPartBytes(e.two, gu_rows, ec.ts_d_model);
+                const exp_dn = ts_pack.expandedPtqPartBytes(e.two, dn_rows, ec.ts_d_ff);
+                const cb_base = m.layer * ts_gears.SCALE_CB_PLANES * ts_gears.SCALE_CB_ENTRIES;
+                const cb0_f16: *const [ts_gears.SCALE_CB_ENTRIES]u16 = ec.ts_scale_cb_f16[cb_base..][0..ts_gears.SCALE_CB_ENTRIES];
+                const cb1_f16: *const [ts_gears.SCALE_CB_ENTRIES]u16 = ec.ts_scale_cb_f16[cb_base + ts_gears.SCALE_CB_ENTRIES ..][0..ts_gears.SCALE_CB_ENTRIES];
+
+                if (from_res) {
+                    const res_rec = ec.cb8_res.recordSlice(key, rec_len) orelse {
+                        std.debug.print("FATAL: resident cb8 slice missing layer={d} eid={d}\n", .{ m.layer, m.eid });
+                        ec.io_err.store(1, .release);
+                        return;
+                    };
+                    const td0 = nowNs();
+                    const ok_dec = ts_pack.expandRecordChunkToPtq(
+                        ec.ts_d_model,
+                        ec.ts_d_ff,
+                        e.two,
+                        e.bitcos,
+                        e.gu,
+                        e.dn,
+                        e.sc_off,
+                        e.sc_bytes,
+                        res_rec,
+                        cb0_f16,
+                        cb1_f16,
+                        ci,
+                        nc,
+                        slot_dst,
+                    );
+                    _ = ec.cb8_res.decode_ns.fetchAdd(nowNs() - td0, .monotonic);
+                    _ = ec.cb8_res.decode_jobs.fetchAdd(1, .monotonic);
+                    if (!ok_dec) {
+                        std.debug.print("FATAL: resident cb8 decode failed layer={d} eid={d} ci={d}/{d}\n", .{ m.layer, m.eid, ci, nc });
+                        ec.io_err.store(1, .release);
+                        return;
+                    }
+                } else if (e.bitcos) {
+                    const pbuf = ec.pack_scratch[tid].?[0..tot];
+                    const tf0 = nowNs();
+                    var ok = preadAll(ec.ts_dir_fd, pbuf, e.off);
+                    if (!ok and ec.ts_dir_fd != ec.ts_fd) ok = preadAll(ec.ts_fd, pbuf, e.off);
+                    _ = ec.cb8_res.flash_ns.fetchAdd(nowNs() - tf0, .monotonic);
+                    if (!ok) {
+                        std.debug.print("FATAL: resident cb8 bitcos read failed layer={d} eid={d}\n", .{ m.layer, m.eid });
+                        ec.io_err.store(1, .release);
+                        return;
+                    }
+                    if (ec.cb8_res.recordSlice(key, rec_len)) |dst_res| {
+                        @memcpy(dst_res, pbuf[0..rec_len]);
+                        ec.cb8_res.markReady(key, rec_len);
+                    }
+                    const td0 = nowNs();
+                    const ok_dec = ts_pack.expandRecordChunkToPtq(
+                        ec.ts_d_model,
+                        ec.ts_d_ff,
+                        false,
+                        true,
+                        e.gu,
+                        e.dn,
+                        e.sc_off,
+                        e.sc_bytes,
+                        pbuf[0..rec_len],
+                        cb0_f16,
+                        cb1_f16,
+                        0,
+                        1,
+                        slot_dst,
+                    );
+                    _ = ec.cb8_res.decode_ns.fetchAdd(nowNs() - td0, .monotonic);
+                    _ = ec.cb8_res.decode_jobs.fetchAdd(1, .monotonic);
+                    if (!ok_dec) {
+                        std.debug.print("FATAL: resident cb8 bitcos expand failed layer={d} eid={d}\n", .{ m.layer, m.eid });
+                        ec.io_err.store(1, .release);
+                        return;
+                    }
+                } else if (ci == 0) {
+                    const gu_len: usize = @as(usize, e.gu);
+                    const pbuf = ec.pack_scratch[tid].?[0..gu_len];
+                    const tf0 = nowNs();
+                    var ok = preadAll(ec.ts_dir_fd, pbuf, e.off);
+                    if (!ok and ec.ts_dir_fd != ec.ts_fd) ok = preadAll(ec.ts_fd, pbuf, e.off);
+                    _ = ec.cb8_res.flash_ns.fetchAdd(nowNs() - tf0, .monotonic);
+                    if (!ok) {
+                        std.debug.print("FATAL: resident cb8 gate_up read failed layer={d} eid={d}\n", .{ m.layer, m.eid });
+                        ec.io_err.store(1, .release);
+                        return;
+                    }
+                    if (ec.cb8_res.recordSlice(key, rec_len)) |dst_res| {
+                        @memcpy(dst_res[0..gu_len], pbuf);
+                        const prev = ec.cb8_res.key_parts[key].fetchOr(1, .acq_rel);
+                        if ((prev | 1) == 3) ec.cb8_res.markReady(key, rec_len);
+                    }
+                    const td0 = nowNs();
+                    if (e.two) {
+                        ts_gears.expandPtq2Cb8MatrixToPtq2(pbuf, cb0_f16, cb1_f16, gu_rows, ec.ts_d_model, slot_dst[0..exp_gu]);
+                    } else {
+                        ts_gears.expandPtq1Cb8MatrixToPtq1(pbuf, cb0_f16, gu_rows, ec.ts_d_model, slot_dst[0..exp_gu]);
+                    }
+                    _ = ec.cb8_res.decode_ns.fetchAdd(nowNs() - td0, .monotonic);
+                    _ = ec.cb8_res.decode_jobs.fetchAdd(1, .monotonic);
+                } else {
+                    const rem_disk: usize = rec_len - @as(usize, e.gu);
+                    const rem_aligned: usize = (rem_disk + 4095) & ~@as(usize, 4095);
+                    const pbuf = ec.pack_scratch[tid].?[0..rem_aligned];
+                    const tf0 = nowNs();
+                    var ok = preadAll(ec.ts_dir_fd, pbuf, e.off + @as(u64, e.gu));
+                    if (!ok and ec.ts_dir_fd != ec.ts_fd) ok = preadAll(ec.ts_fd, pbuf, e.off + @as(u64, e.gu));
+                    _ = ec.cb8_res.flash_ns.fetchAdd(nowNs() - tf0, .monotonic);
+                    if (!ok) {
+                        std.debug.print("FATAL: resident cb8 down read failed layer={d} eid={d}\n", .{ m.layer, m.eid });
+                        ec.io_err.store(1, .release);
+                        return;
+                    }
+                    if (ec.cb8_res.recordSlice(key, rec_len)) |dst_res| {
+                        @memcpy(dst_res[e.gu..][0..rem_disk], pbuf[0..rem_disk]);
+                        const prev = ec.cb8_res.key_parts[key].fetchOr(2, .acq_rel);
+                        if ((prev | 2) == 3) ec.cb8_res.markReady(key, rec_len);
+                    }
+                    const td0 = nowNs();
+                    if (e.two) {
+                        ts_gears.expandPtq2Cb8MatrixToPtq2(pbuf[0..e.dn], cb0_f16, cb1_f16, dn_rows, ec.ts_d_ff, slot_dst[exp_gu..][0..exp_dn]);
+                    } else {
+                        ts_gears.expandPtq1Cb8MatrixToPtq1(pbuf[0..e.dn], cb0_f16, dn_rows, ec.ts_d_ff, slot_dst[exp_gu..][0..exp_dn]);
+                    }
+                    if (e.sc_bytes > 0) {
+                        @memcpy(slot_dst[exp_gu + exp_dn ..][0..e.sc_bytes], pbuf[e.sc_off - e.gu ..][0..e.sc_bytes]);
+                    }
+                    _ = ec.cb8_res.decode_ns.fetchAdd(nowNs() - td0, .monotonic);
+                    _ = ec.cb8_res.decode_jobs.fetchAdd(1, .monotonic);
+                }
+                if (ci == 0 and !m.is_stage) {
+                    ec.b_ts_sinfo.asU32()[sl] = perf_runtime.encodeTsSinfo(loc, e.two);
+                    if (ec.ts_has_sidecars) {
+                        const sci = ec.b_ts_sc_info.asU32();
+                        sci[sl * 2 + 0] = ec.slotScOff(e) >> 2;
+                        sci[sl * 2 + 1] = @as(u32, e.gu_rank) | (@as(u32, e.dn_rank) << 16);
+                    }
+                }
+                return;
+            }
 
             if (ec.ts_cb8_expand) {
                 const slot_tot: usize = (ec.slotRecBytes(e) + 4095) & ~@as(usize, 4095);
@@ -2674,6 +3017,7 @@ const ExpertCache = struct {
     fn deinit(ec: *ExpertCache, a: std.mem.Allocator) void {
         ec.stopWorkers(a);
         ec.printAuditSummary();
+        ec.cb8_res.deinit(a);
         if (ec.ts_var_locs.len > 0) a.free(ec.ts_var_locs);
         if (ec.ts_fixed_slot.len > 0) a.free(ec.ts_fixed_slot);
         if (ec.ts_scale_cb_f16.len > 0) a.free(ec.ts_scale_cb_f16);
@@ -2802,10 +3146,26 @@ const ExpertCache = struct {
 
     inline fn enqueueExpertChunks(ec: *ExpertCache, layer: usize, eid: u32, pslot: usize, is_stage: bool, ts_chunks: u8, n_jobs: *usize) void {
         if (ec.ts_on) {
-            const nc: u8 = if (ec.ts_cb8_expand)
-                (if (ec.ts_ents[layer * 256 + eid].bitcos) 1 else 2)
-            else
-                @max(@as(u8, 1), @min(@as(u8, 4), ts_chunks));
+            const key = layer * 256 + eid;
+            var from_res_bit: usize = 0;
+            var nc: u8 = 2;
+            if (ec.ts_cb8_resident) {
+                if (n_jobs.* == 0) ec.cb8_res.beginBatch();
+                if (ec.cb8_res.isReady(key)) {
+                    ec.cb8_res.touchForBatch(key);
+                    from_res_bit = 0x80;
+                    nc = 4;
+                    _ = ec.cb8_res.ram_hits.fetchAdd(1, .monotonic);
+                } else {
+                    ec.cb8_res.prepareColdSlot(key);
+                    nc = if (ec.ts_ents[key].bitcos) 1 else 2;
+                    _ = ec.cb8_res.flash_loads.fetchAdd(1, .monotonic);
+                }
+            } else if (ec.ts_cb8_expand) {
+                nc = if (ec.ts_ents[key].bitcos) 1 else 2;
+            } else {
+                nc = @max(@as(u8, 1), @min(@as(u8, 4), ts_chunks));
+            }
             if (ec.audit_on and !is_stage and pslot < ec.slot_pending.len) {
                 _ = ec.slot_pending[pslot].fetchAdd(nc, .acq_rel);
             }
@@ -2814,7 +3174,7 @@ const ExpertCache = struct {
                     .layer = layer,
                     .eid = eid,
                     .pslot = pslot,
-                    .proj_idx = @intCast(ci | (@as(usize, nc) << 4)),
+                    .proj_idx = @intCast(ci | (@as(usize, nc) << 4) | from_res_bit),
                     .chunk_idx = 253,
                     .is_stage = is_stage,
                 };
@@ -3342,7 +3702,7 @@ const ExpertCache = struct {
                 ec.hits += 1;
             }
         }
-        const per_exp: usize = if (ec.ts_on) 2 else if (ec.q2_pack_buf_fd >= 0 and layer < ec.q2_pack_layers) 1 else 3 * (ec.io_chunks + 1);
+        const per_exp: usize = if (ec.ts_on) (if (ec.ts_cb8_resident) @as(usize, 4) else @as(usize, 2)) else if (ec.q2_pack_buf_fd >= 0 and layer < ec.q2_pack_layers) 1 else 3 * (ec.io_chunks + 1);
         const max_batch: usize = ec.miss_jobs.len / per_exp;
         var n_jobs: usize = 0;
         var in_batch: usize = 0;
@@ -3511,8 +3871,17 @@ const ExpertCache = struct {
         for (sel_eids[0..n_sel], 0..) |eid, si| {
             const key: usize = next_layer * 256 + eid;
             const pslot = ec.evictVictimForKey(key, pf_prot[0..pcnt]);
+            var in_prot = false;
+            for (pf_prot[0..pcnt]) |pp| {
+                if (pp == pslot) {
+                    in_prot = true;
+                    break;
+                }
+            }
+            if (in_prot) continue;
             const psu: usize = @intCast(pslot);
-            if (pf_guard and !sel_shared[si] and ec.evict_lfu and ec.slot_key[psu] >= 0) {
+            const res_ram_ready = ec.ts_cb8_resident and ec.cb8_res.isReady(key);
+            if (!res_ram_ready and pf_guard and !sel_shared[si] and ec.evict_lfu and ec.slot_key[psu] >= 0) {
                 const vheat = ec.heat[@intCast(ec.slot_key[psu])];
                 if (vheat >= (@as(u32, 1) << 16)) continue;
             }
@@ -3718,6 +4087,38 @@ const ExpertCache = struct {
             ec.audit_pool_mismatches,
             ec.audit_overlap_hits,
         });
+    }
+
+    fn printCb8ResidentSummary(ec: *const ExpertCache) void {
+        if (!ec.ts_cb8_resident or !ec.cb8_res.enabled) return;
+        const fl = ec.cb8_res.flash_loads.load(.monotonic);
+        const rh = ec.cb8_res.ram_hits.load(.monotonic);
+        const dj = ec.cb8_res.decode_jobs.load(.monotonic);
+        const dn = ec.cb8_res.decode_ns.load(.monotonic);
+        const fn_ns = ec.cb8_res.flash_ns.load(.monotonic);
+        const rc = ec.cb8_res.resident_count.load(.monotonic);
+        const rb = ec.cb8_res.resident_bytes.load(.monotonic);
+        const tot_misses = fl + rh;
+        const avg_us: f64 = if (tot_misses > 0)
+            @as(f64, @floatFromInt(dn)) / (@as(f64, @floatFromInt(tot_misses)) * 1000.0)
+        else
+            0.0;
+        std.debug.print(
+            "VK_CB8_RESIDENT_STATS mode={s} gpu_mb={d} gpu_slots={d} res_experts={d} res_ram_mb={d:.1} flash_loads={d} ram_hits={d} decode_jobs={d} decode_ms={d:.1} avg_decode_us={d:.1} flash_ms={d:.1}\n",
+            .{
+                if (ec.cb8_res.full_resident) "full_resident" else "evicting",
+                ec.cb8_res.gpu_mb,
+                ec.slots,
+                rc,
+                @as(f64, @floatFromInt(rb)) / (1024.0 * 1024.0),
+                fl,
+                rh,
+                dj,
+                @as(f64, @floatFromInt(dn)) / 1e6,
+                avg_us,
+                @as(f64, @floatFromInt(fn_ns)) / 1e6,
+            },
+        );
     }
 
     fn auditCheckChained(ec: *ExpertCache, base_layer: usize, n_chained: u32, ind: []const u32, uchain: []const u32) void {
@@ -4521,6 +4922,28 @@ pub fn envTsScaleCb8Expand() bool {
         return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
     }
     return false;
+}
+
+/// Opt-in two-tier Resident-CB8 mode (TF_VK_TS_SCALE_CB8_RESIDENT=1, default OFF).
+/// Keeps compact unpadded CB8 (or BITCOS+CB8) records resident in Tier-2 RAM and decodes per-miss via
+/// parallel NEON row-ranges into a small Tier-1 host-visible GPU FP16 slot window (`TF_VK_TS_CB8_GPU_MB`).
+pub fn envTsScaleCb8Resident() bool {
+    if (std.c.getenv("TF_VK_TS_SCALE_CB8_RESIDENT")) |ep| {
+        const s = std.mem.span(ep);
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+    }
+    return false;
+}
+
+/// Tier-1 GPU FP16 slot window size in MiB when `TF_VK_TS_SCALE_CB8_RESIDENT=1` (default 48 MiB, clamped to [32, cache_mb]).
+pub fn envTsCb8GpuMb(cache_mb: usize) usize {
+    var req: usize = 48;
+    if (std.c.getenv("TF_VK_TS_CB8_GPU_MB")) |ep| {
+        const s = std.mem.span(ep);
+        if (s.len > 0) req = std.fmt.parseInt(usize, s, 10) catch req;
+    }
+    const lo: usize = @min(@as(usize, 32), cache_mb);
+    return @max(lo, @min(req, cache_mb));
 }
 
 fn makeTsSet(vk: *anyopaque, pipe_id: u32, base_ids: []const i32, has_cb8: bool, cb_id: i32) i32 {
@@ -5732,10 +6155,12 @@ pub const VkQwen4Engine = struct {
 
         const ts_info = try openTsPack(a, D, MI, NE);
         if (ts_info != null and exp_bits != 4) return error.TsPackNeedsDefaultBits;
+        const cb8_res_on: bool = if (ts_info) |t| t.cb8_resident else false;
+        const gpu_cache_mb: usize = if (cb8_res_on) envTsCb8GpuMb(cache_mb) else cache_mb;
         var ec = try ExpertCache.init(
             a,
             vk,
-            cache_mb,
+            gpu_cache_mb,
             MI,
             D,
             exp_bits,
@@ -5775,7 +6200,12 @@ pub const VkQwen4Engine = struct {
             ec.ts_part_max = t.part_max;
             ec.ts_source_sig = t.source_sig;
             ec.ts_cb8_expand = t.cb8_expand;
+            ec.ts_cb8_resident = t.cb8_resident;
             ec.ts_scale_cb_f16 = t.scale_cb_f16;
+            if (t.cb8_resident) {
+                const res_budget: usize = (cache_mb -| gpu_cache_mb) * 1024 * 1024;
+                ec.cb8_res = try Cb8ResidentStore.init(a, res_budget, gpu_cache_mb, t.ents);
+            }
             const b_ts_xr = try VkBuf.alloc(vk, 4 * D * 4);
             const b_ts_h = try VkBuf.alloc(vk, 4 * TK * MI * 4);
             b_ts_h_id = b_ts_h.id;
@@ -10399,7 +10829,7 @@ pub const VkQwen4Engine = struct {
 
         const loaded = perf_runtime.loadHeatFile(path_z.ptr, sig, &eng.ec.heat_total);
         const pin_pct = eng.want_pin_pct;
-        if (!loaded or pin_pct == 0) return;
+        if (!loaded or pin_pct == 0 or eng.ec.ts_cb8_resident) return;
 
         // Reserve enough unpinned slots so chunked prefill or top-k demand never starves.
         const min_free: usize = if (eng.ck != null) 256 else 32;
@@ -10511,6 +10941,10 @@ pub const VkQwen4Engine = struct {
 
     pub fn printCacheAuditSummary(eng: *const VkQwen4Engine) void {
         eng.ec.printAuditSummary();
+    }
+
+    pub fn printCb8ResidentSummary(eng: *const VkQwen4Engine) void {
+        eng.ec.printCb8ResidentSummary();
     }
 
     pub fn saveHeatFile(eng: *VkQwen4Engine, a: std.mem.Allocator) void {
@@ -13585,27 +14019,76 @@ pub const VkQwen4Engine = struct {
             }
 
                 var total_pin: usize = 0;
-                defer eng.ec.unpin(ck.pin_list[0..total_pin]);
+                var prev_pin_buf: [256]i32 = undefined;
+                var prev_pin_n: usize = 0;
+                var cur_pin_buf: [256]i32 = undefined;
+                var cur_pin_n: usize = 0;
+                defer {
+                    if (eng.ec.ts_cb8_resident) {
+                        if (prev_pin_n > 0) eng.ec.unpin(prev_pin_buf[0..prev_pin_n]);
+                        if (cur_pin_n > 0) eng.ec.unpin(cur_pin_buf[0..cur_pin_n]);
+                    } else {
+                        eng.ec.unpin(ck.pin_list[0..total_pin]);
+                    }
+                }
                 var gpu_in_flight = true;
                 errdefer if (gpu_in_flight) {
                     _ = c.tf_vk_l0_wait(vk);
                 };
 
-                const n_batches: usize = blk: {
+                var batch_starts: [257]usize = undefined;
+                var n_batches: usize = blk: {
                     if (std.c.getenv("TF_VK_OVERLAP_BATCHES")) |v| {
                         const nb = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 4;
                         break :blk @max(@as(usize, 2), @min(@as(usize, 16), nb));
                     }
                     break :blk 4;
                 };
+                if (eng.ec.ts_cb8_resident) {
+                    // Dynamically partition unique experts so any two consecutive ping-pong batches
+                    // (GPU-active + CPU-decoding) never exceed Tier-1 GPU FP16 slot capacity!
+                    const aux_slots: usize = eng.ec.slots - eng.ec.slots_p2;
+                    const s_1p: usize = if (eng.ec.aux_two or aux_slots == 0) eng.ec.slots_p2 else aux_slots;
+                    const s_2p: usize = if (aux_slots > 0) (if (eng.ec.aux_two) aux_slots else eng.ec.slots_p2) else eng.ec.slots_p2;
+                    const cap_1p: usize = @max(@as(usize, 1), s_1p / 2);
+                    const cap_2p: usize = @max(@as(usize, 1), s_2p / 2);
+                    var nb_dyn: usize = 0;
+                    var pos_o: usize = 0;
+                    while (pos_o < n_u) {
+                        batch_starts[nb_dyn] = pos_o;
+                        var c1: usize = 0;
+                        var c2: usize = 0;
+                        while (pos_o < n_u) {
+                            const is_two = eng.ec.ts_ents[L * 256 + order[pos_o]].two;
+                            if (is_two) {
+                                if (c2 >= cap_2p and (c1 + c2) > 0) break;
+                                c2 += 1;
+                            } else {
+                                if (c1 >= cap_1p and (c1 + c2) > 0) break;
+                                c1 += 1;
+                            }
+                            pos_o += 1;
+                        }
+                        nb_dyn += 1;
+                    }
+                    batch_starts[nb_dyn] = n_u;
+                    n_batches = nb_dyn;
+                } else {
+                    for (0..n_batches) |bi| batch_starts[bi] = (bi * n_u) / n_batches;
+                    batch_starts[n_batches] = n_u;
+                }
                 const moe_tile_cap: u32 = if (eng.ts_on and ck.moe_idot_on) 8 else 4;
                 for (0..n_batches) |bi| {
-                    const b0 = (bi * n_u) / n_batches;
-                    const b1 = ((bi + 1) * n_u) / n_batches;
+                    const b0 = batch_starts[bi];
+                    const b1 = batch_starts[bi + 1];
                     const tbl0: u64 = if (do_prof) nowNs() else 0;
-                    const np = try eng.ec.demandChunk(&eng.r, L, order[b0..b1], &counts, ck.pin_list[total_pin..]);
+                    if (eng.ec.ts_cb8_resident) {
+                        cur_pin_n = try eng.ec.demandChunk(&eng.r, L, order[b0..b1], &counts, cur_pin_buf[0..]);
+                    } else {
+                        const np = try eng.ec.demandChunk(&eng.r, L, order[b0..b1], &counts, ck.pin_list[total_pin..]);
+                        total_pin += np;
+                    }
                     if (do_prof) t_b_load_ns += nowNs() - tbl0;
-                    total_pin += np;
 
                     const use_alt = (bi & 1) == 1;
                     const tiles_u32 = if (use_alt) ck.b_moe_tiles_alt.asU32() else ck.b_moe_tiles.asU32();
@@ -13639,6 +14122,10 @@ pub const VkQwen4Engine = struct {
             }
                         if (do_prof) t_b_gpu_wait_ns += nowNs() - tgw0;
                         gpu_in_flight = false;
+                        if (eng.ec.ts_cb8_resident and prev_pin_n > 0) {
+                            eng.ec.unpin(prev_pin_buf[0..prev_pin_n]);
+                            prev_pin_n = 0;
+                        }
                     }
                     if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                     if (nb_tiles > 0) {
@@ -13758,6 +14245,11 @@ pub const VkQwen4Engine = struct {
                 return error.VkSubmitFailed;
             }
                         gpu_in_flight = true;
+                        if (eng.ec.ts_cb8_resident) {
+                            @memcpy(prev_pin_buf[0..cur_pin_n], cur_pin_buf[0..cur_pin_n]);
+                            prev_pin_n = cur_pin_n;
+                            cur_pin_n = 0;
+                        }
                     } else {
                         eng.dispatchMoeCombine(ls.layer_idx, n_tok_c, true);
                         const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
