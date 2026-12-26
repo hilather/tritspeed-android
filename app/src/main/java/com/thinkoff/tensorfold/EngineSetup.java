@@ -8,8 +8,11 @@ import android.util.Log;
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
+import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.Collections;
 import java.util.LinkedHashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
@@ -62,14 +65,12 @@ final class EngineSetup {
     static final int MAX_CACHE_MB = 5458;
     static final int MAX_CACHE_12GB_NPU_MB = 3584;
     static final String TWINPLANE_PACK_NAME = "experts_ts.bin";
-    static final String TWINPLANE_FALLBACK_PATH = "/data/local/tmp/experts_ts.bin";
     static final String TERNARY_BODY_PACK_NAME = "body_ts.bin";
     static final String LORA_ADAPTER_NAME = "lora_adapter.safetensors";
     static final String LORA_ADAPTER_ALT_NAME = "adapter_model.safetensors";
     static final String LORA_ADAPTER_SHORT_NAME = "lora.safetensors";
     static final String HERETIC_EXPERTS_PACK_NAME = "heretic_experts.tshe";
     static final String HERETIC_EXPERTS_ALT_NAME = "heretic_qwen4_nocol_experts_only.tshe";
-    static final String HERETIC_EXPERTS_FALLBACK_PATH = "/data/local/tmp/heretic_experts.tshe";
     static final int DEFAULT_PIN_PCT = 50;
     static final int MAX_PIN_PCT = 80;
 
@@ -437,8 +438,15 @@ final class EngineSetup {
         return (int) Math.min(cap, memAvailMb - reserve);
     }
 
-    /** Pure-Java helper: locates the active model's pack file (from manifest) in modelDir, with optional fallback. */
-    static File resolveModelPack(ModelCatalog.ModelEntry entry, File modelDir, File twinplaneFallbackFile) {
+    /** Rejects any fallback path under {@code /data/local/tmp}; model assets live only in the model folder. */
+    private static boolean isDisallowedTmpPath(File f) {
+        if (f == null) return false;
+        String p = f.getPath();
+        return "/data/local/tmp".equals(p) || p.startsWith("/data/local/tmp/");
+    }
+
+    /** Pure-Java helper: locates the active model's pack file (from manifest) in modelDir (never /data/local/tmp). */
+    static File resolveModelPack(ModelCatalog.ModelEntry entry, File modelDir, File fallbackFile) {
         String packName = (entry != null && entry.packFile != null && !entry.packFile.isEmpty())
                 ? entry.packFile : TWINPLANE_PACK_NAME;
         if (modelDir != null) {
@@ -446,21 +454,21 @@ final class EngineSetup {
             if (local.isFile() && local.canRead() && local.length() > 0L) return local;
         }
         boolean allowFallback = (entry == null || entry.packKind == ModelCatalog.PackKind.TWINPLANE);
-        if (allowFallback && twinplaneFallbackFile != null
-                && twinplaneFallbackFile.isFile() && twinplaneFallbackFile.canRead() && twinplaneFallbackFile.length() > 0L) {
-            return twinplaneFallbackFile;
+        if (allowFallback && fallbackFile != null && !isDisallowedTmpPath(fallbackFile)
+                && fallbackFile.isFile() && fallbackFile.canRead() && fallbackFile.length() > 0L) {
+            return fallbackFile;
         }
         return null;
     }
 
-    /** Pure-Java helper: locates a readable experts_ts.bin in modelDir first, then fallbackFile. */
+    /** Pure-Java helper: locates a readable experts_ts.bin in modelDir (never /data/local/tmp). */
     static File resolveTwinplanePack(File modelDir, File fallbackFile) {
         return resolveModelPack(null, modelDir, fallbackFile);
     }
 
     static File activeModelPackFile(Context c) {
         ModelCatalog.ModelEntry active = activeModel(c);
-        return resolveModelPack(active, modelDir(c), new File(TWINPLANE_FALLBACK_PATH));
+        return resolveModelPack(active, modelDir(c), null);
     }
 
     static File twinplanePackFile(Context c) {
@@ -468,51 +476,53 @@ final class EngineSetup {
     }
 
     /**
-     * Pure-Java helper: locates the active model's ternary dense body pack in modelDir ONLY when its
-     * catalog entry declares a {@code bodyFile} (e.g. {@code body_ts.bin}). Never falls back to
-     * {@code /data/local/tmp} so unrelated catalog models keep NPU prefill and default weights untouched.
+     * Pure-Java helper: locates and header-verifies the active model's ternary dense body pack in
+     * {@code modelDir} ONLY when its catalog entry declares a {@code bodyFile} (e.g. {@code body_ts.bin}).
+     * Never falls back to {@code /data/local/tmp}.
      */
     static File resolveTernaryBodyPack(ModelCatalog.ModelEntry entry, File modelDir) {
         if (entry == null || entry.bodyFile == null || entry.bodyFile.isEmpty() || modelDir == null) {
             return null;
         }
         File local = new File(modelDir, entry.bodyFile);
-        if (local.isFile() && local.canRead() && local.length() > 0L) return local;
-        return null;
+        if (!local.isFile() || !local.canRead() || local.length() <= 0L) return null;
+        return PackVerifier.verifyTernaryBody(local).ok ? local : null;
     }
 
     static File ternaryBodyPackFile(Context c) {
-        return resolveTernaryBodyPack(activeModel(c), modelDir(c));
+        return resolvePack(c).body.file;
     }
 
     /**
-     * Pure-Java helper (Finding 1): locates the active model's runtime attention LoRA adapter in {@code modelDir}.
-     * When the catalog entry declares {@code loraFile}, resolves that exact file in {@code modelDir}.
-     * Otherwise checks standard adapter filenames ({@link #LORA_ADAPTER_NAME}, {@link #LORA_ADAPTER_ALT_NAME},
-     * {@link #LORA_ADAPTER_SHORT_NAME}) inside {@code modelDir} (never falls back to /data/local/tmp).
+     * Pure-Java helper: locates and header/shape-verifies the active model's runtime attention LoRA
+     * adapter in {@code modelDir}. When the catalog entry declares {@code loraFile}, resolves that exact
+     * file in {@code modelDir}. Otherwise checks standard adapter filenames inside {@code modelDir}
+     * (never falls back to {@code /data/local/tmp}).
      */
     static File resolveLoraAdapter(ModelCatalog.ModelEntry entry, File modelDir) {
         if (modelDir == null) return null;
         if (entry != null && entry.loraFile != null && !entry.loraFile.isEmpty()) {
             File local = new File(modelDir, entry.loraFile);
-            return (local.isFile() && local.canRead() && local.length() > 0L) ? local : null;
+            if (!local.isFile() || !local.canRead() || local.length() <= 0L) return null;
+            return PackVerifier.verifyLora(local, modelDir).ok ? local : null;
         }
         String[] candidates = {LORA_ADAPTER_NAME, LORA_ADAPTER_ALT_NAME, LORA_ADAPTER_SHORT_NAME};
         for (String name : candidates) {
             File f = new File(modelDir, name);
-            if (f.isFile() && f.canRead() && f.length() > 0L) return f;
+            if (f.isFile() && f.canRead() && f.length() > 0L) {
+                return PackVerifier.verifyLora(f, modelDir).ok ? f : null;
+            }
         }
         return null;
     }
 
     static File loraAdapterFile(Context c) {
-        return resolveLoraAdapter(activeModel(c), modelDir(c));
+        return resolvePack(c).lora.file;
     }
 
     /**
      * Pure-Java helper: locates an optional expert-only Heretic `.tshe` runtime edit pack
-     * in modelDir first (heretic_experts.tshe or heretic_qwen4_nocol_experts_only.tshe),
-     * then fallbackFile.
+     * in {@code modelDir} (never falls back to {@code /data/local/tmp}).
      */
     static File resolveHereticExpertsPack(File modelDir, File fallbackFile) {
         if (modelDir != null) {
@@ -521,25 +531,342 @@ final class EngineSetup {
             File alt = new File(modelDir, HERETIC_EXPERTS_ALT_NAME);
             if (alt.isFile() && alt.canRead() && alt.length() > 0L) return alt;
         }
-        if (fallbackFile != null && fallbackFile.isFile() && fallbackFile.canRead() && fallbackFile.length() > 0L) {
+        if (fallbackFile != null && !isDisallowedTmpPath(fallbackFile)
+                && fallbackFile.isFile() && fallbackFile.canRead() && fallbackFile.length() > 0L) {
             return fallbackFile;
         }
         return null;
     }
 
     static File hereticExpertsPackFile(Context c) {
-        return resolveHereticExpertsPack(modelDir(c), new File(HERETIC_EXPERTS_FALLBACK_PATH));
+        return resolvePack(c).edit.file;
     }
 
     /** File name of an optional router replacement in the model folder (a router retrained for a pruned pack). */
     static final String ROUTER_OVERRIDE_FILE = "router_override.safetensors";
 
-    /** The model folder's router replacement, or null when the folder has none. */
+    /** The model folder's verified router replacement (when declared or overridden), or null. */
     static File routerOverrideFile(Context c) {
-        File d = modelDir(c);
-        if (d == null) return null;
-        File f = new File(d, ROUTER_OVERRIDE_FILE);
-        return f.isFile() ? f : null;
+        return resolvePack(c).router.file;
+    }
+
+    // ---------- Unified Pack Resolution, Verification, Status & TF_PACK Startup Line ----------
+
+    enum PartStatus {
+        ON,
+        OFF,
+        NOT_FOUND,
+        UNREADABLE,
+        REFUSED
+    }
+
+    static final class PartState {
+        final String label;
+        final PartStatus status;
+        final String declaredName;
+        final File file;
+        final long fileBytes;
+        final String detail;
+
+        private PartState(String label, PartStatus status, String declaredName,
+                          File file, long fileBytes, String detail) {
+            this.label = label;
+            this.status = status;
+            this.declaredName = declaredName == null ? "" : declaredName;
+            this.file = file;
+            this.fileBytes = Math.max(0L, fileBytes);
+            this.detail = detail == null ? "" : detail;
+        }
+
+        static PartState on(String label, String declaredName, File file, long fileBytes, String detail) {
+            return new PartState(label, PartStatus.ON, declaredName, file, fileBytes, detail);
+        }
+
+        static PartState off(String label, String declaredName, String detail) {
+            return new PartState(label, PartStatus.OFF, declaredName, null, 0L, detail);
+        }
+
+        static PartState notFound(String label, String declaredName) {
+            return new PartState(label, PartStatus.NOT_FOUND, declaredName, null, 0L, "");
+        }
+
+        static PartState unreadable(String label, String declaredName) {
+            return new PartState(label, PartStatus.UNREADABLE, declaredName, null, 0L, "");
+        }
+
+        static PartState refused(String label, String declaredName, String reason) {
+            return new PartState(label, PartStatus.REFUSED, declaredName, null, 0L, reason);
+        }
+
+        boolean isOn() {
+            return status == PartStatus.ON && file != null;
+        }
+
+        boolean isProblem() {
+            return status == PartStatus.NOT_FOUND || status == PartStatus.UNREADABLE || status == PartStatus.REFUSED;
+        }
+
+        boolean shouldShowOnCard() {
+            return status != PartStatus.OFF || !declaredName.isEmpty() || !detail.isEmpty();
+        }
+
+        /** Clear one-line status for model cards and Settings, e.g. {@code Ternary body: not found (body_ts.bin)}. */
+        String oneLineStatus() {
+            switch (status) {
+                case ON: {
+                    String name = file != null ? file.getName() : declaredName;
+                    return detail.isEmpty()
+                            ? (label + ": on (" + name + ")")
+                            : (label + ": on (" + name + ", " + detail + ")");
+                }
+                case NOT_FOUND:
+                    return label + ": not found (" + declaredName + ")";
+                case UNREADABLE:
+                    return label + ": unreadable (" + declaredName + ")";
+                case REFUSED:
+                    return label + ": refused (" + declaredName + ": " + detail + ")";
+                case OFF:
+                default:
+                    if (!detail.isEmpty()) return label + ": off (" + detail + ")";
+                    return label + ": off";
+            }
+        }
+    }
+
+    static final class PackResolution {
+        final String modelId;
+        final File expertPack;
+        final boolean effectiveTwoBit;
+        final PartState body;
+        final PartState lora;
+        final PartState router;
+        final PartState edit;
+        final boolean editExpertsOnly;
+
+        PackResolution(String modelId, File expertPack, boolean effectiveTwoBit,
+                       PartState body, PartState lora, PartState router,
+                       PartState edit, boolean editExpertsOnly) {
+            this.modelId = modelId == null ? "" : modelId;
+            this.expertPack = expertPack;
+            this.effectiveTwoBit = effectiveTwoBit;
+            this.body = body;
+            this.lora = lora;
+            this.router = router;
+            this.edit = edit;
+            this.editExpertsOnly = editExpertsOnly;
+        }
+
+        List<PartState> parts() {
+            return Collections.unmodifiableList(Arrays.asList(body, lora, router, edit));
+        }
+
+        List<String> cardStatusLines() {
+            List<String> out = new ArrayList<>();
+            for (PartState p : parts()) {
+                if (p.shouldShowOnCard()) out.add(p.oneLineStatus());
+            }
+            return out;
+        }
+
+        /**
+         * Canonical startup log line checked by phone scripts:
+         * {@code TF_PACK model=<id> body=<on|off> body_bytes=<n> lora=<file|off> router=<file|off> edit=<on|off> experts_only=<1|0>}
+         */
+        String formatLogLine() {
+            String id = modelId.isEmpty() ? "unknown" : modelId;
+            return "TF_PACK model=" + id
+                    + " body=" + (body.isOn() ? "on" : "off")
+                    + " body_bytes=" + (body.isOn() ? body.fileBytes : 0L)
+                    + " lora=" + (lora.isOn() ? lora.file.getName() : "off")
+                    + " router=" + (router.isOn() ? router.file.getName() : "off")
+                    + " edit=" + (edit.isOn() ? "on" : "off")
+                    + " experts_only=" + (edit.isOn() && editExpertsOnly ? "1" : "0");
+        }
+    }
+
+    private static String cleanAdvOverride(Map<String, String> advOverrides, String env) {
+        if (advOverrides == null) return "";
+        String raw = advOverrides.get(env);
+        if (raw == null) return "";
+        String trimmed = raw.trim();
+        if (trimmed.isEmpty()) return "";
+        if (AdvancedOptions.OFF_SENTINEL.equals(trimmed)) return AdvancedOptions.OFF_SENTINEL;
+        AdvancedOptions.Option opt = AdvancedOptions.BY_ENV.get(env);
+        if (opt != null && AdvancedOptions.validateValue(opt, trimmed) != null) return "";
+        return trimmed;
+    }
+
+    /**
+     * Pure-Java pack resolver: resolves expert pack, ternary body, attention LoRA, router override,
+     * and Heretic edit strictly within {@code modelDir} (never {@code /data/local/tmp}), honoring
+     * Advanced settings overrides and verifying file headers/shapes before use.
+     */
+    static PackResolution resolvePack(ModelCatalog.ModelEntry entry, File modelDir,
+                                      boolean twoBitExperts, boolean hereticPref,
+                                      Map<String, String> advOverrides) {
+        String modelId = (entry != null && entry.id != null) ? entry.id : "";
+        boolean isPrunedPack = entry != null
+                && (entry.packKind == ModelCatalog.PackKind.ONEPLANE
+                || entry.packKind == ModelCatalog.PackKind.SINKGUARD);
+        File ternaryPack = resolveModelPack(entry, modelDir, null);
+        boolean effTwoBit = effectiveTwoBit(isPrunedPack, twoBitExperts, ternaryPack);
+        File activePack = effTwoBit ? null : ternaryPack;
+        boolean usePack = (activePack != null);
+        PackVerifier.ModelGeometry geom = PackVerifier.ModelGeometry.fromModelDir(modelDir);
+
+        // 1. Ternary body (TF_VK_TERNARY_BODY)
+        String entryBody = (entry != null && entry.bodyFile != null) ? entry.bodyFile.trim() : "";
+        String advBody = cleanAdvOverride(advOverrides, "TF_VK_TERNARY_BODY");
+        PartState bodyState;
+        if (AdvancedOptions.OFF_SENTINEL.equals(advBody)) {
+            bodyState = PartState.off("Ternary body", entryBody, "disabled in Advanced");
+        } else {
+            String candidate = !advBody.isEmpty() ? advBody : entryBody;
+            if (candidate.isEmpty()) {
+                bodyState = PartState.off("Ternary body", "", "");
+            } else if (modelDir == null) {
+                bodyState = PartState.notFound("Ternary body", candidate);
+            } else {
+                File f = new File(modelDir, candidate);
+                if (!f.isFile()) {
+                    bodyState = PartState.notFound("Ternary body", candidate);
+                } else if (!f.canRead()) {
+                    bodyState = PartState.unreadable("Ternary body", candidate);
+                } else {
+                    PackVerifier.Result vr = PackVerifier.verifyTernaryBody(f);
+                    bodyState = vr.ok
+                            ? PartState.on("Ternary body", candidate, f, vr.fileBytes, "")
+                            : PartState.refused("Ternary body", candidate, vr.error);
+                }
+            }
+        }
+
+        // 2. Attention adapter / LoRA (TF_VK_LORA)
+        String entryLora = (entry != null && entry.loraFile != null) ? entry.loraFile.trim() : "";
+        String advLora = cleanAdvOverride(advOverrides, "TF_VK_LORA");
+        PartState loraState;
+        if (AdvancedOptions.OFF_SENTINEL.equals(advLora)) {
+            loraState = PartState.off("Attention adapter", entryLora, "disabled in Advanced");
+        } else {
+            String candidate = !advLora.isEmpty() ? advLora : entryLora;
+            boolean declared = !candidate.isEmpty();
+            if (!declared && modelDir != null) {
+                String[] stdNames = {LORA_ADAPTER_NAME, LORA_ADAPTER_ALT_NAME, LORA_ADAPTER_SHORT_NAME};
+                for (String std : stdNames) {
+                    File probe = new File(modelDir, std);
+                    if (probe.isFile()) {
+                        candidate = std;
+                        break;
+                    }
+                }
+            }
+            if (candidate.isEmpty()) {
+                loraState = PartState.off("Attention adapter", "", "");
+            } else if (modelDir == null) {
+                loraState = PartState.notFound("Attention adapter", candidate);
+            } else {
+                File f = new File(modelDir, candidate);
+                if (!f.isFile()) {
+                    loraState = PartState.notFound("Attention adapter", candidate);
+                } else if (!f.canRead()) {
+                    loraState = PartState.unreadable("Attention adapter", candidate);
+                } else {
+                    PackVerifier.Result vr = PackVerifier.verifyLora(f, geom);
+                    loraState = vr.ok
+                            ? PartState.on("Attention adapter", candidate, f, vr.fileBytes, "")
+                            : PartState.refused("Attention adapter", candidate, vr.error);
+                }
+            }
+        }
+
+        // 3. Router replacement (TF_VK_ROUTER_OVERRIDE)
+        String entryRouter = (entry != null && entry.routerFile != null) ? entry.routerFile.trim() : "";
+        String advRouter = cleanAdvOverride(advOverrides, "TF_VK_ROUTER_OVERRIDE");
+        PartState routerState;
+        if (AdvancedOptions.OFF_SENTINEL.equals(advRouter)) {
+            routerState = PartState.off("Router replacement", entryRouter, "disabled in Advanced");
+        } else {
+            String candidate = !advRouter.isEmpty() ? advRouter : (usePack ? entryRouter : "");
+            if (candidate.isEmpty()) {
+                if (!entryRouter.isEmpty() && !usePack) {
+                    routerState = PartState.off("Router replacement", entryRouter, "no expert pack");
+                } else {
+                    routerState = PartState.off("Router replacement", "", "");
+                }
+            } else if (modelDir == null) {
+                routerState = PartState.notFound("Router replacement", candidate);
+            } else {
+                File f = new File(modelDir, candidate);
+                if (!f.isFile()) {
+                    routerState = PartState.notFound("Router replacement", candidate);
+                } else if (!f.canRead()) {
+                    routerState = PartState.unreadable("Router replacement", candidate);
+                } else {
+                    PackVerifier.Result vr = PackVerifier.verifyRouterOverride(f, geom);
+                    routerState = vr.ok
+                            ? PartState.on("Router replacement", candidate, f, vr.fileBytes, "")
+                            : PartState.refused("Router replacement", candidate, vr.error);
+                }
+            }
+        }
+
+        // 4. Heretic edit (TF_VK_HERETIC_EDIT + TF_VK_HERETIC_EXPERTS_ONLY)
+        boolean entryAllowsHeretic = (entry == null) || entry.hereticEdit;
+        String declaredHeretic = (entry != null && entry.hereticFile != null && !entry.hereticFile.isEmpty())
+                ? entry.hereticFile.trim()
+                : HERETIC_EXPERTS_PACK_NAME;
+        String advExpOnly = cleanAdvOverride(advOverrides, "TF_VK_HERETIC_EXPERTS_ONLY");
+        boolean expertsOnly = !"0".equals(advExpOnly);
+        PartState editState;
+        if (!entryAllowsHeretic) {
+            editState = PartState.off("Heretic edit", "", "");
+            expertsOnly = false;
+        } else if (!hereticPref) {
+            editState = PartState.off("Heretic edit", declaredHeretic, "disabled in Settings");
+            expertsOnly = false;
+        } else if (!usePack) {
+            editState = PartState.off("Heretic edit", declaredHeretic, "no expert pack");
+            expertsOnly = false;
+        } else if (modelDir == null) {
+            editState = PartState.notFound("Heretic edit", declaredHeretic);
+            expertsOnly = false;
+        } else {
+            File f = new File(modelDir, declaredHeretic);
+            String usedName = declaredHeretic;
+            if (!f.isFile() && HERETIC_EXPERTS_PACK_NAME.equals(declaredHeretic)) {
+                File alt = new File(modelDir, HERETIC_EXPERTS_ALT_NAME);
+                if (alt.isFile()) {
+                    f = alt;
+                    usedName = HERETIC_EXPERTS_ALT_NAME;
+                }
+            }
+            if (!f.isFile()) {
+                editState = PartState.notFound("Heretic edit", declaredHeretic);
+                expertsOnly = false;
+            } else if (!f.canRead()) {
+                editState = PartState.unreadable("Heretic edit", usedName);
+                expertsOnly = false;
+            } else {
+                PackVerifier.Result vr = PackVerifier.verifyHereticEdit(f);
+                if (vr.ok) {
+                    editState = PartState.on("Heretic edit", usedName, f, vr.fileBytes,
+                            expertsOnly ? "experts-only" : "");
+                } else {
+                    editState = PartState.refused("Heretic edit", usedName, vr.error);
+                    expertsOnly = false;
+                }
+            }
+        }
+
+        return new PackResolution(modelId, activePack, effTwoBit,
+                bodyState, loraState, routerState, editState, expertsOnly);
+    }
+
+    static PackResolution resolvePack(Context c) {
+        ModelCatalog.ModelEntry active = activeModel(c);
+        File dir = modelDir(c);
+        SharedPreferences p = prefs(c);
+        return resolvePack(active, dir, expertBits(c) == 2, hereticOn(c), AdvancedOptions.readOverrides(p));
     }
 
     /** The Heretic expert edit, on by default; it only takes effect when the pack file is present. */
@@ -706,15 +1033,15 @@ final class EngineSetup {
         EngineCaps caps = EngineBridge.caps(modelPath(c));
         ModelCatalog.ModelEntry active = activeModel(c, caps);
         File activeDir = modelDir(c);
-        boolean allowHeretic = active == null ? hereticOn(c) : (active.hereticEdit && hereticOn(c));
-        boolean isOnePlane = active != null && active.packKind == ModelCatalog.PackKind.ONEPLANE;
-        File ternaryPack = resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
-        // A model with its own ternary pack never runs as 2-bit: that would drop the pack (see ternaryPackActive).
-        boolean effectiveTwoBit = effectiveTwoBit(isOnePlane, twoBitExperts, ternaryPack);
-        File packFile = effectiveTwoBit ? null : ternaryPack;
+        SharedPreferences advPrefs = prefs(c);
+        Map<String, String> advOverrides = AdvancedOptions.readOverrides(advPrefs);
+        String extraRaw = AdvancedOptions.readExtraFlags(advPrefs);
+        PackResolution pack = resolvePack(active, activeDir, twoBitExperts, hereticOn(c), advOverrides);
+        boolean effectiveTwoBit = pack.effectiveTwoBit;
+        File packFile = pack.expertPack;
         boolean usePack = (packFile != null);
-        File ternaryBodyFile = resolveTernaryBodyPack(active, activeDir);
-        boolean useTernaryBody = (ternaryBodyFile != null);
+        File ternaryBodyFile = pack.body.file;
+        boolean useTernaryBody = pack.body.isOn();
         boolean npu = !useTernaryBody && effectiveNpuPrefill(c);
         File npuDir = npu ? npuLibDir(c) : null;
         if (npuDir == null) npu = false;
@@ -749,12 +1076,11 @@ final class EngineSetup {
                 // chunked DeltaNet recurrence in reading, and skipping the prefetch router while flash is idle.
                 baselineSet(baselineTouched, "TF_VK_GDN_CHUNK", "16");
                 baselineSet(baselineTouched, "TF_VK_PF_AUTO", "1");
-                File hereticPack = allowHeretic ? hereticExpertsPackFile(c) : null;
-                if (hereticPack != null) {
-                    baselineSet(baselineTouched, "TF_VK_HERETIC_EDIT", hereticPack.getAbsolutePath());
+                if (pack.edit.isOn()) {
+                    baselineSet(baselineTouched, "TF_VK_HERETIC_EDIT", pack.edit.file.getAbsolutePath());
                     // Phone dense weights already carry the attention part of the Heretic edit;
                     // enforce experts-only at load time so attention is never applied twice.
-                    baselineSet(baselineTouched, "TF_VK_HERETIC_EXPERTS_ONLY", "1");
+                    baselineSet(baselineTouched, "TF_VK_HERETIC_EXPERTS_ONLY", pack.editExpertsOnly ? "1" : "0");
                 } else {
                     baselineUnset(baselineTouched, "TF_VK_HERETIC_EDIT");
                     baselineUnset(baselineTouched, "TF_VK_HERETIC_EXPERTS_ONLY");
@@ -769,13 +1095,15 @@ final class EngineSetup {
                 baselineSet(baselineTouched, "TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0");
                 baselineSet(baselineTouched, "TF_VK_PREFILL_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0");
             }
-            File routerOverride = usePack ? routerOverrideFile(c) : null;
-            if (routerOverride != null) baselineSet(baselineTouched, "TF_VK_ROUTER_OVERRIDE", routerOverride.getAbsolutePath());
-            else baselineUnset(baselineTouched, "TF_VK_ROUTER_OVERRIDE");
+            if (pack.router.isOn()) {
+                baselineSet(baselineTouched, "TF_VK_ROUTER_OVERRIDE", pack.router.file.getAbsolutePath());
+            } else {
+                baselineUnset(baselineTouched, "TF_VK_ROUTER_OVERRIDE");
+            }
 
-            // Finding 1: load the runtime attention adapter by default whenever the file is present.
-            File loraFile = resolveLoraAdapter(active, activeDir);
-            if (loraFile != null) baselineSet(baselineTouched, "TF_VK_LORA", loraFile.getAbsolutePath());
+            // Load verified runtime attention adapter by default whenever the file is present.
+            File loraFile = pack.lora.file;
+            if (pack.lora.isOn()) baselineSet(baselineTouched, "TF_VK_LORA", loraFile.getAbsolutePath());
             else baselineUnset(baselineTouched, "TF_VK_LORA");
 
             baselineSet(baselineTouched, "TF_VK_MTP", draft ? "1" : "0");
@@ -852,9 +1180,6 @@ final class EngineSetup {
 
             // §2.3 & §2.4: apply AdvancedOptions registry overrides and extra flags on top of baseline,
             // fold OPEN-time hash into TF_VK_APP_LOAD_SIG, and fold CHANGES_ANSWERS hash into TF_VK_APP_STATE_SIG.
-            SharedPreferences advPrefs = prefs(c);
-            Map<String, String> advOverrides = AdvancedOptions.readOverrides(advPrefs);
-            String extraRaw = AdvancedOptions.readExtraFlags(advPrefs);
             AdvancedOptions.Plan advPlan;
             boolean openSigChanged;
             synchronized (ADV_APPLY_LOCK) {
@@ -871,10 +1196,19 @@ final class EngineSetup {
                 }
             }
             for (Map.Entry<String, String> entry : advPlan.mutations.entrySet()) {
+                String key = entry.getKey();
+                // Verified pack file rows (body, LoRA, router) were already resolved & header-checked
+                // by resolvePack() above; never let a registry path override bypass PackVerifier refusal.
+                if (!advPlan.extraKeys.contains(key)
+                        && ("TF_VK_TERNARY_BODY".equals(key)
+                        || "TF_VK_LORA".equals(key)
+                        || "TF_VK_ROUTER_OVERRIDE".equals(key))) {
+                    continue;
+                }
                 if (entry.getValue() != null) {
-                    Os.setenv(entry.getKey(), entry.getValue(), true);
+                    Os.setenv(key, entry.getValue(), true);
                 } else {
-                    Os.unsetenv(entry.getKey());
+                    Os.unsetenv(key);
                 }
             }
             // If Advanced explicitly enabled NPU prompt reading, ensure ADSP_LIBRARY_PATH includes the skeleton dir.
@@ -900,6 +1234,12 @@ final class EngineSetup {
                 pendingEngineReload = false;
                 EngineBridge.unloadEngine();
             }
+            for (PartState part : pack.parts()) {
+                if (part.status == PartStatus.REFUSED || part.status == PartStatus.UNREADABLE) {
+                    Log.w("tritspeed", "TF_PACK_REFUSE " + part.oneLineStatus());
+                }
+            }
+            Log.i("tritspeed", pack.formatLogLine());
             if (!advPlan.activeOverrides.isEmpty() || loraFile != null || openSigChanged) {
                 StringBuilder logLine = new StringBuilder("ADV_ENV_APPLIED");
                 logLine.append(" open_sig=").append(advPlan.openLoadSigHash.isEmpty() ? "default" : advPlan.openLoadSigHash);

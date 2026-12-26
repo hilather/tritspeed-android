@@ -456,13 +456,13 @@ final class AdvancedOptions {
         // §3.5 Model and quality (all change answers)
         // -------------------------------------------------------------------------
         r.add(pathOpt("TF_VK_TERNARY_BODY", "Ternary body",
-                "Optional P953 ternary dense body pack from the model folder (body_ts.bin).",
-                Group.MODEL_QUALITY, "On via downloaded manifest bodyFile", ".bin",
-                Label.CHANGES_ANSWERS, ReadAt.OPEN, "Champion setup", "adv_ternary_body"));
+                "P953 ternary dense body pack from the model folder (body_ts.bin); header-checked before load.",
+                Group.MODEL_QUALITY, "On when present (Twinplane & Sinkguard)", ".bin",
+                Label.CHANGES_ANSWERS, ReadAt.OPEN, "Champion setup (on when file present)", "adv_ternary_body"));
 
         r.add(pathOpt("TF_VK_LORA", "Attention adapter",
-                "Runtime attention LoRA adapter from the model folder; defaults on when present.",
-                Group.MODEL_QUALITY, "On when present (new)", ".safetensors",
+                "Runtime attention LoRA adapter from the model folder; shape-checked and on by default when present.",
+                Group.MODEL_QUALITY, "On when present (Twinplane: lora_tw_r1.safetensors; Sinkguard: lora_adapter.safetensors)", ".safetensors",
                 Label.CHANGES_ANSWERS, ReadAt.OPEN, "Champion setup (on when file present)", "adv_lora"));
 
         r.add(boolOpt("TF_VK_LORA_BF16", "Attention adapter BF16 weights",
@@ -471,9 +471,9 @@ final class AdvancedOptions {
                 Label.CHANGES_ANSWERS, ReadAt.OPEN, "Not measured on the phone yet", "adv_lora_bf16", false));
 
         r.add(pathOpt("TF_VK_ROUTER_OVERRIDE", "Router replacement",
-                "Optional retrained router weights in the model folder (router_override.safetensors).",
-                Group.MODEL_QUALITY, "On when router_override.safetensors is present", ".safetensors",
-                Label.CHANGES_ANSWERS, ReadAt.OPEN, "Trained routers cost ~10–14 trivia answers on twinplane", "adv_router_override"));
+                "Retrained router weights in the model folder (router_override.safetensors); on by default for Sinkguard, off on Twinplane.",
+                Group.MODEL_QUALITY, "On when present for Sinkguard; off for Twinplane", ".safetensors",
+                Label.CHANGES_ANSWERS, ReadAt.OPEN, "Sinkguard recipe (off on Twinplane)", "adv_router_override"));
 
         r.add(boolOpt("TF_VK_HERETIC_EXPERTS_ONLY", "Heretic experts-only",
                 "Zero the attention half of the Heretic edit because dense weights already carry it.",
