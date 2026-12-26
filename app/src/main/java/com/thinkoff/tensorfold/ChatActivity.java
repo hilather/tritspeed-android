@@ -475,15 +475,16 @@ public final class ChatActivity extends Activity {
      * Values: null = the engine's default. Takes a few minutes; Stop ends it after the current setting.
      */
     private static final String[] DRIVER_TEST_KEYS = {"TF_VK_EXP_Q2", "TF_VK_HMX_PREFILL", "TF_VK_PREFILL_CHUNK",
-            "TF_VK_PREFILL_MOE_MB", "TF_VK_Q4", "TF_VK_Q4_LM", "TF_VK_MTP", "TF_VK_PREFILL_MB"};
+            "TF_VK_PREFILL_MOE_MB", "TF_VK_Q4", "TF_VK_Q4_LM", "TF_VK_MTP", "TF_VK_PREFILL_MB",
+            "TF_VK_GPU_PREFILL_BATCH"};
     private static final String[][] DRIVER_TEST_SETTINGS = {
-            {"Fast (app default)", "1", "1", "1024", "1", null, null, null, "1"},
-            {"Exact", "0", "0", "0", "0", null, null, null, null},
-            {"Exact, dense 4-bit off", "0", "0", "0", "0", "0", null, null, null},
-            {"Exact, 4-bit LM head off", "0", "0", "0", "0", null, "0", null, null},
-            {"Exact, MTP off", "0", "0", "0", "0", null, null, "0", null},
-            {"Exact, batched prefill off", "0", "0", "0", "0", null, null, null, "0"},
-            {"Exact, all four off", "0", "0", "0", "0", "0", "0", "0", "0"},
+            {"Fast (app default)", "1", "1", "1024", "1", null, null, null, "1", null},
+            {"Exact", "0", "0", "0", "0", null, null, null, null, null},
+            {"Exact, dense 4-bit off", "0", "0", "0", "0", "0", null, null, null, null},
+            {"Exact, 4-bit LM head off", "0", "0", "0", "0", null, "0", null, null, null},
+            {"Exact, MTP off", "0", "0", "0", "0", null, null, "0", null, null},
+            {"Exact, batched prefill off", "0", "0", "0", "0", null, null, null, "0", "0"},
+            {"Exact, all four off", "0", "0", "0", "0", "0", "0", "0", "0", "0"},
     };
 
     private void runDriverTest() {
@@ -1036,6 +1037,10 @@ public final class ChatActivity extends Activity {
         }
         if (getIntent() != null && getIntent().hasExtra("heretic")) {
             EngineSetup.prefs(this).edit().putBoolean(EngineSetup.PREF_HERETIC, getIntent().getBooleanExtra("heretic", true)).apply();
+        }
+        if (getIntent() != null && getIntent().hasExtra("gpu_prefill_batch")) {
+            EngineSetup.prefs(this).edit().putBoolean(EngineSetup.PREF_GPU_PREFILL_BATCH,
+                    getIntent().getBooleanExtra("gpu_prefill_batch", EngineSetup.DEFAULT_GPU_PREFILL_BATCH)).apply();
         }
         reasoningEffort = EngineSetup.defaultReasoningEffort(this);
         applyEngineEnv(fastModeOn());

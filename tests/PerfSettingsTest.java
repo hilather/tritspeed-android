@@ -166,6 +166,35 @@ public final class PerfSettingsTest {
         String[] tk = EngineSetup.topkEnv(true);
         check(tk != null && "6".equals(tk[0]) && "8".equals(tk[1]), "top-6 sets TF_VK_TOPK=6 and TF_VK_TOPK_NORM_K=8");
 
+        // GPU prefill batch pref: default ON (true) -> exact chunk-wide GPU batching when NPU is off
+        // and a ternary pack or ternary body is active (unsets TF_VK_PREFILL_MB and sets TF_VK_GPU_PREFILL_BATCH=1).
+        check(EngineSetup.DEFAULT_GPU_PREFILL_BATCH, "gpu_prefill_batch defaults to true");
+        String[] pbAppDefPackBody = EngineSetup.prefillBatchEnv(true, false, false, true);
+        check(pbAppDefPackBody[0] == null && "1".equals(pbAppDefPackBody[1]),
+                "app default pack+body unsets PREFILL_MB and sets GPU_PREFILL_BATCH=1");
+        String[] pbAppDefPackQ4 = EngineSetup.prefillBatchEnv(true, false, false, false);
+        check(pbAppDefPackQ4[0] == null && "1".equals(pbAppDefPackQ4[1]),
+                "app default pack+Q4 unsets PREFILL_MB and sets GPU_PREFILL_BATCH=1");
+        String[] pbAppDefBodyOnly = EngineSetup.prefillBatchEnv(false, false, false, true);
+        check(pbAppDefBodyOnly[0] == null && "1".equals(pbAppDefBodyOnly[1]),
+                "app default body-only unsets PREFILL_MB and sets GPU_PREFILL_BATCH=1");
+        String[] pbAppDefNpu = EngineSetup.prefillBatchEnv(true, false, true, false);
+        check("1".equals(pbAppDefNpu[0]) && pbAppDefNpu[1] == null,
+                "app default with NPU keeps PREFILL_MB=1 and leaves GPU_PREFILL_BATCH unset");
+        String[] pbAppDef2Bit = EngineSetup.prefillBatchEnv(false, true, false, false);
+        check("1".equals(pbAppDef2Bit[0]) && pbAppDef2Bit[1] == null,
+                "app default plain 2-bit without pack/body keeps PREFILL_MB=1");
+        String[] pbAppDefPlain = EngineSetup.prefillBatchEnv(false, false, false, false);
+        check("0".equals(pbAppDefPlain[0]) && pbAppDefPlain[1] == null,
+                "app default plain without pack/body keeps PREFILL_MB=0");
+        // Explicit opt-out (gpuPrefillBatch=false) restores TF_VK_PREFILL_MB=1 and unsets GPU_PREFILL_BATCH.
+        String[] pbOffPack = EngineSetup.prefillBatchEnv(true, false, false, true, false);
+        check("1".equals(pbOffPack[0]) && pbOffPack[1] == null, "opt-out pack+body keeps PREFILL_MB=1");
+        String[] pbOffPlain = EngineSetup.prefillBatchEnv(false, false, false, false, false);
+        check("0".equals(pbOffPlain[0]) && pbOffPlain[1] == null, "opt-out plain keeps PREFILL_MB=0");
+        String[] pbOff2Bit = EngineSetup.prefillBatchEnv(false, true, false, false, false);
+        check("1".equals(pbOff2Bit[0]) && pbOff2Bit[1] == null, "opt-out 2-bit keeps PREFILL_MB=1");
+
         // Deterministic cache env (never reads live MemAvailable per turn -> prevents reload ping-pong)
         String[] cAuto4k = EngineSetup.cacheEnv(0, 0);
         check(cAuto4k[0] == null && cAuto4k[1] == null && "1".equals(cAuto4k[2]), "auto 4K cacheEnv");

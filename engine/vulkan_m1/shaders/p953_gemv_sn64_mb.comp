@@ -1,0 +1,127 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Batched multi-token (BM <= 4) 64-lane/row small-N P953 (5-bit packed, g=256 fp16 scale) GEMM.
+// 100% bit-exact reduction tree and 32-weight FMA order with p953_gemv_sn_m2.comp:
+//   - 64 lanes/row striding base += 64 over K32 chunks (4 chunks/lane at K=8192)
+//   - Unpacks each 5b weight word ONCE across all 4 tokens, streaming 1 vec4 X at a time
+//   - Exact xor_reduce32 per half-wave followed by subgroupShuffleXor(32) on 64-lane GPUs
+//     (or hw_sum[0] + hw_sum[1] via 32-byte shared memory on 32-lane desktop GPUs).
+// Dispatch: (N, (n_tok + 3) / 4, 1) with 64 threads/group. Requires K % 256 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf  { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WABuf { uvec4 W_A[]; };
+layout(set = 0, binding = 2) readonly buffer WBBuf { uint W_B[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+    uint n_tok;
+    uint tok_off;
+} pc;
+
+shared vec4 hw_sum[2];
+
+void dot4_1r_m4(vec4 w0, uint xb0, uint xb1, uint xb2, uint xb3, uint xo, inout vec4 s0) {
+    s0.x = p953_dot4_fma(w0, X4[xb0 + xo], s0.x);
+    s0.y = p953_dot4_fma(w0, X4[xb1 + xo], s0.y);
+    s0.z = p953_dot4_fma(w0, X4[xb2 + xo], s0.z);
+    s0.w = p953_dot4_fma(w0, X4[xb3 + xo], s0.w);
+}
+
+void accum32_1r_m4(uvec4 wa, uint wb, float sc,
+                   uint xi, uint xb0, uint xb1, uint xb2, uint xb3,
+                   inout vec4 acc) {
+    vec4 s = vec4(0.0);
+    dot4_1r_m4(p953_dec4(wa.x, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 0u, s);
+    dot4_1r_m4(p953_dec4_split(wa.x, 20, 25, wa.y, 0, 5), xb0, xb1, xb2, xb3, xi + 1u, s);
+    dot4_1r_m4(p953_dec4(wa.y, 10, 15, 20, 25), xb0, xb1, xb2, xb3, xi + 2u, s);
+    dot4_1r_m4(p953_dec4(wa.z, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 3u, s);
+    dot4_1r_m4(p953_dec4_split(wa.z, 20, 25, wa.w, 0, 5), xb0, xb1, xb2, xb3, xi + 4u, s);
+    dot4_1r_m4(p953_dec4(wa.w, 10, 15, 20, 25), xb0, xb1, xb2, xb3, xi + 5u, s);
+    dot4_1r_m4(p953_dec4(wb, 0, 5, 10, 15), xb0, xb1, xb2, xb3, xi + 6u, s);
+    uint hi10 = p953_hi10(wa, wb);
+    dot4_1r_m4(p953_dec4_split(wb, 20, 25, hi10, 0, 5), xb0, xb1, xb2, xb3, xi + 7u, s);
+    acc = fma(s, vec4(sc), acc);
+}
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint loc0 = gl_WorkGroupID.y * 4u;
+    if (row >= pc.n || loc0 >= pc.n_tok) return;
+
+    uint tid  = gl_LocalInvocationID.x;
+    uint hw   = tid >> 5u;
+    uint lane = tid & 31u;
+
+    uint cnt  = min(4u, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
+    uint K4   = pc.k >> 2u;
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint wa0  = row * (row_bytes >> 4u);
+    uint wb0  = row * (row_bytes >> 2u) + (pc.k >> 3u);
+    uint sc0  = wb0 + (pc.k >> 5u);
+    uint K32  = pc.k >> 5u;
+
+    uint xb0 = tok0 * K4;
+    uint xb1 = (tok0 + min(1u, cnt - 1u)) * K4;
+    uint xb2 = (tok0 + min(2u, cnt - 1u)) * K4;
+    uint xb3 = (tok0 + min(3u, cnt - 1u)) * K4;
+
+    vec4 acc = vec4(0.0);
+    for (uint base = 0u; base < K32; base += 64u) {
+        uint wi = base + tid;
+        if (wi < K32) {
+            uint g = wi >> 3u;
+            vec2 sp = unpackHalf2x16(W_B[sc0 + (g >> 1u)]);
+            float d = ((g & 1u) != 0u) ? sp.y : sp.x;
+            accum32_1r_m4(W_A[wa0 + wi], W_B[wb0 + wi], d,
+                          wi << 3u, xb0, xb1, xb2, xb3, acc);
+        }
+    }
+
+    // Match p953_gemv_sn_m2.comp reduction order bit-for-bit:
+    // xor_reduce32 within each 32-lane half-wave FIRST, then sum the two half-waves.
+    float r0 = xor_reduce32(acc.x);
+    float r1 = (cnt >= 2u) ? xor_reduce32(acc.y) : 0.0;
+    float r2 = (cnt >= 3u) ? xor_reduce32(acc.z) : 0.0;
+    float r3 = (cnt >= 4u) ? xor_reduce32(acc.w) : 0.0;
+
+    if (gl_SubgroupSize >= 64u) {
+        r0 += subgroupShuffleXor(r0, 32u);
+        if (cnt >= 2u) r1 += subgroupShuffleXor(r1, 32u);
+        if (cnt >= 3u) r2 += subgroupShuffleXor(r2, 32u);
+        if (cnt >= 4u) r3 += subgroupShuffleXor(r3, 32u);
+    } else {
+        if (lane == 0u) {
+            hw_sum[hw] = vec4(r0, r1, r2, r3);
+        }
+        barrier();
+        if (tid == 0u) {
+            vec4 s = hw_sum[0] + hw_sum[1];
+            r0 = s.x;
+            r1 = s.y;
+            r2 = s.z;
+            r3 = s.w;
+        }
+    }
+
+    if (tid == 0u) {
+        float f_streams = float(pc.streams);
+        float res[4] = float[4](r0, r1, r2, r3);
+        for (uint t = 0u; t < cnt; ++t) {
+            uint yb = (tok0 + t) * pc.y_stride + pc.out_offset;
+            uint16_t va = to_bf16(res[t]);
+            if (pc.act_mode == 1u) va = to_bf16(tf_silu(cut(bf(va) / f_streams)));
+            Y[yb + row] = va;
+        }
+    }
+}

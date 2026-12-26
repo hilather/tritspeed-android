@@ -38,6 +38,8 @@ final class EngineSetup {
     static final String PREF_PIN_PCT = "expert_pin_pct";         // 0..80, default 50
     static final String PREF_TOP6 = "experts_top6";              // default false: top-8 experts
     static final String PREF_HERETIC = "heretic_edit";           // default true: use the Heretic pack when present
+    static final String PREF_GPU_PREFILL_BATCH = "gpu_prefill_batch"; // default true: exact chunk-wide GPU prefill batching
+    static final boolean DEFAULT_GPU_PREFILL_BATCH = true;
     static final String PREF_PACE_MODE = "pace_mode";            // "auto" | "off" | "fixed"
     static final String PREF_PACE_FIXED_TPS = "pace_fixed_tps";  // 4..30, default 8
     static final String PREF_COOL_MODE = "cool_mode";            // Item 8: one-tap Cool mode (10 tok/s + 400 ms read pace)
@@ -271,6 +273,40 @@ final class EngineSetup {
     /** Six experts per token instead of eight, weighted by the top-8 sum (not renormalized). Off by default. */
     static boolean top6(Context c) {
         return prefs(c).getBoolean(PREF_TOP6, false);
+    }
+
+    /** Chunk-wide exact GPU prefill batching (TF_VK_GPU_PREFILL_BATCH=1 with TF_VK_PREFILL_MB unset). On by default. */
+    static boolean gpuPrefillBatchOn(Context c) {
+        return prefs(c).getBoolean(PREF_GPU_PREFILL_BATCH, DEFAULT_GPU_PREFILL_BATCH);
+    }
+
+    /**
+     * Resolves prefill batching environment variables using the app default ({@link #DEFAULT_GPU_PREFILL_BATCH}).
+     */
+    static String[] prefillBatchEnv(boolean usePack, boolean effectiveTwoBit, boolean npu,
+                                    boolean useTernaryBody) {
+        return prefillBatchEnv(usePack, effectiveTwoBit, npu, useTernaryBody, DEFAULT_GPU_PREFILL_BATCH);
+    }
+
+    /**
+     * Resolves prefill batching environment variables: {TF_VK_PREFILL_MB (null = unset),
+     * TF_VK_GPU_PREFILL_BATCH (null = unset)}.
+     * When {@code gpuPrefillBatch} is true (the app default) and NPU prefill is off with a ternary
+     * pack or ternary body, unsets TF_VK_PREFILL_MB (because setting TF_VK_PREFILL_MB defeats
+     * vk_engine's body_mb_default) and sets TF_VK_GPU_PREFILL_BATCH="1" (which activates bit-exact
+     * chunk-wide GPU batching: Q4_GEMV_SN64_MB for Q4 bodies, and P953_GEMV_SN64_MB_R2 by default
+     * for ternary bodies via TF_VK_P953_SN64_MB=2 default).
+     * When {@code gpuPrefillBatch} is false (or NPU prefill is on, or neither pack nor ternary body
+     * is active), preserves TF_VK_PREFILL_MB ("1" for pack / 2-bit / NPU / ternary-body, else "0")
+     * and leaves TF_VK_GPU_PREFILL_BATCH unset.
+     */
+    static String[] prefillBatchEnv(boolean usePack, boolean effectiveTwoBit, boolean npu,
+                                    boolean useTernaryBody, boolean gpuPrefillBatch) {
+        if (gpuPrefillBatch && !npu && (usePack || useTernaryBody)) {
+            return new String[] { null, "1" };
+        }
+        String mb = (usePack || effectiveTwoBit || npu || useTernaryBody) ? "1" : "0";
+        return new String[] { mb, null };
     }
 
     /** Engine variables for the expert count: {TF_VK_TOPK, TF_VK_TOPK_NORM_K}, or null to leave both unset. */
@@ -647,11 +683,11 @@ final class EngineSetup {
                 Os.setenv("ADSP_LIBRARY_PATH", dspPath, true);
                 Os.setenv("DSP_LIBRARY_PATH", dspPath, true);
             }
+            String[] pbEnv = prefillBatchEnv(usePack, effectiveTwoBit, npu, useTernaryBody, gpuPrefillBatchOn(c));
             if (usePack) {
                 Os.setenv("TF_VK_TS_PACK", packFile.getAbsolutePath(), true);
                 Os.setenv("TF_VK_PREFILL_CHUNK", "512", true);
                 Os.setenv("TF_VK_PREFILL_MOE_MB", "1", true);
-                Os.setenv("TF_VK_PREFILL_MB", "1", true);
                 // Exact speedups checked on the phone with ternary packs (same output hashes as without):
                 // chunked DeltaNet recurrence in reading, and skipping the prefetch router while flash is idle.
                 Os.setenv("TF_VK_GDN_CHUNK", "16", true);
@@ -674,8 +710,11 @@ final class EngineSetup {
                 Os.unsetenv("TF_VK_PF_AUTO");
                 Os.setenv("TF_VK_PREFILL_CHUNK", (npu || useTernaryBody) ? (npu ? "1024" : "512") : "0", true);
                 Os.setenv("TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0", true);
-                Os.setenv("TF_VK_PREFILL_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0", true);
             }
+            if (pbEnv[0] != null) Os.setenv("TF_VK_PREFILL_MB", pbEnv[0], true);
+            else Os.unsetenv("TF_VK_PREFILL_MB");
+            if (pbEnv[1] != null) Os.setenv("TF_VK_GPU_PREFILL_BATCH", pbEnv[1], true);
+            else Os.unsetenv("TF_VK_GPU_PREFILL_BATCH");
             File routerOverride = usePack ? routerOverrideFile(c) : null;
             if (routerOverride != null) Os.setenv("TF_VK_ROUTER_OVERRIDE", routerOverride.getAbsolutePath(), true);
             else Os.unsetenv("TF_VK_ROUTER_OVERRIDE");
