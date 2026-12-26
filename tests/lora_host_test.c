@@ -98,7 +98,7 @@ typedef struct {
     uint32_t layer, slot, topk, pick_stride;
     uint32_t D, MI, S, LR, CH, VH, NQ, NKV, NE;
     uint32_t gdn_proj_gx, qsa_qkv_gx, rot_in, rot_mid, sc_gu_gx, sc_dn_gx, lora_rank;
-    uint32_t body_flags, lm_spec_gx, attn_rot_gx;
+    uint32_t body_flags, lm_spec_gx, attn_rot_gx, ple_rot_gx, sh_gua_lora_gx;
 } PcChainPlanM2;
 
 static uint32_t *load_spv(const char *dir, const char *name, size_t *out_len) {
@@ -1280,7 +1280,7 @@ int main(void) {
     pipes[VK_PIPE_Q4_GEMV_M2]            = (TfVkSpv){ w_q4m2,  sz_q4m2,  5, 24 };
     pipes[VK_PIPE_HC_WB_NORM_M2]         = (TfVkSpv){ w_wbn,   sz_wbn,   5, 28 };
     pipes[VK_PIPE_SHARED_GUA_Q4_MB]      = (TfVkSpv){ w_sgmb,  sz_sgmb,  8, 12 };
-    pipes[VK_PIPE_TS_CHAIN_PLAN_M2]      = (TfVkSpv){ w_cp,    sz_cp,    4, 92 };
+    pipes[VK_PIPE_TS_CHAIN_PLAN_M2]      = (TfVkSpv){ w_cp,    sz_cp,    4, 100 };
     pipes[VK_PIPE_LORA_A]                = (TfVkSpv){ w_la,    sz_la,    3, 32 };
     pipes[VK_PIPE_LORA_B_ADD]            = (TfVkSpv){ w_lb,    sz_lb,    3, 32 };
     pipes[VK_PIPE_SHARED_GUA_Q4_LORA]    = (TfVkSpv){ w_sgq4,  sz_sgq4,  10, 32 };

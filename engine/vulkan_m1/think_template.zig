@@ -156,11 +156,18 @@ pub fn decodePreservingThink(
 
 /// Incremental streaming decoder that caches everything up through the last `<think>` or `</think>`
 /// boundary, avoiding O(N^2) re-decoding of a long thinking block once the answer begins streaming.
+/// When `incremental` is enabled (opt-in via TF_VK_FAST_DECODE=1), token-local decoders (such as Qwen4's
+/// ByteLevel BPE) decode O(1) per newly arrived token while buffering at most 3 trailing incomplete UTF-8
+/// bytes, producing 100% byte-identical output to full `tokenizer.decode`.
 pub const StreamDecoder = struct {
     tokenizer: *const tok.Tokenizer,
     think_start: ?u32,
     think_end: ?u32,
     thinking_enabled: bool,
+    incremental: bool = false,
+    inc_ok: bool = true,
+    inc_tok_end: usize = 0,
+    raw_tail: std.ArrayList(u8) = .empty,
     prefix: std.ArrayList(u8) = .empty,
     prefix_tok_end: usize = 0,
     started: bool = false,
@@ -175,9 +182,59 @@ pub const StreamDecoder = struct {
         };
     }
 
+    pub fn initWithIncremental(tokenizer: *const tok.Tokenizer, thinking_enabled: bool, incremental: bool) StreamDecoder {
+        var sd = init(tokenizer, thinking_enabled);
+        sd.incremental = incremental;
+        return sd;
+    }
+
     pub fn deinit(self: *StreamDecoder, a: std.mem.Allocator) void {
+        self.raw_tail.deinit(a);
         self.prefix.deinit(a);
         self.out_buf.deinit(a);
+    }
+
+    inline fn utf8LeadNeed(b: u8) usize {
+        return switch (b) {
+            0xC2...0xDF => 2,
+            0xE0...0xEF => 3,
+            0xF0...0xF4 => 4,
+            else => 1,
+        };
+    }
+
+    /// Flush all complete UTF-8 codepoints and definitively invalid subparts from `raw_tail` into `prefix`,
+    /// retaining only a potentially-completable trailing UTF-8 prefix (0..3 bytes).
+    fn flushStableRawTail(self: *StreamDecoder, a: std.mem.Allocator) !void {
+        const buf = self.raw_tail.items;
+        const m = buf.len;
+        if (m == 0) return;
+        if (std.unicode.utf8ValidateSlice(buf)) {
+            try self.prefix.appendSlice(a, buf);
+            self.raw_tail.clearRetainingCapacity();
+            return;
+        }
+        var i: usize = 0;
+        while (i < m) {
+            const step = tok.unicode.scan(buf, i);
+            if (step.cp != null) {
+                try self.prefix.appendSlice(a, buf[i .. i + step.len]);
+                i += step.len;
+            } else {
+                const need = utf8LeadNeed(buf[i]);
+                if (i + step.len == m and step.len < need) {
+                    // Valid UTF-8 prefix truncated solely by end of buffer: hold for next token.
+                    break;
+                }
+                try self.prefix.appendSlice(a, "\u{FFFD}");
+                i += step.len;
+            }
+        }
+        if (i > 0) {
+            const rem = m - i;
+            if (rem > 0) std.mem.copyForwards(u8, self.raw_tail.items[0..rem], self.raw_tail.items[i..m]);
+            self.raw_tail.shrinkRetainingCapacity(rem);
+        }
     }
 
     /// Returns a borrowed slice of the full cumulative UTF-8 text for `ids[0..n]` (valid until next call).
@@ -187,6 +244,63 @@ pub const StreamDecoder = struct {
             const starts_with_think = ids.len > 0 and self.think_start != null and ids[0] == self.think_start.?;
             if (!starts_with_think) {
                 try self.prefix.appendSlice(a, "<think>");
+            }
+        }
+        if (self.incremental and self.inc_ok and ids.len >= self.inc_tok_end) {
+            var idx = self.inc_tok_end;
+            var fell_back = false;
+            while (idx < ids.len) : (idx += 1) {
+                const id = ids[idx];
+                const is_start = self.think_start != null and id == self.think_start.?;
+                const is_end = self.think_end != null and id == self.think_end.?;
+                if (is_start or is_end) {
+                    if (self.raw_tail.items.len > 0) {
+                        try tok.unicode.appendLossy(&self.prefix, a, self.raw_tail.items);
+                        self.raw_tail.clearRetainingCapacity();
+                    }
+                    try self.prefix.appendSlice(a, if (is_start) "<think>" else "</think>");
+                    self.prefix_tok_end = idx + 1;
+                } else {
+                    const maybe_bytes = try self.tokenizer.tokenRawBytesSkipSpecial(a, id);
+                    if (maybe_bytes) |piece| {
+                        defer a.free(piece);
+                        if (piece.len > 0) {
+                            if (self.raw_tail.items.len == 0 and std.unicode.utf8ValidateSlice(piece)) {
+                                try self.prefix.appendSlice(a, piece);
+                            } else {
+                                try self.raw_tail.appendSlice(a, piece);
+                                try self.flushStableRawTail(a);
+                            }
+                        }
+                    } else {
+                        // Non-token-local decoder: disable incremental mode and rebuild cleanly from prefix_tok_end.
+                        self.inc_ok = false;
+                        self.raw_tail.clearRetainingCapacity();
+                        self.prefix.clearRetainingCapacity();
+                        self.prefix_tok_end = 0;
+                        self.started = false;
+                        fell_back = true;
+                        break;
+                    }
+                }
+            }
+            if (!fell_back) {
+                self.inc_tok_end = ids.len;
+                if (self.raw_tail.items.len == 0) {
+                    return self.prefix.items;
+                }
+                self.out_buf.clearRetainingCapacity();
+                try self.out_buf.appendSlice(a, self.prefix.items);
+                try tok.unicode.appendLossy(&self.out_buf, a, self.raw_tail.items);
+                return self.out_buf.items;
+            }
+            // Re-apply initial <think> prefix after fallback reset.
+            if (!self.started and self.thinking_enabled) {
+                self.started = true;
+                const starts_with_think = ids.len > 0 and self.think_start != null and ids[0] == self.think_start.?;
+                if (!starts_with_think) {
+                    try self.prefix.appendSlice(a, "<think>");
+                }
             }
         }
         // Advance cached prefix across any newly arrived <think> or </think> token boundaries.

@@ -29,6 +29,7 @@ pub const Header = struct {
     /// Bit 0 (has_absent_flag): some experts are dropped (pruned) and stored as absent index entries.
     /// Bit 1 (has_sidecars_flag): some experts carry packed per-expert sidecars inside their records.
     /// Bit 2 (has_bitcos_flag): one-plane experts use variable-length BITCOS (`Gear.bitcos1_0`) matrices.
+    /// Bit 3 (has_heretic_moe_folded_flag): Heretic per-expert MoE column scales were folded offline into up_proj scales (not byte-identical).
     flags: u32 = 0,
     /// Present experts when `flags` has has_absent_flag; 0 otherwise.
     kept_entries: u32 = 0,
@@ -40,6 +41,10 @@ pub const Header = struct {
     pub fn hasBitcos(h: *const Header) bool {
         return (h.flags & has_bitcos_flag) != 0;
     }
+
+    pub fn hasHereticMoeFolded(h: *const Header) bool {
+        return (h.flags & has_heretic_moe_folded_flag) != 0;
+    }
 };
 
 /// Header flag: the pack holds absent (dropped) experts.
@@ -48,7 +53,9 @@ pub const has_absent_flag: u32 = 1;
 pub const has_sidecars_flag: u32 = 2;
 /// Header flag: one-plane experts use variable-length BITCOS (`Gear.bitcos1_0`) records.
 pub const has_bitcos_flag: u32 = 4;
-pub const known_flags: u32 = has_absent_flag | has_sidecars_flag | has_bitcos_flag;
+/// Header flag: Heretic per-expert MoE column scales were folded into up_proj row scales at pack time (non-byte-identical).
+pub const has_heretic_moe_folded_flag: u32 = 8;
+pub const known_flags: u32 = has_absent_flag | has_sidecars_flag | has_bitcos_flag | has_heretic_moe_folded_flag;
 /// Gear byte of an absent entry (both gears), with offset and byte counts 0.
 pub const absent_gear_byte: u8 = 0xFF;
 

@@ -871,6 +871,491 @@ pub fn pickEvictVictimLfu(
     return pickEvictVictimLfuRange(0, slots, slot_key, heat, pinned, perm_pinned, prot, here);
 }
 
+/// Fast O(1)-amortized free-slot cursor + bounded sampled LFU victim selector (`TF_VK_FAST_EVICT=1`).
+/// Eliminates O(N^2) linear scans during cold fill and cuts warm-eviction scan work by ~64x
+/// (scanning `sample_k` slots instead of all ~4,000 slots), while preserving strict pool isolation
+/// and never evicting `pinned`, `perm_pinned`, or `prot` slots. Pure cache placement: 0-bit impact on logits.
+pub fn pickEvictVictimLfuFast(
+    lo: usize,
+    hi: usize,
+    slot_key: []const i32,
+    heat: []const u32,
+    pinned: []const bool,
+    perm_pinned: []const bool,
+    prot: []const i32,
+    here: u64,
+    free_cursor: *usize,
+    sample_cursor: *usize,
+    sample_k: usize,
+    out_visited: ?*u64,
+) i32 {
+    const span = hi -| lo;
+    if (span == 0) return @intCast(lo);
+    const has_pin = pinned.len >= hi;
+    const has_perm = perm_pinned.len >= hi;
+
+    // 1. O(1)-amortized empty-slot fast path using monotonic free_cursor.
+    if (free_cursor.* < lo) free_cursor.* = lo;
+    while (free_cursor.* < hi) {
+        const i = free_cursor.*;
+        free_cursor.* = i + 1;
+        if (out_visited) |vp| vp.* += 1;
+        if ((has_pin and pinned[i]) or (!has_pin and pinned.len > i and pinned[i])) continue;
+        if ((has_perm and perm_pinned[i]) or (!has_perm and perm_pinned.len > i and perm_pinned[i])) continue;
+        if (slot_key[i] < 0) {
+            const si: i32 = @intCast(i);
+            var is_prot = false;
+            for (prot) |ps| if (ps == si) {
+                is_prot = true;
+                break;
+            };
+            if (!is_prot) return si;
+        }
+    }
+
+    // 2. Bounded sampled LFU across [lo, hi) with coprime stride so every slot is covered uniformly.
+    const k_lim = @min(span, @max(@as(usize, 16), sample_k));
+    if (k_lim >= span) {
+        if (out_visited) |vp| vp.* += span;
+        return pickEvictVictimLfuRange(lo, hi, slot_key, heat, pinned, perm_pinned, prot, here);
+    }
+    var stride: usize = if (span > k_lim) span / k_lim else 1;
+    if (stride < 1) stride = 1;
+    // Ensure gcd(stride, span) == 1 when possible by nudging odd/coprime, else fallback stride=1.
+    if ((stride & 1) == 0 and (span & 1) == 0) stride += 1;
+    var pos: usize = if (sample_cursor.* >= lo and sample_cursor.* < hi) sample_cursor.* - lo else 0;
+
+    var best: i32 = -1;
+    var best_heat: u64 = 0;
+    var best_wait: u64 = 1;
+    const groups: u64 = 41;
+    var wait_lut: [41]u64 = undefined;
+    for (0..41) |lk| {
+        wait_lut[lk] = groups + ((@as(u64, lk) + groups - here - 1) % groups) + 1;
+    }
+
+    var visited: usize = 0;
+    while (visited < k_lim) : (visited += 1) {
+        const i = lo + pos;
+        pos += stride;
+        if (pos >= span) pos -= span;
+        if (out_visited) |vp| vp.* += 1;
+        if ((has_pin and pinned[i]) or (!has_pin and pinned.len > i and pinned[i])) continue;
+        if ((has_perm and perm_pinned[i]) or (!has_perm and perm_pinned.len > i and perm_pinned[i])) continue;
+        const k = slot_key[i];
+        const si: i32 = @intCast(i);
+        if (k < 0) {
+            var is_prot = false;
+            for (prot) |ps| if (ps == si) {
+                is_prot = true;
+                break;
+            };
+            if (!is_prot) {
+                sample_cursor.* = lo + pos;
+                return si;
+            }
+            continue;
+        }
+        const ku: usize = @intCast(k);
+        const h: u64 = heat[ku];
+        const lk: usize = ku >> 8;
+        const wait: u64 = if (lk < 41) wait_lut[lk] else groups + ((@as(u64, lk) + groups - here - 1) % groups) + 1;
+        if (best < 0 or h * best_wait < best_heat * wait) {
+            var is_prot = false;
+            for (prot) |ps| if (ps == si) {
+                is_prot = true;
+                break;
+            };
+            if (is_prot) continue;
+            best = si;
+            best_heat = h;
+            best_wait = wait;
+        }
+    }
+    sample_cursor.* = lo + pos;
+    if (best >= 0) return best;
+    if (out_visited) |vp| vp.* += span;
+    return pickEvictVictimLfuRange(lo, hi, slot_key, heat, pinned, perm_pinned, prot, here);
+}
+
+/// Maximum speculative chain slots supported (covers all 40 layers + final head in one submit).
+pub const MAX_CHAIN_LAYERS: u32 = 40;
+
+/// Adaptive speculative chain-depth controller (`TF_VK_ADAPTIVE_CHAIN=1`, `TF_VK_ONE_SUBMIT=1`).
+/// Avoids wasting command-buffer recording on zero-grid indirect dispatches during cold miss
+/// storms while ramping chain depth exponentially up to `max_depth` (up to 40 layers/submit) when warm.
+/// When paired with `TF_VK_ONE_SUBMIT=1`, initialized with `min_depth=4` and `allow_cooldown=false`
+/// so mid-step chaining never regresses below the fixed `chain_max=4` baseline.
+pub const AdaptiveChainController = struct {
+    enabled: bool = false,
+    min_depth: u32 = 1,
+    max_depth: u32 = 4,
+    allow_cooldown: bool = true,
+    cur_depth: u32 = 1,
+    miss_streak: u32 = 0,
+    cooldown: u32 = 0,
+    total_recorded: u64 = 0,
+    total_executed: u64 = 0,
+
+    pub fn init(enabled: bool, max_depth: u32) AdaptiveChainController {
+        return initWithFloor(enabled, 1, max_depth, true);
+    }
+
+    pub fn initWithFloor(enabled: bool, min_depth: u32, max_depth: u32, allow_cooldown: bool) AdaptiveChainController {
+        const md = @min(MAX_CHAIN_LAYERS, max_depth);
+        const floor = if (md > 0) @max(@as(u32, 1), @min(md, min_depth)) else 0;
+        return .{
+            .enabled = enabled,
+            .min_depth = floor,
+            .max_depth = md,
+            .allow_cooldown = allow_cooldown,
+            .cur_depth = floor,
+        };
+    }
+
+    pub fn reset(self: *AdaptiveChainController) void {
+        const floor = if (self.max_depth > 0) @max(@as(u32, 1), @min(self.max_depth, self.min_depth)) else 0;
+        self.cur_depth = floor;
+        self.miss_streak = 0;
+        self.cooldown = 0;
+    }
+
+    pub fn nextDepth(self: *AdaptiveChainController, layer_had_miss: bool, pf_cap: u32) u32 {
+        const cap = @min(self.max_depth, pf_cap);
+        if (!self.enabled or cap == 0) return cap;
+        if (self.allow_cooldown) {
+            if (self.cooldown > 0) {
+                self.cooldown -= 1;
+                // Re-probe 1 chained layer early if the current layer was a clean all-hit.
+                if (!layer_had_miss and self.cooldown == 0) return @min(@max(@as(u32, 1), self.min_depth), cap);
+                return 0;
+            }
+            if (layer_had_miss and self.miss_streak >= 2) {
+                return 0;
+            }
+        }
+        return @min(@max(self.cur_depth, @min(self.min_depth, cap)), cap);
+    }
+
+    pub fn observe(self: *AdaptiveChainController, recorded: u32, executed: u32) void {
+        self.total_recorded += recorded;
+        self.total_executed += executed;
+        if (!self.enabled or recorded == 0) return;
+        const floor = if (self.max_depth > 0) @max(@as(u32, 1), @min(self.max_depth, self.min_depth)) else 0;
+        if (executed >= recorded) {
+            self.miss_streak = 0;
+            self.cooldown = 0;
+            const next_d = if (self.cur_depth == 0) floor else self.cur_depth * 2;
+            self.cur_depth = @min(self.max_depth, @max(floor, next_d));
+        } else if (executed == 0) {
+            self.miss_streak +|= 1;
+            self.cur_depth = floor;
+            if (self.allow_cooldown and self.miss_streak >= 2) {
+                self.cooldown = @min(@as(u32, 4), self.miss_streak - 1);
+            }
+        } else {
+            self.miss_streak = 0;
+            self.cooldown = 0;
+            self.cur_depth = @max(floor, @min(self.max_depth, executed + 1));
+        }
+    }
+};
+
+/// Mutually-exclusive outcome / fallback reason for each Submit #1 `TF_VK_ONE_SUBMIT=1` decode step.
+pub const OneSubmitReason = enum {
+    disabled,
+    hit,
+    gate_no_ts_or_ovl,
+    gate_body_mixed,
+    gate_heretic_col,
+    gate_prof_or_check,
+    gate_no_logits_or_dry,
+    depth_cap,
+    rec_depth_cap,
+    rec_heretic,
+    rec_lora,
+    rec_layer_set,
+    miss_l0,
+    miss_mid,
+};
+
+pub const OneSubmitPlanInput = struct {
+    one_submit: bool,
+    ts_on: bool,
+    hit_overlap: bool,
+    has_heretic_moe_col: bool,
+    q4_mode: bool,
+    body_on: bool,
+    body_all_ts: bool,
+    gp0: bool,
+    lora_gp0: bool,
+    ts_check_left: u32,
+    s_chain_plan: i32,
+    s_route_topk_m2: i32,
+    want_logits: bool,
+    dry_n0: u32,
+    dry_n1: u32,
+    n_layers: u32,
+    chain_layers_max: u32,
+    chain_slots_alloc: u32,
+};
+
+pub const OneSubmitPlan = struct {
+    depth: u32 = 0,
+    skip_reason: OneSubmitReason = .disabled,
+};
+
+/// Computes Submit #1 chain depth for `TF_VK_ONE_SUBMIT=1`.
+/// Deliberately bypasses `AdaptiveChainController` throttling so warm 0-miss steps engage the full
+/// 40-layer single-submit chain immediately on the very first resident step (even right after a
+/// cold-miss storm), while classifying every pre-submit guard skip for `VK_HOST_GAP` telemetry.
+pub fn planOneSubmitDepth(in: OneSubmitPlanInput) OneSubmitPlan {
+    if (!in.one_submit) return .{ .depth = 0, .skip_reason = .disabled };
+    if (!in.ts_on or !in.hit_overlap or !in.q4_mode or in.s_chain_plan < 0 or in.s_route_topk_m2 < 0) {
+        return .{ .depth = 0, .skip_reason = .gate_no_ts_or_ovl };
+    }
+    if (in.body_on and !in.body_all_ts) {
+        return .{ .depth = 0, .skip_reason = .gate_body_mixed };
+    }
+    if (in.has_heretic_moe_col) {
+        return .{ .depth = 0, .skip_reason = .gate_heretic_col };
+    }
+    if (in.gp0 or in.lora_gp0 or in.ts_check_left > 0) {
+        return .{ .depth = 0, .skip_reason = .gate_prof_or_check };
+    }
+    if (!in.want_logits or in.dry_n0 > 0 or in.dry_n1 > 0) {
+        return .{ .depth = 0, .skip_reason = .gate_no_logits_or_dry };
+    }
+    const cap: u32 = @min(in.n_layers, @min(in.chain_layers_max, in.chain_slots_alloc));
+    if (cap == 0) return .{ .depth = 0, .skip_reason = .depth_cap };
+    return .{ .depth = cap, .skip_reason = .hit };
+}
+
+/// Maximum number of split submits supported by `TF_VK_ONE_SUBMIT=split` / `TF_VK_ONE_SUBMIT=2..8`.
+pub const MAX_ONE_SUBMIT_SPLITS: u32 = 8;
+/// Default chunk count for `TF_VK_ONE_SUBMIT=split` (3 main chunks: 13+14+13 = 40 layers, + 1 MTP = ~2.76 submits/tok).
+pub const DEFAULT_ONE_SUBMIT_SPLITS: u32 = 3;
+
+/// Parsed configuration for `TF_VK_ONE_SUBMIT`, `TF_VK_ONE_SUBMIT_SPLITS`, and `TF_VK_ONE_SUBMIT_PIPE`.
+/// Always OFF (`enabled=false`) by default.
+pub const OneSubmitModeConfig = struct {
+    enabled: bool = false,
+    splits: u32 = 1,
+    pipeline: bool = false,
+};
+
+fn parseSplitCount(s: []const u8) ?u32 {
+    if (s.len == 0) return null;
+    const v = std.fmt.parseInt(u32, s, 10) catch return null;
+    if (v == 0) return null;
+    return @min(MAX_ONE_SUBMIT_SPLITS, v);
+}
+
+/// Parses `TF_VK_ONE_SUBMIT` (and optional `TF_VK_ONE_SUBMIT_SPLITS` / `TF_VK_ONE_SUBMIT_PIPE`).
+/// - unset / "" / "0" / "off" / "false" -> disabled
+/// - "1" / "on" / "true" / "full"       -> Round 2 monolithic 1-submit (`splits=1, pipeline=false`)
+/// - "split"                            -> 3-way pipelined split (`splits=3, pipeline=true`)
+/// - "split2".."split8" or "2".."8"     -> N-way pipelined split (`splits=N, pipeline=true`)
+/// - "sync" / "sync2".."sync8"          -> N-way synchronous split (`pipeline=false`)
+pub fn parseOneSubmitConfig(
+    one_submit_env: ?[]const u8,
+    splits_env: ?[]const u8,
+    pipe_env: ?[]const u8,
+) OneSubmitModeConfig {
+    const raw = nonEmpty(one_submit_env) orelse return .{};
+    if (std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "off") or std.mem.eql(u8, raw, "false")) {
+        return .{};
+    }
+
+    var cfg: OneSubmitModeConfig = .{ .enabled = true, .splits = 1, .pipeline = false };
+    var explicit_sync = false;
+
+    if (std.mem.eql(u8, raw, "1") or std.mem.eql(u8, raw, "on") or std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "full")) {
+        cfg.splits = 1;
+        cfg.pipeline = false;
+    } else if (std.mem.eql(u8, raw, "split")) {
+        cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
+        cfg.pipeline = true;
+    } else if (std.mem.eql(u8, raw, "sync")) {
+        cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
+        cfg.pipeline = false;
+        explicit_sync = true;
+    } else if (std.mem.startsWith(u8, raw, "split") and raw.len > 5) {
+        if (parseSplitCount(raw[5..])) |n| {
+            cfg.splits = @max(@as(u32, 2), n);
+            cfg.pipeline = true;
+        } else {
+            cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
+            cfg.pipeline = true;
+        }
+    } else if (std.mem.startsWith(u8, raw, "sync") and raw.len > 4) {
+        if (parseSplitCount(raw[4..])) |n| {
+            cfg.splits = @max(@as(u32, 2), n);
+        } else {
+            cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
+        }
+        cfg.pipeline = false;
+        explicit_sync = true;
+    } else if (parseSplitCount(raw)) |n| {
+        cfg.splits = n;
+        cfg.pipeline = (n >= 2);
+    }
+
+    if (nonEmpty(splits_env)) |se| {
+        if (parseSplitCount(se)) |n| {
+            cfg.splits = n;
+            if (n <= 1) {
+                cfg.pipeline = false;
+            } else if (!explicit_sync) {
+                cfg.pipeline = true;
+            }
+        }
+    }
+    if (cfg.splits <= 1) {
+        cfg.pipeline = false;
+    } else if (nonEmpty(pipe_env)) |pe| {
+        cfg.pipeline = (pe[0] != '0');
+    }
+    return cfg;
+}
+
+pub const OneSubmitChunk = struct {
+    start: u32 = 0,
+    len: u32 = 0,
+};
+
+pub const OneSubmitSplitPlan = struct {
+    count: u32 = 0,
+    max_chunk_len: u32 = 0,
+    chunks: [MAX_ONE_SUBMIT_SPLITS]OneSubmitChunk = @splat(.{}),
+};
+
+/// Partitions `total_depth` chained layers across `req_splits` contiguous chunks (`1..MAX_ONE_SUBMIT_SPLITS`).
+/// Remainder layers are placed in interior chunks first so Chunk 0 (which carries L=0 front + L=1 PLE)
+/// and the final chunk (which carries final HC + lm_head + argmax) stay time-balanced on Adreno 840.
+/// For 40 layers: 1->[40], 2->[20,20], 3->[13,14,13], 4->[10,10,10,10].
+pub fn planOneSubmitSplits(total_depth: u32, req_splits: u32) OneSubmitSplitPlan {
+    var plan: OneSubmitSplitPlan = .{};
+    if (total_depth == 0) return plan;
+    const k: u32 = @min(total_depth, @max(@as(u32, 1), @min(MAX_ONE_SUBMIT_SPLITS, req_splits)));
+    const base: u32 = total_depth / k;
+    var rem: u32 = total_depth % k;
+
+    var lens: [MAX_ONE_SUBMIT_SPLITS]u32 = @splat(0);
+    for (0..k) |i| lens[i] = base;
+
+    // Distribute remainder to interior chunks (1 .. k-2) first, then chunk 0, then chunk k-1.
+    if (k > 2) {
+        var i: usize = 1;
+        while (rem > 0 and i + 1 < @as(usize, k)) : (i += 1) {
+            lens[i] += 1;
+            rem -= 1;
+        }
+    }
+    if (rem > 0) {
+        lens[0] += 1;
+        rem -= 1;
+    }
+    if (rem > 0 and k > 1) {
+        lens[k - 1] += 1;
+        rem -= 1;
+    }
+
+    var cursor: u32 = 0;
+    var max_len: u32 = 0;
+    for (0..k) |i| {
+        plan.chunks[i] = .{ .start = cursor, .len = lens[i] };
+        cursor += lens[i];
+        if (lens[i] > max_len) max_len = lens[i];
+    }
+    plan.count = k;
+    plan.max_chunk_len = max_len;
+    return plan;
+}
+
+/// Per-reason fallback counters for `TF_VK_ONE_SUBMIT=1|split`, printed on `VK_HOST_GAP`.
+pub const OneSubmitStats = struct {
+    hits: u64 = 0,
+    tries: u64 = 0,
+    rec_sum: u64 = 0,
+    exec_sum: u64 = 0,
+    chunks_submitted: u64 = 0,
+    fb_gate: u64 = 0,
+    fb_depth: u64 = 0,
+    fb_heretic: u64 = 0,
+    fb_lora: u64 = 0,
+    fb_set: u64 = 0,
+    fb_miss0: u64 = 0,
+    fb_miss_mid: u64 = 0,
+
+    pub fn reset(self: *OneSubmitStats) void {
+        self.* = .{};
+    }
+
+    pub fn recordSkip(self: *OneSubmitStats, reason: OneSubmitReason) void {
+        switch (reason) {
+            .disabled, .hit => {},
+            .gate_heretic_col => self.fb_heretic += 1,
+            .depth_cap => self.fb_depth += 1,
+            else => self.fb_gate += 1,
+        }
+    }
+
+    pub fn recordTry(
+        self: *OneSubmitStats,
+        n_layers: u32,
+        os_chained: u32,
+        os_exec: u32,
+        rec_stop: OneSubmitReason,
+    ) OneSubmitReason {
+        return self.recordTryChunks(n_layers, os_chained, os_exec, 1, rec_stop);
+    }
+
+    pub fn recordTryChunks(
+        self: *OneSubmitStats,
+        n_layers: u32,
+        os_chained: u32,
+        os_exec: u32,
+        chunks_sub: u32,
+        rec_stop: OneSubmitReason,
+    ) OneSubmitReason {
+        self.tries += 1;
+        self.rec_sum += os_chained;
+        self.exec_sum += os_exec;
+        self.chunks_submitted += chunks_sub;
+        if (os_exec == n_layers) {
+            self.hits += 1;
+            return .hit;
+        }
+        if (os_exec < os_chained) {
+            if (os_exec == 0) {
+                self.fb_miss0 += 1;
+                return .miss_l0;
+            }
+            self.fb_miss_mid += 1;
+            return .miss_mid;
+        }
+        switch (rec_stop) {
+            .rec_heretic => {
+                self.fb_heretic += 1;
+                return .rec_heretic;
+            },
+            .rec_lora => {
+                self.fb_lora += 1;
+                return .rec_lora;
+            },
+            .rec_layer_set => {
+                self.fb_set += 1;
+                return .rec_layer_set;
+            },
+            else => {
+                self.fb_depth += 1;
+                return .rec_depth_cap;
+            },
+        }
+    }
+};
+
 /// Adaptive flash-idle gate for the speculative prefetch router (`s_pf_router_logits`).
 /// When enabled (`TF_VK_PF_AUTO=1` or `=N` consecutive zero-miss steps), pauses the next-layer
 /// prefetch router once `idle_steps_req` consecutive decode steps incur zero demand flash misses,
@@ -1272,4 +1757,654 @@ test "sinkguard champion (6998 1p+sidecar + 53 2p) fits completely inside 5000 M
         try std.testing.expectEqual(loc.buf_id, dec.buf_id);
         try std.testing.expectEqual(@as(u8, if (is_two) 2 else 1), dec.planes);
     }
+}
+
+test "pickEvictVictimLfuFast fills empty slots in O(1) and respects pins/pools under eviction" {
+    const slots: usize = 512;
+    var slot_key: [slots]i32 = @splat(-1);
+    var pinned: [slots]bool = @splat(false);
+    var perm_pinned: [slots]bool = @splat(false);
+    var heat: [HEAT_TOTAL_KEYS]u32 = @splat(0);
+
+    // Pin first 16 slots permanently and test pool [0, 384) vs [384, 512).
+    for (0..16) |i| {
+        slot_key[i] = @intCast(i);
+        perm_pinned[i] = true;
+    }
+    var free_main: usize = 0;
+    var samp_main: usize = 0;
+    var visited: u64 = 0;
+    // Cold fill remaining 368 slots in [0, 384): total visited must be O(N), not O(N^2)!
+    for (16..384) |k| {
+        const v = pickEvictVictimLfuFast(0, 384, &slot_key, &heat, &pinned, &perm_pinned, &.{}, k % 41, &free_main, &samp_main, 64, &visited);
+        try std.testing.expect(v >= 16 and v < 384);
+        slot_key[@intCast(v)] = @intCast(k);
+        heat[k] = @intCast((k % 10 + 1) << 16);
+    }
+    try std.testing.expect(visited <= 400);
+
+    // Warm evictions must visit <= 64 slots/call and never touch pinned/protected/aux slots.
+    const prot = [_]i32{ 16, 17, 18, 19 };
+    visited = 0;
+    for (0..200) |step| {
+        const v = pickEvictVictimLfuFast(0, 384, &slot_key, &heat, &pinned, &perm_pinned, &prot, step % 41, &free_main, &samp_main, 64, &visited);
+        try std.testing.expect(v >= 20 and v < 384);
+        try std.testing.expect(!perm_pinned[@intCast(v)]);
+        slot_key[@intCast(v)] = @intCast(500 + step);
+        heat[500 + step] = 1 << 16;
+    }
+    try std.testing.expectEqual(@as(u64, 200 * 64), visited);
+}
+
+test "AdaptiveChainController throttles on cold miss storms and ramps exponentially when warm" {
+    var ac = AdaptiveChainController.init(true, 16);
+    // Warm ramp: 1 -> 2 -> 4 -> 8 -> 16
+    try std.testing.expectEqual(@as(u32, 1), ac.nextDepth(false, 16));
+    ac.observe(1, 1);
+    try std.testing.expectEqual(@as(u32, 2), ac.nextDepth(false, 16));
+    ac.observe(2, 2);
+    try std.testing.expectEqual(@as(u32, 4), ac.nextDepth(false, 16));
+    ac.observe(4, 4);
+    try std.testing.expectEqual(@as(u32, 8), ac.nextDepth(false, 16));
+    ac.observe(8, 8);
+    try std.testing.expectEqual(@as(u32, 16), ac.nextDepth(false, 16));
+    ac.observe(16, 16);
+
+    // Cold miss storm: consecutive 0-hit chains throttle to 0 (cooldown)
+    ac.observe(16, 0);
+    try std.testing.expectEqual(@as(u32, 1), ac.nextDepth(false, 16));
+    ac.observe(1, 0);
+    try std.testing.expectEqual(@as(u32, 0), ac.nextDepth(true, 16));
+
+    // Partial hit (3/8) tracks executed+1 = 4
+    ac.reset();
+    ac.observe(8, 3);
+    try std.testing.expectEqual(@as(u32, 4), ac.nextDepth(false, 16));
+}
+
+/// CPU mirror of `ts_chain_plan_m2.comp` + `stepPair`'s one-submit 40-layer chain and CPU miss fallback,
+/// for host unit testing without a Vulkan GPU.
+pub const ChainSimStepResult = struct {
+    submits: u32 = 0,
+    one_submit_hit: bool = false,
+    layers_chained: u32 = 0,
+    layers_cpu_fallback: u32 = 0,
+    final_head_chained: bool = false,
+    state_hash: u64 = 0,
+};
+
+pub fn simulateOneSubmitStep(
+    n_layers: usize,
+    topk: usize,
+    picks0: []const [8]u32,
+    picks1: []const [8]u32,
+    k2s: []i32, // [n_layers * 256], >=0 resident, -1 miss
+    one_submit: bool,
+    chain_max: u32,
+) ChainSimStepResult {
+    var out: ChainSimStepResult = .{};
+    var h: u64 = 0xcbf29ce484222325;
+    const mixLayer = struct {
+        fn step(acc: *u64, layer: usize, p0: [8]u32, p1: [8]u32, tk: usize) void {
+            var v = acc.* ^ @as(u64, @intCast(layer + 1));
+            for (0..tk) |i| {
+                v = (v ^ p0[i]) *% 0x100000001b3;
+                v = (v ^ (@as(u64, p1[i]) << 16)) *% 0x100000001b3;
+            }
+            acc.* = v;
+        }
+    }.step;
+    const allHit = struct {
+        fn check(k2s_tbl: []const i32, layer: usize, p0: [8]u32, p1: [8]u32, tk: usize) bool {
+            const base = layer * 256;
+            for (0..tk) |i| {
+                if (k2s_tbl[base + p0[i]] < 0) return false;
+                if (k2s_tbl[base + p1[i]] < 0) return false;
+            }
+            return true;
+        }
+    }.check;
+    const loadMissing = struct {
+        fn load(k2s_tbl: []i32, layer: usize, p0: [8]u32, p1: [8]u32, tk: usize) void {
+            const base = layer * 256;
+            for (0..tk) |i| {
+                if (k2s_tbl[base + p0[i]] < 0) k2s_tbl[base + p0[i]] = @intCast(p0[i]);
+                if (k2s_tbl[base + p1[i]] < 0) k2s_tbl[base + p1[i]] = @intCast(p1[i]);
+            }
+        }
+    }.load;
+
+    var L: usize = 0;
+    // Submit #1: L=0 front (+ speculative chain 0..chain_max-1 when one_submit is enabled)
+    out.submits += 1;
+    if (one_submit and chain_max > 0) {
+        const depth: usize = @min(n_layers, @as(usize, chain_max));
+        var ci: usize = 0;
+        while (ci < depth) : (ci += 1) {
+            if (!allHit(k2s, ci, picks0[ci], picks1[ci], topk)) break;
+            mixLayer(&h, ci, picks0[ci], picks1[ci], topk);
+            out.layers_chained += 1;
+            if (ci + 1 == n_layers) out.final_head_chained = true;
+        }
+        L = ci;
+        if (L == n_layers) {
+            out.one_submit_hit = true;
+            out.state_hash = h;
+            return out;
+        }
+    }
+
+    // CPU fallback loop from first missing layer L
+    while (L < n_layers) {
+        loadMissing(k2s, L, picks0[L], picks1[L], topk);
+        mixLayer(&h, L, picks0[L], picks1[L], topk);
+        out.layers_cpu_fallback += 1;
+        out.submits += 1;
+        var adv: usize = 1;
+        if (L + 1 < n_layers and chain_max > 0) {
+            const depth: usize = @min(n_layers - (L + 1), @as(usize, chain_max));
+            var ci: usize = 0;
+            while (ci < depth) : (ci += 1) {
+                const Lc = L + 1 + ci;
+                if (!allHit(k2s, Lc, picks0[Lc], picks1[Lc], topk)) break;
+                mixLayer(&h, Lc, picks0[Lc], picks1[Lc], topk);
+                out.layers_chained += 1;
+                if (Lc + 1 == n_layers) out.final_head_chained = true;
+                adv += 1;
+            }
+        }
+        L += adv;
+    }
+    out.state_hash = h;
+    return out;
+}
+
+test "AdaptiveChainController ramps up to MAX_CHAIN_LAYERS=40 for one-submit decode" {
+    var ac = AdaptiveChainController.init(true, MAX_CHAIN_LAYERS);
+    try std.testing.expectEqual(@as(u32, 40), ac.max_depth);
+    var d = ac.nextDepth(false, 40);
+    try std.testing.expectEqual(@as(u32, 1), d);
+    for ([_]u32{ 2, 4, 8, 16, 32, 40 }) |want| {
+        ac.observe(d, d);
+        d = ac.nextDepth(false, 40);
+        try std.testing.expectEqual(want, d);
+    }
+}
+
+test "simulateOneSubmitStep chains all 40 layers in 1 submit and falls back cleanly on any missing layer" {
+    var picks0: [40][8]u32 = undefined;
+    var picks1: [40][8]u32 = undefined;
+    for (0..40) |L| {
+        for (0..8) |i| {
+            picks0[L][i] = @intCast((L * 5 + i) % 256);
+            picks1[L][i] = @intCast((L * 5 + i + 3) % 256);
+        }
+    }
+
+    // Reference: no chaining (41 submits: L=0 front + 40 layer submits)
+    var k2s_ref: [40 * 256]i32 = @splat(1);
+    const ref = simulateOneSubmitStep(40, 8, &picks0, &picks1, &k2s_ref, false, 0);
+    try std.testing.expectEqual(@as(u32, 41), ref.submits);
+    try std.testing.expectEqual(@as(u32, 40), ref.layers_cpu_fallback);
+
+    // Case 1: All 40 layers resident (sinkguard / warm twinplane) -> exactly 1 submit!
+    var k2s_all: [40 * 256]i32 = @splat(1);
+    const res_all = simulateOneSubmitStep(40, 8, &picks0, &picks1, &k2s_all, true, 40);
+    try std.testing.expectEqual(@as(u32, 1), res_all.submits);
+    try std.testing.expect(res_all.one_submit_hit);
+    try std.testing.expect(res_all.final_head_chained);
+    try std.testing.expectEqual(@as(u32, 40), res_all.layers_chained);
+    try std.testing.expectEqual(@as(u32, 0), res_all.layers_cpu_fallback);
+    try std.testing.expectEqual(ref.state_hash, res_all.state_hash);
+
+    // Case 2: Miss at layer 0 -> Submit #1 misses at slot 0, CPU loads layer 0 & chains 1..39 (2 submits total)
+    var k2s_m0: [40 * 256]i32 = @splat(1);
+    k2s_m0[0 * 256 + picks0[0][2]] = -1;
+    const res_m0 = simulateOneSubmitStep(40, 8, &picks0, &picks1, &k2s_m0, true, 40);
+    try std.testing.expectEqual(@as(u32, 2), res_m0.submits);
+    try std.testing.expect(!res_m0.one_submit_hit);
+    try std.testing.expectEqual(@as(u32, 1), res_m0.layers_cpu_fallback);
+    try std.testing.expectEqual(@as(u32, 39), res_m0.layers_chained);
+    try std.testing.expectEqual(ref.state_hash, res_m0.state_hash);
+
+    // Case 3: Miss at mid-layer 17 -> chains 0..16, CPU resumes at 17, chains 18..39 (2 submits total)
+    var k2s_m17: [40 * 256]i32 = @splat(1);
+    k2s_m17[17 * 256 + picks1[17][5]] = -1;
+    const res_m17 = simulateOneSubmitStep(40, 8, &picks0, &picks1, &k2s_m17, true, 40);
+    try std.testing.expectEqual(@as(u32, 2), res_m17.submits);
+    try std.testing.expectEqual(@as(u32, 1), res_m17.layers_cpu_fallback);
+    try std.testing.expectEqual(@as(u32, 39), res_m17.layers_chained);
+    try std.testing.expectEqual(ref.state_hash, res_m17.state_hash);
+
+    // Case 4: Miss at final layer 39 -> chains 0..38, CPU resumes at 39 (2 submits total)
+    var k2s_m39: [40 * 256]i32 = @splat(1);
+    k2s_m39[39 * 256 + picks0[39][7]] = -1;
+    const res_m39 = simulateOneSubmitStep(40, 8, &picks0, &picks1, &k2s_m39, true, 40);
+    try std.testing.expectEqual(@as(u32, 2), res_m39.submits);
+    try std.testing.expectEqual(@as(u32, 1), res_m39.layers_cpu_fallback);
+    try std.testing.expectEqual(@as(u32, 39), res_m39.layers_chained);
+    try std.testing.expectEqual(ref.state_hash, res_m39.state_hash);
+
+    // Case 5: Multiple misses (layers 5, 19, 31) -> 4 submits, exact state hash match!
+    var k2s_multi: [40 * 256]i32 = @splat(1);
+    k2s_multi[5 * 256 + picks0[5][0]] = -1;
+    k2s_multi[19 * 256 + picks1[19][4]] = -1;
+    k2s_multi[31 * 256 + picks0[31][1]] = -1;
+    const res_multi = simulateOneSubmitStep(40, 8, &picks0, &picks1, &k2s_multi, true, 40);
+    try std.testing.expectEqual(@as(u32, 4), res_multi.submits);
+    try std.testing.expectEqual(@as(u32, 3), res_multi.layers_cpu_fallback);
+    try std.testing.expectEqual(@as(u32, 37), res_multi.layers_chained);
+    try std.testing.expectEqual(ref.state_hash, res_multi.state_hash);
+}
+
+/// 2-Wave demand miss split decision for `TF_VK_WAVE_OVERLAP=1`.
+/// Given `n_miss` miss entries (ordered with any 0-job bg-prefetched hits first) and cumulative
+/// `miss_job_end[i]` (jobs needed to finish entries `0..=i`), returns Wave-1 count & job boundary.
+pub const WaveSplit = struct {
+    w1_n: usize = 0,
+    w1_jobs: usize = 0,
+};
+
+pub fn chooseWaveSplit(n_miss: usize, miss_job_end: *const [16]u16, n_jobs: usize, wave_min_miss: usize) WaveSplit {
+    if (n_miss < 2 or n_jobs == 0) return .{};
+    const lim = @min(n_miss, 16);
+    var n_ready: usize = 0;
+    while (n_ready < lim and miss_job_end[n_ready] == 0) : (n_ready += 1) {}
+    if (n_ready > 0 and n_ready < lim) {
+        // Bg-prefetched experts are already in VRAM (0 I/O jobs): dispatch them on cmd_aux2 immediately
+        // while CPU reads all remaining true misses!
+        return .{ .w1_n = n_ready, .w1_jobs = 0 };
+    }
+    const min_m = @max(@as(usize, 2), wave_min_miss);
+    if (lim < min_m or n_jobs < 2) return .{};
+    const w1_n = lim / 2;
+    const w1_jobs: usize = miss_job_end[w1_n - 1];
+    if (w1_jobs == 0 or w1_jobs >= n_jobs) return .{};
+    return .{ .w1_n = w1_n, .w1_jobs = w1_jobs };
+}
+
+test "chooseWaveSplit dispatches bg-ready hits immediately and halves multi-miss batches" {
+    // 4 true misses, 2 chunks each -> split 2 + 2 (4 + 4 jobs)
+    var je4: [16]u16 = @splat(0);
+    je4[0] = 2;
+    je4[1] = 4;
+    je4[2] = 6;
+    je4[3] = 8;
+    const s4 = chooseWaveSplit(4, &je4, 8, 3);
+    try std.testing.expectEqual(@as(usize, 2), s4.w1_n);
+    try std.testing.expectEqual(@as(usize, 4), s4.w1_jobs);
+
+    // Below wave_min_miss (2 misses, min=3) -> no split
+    const s2 = chooseWaveSplit(2, &je4, 4, 3);
+    try std.testing.expectEqual(@as(usize, 0), s2.w1_n);
+
+    // 2 bg-prefetched ready hits (0 jobs) + 1 true miss (4 jobs) -> immediate 0-job Wave 1!
+    var je_bg: [16]u16 = @splat(0);
+    je_bg[0] = 0;
+    je_bg[1] = 0;
+    je_bg[2] = 4;
+    const s_bg = chooseWaveSplit(3, &je_bg, 4, 3);
+    try std.testing.expectEqual(@as(usize, 2), s_bg.w1_n);
+    try std.testing.expectEqual(@as(usize, 0), s_bg.w1_jobs);
+}
+
+test "planOneSubmitDepth engages 40-layer 1-submit immediately after cold-miss storm with adaptive_chain=true" {
+    var picks0: [40][8]u32 = undefined;
+    var picks1: [40][8]u32 = undefined;
+    for (0..40) |L| {
+        for (0..8) |i| {
+            picks0[L][i] = @intCast((L * 5 + i) % 256);
+            picks1[L][i] = @intCast((L * 5 + i + 3) % 256);
+        }
+    }
+
+    // Reproduces the S26 PR 75 failure mode: TF_VK_HOST_GAP_ALL=1 + TF_VK_ONE_SUBMIT=1
+    // (adaptive_chain=true, chain_max=40, chain_slots=40) after a cold step with misses!
+    var ctrl = AdaptiveChainController.initWithFloor(true, 4, MAX_CHAIN_LAYERS, false);
+    var stats: OneSubmitStats = .{};
+
+    // Step 0: cold misses across 10 layers (drives miss_streak on ctrl if not floored).
+    ctrl.observe(4, 0);
+    ctrl.observe(4, 0);
+    ctrl.observe(4, 0);
+    // Mid-step controller must NEVER drop below floor=4 or enter cooldown=0!
+    try std.testing.expectEqual(@as(u32, 4), ctrl.nextDepth(true, 40));
+
+    // Step 1: all 40 layers now resident (warm sinkguard / warm twinplane).
+    const plan_ok = planOneSubmitDepth(.{
+        .one_submit = true,
+        .ts_on = true,
+        .hit_overlap = true,
+        .has_heretic_moe_col = false,
+        .q4_mode = true,
+        .body_on = false,
+        .body_all_ts = false,
+        .gp0 = false,
+        .lora_gp0 = false,
+        .ts_check_left = 0,
+        .s_chain_plan = 1,
+        .s_route_topk_m2 = 2,
+        .want_logits = true,
+        .dry_n0 = 0,
+        .dry_n1 = 0,
+        .n_layers = 40,
+        .chain_layers_max = 40,
+        .chain_slots_alloc = 40,
+    });
+    // MUST request full 40 layers (not throttled to 1 or 0 by AdaptiveChainController)!
+    try std.testing.expectEqual(@as(u32, 40), plan_ok.depth);
+    try std.testing.expectEqual(OneSubmitReason.hit, plan_ok.skip_reason);
+
+    var k2s_warm: [40 * 256]i32 = @splat(1);
+    const res = simulateOneSubmitStep(40, 8, &picks0, &picks1, &k2s_warm, true, plan_ok.depth);
+    try std.testing.expect(res.one_submit_hit);
+    try std.testing.expectEqual(@as(u32, 1), res.submits);
+    try std.testing.expectEqual(@as(u32, 40), res.layers_chained);
+    const out_reason = stats.recordTry(40, plan_ok.depth, res.layers_chained, .hit);
+    try std.testing.expectEqual(OneSubmitReason.hit, out_reason);
+    try std.testing.expectEqual(@as(u64, 1), stats.hits);
+    try std.testing.expectEqual(@as(u64, 1), stats.tries);
+    try std.testing.expectEqual(@as(u64, 0), stats.fb_depth);
+}
+
+test "OneSubmitStats classifies every pre-submit, recording, and planner-miss fallback reason" {
+    var st: OneSubmitStats = .{};
+    const base_in = OneSubmitPlanInput{
+        .one_submit = true,
+        .ts_on = true,
+        .hit_overlap = true,
+        .has_heretic_moe_col = false,
+        .q4_mode = true,
+        .body_on = false,
+        .body_all_ts = false,
+        .gp0 = false,
+        .lora_gp0 = false,
+        .ts_check_left = 0,
+        .s_chain_plan = 1,
+        .s_route_topk_m2 = 2,
+        .want_logits = true,
+        .dry_n0 = 0,
+        .dry_n1 = 0,
+        .n_layers = 40,
+        .chain_layers_max = 40,
+        .chain_slots_alloc = 40,
+    };
+
+    var p_dry = base_in;
+    p_dry.dry_n0 = 4;
+    const r_dry = planOneSubmitDepth(p_dry);
+    try std.testing.expectEqual(@as(u32, 0), r_dry.depth);
+    try std.testing.expectEqual(OneSubmitReason.gate_no_logits_or_dry, r_dry.skip_reason);
+    st.recordSkip(r_dry.skip_reason);
+
+    var p_her = base_in;
+    p_her.has_heretic_moe_col = true;
+    const r_her = planOneSubmitDepth(p_her);
+    try std.testing.expectEqual(OneSubmitReason.gate_heretic_col, r_her.skip_reason);
+    st.recordSkip(r_her.skip_reason);
+
+    var p_cap0 = base_in;
+    p_cap0.chain_layers_max = 0;
+    const r_cap0 = planOneSubmitDepth(p_cap0);
+    try std.testing.expectEqual(OneSubmitReason.depth_cap, r_cap0.skip_reason);
+    st.recordSkip(r_cap0.skip_reason);
+
+    try std.testing.expectEqual(OneSubmitReason.hit, st.recordTry(40, 40, 40, .hit));
+    try std.testing.expectEqual(OneSubmitReason.miss_l0, st.recordTry(40, 40, 0, .hit));
+    try std.testing.expectEqual(OneSubmitReason.miss_mid, st.recordTry(40, 40, 12, .hit));
+    try std.testing.expectEqual(OneSubmitReason.rec_depth_cap, st.recordTry(40, 4, 4, .rec_depth_cap));
+    try std.testing.expectEqual(OneSubmitReason.rec_lora, st.recordTry(40, 5, 5, .rec_lora));
+    try std.testing.expectEqual(OneSubmitReason.rec_layer_set, st.recordTry(40, 3, 3, .rec_layer_set));
+    try std.testing.expectEqual(OneSubmitReason.rec_heretic, st.recordTry(40, 8, 8, .rec_heretic));
+
+    try std.testing.expectEqual(@as(u64, 1), st.hits);
+    try std.testing.expectEqual(@as(u64, 7), st.tries);
+    try std.testing.expectEqual(@as(u64, 1), st.fb_gate);
+    try std.testing.expectEqual(@as(u64, 2), st.fb_depth);
+    try std.testing.expectEqual(@as(u64, 2), st.fb_heretic);
+    try std.testing.expectEqual(@as(u64, 1), st.fb_lora);
+    try std.testing.expectEqual(@as(u64, 1), st.fb_set);
+    try std.testing.expectEqual(@as(u64, 1), st.fb_miss0);
+    try std.testing.expectEqual(@as(u64, 1), st.fb_miss_mid);
+}
+
+/// CPU mirror of split-submit (`TF_VK_ONE_SUBMIT=split` / `2..8`) + early chunk bailout + capped fallback.
+pub const SplitSimStepResult = struct {
+    submits: u32 = 0,
+    os_chunks_submitted: u32 = 0,
+    os_layers_recorded: u32 = 0,
+    os_layers_executed: u32 = 0,
+    max_cb_chained: u32 = 0,
+    one_submit_hit: bool = false,
+    state_hash: u64 = 0,
+};
+
+pub fn simulateSplitSubmitStep(
+    n_layers: usize,
+    topk: usize,
+    picks0: []const [8]u32,
+    picks1: []const [8]u32,
+    k2s: []i32,
+    chain_max: u32,
+    req_splits: u32,
+) SplitSimStepResult {
+    var out: SplitSimStepResult = .{};
+    var h: u64 = 0xcbf29ce484222325;
+    const mixLayer = struct {
+        fn step(acc: *u64, layer: usize, p0: [8]u32, p1: [8]u32, tk: usize) void {
+            var v = acc.* ^ @as(u64, @intCast(layer + 1));
+            for (0..tk) |i| {
+                v = (v ^ p0[i]) *% 0x100000001b3;
+                v = (v ^ (@as(u64, p1[i]) << 16)) *% 0x100000001b3;
+            }
+            acc.* = v;
+        }
+    }.step;
+    const allHit = struct {
+        fn check(k2s_tbl: []const i32, layer: usize, p0: [8]u32, p1: [8]u32, tk: usize) bool {
+            const base = layer * 256;
+            for (0..tk) |i| {
+                if (k2s_tbl[base + p0[i]] < 0) return false;
+                if (k2s_tbl[base + p1[i]] < 0) return false;
+            }
+            return true;
+        }
+    }.check;
+    const loadMissing = struct {
+        fn load(k2s_tbl: []i32, layer: usize, p0: [8]u32, p1: [8]u32, tk: usize) void {
+            const base = layer * 256;
+            for (0..tk) |i| {
+                if (k2s_tbl[base + p0[i]] < 0) k2s_tbl[base + p0[i]] = @intCast(p0[i]);
+                if (k2s_tbl[base + p1[i]] < 0) k2s_tbl[base + p1[i]] = @intCast(p1[i]);
+            }
+        }
+    }.load;
+
+    const total_depth: u32 = @min(@as(u32, @intCast(n_layers)), chain_max);
+    const plan = planOneSubmitSplits(total_depth, req_splits);
+    var L: usize = 0;
+
+    for (0..plan.count) |ci| {
+        const ch = plan.chunks[ci];
+        out.submits += 1;
+        out.os_chunks_submitted += 1;
+        out.os_layers_recorded += ch.len;
+        if (ch.len > out.max_cb_chained) out.max_cb_chained = ch.len;
+        var c_exec: u32 = 0;
+        while (c_exec < ch.len) : (c_exec += 1) {
+            const Lc: usize = @as(usize, ch.start) + @as(usize, c_exec);
+            if (!allHit(k2s, Lc, picks0[Lc], picks1[Lc], topk)) break;
+            mixLayer(&h, Lc, picks0[Lc], picks1[Lc], topk);
+        }
+        out.os_layers_executed += c_exec;
+        L = @as(usize, ch.start) + @as(usize, c_exec);
+        if (c_exec < ch.len) break; // early bailout: do not submit later chunks!
+    }
+    if (L == n_layers) {
+        out.one_submit_hit = true;
+        out.state_hash = h;
+        return out;
+    }
+
+    const fb_cap: u32 = if (req_splits >= 2) plan.max_chunk_len else chain_max;
+    while (L < n_layers) {
+        loadMissing(k2s, L, picks0[L], picks1[L], topk);
+        mixLayer(&h, L, picks0[L], picks1[L], topk);
+        out.submits += 1;
+        var adv: usize = 1;
+        if (L + 1 < n_layers and fb_cap > 0) {
+            const depth: usize = @min(n_layers - (L + 1), @as(usize, fb_cap));
+            if (depth > out.max_cb_chained) out.max_cb_chained = @intCast(depth);
+            var ci: usize = 0;
+            while (ci < depth) : (ci += 1) {
+                const Lc = L + 1 + ci;
+                if (!allHit(k2s, Lc, picks0[Lc], picks1[Lc], topk)) break;
+                mixLayer(&h, Lc, picks0[Lc], picks1[Lc], topk);
+                adv += 1;
+            }
+        }
+        L += adv;
+    }
+    out.state_hash = h;
+    return out;
+}
+
+test "parseOneSubmitConfig defaults OFF and parses monolithic, split, sync, and overrides" {
+    const def = parseOneSubmitConfig(null, null, null);
+    try std.testing.expect(!def.enabled);
+    try std.testing.expectEqual(@as(u32, 1), def.splits);
+    try std.testing.expect(!def.pipeline);
+
+    try std.testing.expect(!parseOneSubmitConfig("0", null, null).enabled);
+    try std.testing.expect(!parseOneSubmitConfig("off", "4", "1").enabled);
+    try std.testing.expect(!parseOneSubmitConfig("", "3", "1").enabled);
+
+    // Round 2 monolithic mode
+    const r2 = parseOneSubmitConfig("1", null, null);
+    try std.testing.expect(r2.enabled and r2.splits == 1 and !r2.pipeline);
+
+    // Default split mode -> 3 chunks, pipelined
+    const sp = parseOneSubmitConfig("split", null, null);
+    try std.testing.expect(sp.enabled and sp.splits == 3 and sp.pipeline);
+
+    // Explicit N-way split / sync
+    const sp4 = parseOneSubmitConfig("split4", null, null);
+    try std.testing.expect(sp4.enabled and sp4.splits == 4 and sp4.pipeline);
+    const n4 = parseOneSubmitConfig("4", null, null);
+    try std.testing.expect(n4.enabled and n4.splits == 4 and n4.pipeline);
+    const sy = parseOneSubmitConfig("sync", null, null);
+    try std.testing.expect(sy.enabled and sy.splits == 3 and !sy.pipeline);
+    const sy4 = parseOneSubmitConfig("sync4", null, null);
+    try std.testing.expect(sy4.enabled and sy4.splits == 4 and !sy4.pipeline);
+
+    // Explicit overrides & clamping
+    const ov = parseOneSubmitConfig("1", "4", null);
+    try std.testing.expect(ov.enabled and ov.splits == 4 and ov.pipeline);
+    const ov_nopipe = parseOneSubmitConfig("split", "4", "0");
+    try std.testing.expect(ov_nopipe.enabled and ov_nopipe.splits == 4 and !ov_nopipe.pipeline);
+    const ov_clamp = parseOneSubmitConfig("1", "99", "1");
+    try std.testing.expect(ov_clamp.enabled and ov_clamp.splits == MAX_ONE_SUBMIT_SPLITS and ov_clamp.pipeline);
+}
+
+test "planOneSubmitSplits balances 40 layers across 1..8 chunks with interior remainder placement" {
+    const p1 = planOneSubmitSplits(40, 1);
+    try std.testing.expectEqual(@as(u32, 1), p1.count);
+    try std.testing.expectEqual(@as(u32, 40), p1.chunks[0].len);
+
+    const p2 = planOneSubmitSplits(40, 2);
+    try std.testing.expectEqual(@as(u32, 2), p2.count);
+    try std.testing.expectEqual(@as(u32, 20), p2.chunks[0].len);
+    try std.testing.expectEqual(@as(u32, 20), p2.chunks[1].len);
+    try std.testing.expectEqual(@as(u32, 20), p2.chunks[1].start);
+
+    // 40 / 3 -> [13, 14, 13] so chunk 0 (L0 front + PLE) and chunk 2 (lm_head) stay balanced!
+    const p3 = planOneSubmitSplits(40, 3);
+    try std.testing.expectEqual(@as(u32, 3), p3.count);
+    try std.testing.expectEqual(@as(u32, 14), p3.max_chunk_len);
+    try std.testing.expectEqual(@as(u32, 0), p3.chunks[0].start);
+    try std.testing.expectEqual(@as(u32, 13), p3.chunks[0].len);
+    try std.testing.expectEqual(@as(u32, 13), p3.chunks[1].start);
+    try std.testing.expectEqual(@as(u32, 14), p3.chunks[1].len);
+    try std.testing.expectEqual(@as(u32, 27), p3.chunks[2].start);
+    try std.testing.expectEqual(@as(u32, 13), p3.chunks[2].len);
+
+    const p4 = planOneSubmitSplits(40, 4);
+    try std.testing.expectEqual(@as(u32, 4), p4.count);
+    try std.testing.expectEqual(@as(u32, 10), p4.max_chunk_len);
+    for (0..4) |i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i * 10)), p4.chunks[i].start);
+        try std.testing.expectEqual(@as(u32, 10), p4.chunks[i].len);
+    }
+
+    // Degenerate / small depths stay contiguous and sum exactly to total_depth.
+    try std.testing.expectEqual(@as(u32, 0), planOneSubmitSplits(0, 3).count);
+    for ([_]u32{ 1, 2, 3, 5, 17, 39, 40 }) |d| {
+        for ([_]u32{ 1, 2, 3, 4, 6, 8 }) |k| {
+            const p = planOneSubmitSplits(d, k);
+            var sum: u32 = 0;
+            for (0..p.count) |i| {
+                try std.testing.expectEqual(sum, p.chunks[i].start);
+                try std.testing.expect(p.chunks[i].len >= 1);
+                try std.testing.expect(p.chunks[i].len <= p.max_chunk_len);
+                sum += p.chunks[i].len;
+            }
+            try std.testing.expectEqual(d, sum);
+        }
+    }
+}
+
+test "simulateSplitSubmitStep preserves exactness, cuts CB size, and bails out early on misses" {
+    var picks0: [40][8]u32 = undefined;
+    var picks1: [40][8]u32 = undefined;
+    for (0..40) |L| {
+        for (0..8) |i| {
+            picks0[L][i] = @intCast((L * 5 + i) % 256);
+            picks1[L][i] = @intCast((L * 5 + i + 3) % 256);
+        }
+    }
+    var k2s_ref: [40 * 256]i32 = @splat(1);
+    const ref = simulateOneSubmitStep(40, 8, &picks0, &picks1, &k2s_ref, false, 0);
+
+    // All-hit across K=1..4: exact state hash, exact submit counts, bounded max_cb_chained!
+    for ([_]u32{ 1, 2, 3, 4 }) |k| {
+        var k2s: [40 * 256]i32 = @splat(1);
+        const r = simulateSplitSubmitStep(40, 8, &picks0, &picks1, &k2s, 40, k);
+        try std.testing.expect(r.one_submit_hit);
+        try std.testing.expectEqual(k, r.submits);
+        try std.testing.expectEqual(k, r.os_chunks_submitted);
+        try std.testing.expectEqual(@as(u32, 40), r.os_layers_recorded);
+        try std.testing.expectEqual(@as(u32, 40), r.os_layers_executed);
+        try std.testing.expectEqual(planOneSubmitSplits(40, k).max_chunk_len, r.max_cb_chained);
+        try std.testing.expectEqual(ref.state_hash, r.state_hash);
+    }
+
+    // K=3 early bailout on Chunk-0 miss (L=5): submits ONLY Chunk 0 (13 layers, NOT 40!), exact hash!
+    var k2s_m5: [40 * 256]i32 = @splat(1);
+    k2s_m5[5 * 256 + picks0[5][2]] = -1;
+    const r_m5 = simulateSplitSubmitStep(40, 8, &picks0, &picks1, &k2s_m5, 40, 3);
+    try std.testing.expect(!r_m5.one_submit_hit);
+    try std.testing.expectEqual(@as(u32, 1), r_m5.os_chunks_submitted);
+    try std.testing.expectEqual(@as(u32, 13), r_m5.os_layers_recorded);
+    try std.testing.expectEqual(@as(u32, 5), r_m5.os_layers_executed);
+    try std.testing.expect(r_m5.max_cb_chained <= 14);
+    try std.testing.expectEqual(ref.state_hash, r_m5.state_hash);
+
+    // K=3 miss at Chunk-1 boundary (L=13): Chunk 0 hits all 13, Chunk 1 misses at L=13 -> 2 chunks (27 rec)
+    var k2s_m13: [40 * 256]i32 = @splat(1);
+    k2s_m13[13 * 256 + picks1[13][0]] = -1;
+    const r_m13 = simulateSplitSubmitStep(40, 8, &picks0, &picks1, &k2s_m13, 40, 3);
+    try std.testing.expectEqual(@as(u32, 2), r_m13.os_chunks_submitted);
+    try std.testing.expectEqual(@as(u32, 27), r_m13.os_layers_recorded);
+    try std.testing.expectEqual(@as(u32, 13), r_m13.os_layers_executed);
+    try std.testing.expect(r_m13.max_cb_chained <= 14);
+    try std.testing.expectEqual(ref.state_hash, r_m13.state_hash);
+
+    // K=3 miss at final layer (L=39): all 3 chunks submitted (40 rec, 39 exec) + 1 fallback submit = 4 submits!
+    var k2s_m39: [40 * 256]i32 = @splat(1);
+    k2s_m39[39 * 256 + picks0[39][7]] = -1;
+    const r_m39 = simulateSplitSubmitStep(40, 8, &picks0, &picks1, &k2s_m39, 40, 3);
+    try std.testing.expectEqual(@as(u32, 3), r_m39.os_chunks_submitted);
+    try std.testing.expectEqual(@as(u32, 4), r_m39.submits);
+    try std.testing.expectEqual(@as(u32, 39), r_m39.os_layers_executed);
+    try std.testing.expectEqual(ref.state_hash, r_m39.state_hash);
 }

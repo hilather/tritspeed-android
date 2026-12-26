@@ -1,3 +1,4 @@
+#define _GNU_SOURCE
 #include "vk_layer0.h"
 #include "vk_pipe_cache.h"
 #include <vulkan/vulkan.h>
@@ -9,6 +10,7 @@
 #include <time.h>
 #include <sched.h>
 #include <pthread.h>
+#include <unistd.h>
 
 static uint64_t l0_now_ns(void) {
     struct timespec ts;
@@ -131,9 +133,10 @@ typedef struct {
 
 typedef struct {
     VkBuffer buffer;
-    VkDeviceMemory memory; // non-null only for dedicated (> SLAB_BYTES) allocations
+    VkDeviceMemory memory; // non-null only for dedicated (> SLAB_BYTES) or cached allocations
     void *mapped;
     VkDeviceSize size;
+    uint8_t needs_invalidate;
 } VkBuf;
 
 typedef struct {
@@ -157,12 +160,21 @@ typedef struct {
     VkPhysicalDeviceMemoryProperties mem_props;
     VkCommandPool cmd_pool;
     VkCommandBuffer cmd;
+    VkCommandBuffer cmd_ring[2];
+    uint32_t cmd_ring_idx;
+    int double_cb;
+    int dedup_sets;
     VkCommandBuffer cmd_aux;
+    VkCommandBuffer cmd_aux2;
     VkCommandBuffer cur_cmd;
     VkCommandBuffer static_cmds[42];
     VkFence fence;
+    VkFence fence_ring[2];
+    int slot_in_record;
     VkQueryPool qpool;
     float ts_period;
+    uint64_t ts_mask;
+    int ts_valid;
     VkPipelineCache pipe_cache;
     VkDescriptorPool desc_pool;
     VkPipe pipes[MAX_PIPES];
@@ -175,6 +187,7 @@ typedef struct {
     uint32_t set_count;
     uint32_t n_disp;        /* dispatches recorded into cmd since the last begin */
     uint32_t last_pipe;     /* cached bound compute pipeline id (UINT32_MAX = none) */
+    int32_t last_set;       /* cached bound descriptor set id (-1 = none) */
     int auto_flush_failed;  /* an automatic mid-buffer flush failed: the next submit reports it */
     int has_idot4x8;        /* VK_KHR_shader_integer_dot_product + 4x8-bit packed signed HW accel */
     int has_coop_s8_body;   /* VK_KHR_cooperative_matrix s8x8->s32 (64x16x32 & 64x32x32) + subgroup 64 */
@@ -204,6 +217,55 @@ typedef struct {
     uint32_t lazy_fb_hits;
     uint64_t lazy_wall_ns;
     uint64_t lazy_drv_ns;
+    int ht_on;              /* TF_VK_HOST_TIMING=1: host-side Vulkan overhead breakdown */
+    TfVkHostTiming ht;
+    /* Lightweight submit-level GPU busy/idle timestamps (TF_VK_GPU_TIMING=1 or TF_VK_KERNEL_PROF=1|2). */
+    int gpu_ts_on;
+    VkQueryPool gpu_ts_pool;
+    int gpu_ts_main_pending;
+    int gpu_ts_aux_pending;
+    int gpu_ts_aux2_pending;
+    int gpu_ts_slot_has[2];
+    int gpu_ts_slot_pending[2];
+    uint64_t gpu_ts_slot_submit_ns[2];
+    int gpu_ts_have_prev;
+    uint64_t gpu_ts_prev_end;
+    int gpu_ts_have_step_prev;
+    uint64_t gpu_ts_step_prev_end;
+    uint64_t gpu_ts_aux_submit_ns;
+    uint64_t gpu_ts_aux2_submit_ns;
+    /* Optional per-kernel GPU profiler (TF_VK_KERNEL_PROF=1 non-invasive, =2 serialized). */
+    int kprof_on;
+    int kprof_serialize;
+    VkQueryPool kprof_pool;
+    VkQueryPool kprof_aux_pool;
+    VkQueryPool kprof_aux2_pool;
+    uint32_t kprof_cap;
+    uint32_t kprof_aux_cap;
+    uint32_t kprof_count;
+    uint32_t kprof_aux_count;
+    uint32_t kprof_aux2_count;
+    int kprof_aux_pending;
+    int kprof_aux2_pending;
+    uint32_t *kprof_pipes;
+    uint32_t *kprof_aux_pipes;
+    uint32_t *kprof_aux2_pipes;
+    uint8_t *kprof_is_ind;
+    uint8_t *kprof_aux_is_ind;
+    uint8_t *kprof_aux2_is_ind;
+    uint64_t *kprof_raw;
+    uint64_t *kprof_aux_raw;
+    uint64_t *kprof_aux2_raw;
+    double kprof_pipe_ns[MAX_PIPES];
+    uint64_t kprof_pipe_disp[MAX_PIPES];
+    uint64_t kprof_pipe_ind[MAX_PIPES];
+    double kprof_submit_ns;
+    uint64_t kprof_submits;
+    uint64_t kprof_barriers;
+    uint64_t kprof_dispatches;
+    uint64_t kprof_dropped;
+    const char *kprof_names[MAX_PIPES];
+    FILE *kprof_out;
 } VkCtx;
 
 int tf_vk_l0_has_idot4x8(void *opaque) {
@@ -470,8 +532,13 @@ void tf_vk_l0_close(void *opaque) {
             if (c->slabs[i].mapped) vkUnmapMemory(c->device, c->slabs[i].memory);
             if (c->slabs[i].memory) vkFreeMemory(c->device, c->slabs[i].memory, NULL);
         }
+        if (c->kprof_aux2_pool) vkDestroyQueryPool(c->device, c->kprof_aux2_pool, NULL);
+        if (c->kprof_aux_pool) vkDestroyQueryPool(c->device, c->kprof_aux_pool, NULL);
+        if (c->kprof_pool) vkDestroyQueryPool(c->device, c->kprof_pool, NULL);
+        if (c->gpu_ts_pool) vkDestroyQueryPool(c->device, c->gpu_ts_pool, NULL);
         if (c->qpool) vkDestroyQueryPool(c->device, c->qpool, NULL);
-    if (c->fence) vkDestroyFence(c->device, c->fence, NULL);
+        if (c->fence_ring[1]) vkDestroyFence(c->device, c->fence_ring[1], NULL);
+        if (c->fence) vkDestroyFence(c->device, c->fence, NULL);
         if (c->cmd_pool) vkDestroyCommandPool(c->device, c->cmd_pool, NULL);
         if (c->desc_pool) vkDestroyDescriptorPool(c->device, c->desc_pool, NULL);
         if (c->pipe_cache) vkDestroyPipelineCache(c->device, c->pipe_cache, NULL);
@@ -482,6 +549,16 @@ void tf_vk_l0_close(void *opaque) {
         }
         vkDestroyDevice(c->device, NULL);
     }
+    if (c->kprof_out) fclose(c->kprof_out);
+    free(c->kprof_pipes);
+    free(c->kprof_aux_pipes);
+    free(c->kprof_aux2_pipes);
+    free(c->kprof_is_ind);
+    free(c->kprof_aux_is_ind);
+    free(c->kprof_aux2_is_ind);
+    free(c->kprof_raw);
+    free(c->kprof_aux_raw);
+    free(c->kprof_aux2_raw);
     if (c->instance) vkDestroyInstance(c->instance, NULL);
     free(c);
 }
@@ -664,6 +741,16 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
         if (qprops[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { c->family = i; break; }
     }
     if (c->family == nq) goto fail;
+    {
+        uint32_t tb = qprops[c->family].timestampValidBits;
+        if (tb > 0 && c->ts_period > 0.0f) {
+            c->ts_valid = 1;
+            c->ts_mask = (tb >= 64u) ? ~0ULL : ((1ULL << tb) - 1ULL);
+        } else {
+            c->ts_valid = 0;
+            c->ts_mask = 0ULL;
+        }
+    }
 
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR en_coop = {
         .sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR,
@@ -1020,13 +1107,77 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->cmd_pool,
         .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
-        .commandBufferCount = 2,
+        .commandBufferCount = 4,
     };
-    VkCommandBuffer dyn_cmds[2];
+    VkCommandBuffer dyn_cmds[4];
     CHECK(vkAllocateCommandBuffers(c->device, &cbai, dyn_cmds));
-    c->cmd = dyn_cmds[0];
+    c->cmd_ring[0] = dyn_cmds[0];
+    c->cmd_ring[1] = dyn_cmds[2];
+    c->cmd_ring_idx = 0;
+    c->cmd = c->cmd_ring[0];
     c->cmd_aux = dyn_cmds[1];
+    c->cmd_aux2 = dyn_cmds[3];
     c->cur_cmd = c->cmd;
+    c->last_set = -1;
+    {
+        const char *hg_all = getenv("TF_VK_HOST_GAP_ALL");
+        const int all_on = (hg_all && hg_all[0] != '\0' && hg_all[0] != '0');
+        const char *ss = getenv("TF_VK_SMART_SYNC");
+        const int smart_on = (ss && ss[0] != '\0') ? (ss[0] != '0') : all_on;
+        const char *dc = getenv("TF_VK_DOUBLE_CB");
+        c->double_cb = (dc && dc[0] != '\0') ? (dc[0] != '0') : smart_on;
+        c->dedup_sets = smart_on;
+        const char *ht = getenv("TF_VK_HOST_TIMING");
+        c->ht_on = (ht && ht[0] != '\0' && ht[0] != '0') ? 1 : 0;
+        const char *kp = ephemeral ? NULL : getenv("TF_VK_KERNEL_PROF");
+        int kp_mode = (kp && kp[0] != '\0') ? atoi(kp) : 0;
+        const char *gt = ephemeral ? NULL : getenv("TF_VK_GPU_TIMING");
+        int gt_req = (gt && gt[0] != '\0' && gt[0] != '0') ? 1 : 0;
+        if (c->ts_valid && (gt_req || kp_mode > 0)) {
+            VkQueryPoolCreateInfo gqpci = {
+                .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
+                .queryType = VK_QUERY_TYPE_TIMESTAMP,
+                .queryCount = 8,
+            };
+            if (vkCreateQueryPool(c->device, &gqpci, NULL, &c->gpu_ts_pool) == VK_SUCCESS) {
+                c->gpu_ts_on = 1;
+            }
+        }
+        if (c->ts_valid && kp_mode > 0) {
+            uint32_t cap = 2048u;
+            const char *cap_e = getenv("TF_VK_KPROF_CAP");
+            if (cap_e && cap_e[0] != '\0') {
+                unsigned long v = strtoul(cap_e, NULL, 10);
+                if (v >= 64ul && v <= 4096ul) cap = (uint32_t)v;
+            }
+            uint32_t acap = 512u;
+            VkQueryPoolCreateInfo kqp1 = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = cap * 2u };
+            VkQueryPoolCreateInfo kqp2 = { .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO, .queryType = VK_QUERY_TYPE_TIMESTAMP, .queryCount = acap * 2u };
+            if (vkCreateQueryPool(c->device, &kqp1, NULL, &c->kprof_pool) == VK_SUCCESS &&
+                vkCreateQueryPool(c->device, &kqp2, NULL, &c->kprof_aux_pool) == VK_SUCCESS &&
+                vkCreateQueryPool(c->device, &kqp2, NULL, &c->kprof_aux2_pool) == VK_SUCCESS) {
+                c->kprof_pipes = (uint32_t *)calloc(cap, sizeof(uint32_t));
+                c->kprof_aux_pipes = (uint32_t *)calloc(acap, sizeof(uint32_t));
+                c->kprof_aux2_pipes = (uint32_t *)calloc(acap, sizeof(uint32_t));
+                c->kprof_is_ind = (uint8_t *)calloc(cap, sizeof(uint8_t));
+                c->kprof_aux_is_ind = (uint8_t *)calloc(acap, sizeof(uint8_t));
+                c->kprof_aux2_is_ind = (uint8_t *)calloc(acap, sizeof(uint8_t));
+                c->kprof_raw = (uint64_t *)calloc((size_t)cap * 2u, sizeof(uint64_t));
+                c->kprof_aux_raw = (uint64_t *)calloc((size_t)acap * 2u, sizeof(uint64_t));
+                c->kprof_aux2_raw = (uint64_t *)calloc((size_t)acap * 2u, sizeof(uint64_t));
+                if (c->kprof_pipes && c->kprof_aux_pipes && c->kprof_aux2_pipes &&
+                    c->kprof_is_ind && c->kprof_aux_is_ind && c->kprof_aux2_is_ind &&
+                    c->kprof_raw && c->kprof_aux_raw && c->kprof_aux2_raw) {
+                    c->kprof_cap = cap;
+                    c->kprof_aux_cap = acap;
+                    c->kprof_on = 1;
+                    c->kprof_serialize = (kp_mode >= 2) ? 1 : 0;
+                    const char *kout = getenv("TF_VK_KPROF_OUT");
+                    if (kout && kout[0] != '\0') c->kprof_out = fopen(kout, "a");
+                }
+            }
+        }
+    }
     VkCommandBufferAllocateInfo scbai = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
         .commandPool = c->cmd_pool,
@@ -1036,6 +1187,8 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
     CHECK(vkAllocateCommandBuffers(c->device, &scbai, c->static_cmds));
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     CHECK(vkCreateFence(c->device, &fci, NULL, &c->fence));
+    c->fence_ring[0] = c->fence;
+    CHECK(vkCreateFence(c->device, &fci, NULL, &c->fence_ring[1]));
     VkQueryPoolCreateInfo qpci = {
         .sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
         .queryType = VK_QUERY_TYPE_TIMESTAMP,
@@ -1137,6 +1290,80 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
     return id;
 }
 
+int32_t tf_vk_l0_alloc_cached(void *opaque, size_t bytes, void **out_mapped, int *out_cached, int *out_coherent) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (out_cached) *out_cached = 0;
+    if (out_coherent) *out_coherent = 1;
+    if (!c || c->buf_count >= MAX_BUFS || bytes == 0) return -1;
+    VkBuf b = {0};
+    VkBufferCreateInfo bci = {
+        .sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO,
+        .size = bytes,
+        .usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT,
+    };
+    if (vkCreateBuffer(c->device, &bci, NULL, &b.buffer) != VK_SUCCESS) return -1;
+    VkMemoryRequirements mr;
+    vkGetBufferMemoryRequirements(c->device, b.buffer, &mr);
+    const VkMemoryPropertyFlags vis = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
+    const VkMemoryPropertyFlags coh = VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkMemoryPropertyFlags cac = VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+    const VkMemoryPropertyFlags dev = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+    const VkMemoryPropertyFlags prefs[4] = {
+        dev | vis | coh | cac,
+        vis | coh | cac,
+        dev | vis | cac,
+        vis | cac,
+    };
+    uint32_t idx = UINT32_MAX;
+    for (int p = 0; p < 4 && idx == UINT32_MAX; ++p) {
+        for (uint32_t i = 0; i < c->mem_props.memoryTypeCount; ++i) {
+            if ((mr.memoryTypeBits & (1u << i)) &&
+                ((c->mem_props.memoryTypes[i].propertyFlags & prefs[p]) == prefs[p])) {
+                idx = i;
+                break;
+            }
+        }
+    }
+    if (idx == UINT32_MAX) {
+        drop_buf(c, &b);
+        return tf_vk_l0_alloc(opaque, bytes, out_mapped);
+    }
+    VkMemoryAllocateInfo mai = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
+        .allocationSize = mr.size,
+        .memoryTypeIndex = idx,
+    };
+    if (vkAllocateMemory(c->device, &mai, NULL, &b.memory) != VK_SUCCESS ||
+        vkBindBufferMemory(c->device, b.buffer, b.memory, 0) != VK_SUCCESS ||
+        vkMapMemory(c->device, b.memory, 0, bytes, 0, &b.mapped) != VK_SUCCESS) {
+        drop_buf(c, &b);
+        return tf_vk_l0_alloc(opaque, bytes, out_mapped);
+    }
+    const int is_coh = (c->mem_props.memoryTypes[idx].propertyFlags & coh) != 0 ? 1 : 0;
+    b.size = bytes;
+    b.needs_invalidate = is_coh ? 0 : 1;
+    int32_t id = (int32_t)c->buf_count++;
+    c->bufs[id] = b;
+    if (out_mapped) *out_mapped = b.mapped;
+    if (out_cached) *out_cached = 1;
+    if (out_coherent) *out_coherent = is_coh;
+    return id;
+}
+
+void tf_vk_l0_invalidate_buf(void *opaque, int32_t buf_id) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || buf_id < 0 || (uint32_t)buf_id >= c->buf_count) return;
+    VkBuf *b = &c->bufs[buf_id];
+    if (!b->needs_invalidate || b->memory == VK_NULL_HANDLE) return;
+    VkMappedMemoryRange rng = {
+        .sType = VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE,
+        .memory = b->memory,
+        .offset = 0,
+        .size = VK_WHOLE_SIZE,
+    };
+    vkInvalidateMappedMemoryRanges(c->device, 1, &rng);
+}
+
 int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,
                                  const uint64_t *offsets, const uint64_t *ranges, uint32_t count) {
     VkCtx *c = (VkCtx *)opaque;
@@ -1182,7 +1409,13 @@ int32_t tf_vk_l0_make_set(void *opaque, uint32_t pipe_id, const int32_t *buf_ids
 int tf_vk_l0_begin(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
+    if (c->double_cb) {
+        c->cmd_ring_idx ^= 1u;
+        c->cmd = c->cmd_ring[c->cmd_ring_idx];
+    }
     c->cur_cmd = c->cmd;
+    c->slot_in_record = 0;
     if (vkResetCommandBuffer(c->cur_cmd, 0) != VK_SUCCESS) return -1;
     VkCommandBufferBeginInfo bi = {
         .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -1192,6 +1425,7 @@ int tf_vk_l0_begin(void *opaque) {
     // A fresh recording: forget any earlier failed auto flush (its error was reported by the next submit).
     c->n_disp = 0;
     c->last_pipe = UINT32_MAX;
+    c->last_set = -1;
     c->auto_flush_failed = 0;
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -1200,12 +1434,23 @@ int tf_vk_l0_begin(void *opaque) {
     };
     vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    if (c->gpu_ts_on && c->gpu_ts_pool) {
+        vkCmdResetQueryPool(c->cur_cmd, c->gpu_ts_pool, 0, 2);
+        vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->gpu_ts_pool, 0);
+        c->gpu_ts_main_pending = 1;
+    }
+    if (c->kprof_on && c->kprof_pool) {
+        c->kprof_count = 0;
+        vkCmdResetQueryPool(c->cur_cmd, c->kprof_pool, 0, c->kprof_cap * 2u);
+    }
+    if (c->ht_on) c->ht.begin_ns += l0_now_ns() - t0;
     return 0;
 }
 
 int tf_vk_l0_begin_aux(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
     c->cur_cmd = c->cmd_aux;
     if (vkResetCommandBuffer(c->cur_cmd, 0) != VK_SUCCESS) return -1;
     VkCommandBufferBeginInfo bi = {
@@ -1215,6 +1460,7 @@ int tf_vk_l0_begin_aux(void *opaque) {
     if (vkBeginCommandBuffer(c->cur_cmd, &bi) != VK_SUCCESS) return -1;
     c->n_disp = 0;
     c->last_pipe = UINT32_MAX;
+    c->last_set = -1;
     c->auto_flush_failed = 0;
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
@@ -1223,15 +1469,31 @@ int tf_vk_l0_begin_aux(void *opaque) {
     };
     vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_HOST_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb, 0, NULL, 0, NULL);
+    if (c->gpu_ts_on && c->gpu_ts_pool) {
+        vkCmdResetQueryPool(c->cur_cmd, c->gpu_ts_pool, 2, 2);
+        vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->gpu_ts_pool, 2);
+        c->gpu_ts_aux_pending = 1;
+    }
+    if (c->kprof_on && c->kprof_aux_pool) {
+        c->kprof_aux_count = 0;
+        c->kprof_aux_pending = 1;
+        vkCmdResetQueryPool(c->cur_cmd, c->kprof_aux_pool, 0, c->kprof_aux_cap * 2u);
+    }
+    if (c->ht_on) c->ht.aux_ns += l0_now_ns() - t0;
     return 0;
 }
 
 int tf_vk_l0_submit_aux(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
+    if (c->gpu_ts_on && c->gpu_ts_pool && c->gpu_ts_aux_pending) {
+        vkCmdWriteTimestamp(c->cmd_aux, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->gpu_ts_pool, 3);
+    }
     VkResult er = vkEndCommandBuffer(c->cmd_aux);
     c->cur_cmd = c->cmd;
     c->last_pipe = UINT32_MAX;
+    c->last_set = -1;
     if (er != VK_SUCCESS) { fprintf(stderr, "VK_L0 aux vkEndCommandBuffer=%d\n", (int) er); return -1; }
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1240,6 +1502,73 @@ int tf_vk_l0_submit_aux(void *opaque) {
     };
     VkResult sr = vkQueueSubmit(c->queue, 1, &si, VK_NULL_HANDLE);
     if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 aux vkQueueSubmit=%d\n", (int) sr); return -1; }
+    if (c->gpu_ts_on) c->gpu_ts_aux_submit_ns = l0_now_ns();
+    if (c->kprof_on) c->kprof_submits++;
+    if (c->ht_on) c->ht.aux_ns += l0_now_ns() - t0;
+    if (c->ht_on || c->gpu_ts_on) c->ht.aux_submits++;
+    return 0;
+}
+
+int tf_vk_l0_begin_aux2(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return -1;
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
+    c->cur_cmd = c->cmd_aux2;
+    if (vkResetCommandBuffer(c->cur_cmd, 0) != VK_SUCCESS) return -1;
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vkBeginCommandBuffer(c->cur_cmd, &bi) != VK_SUCCESS) return -1;
+    c->n_disp = 0;
+    c->last_pipe = UINT32_MAX;
+    c->last_set = -1;
+    c->auto_flush_failed = 0;
+    /* Wait for both Wave-1 host O_DIRECT writes and prior cmd_aux compute writes. */
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+    };
+    vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    if (c->gpu_ts_on && c->gpu_ts_pool) {
+        vkCmdResetQueryPool(c->cur_cmd, c->gpu_ts_pool, 4, 2);
+        vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->gpu_ts_pool, 4);
+        c->gpu_ts_aux2_pending = 1;
+    }
+    if (c->kprof_on && c->kprof_aux2_pool) {
+        c->kprof_aux2_count = 0;
+        c->kprof_aux2_pending = 1;
+        vkCmdResetQueryPool(c->cur_cmd, c->kprof_aux2_pool, 0, c->kprof_aux_cap * 2u);
+    }
+    if (c->ht_on) c->ht.aux_ns += l0_now_ns() - t0;
+    return 0;
+}
+
+int tf_vk_l0_submit_aux2(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return -1;
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
+    if (c->gpu_ts_on && c->gpu_ts_pool && c->gpu_ts_aux2_pending) {
+        vkCmdWriteTimestamp(c->cmd_aux2, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->gpu_ts_pool, 5);
+    }
+    VkResult er = vkEndCommandBuffer(c->cmd_aux2);
+    c->cur_cmd = c->cmd;
+    c->last_pipe = UINT32_MAX;
+    c->last_set = -1;
+    if (er != VK_SUCCESS) { fprintf(stderr, "VK_L0 aux2 vkEndCommandBuffer=%d\n", (int) er); return -1; }
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &c->cmd_aux2,
+    };
+    VkResult sr = vkQueueSubmit(c->queue, 1, &si, VK_NULL_HANDLE);
+    if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 aux2 vkQueueSubmit=%d\n", (int) sr); return -1; }
+    if (c->gpu_ts_on) c->gpu_ts_aux2_submit_ns = l0_now_ns();
+    if (c->kprof_on) c->kprof_submits++;
+    if (c->ht_on) c->ht.aux_ns += l0_now_ns() - t0;
+    if (c->ht_on || c->gpu_ts_on) c->ht.aux2_submits++;
     return 0;
 }
 
@@ -1254,6 +1583,7 @@ int tf_vk_l0_rec_begin(void *opaque, uint32_t slot) {
     };
     if (vkBeginCommandBuffer(c->cur_cmd, &bi) != VK_SUCCESS) return -1;
     c->last_pipe = UINT32_MAX;
+    c->last_set = -1;
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -1277,6 +1607,7 @@ int tf_vk_l0_rec_end(void *opaque) {
     VkResult res = vkEndCommandBuffer(c->cur_cmd);
     c->cur_cmd = c->cmd;
     c->last_pipe = UINT32_MAX;
+    c->last_set = -1;
     return res == VK_SUCCESS ? 0 : -1;
 }
 
@@ -1295,6 +1626,59 @@ int tf_vk_l0_submit_static_wait(void *opaque, uint32_t slot) {
     return 0;
 }
 
+static inline void l0_kprof_emit_start(VkCtx *c, uint32_t pipe_id, uint8_t is_ind,
+                                       VkQueryPool *out_pool, uint32_t *out_slot) {
+    *out_pool = VK_NULL_HANDLE;
+    *out_slot = 0;
+    if (!c->kprof_on) return;
+    if (c->cur_cmd == c->cmd_aux) {
+        if (c->kprof_aux_pool && c->kprof_aux_count < c->kprof_aux_cap) {
+            uint32_t s = c->kprof_aux_count++;
+            c->kprof_aux_pipes[s] = pipe_id;
+            c->kprof_aux_is_ind[s] = is_ind;
+            if (c->kprof_serialize) {
+                VkMemoryBarrier sb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+                vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &sb, 0, NULL, 0, NULL);
+            }
+            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->kprof_aux_pool, s * 2u);
+            *out_pool = c->kprof_aux_pool;
+            *out_slot = s;
+        } else {
+            c->kprof_dropped++;
+        }
+    } else if (c->cur_cmd == c->cmd_aux2) {
+        if (c->kprof_aux2_pool && c->kprof_aux2_count < c->kprof_aux_cap) {
+            uint32_t s = c->kprof_aux2_count++;
+            c->kprof_aux2_pipes[s] = pipe_id;
+            c->kprof_aux2_is_ind[s] = is_ind;
+            if (c->kprof_serialize) {
+                VkMemoryBarrier sb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+                vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &sb, 0, NULL, 0, NULL);
+            }
+            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->kprof_aux2_pool, s * 2u);
+            *out_pool = c->kprof_aux2_pool;
+            *out_slot = s;
+        } else {
+            c->kprof_dropped++;
+        }
+    } else if (c->cur_cmd == c->cmd || c->cur_cmd == c->cmd_ring[0] || c->cur_cmd == c->cmd_ring[1]) {
+        if (c->kprof_pool && c->kprof_count < c->kprof_cap) {
+            uint32_t s = c->kprof_count++;
+            c->kprof_pipes[s] = pipe_id;
+            c->kprof_is_ind[s] = is_ind;
+            if (c->kprof_serialize) {
+                VkMemoryBarrier sb = { .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER, .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT, .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT };
+                vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &sb, 0, NULL, 0, NULL);
+            }
+            vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, c->kprof_pool, s * 2u);
+            *out_pool = c->kprof_pool;
+            *out_slot = s;
+        } else {
+            c->kprof_dropped++;
+        }
+    }
+}
+
 void tf_vk_l0_dispatch_dyn_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
                               const uint32_t *dyn_offsets, uint32_t dyn_count,
                               const void *pc, uint32_t pc_bytes,
@@ -1302,7 +1686,7 @@ void tf_vk_l0_dispatch_dyn_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
     VkCtx *c = (VkCtx *)opaque;
     if (!c || c->auto_flush_failed) return;
     uint32_t lim = auto_flush_limit();
-    if (lim && c->cur_cmd == c->cmd && ++c->n_disp > lim) {
+    if (lim && !c->slot_in_record && c->cur_cmd == c->cmd && ++c->n_disp > lim) {
         if (tf_vk_l0_submit_wait(opaque) != 0 || tf_vk_l0_begin(opaque) != 0) {
             c->auto_flush_failed = 1;
             fprintf(stderr, "VK_L0 auto flush failed\n");
@@ -1323,16 +1707,38 @@ void tf_vk_l0_dispatch_dyn_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
             return;
         }
     }
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
     if (pipe_id != c->last_pipe) {
         vkCmdBindPipeline(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pipe);
         c->last_pipe = pipe_id;
+        c->last_set = -1;
     }
-    vkCmdBindDescriptorSets(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pl,
-                            0, 1, &c->sets[set_id], dyn_count, dyn_offsets);
+    if (dyn_count > 0) {
+        vkCmdBindDescriptorSets(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pl,
+                                0, 1, &c->sets[set_id], dyn_count, dyn_offsets);
+        c->last_set = -1;
+    } else if (!c->dedup_sets || set_id != c->last_set) {
+        vkCmdBindDescriptorSets(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pl,
+                                0, 1, &c->sets[set_id], 0, NULL);
+        c->last_set = set_id;
+    } else {
+        c->ht.set_binds_skipped++;
+    }
     if (pc && pc_bytes > 0) {
         vkCmdPushConstants(c->cur_cmd, c->pipes[pipe_id].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_bytes, pc);
     }
+    VkQueryPool kp = VK_NULL_HANDLE;
+    uint32_t kslot = 0;
+    if (c->kprof_on) l0_kprof_emit_start(c, pipe_id, 0, &kp, &kslot);
     vkCmdDispatch(c->cur_cmd, gx, gy, gz);
+    if (kp != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, kp, kslot * 2u + 1u);
+    }
+    if (c->kprof_on) c->kprof_dispatches++;
+    if (c->ht_on) {
+        uint64_t dt = l0_now_ns() - t0;
+        if (c->cur_cmd == c->cmd_aux || c->cur_cmd == c->cmd_aux2) c->ht.aux_ns += dt; else c->ht.rec_ns += dt;
+    }
 }
 
 void tf_vk_l0_dispatch_dyn(void *opaque, uint32_t pipe_id, int32_t set_id,
@@ -1352,6 +1758,7 @@ void tf_vk_l0_dispatch_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
 void tf_vk_l0_barrier(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c || c->auto_flush_failed) return;
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -1359,11 +1766,17 @@ void tf_vk_l0_barrier(void *opaque) {
     };
     vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb, 0, NULL, 0, NULL);
+    if (c->kprof_on) c->kprof_barriers++;
+    if (c->ht_on) {
+        uint64_t dt = l0_now_ns() - t0;
+        if (c->cur_cmd == c->cmd_aux || c->cur_cmd == c->cmd_aux2) c->ht.aux_ns += dt; else c->ht.rec_ns += dt;
+    }
 }
 
 void tf_vk_l0_barrier_ind(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c || c->auto_flush_failed) return;
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -1372,6 +1785,11 @@ void tf_vk_l0_barrier_ind(void *opaque) {
     vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                          0, 1, &mb, 0, NULL, 0, NULL);
+    if (c->kprof_on) c->kprof_barriers++;
+    if (c->ht_on) {
+        uint64_t dt = l0_now_ns() - t0;
+        if (c->cur_cmd == c->cmd_aux || c->cur_cmd == c->cmd_aux2) c->ht.aux_ns += dt; else c->ht.rec_ns += dt;
+    }
 }
 
 void tf_vk_l0_dispatch_ind_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
@@ -1385,16 +1803,34 @@ void tf_vk_l0_dispatch_ind_nb(void *opaque, uint32_t pipe_id, int32_t set_id,
             return;
         }
     }
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
     if (pipe_id != c->last_pipe) {
         vkCmdBindPipeline(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pipe);
         c->last_pipe = pipe_id;
+        c->last_set = -1;
     }
-    vkCmdBindDescriptorSets(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pl,
-                            0, 1, &c->sets[set_id], 0, NULL);
+    if (!c->dedup_sets || set_id != c->last_set) {
+        vkCmdBindDescriptorSets(c->cur_cmd, VK_PIPELINE_BIND_POINT_COMPUTE, c->pipes[pipe_id].pl,
+                                0, 1, &c->sets[set_id], 0, NULL);
+        c->last_set = set_id;
+    } else {
+        c->ht.set_binds_skipped++;
+    }
     if (pc && pc_bytes > 0) {
         vkCmdPushConstants(c->cur_cmd, c->pipes[pipe_id].pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, pc_bytes, pc);
     }
+    VkQueryPool kp = VK_NULL_HANDLE;
+    uint32_t kslot = 0;
+    if (c->kprof_on) l0_kprof_emit_start(c, pipe_id, 1, &kp, &kslot);
     vkCmdDispatchIndirect(c->cur_cmd, c->bufs[ind_buf_id].buffer, (VkDeviceSize)ind_off);
+    if (kp != VK_NULL_HANDLE) {
+        vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, kp, kslot * 2u + 1u);
+    }
+    if (c->kprof_on) c->kprof_dispatches++;
+    if (c->ht_on) {
+        uint64_t dt = l0_now_ns() - t0;
+        if (c->cur_cmd == c->cmd_aux || c->cur_cmd == c->cmd_aux2) c->ht.aux_ns += dt; else c->ht.rec_ns += dt;
+    }
 }
 
 void tf_vk_l0_dispatch_ind(void *opaque, uint32_t pipe_id, int32_t set_id,
@@ -1415,6 +1851,7 @@ int tf_vk_l0_submit_async(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
     if (c->auto_flush_failed) { c->auto_flush_failed = 0; return -1; }
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
@@ -1422,9 +1859,13 @@ int tf_vk_l0_submit_async(void *opaque) {
     };
     vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 1, &mb, 0, NULL, 0, NULL);
+    if (c->gpu_ts_on && c->gpu_ts_pool && c->gpu_ts_main_pending) {
+        vkCmdWriteTimestamp(c->cmd, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->gpu_ts_pool, 1);
+    }
     VkResult er = vkEndCommandBuffer(c->cmd);
     if (er != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkEndCommandBuffer=%d\n", (int) er); return -1; }
     if (vkResetFences(c->device, 1, &c->fence) != VK_SUCCESS) return -1;
+    const uint64_t t1 = c->ht_on ? l0_now_ns() : 0;
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
         .commandBufferCount = 1,
@@ -1432,7 +1873,159 @@ int tf_vk_l0_submit_async(void *opaque) {
     };
     VkResult sr = vkQueueSubmit(c->queue, 1, &si, c->fence);
     if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkQueueSubmit=%d\n", (int) sr); return -1; }
+    if (c->kprof_on) c->kprof_submits++;
+    if (c->ht_on) {
+        const uint64_t t2 = l0_now_ns();
+        c->ht.end_ns += t1 - t0;
+        c->ht.submit_ns += t2 - t1;
+    }
+    if (c->ht_on || c->gpu_ts_on) c->ht.submits++;
     return 0;
+}
+
+static uint64_t l0_gpu_ts_accum_interval(VkCtx *c, uint64_t raw_s, uint64_t raw_e) {
+    const uint64_t mask = c->ts_mask;
+    if (mask == 0ULL) return 0ULL;
+    const uint64_t half = (mask >> 1) + 1ULL;
+    const uint64_t s = raw_s & mask;
+    const uint64_t e = raw_e & mask;
+    const uint64_t dur_ticks = (e - s) & mask;
+    if (dur_ticks == 0ULL || dur_ticks >= half) return 0ULL;
+    const double period = (double)c->ts_period;
+    const uint64_t dur_ns = (uint64_t)((double)dur_ticks * period + 0.5);
+
+    /* Exact interval-union GPU busy & inter-submit idle across all decode submits. */
+    if (!c->gpu_ts_have_prev) {
+        c->ht.gpu_busy_ns += dur_ns;
+        c->gpu_ts_prev_end = e;
+        c->gpu_ts_have_prev = 1;
+    } else {
+        const uint64_t gap_ticks = (s - c->gpu_ts_prev_end) & mask;
+        if (gap_ticks < half) {
+            /* Disjoint: s >= prev_end */
+            c->ht.gpu_idle_all_ns += (uint64_t)((double)gap_ticks * period + 0.5);
+            c->ht.gpu_busy_ns += dur_ns;
+            c->gpu_ts_prev_end = e;
+        } else {
+            /* Overlapping on GPU clock: s < prev_end, idle = 0 */
+            const uint64_t ext_ticks = (e - c->gpu_ts_prev_end) & mask;
+            if (ext_ticks > 0ULL && ext_ticks < half) {
+                c->ht.gpu_busy_ns += (uint64_t)((double)ext_ticks * period + 0.5);
+                c->gpu_ts_prev_end = e;
+            }
+        }
+    }
+
+    /* Within-step inter-submit idle gap (reset at each decode step boundary -> exact ceiling for chaining). */
+    if (!c->gpu_ts_have_step_prev) {
+        c->gpu_ts_step_prev_end = e;
+        c->gpu_ts_have_step_prev = 1;
+    } else {
+        const uint64_t sgap_ticks = (s - c->gpu_ts_step_prev_end) & mask;
+        if (sgap_ticks < half) {
+            c->ht.gpu_idle_step_ns += (uint64_t)((double)sgap_ticks * period + 0.5);
+            c->gpu_ts_step_prev_end = e;
+        } else {
+            const uint64_t sext_ticks = (e - c->gpu_ts_step_prev_end) & mask;
+            if (sext_ticks > 0ULL && sext_ticks < half) {
+                c->gpu_ts_step_prev_end = e;
+            }
+        }
+    }
+    c->ht.gpu_submits_timed++;
+    return dur_ns;
+}
+
+static void l0_kprof_harvest_pool(VkCtx *c, VkQueryPool pool, uint32_t count,
+                                  const uint32_t *pipes, const uint8_t *is_ind, uint64_t *raw) {
+    if (!c || !c->kprof_on || !pool || count == 0) return;
+    if (vkGetQueryPoolResults(c->device, pool, 0, count * 2u,
+                              (size_t)count * 2u * sizeof(uint64_t), raw, sizeof(uint64_t),
+                              VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) != VK_SUCCESS) {
+        return;
+    }
+    const uint64_t mask = c->ts_mask;
+    const uint64_t half = (mask >> 1) + 1ULL;
+    const double period = (double)c->ts_period;
+    uint64_t first_t0 = raw[0] & mask;
+    uint64_t last_t1 = raw[1] & mask;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint64_t t0 = raw[i * 2u] & mask;
+        uint64_t t1 = raw[i * 2u + 1u] & mask;
+        uint64_t dt = (t1 - t0) & mask;
+        if (dt >= half) dt = 0ULL;
+        if (((first_t0 - t0) & mask) < half && t0 != first_t0) first_t0 = t0;
+        if (((t1 - last_t1) & mask) < half) last_t1 = t1;
+        uint32_t p = pipes[i];
+        if (p < MAX_PIPES) {
+            c->kprof_pipe_ns[p] += (double)dt * period;
+            c->kprof_pipe_disp[p]++;
+            if (is_ind[i]) c->kprof_pipe_ind[p]++;
+        }
+    }
+    uint64_t span = (last_t1 - first_t0) & mask;
+    if (span < half) c->kprof_submit_ns += (double)span * period;
+}
+
+static void l0_post_wait_harvest(VkCtx *c, uint64_t wait_start_ns, uint64_t wait_wall_ns) {
+    if (!c) return;
+    if (c->gpu_ts_on && c->gpu_ts_pool) {
+        uint64_t aux_spill_ns = 0ULL;
+        if (c->gpu_ts_aux_pending) {
+            c->gpu_ts_aux_pending = 0;
+            uint64_t q[2] = {0, 0};
+            if (vkGetQueryPoolResults(c->device, c->gpu_ts_pool, 2, 2, sizeof(q), q, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                uint64_t d_aux = l0_gpu_ts_accum_interval(c, q[0], q[1]);
+                c->ht.gpu_aux_busy_ns += d_aux;
+                uint64_t elapsed = (wait_start_ns > c->gpu_ts_aux_submit_ns) ? (wait_start_ns - c->gpu_ts_aux_submit_ns) : 0ULL;
+                if (d_aux > elapsed) aux_spill_ns += (d_aux - elapsed);
+            }
+        }
+        if (c->gpu_ts_aux2_pending) {
+            c->gpu_ts_aux2_pending = 0;
+            uint64_t q[2] = {0, 0};
+            if (vkGetQueryPoolResults(c->device, c->gpu_ts_pool, 4, 2, sizeof(q), q, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                uint64_t d_aux2 = l0_gpu_ts_accum_interval(c, q[0], q[1]);
+                c->ht.gpu_aux2_busy_ns += d_aux2;
+                uint64_t elapsed = (wait_start_ns > c->gpu_ts_aux2_submit_ns) ? (wait_start_ns - c->gpu_ts_aux2_submit_ns) : 0ULL;
+                if (d_aux2 > elapsed) aux_spill_ns += (d_aux2 - elapsed);
+            }
+        }
+        if (c->gpu_ts_main_pending) {
+            c->gpu_ts_main_pending = 0;
+            uint64_t q[2] = {0, 0};
+            if (vkGetQueryPoolResults(c->device, c->gpu_ts_pool, 0, 2, sizeof(q), q, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                uint64_t d_main = l0_gpu_ts_accum_interval(c, q[0], q[1]);
+                c->ht.gpu_main_busy_ns += d_main;
+                uint64_t active_in_wait = d_main + aux_spill_ns;
+                if (wait_wall_ns > active_in_wait) {
+                    c->ht.gpu_wait_oh_ns += (wait_wall_ns - active_in_wait);
+                }
+            }
+        }
+    }
+    if (c->kprof_on) {
+        if (c->kprof_aux_pending && c->kprof_aux_count > 0) {
+            uint32_t na = c->kprof_aux_count;
+            c->kprof_aux_count = 0;
+            c->kprof_aux_pending = 0;
+            l0_kprof_harvest_pool(c, c->kprof_aux_pool, na, c->kprof_aux_pipes, c->kprof_aux_is_ind, c->kprof_aux_raw);
+        }
+        if (c->kprof_aux2_pending && c->kprof_aux2_count > 0) {
+            uint32_t na2 = c->kprof_aux2_count;
+            c->kprof_aux2_count = 0;
+            c->kprof_aux2_pending = 0;
+            l0_kprof_harvest_pool(c, c->kprof_aux2_pool, na2, c->kprof_aux2_pipes, c->kprof_aux2_is_ind, c->kprof_aux2_raw);
+        }
+        if (c->kprof_count > 0) {
+            uint32_t n = c->kprof_count;
+            c->kprof_count = 0;
+            l0_kprof_harvest_pool(c, c->kprof_pool, n, c->kprof_pipes, c->kprof_is_ind, c->kprof_raw);
+        }
+    }
 }
 
 static uint64_t fence_spin_ns(void) {
@@ -1455,12 +2048,19 @@ static inline uint64_t mono_ns(void) {
 int tf_vk_l0_wait(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
+    const int need_wall = (c->ht_on || c->gpu_ts_on);
+    const uint64_t t_w0 = need_wall ? l0_now_ns() : 0;
     uint64_t spin = fence_spin_ns();
     if (spin > 0) {
         uint64_t t0 = mono_ns();
         for (int it = 0; ; ++it) {
             VkResult sr = vkGetFenceStatus(c->device, c->fence);
-            if (sr == VK_SUCCESS) return 0;
+            if (sr == VK_SUCCESS) {
+                const uint64_t w_ns = need_wall ? (l0_now_ns() - t_w0) : 0;
+                if (c->ht_on) c->ht.wait_ns += w_ns;
+                l0_post_wait_harvest(c, t_w0, w_ns);
+                return 0;
+            }
             if (sr != VK_NOT_READY) {
                 fprintf(stderr, "VK_L0 vkGetFenceStatus=%d\n", (int) sr);
                 return -1;
@@ -1473,12 +2073,196 @@ int tf_vk_l0_wait(void *opaque) {
     }
     VkResult wr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull);
     if (wr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkWaitForFences=%d\n", (int) wr); return -1; }
+    const uint64_t w_ns = need_wall ? (l0_now_ns() - t_w0) : 0;
+    if (c->ht_on) c->ht.wait_ns += w_ns;
+    l0_post_wait_harvest(c, t_w0, w_ns);
     return 0;
 }
 
 int tf_vk_l0_submit_wait(void *opaque) {
     if (tf_vk_l0_submit_async(opaque) != 0) return -1;
     return tf_vk_l0_wait(opaque);
+}
+
+static inline uint32_t l0_slot_ts_base(uint32_t slot) {
+    return (slot & 1u) == 0u ? 0u : 6u;
+}
+
+int tf_vk_l0_begin_slot(void *opaque, uint32_t slot) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return -1;
+    const uint32_t s = slot & 1u;
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
+    c->cur_cmd = c->cmd_ring[s];
+    c->slot_in_record = 1;
+    if (vkResetCommandBuffer(c->cur_cmd, 0) != VK_SUCCESS) {
+        c->cur_cmd = c->cmd;
+        c->slot_in_record = 0;
+        return -1;
+    }
+    VkCommandBufferBeginInfo bi = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vkBeginCommandBuffer(c->cur_cmd, &bi) != VK_SUCCESS) {
+        c->cur_cmd = c->cmd;
+        c->slot_in_record = 0;
+        return -1;
+    }
+    c->n_disp = 0;
+    c->last_pipe = UINT32_MAX;
+    c->last_set = -1;
+    c->auto_flush_failed = 0;
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+    };
+    vkCmdPipelineBarrier(c->cur_cmd, VK_PIPELINE_STAGE_HOST_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                         VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    if (c->gpu_ts_on && c->gpu_ts_pool) {
+        const uint32_t qbase = l0_slot_ts_base(s);
+        vkCmdResetQueryPool(c->cur_cmd, c->gpu_ts_pool, qbase, 2);
+        vkCmdWriteTimestamp(c->cur_cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, c->gpu_ts_pool, qbase);
+        c->gpu_ts_slot_has[s] = 1;
+    } else {
+        c->gpu_ts_slot_has[s] = 0;
+    }
+    if (c->kprof_on && c->kprof_pool) {
+        c->kprof_count = 0;
+        vkCmdResetQueryPool(c->cur_cmd, c->kprof_pool, 0, c->kprof_cap * 2u);
+    }
+    if (c->ht_on) c->ht.begin_ns += l0_now_ns() - t0;
+    return 0;
+}
+
+int tf_vk_l0_end_slot(void *opaque, uint32_t slot) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return -1;
+    const uint32_t s = slot & 1u;
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
+    VkCommandBuffer cb = c->cmd_ring[s];
+    VkMemoryBarrier mb = {
+        .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+        .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+        .dstAccessMask = VK_ACCESS_HOST_READ_BIT,
+    };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
+                         0, 1, &mb, 0, NULL, 0, NULL);
+    if (c->gpu_ts_on && c->gpu_ts_pool && c->gpu_ts_slot_has[s]) {
+        vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, c->gpu_ts_pool, l0_slot_ts_base(s) + 1u);
+    }
+    VkResult er = vkEndCommandBuffer(cb);
+    c->cur_cmd = c->cmd;
+    c->slot_in_record = 0;
+    c->last_pipe = UINT32_MAX;
+    c->last_set = -1;
+    if (c->ht_on) c->ht.end_ns += l0_now_ns() - t0;
+    if (er != VK_SUCCESS) {
+        fprintf(stderr, "VK_L0 slot=%u vkEndCommandBuffer=%d\n", s, (int)er);
+        return -1;
+    }
+    return 0;
+}
+
+void tf_vk_l0_discard_slot(void *opaque, uint32_t slot) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return;
+    const uint32_t s = slot & 1u;
+    c->gpu_ts_slot_has[s] = 0;
+    c->gpu_ts_slot_pending[s] = 0;
+    c->cur_cmd = c->cmd;
+    c->slot_in_record = 0;
+    c->last_pipe = UINT32_MAX;
+    c->last_set = -1;
+}
+
+int tf_vk_l0_submit_slot_async(void *opaque, uint32_t slot) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return -1;
+    const uint32_t s = slot & 1u;
+    if (c->auto_flush_failed) { c->auto_flush_failed = 0; return -1; }
+    const uint64_t t0 = c->ht_on ? l0_now_ns() : 0;
+    if (vkResetFences(c->device, 1, &c->fence_ring[s]) != VK_SUCCESS) return -1;
+    VkSubmitInfo si = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &c->cmd_ring[s],
+    };
+    VkResult sr = vkQueueSubmit(c->queue, 1, &si, c->fence_ring[s]);
+    if (sr != VK_SUCCESS) {
+        fprintf(stderr, "VK_L0 slot=%u vkQueueSubmit=%d\n", s, (int)sr);
+        return -1;
+    }
+    c->gpu_ts_slot_pending[s] = c->gpu_ts_slot_has[s];
+    c->gpu_ts_slot_has[s] = 0;
+    if (c->gpu_ts_on) c->gpu_ts_slot_submit_ns[s] = l0_now_ns();
+    if (c->kprof_on) c->kprof_submits++;
+    if (c->ht_on) c->ht.submit_ns += l0_now_ns() - t0;
+    if (c->ht_on || c->gpu_ts_on) c->ht.submits++;
+    return 0;
+}
+
+static void l0_post_wait_harvest_slot(VkCtx *c, uint32_t s, uint64_t wait_start_ns, uint64_t wait_wall_ns) {
+    if (!c) return;
+    if (c->gpu_ts_on && c->gpu_ts_pool && c->gpu_ts_slot_pending[s]) {
+        c->gpu_ts_slot_pending[s] = 0;
+        const uint32_t qbase = l0_slot_ts_base(s);
+        uint64_t q[2] = {0, 0};
+        if (vkGetQueryPoolResults(c->device, c->gpu_ts_pool, qbase, 2, sizeof(q), q, sizeof(uint64_t),
+                                  VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+            uint64_t d_main = l0_gpu_ts_accum_interval(c, q[0], q[1]);
+            c->ht.gpu_main_busy_ns += d_main;
+            uint64_t since_sub = (wait_start_ns > c->gpu_ts_slot_submit_ns[s]) ? (wait_start_ns - c->gpu_ts_slot_submit_ns[s]) : 0ULL;
+            uint64_t rem_gpu = (d_main > since_sub) ? (d_main - since_sub) : 0ULL;
+            if (wait_wall_ns > rem_gpu) {
+                c->ht.gpu_wait_oh_ns += (wait_wall_ns - rem_gpu);
+            }
+        }
+    }
+    if (c->kprof_on && c->kprof_count > 0) {
+        uint32_t n = c->kprof_count;
+        c->kprof_count = 0;
+        l0_kprof_harvest_pool(c, c->kprof_pool, n, c->kprof_pipes, c->kprof_is_ind, c->kprof_raw);
+    }
+}
+
+int tf_vk_l0_wait_slot(void *opaque, uint32_t slot) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return -1;
+    const uint32_t s = slot & 1u;
+    const int need_wall = (c->ht_on || c->gpu_ts_on);
+    const uint64_t t_w0 = need_wall ? l0_now_ns() : 0;
+    uint64_t spin = fence_spin_ns();
+    if (spin > 0) {
+        uint64_t t0 = mono_ns();
+        for (int it = 0; ; ++it) {
+            VkResult sr = vkGetFenceStatus(c->device, c->fence_ring[s]);
+            if (sr == VK_SUCCESS) {
+                const uint64_t w_ns = need_wall ? (l0_now_ns() - t_w0) : 0;
+                if (c->ht_on) c->ht.wait_ns += w_ns;
+                l0_post_wait_harvest_slot(c, s, t_w0, w_ns);
+                return 0;
+            }
+            if (sr != VK_NOT_READY) {
+                fprintf(stderr, "VK_L0 slot=%u vkGetFenceStatus=%d\n", s, (int)sr);
+                return -1;
+            }
+            if ((it & 7) == 7) {
+                if (mono_ns() - t0 >= spin) break;
+                sched_yield();
+            }
+        }
+    }
+    VkResult wr = vkWaitForFences(c->device, 1, &c->fence_ring[s], VK_TRUE, 10000000000ull);
+    if (wr != VK_SUCCESS) {
+        fprintf(stderr, "VK_L0 slot=%u vkWaitForFences=%d\n", s, (int)wr);
+        return -1;
+    }
+    const uint64_t w_ns = need_wall ? (l0_now_ns() - t_w0) : 0;
+    if (c->ht_on) c->ht.wait_ns += w_ns;
+    l0_post_wait_harvest_slot(c, s, t_w0, w_ns);
+    return 0;
 }
 
 void tf_vk_l0_ts_reset(void *opaque, uint32_t count) {
@@ -1506,6 +2290,220 @@ int tf_vk_l0_ts_read(void *opaque, uint32_t count, double *out_ms) {
     return 0;
 }
 
+int tf_vk_l0_host_timing_enabled(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->ht_on : 0;
+}
+
+void tf_vk_l0_host_timing_reset(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return;
+    memset(&c->ht, 0, sizeof(c->ht));
+    c->gpu_ts_have_prev = 0;
+    c->gpu_ts_have_step_prev = 0;
+}
+
+void tf_vk_l0_host_timing_get(void *opaque, TfVkHostTiming *out) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!out) return;
+    if (!c) { memset(out, 0, sizeof(*out)); return; }
+    *out = c->ht;
+}
+
+int tf_vk_l0_gpu_timing_enabled(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->gpu_ts_on : 0;
+}
+
+void tf_vk_l0_gpu_timing_step_mark(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return;
+    c->gpu_ts_have_step_prev = 0;
+}
+
+int tf_vk_l0_kprof_enabled(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    return c ? c->kprof_on : 0;
+}
+
+void tf_vk_l0_kprof_set_names(void *opaque, const char *const *names, uint32_t count) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || !names) return;
+    if (count > MAX_PIPES) count = MAX_PIPES;
+    for (uint32_t i = 0; i < count; ++i) c->kprof_names[i] = names[i];
+}
+
+void tf_vk_l0_kprof_reset(void *opaque) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c) return;
+    memset(c->kprof_pipe_ns, 0, sizeof(c->kprof_pipe_ns));
+    memset(c->kprof_pipe_disp, 0, sizeof(c->kprof_pipe_disp));
+    memset(c->kprof_pipe_ind, 0, sizeof(c->kprof_pipe_ind));
+    c->kprof_submit_ns = 0.0;
+    c->kprof_submits = 0;
+    c->kprof_barriers = 0;
+    c->kprof_dispatches = 0;
+    c->kprof_dropped = 0;
+}
+
+void tf_vk_l0_kprof_dump(void *opaque, const char *tag, uint64_t units) {
+    VkCtx *c = (VkCtx *)opaque;
+    if (!c || !c->kprof_on) return;
+    const double denom = (units > 0) ? (double)units : 1.0;
+    double sum_ns = 0.0;
+    uint32_t order[MAX_PIPES];
+    uint32_t n_act = 0;
+    for (uint32_t p = 0; p < MAX_PIPES; ++p) {
+        if (c->kprof_pipe_disp[p] > 0) {
+            sum_ns += c->kprof_pipe_ns[p];
+            order[n_act++] = p;
+        }
+    }
+    for (uint32_t i = 1; i < n_act; ++i) {
+        uint32_t key = order[i];
+        uint32_t j = i;
+        while (j > 0 && c->kprof_pipe_ns[order[j - 1]] < c->kprof_pipe_ns[key]) {
+            order[j] = order[j - 1];
+            --j;
+        }
+        order[j] = key;
+    }
+    const double sum_ms = sum_ns / 1e6;
+    const double span_ms = c->kprof_submit_ns / 1e6;
+    const double gbusy_ms = (double)c->ht.gpu_busy_ns / 1e6;
+    const double gidle_step_ms = (double)c->ht.gpu_idle_step_ns / 1e6;
+    const double gidle_all_ms = (double)c->ht.gpu_idle_all_ns / 1e6;
+    const double gwoh_ms = (double)c->ht.gpu_wait_oh_ns / 1e6;
+    FILE *out_f = c->kprof_out ? c->kprof_out : stderr;
+    fprintf(out_f,
+            "VK_KPROF_SUMMARY tag=%s mode=%d units=%llu submits=%llu submits_per_unit=%.2f "
+            "dispatches=%llu disp_per_unit=%.1f barriers=%llu bar_per_unit=%.1f "
+            "kernel_sum_ms=%.2f kernel_ms_per_unit=%.3f submit_span_ms=%.2f span_ms_per_unit=%.3f "
+            "gpu_busy_ms=%.2f gpu_busy_per_unit=%.3f gpu_idle_step_ms=%.2f gpu_idle_step_per_unit=%.3f "
+            "gpu_idle_all_ms=%.2f gpu_wait_oh_ms=%.2f dropped=%llu\n",
+            tag ? tag : "run", c->kprof_serialize ? 2 : 1,
+            (unsigned long long)units,
+            (unsigned long long)c->kprof_submits, (double)c->kprof_submits / denom,
+            (unsigned long long)c->kprof_dispatches, (double)c->kprof_dispatches / denom,
+            (unsigned long long)c->kprof_barriers, (double)c->kprof_barriers / denom,
+            sum_ms, sum_ms / denom, span_ms, span_ms / denom,
+            gbusy_ms, gbusy_ms / denom, gidle_step_ms, gidle_step_ms / denom,
+            gidle_all_ms, gwoh_ms,
+            (unsigned long long)c->kprof_dropped);
+    for (uint32_t i = 0; i < n_act; ++i) {
+        uint32_t p = order[i];
+        double ms = c->kprof_pipe_ns[p] / 1e6;
+        double pct = (sum_ns > 0.0) ? (100.0 * c->kprof_pipe_ns[p] / sum_ns) : 0.0;
+        const char *nm = (c->kprof_names[p] && c->kprof_names[p][0]) ? c->kprof_names[p] : "PIPE";
+        fprintf(out_f,
+                "VK_KPROF_KERNEL tag=%s pipe=%u name=%s disp=%llu ind=%llu disp_per_unit=%.2f "
+                "total_ms=%.3f ms_per_unit=%.4f us_per_disp=%.1f pct=%.2f\n",
+                tag ? tag : "run", p, nm,
+                (unsigned long long)c->kprof_pipe_disp[p],
+                (unsigned long long)c->kprof_pipe_ind[p],
+                (double)c->kprof_pipe_disp[p] / denom,
+                ms, ms / denom,
+                (c->kprof_pipe_disp[p] > 0) ? (c->kprof_pipe_ns[p] / 1e3 / (double)c->kprof_pipe_disp[p]) : 0.0,
+                pct);
+    }
+    if (c->kprof_out) fflush(c->kprof_out);
+    tf_vk_l0_kprof_reset(opaque);
+}
+
+/* CPU topology probe for optional Big/Prime core pinning (TF_VK_PIN_BIG_CORE=1) and core telemetry. */
+#define L0_MAX_CPUS 64
+typedef struct {
+    int inited;
+    uint32_t ncpus;
+    uint32_t max_khz;
+    uint32_t khz[L0_MAX_CPUS];
+    uint64_t prime_mask;
+    uint64_t other_mask;
+} L0CpuTopo;
+
+static pthread_once_t g_cpu_topo_once = PTHREAD_ONCE_INIT;
+static L0CpuTopo g_cpu_topo;
+
+static void l0_probe_cpu_topo(void) {
+    long n = sysconf(_SC_NPROCESSORS_CONF);
+    uint32_t nc = (n > 0 && n <= L0_MAX_CPUS) ? (uint32_t)n : 8u;
+    g_cpu_topo.ncpus = nc;
+    uint32_t top_khz = 0;
+    for (uint32_t i = 0; i < nc; ++i) {
+        char p[128];
+        snprintf(p, sizeof(p), "/sys/devices/system/cpu/cpu%u/cpufreq/cpuinfo_max_freq", i);
+        FILE *f = fopen(p, "r");
+        if (f) {
+            unsigned long v = 0;
+            if (fscanf(f, "%lu", &v) == 1 && v > 0 && v <= UINT32_MAX) {
+                g_cpu_topo.khz[i] = (uint32_t)v;
+                if ((uint32_t)v > top_khz) top_khz = (uint32_t)v;
+            }
+            fclose(f);
+        }
+    }
+    g_cpu_topo.max_khz = top_khz;
+    uint64_t pmask = 0, omask = 0;
+    if (top_khz > 0) {
+        /* Prime/Big tier: within 95% of highest max_freq (captures e.g. 2x Oryon Prime cores on S26). */
+        uint32_t thresh = (top_khz * 95u) / 100u;
+        for (uint32_t i = 0; i < nc; ++i) {
+            if (g_cpu_topo.khz[i] >= thresh) pmask |= (1ULL << i);
+            else omask |= (1ULL << i);
+        }
+    }
+    if (pmask == 0) {
+        /* Fallback when cpufreq sysfs is unreadable: top 2 CPUs on >=4-core mobile SoCs. */
+        uint32_t start = (nc >= 4) ? (nc - 2) : 0;
+        for (uint32_t i = start; i < nc; ++i) pmask |= (1ULL << i);
+        for (uint32_t i = 0; i < start; ++i) omask |= (1ULL << i);
+    }
+    if (omask == 0) omask = pmask;
+    g_cpu_topo.prime_mask = pmask;
+    g_cpu_topo.other_mask = omask;
+    g_cpu_topo.inited = 1;
+}
+
+int tf_vk_pin_big_core(int role) {
+    pthread_once(&g_cpu_topo_once, l0_probe_cpu_topo);
+    uint64_t mask = 0;
+    const char *env_mask = (role == 1) ? getenv("TF_VK_PIN_CPU_MASK") : NULL;
+    if (env_mask && env_mask[0] != '\0') {
+        mask = (uint64_t)strtoull(env_mask, NULL, 0);
+    }
+    if (mask == 0) {
+        mask = (role == 1) ? g_cpu_topo.prime_mask : g_cpu_topo.other_mask;
+    }
+    if (mask == 0) return -1;
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int n_set = 0;
+    for (uint32_t i = 0; i < g_cpu_topo.ncpus && i < CPU_SETSIZE; ++i) {
+        if (mask & (1ULL << i)) {
+            CPU_SET((int)i, &set);
+            n_set++;
+        }
+    }
+    if (n_set == 0) return -1;
+    int rc = sched_setaffinity(0, sizeof(set), &set);
+    if (rc == 0 && role == 1) {
+        fprintf(stderr, "VK_PIN_BIG_CORE role=main mask=0x%llx ncpus=%u max_khz=%u\n",
+                (unsigned long long)mask, g_cpu_topo.ncpus, g_cpu_topo.max_khz);
+    }
+    return rc == 0 ? n_set : -1;
+}
+
+int tf_vk_cpu_tier_sample(int *out_cpu, int *out_is_prime) {
+    pthread_once(&g_cpu_topo_once, l0_probe_cpu_topo);
+    int cpu = sched_getcpu();
+    if (out_cpu) *out_cpu = cpu;
+    int is_prime = 0;
+    if (cpu >= 0 && (uint32_t)cpu < L0_MAX_CPUS) {
+        is_prime = ((g_cpu_topo.prime_mask & (1ULL << (uint32_t)cpu)) != 0) ? 1 : 0;
+    }
+    if (out_is_prime) *out_is_prime = is_prime;
+    return cpu;
+}
 int tf_vk_thermal_status(void) {
     typedef void *(*AcquireFn)(void);
     typedef int32_t (*StatusFn)(void *);
