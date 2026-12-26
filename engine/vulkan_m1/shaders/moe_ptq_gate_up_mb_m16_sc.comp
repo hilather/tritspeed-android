@@ -1,0 +1,4 @@
+#version 450
+#include "common.glsl"
+#define HAS_SIDECAR 1
+#include "moe_ptq_gate_up_mb_m16_body.glsl"

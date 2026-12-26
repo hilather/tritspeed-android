@@ -1,0 +1,272 @@
+#version 450
+#include "common.glsl"
+
+// Per-expert packed sidecar projection for exact BM <= 16 batched prefill (TF_VK_PREFILL_EXACT_M16).
+// 100% 0-bit identical to moe_sc_proj_mb.comp for all cnt = 1..16!
+//   - mode == 0 (gate/up): Z[(pair_off + i) * 128 + rk] = a[rk] * sum_k V[k, rk] * X_rot[pr_i.x, k]
+//     Dispatch: (max_gu_rank / 32, n_tiles, 1), local_size_x = 64.
+//   - mode == 1 (down):    Z[(pair_off + i) * 32 + r]   = ad[r] * sum_k A[r, k] * H_rot[pr_i.y, k]
+//     Dispatch: (max_dn_rank / 2, n_tiles, 1), local_size_x = 64.
+//   - Workgroup-uniform pair offsets in SLM (64 B), pure SSA accumulators (ZERO OpVariable Function arrays).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
+layout(set = 0, binding = 2) readonly buffer WBuf1 { uint W1[]; };
+layout(set = 0, binding = 3) readonly buffer WBuf2 { uint W2[]; };
+layout(set = 0, binding = 4) readonly buffer WBuf3 { uint W3[]; };
+layout(set = 0, binding = 5) readonly buffer TileBuf { uvec4 TILES[]; };
+layout(set = 0, binding = 6) readonly buffer PairBuf { uvec2 PAIRS[]; };
+layout(set = 0, binding = 7) readonly buffer SInfoBuf { uint SINFO[]; };
+layout(set = 0, binding = 8) readonly buffer ScInfoBuf { uvec2 SCINFO[]; };
+layout(set = 0, binding = 9) writeonly buffer ZBuf { float Z[]; };
+
+layout(push_constant) uniform PC {
+    uint n_tiles;
+    uint k;         // mode 0: d_model (2048); mode 1: d_ff (512)
+    uint other_dim; // mode 0: d_ff (512);     mode 1: d_model (2048)
+    uint mode;      // 0 = gate/up, 1 = down
+    uint _pad;
+} pc;
+
+uint load_w(uint buf_id, uint idx) {
+    if (buf_id == 0u) return W0[idx];
+    if (buf_id == 1u) return W1[idx];
+    if (buf_id == 2u) return W2[idx];
+    return W3[idx];
+}
+
+shared uint  sh_xb[16];
+shared float sh_z[16][32];
+
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    uint tid = gl_WorkGroupID.y;
+    if (tid >= pc.n_tiles) return;
+
+    uvec4 tile = TILES[tid];
+    uint pslot = tile.x;
+    uint pair_off = tile.y;
+    uint cnt = min(tile.z, 16u);
+    if (cnt == 0u) return;
+
+    uint info = SINFO[pslot];
+    uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
+    uint sc_base = (info & 0x1fffffffu) + SCINFO[pslot].x;
+    uint ranks = SCINFO[pslot].y;
+    uint gu_rank = ranks & 0xffffu;
+    uint dn_rank = ranks >> 16u;
+    uint lane = t & 31u;
+    uint half_id = t >> 5u;
+    uint x_stride4 = pc.k >> 2u;
+
+    if (t < 16u) {
+        uvec2 pr = PAIRS[pair_off + min(t, cnt - 1u)];
+        sh_xb[t] = ((pc.mode == 0u) ? pr.x : pr.y) * x_stride4;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    if (pc.mode == 0u) {
+        uint rw = gl_WorkGroupID.x;
+        uint gu_rw = gu_rank >> 5u;
+        if (gu_rank == 0u || rw >= gu_rw) return;
+
+        uint v_base = sc_base + 2u * pc.other_dim * gu_rw;
+        uint a_base = v_base + pc.k * gu_rw;
+        uint k4_half = pc.k >> 3u;
+        uint k4_start = half_id * k4_half;
+        uint k4_end = k4_start + k4_half;
+
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
+        if (cnt <= 8u) {
+            for (uint k4 = k4_start; k4 < k4_end; ++k4) {
+                uint vb = v_base + (k4 << 2u) * gu_rw + rw;
+                uint vw0 = load_w(buf_id, vb);
+                uint vw1 = load_w(buf_id, vb + gu_rw);
+                uint vw2 = load_w(buf_id, vb + 2u * gu_rw);
+                uint vw3 = load_w(buf_id, vb + 3u * gu_rw);
+                vec4 sv = vec4(
+                    fma(float((vw0 >> lane) & 1u), 2.0, -1.0),
+                    fma(float((vw1 >> lane) & 1u), 2.0, -1.0),
+                    fma(float((vw2 >> lane) & 1u), 2.0, -1.0),
+                    fma(float((vw3 >> lane) & 1u), 2.0, -1.0)
+                );
+                a0.x += dot(sv, X4[sh_xb[0] + k4]);
+                if (cnt >= 2u) a0.y += dot(sv, X4[sh_xb[1] + k4]);
+                if (cnt >= 3u) a0.z += dot(sv, X4[sh_xb[2] + k4]);
+                if (cnt >= 4u) a0.w += dot(sv, X4[sh_xb[3] + k4]);
+                if (cnt >= 5u) a1.x += dot(sv, X4[sh_xb[4] + k4]);
+                if (cnt >= 6u) a1.y += dot(sv, X4[sh_xb[5] + k4]);
+                if (cnt >= 7u) a1.z += dot(sv, X4[sh_xb[6] + k4]);
+                if (cnt >= 8u) a1.w += dot(sv, X4[sh_xb[7] + k4]);
+            }
+        } else {
+            for (uint k4 = k4_start; k4 < k4_end; ++k4) {
+                uint vb = v_base + (k4 << 2u) * gu_rw + rw;
+                uint vw0 = load_w(buf_id, vb);
+                uint vw1 = load_w(buf_id, vb + gu_rw);
+                uint vw2 = load_w(buf_id, vb + 2u * gu_rw);
+                uint vw3 = load_w(buf_id, vb + 3u * gu_rw);
+                vec4 sv = vec4(
+                    fma(float((vw0 >> lane) & 1u), 2.0, -1.0),
+                    fma(float((vw1 >> lane) & 1u), 2.0, -1.0),
+                    fma(float((vw2 >> lane) & 1u), 2.0, -1.0),
+                    fma(float((vw3 >> lane) & 1u), 2.0, -1.0)
+                );
+                a0.x += dot(sv, X4[sh_xb[ 0] + k4]);
+                a0.y += dot(sv, X4[sh_xb[ 1] + k4]);
+                a0.z += dot(sv, X4[sh_xb[ 2] + k4]);
+                a0.w += dot(sv, X4[sh_xb[ 3] + k4]);
+                a1.x += dot(sv, X4[sh_xb[ 4] + k4]);
+                a1.y += dot(sv, X4[sh_xb[ 5] + k4]);
+                a1.z += dot(sv, X4[sh_xb[ 6] + k4]);
+                a1.w += dot(sv, X4[sh_xb[ 7] + k4]);
+                a2.x += dot(sv, X4[sh_xb[ 8] + k4]);
+                if (cnt >= 10u) a2.y += dot(sv, X4[sh_xb[ 9] + k4]);
+                if (cnt >= 11u) a2.z += dot(sv, X4[sh_xb[10] + k4]);
+                if (cnt >= 12u) a2.w += dot(sv, X4[sh_xb[11] + k4]);
+                if (cnt >= 13u) a3.x += dot(sv, X4[sh_xb[12] + k4]);
+                if (cnt >= 14u) a3.y += dot(sv, X4[sh_xb[13] + k4]);
+                if (cnt >= 15u) a3.z += dot(sv, X4[sh_xb[14] + k4]);
+                if (cnt >= 16u) a3.w += dot(sv, X4[sh_xb[15] + k4]);
+            }
+        }
+
+        if (half_id == 1u) {
+            sh_z[0][lane] = a0.x;
+            sh_z[1][lane] = a0.y;
+            sh_z[2][lane] = a0.z;
+            sh_z[3][lane] = a0.w;
+            if (cnt >= 5u) {
+                sh_z[4][lane] = a1.x;
+                sh_z[5][lane] = a1.y;
+                sh_z[6][lane] = a1.z;
+                sh_z[7][lane] = a1.w;
+            }
+            if (cnt >= 9u) {
+                sh_z[ 8][lane] = a2.x;
+                sh_z[ 9][lane] = a2.y;
+                sh_z[10][lane] = a2.z;
+                sh_z[11][lane] = a2.w;
+            }
+            if (cnt >= 13u) {
+                sh_z[12][lane] = a3.x;
+                sh_z[13][lane] = a3.y;
+                sh_z[14][lane] = a3.z;
+                sh_z[15][lane] = a3.w;
+            }
+        }
+        memoryBarrierShared();
+        barrier();
+        if (half_id == 0u) {
+            uint rk = (rw << 5u) + lane;
+            uint aw = load_w(buf_id, a_base + (rk >> 1u));
+            uint ah = ((rk & 1u) != 0u) ? (aw >> 16u) : (aw & 0xffffu);
+            float a_val = uintBitsToFloat(ah << 16u);
+            Z[(pair_off +  0u) * 128u + rk] = (a0.x + sh_z[ 0][lane]) * a_val;
+            if (cnt >=  2u) Z[(pair_off +  1u) * 128u + rk] = (a0.y + sh_z[ 1][lane]) * a_val;
+            if (cnt >=  3u) Z[(pair_off +  2u) * 128u + rk] = (a0.z + sh_z[ 2][lane]) * a_val;
+            if (cnt >=  4u) Z[(pair_off +  3u) * 128u + rk] = (a0.w + sh_z[ 3][lane]) * a_val;
+            if (cnt >=  5u) Z[(pair_off +  4u) * 128u + rk] = (a1.x + sh_z[ 4][lane]) * a_val;
+            if (cnt >=  6u) Z[(pair_off +  5u) * 128u + rk] = (a1.y + sh_z[ 5][lane]) * a_val;
+            if (cnt >=  7u) Z[(pair_off +  6u) * 128u + rk] = (a1.z + sh_z[ 6][lane]) * a_val;
+            if (cnt >=  8u) Z[(pair_off +  7u) * 128u + rk] = (a1.w + sh_z[ 7][lane]) * a_val;
+            if (cnt >=  9u) Z[(pair_off +  8u) * 128u + rk] = (a2.x + sh_z[ 8][lane]) * a_val;
+            if (cnt >= 10u) Z[(pair_off +  9u) * 128u + rk] = (a2.y + sh_z[ 9][lane]) * a_val;
+            if (cnt >= 11u) Z[(pair_off + 10u) * 128u + rk] = (a2.z + sh_z[10][lane]) * a_val;
+            if (cnt >= 12u) Z[(pair_off + 11u) * 128u + rk] = (a2.w + sh_z[11][lane]) * a_val;
+            if (cnt >= 13u) Z[(pair_off + 12u) * 128u + rk] = (a3.x + sh_z[12][lane]) * a_val;
+            if (cnt >= 14u) Z[(pair_off + 13u) * 128u + rk] = (a3.y + sh_z[13][lane]) * a_val;
+            if (cnt >= 15u) Z[(pair_off + 14u) * 128u + rk] = (a3.z + sh_z[14][lane]) * a_val;
+            if (cnt >= 16u) Z[(pair_off + 15u) * 128u + rk] = (a3.w + sh_z[15][lane]) * a_val;
+        }
+    } else {
+        uint r = gl_WorkGroupID.x * 2u + half_id;
+        if (dn_rank == 0u || r >= dn_rank) return;
+
+        uint gu_words = (gu_rank > 0u) ? (2u * pc.k * (gu_rank >> 5u) + pc.other_dim * (gu_rank >> 5u) + (gu_rank >> 1u)) : 0u;
+        uint b_words = pc.other_dim * (dn_rank >> 3u);
+        uint row_w = pc.k >> 3u;
+        uint da_row = sc_base + gu_words + b_words + r * row_w;
+        uint ad_base = sc_base + gu_words + b_words + dn_rank * row_w;
+
+        vec4 a0 = vec4(0.0), a1 = vec4(0.0), a2 = vec4(0.0), a3 = vec4(0.0);
+        if (cnt <= 8u) {
+            for (uint kw = lane; kw < row_w; kw += 32u) {
+                uint w = load_w(buf_id, da_row + kw);
+                vec4 v0 = vec4(float(w & 15u), float((w >> 4u) & 15u), float((w >> 8u) & 15u), float((w >> 12u) & 15u)) - vec4(8.0);
+                vec4 v1 = vec4(float((w >> 16u) & 15u), float((w >> 20u) & 15u), float((w >> 24u) & 15u), float((w >> 28u) & 15u)) - vec4(8.0);
+                uint xk = kw << 1u;
+                a0.x += dot(v0, X4[sh_xb[0] + xk]) + dot(v1, X4[sh_xb[0] + xk + 1u]);
+                if (cnt >= 2u) a0.y += dot(v0, X4[sh_xb[1] + xk]) + dot(v1, X4[sh_xb[1] + xk + 1u]);
+                if (cnt >= 3u) a0.z += dot(v0, X4[sh_xb[2] + xk]) + dot(v1, X4[sh_xb[2] + xk + 1u]);
+                if (cnt >= 4u) a0.w += dot(v0, X4[sh_xb[3] + xk]) + dot(v1, X4[sh_xb[3] + xk + 1u]);
+                if (cnt >= 5u) a1.x += dot(v0, X4[sh_xb[4] + xk]) + dot(v1, X4[sh_xb[4] + xk + 1u]);
+                if (cnt >= 6u) a1.y += dot(v0, X4[sh_xb[5] + xk]) + dot(v1, X4[sh_xb[5] + xk + 1u]);
+                if (cnt >= 7u) a1.z += dot(v0, X4[sh_xb[6] + xk]) + dot(v1, X4[sh_xb[6] + xk + 1u]);
+                if (cnt >= 8u) a1.w += dot(v0, X4[sh_xb[7] + xk]) + dot(v1, X4[sh_xb[7] + xk + 1u]);
+            }
+        } else {
+            for (uint kw = lane; kw < row_w; kw += 32u) {
+                uint w = load_w(buf_id, da_row + kw);
+                vec4 v0 = vec4(float(w & 15u), float((w >> 4u) & 15u), float((w >> 8u) & 15u), float((w >> 12u) & 15u)) - vec4(8.0);
+                vec4 v1 = vec4(float((w >> 16u) & 15u), float((w >> 20u) & 15u), float((w >> 24u) & 15u), float((w >> 28u) & 15u)) - vec4(8.0);
+                uint xk = kw << 1u;
+                a0.x += dot(v0, X4[sh_xb[ 0] + xk]) + dot(v1, X4[sh_xb[ 0] + xk + 1u]);
+                a0.y += dot(v0, X4[sh_xb[ 1] + xk]) + dot(v1, X4[sh_xb[ 1] + xk + 1u]);
+                a0.z += dot(v0, X4[sh_xb[ 2] + xk]) + dot(v1, X4[sh_xb[ 2] + xk + 1u]);
+                a0.w += dot(v0, X4[sh_xb[ 3] + xk]) + dot(v1, X4[sh_xb[ 3] + xk + 1u]);
+                a1.x += dot(v0, X4[sh_xb[ 4] + xk]) + dot(v1, X4[sh_xb[ 4] + xk + 1u]);
+                a1.y += dot(v0, X4[sh_xb[ 5] + xk]) + dot(v1, X4[sh_xb[ 5] + xk + 1u]);
+                a1.z += dot(v0, X4[sh_xb[ 6] + xk]) + dot(v1, X4[sh_xb[ 6] + xk + 1u]);
+                a1.w += dot(v0, X4[sh_xb[ 7] + xk]) + dot(v1, X4[sh_xb[ 7] + xk + 1u]);
+                a2.x += dot(v0, X4[sh_xb[ 8] + xk]) + dot(v1, X4[sh_xb[ 8] + xk + 1u]);
+                if (cnt >= 10u) a2.y += dot(v0, X4[sh_xb[ 9] + xk]) + dot(v1, X4[sh_xb[ 9] + xk + 1u]);
+                if (cnt >= 11u) a2.z += dot(v0, X4[sh_xb[10] + xk]) + dot(v1, X4[sh_xb[10] + xk + 1u]);
+                if (cnt >= 12u) a2.w += dot(v0, X4[sh_xb[11] + xk]) + dot(v1, X4[sh_xb[11] + xk + 1u]);
+                if (cnt >= 13u) a3.x += dot(v0, X4[sh_xb[12] + xk]) + dot(v1, X4[sh_xb[12] + xk + 1u]);
+                if (cnt >= 14u) a3.y += dot(v0, X4[sh_xb[13] + xk]) + dot(v1, X4[sh_xb[13] + xk + 1u]);
+                if (cnt >= 15u) a3.z += dot(v0, X4[sh_xb[14] + xk]) + dot(v1, X4[sh_xb[14] + xk + 1u]);
+                if (cnt >= 16u) a3.w += dot(v0, X4[sh_xb[15] + xk]) + dot(v1, X4[sh_xb[15] + xk + 1u]);
+            }
+        }
+
+        a0.x = xor_reduce32(a0.x);
+        if (cnt >=  2u) a0.y = xor_reduce32(a0.y);
+        if (cnt >=  3u) a0.z = xor_reduce32(a0.z);
+        if (cnt >=  4u) a0.w = xor_reduce32(a0.w);
+        if (cnt >=  5u) a1.x = xor_reduce32(a1.x);
+        if (cnt >=  6u) a1.y = xor_reduce32(a1.y);
+        if (cnt >=  7u) a1.z = xor_reduce32(a1.z);
+        if (cnt >=  8u) a1.w = xor_reduce32(a1.w);
+        if (cnt >=  9u) a2.x = xor_reduce32(a2.x);
+        if (cnt >= 10u) a2.y = xor_reduce32(a2.y);
+        if (cnt >= 11u) a2.z = xor_reduce32(a2.z);
+        if (cnt >= 12u) a2.w = xor_reduce32(a2.w);
+        if (cnt >= 13u) a3.x = xor_reduce32(a3.x);
+        if (cnt >= 14u) a3.y = xor_reduce32(a3.y);
+        if (cnt >= 15u) a3.z = xor_reduce32(a3.z);
+        if (cnt >= 16u) a3.w = xor_reduce32(a3.w);
+
+        if (lane == 0u) {
+            float ad_val = uintBitsToFloat(load_w(buf_id, ad_base + r));
+            Z[(pair_off +  0u) * 32u + r] = a0.x * ad_val;
+            if (cnt >=  2u) Z[(pair_off +  1u) * 32u + r] = a0.y * ad_val;
+            if (cnt >=  3u) Z[(pair_off +  2u) * 32u + r] = a0.z * ad_val;
+            if (cnt >=  4u) Z[(pair_off +  3u) * 32u + r] = a0.w * ad_val;
+            if (cnt >=  5u) Z[(pair_off +  4u) * 32u + r] = a1.x * ad_val;
+            if (cnt >=  6u) Z[(pair_off +  5u) * 32u + r] = a1.y * ad_val;
+            if (cnt >=  7u) Z[(pair_off +  6u) * 32u + r] = a1.z * ad_val;
+            if (cnt >=  8u) Z[(pair_off +  7u) * 32u + r] = a1.w * ad_val;
+            if (cnt >=  9u) Z[(pair_off +  8u) * 32u + r] = a2.x * ad_val;
+            if (cnt >= 10u) Z[(pair_off +  9u) * 32u + r] = a2.y * ad_val;
+            if (cnt >= 11u) Z[(pair_off + 10u) * 32u + r] = a2.z * ad_val;
+            if (cnt >= 12u) Z[(pair_off + 11u) * 32u + r] = a2.w * ad_val;
+            if (cnt >= 13u) Z[(pair_off + 12u) * 32u + r] = a3.x * ad_val;
+            if (cnt >= 14u) Z[(pair_off + 13u) * 32u + r] = a3.y * ad_val;
+            if (cnt >= 15u) Z[(pair_off + 14u) * 32u + r] = a3.z * ad_val;
+            if (cnt >= 16u) Z[(pair_off + 15u) * 32u + r] = a3.w * ad_val;
+        }
+    }
+}

@@ -1,0 +1,205 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Bit-exact M=16 streamed-X, M-major L2-swizzled Dense P953 (5-bit packed, g=256 fp16 scale) GEMM.
+// 100% 0-bit identical to p953_gemv_m2.comp and p953_gemv_mb.comp:
+//   - Same 32-lane K32 stride (base += 32) for K >= 1024, same 16-lane path for K == 512
+//   - Same 0..31 p953_dot4_fma order, same fma(s, d, acc), same xor_reduce32 / xor_reduce16
+//   - Pure-FP32 branchless +-17 decode (fma(trunc(f * 0.067), 2.0, f), 0-bit exact over [-15..+15])
+//   - 16 tokens/WG -> 4x fewer weight reads & 4x fewer 5-bit ALU weight decodes vs p953_gemv_mb (BM=4)
+//   - M-major L2-swizzled dispatch:
+//       * K == 512  : ((n_tok + 15) / 16, (N + 3) / 4, 1), 4 sub-warps x 16 lanes = 4 rows/WG
+//       * K >= 1024 : ((n_tok + 15) / 16, (N + 1) / 2, 1), 2 half-waves x 32 lanes = 2 rows/WG
+//     All M tiles for a given row pair share the same 2 rows of W in L1/L2 (1x DRAM read of W!),
+//     while X (4 MB at K=2048, or 4 MB per 256-tok pass at K=4096) stays L2-resident.
+//   - 64 B SLM token-offset table (1 prologue barrier, 0 barriers in K loop), 0 OpVariable Function.
+// Requires K % 256 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf  { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WABuf { uvec4 W_A[]; };
+layout(set = 0, binding = 2) readonly buffer WBBuf { uint W_B[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+    uint n_tok;
+    uint tok_off;
+} pc;
+
+shared uint sh_xb[16];
+
+vec4 m16_dec4_fp32(uint w, int p0, int p1, int p2, int p3) {
+    vec4 f = vec4(bitfieldExtract(int(w), p0, 5), bitfieldExtract(int(w), p1, 5),
+                  bitfieldExtract(int(w), p2, 5), bitfieldExtract(int(w), p3, 5));
+    return fma(trunc(f * 0.067), vec4(2.0), f);
+}
+
+vec4 m16_dec4_split_fp32(uint wa, int p0, int p1, uint wb, int p2, int p3) {
+    vec4 f = vec4(bitfieldExtract(int(wa), p0, 5), bitfieldExtract(int(wa), p1, 5),
+                  bitfieldExtract(int(wb), p2, 5), bitfieldExtract(int(wb), p3, 5));
+    return fma(trunc(f * 0.067), vec4(2.0), f);
+}
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void dot4_1r_m16(vec4 w, uint xo,
+                 inout vec4 s0, inout vec4 s1, inout vec4 s2, inout vec4 s3) {
+    s0.x = p953_dot4_fma(w, X4[sh_xb[ 0] + xo], s0.x);
+    s0.y = p953_dot4_fma(w, X4[sh_xb[ 1] + xo], s0.y);
+    s0.z = p953_dot4_fma(w, X4[sh_xb[ 2] + xo], s0.z);
+    s0.w = p953_dot4_fma(w, X4[sh_xb[ 3] + xo], s0.w);
+    s1.x = p953_dot4_fma(w, X4[sh_xb[ 4] + xo], s1.x);
+    s1.y = p953_dot4_fma(w, X4[sh_xb[ 5] + xo], s1.y);
+    s1.z = p953_dot4_fma(w, X4[sh_xb[ 6] + xo], s1.z);
+    s1.w = p953_dot4_fma(w, X4[sh_xb[ 7] + xo], s1.w);
+    s2.x = p953_dot4_fma(w, X4[sh_xb[ 8] + xo], s2.x);
+    s2.y = p953_dot4_fma(w, X4[sh_xb[ 9] + xo], s2.y);
+    s2.z = p953_dot4_fma(w, X4[sh_xb[10] + xo], s2.z);
+    s2.w = p953_dot4_fma(w, X4[sh_xb[11] + xo], s2.w);
+    s3.x = p953_dot4_fma(w, X4[sh_xb[12] + xo], s3.x);
+    s3.y = p953_dot4_fma(w, X4[sh_xb[13] + xo], s3.y);
+    s3.z = p953_dot4_fma(w, X4[sh_xb[14] + xo], s3.z);
+    s3.w = p953_dot4_fma(w, X4[sh_xb[15] + xo], s3.w);
+}
+
+void accum32_1r_m16(uvec4 wa, uint wb, float sc, uint xi,
+                    inout vec4 acc0, inout vec4 acc1, inout vec4 acc2, inout vec4 acc3) {
+    uint hi10 = p953_hi10(wa, wb);
+    vec4 s0 = vec4(0.0), s1 = vec4(0.0), s2 = vec4(0.0), s3 = vec4(0.0);
+    dot4_1r_m16(m16_dec4_fp32(wa.x, 0, 5, 10, 15), xi + 0u, s0, s1, s2, s3);
+    dot4_1r_m16(m16_dec4_split_fp32(wa.x, 20, 25, wa.y, 0, 5), xi + 1u, s0, s1, s2, s3);
+    dot4_1r_m16(m16_dec4_fp32(wa.y, 10, 15, 20, 25), xi + 2u, s0, s1, s2, s3);
+    dot4_1r_m16(m16_dec4_fp32(wa.z, 0, 5, 10, 15), xi + 3u, s0, s1, s2, s3);
+    dot4_1r_m16(m16_dec4_split_fp32(wa.z, 20, 25, wa.w, 0, 5), xi + 4u, s0, s1, s2, s3);
+    dot4_1r_m16(m16_dec4_fp32(wa.w, 10, 15, 20, 25), xi + 5u, s0, s1, s2, s3);
+    dot4_1r_m16(m16_dec4_fp32(wb, 0, 5, 10, 15), xi + 6u, s0, s1, s2, s3);
+    dot4_1r_m16(m16_dec4_split_fp32(wb, 20, 25, hi10, 0, 5), xi + 7u, s0, s1, s2, s3);
+    acc0 = fma(s0, vec4(sc), acc0);
+    acc1 = fma(s1, vec4(sc), acc1);
+    acc2 = fma(s2, vec4(sc), acc2);
+    acc3 = fma(s3, vec4(sc), acc3);
+}
+
+void store_val(uint tok, uint row, float v, float f_streams) {
+    uint16_t va = to_bf16(v);
+    if (pc.act_mode == 1u) va = to_bf16(tf_silu(cut(bf(va) / f_streams)));
+    Y[tok * pc.y_stride + pc.out_offset + row] = va;
+}
+
+void main() {
+    uint loc0 = gl_WorkGroupID.x * 16u;
+    if (loc0 >= pc.n_tok || pc.n == 0u) return;
+
+    uint tid = gl_LocalInvocationID.x;
+    uint cnt = min(16u, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
+    uint K4 = pc.k >> 2u;
+
+    if (tid < 16u) {
+        sh_xb[tid] = (tok0 + min(tid, cnt - 1u)) * K4;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint row_u4  = row_bytes >> 4u;
+    uint row_u32 = row_bytes >> 2u;
+    uint wb_off  = pc.k >> 3u;
+    uint sc_off  = wb_off + (pc.k >> 5u);
+    float f_streams = float(pc.streams);
+
+    bool is_k512 = (pc.k == 512u);
+    uint raw_row = is_k512 ? (gl_WorkGroupID.y * 4u + (tid >> 4u)) : (gl_WorkGroupID.y * 2u + (tid >> 5u));
+    bool row_valid = (raw_row < pc.n);
+    uint row = row_valid ? raw_row : (pc.n - 1u);
+    uint lane = is_k512 ? (tid & 15u) : (tid & 31u);
+    uint K32 = pc.k >> 5u;
+
+    uint wa0 = row * row_u4;
+    uint wb0 = row * row_u32 + wb_off;
+    uint sc0 = row * row_u32 + sc_off;
+
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
+
+    uint lgrp = lane >> 3u;
+    uint lgrp_w = lgrp >> 1u;
+    bool lgrp_hi = (lgrp & 1u) != 0u;
+
+    for (uint base = 0u; base < K32; base += 32u) {
+        uint wi = base + lane;
+        if (wi < K32) {
+            uint sci = (base >> 4u) + lgrp_w;
+            vec2 sp = unpackHalf2x16(W_B[sc0 + sci]);
+            accum32_1r_m16(W_A[wa0 + wi], W_B[wb0 + wi], lgrp_hi ? sp.y : sp.x,
+                           wi << 3u, acc0, acc1, acc2, acc3);
+        }
+    }
+
+    if (is_k512) {
+        acc0.x = xor_reduce16(acc0.x);
+        if (cnt >  1u) acc0.y = xor_reduce16(acc0.y);
+        if (cnt >  2u) acc0.z = xor_reduce16(acc0.z);
+        if (cnt >  3u) acc0.w = xor_reduce16(acc0.w);
+        if (cnt >  4u) acc1.x = xor_reduce16(acc1.x);
+        if (cnt >  5u) acc1.y = xor_reduce16(acc1.y);
+        if (cnt >  6u) acc1.z = xor_reduce16(acc1.z);
+        if (cnt >  7u) acc1.w = xor_reduce16(acc1.w);
+        if (cnt >  8u) acc2.x = xor_reduce16(acc2.x);
+        if (cnt >  9u) acc2.y = xor_reduce16(acc2.y);
+        if (cnt > 10u) acc2.z = xor_reduce16(acc2.z);
+        if (cnt > 11u) acc2.w = xor_reduce16(acc2.w);
+        if (cnt > 12u) acc3.x = xor_reduce16(acc3.x);
+        if (cnt > 13u) acc3.y = xor_reduce16(acc3.y);
+        if (cnt > 14u) acc3.z = xor_reduce16(acc3.z);
+        if (cnt > 15u) acc3.w = xor_reduce16(acc3.w);
+    } else {
+        acc0.x = xor_reduce32(acc0.x);
+        if (cnt >  1u) acc0.y = xor_reduce32(acc0.y);
+        if (cnt >  2u) acc0.z = xor_reduce32(acc0.z);
+        if (cnt >  3u) acc0.w = xor_reduce32(acc0.w);
+        if (cnt >  4u) acc1.x = xor_reduce32(acc1.x);
+        if (cnt >  5u) acc1.y = xor_reduce32(acc1.y);
+        if (cnt >  6u) acc1.z = xor_reduce32(acc1.z);
+        if (cnt >  7u) acc1.w = xor_reduce32(acc1.w);
+        if (cnt >  8u) acc2.x = xor_reduce32(acc2.x);
+        if (cnt >  9u) acc2.y = xor_reduce32(acc2.y);
+        if (cnt > 10u) acc2.z = xor_reduce32(acc2.z);
+        if (cnt > 11u) acc2.w = xor_reduce32(acc2.w);
+        if (cnt > 12u) acc3.x = xor_reduce32(acc3.x);
+        if (cnt > 13u) acc3.y = xor_reduce32(acc3.y);
+        if (cnt > 14u) acc3.z = xor_reduce32(acc3.z);
+        if (cnt > 15u) acc3.w = xor_reduce32(acc3.w);
+    }
+
+    if (lane == 0u && row_valid) {
+        store_val(tok0 +  0u, row, acc0.x, f_streams);
+        if (cnt >  1u) store_val(tok0 +  1u, row, acc0.y, f_streams);
+        if (cnt >  2u) store_val(tok0 +  2u, row, acc0.z, f_streams);
+        if (cnt >  3u) store_val(tok0 +  3u, row, acc0.w, f_streams);
+        if (cnt >  4u) store_val(tok0 +  4u, row, acc1.x, f_streams);
+        if (cnt >  5u) store_val(tok0 +  5u, row, acc1.y, f_streams);
+        if (cnt >  6u) store_val(tok0 +  6u, row, acc1.z, f_streams);
+        if (cnt >  7u) store_val(tok0 +  7u, row, acc1.w, f_streams);
+        if (cnt >  8u) store_val(tok0 +  8u, row, acc2.x, f_streams);
+        if (cnt >  9u) store_val(tok0 +  9u, row, acc2.y, f_streams);
+        if (cnt > 10u) store_val(tok0 + 10u, row, acc2.z, f_streams);
+        if (cnt > 11u) store_val(tok0 + 11u, row, acc2.w, f_streams);
+        if (cnt > 12u) store_val(tok0 + 12u, row, acc3.x, f_streams);
+        if (cnt > 13u) store_val(tok0 + 13u, row, acc3.y, f_streams);
+        if (cnt > 14u) store_val(tok0 + 14u, row, acc3.z, f_streams);
+        if (cnt > 15u) store_val(tok0 + 15u, row, acc3.w, f_streams);
+    }
+}

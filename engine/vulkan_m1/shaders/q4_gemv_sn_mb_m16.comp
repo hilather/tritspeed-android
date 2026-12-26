@@ -1,0 +1,173 @@
+#version 450
+#include "common.glsl"
+
+// Bit-exact M=16 streamed-X, M-major L2-swizzled Q4 (group=64, bf16 scales & biases) GEMM.
+// 100% 0-bit identical to q4_gemv_m2.comp and q4_gemv_sn_mb.comp:
+//   - Preserves exact 16-element FMA association order, exact 8+8 asum tree, exact fma(sa, sc, bi*asum),
+//     and exact 32-lane xor_reduce32.
+//   - 2 half-waves x 32 lanes = 2 rows/WG x 16 tokens/WG (2 sub-passes of 8 tokens share 1 W16/SC/BI load
+//     and keep VGPRs <= ~52 -> zero spilling on Adreno 840, 64 B SLM prologue, 0 barriers in K loop, 0 Function vars).
+//   - M-major L2-swizzled dispatch: ((n_tok + 15) / 16, (N + 1) / 2, 1) -> 1x DRAM read of W while
+//     BF16 X (2 MB at K=2048, 4 MB at K=4096) stays 100% L2-resident!
+// Requires K % 512 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uvec2 W16[]; };
+layout(set = 0, binding = 2) readonly buffer SBuf { uint16_t SC[]; };
+layout(set = 0, binding = 3) readonly buffer BBuf { uint16_t BI[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+    uint n_tok;
+    uint tok_off;
+} pc;
+
+shared uint sh_xb[16];
+
+void dot8_1r_lo(uvec4 xv, vec4 wl, vec4 wh, out float sa, out float asum) {
+    float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv.x & 0xffff0000u);
+    float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv.y & 0xffff0000u);
+    float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv.z & 0xffff0000u);
+    float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv.w & 0xffff0000u);
+    asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    sa = fma(wh.w, a7, fma(wh.z, a6, fma(wh.y, a5, fma(wh.x, a4,
+         fma(wl.w, a3, fma(wl.z, a2, fma(wl.y, a1, wl.x * a0)))))));
+}
+
+void dot8_1r_hi(uvec4 xv, vec4 wl, vec4 wh, inout float sa, inout float asum) {
+    float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv.x & 0xffff0000u);
+    float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv.y & 0xffff0000u);
+    float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv.z & 0xffff0000u);
+    float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv.w & 0xffff0000u);
+    asum += ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    sa = fma(wh.w, a7, fma(wh.z, a6, fma(wh.y, a5, fma(wh.x, a4,
+         fma(wl.w, a3, fma(wl.z, a2, fma(wl.y, a1, fma(wl.x, a0, sa))))))));
+}
+
+void accum16_8tok(uvec2 w0, float sc, float bi, uint off8, uint xi,
+                  inout vec4 acc_lo, inout vec4 acc_hi) {
+    vec4 wl = vec4(float(w0.x & 15u), float((w0.x >> 4u) & 15u), float((w0.x >> 8u) & 15u), float((w0.x >> 12u) & 15u));
+    vec4 wh = vec4(float((w0.x >> 16u) & 15u), float((w0.x >> 20u) & 15u), float((w0.x >> 24u) & 15u), float(w0.x >> 28u));
+    float s0, s1, s2, s3, s4, s5, s6, s7;
+    float u0, u1, u2, u3, u4, u5, u6, u7;
+    dot8_1r_lo(X8[sh_xb[off8 + 0u] + xi], wl, wh, s0, u0);
+    dot8_1r_lo(X8[sh_xb[off8 + 1u] + xi], wl, wh, s1, u1);
+    dot8_1r_lo(X8[sh_xb[off8 + 2u] + xi], wl, wh, s2, u2);
+    dot8_1r_lo(X8[sh_xb[off8 + 3u] + xi], wl, wh, s3, u3);
+    dot8_1r_lo(X8[sh_xb[off8 + 4u] + xi], wl, wh, s4, u4);
+    dot8_1r_lo(X8[sh_xb[off8 + 5u] + xi], wl, wh, s5, u5);
+    dot8_1r_lo(X8[sh_xb[off8 + 6u] + xi], wl, wh, s6, u6);
+    dot8_1r_lo(X8[sh_xb[off8 + 7u] + xi], wl, wh, s7, u7);
+
+    wl = vec4(float(w0.y & 15u), float((w0.y >> 4u) & 15u), float((w0.y >> 8u) & 15u), float((w0.y >> 12u) & 15u));
+    wh = vec4(float((w0.y >> 16u) & 15u), float((w0.y >> 20u) & 15u), float((w0.y >> 24u) & 15u), float(w0.y >> 28u));
+    uint xi1 = xi + 1u;
+    dot8_1r_hi(X8[sh_xb[off8 + 0u] + xi1], wl, wh, s0, u0);
+    dot8_1r_hi(X8[sh_xb[off8 + 1u] + xi1], wl, wh, s1, u1);
+    dot8_1r_hi(X8[sh_xb[off8 + 2u] + xi1], wl, wh, s2, u2);
+    dot8_1r_hi(X8[sh_xb[off8 + 3u] + xi1], wl, wh, s3, u3);
+    dot8_1r_hi(X8[sh_xb[off8 + 4u] + xi1], wl, wh, s4, u4);
+    dot8_1r_hi(X8[sh_xb[off8 + 5u] + xi1], wl, wh, s5, u5);
+    dot8_1r_hi(X8[sh_xb[off8 + 6u] + xi1], wl, wh, s6, u6);
+    dot8_1r_hi(X8[sh_xb[off8 + 7u] + xi1], wl, wh, s7, u7);
+
+    acc_lo.x += fma(s0, sc, bi * u0);
+    acc_lo.y += fma(s1, sc, bi * u1);
+    acc_lo.z += fma(s2, sc, bi * u2);
+    acc_lo.w += fma(s3, sc, bi * u3);
+    acc_hi.x += fma(s4, sc, bi * u4);
+    acc_hi.y += fma(s5, sc, bi * u5);
+    acc_hi.z += fma(s6, sc, bi * u6);
+    acc_hi.w += fma(s7, sc, bi * u7);
+}
+
+void store_val(uint tok, uint row, float v, float f_streams) {
+    uint16_t va = to_bf16(v);
+    if (pc.act_mode == 1u) va = to_bf16(tf_silu(cut(bf(va) / f_streams)));
+    Y[tok * pc.y_stride + pc.out_offset + row] = va;
+}
+
+void main() {
+    uint loc0 = gl_WorkGroupID.x * 16u;
+    if (loc0 >= pc.n_tok || pc.n == 0u) return;
+
+    uint tid  = gl_LocalInvocationID.x;
+    uint hw   = tid >> 5u;
+    uint lane = tid & 31u;
+    uint raw_row = gl_WorkGroupID.y * 2u + hw;
+    bool row_valid = (raw_row < pc.n);
+    uint row = row_valid ? raw_row : (pc.n - 1u);
+
+    uint cnt  = min(16u, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
+    uint K8   = pc.k >> 3u;
+    uint K16  = pc.k >> 4u;
+    uint G    = pc.k >> 6u;
+    uint G8   = pc.k >> 9u;
+    uint qg   = lane >> 2u;
+
+    if (tid < 16u) {
+        sh_xb[tid] = (tok0 + min(tid, cnt - 1u)) * K8;
+    }
+    memoryBarrierShared();
+    barrier();
+
+    vec4 acc0 = vec4(0.0), acc1 = vec4(0.0), acc2 = vec4(0.0), acc3 = vec4(0.0);
+
+    for (uint g8 = 0u; g8 < G8; ++g8) {
+        uint wi = (g8 << 5u) + lane;
+        uint xi = wi << 1u;
+        uint gi = row * G + (g8 << 3u) + qg;
+        uvec2 w0 = W16[row * K16 + wi];
+        float sc = bf(SC[gi]);
+        float bi = bf(BI[gi]);
+        accum16_8tok(w0, sc, bi, 0u, xi, acc0, acc1);
+        if (cnt > 8u) {
+            accum16_8tok(w0, sc, bi, 8u, xi, acc2, acc3);
+        }
+    }
+
+    acc0.x = xor_reduce32(acc0.x);
+    if (cnt >  1u) acc0.y = xor_reduce32(acc0.y);
+    if (cnt >  2u) acc0.z = xor_reduce32(acc0.z);
+    if (cnt >  3u) acc0.w = xor_reduce32(acc0.w);
+    if (cnt >  4u) acc1.x = xor_reduce32(acc1.x);
+    if (cnt >  5u) acc1.y = xor_reduce32(acc1.y);
+    if (cnt >  6u) acc1.z = xor_reduce32(acc1.z);
+    if (cnt >  7u) acc1.w = xor_reduce32(acc1.w);
+    if (cnt >  8u) acc2.x = xor_reduce32(acc2.x);
+    if (cnt >  9u) acc2.y = xor_reduce32(acc2.y);
+    if (cnt > 10u) acc2.z = xor_reduce32(acc2.z);
+    if (cnt > 11u) acc2.w = xor_reduce32(acc2.w);
+    if (cnt > 12u) acc3.x = xor_reduce32(acc3.x);
+    if (cnt > 13u) acc3.y = xor_reduce32(acc3.y);
+    if (cnt > 14u) acc3.z = xor_reduce32(acc3.z);
+    if (cnt > 15u) acc3.w = xor_reduce32(acc3.w);
+
+    if (lane == 0u && row_valid) {
+        float f_streams = float(pc.streams);
+        store_val(tok0 +  0u, row, acc0.x, f_streams);
+        if (cnt >  1u) store_val(tok0 +  1u, row, acc0.y, f_streams);
+        if (cnt >  2u) store_val(tok0 +  2u, row, acc0.z, f_streams);
+        if (cnt >  3u) store_val(tok0 +  3u, row, acc0.w, f_streams);
+        if (cnt >  4u) store_val(tok0 +  4u, row, acc1.x, f_streams);
+        if (cnt >  5u) store_val(tok0 +  5u, row, acc1.y, f_streams);
+        if (cnt >  6u) store_val(tok0 +  6u, row, acc1.z, f_streams);
+        if (cnt >  7u) store_val(tok0 +  7u, row, acc1.w, f_streams);
+        if (cnt >  8u) store_val(tok0 +  8u, row, acc2.x, f_streams);
+        if (cnt >  9u) store_val(tok0 +  9u, row, acc2.y, f_streams);
+        if (cnt > 10u) store_val(tok0 + 10u, row, acc2.z, f_streams);
+        if (cnt > 11u) store_val(tok0 + 11u, row, acc2.w, f_streams);
+        if (cnt > 12u) store_val(tok0 + 12u, row, acc3.x, f_streams);
+        if (cnt > 13u) store_val(tok0 + 13u, row, acc3.y, f_streams);
+        if (cnt > 14u) store_val(tok0 + 14u, row, acc3.z, f_streams);
+        if (cnt > 15u) store_val(tok0 + 15u, row, acc3.w, f_streams);
+    }
+}
