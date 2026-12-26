@@ -72,9 +72,13 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; ++i) {
         if (i > 2 && turn_delay > 0) sleep(turn_delay);
         prev_len = 0;
+        fflush(stdout);
         fprintf(stderr, "\n=== TURN %d ===\n", i - 1);
+        fflush(stderr);
         int rc = tf_chat_generate_messages(argv[1], (const uint8_t*)argv[i], strlen(argv[i]), on_tok, NULL);
+        fflush(stderr);
         fprintf(stdout, "\n");
+        fflush(stdout);
         if (rc != 0) return rc;
     }
     const char *ss = getenv("TF_VK_STATE_SAVE");
