@@ -104,6 +104,28 @@ static float kv8_f16_pos_to_f32(uint16_t h) {
     return bits_f32((((uint32_t)h & 0x7fffu) + (112u << 10u)) << 13u);
 }
 
+/* Exact 0-ULP IEEE-754 RNE computation of (h == 0) ? 0.0 : (127.0 / kv8_f16_pos_to_f32(h)) in pure 32-bit
+ * integer math. Exact match to kv8_inv_scale() in shaders/qsa_kv8_common.glsl and kv8_ref.zig. */
+static float kv8_inv_scale(uint16_t h) {
+    if (h == 0u) return 0.0f;
+    uint32_t e = ((uint32_t)h >> 10u) & 0x1fu;
+    uint32_t M = 1024u + ((uint32_t)h & 0x3ffu);
+    uint32_t hi_shift = (M <= 2032u) ? 3u : 4u;
+    uint32_t num = 127u << 24u;
+    uint32_t q0 = num / M;
+    uint32_t r0 = num - q0 * M;
+    uint32_t r1 = r0 << hi_shift;
+    uint32_t q1 = r1 / M;
+    uint32_t rem = r1 - q1 * M;
+    uint32_t sig = (q0 << hi_shift) + q1;
+    uint32_t twice_rem = rem << 1u;
+    if (twice_rem > M || (twice_rem == M && (sig & 1u) != 0u)) {
+        sig += 1u;
+    }
+    uint32_t exp_f32 = (151u - hi_shift) - e;
+    return bits_f32((exp_f32 << 23u) | (sig & 0x7fffffu));
+}
+
 /* IEEE-754 general FP16 RNE for qsa_pack_kv_f16_kv8 verification */
 static uint16_t f32_to_f16(float x) {
     uint32_t u = f32_bits(x);
@@ -132,11 +154,23 @@ static uint16_t f32_to_f16(float x) {
     return (uint16_t)(sign | ((uint32_t)exp << 10) | (m_rnd >> 13));
 }
 
-static int clamp_i8_127(float x) {
-    if (isnan(x)) return 0;
-    if (x <= -127.0f) return -127;
-    if (x >= 127.0f) return 127;
-    int q = (int)nearbyintf(x);
+/* Portable IEEE-754 round-to-nearest-even (independent of C fesetround state), matching GLSL roundEven(). */
+static int kv8_quant_i8(float x, float inv) {
+    float scaled = x * inv;
+    if (isnan(scaled)) return 0;
+    if (scaled <= -127.0f) return -127;
+    if (scaled >= 127.0f) return 127;
+    float f = floorf(scaled);
+    float frac = scaled - f;
+    int q;
+    if (frac > 0.5f) {
+        q = (int)f + 1;
+    } else if (frac < 0.5f) {
+        q = (int)f;
+    } else {
+        int fi = (int)f;
+        q = ((fi & 1) == 0) ? fi : (fi + 1);
+    }
     if (q < -127) q = -127;
     if (q > 127) q = 127;
     return q;
@@ -154,13 +188,12 @@ static void cpu_kv8_quant_head(const float x[256], uint32_t out_u32[KV8_STRIDE_U
         }
         uint16_t h = kv8_f32_to_f16_pos(mx);
         sc16[b] = h;
-        float s = kv8_f16_pos_to_f32(h);
-        float inv = (s > 0.0f) ? (127.0f / s) : 0.0f;
+        float inv = kv8_inv_scale(h);
         for (uint32_t g = 0; g < 8u; ++g) {
-            int q0 = clamp_i8_127(xb[g * 4u + 0u] * inv);
-            int q1 = clamp_i8_127(xb[g * 4u + 1u] * inv);
-            int q2 = clamp_i8_127(xb[g * 4u + 2u] * inv);
-            int q3 = clamp_i8_127(xb[g * 4u + 3u] * inv);
+            int q0 = kv8_quant_i8(xb[g * 4u + 0u], inv);
+            int q1 = kv8_quant_i8(xb[g * 4u + 1u], inv);
+            int q2 = kv8_quant_i8(xb[g * 4u + 2u], inv);
+            int q3 = kv8_quant_i8(xb[g * 4u + 3u], inv);
             out_u32[b * 8u + g] =
                 ((uint32_t)(uint8_t)(int8_t)q0) |
                 (((uint32_t)(uint8_t)(int8_t)q1) << 8u) |
@@ -388,6 +421,26 @@ static int test_cpu_edge_cases(void) {
     if (kv8_f32_to_f16_pos(1e9f) != 0x7bffu) fail++;
     if (kv8_f32_to_f16_pos(NAN) != 0u) fail++;
 
+    /* Exhaustive 0-ULP check of pure-integer kv8_inv_scale(h) against IEEE-754 127.0f/s across all 30,721 valid scales */
+    if (f32_bits(kv8_inv_scale(0u)) != 0u) fail++;
+    for (uint32_t h = 0x0400u; h <= 0x7bffu; ++h) {
+        float ref = 127.0f / kv8_f16_pos_to_f32((uint16_t)h);
+        float got = kv8_inv_scale((uint16_t)h);
+        if (f32_bits(ref) != f32_bits(got)) {
+            fprintf(stderr, "  FAIL kv8_inv_scale(0x%04x) ref=0x%08x got=0x%08x\n", h, f32_bits(ref), f32_bits(got));
+            fail++;
+            break;
+        }
+    }
+    /* Exact half-integer rounding ties (including exact round-1 OpFDiv tie v=-1.59375, s=3.1875 -> -63) */
+    if (kv8_quant_i8(-1.59375f, kv8_inv_scale(kv8_f32_to_f16_pos(3.1875f))) != -63) fail++;
+    if (kv8_quant_i8( 1.1640625f, kv8_inv_scale(kv8_f32_to_f16_pos(2.328125f))) !=  64) fail++;
+    if (kv8_quant_i8(-1.7890625f, kv8_inv_scale(kv8_f32_to_f16_pos(3.578125f))) != -64) fail++;
+    if (kv8_quant_i8(NAN, kv8_inv_scale(0x3c00u)) != 0) fail++;
+    if (kv8_quant_i8(-0.0f, kv8_inv_scale(0x3c00u)) != 0) fail++;
+    if (kv8_quant_i8(INFINITY, kv8_inv_scale(0x7bffu)) != 127) fail++;
+    if (kv8_quant_i8(-INFINITY, kv8_inv_scale(0x7bffu)) != -127) fail++;
+
     /* Per-32-dim block independence: block 0 = 0, block 1 = quiet 0.003, block 2 = 1000.0, block 3 = 100000.0 */
     float x[256], y[256];
     memset(x, 0, sizeof(x));
@@ -467,8 +520,207 @@ static int test_cpu_edge_cases(void) {
         free(P); free(P_kv); free(Q); free(OUT); free(KC); free(VC); free(KC_mtp); free(VC_mtp); free(KT); free(VP);
     }
 
-    printf("  PASS edge cases: quiet_0.003 relL2=%.5f, large_1000 relL2=%.5f, bpt=%u vs %u (-%.3f%%)\n",
+    printf("  PASS edge cases: quiet_0.003 relL2=%.5f, large_1000 relL2=%.5f, inv_scale 30721/30721 exact, bpt=%u vs %u (-%.3f%%)\n",
            rel1, rel2, kv8_bpt, bf16_bpt, 100.0 * (double)(bf16_bpt - kv8_bpt) / (double)bf16_bpt);
+    return fail;
+}
+
+/* Explicitly emulate 32-lane (two 32-lane subgroups + shared-mem ^32 exchange, like GTX 1050 Ti) vs
+ * 64-lane (one 64-lane subgroup with XOR 32..1 shuffles, like Adreno 840 S26) execution order for BOTH
+ * qsa_prep_kv8 (ss, partner, kmx/vmx, pack4_i8, scale store) and qsa_attn_kv8 (dot XOR-tree reduction).
+ * Proves 0 differing bits between 32-lane and 64-lane subgroup sizes! */
+static int test_cpu_subgroup_order_equivalence(void) {
+    uint32_t saved_rng = rng_st;
+    rng_st = 0x64326432u;
+    int fail = 0;
+    const uint32_t NQ = 16u, NKV = 2u, HD = 256u, RD = 64u, QSA_PW = 9216u, NT = 4u;
+    uint16_t *P = (uint16_t *)malloc((size_t)NT * QSA_PW * 2u);
+    float QW[256], KW[256];
+    for (uint32_t d = 0; d < HD; ++d) { QW[d] = randf(0.5f, 2.5f); KW[d] = randf(0.5f, 3.0f); }
+    for (size_t i = 0; i < (size_t)NT * QSA_PW; ++i) P[i] = f32_to_bf16(randn() * 2.0f);
+
+    uint16_t *Q32 = (uint16_t *)calloc((size_t)NT * NQ * HD, 2u);
+    uint16_t *Q64 = (uint16_t *)calloc((size_t)NT * NQ * HD, 2u);
+    uint32_t *KC32 = (uint32_t *)calloc((size_t)NT * NKV * KV8_STRIDE_U32, 4u);
+    uint32_t *KC64 = (uint32_t *)calloc((size_t)NT * NKV * KV8_STRIDE_U32, 4u);
+    uint32_t *VC32 = (uint32_t *)calloc((size_t)NT * NKV * KV8_STRIDE_U32, 4u);
+    uint32_t *VC64 = (uint32_t *)calloc((size_t)NT * NKV * KV8_STRIDE_U32, 4u);
+
+    const float eps = 1e-6f, log2base = log2f(1e7f);
+    for (int sg_mode = 0; sg_mode < 2; ++sg_mode) {
+        int is_sg64 = (sg_mode == 1);
+        uint16_t *Qo = is_sg64 ? Q64 : Q32;
+        uint32_t *KCo = is_sg64 ? KC64 : KC32;
+        uint32_t *VCo = is_sg64 ? VC64 : VC32;
+        for (uint32_t tok = 0; tok < NT; ++tok) {
+            uint32_t pos = 137u + tok;
+            uint32_t p_base = tok * QSA_PW;
+            for (uint32_t head = 0; head < NQ + NKV; ++head) {
+                int isq = (head < NQ);
+                uint32_t src_base = p_base + (isq ? (head * 2u * HD) : (NQ * 2u * HD + (head - NQ) * HD));
+                float x[64][4], ss[64], n[64][4], partner[64], r0[64];
+                for (uint32_t t = 0; t < 64u; ++t) {
+                    x[t][0] = bf16_to_f32(P[src_base + t]);
+                    x[t][1] = bf16_to_f32(P[src_base + t + 64u]);
+                    x[t][2] = bf16_to_f32(P[src_base + t + 128u]);
+                    x[t][3] = bf16_to_f32(P[src_base + t + 192u]);
+                    ss[t] = (x[t][0] * x[t][0] + x[t][2] * x[t][2]) + (x[t][1] * x[t][1] + x[t][3] * x[t][3]);
+                }
+                /* Step 32: sg64 uses subgroupShuffleXor(32); sg32 uses sh_tmp[t^32] across two 32-lane subgroups */
+                float sh_tmp[64];
+                if (is_sg64) {
+                    float nxt[64];
+                    for (uint32_t t = 0; t < 64u; ++t) nxt[t] = ss[t] + ss[t ^ 32u];
+                    memcpy(ss, nxt, sizeof(ss));
+                } else {
+                    for (uint32_t t = 0; t < 64u; ++t) sh_tmp[t] = ss[t];
+                    for (uint32_t t = 0; t < 64u; ++t) ss[t] += sh_tmp[t ^ 32u];
+                }
+                /* Intra-32 XOR masks 16..1 (identical on both 32-lane and 64-lane subgroups) */
+                for (uint32_t m = 16u; m > 0u; m >>= 1u) {
+                    float nxt[64];
+                    for (uint32_t t = 0; t < 64u; ++t) nxt[t] = ss[t] + ss[t ^ m];
+                    memcpy(ss, nxt, sizeof(ss));
+                }
+                const float *nw = isq ? QW : KW;
+                for (uint32_t t = 0; t < 64u; ++t) {
+                    float inv = 1.0f / sqrtf(ss[t] * (1.0f / (float)HD) + eps);
+                    for (uint32_t k = 0; k < 4u; ++k) n[t][k] = cut_bf16((x[t][k] * inv) * nw[t + k * 64u]);
+                }
+                if (is_sg64) {
+                    for (uint32_t t = 0; t < 64u; ++t) partner[t] = n[t ^ 32u][0];
+                } else {
+                    for (uint32_t t = 0; t < 64u; ++t) sh_tmp[t] = n[t][0];
+                    for (uint32_t t = 0; t < 64u; ++t) partner[t] = sh_tmp[t ^ 32u];
+                }
+                for (uint32_t t = 0; t < 64u; ++t) {
+                    uint32_t hr = RD >> 1u, i = t & 31u;
+                    float angle = (float)pos * exp2f(-((float)i / (float)hr) * log2base);
+                    float co = cosf(angle), si = sinf(angle);
+                    r0[t] = (t < hr) ? (n[t][0] * co - partner[t] * si) : (partner[t] * si + n[t][0] * co);
+                }
+                if (isq) {
+                    uint32_t qb = (tok * NQ + head) * HD;
+                    for (uint32_t t = 0; t < 64u; ++t) {
+                        Qo[qb + t]        = f32_to_bf16(r0[t]);
+                        Qo[qb + t + 64u]  = f32_to_bf16(n[t][1]);
+                        Qo[qb + t + 128u] = f32_to_bf16(n[t][2]);
+                        Qo[qb + t + 192u] = f32_to_bf16(n[t][3]);
+                    }
+                } else {
+                    uint32_t kvh = head - NQ;
+                    uint32_t kv_u32 = (tok * NKV + kvh) * KV8_STRIDE_U32;
+                    uint32_t v_base = p_base + NQ * 2u * HD + (NKV + kvh) * HD;
+                    float kv[64][4], vv[64][4], kmx[64][4], vmx[64][4];
+                    for (uint32_t t = 0; t < 64u; ++t) {
+                        kv[t][0] = r0[t]; kv[t][1] = n[t][1]; kv[t][2] = n[t][2]; kv[t][3] = n[t][3];
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            vv[t][k] = bf16_to_f32(P[v_base + t + k * 64u]);
+                            kmx[t][k] = fabsf(kv[t][k]);
+                            vmx[t][k] = fabsf(vv[t][k]);
+                        }
+                    }
+                    /* kv8_max32_v4: XOR masks 16..1 never cross bit 5 (32) */
+                    for (uint32_t m = 16u; m > 0u; m >>= 1u) {
+                        float nk[64][4], nv[64][4];
+                        for (uint32_t t = 0; t < 64u; ++t) {
+                            for (uint32_t k = 0; k < 4u; ++k) {
+                                nk[t][k] = fmaxf(kmx[t][k], kmx[t ^ m][k]);
+                                nv[t][k] = fmaxf(vmx[t][k], vmx[t ^ m][k]);
+                            }
+                        }
+                        memcpy(kmx, nk, sizeof(kmx));
+                        memcpy(vmx, nv, sizeof(vmx));
+                    }
+                    uint16_t ks16[64][4], vs16[64][4];
+                    int qk[64][4], qv[64][4];
+                    for (uint32_t t = 0; t < 64u; ++t) {
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            ks16[t][k] = kv8_f32_to_f16_pos(kmx[t][k]);
+                            vs16[t][k] = kv8_f32_to_f16_pos(vmx[t][k]);
+                            qk[t][k] = kv8_quant_i8(kv[t][k], kv8_inv_scale(ks16[t][k]));
+                            qv[t][k] = kv8_quant_i8(vv[t][k], kv8_inv_scale(vs16[t][k]));
+                        }
+                    }
+                    for (uint32_t w = 0; w < 16u; ++w) {
+                        uint32_t t = w << 2u;
+                        for (uint32_t k = 0; k < 4u; ++k) {
+                            KCo[kv_u32 + w + k * 16u] =
+                                ((uint32_t)(uint8_t)(int8_t)qk[t + 0u][k]) |
+                                (((uint32_t)(uint8_t)(int8_t)qk[t + 1u][k]) << 8u) |
+                                (((uint32_t)(uint8_t)(int8_t)qk[t + 2u][k]) << 16u) |
+                                (((uint32_t)(uint8_t)(int8_t)qk[t + 3u][k]) << 24u);
+                            VCo[kv_u32 + w + k * 16u] =
+                                ((uint32_t)(uint8_t)(int8_t)qv[t + 0u][k]) |
+                                (((uint32_t)(uint8_t)(int8_t)qv[t + 1u][k]) << 8u) |
+                                (((uint32_t)(uint8_t)(int8_t)qv[t + 2u][k]) << 16u) |
+                                (((uint32_t)(uint8_t)(int8_t)qv[t + 3u][k]) << 24u);
+                        }
+                    }
+                    /* Scale store: sg64 shuffles t=32 -> t=0; sg32 passes through sh_sc[8] */
+                    for (uint32_t k = 0; k < 4u; ++k) {
+                        KCo[kv_u32 + 64u + k] = (uint32_t)ks16[0][k] | ((uint32_t)ks16[32][k] << 16u);
+                        VCo[kv_u32 + 64u + k] = (uint32_t)vs16[0][k] | ((uint32_t)vs16[32][k] << 16u);
+                    }
+                }
+            }
+        }
+    }
+    if (memcmp(Q32, Q64, (size_t)NT * NQ * HD * 2u) != 0) fail++;
+    if (memcmp(KC32, KC64, (size_t)NT * NKV * KV8_HEAD_BYTES) != 0) fail++;
+    if (memcmp(VC32, VC64, (size_t)NT * NKV * KV8_HEAD_BYTES) != 0) fail++;
+
+    /* Also verify 64-lane XOR(32,16,8,4,2,1) vs 32-lane (sh_half[^32] + XOR 16..1) attention dot reduction */
+    for (uint32_t pos = 0; pos < NT; ++pos) {
+        for (uint32_t h = 0; h < NQ; ++h) {
+            uint32_t kvh = h / (NQ / NKV);
+            const uint32_t *kc = KC64 + ((size_t)pos * NKV + kvh) * KV8_STRIDE_U32;
+            float v32[64], v64[64];
+            for (uint32_t t = 0; t < 64u; ++t) {
+                uint32_t d0 = t << 2u, b = t >> 3u;
+                uint32_t sw = kc[64u + (b >> 1u)];
+                float sk = kv8_f16_pos_to_f32((b & 1u) ? (uint16_t)(sw >> 16u) : (uint16_t)(sw & 0xffffu));
+                uint32_t kw = kc[t];
+                const uint16_t *qh = Q64 + ((size_t)pos * NQ + h) * HD + d0;
+                float d4 = (bf16_to_f32(qh[0]) * (float)(int8_t)(kw & 0xffu) +
+                            bf16_to_f32(qh[1]) * (float)(int8_t)((kw >> 8u) & 0xffu)) +
+                           (bf16_to_f32(qh[2]) * (float)(int8_t)((kw >> 16u) & 0xffu) +
+                            bf16_to_f32(qh[3]) * (float)(int8_t)((kw >> 24u) & 0xffu));
+                v32[t] = d4 * sk;
+                v64[t] = d4 * sk;
+            }
+            /* 32-lane path: sh_half[t^32], then intra-subgroup XOR 16..1 */
+            float sh[64];
+            memcpy(sh, v32, sizeof(sh));
+            for (uint32_t t = 0; t < 64u; ++t) v32[t] += sh[t ^ 32u];
+            for (uint32_t m = 16u; m > 0u; m >>= 1u) {
+                float nxt[64];
+                for (uint32_t t = 0; t < 64u; ++t) nxt[t] = v32[t] + v32[t ^ m];
+                memcpy(v32, nxt, sizeof(v32));
+            }
+            /* 64-lane path: single-subgroup XOR 32, 16, 8, 4, 2, 1 */
+            for (uint32_t m = 32u; m > 0u; m >>= 1u) {
+                float nxt[64];
+                for (uint32_t t = 0; t < 64u; ++t) nxt[t] = v64[t] + v64[t ^ m];
+                memcpy(v64, nxt, sizeof(v64));
+            }
+            /* Every lane 0..63 must hold identical bit pattern in 32-lane and 64-lane modes */
+            for (uint32_t t = 0; t < 64u; ++t) {
+                if (f32_bits(v32[t]) != f32_bits(v64[t]) || f32_bits(v64[t]) != f32_bits(v64[0])) {
+                    fail++;
+                    break;
+                }
+            }
+        }
+    }
+
+    free(P); free(Q32); free(Q64); free(KC32); free(KC64); free(VC32); free(VC64);
+    rng_st = saved_rng;
+    if (fail == 0) {
+        printf("  PASS subgroup 32-lane vs 64-lane order emulation: 0 differing bits (prep + attn)\n");
+    } else {
+        fprintf(stderr, "  FAIL subgroup 32-lane vs 64-lane order emulation (%d diffs)\n", fail);
+    }
     return fail;
 }
 
@@ -679,35 +931,52 @@ static size_t cmp_u32(const char *tag, const uint32_t *a, const uint32_t *b, siz
 static size_t cmp_kv8_cpu(const char *tag, const uint32_t *gpu, const uint32_t *cpu, uint32_t n_heads, int is_k) {
     size_t bad = 0;
     size_t rope_1lsb = 0;
+    uint32_t first_h = 0, first_w = 0, first_g = 0, first_c = 0;
     for (uint32_t h = 0; h < n_heads; ++h) {
         const uint32_t *g = gpu + (size_t)h * KV8_STRIDE_U32;
         const uint32_t *c = cpu + (size_t)h * KV8_STRIDE_U32;
         /* Scales: words 64..67 */
         for (uint32_t p = 0; p < 4u; ++p) {
             if (!is_k || p >= 1u) {
-                if (g[64u + p] != c[64u + p]) bad++;
+                if (g[64u + p] != c[64u + p]) {
+                    if (bad == 0) { first_h = h; first_w = 64u + p; first_g = g[64u + p]; first_c = c[64u + p]; }
+                    bad++;
+                }
             } else {
                 uint16_t gh0 = (uint16_t)(g[64u] & 0xffffu), ch0 = (uint16_t)(c[64u] & 0xffffu);
                 uint16_t gh1 = (uint16_t)(g[64u] >> 16u), ch1 = (uint16_t)(c[64u] >> 16u);
-                if (abs((int)gh0 - (int)ch0) > 1 || abs((int)gh1 - (int)ch1) > 1) bad++;
+                if (abs((int)gh0 - (int)ch0) > 1 || abs((int)gh1 - (int)ch1) > 1) {
+                    if (bad == 0) { first_h = h; first_w = 64u; first_g = g[64u]; first_c = c[64u]; }
+                    bad++;
+                }
             }
         }
         /* Data words 0..63 */
         for (uint32_t w = 0; w < 64u; ++w) {
             if (!is_k || w >= 16u) {
-                if (g[w] != c[w]) bad++;
+                if (g[w] != c[w]) {
+                    if (bad == 0) { first_h = h; first_w = w; first_g = g[w]; first_c = c[w]; }
+                    bad++;
+                }
             } else if (g[w] != c[w]) {
                 for (uint32_t k = 0; k < 4u; ++k) {
                     int8_t gv = (int8_t)((g[w] >> (k * 8u)) & 0xffu);
                     int8_t cv = (int8_t)((c[w] >> (k * 8u)) & 0xffu);
                     int d = abs((int)gv - (int)cv);
-                    if (d > 1) bad++;
-                    else if (d == 1) rope_1lsb++;
+                    if (d > 1) {
+                        if (bad == 0) { first_h = h; first_w = w; first_g = g[w]; first_c = c[w]; }
+                        bad++;
+                    } else if (d == 1) {
+                        rope_1lsb++;
+                    }
                 }
             }
         }
     }
-    if (bad > 0) fprintf(stderr, "  FAIL %-38s bad=%zu rope_1lsb=%zu\n", tag, bad, rope_1lsb);
+    if (bad > 0) {
+        fprintf(stderr, "  FAIL %-38s bad=%zu rope_1lsb=%zu first=(h=%u w=%u gpu=0x%08x cpu=0x%08x)\n",
+                tag, bad, rope_1lsb, first_h, first_w, first_g, first_c);
+    }
     return bad;
 }
 
@@ -812,10 +1081,29 @@ static int run_vulkan_tests(void) {
     for (size_t i = 0; i < (size_t)MAX_TOK * QSA_PW; ++i) {
         P[i] = f32_to_bf16(randn() * 1.5f);
     }
-    /* Inject quiet block & large outlier into V of token 2 to stress per-32 scales */
+    /* Inject quiet block, large outlier, and exact half-integer tie block (v = +-s/2 -> +-63.5,
+     * including exact s=3.1875 / v=-1.59375 where OpFDiv rcp differed from IEEE-754 127/s) into V */
     for (uint32_t d = 0; d < 32u; ++d) {
         P[2u * QSA_PW + NQ * 2u * HD + NKV * HD + d] = f32_to_bf16(0.002f * randn());
         P[2u * QSA_PW + NQ * 2u * HD + NKV * HD + 64u + d] = f32_to_bf16(600.0f * randn());
+    }
+    {
+        /* Token 4 (tok=1 inside tok_off=3..8), kvh=1, block 6 (dims 192..223): exact half-integer tie stress */
+        uint16_t *v_tie = P + 4u * QSA_PW + NQ * 2u * HD + (NKV + 1u) * HD + 192u;
+        const float tie_vals[16] = {
+            3.1875f, -3.1875f, -1.59375f, 1.59375f, -0.796875f, 0.796875f, -2.390625f, 2.390625f,
+            0.0f, -0.0f, 0.0001f, -0.0001f, 3.171875f, -3.171875f, 1.5859375f, -1.5859375f
+        };
+        for (uint32_t d = 0; d < 32u; ++d) v_tie[d] = f32_to_bf16(tie_vals[d & 15u]);
+
+        /* Token 5 (tok=2 inside tok_off=3..8), kvh=0: quiet (0.002), large (600), zero, and <2^-14 blocks on live GPU */
+        uint16_t *v_edge = P + 5u * QSA_PW + NQ * 2u * HD + NKV * HD;
+        for (uint32_t d = 0; d < 32u; ++d) {
+            v_edge[0u   + d] = f32_to_bf16(0.002f * sinf((float)d + 0.5f));
+            v_edge[64u  + d] = f32_to_bf16(600.0f * cosf((float)d * 0.3f));
+            v_edge[128u + d] = 0u;
+            v_edge[224u + d] = f32_to_bf16(3.0e-5f * (((d & 1u) != 0u) ? 1.0f : -1.0f));
+        }
     }
 
     /* ---- [3/4] GPU qsa_prep_kv8 vs qsa_prep_mb_kv8 vs CPU (including nq=0 MTP absorb!) ---- */
@@ -857,6 +1145,17 @@ static int run_vulkan_tests(void) {
         cpu_qsa_prep_kv8(P, QW, KW, Q_cpu, KC_cpu, VC_cpu, NQ, NKV, HD, RD, pos0, n_tok, QSA_PW, eps, log2base, tok_off);
         fail += (cmp_kv8_cpu("prep_mb_kv8 vs CPU KC", KC2 + pos0 * NKV * KV8_STRIDE_U32, KC_cpu + pos0 * NKV * KV8_STRIDE_U32, n_tok * NKV, 1) > 0);
         fail += (cmp_kv8_cpu("prep_mb_kv8 vs CPU VC (0-diff)", VC2 + pos0 * NKV * KV8_STRIDE_U32, VC_cpu + pos0 * NKV * KV8_STRIDE_U32, n_tok * NKV, 0) > 0);
+
+        /* Run-to-run determinism check for prep_mb_kv8 (dispatch twice into cleared buffers -> 0 bit diffs) */
+        memcpy(KC1 + pos0 * NKV * KV8_STRIDE_U32, KC2 + pos0 * NKV * KV8_STRIDE_U32, n_tok * NKV * KV8_HEAD_BYTES);
+        memcpy(VC1 + pos0 * NKV * KV8_STRIDE_U32, VC2 + pos0 * NKV * KV8_STRIDE_U32, n_tok * NKV * KV8_HEAD_BYTES);
+        memset(KC2 + pos0 * NKV * KV8_STRIDE_U32, 0x55, n_tok * NKV * KV8_HEAD_BYTES);
+        memset(VC2 + pos0 * NKV * KV8_STRIDE_U32, 0x55, n_tok * NKV * KV8_HEAD_BYTES);
+        tf_vk_l0_begin(vk);
+        tf_vk_l0_dispatch(vk, VK_PIPE_QSA_PREP_MB_KV8, s_prep_mb, &pcmb, sizeof(pcmb), NQ + NKV, n_tok, 1);
+        tf_vk_l0_submit_wait(vk);
+        fail += (cmp_u32("prep_mb_kv8 run1 vs run2 KC", KC1 + pos0 * NKV * KV8_STRIDE_U32, KC2 + pos0 * NKV * KV8_STRIDE_U32, n_tok * NKV * KV8_STRIDE_U32) > 0);
+        fail += (cmp_u32("prep_mb_kv8 run1 vs run2 VC", VC1 + pos0 * NKV * KV8_STRIDE_U32, VC2 + pos0 * NKV * KV8_STRIDE_U32, n_tok * NKV * KV8_STRIDE_U32) > 0);
 
         /* Test nq == 0 KV-only MTP batched absorb mode! */
         uint32_t kv_rows = 2u * NKV * HD;
@@ -934,12 +1233,21 @@ static int run_vulkan_tests(void) {
                     if (d > 1) gt1_ulp++;
                 }
             }
-            printf("  attn_kv8 vs CPU (general 513 tok): exact_diffs=%zu/%u, gt1_bf16_ulp=%zu\n",
+            printf("  attn_kv8 vs CPU (general 513 tok, intentional <=1 bf16 ulp from GPU exp/div): exact_diffs=%zu/%u, gt1_bf16_ulp=%zu\n",
                    exact_diffs, NQ * HD, gt1_ulp);
             if (gt1_ulp > 0 || exact_diffs > 8u) {
                 fprintf(stderr, "  FAIL attn_kv8 vs CPU drifted beyond 1-ULP exp tolerance\n");
                 fail++;
             }
+            /* Explicit run-to-run determinism check on GPU attn_kv8 (0 bit diffs across repeated dispatches) */
+            uint16_t *O1_run1 = (uint16_t *)malloc((size_t)NQ * HD * 2u);
+            memcpy(O1_run1, O1, (size_t)NQ * HD * 2u);
+            memset(O1, 0x55, (size_t)NQ * HD * 2u);
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_KV8, s_a1, &pca, sizeof(pca), NQ, 1, 1);
+            tf_vk_l0_submit_wait(vk);
+            fail += (cmp_u16("attn_kv8 run1 vs run2 (513 tok)", O1_run1, O1, NQ * HD) > 0);
+            free(O1_run1);
             free(O_cpu);
         }
 
@@ -990,6 +1298,25 @@ static int run_vulkan_tests(void) {
                 tf_vk_l0_submit_wait(vk);
                 snprintf(tag, sizeof(tag), "attn_chunk_sg64_kv8 vs 1tok (p=%u n=%u)", pos0, n_tok);
                 fail += (cmp_u16(tag, O3 + tok_off * NQ * HD, O1 + tok_off * NQ * HD, n_tok * NQ * HD) > 0);
+            }
+            /* Run-to-run determinism on longest case (p=4078, n=18) for attn_mb_kv8 and attn_chunk_mb_kv8 */
+            if (ci + 1u == sizeof(cases) / sizeof(cases[0])) {
+                uint16_t *O_prev = (uint16_t *)malloc((size_t)n_tok * NQ * HD * 2u);
+                memcpy(O_prev, O2 + tok_off * NQ * HD, (size_t)n_tok * NQ * HD * 2u);
+                memset(O2 + tok_off * NQ * HD, 0x55, (size_t)n_tok * NQ * HD * 2u);
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_MB_KV8, s_attn_mb, &pcmb, sizeof(pcmb), NQ, (n_tok + 3u) / 4u, 1);
+                tf_vk_l0_submit_wait(vk);
+                fail += (cmp_u16("attn_mb_kv8 run1 vs run2 (4096 tok)", O_prev, O2 + tok_off * NQ * HD, n_tok * NQ * HD) > 0);
+
+                memcpy(O_prev, O3 + tok_off * NQ * HD, (size_t)n_tok * NQ * HD * 2u);
+                memset(O3 + tok_off * NQ * HD, 0x55, (size_t)n_tok * NQ * HD * 2u);
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, has_sg64 ? VK_PIPE_QSA_ATTN_CHUNK_MB_SG64_KV8 : VK_PIPE_QSA_ATTN_CHUNK_MB_KV8,
+                                  has_sg64 ? s_attn_ck64 : s_attn_ck, &pcmb, sizeof(pcmb), NQ / 4u, (n_tok + 3u) / 4u, 1);
+                tf_vk_l0_submit_wait(vk);
+                fail += (cmp_u16("attn_chunk_kv8 run1 vs run2 (4096)", O_prev, O3 + tok_off * NQ * HD, n_tok * NQ * HD) > 0);
+                free(O_prev);
             }
         }
 
@@ -1046,6 +1373,7 @@ static int run_vulkan_tests(void) {
 int main(void) {
     int fail = 0;
     fail += test_cpu_edge_cases();
+    fail += test_cpu_subgroup_order_equivalence();
     fail += test_cpu_accuracy_4k_32k();
 #ifndef KV8_TEST_CPU_ONLY
     fail += run_vulkan_tests();

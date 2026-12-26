@@ -41,8 +41,14 @@ void main() {
     float x2 = bf(P[src_base + d2]);
     float x3 = bf(P[src_base + d3]);
 
-    // Exact binary-tree reduction order (s=128, s=64, then s=32..1) matching qsa_prep_mb.comp
-    float ss = (x0 * x0 + x2 * x2) + (x1 * x1 + x3 * x3);
+    // Exact binary-tree reduction order (s=128, s=64, then s=32..1) with NoContraction
+    precise float x0sq = x0 * x0;
+    precise float x1sq = x1 * x1;
+    precise float x2sq = x2 * x2;
+    precise float x3sq = x3 * x3;
+    precise float s02 = x0sq + x2sq;
+    precise float s13 = x1sq + x3sq;
+    precise float ss = s02 + s13;
     bool sg64 = (gl_SubgroupSize >= 64u);
     if (sg64) {
         ss += subgroupShuffleXor(ss, 32u);
@@ -58,11 +64,12 @@ void main() {
     ss += subgroupShuffleXor(ss, 2u);
     ss += subgroupShuffleXor(ss, 1u);
 
-    float inv = inversesqrt(ss / float(pc.hd) + pc.eps);
-    float n0 = cut((x0 * inv) * (isq ? QW[d0] : KW[d0]));
-    float n1 = cut((x1 * inv) * (isq ? QW[d1] : KW[d1]));
-    float n2 = cut((x2 * inv) * (isq ? QW[d2] : KW[d2]));
-    float n3 = cut((x3 * inv) * (isq ? QW[d3] : KW[d3]));
+    precise float mean_sq = ss * (1.0 / float(pc.hd)) + pc.eps;
+    float inv = inversesqrt(mean_sq);
+    precise float t0 = x0 * inv; precise float n0 = cut(t0 * (isq ? QW[d0] : KW[d0]));
+    precise float t1 = x1 * inv; precise float n1 = cut(t1 * (isq ? QW[d1] : KW[d1]));
+    precise float t2 = x2 * inv; precise float n2 = cut(t2 * (isq ? QW[d2] : KW[d2]));
+    precise float t3 = x3 * inv; precise float n3 = cut(t3 * (isq ? QW[d3] : KW[d3]));
 
     // Partial RoPE on first rd=64 dims (d0 = t in 0..63, partner is t ^ 32).
     float partner;
@@ -79,7 +86,9 @@ void main() {
     float angle = float(pc.pos) * freq;
     float co = cos(angle);
     float si = sin(angle);
-    float r0 = (t < hr) ? (n0 * co - partner * si) : (partner * si + n0 * co);
+    precise float rc0 = n0 * co;
+    precise float rs0 = partner * si;
+    precise float r0 = (t < hr) ? (rc0 - rs0) : (rs0 + rc0);
 
     if (isq) {
         uint q_base = head * pc.hd;
@@ -106,33 +115,20 @@ void main() {
         uvec4 vs16 = uvec4(kv8_f32_to_f16_pos(vmx.x), kv8_f32_to_f16_pos(vmx.y),
                            kv8_f32_to_f16_pos(vmx.z), kv8_f32_to_f16_pos(vmx.w));
 
-        vec4 ksc = vec4(kv8_f16_pos_to_f32(ks16.x), kv8_f16_pos_to_f32(ks16.y),
-                        kv8_f16_pos_to_f32(ks16.z), kv8_f16_pos_to_f32(ks16.w));
-        vec4 vsc = vec4(kv8_f16_pos_to_f32(vs16.x), kv8_f16_pos_to_f32(vs16.y),
-                        kv8_f16_pos_to_f32(vs16.z), kv8_f16_pos_to_f32(vs16.w));
+        vec4 kinv = vec4(kv8_inv_scale(ks16.x), kv8_inv_scale(ks16.y),
+                         kv8_inv_scale(ks16.z), kv8_inv_scale(ks16.w));
+        vec4 vinv = vec4(kv8_inv_scale(vs16.x), kv8_inv_scale(vs16.y),
+                         kv8_inv_scale(vs16.z), kv8_inv_scale(vs16.w));
 
-        vec4 kinv = vec4(
-            ksc.x > 0.0 ? (127.0 / ksc.x) : 0.0,
-            ksc.y > 0.0 ? (127.0 / ksc.y) : 0.0,
-            ksc.z > 0.0 ? (127.0 / ksc.z) : 0.0,
-            ksc.w > 0.0 ? (127.0 / ksc.w) : 0.0
-        );
-        vec4 vinv = vec4(
-            vsc.x > 0.0 ? (127.0 / vsc.x) : 0.0,
-            vsc.y > 0.0 ? (127.0 / vsc.y) : 0.0,
-            vsc.z > 0.0 ? (127.0 / vsc.z) : 0.0,
-            vsc.w > 0.0 ? (127.0 / vsc.w) : 0.0
-        );
+        uint pk0 = kv8_pack4_i8(kv8_quant_i8(r0, kinv.x), t);
+        uint pk1 = kv8_pack4_i8(kv8_quant_i8(n1, kinv.y), t);
+        uint pk2 = kv8_pack4_i8(kv8_quant_i8(n2, kinv.z), t);
+        uint pk3 = kv8_pack4_i8(kv8_quant_i8(n3, kinv.w), t);
 
-        uint pk0 = kv8_pack4_i8(int(clamp(roundEven(r0 * kinv.x), -127.0, 127.0)), t);
-        uint pk1 = kv8_pack4_i8(int(clamp(roundEven(n1 * kinv.y), -127.0, 127.0)), t);
-        uint pk2 = kv8_pack4_i8(int(clamp(roundEven(n2 * kinv.z), -127.0, 127.0)), t);
-        uint pk3 = kv8_pack4_i8(int(clamp(roundEven(n3 * kinv.w), -127.0, 127.0)), t);
-
-        uint pv0 = kv8_pack4_i8(int(clamp(roundEven(v0 * vinv.x), -127.0, 127.0)), t);
-        uint pv1 = kv8_pack4_i8(int(clamp(roundEven(v1 * vinv.y), -127.0, 127.0)), t);
-        uint pv2 = kv8_pack4_i8(int(clamp(roundEven(v2 * vinv.z), -127.0, 127.0)), t);
-        uint pv3 = kv8_pack4_i8(int(clamp(roundEven(v3 * vinv.w), -127.0, 127.0)), t);
+        uint pv0 = kv8_pack4_i8(kv8_quant_i8(v0, vinv.x), t);
+        uint pv1 = kv8_pack4_i8(kv8_quant_i8(v1, vinv.y), t);
+        uint pv2 = kv8_pack4_i8(kv8_quant_i8(v2, vinv.z), t);
+        uint pv3 = kv8_pack4_i8(kv8_quant_i8(v3, vinv.w), t);
 
         if ((t & 3u) == 0u) {
             uint w = t >> 2u; // 0..15

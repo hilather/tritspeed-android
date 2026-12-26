@@ -36,6 +36,38 @@ float kv8_f16_pos_to_f32(uint h) {
     return uintBitsToFloat(((h & 0x7fffu) + (112u << 10u)) << 13u);
 }
 
+// Exact 0-ULP IEEE-754 RNE computation of (h == 0) ? 0.0 : (127.0 / kv8_f16_pos_to_f32(h))
+// in pure 32-bit integer arithmetic. Eliminates Vulkan SPIR-V OpFDiv's allowed 2.5-ULP
+// approximation (e.g. 127.0 * rcp(s)), guaranteeing bit-identical quantization across CPU,
+// 32-lane NVIDIA, and 64-lane Adreno on every half-integer tie (such as v = +-s/2 -> +-63.5).
+float kv8_inv_scale(uint h) {
+    if (h == 0u) return 0.0;
+    uint e = (h >> 10u) & 0x1fu;            // 1..30 (normal positive FP16)
+    uint M = 1024u + (h & 0x3ffu);          // 1024..2047 (11-bit significand)
+    uint hi_shift = (M <= 2032u) ? 3u : 4u; // total shift = 24 + hi_shift in {27, 28}
+    uint num = 127u << 24u;                 // 2,130,706,432 < 2^31
+    uint q0 = num / M;
+    uint r0 = num - q0 * M;
+    uint r1 = r0 << hi_shift;
+    uint q1 = r1 / M;
+    uint rem = r1 - q1 * M;
+    uint sig = (q0 << hi_shift) + q1;       // exact floor(127 * 2^(24+hi_shift) / M) in [2^23, 2^24-1]
+    uint twice_rem = rem << 1u;
+    if (twice_rem > M || (twice_rem == M && (sig & 1u) != 0u)) {
+        sig += 1u;
+    }
+    uint exp_f32 = (151u - hi_shift) - e;   // 175 - (24 + hi_shift) - e, in [117..147]
+    return uintBitsToFloat((exp_f32 << 23u) | (sig & 0x7fffffu));
+}
+
+// Bit-exact symmetric INT8 quantization with NoContraction (precise) and IEEE-754 RNE (roundEven).
+// Shared identically by qsa_prep_kv8, qsa_prep_mb_kv8, tests/qsa_kv8_test.c, and kv8_ref.zig.
+int kv8_quant_i8(float x, float inv) {
+    precise float scaled = x * inv;
+    if (isnan(scaled)) return 0;
+    return int(roundEven(clamp(scaled, -127.0, 127.0)));
+}
+
 // Bit-exact unpack of 4 signed int8s from a packed uint32 into float4 (exact integer conversion, 0 ULP).
 vec4 kv8_unpack_i8x4(uint w) {
     int iw = int(w);

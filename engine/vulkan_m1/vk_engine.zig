@@ -7981,8 +7981,12 @@ pub const VkQwen4Engine = struct {
 
     pub fn stateShape(eng: *const VkQwen4Engine) u64 {
         var h = std.hash.Wyhash.init(0x7f5c_57a7);
-        const vals = [_]u64{ eng.mc.layers, eng.D, eng.W, eng.S, eng.NKV, eng.HD, eng.MAX_CTX, @intFromBool(eng.has_mtp), @intFromBool(eng.q4_mode), @intFromBool(eng.kv8) };
+        const vals = [_]u64{ eng.mc.layers, eng.D, eng.W, eng.S, eng.NKV, eng.HD, eng.MAX_CTX, @intFromBool(eng.has_mtp), @intFromBool(eng.q4_mode) };
         h.update(std.mem.asBytes(&vals));
+        if (eng.kv8) {
+            const kv8_tag: u64 = 0x4b56_3831; // "KV81" (keeps BF16 stateShape 100% backwards-compatible when kv8 == false)
+            h.update(std.mem.asBytes(&kv8_tag));
+        }
         for (0..eng.mc.layers) |L| {
             const l = eng.layers[L];
             const lens = [_]u64{ if (l.b_conv) |b| b.len else 0, if (l.b_state) |b| b.len else 0, if (l.b_kc_buf) |b| b.len else 0 };

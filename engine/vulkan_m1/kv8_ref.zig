@@ -32,8 +32,36 @@ pub fn f16PosToF32(h: u16) f32 {
     return @bitCast(u);
 }
 
+/// Exact 0-ULP IEEE-754 RNE computation of `(h == 0) ? 0.0 : (127.0 / f16PosToF32(h))` in pure 32-bit integer math.
+/// Matches `kv8_inv_scale()` in `shaders/qsa_kv8_common.glsl` and `tests/qsa_kv8_test.c`.
+pub fn invScale(h: u16) f32 {
+    if (h == 0) return 0.0;
+    const hu: u32 = h;
+    const e: u32 = (hu >> 10) & 0x1f;
+    const m_sig: u32 = 1024 + (hu & 0x3ff);
+    const hi_shift: u5 = if (m_sig <= 2032) 3 else 4;
+    const num: u32 = 127 << 24;
+    const q0: u32 = num / m_sig;
+    const r0: u32 = num - q0 * m_sig;
+    const r1: u32 = r0 << hi_shift;
+    const q1: u32 = r1 / m_sig;
+    const rem: u32 = r1 - q1 * m_sig;
+    var sig: u32 = (q0 << hi_shift) + q1;
+    const twice_rem: u32 = rem << 1;
+    if (twice_rem > m_sig or (twice_rem == m_sig and (sig & 1) != 0)) {
+        sig += 1;
+    }
+    const exp_f32: u32 = (151 - @as(u32, hi_shift)) - e;
+    return @bitCast((exp_f32 << 23) | (sig & 0x7fffff));
+}
+
+pub fn quantI8(x: f32, inv: f32) i8 {
+    return roundEvenClamp127(x * inv);
+}
+
 fn roundEvenClamp127(x_in: f32) i8 {
-    if (!std.math.isFinite(x_in)) return if (x_in > 0.0) 127 else if (x_in < 0.0) -127 else 0;
+    if (std.math.isNan(x_in)) return 0;
+    if (!std.math.isFinite(x_in)) return if (x_in > 0.0) 127 else -127;
     const x = std.math.clamp(x_in, -127.0, 127.0);
     const f = @floor(x);
     const frac = x - f;
@@ -59,13 +87,12 @@ pub fn quantHead(x: *const [256]f32, out: *[KV8_STRIDE_U32]u32) void {
         }
         const h = f32ToF16Pos(mx);
         sc16[b] = h;
-        const s = f16PosToF32(h);
-        const inv: f32 = if (s > 0.0) 127.0 / s else 0.0;
+        const inv: f32 = invScale(h);
         for (0..8) |g| {
-            const q0: u8 = @bitCast(roundEvenClamp127(x[b * 32 + g * 4 + 0] * inv));
-            const q1: u8 = @bitCast(roundEvenClamp127(x[b * 32 + g * 4 + 1] * inv));
-            const q2: u8 = @bitCast(roundEvenClamp127(x[b * 32 + g * 4 + 2] * inv));
-            const q3: u8 = @bitCast(roundEvenClamp127(x[b * 32 + g * 4 + 3] * inv));
+            const q0: u8 = @bitCast(quantI8(x[b * 32 + g * 4 + 0], inv));
+            const q1: u8 = @bitCast(quantI8(x[b * 32 + g * 4 + 1], inv));
+            const q2: u8 = @bitCast(quantI8(x[b * 32 + g * 4 + 2], inv));
+            const q3: u8 = @bitCast(quantI8(x[b * 32 + g * 4 + 3], inv));
             out[b * 8 + g] = @as(u32, q0) | (@as(u32, q1) << 8) | (@as(u32, q2) << 16) | (@as(u32, q3) << 24);
         }
     }
@@ -101,6 +128,20 @@ test "kv8 scale boundaries, quiet blocks, outliers, and TFSTATE1 byte math" {
     try std.testing.expectEqual(@as(u16, 0x7bff), f32ToF16Pos(65504.0));
     try std.testing.expectEqual(@as(u16, 0x7bff), f32ToF16Pos(1.0e9));
     try std.testing.expectEqual(@as(u16, 0), f32ToF16Pos(std.math.nan(f32)));
+
+    // Exhaustive 0-ULP verification of pure-integer invScale(h) across all 30,721 valid KV8 FP16 scales
+    try std.testing.expectEqual(@as(u32, 0), @as(u32, @bitCast(invScale(0))));
+    var h_sc: u32 = 0x0400;
+    while (h_sc <= 0x7bff) : (h_sc += 1) {
+        const h16: u16 = @intCast(h_sc);
+        const ref: f32 = 127.0 / f16PosToF32(h16);
+        try std.testing.expectEqual(@as(u32, @bitCast(ref)), @as(u32, @bitCast(invScale(h16))));
+    }
+    // Exact half-integer tie case (v = -s/2 = -1.59375, s = 3.1875 -> inv rounds down -> -63.499996 -> -63)
+    const h_tie = f32ToF16Pos(3.1875);
+    try std.testing.expectEqual(@as(i8, -63), quantI8(-1.59375, invScale(h_tie)));
+    try std.testing.expectEqual(@as(i8, 64), quantI8(1.1640625, invScale(f32ToF16Pos(2.328125))));
+    try std.testing.expectEqual(@as(i8, 0), quantI8(std.math.nan(f32), invScale(h_tie)));
 
     // 4K and 32K exact memory savings (11 full-attention layers: 10 QSA + 1 MTP)
     try std.testing.expectEqual(@as(usize, 22_528), BF16_BYTES_PER_TOKEN);

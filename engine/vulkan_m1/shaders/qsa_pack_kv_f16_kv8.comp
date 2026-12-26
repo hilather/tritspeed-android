@@ -39,7 +39,7 @@ void main() {
     int bit_off = int((c & 3u) << 3u);
     uint sw_off = 64u + (dtile >> 1u);
     bool hi_sc = (dtile & 1u) != 0u;
-    float k_mul = pc.k_scale * KV8_INV_127;
+    precise float k_mul = pc.k_scale * KV8_INV_127;
 
     for (uint s = 0u; s < 4u; ++s) {
         uint j = s * 8u + r0;
@@ -49,12 +49,16 @@ void main() {
             int qk = bitfieldExtract(int(KC[kv_u32 + word_off]), bit_off, 8);
             vec2 sp_k = unpackHalf2x16(KC[kv_u32 + sw_off]);
             float sk = hi_sc ? sp_k.y : sp_k.x;
-            shK[j][c] = float16_t((float(qk) * sk) * k_mul);
+            precise float k_deq = float(qk) * sk;
+            precise float k_val = k_deq * k_mul;
+            shK[j][c] = float16_t(k_val);
 
             int qv = bitfieldExtract(int(VC[kv_u32 + word_off]), bit_off, 8);
             vec2 sp_v = unpackHalf2x16(VC[kv_u32 + sw_off]);
             float sv = hi_sc ? sp_v.y : sp_v.x;
-            V_P[vp_base + j * 32u + c] = float16_t((float(qv) * sv) * KV8_INV_127);
+            precise float v_deq = float(qv) * sv;
+            precise float v_val = v_deq * KV8_INV_127;
+            V_P[vp_base + j * 32u + c] = float16_t(v_val);
         } else {
             shK[j][c] = float16_t(0.0);
             V_P[vp_base + j * 32u + c] = float16_t(0.0);
