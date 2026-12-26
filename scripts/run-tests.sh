@@ -259,10 +259,18 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy" >/dev/null 2>&1; then
         echo "cross-language sidecar pack test (build_sinkguard_pack.py -> ts_sidecar.zig)"
         sc_dir="$out/ts_sidecar_selftest"
-        rm -rf "$sc_dir"
-        python3 scripts/build_sinkguard_pack.py --self-test "$sc_dir"
+        python3 -I -B scripts/build_sinkguard_pack.py --self-test "$sc_dir"
         TS_SIDECAR_TEST_DIR="$sc_dir" "$ZIG" test -lc engine/vulkan_m1/ts_sidecar.zig
-        rm -rf "$sc_dir"
+        echo "python test scripts/scale_cb8.py self-test"
+        python3 -I -B scripts/scale_cb8.py self-test
+        echo "cross-language CB8 pack test (build_sinkguard_pack.py --scale-cb8 -> ts_sidecar.zig)"
+        cb8_dir="$out/ts_cb8_selftest"
+        python3 -I -B scripts/build_sinkguard_pack.py --self-test "$cb8_dir" --scale-cb8
+        TS_SIDECAR_TEST_DIR="$cb8_dir" "$ZIG" test -lc engine/vulkan_m1/ts_sidecar.zig
+        echo "cross-language BITCOS+CB8 pack test (build_sinkguard_pack.py --bitcos --scale-cb8 -> ts_sidecar.zig)"
+        bccb8_dir="$out/ts_bc_cb8_selftest"
+        python3 -I -B scripts/build_sinkguard_pack.py --self-test "$bccb8_dir" --bitcos --scale-cb8
+        TS_SIDECAR_TEST_DIR="$bccb8_dir" "$ZIG" test -lc engine/vulkan_m1/ts_sidecar.zig
     fi
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
@@ -316,6 +324,11 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
             echo "c test tests/ts_bitcos_vk_test.c"
             "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/ts_bitcos_vk_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_bitcos_vk_test"
             env $vk_env "$out/ts_bitcos_vk_test"
+        fi
+        if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_m2_cb8.spv ] && [ -f tests/ts_scale_cb8_vk_test.c ]; then
+            echo "c test tests/ts_scale_cb8_vk_test.c"
+            "$ZIG" cc -O2 -Wall -Wextra -Werror -DSLAB_BYTES='(64ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/ts_scale_cb8_vk_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_scale_cb8_vk_test"
+            env $vk_env "$out/ts_scale_cb8_vk_test"
         fi
     fi
 else
