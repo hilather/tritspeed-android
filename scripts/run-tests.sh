@@ -264,7 +264,7 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         TS_SIDECAR_TEST_DIR="$sc_dir" "$ZIG" test -lc engine/vulkan_m1/ts_sidecar.zig
         echo "cross-language BITCOS sidecar pack test (build_sinkguard_pack.py --bitcos -> ts_sidecar.zig)"
         sc_bc_dir="$out/ts_sidecar_selftest_bitcos"
-        python3 scripts/build_sinkguard_pack.py --self-test --bitcos "$sc_bc_dir"
+        python3 scripts/build_sinkguard_pack.py --bitcos --self-test "$sc_bc_dir"
         TS_SIDECAR_TEST_DIR="$sc_bc_dir" "$ZIG" test -lc engine/vulkan_m1/ts_sidecar.zig
         echo "python test tests/test_bitcos_repack.py"
         python3 tests/test_bitcos_repack.py
