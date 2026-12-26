@@ -1245,24 +1245,24 @@ test "emitExactMoETiles preserves baseline cap=4 (cnt>=2 vs cnt==1) parity for a
         var covered_base: u32 = 0;
         for (0..n_base) |ti| {
             const off = base_tiles[ti * 4 + 1] - 100;
-            const c = base_tiles[ti * 4 + 2];
+            const tc = base_tiles[ti * 4 + 2];
             try std.testing.expectEqual(@as(u32, 7), base_tiles[ti * 4 + 0]);
             try std.testing.expectEqual(covered_base, off);
-            try std.testing.expect(c >= 1 and c <= 4);
-            for (0..c) |k| base_ge2[off + k] = (c >= 2);
-            covered_base += c;
+            try std.testing.expect(tc >= 1 and tc <= 4);
+            for (0..tc) |k| base_ge2[off + k] = (tc >= 2);
+            covered_base += tc;
         }
         try std.testing.expectEqual(count, covered_base);
 
         var covered_m16: u32 = 0;
         for (0..n_m16) |ti| {
             const off = m16_tiles[ti * 4 + 1] - 100;
-            const c = m16_tiles[ti * 4 + 2];
+            const tc = m16_tiles[ti * 4 + 2];
             try std.testing.expectEqual(@as(u32, 7), m16_tiles[ti * 4 + 0]);
             try std.testing.expectEqual(covered_m16, off);
-            try std.testing.expect(c >= 1 and c <= 16);
-            for (0..c) |k| m16_ge2[off + k] = (c >= 2);
-            covered_m16 += c;
+            try std.testing.expect(tc >= 1 and tc <= 16);
+            for (0..tc) |k| m16_ge2[off + k] = (tc >= 2);
+            covered_m16 += tc;
         }
         try std.testing.expectEqual(count, covered_m16);
 
