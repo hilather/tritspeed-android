@@ -36,6 +36,7 @@ public final class ModelCatalogTest {
 
     public static void main(String[] args) throws Exception {
         testDefaultsAndCapsGating();
+        testSinkguardSharedFolder();
         testManifestParsingAndValidation();
         testOnePlaneForcedCapsAndHereticOff();
         testFolderValidationAndSafeDelete();
@@ -80,7 +81,7 @@ public final class ModelCatalogTest {
 
     private static void testDefaultsAndCapsGating() {
         List<ModelCatalog.ModelEntry> defaults = ModelCatalog.defaultEntries();
-        check(defaults.size() == 2, "expected 2 default models");
+        check(defaults.size() == 3, "expected 3 default models");
         ModelCatalog.ModelEntry twin = ModelCatalog.findById(defaults, ModelCatalog.ID_TWINPLANE);
         ModelCatalog.ModelEntry one = ModelCatalog.findById(defaults, ModelCatalog.ID_ONEPLANE);
         check(twin != null && one != null, "both default models present");
@@ -100,12 +101,58 @@ public final class ModelCatalogTest {
                 "one-plane card must be hidden behind caps flag by default");
 
         EngineCaps withOnePlane = EngineCaps.parse("{\"one_plane_pack\":true}");
-        check(withOnePlane.onePlanePack && ModelCatalog.visibleEntries(defaults, withOnePlane).size() == 2,
-                "one_plane_pack=true shows both models");
+        check(withOnePlane.onePlanePack && ModelCatalog.visibleEntries(defaults, withOnePlane).size() == 3,
+                "one_plane_pack=true shows all three models");
 
         EngineCaps withDropped = EngineCaps.parse("{\"dropped_experts\":true}");
-        check(withDropped.onePlanePack && ModelCatalog.visibleEntries(defaults, withDropped).size() == 2,
+        check(withDropped.onePlanePack && ModelCatalog.visibleEntries(defaults, withDropped).size() == 3,
                 "dropped_experts=true also enables one-plane card");
+    }
+
+    private static void testSinkguardSharedFolder() throws Exception {
+        List<ModelCatalog.ModelEntry> defaults = ModelCatalog.defaultEntries();
+        ModelCatalog.ModelEntry twin = ModelCatalog.findById(defaults, ModelCatalog.ID_TWINPLANE);
+        ModelCatalog.ModelEntry sg = ModelCatalog.findById(defaults, ModelCatalog.ID_SINKGUARD);
+        check(sg != null, "sinkguard default present");
+        check("Qwen4 Sinkguard".equals(sg.name) && "Sinkguard".equals(sg.shortName), "sinkguard names");
+        check(sg.folder.equals(twin.folder), "sinkguard shares the twinplane folder");
+        check("experts_sg.bin".equals(sg.packFile) && "body_ts.bin".equals(sg.bodyFile)
+                && "lora_sg.safetensors".equals(sg.loraFile) && "router_sg.safetensors".equals(sg.routerFile),
+                "sinkguard own files");
+        check(sg.packKind == ModelCatalog.PackKind.ONEPLANE && !sg.hereticEdit && sg.recommendedCacheMb == 5000,
+                "sinkguard: one-plane kind, Heretic off, 5000 MB cache");
+        check(twin.routerFile.isEmpty(), "twinplane keeps the legacy router name");
+        check(ModelCatalog.visibleEntries(defaults, EngineCaps.DEFAULT).size() == 1, "sinkguard hidden without caps");
+
+        File ext = Files.createTempDirectory("sgcat").toFile();
+        try {
+            File dir = new File(ext, twin.folder);
+            check(dir.mkdirs(), "mkdir model folder");
+            for (String n : new String[]{"config.json", "tokenizer.json", "experts_ts.bin", "experts_sg.bin",
+                    "body_ts.bin", "lora_sg.safetensors", "router_sg.safetensors", "heretic_experts.tshe"}) {
+                Files.write(new File(dir, n).toPath(), new byte[]{1, 2, 3, 4});
+            }
+            check(ModelCatalog.isInstalled(ext, twin) && ModelCatalog.isInstalled(ext, sg), "both installed in one folder");
+            File r = EngineSetup.resolveRouterOverride(sg, dir);
+            check(r != null && "router_sg.safetensors".equals(r.getName()), "sinkguard uses its own router");
+            check(EngineSetup.resolveRouterOverride(twin, dir) == null, "twinplane never picks up the sinkguard router");
+
+            long freed = ModelCatalog.deleteModelFiles(ext, sg);
+            check(freed == 16L, "deleting sinkguard frees only its four files");
+            check(dir.isDirectory() && new File(dir, "experts_ts.bin").isFile() && new File(dir, "config.json").isFile()
+                    && new File(dir, "heretic_experts.tshe").isFile(), "twinplane files survive a sinkguard delete");
+            check(!new File(dir, "experts_sg.bin").exists() && !new File(dir, "lora_sg.safetensors").exists(),
+                    "sinkguard files removed");
+            check(ModelCatalog.isInstalled(ext, twin) && !ModelCatalog.isInstalled(ext, sg), "twinplane still installed");
+        } finally {
+            rmTree(ext);
+        }
+    }
+
+    private static void rmTree(File f) {
+        File[] kids = f.listFiles();
+        if (kids != null) for (File k : kids) rmTree(k);
+        f.delete();
     }
 
     private static void testManifestParsingAndValidation() throws Exception {
