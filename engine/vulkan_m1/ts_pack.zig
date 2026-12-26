@@ -901,24 +901,24 @@ test "scale_cb8 flag, header checks, and bit-exact record round-trip" {
     try std.testing.expectEqualSlices(u8, rec2_exp, rec2_chunk4);
 
     // Also check bitcos1_cb8 + sidecar 4-chunk parallel decode == full expandRecordToPtq (0-bit identical!)
-    const gu_bc_cb = try gears.encodeBitcos1Cb8FromPtq1(a, gu_ptq1, gu_idx, 2 * h.d_ff, h.d_model);
-    defer a.free(gu_bc_cb);
-    const dn_bc_cb = try gears.encodeBitcos1Cb8FromPtq1(a, dn_ptq1, dn_idx, h.d_model, h.d_ff);
-    defer a.free(dn_bc_cb);
-    const rec_bc_sc = try a.alloc(u8, gu_bc_cb.len + dn_bc_cb.len + sc_len);
-    defer a.free(rec_bc_sc);
-    @memcpy(rec_bc_sc[0..gu_bc_cb.len], gu_bc_cb);
-    @memcpy(rec_bc_sc[gu_bc_cb.len..][0..dn_bc_cb.len], dn_bc_cb);
-    @memcpy(rec_bc_sc[gu_bc_cb.len + dn_bc_cb.len ..], sc_pat);
-    const ent_bc_sc: Entry = .{
+    const gu_bc_cb_c4 = try gears.encodeBitcos1Cb8FromPtq1(a, gu_ptq1, gu_idx, 2 * h.d_ff, h.d_model);
+    defer a.free(gu_bc_cb_c4);
+    const dn_bc_cb_c4 = try gears.encodeBitcos1Cb8FromPtq1(a, dn_ptq1, dn_idx, h.d_model, h.d_ff);
+    defer a.free(dn_bc_cb_c4);
+    const rec_bc_sc_c4 = try a.alloc(u8, gu_bc_cb_c4.len + dn_bc_cb_c4.len + sc_len);
+    defer a.free(rec_bc_sc_c4);
+    @memcpy(rec_bc_sc_c4[0..gu_bc_cb_c4.len], gu_bc_cb_c4);
+    @memcpy(rec_bc_sc_c4[gu_bc_cb_c4.len..][0..dn_bc_cb_c4.len], dn_bc_cb_c4);
+    @memcpy(rec_bc_sc_c4[gu_bc_cb_c4.len + dn_bc_cb_c4.len ..], &sc_payload);
+    const ent_bc_sc_c4: Entry = .{
         .off = 8192,
-        .gate_up_bytes = @intCast(gu_bc_cb.len),
-        .down_bytes = @intCast(dn_bc_cb.len),
+        .gate_up_bytes = @intCast(gu_bc_cb_c4.len),
+        .down_bytes = @intCast(dn_bc_cb_c4.len),
         .gate_up_gear = .bitcos1_cb8,
         .down_gear = .bitcos1_cb8,
         .gu_rank = 64,
         .dn_rank = 16,
-        .sidecar_off = @intCast(gu_bc_cb.len + dn_bc_cb.len),
+        .sidecar_off = @intCast(gu_bc_cb_c4.len + dn_bc_cb_c4.len),
         .sidecar_bytes = @intCast(sc_len),
     };
     const rec_bc_full = try a.alloc(u8, rec_exp.len);
@@ -926,18 +926,18 @@ test "scale_cb8 flag, header checks, and bit-exact record round-trip" {
     const rec_bc_chunk4 = try a.alloc(u8, rec_exp.len);
     defer a.free(rec_bc_chunk4);
     @memset(rec_bc_chunk4, 0xCC);
-    try std.testing.expect(expandRecordToPtq(h.d_model, h.d_ff, ent_bc_sc, rec_bc_sc, &cb0_u16, &cb1_u16, rec_bc_full));
+    try std.testing.expect(expandRecordToPtq(h.d_model, h.d_ff, ent_bc_sc_c4, rec_bc_sc_c4, &cb0_u16, &cb1_u16, rec_bc_full));
     for (0..4) |ci| {
         try std.testing.expect(expandRecordChunkToPtq(
             h.d_model,
             h.d_ff,
             false,
             true,
-            ent_bc_sc.gate_up_bytes,
-            ent_bc_sc.down_bytes,
-            ent_bc_sc.sidecar_off,
-            ent_bc_sc.sidecar_bytes,
-            rec_bc_sc,
+            ent_bc_sc_c4.gate_up_bytes,
+            ent_bc_sc_c4.down_bytes,
+            ent_bc_sc_c4.sidecar_off,
+            ent_bc_sc_c4.sidecar_bytes,
+            rec_bc_sc_c4,
             &cb0_u16,
             &cb1_u16,
             ci,
