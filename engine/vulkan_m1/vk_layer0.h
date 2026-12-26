@@ -214,6 +214,13 @@ void tf_vk_l0_barrier_ind(void *ctx);
 int tf_vk_l0_submit_wait(void *ctx);
 int tf_vk_l0_submit_async(void *ctx);
 int tf_vk_l0_wait(void *ctx);
+/* Double-buffered explicit ring-slot command buffer API (slot 0 or 1) for pipelined split-submit:
+ * allows pre-recording chunk k+1 into slot (1-s) while chunk k executes on the GPU in slot s. */
+int tf_vk_l0_begin_slot(void *ctx, uint32_t slot);
+int tf_vk_l0_end_slot(void *ctx, uint32_t slot);
+int tf_vk_l0_submit_slot_async(void *ctx, uint32_t slot);
+int tf_vk_l0_wait_slot(void *ctx, uint32_t slot);
+void tf_vk_l0_discard_slot(void *ctx, uint32_t slot);
 int tf_vk_l0_rec_begin(void *ctx, uint32_t slot);
 int tf_vk_l0_rec_end(void *ctx);
 int tf_vk_l0_submit_static_wait(void *ctx, uint32_t slot);
@@ -247,6 +254,7 @@ void tf_vk_l0_host_timing_reset(void *ctx);
 void tf_vk_l0_host_timing_get(void *ctx, TfVkHostTiming *out);
 int tf_vk_l0_gpu_timing_enabled(void *ctx);
 void tf_vk_l0_gpu_timing_step_mark(void *ctx);
+int tf_vk_l0_kprof_enabled(void *ctx);
 void tf_vk_l0_kprof_set_names(void *ctx, const char *const *names, uint32_t count);
 void tf_vk_l0_kprof_reset(void *ctx);
 void tf_vk_l0_kprof_dump(void *ctx, const char *tag, uint64_t units);

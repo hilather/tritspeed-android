@@ -1131,12 +1131,155 @@ pub fn planOneSubmitDepth(in: OneSubmitPlanInput) OneSubmitPlan {
     return .{ .depth = cap, .skip_reason = .hit };
 }
 
-/// Per-reason fallback counters for `TF_VK_ONE_SUBMIT=1`, printed on `VK_HOST_GAP`.
+/// Maximum number of split submits supported by `TF_VK_ONE_SUBMIT=split` / `TF_VK_ONE_SUBMIT=2..8`.
+pub const MAX_ONE_SUBMIT_SPLITS: u32 = 8;
+/// Default chunk count for `TF_VK_ONE_SUBMIT=split` (3 main chunks: 13+14+13 = 40 layers, + 1 MTP = ~2.76 submits/tok).
+pub const DEFAULT_ONE_SUBMIT_SPLITS: u32 = 3;
+
+/// Parsed configuration for `TF_VK_ONE_SUBMIT`, `TF_VK_ONE_SUBMIT_SPLITS`, and `TF_VK_ONE_SUBMIT_PIPE`.
+/// Always OFF (`enabled=false`) by default.
+pub const OneSubmitModeConfig = struct {
+    enabled: bool = false,
+    splits: u32 = 1,
+    pipeline: bool = false,
+};
+
+fn parseSplitCount(s: []const u8) ?u32 {
+    if (s.len == 0) return null;
+    const v = std.fmt.parseInt(u32, s, 10) catch return null;
+    if (v == 0) return null;
+    return @min(MAX_ONE_SUBMIT_SPLITS, v);
+}
+
+/// Parses `TF_VK_ONE_SUBMIT` (and optional `TF_VK_ONE_SUBMIT_SPLITS` / `TF_VK_ONE_SUBMIT_PIPE`).
+/// - unset / "" / "0" / "off" / "false" -> disabled
+/// - "1" / "on" / "true" / "full"       -> Round 2 monolithic 1-submit (`splits=1, pipeline=false`)
+/// - "split"                            -> 3-way pipelined split (`splits=3, pipeline=true`)
+/// - "split2".."split8" or "2".."8"     -> N-way pipelined split (`splits=N, pipeline=true`)
+/// - "sync" / "sync2".."sync8"          -> N-way synchronous split (`pipeline=false`)
+pub fn parseOneSubmitConfig(
+    one_submit_env: ?[]const u8,
+    splits_env: ?[]const u8,
+    pipe_env: ?[]const u8,
+) OneSubmitModeConfig {
+    const raw = nonEmpty(one_submit_env) orelse return .{};
+    if (std.mem.eql(u8, raw, "0") or std.mem.eql(u8, raw, "off") or std.mem.eql(u8, raw, "false")) {
+        return .{};
+    }
+
+    var cfg: OneSubmitModeConfig = .{ .enabled = true, .splits = 1, .pipeline = false };
+    var explicit_sync = false;
+
+    if (std.mem.eql(u8, raw, "1") or std.mem.eql(u8, raw, "on") or std.mem.eql(u8, raw, "true") or std.mem.eql(u8, raw, "full")) {
+        cfg.splits = 1;
+        cfg.pipeline = false;
+    } else if (std.mem.eql(u8, raw, "split")) {
+        cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
+        cfg.pipeline = true;
+    } else if (std.mem.eql(u8, raw, "sync")) {
+        cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
+        cfg.pipeline = false;
+        explicit_sync = true;
+    } else if (std.mem.startsWith(u8, raw, "split") and raw.len > 5) {
+        if (parseSplitCount(raw[5..])) |n| {
+            cfg.splits = @max(@as(u32, 2), n);
+            cfg.pipeline = true;
+        } else {
+            cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
+            cfg.pipeline = true;
+        }
+    } else if (std.mem.startsWith(u8, raw, "sync") and raw.len > 4) {
+        if (parseSplitCount(raw[4..])) |n| {
+            cfg.splits = @max(@as(u32, 2), n);
+        } else {
+            cfg.splits = DEFAULT_ONE_SUBMIT_SPLITS;
+        }
+        cfg.pipeline = false;
+        explicit_sync = true;
+    } else if (parseSplitCount(raw)) |n| {
+        cfg.splits = n;
+        cfg.pipeline = (n >= 2);
+    }
+
+    if (nonEmpty(splits_env)) |se| {
+        if (parseSplitCount(se)) |n| {
+            cfg.splits = n;
+            if (n <= 1) {
+                cfg.pipeline = false;
+            } else if (!explicit_sync) {
+                cfg.pipeline = true;
+            }
+        }
+    }
+    if (cfg.splits <= 1) {
+        cfg.pipeline = false;
+    } else if (nonEmpty(pipe_env)) |pe| {
+        cfg.pipeline = (pe[0] != '0');
+    }
+    return cfg;
+}
+
+pub const OneSubmitChunk = struct {
+    start: u32 = 0,
+    len: u32 = 0,
+};
+
+pub const OneSubmitSplitPlan = struct {
+    count: u32 = 0,
+    max_chunk_len: u32 = 0,
+    chunks: [MAX_ONE_SUBMIT_SPLITS]OneSubmitChunk = @splat(.{}),
+};
+
+/// Partitions `total_depth` chained layers across `req_splits` contiguous chunks (`1..MAX_ONE_SUBMIT_SPLITS`).
+/// Remainder layers are placed in interior chunks first so Chunk 0 (which carries L=0 front + L=1 PLE)
+/// and the final chunk (which carries final HC + lm_head + argmax) stay time-balanced on Adreno 840.
+/// For 40 layers: 1->[40], 2->[20,20], 3->[13,14,13], 4->[10,10,10,10].
+pub fn planOneSubmitSplits(total_depth: u32, req_splits: u32) OneSubmitSplitPlan {
+    var plan: OneSubmitSplitPlan = .{};
+    if (total_depth == 0) return plan;
+    const k: u32 = @min(total_depth, @max(@as(u32, 1), @min(MAX_ONE_SUBMIT_SPLITS, req_splits)));
+    const base: u32 = total_depth / k;
+    var rem: u32 = total_depth % k;
+
+    var lens: [MAX_ONE_SUBMIT_SPLITS]u32 = @splat(0);
+    for (0..k) |i| lens[i] = base;
+
+    // Distribute remainder to interior chunks (1 .. k-2) first, then chunk 0, then chunk k-1.
+    if (k > 2) {
+        var i: usize = 1;
+        while (rem > 0 and i + 1 < @as(usize, k)) : (i += 1) {
+            lens[i] += 1;
+            rem -= 1;
+        }
+    }
+    if (rem > 0) {
+        lens[0] += 1;
+        rem -= 1;
+    }
+    if (rem > 0 and k > 1) {
+        lens[k - 1] += 1;
+        rem -= 1;
+    }
+
+    var cursor: u32 = 0;
+    var max_len: u32 = 0;
+    for (0..k) |i| {
+        plan.chunks[i] = .{ .start = cursor, .len = lens[i] };
+        cursor += lens[i];
+        if (lens[i] > max_len) max_len = lens[i];
+    }
+    plan.count = k;
+    plan.max_chunk_len = max_len;
+    return plan;
+}
+
+/// Per-reason fallback counters for `TF_VK_ONE_SUBMIT=1|split`, printed on `VK_HOST_GAP`.
 pub const OneSubmitStats = struct {
     hits: u64 = 0,
     tries: u64 = 0,
     rec_sum: u64 = 0,
     exec_sum: u64 = 0,
+    chunks_submitted: u64 = 0,
     fb_gate: u64 = 0,
     fb_depth: u64 = 0,
     fb_heretic: u64 = 0,
@@ -1165,9 +1308,21 @@ pub const OneSubmitStats = struct {
         os_exec: u32,
         rec_stop: OneSubmitReason,
     ) OneSubmitReason {
+        return self.recordTryChunks(n_layers, os_chained, os_exec, 1, rec_stop);
+    }
+
+    pub fn recordTryChunks(
+        self: *OneSubmitStats,
+        n_layers: u32,
+        os_chained: u32,
+        os_exec: u32,
+        chunks_sub: u32,
+        rec_stop: OneSubmitReason,
+    ) OneSubmitReason {
         self.tries += 1;
         self.rec_sum += os_chained;
         self.exec_sum += os_exec;
+        self.chunks_submitted += chunks_sub;
         if (os_exec == n_layers) {
             self.hits += 1;
             return .hit;
@@ -2011,4 +2166,245 @@ test "OneSubmitStats classifies every pre-submit, recording, and planner-miss fa
     try std.testing.expectEqual(@as(u64, 1), st.fb_set);
     try std.testing.expectEqual(@as(u64, 1), st.fb_miss0);
     try std.testing.expectEqual(@as(u64, 1), st.fb_miss_mid);
+}
+
+/// CPU mirror of split-submit (`TF_VK_ONE_SUBMIT=split` / `2..8`) + early chunk bailout + capped fallback.
+pub const SplitSimStepResult = struct {
+    submits: u32 = 0,
+    os_chunks_submitted: u32 = 0,
+    os_layers_recorded: u32 = 0,
+    os_layers_executed: u32 = 0,
+    max_cb_chained: u32 = 0,
+    one_submit_hit: bool = false,
+    state_hash: u64 = 0,
+};
+
+pub fn simulateSplitSubmitStep(
+    n_layers: usize,
+    topk: usize,
+    picks0: []const [8]u32,
+    picks1: []const [8]u32,
+    k2s: []i32,
+    chain_max: u32,
+    req_splits: u32,
+) SplitSimStepResult {
+    var out: SplitSimStepResult = .{};
+    var h: u64 = 0xcbf29ce484222325;
+    const mixLayer = struct {
+        fn step(acc: *u64, layer: usize, p0: [8]u32, p1: [8]u32, tk: usize) void {
+            var v = acc.* ^ @as(u64, @intCast(layer + 1));
+            for (0..tk) |i| {
+                v = (v ^ p0[i]) *% 0x100000001b3;
+                v = (v ^ (@as(u64, p1[i]) << 16)) *% 0x100000001b3;
+            }
+            acc.* = v;
+        }
+    }.step;
+    const allHit = struct {
+        fn check(k2s_tbl: []const i32, layer: usize, p0: [8]u32, p1: [8]u32, tk: usize) bool {
+            const base = layer * 256;
+            for (0..tk) |i| {
+                if (k2s_tbl[base + p0[i]] < 0) return false;
+                if (k2s_tbl[base + p1[i]] < 0) return false;
+            }
+            return true;
+        }
+    }.check;
+    const loadMissing = struct {
+        fn load(k2s_tbl: []i32, layer: usize, p0: [8]u32, p1: [8]u32, tk: usize) void {
+            const base = layer * 256;
+            for (0..tk) |i| {
+                if (k2s_tbl[base + p0[i]] < 0) k2s_tbl[base + p0[i]] = @intCast(p0[i]);
+                if (k2s_tbl[base + p1[i]] < 0) k2s_tbl[base + p1[i]] = @intCast(p1[i]);
+            }
+        }
+    }.load;
+
+    const total_depth: u32 = @min(@as(u32, @intCast(n_layers)), chain_max);
+    const plan = planOneSubmitSplits(total_depth, req_splits);
+    var L: usize = 0;
+
+    for (0..plan.count) |ci| {
+        const ch = plan.chunks[ci];
+        out.submits += 1;
+        out.os_chunks_submitted += 1;
+        out.os_layers_recorded += ch.len;
+        if (ch.len > out.max_cb_chained) out.max_cb_chained = ch.len;
+        var c_exec: u32 = 0;
+        while (c_exec < ch.len) : (c_exec += 1) {
+            const Lc: usize = @as(usize, ch.start) + @as(usize, c_exec);
+            if (!allHit(k2s, Lc, picks0[Lc], picks1[Lc], topk)) break;
+            mixLayer(&h, Lc, picks0[Lc], picks1[Lc], topk);
+        }
+        out.os_layers_executed += c_exec;
+        L = @as(usize, ch.start) + @as(usize, c_exec);
+        if (c_exec < ch.len) break; // early bailout: do not submit later chunks!
+    }
+    if (L == n_layers) {
+        out.one_submit_hit = true;
+        out.state_hash = h;
+        return out;
+    }
+
+    const fb_cap: u32 = if (req_splits >= 2) plan.max_chunk_len else chain_max;
+    while (L < n_layers) {
+        loadMissing(k2s, L, picks0[L], picks1[L], topk);
+        mixLayer(&h, L, picks0[L], picks1[L], topk);
+        out.submits += 1;
+        var adv: usize = 1;
+        if (L + 1 < n_layers and fb_cap > 0) {
+            const depth: usize = @min(n_layers - (L + 1), @as(usize, fb_cap));
+            if (depth > out.max_cb_chained) out.max_cb_chained = @intCast(depth);
+            var ci: usize = 0;
+            while (ci < depth) : (ci += 1) {
+                const Lc = L + 1 + ci;
+                if (!allHit(k2s, Lc, picks0[Lc], picks1[Lc], topk)) break;
+                mixLayer(&h, Lc, picks0[Lc], picks1[Lc], topk);
+                adv += 1;
+            }
+        }
+        L += adv;
+    }
+    out.state_hash = h;
+    return out;
+}
+
+test "parseOneSubmitConfig defaults OFF and parses monolithic, split, sync, and overrides" {
+    const def = parseOneSubmitConfig(null, null, null);
+    try std.testing.expect(!def.enabled);
+    try std.testing.expectEqual(@as(u32, 1), def.splits);
+    try std.testing.expect(!def.pipeline);
+
+    try std.testing.expect(!parseOneSubmitConfig("0", null, null).enabled);
+    try std.testing.expect(!parseOneSubmitConfig("off", "4", "1").enabled);
+    try std.testing.expect(!parseOneSubmitConfig("", "3", "1").enabled);
+
+    // Round 2 monolithic mode
+    const r2 = parseOneSubmitConfig("1", null, null);
+    try std.testing.expect(r2.enabled and r2.splits == 1 and !r2.pipeline);
+
+    // Default split mode -> 3 chunks, pipelined
+    const sp = parseOneSubmitConfig("split", null, null);
+    try std.testing.expect(sp.enabled and sp.splits == 3 and sp.pipeline);
+
+    // Explicit N-way split / sync
+    const sp4 = parseOneSubmitConfig("split4", null, null);
+    try std.testing.expect(sp4.enabled and sp4.splits == 4 and sp4.pipeline);
+    const n4 = parseOneSubmitConfig("4", null, null);
+    try std.testing.expect(n4.enabled and n4.splits == 4 and n4.pipeline);
+    const sy = parseOneSubmitConfig("sync", null, null);
+    try std.testing.expect(sy.enabled and sy.splits == 3 and !sy.pipeline);
+    const sy4 = parseOneSubmitConfig("sync4", null, null);
+    try std.testing.expect(sy4.enabled and sy4.splits == 4 and !sy4.pipeline);
+
+    // Explicit overrides & clamping
+    const ov = parseOneSubmitConfig("1", "4", null);
+    try std.testing.expect(ov.enabled and ov.splits == 4 and ov.pipeline);
+    const ov_nopipe = parseOneSubmitConfig("split", "4", "0");
+    try std.testing.expect(ov_nopipe.enabled and ov_nopipe.splits == 4 and !ov_nopipe.pipeline);
+    const ov_clamp = parseOneSubmitConfig("1", "99", "1");
+    try std.testing.expect(ov_clamp.enabled and ov_clamp.splits == MAX_ONE_SUBMIT_SPLITS and ov_clamp.pipeline);
+}
+
+test "planOneSubmitSplits balances 40 layers across 1..8 chunks with interior remainder placement" {
+    const p1 = planOneSubmitSplits(40, 1);
+    try std.testing.expectEqual(@as(u32, 1), p1.count);
+    try std.testing.expectEqual(@as(u32, 40), p1.chunks[0].len);
+
+    const p2 = planOneSubmitSplits(40, 2);
+    try std.testing.expectEqual(@as(u32, 2), p2.count);
+    try std.testing.expectEqual(@as(u32, 20), p2.chunks[0].len);
+    try std.testing.expectEqual(@as(u32, 20), p2.chunks[1].len);
+    try std.testing.expectEqual(@as(u32, 20), p2.chunks[1].start);
+
+    // 40 / 3 -> [13, 14, 13] so chunk 0 (L0 front + PLE) and chunk 2 (lm_head) stay balanced!
+    const p3 = planOneSubmitSplits(40, 3);
+    try std.testing.expectEqual(@as(u32, 3), p3.count);
+    try std.testing.expectEqual(@as(u32, 14), p3.max_chunk_len);
+    try std.testing.expectEqual(@as(u32, 0), p3.chunks[0].start);
+    try std.testing.expectEqual(@as(u32, 13), p3.chunks[0].len);
+    try std.testing.expectEqual(@as(u32, 13), p3.chunks[1].start);
+    try std.testing.expectEqual(@as(u32, 14), p3.chunks[1].len);
+    try std.testing.expectEqual(@as(u32, 27), p3.chunks[2].start);
+    try std.testing.expectEqual(@as(u32, 13), p3.chunks[2].len);
+
+    const p4 = planOneSubmitSplits(40, 4);
+    try std.testing.expectEqual(@as(u32, 4), p4.count);
+    try std.testing.expectEqual(@as(u32, 10), p4.max_chunk_len);
+    for (0..4) |i| {
+        try std.testing.expectEqual(@as(u32, @intCast(i * 10)), p4.chunks[i].start);
+        try std.testing.expectEqual(@as(u32, 10), p4.chunks[i].len);
+    }
+
+    // Degenerate / small depths stay contiguous and sum exactly to total_depth.
+    try std.testing.expectEqual(@as(u32, 0), planOneSubmitSplits(0, 3).count);
+    for ([_]u32{ 1, 2, 3, 5, 17, 39, 40 }) |d| {
+        for ([_]u32{ 1, 2, 3, 4, 6, 8 }) |k| {
+            const p = planOneSubmitSplits(d, k);
+            var sum: u32 = 0;
+            for (0..p.count) |i| {
+                try std.testing.expectEqual(sum, p.chunks[i].start);
+                try std.testing.expect(p.chunks[i].len >= 1);
+                try std.testing.expect(p.chunks[i].len <= p.max_chunk_len);
+                sum += p.chunks[i].len;
+            }
+            try std.testing.expectEqual(d, sum);
+        }
+    }
+}
+
+test "simulateSplitSubmitStep preserves exactness, cuts CB size, and bails out early on misses" {
+    var picks0: [40][8]u32 = undefined;
+    var picks1: [40][8]u32 = undefined;
+    for (0..40) |L| {
+        for (0..8) |i| {
+            picks0[L][i] = @intCast((L * 5 + i) % 256);
+            picks1[L][i] = @intCast((L * 5 + i + 3) % 256);
+        }
+    }
+    var k2s_ref: [40 * 256]i32 = @splat(1);
+    const ref = simulateOneSubmitStep(40, 8, &picks0, &picks1, &k2s_ref, false, 0);
+
+    // All-hit across K=1..4: exact state hash, exact submit counts, bounded max_cb_chained!
+    for ([_]u32{ 1, 2, 3, 4 }) |k| {
+        var k2s: [40 * 256]i32 = @splat(1);
+        const r = simulateSplitSubmitStep(40, 8, &picks0, &picks1, &k2s, 40, k);
+        try std.testing.expect(r.one_submit_hit);
+        try std.testing.expectEqual(k, r.submits);
+        try std.testing.expectEqual(k, r.os_chunks_submitted);
+        try std.testing.expectEqual(@as(u32, 40), r.os_layers_recorded);
+        try std.testing.expectEqual(@as(u32, 40), r.os_layers_executed);
+        try std.testing.expectEqual(planOneSubmitSplits(40, k).max_chunk_len, r.max_cb_chained);
+        try std.testing.expectEqual(ref.state_hash, r.state_hash);
+    }
+
+    // K=3 early bailout on Chunk-0 miss (L=5): submits ONLY Chunk 0 (13 layers, NOT 40!), exact hash!
+    var k2s_m5: [40 * 256]i32 = @splat(1);
+    k2s_m5[5 * 256 + picks0[5][2]] = -1;
+    const r_m5 = simulateSplitSubmitStep(40, 8, &picks0, &picks1, &k2s_m5, 40, 3);
+    try std.testing.expect(!r_m5.one_submit_hit);
+    try std.testing.expectEqual(@as(u32, 1), r_m5.os_chunks_submitted);
+    try std.testing.expectEqual(@as(u32, 13), r_m5.os_layers_recorded);
+    try std.testing.expectEqual(@as(u32, 5), r_m5.os_layers_executed);
+    try std.testing.expect(r_m5.max_cb_chained <= 14);
+    try std.testing.expectEqual(ref.state_hash, r_m5.state_hash);
+
+    // K=3 miss at Chunk-1 boundary (L=13): Chunk 0 hits all 13, Chunk 1 misses at L=13 -> 2 chunks (27 rec)
+    var k2s_m13: [40 * 256]i32 = @splat(1);
+    k2s_m13[13 * 256 + picks1[13][0]] = -1;
+    const r_m13 = simulateSplitSubmitStep(40, 8, &picks0, &picks1, &k2s_m13, 40, 3);
+    try std.testing.expectEqual(@as(u32, 2), r_m13.os_chunks_submitted);
+    try std.testing.expectEqual(@as(u32, 27), r_m13.os_layers_recorded);
+    try std.testing.expectEqual(@as(u32, 13), r_m13.os_layers_executed);
+    try std.testing.expect(r_m13.max_cb_chained <= 14);
+    try std.testing.expectEqual(ref.state_hash, r_m13.state_hash);
+
+    // K=3 miss at final layer (L=39): all 3 chunks submitted (40 rec, 39 exec) + 1 fallback submit = 4 submits!
+    var k2s_m39: [40 * 256]i32 = @splat(1);
+    k2s_m39[39 * 256 + picks0[39][7]] = -1;
+    const r_m39 = simulateSplitSubmitStep(40, 8, &picks0, &picks1, &k2s_m39, 40, 3);
+    try std.testing.expectEqual(@as(u32, 3), r_m39.os_chunks_submitted);
+    try std.testing.expectEqual(@as(u32, 4), r_m39.submits);
+    try std.testing.expectEqual(@as(u32, 39), r_m39.os_layers_executed);
+    try std.testing.expectEqual(ref.state_hash, r_m39.state_hash);
 }

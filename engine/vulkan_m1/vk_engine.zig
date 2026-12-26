@@ -190,6 +190,11 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_submit_wait(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_submit_async(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_wait(ctx: *anyopaque) c_int;
+    pub extern "c" fn tf_vk_l0_begin_slot(ctx: *anyopaque, slot: u32) c_int;
+    pub extern "c" fn tf_vk_l0_end_slot(ctx: *anyopaque, slot: u32) c_int;
+    pub extern "c" fn tf_vk_l0_submit_slot_async(ctx: *anyopaque, slot: u32) c_int;
+    pub extern "c" fn tf_vk_l0_wait_slot(ctx: *anyopaque, slot: u32) c_int;
+    pub extern "c" fn tf_vk_l0_discard_slot(ctx: *anyopaque, slot: u32) void;
     pub extern "c" fn tf_vk_l0_ts_reset(ctx: *anyopaque, count: u32) void;
     pub extern "c" fn tf_vk_l0_ts(ctx: *anyopaque, idx: u32) void;
     pub extern "c" fn tf_vk_l0_ts_read(ctx: *anyopaque, count: u32, out_ms: [*]f64) c_int;
@@ -218,6 +223,7 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_host_timing_get(ctx: *anyopaque, out: *TfVkHostTiming) void;
     pub extern "c" fn tf_vk_l0_gpu_timing_enabled(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_gpu_timing_step_mark(ctx: *anyopaque) void;
+    pub extern "c" fn tf_vk_l0_kprof_enabled(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_kprof_set_names(ctx: *anyopaque, names: [*]const [*:0]const u8, count: u32) void;
     pub extern "c" fn tf_vk_l0_kprof_reset(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_kprof_dump(ctx: *anyopaque, tag: [*:0]const u8, units: u64) void;
@@ -5067,6 +5073,8 @@ pub const VkQwen4Engine = struct {
     chain_ctrl: perf_runtime.AdaptiveChainController = .{},
     adaptive_chain: bool = false,
     one_submit: bool = false,
+    one_submit_splits: u32 = 1,
+    one_submit_pipeline: bool = false,
     lora_chain: bool = false,
     ts_heretic_moe_folded: bool = false,
     heretic_folded_moe_col: bool = false,
@@ -5638,8 +5646,24 @@ pub const VkQwen4Engine = struct {
                 return fallback;
             }
         }.read;
+        const envSliceOpt = struct {
+            fn read(name: [*:0]const u8) ?[]const u8 {
+                if (std.c.getenv(name)) |v| {
+                    const s = std.mem.span(v);
+                    if (s.len > 0) return s;
+                }
+                return null;
+            }
+        }.read;
         const hg_all_cfg = envHgFlag("TF_VK_HOST_GAP_ALL", false);
-        const one_submit_cfg = envHgFlag("TF_VK_ONE_SUBMIT", false);
+        const os_mode_cfg = perf_runtime.parseOneSubmitConfig(
+            envSliceOpt("TF_VK_ONE_SUBMIT"),
+            envSliceOpt("TF_VK_ONE_SUBMIT_SPLITS"),
+            envSliceOpt("TF_VK_ONE_SUBMIT_PIPE"),
+        );
+        const one_submit_cfg = os_mode_cfg.enabled;
+        const one_submit_splits_cfg = os_mode_cfg.splits;
+        const one_submit_pipe_cfg = os_mode_cfg.pipeline;
         const lora_chain_cfg = envHgFlag("TF_VK_LORA_CHAIN", one_submit_cfg);
         const heretic_folded_req = envHgFlag("TF_VK_HERETIC_FOLDED_MOE_COL", false);
         const read_overlap_cfg = envHgFlag("TF_VK_READ_OVERLAP", false);
@@ -7334,12 +7358,18 @@ pub const VkQwen4Engine = struct {
             eng.chain_slots_alloc = chain_slots_alloc;
             eng.adaptive_chain = adaptive_chain_cfg;
             eng.one_submit = one_submit_cfg;
+            eng.one_submit_splits = one_submit_splits_cfg;
+            eng.one_submit_pipeline = one_submit_pipe_cfg;
             eng.lora_chain = lora_chain_cfg;
             eng.heretic_hit_overlap = heretic_hit_ovl_cfg;
             eng.shared_overlap = shared_ovl_cfg;
             eng.wave_overlap = wave_ovl_cfg;
             eng.wave_min_miss = wave_min_miss_cfg;
-            eng.chain_ctrl = perf_runtime.AdaptiveChainController.initWithFloor(adaptive_chain_cfg, if (one_submit_cfg) 4 else 1, chain_layers_req, !one_submit_cfg);
+            const ctrl_max: u32 = if (one_submit_cfg and one_submit_splits_cfg >= 2)
+                perf_runtime.planOneSubmitSplits(chain_layers_req, one_submit_splits_cfg).max_chunk_len
+            else
+                chain_layers_req;
+            eng.chain_ctrl = perf_runtime.AdaptiveChainController.initWithFloor(adaptive_chain_cfg, if (one_submit_cfg) 4 else 1, ctrl_max, !one_submit_cfg);
             eng.pin_big_core = pin_big_core_cfg;
             eng.smart_sync = smart_sync_cfg;
             eng.aux_min_hit = blk_amh: {
@@ -7351,8 +7381,10 @@ pub const VkQwen4Engine = struct {
             eng.host_timing_on = host_timing_cfg or (c.tf_vk_l0_host_timing_enabled(vk) != 0);
             eng.gpu_timing_on = (c.tf_vk_l0_gpu_timing_enabled(vk) != 0);
             if (eng.one_submit or eng.lora_chain or eng.adaptive_chain or eng.heretic_hit_overlap or eng.shared_overlap or eng.wave_overlap or ec.fast_evict or eng.pin_big_core or eng.smart_sync or eng.host_timing_on or eng.gpu_timing_on) {
-                std.debug.print("VK_HOST_GAP_CFG one_submit={d} lora_chain={d} adaptive_chain={d} chain_max={d} chain_slots={d} fast_evict={d} sample_k={d} pin_big={d} smart_sync={d} aux_min_hit={d} host_timing={d} gpu_timing={d} heretic_ovl={d} shared_ovl={d} wave_ovl={d} wave_min={d}\n", .{
+                std.debug.print("VK_HOST_GAP_CFG one_submit={d} os_splits={d} os_pipe={d} lora_chain={d} adaptive_chain={d} chain_max={d} chain_slots={d} fast_evict={d} sample_k={d} pin_big={d} smart_sync={d} aux_min_hit={d} host_timing={d} gpu_timing={d} heretic_ovl={d} shared_ovl={d} wave_ovl={d} wave_min={d}\n", .{
                     @intFromBool(eng.one_submit),
+                    eng.one_submit_splits,
+                    @intFromBool(eng.one_submit_pipeline),
                     @intFromBool(eng.lora_chain),
                     @intFromBool(eng.adaptive_chain),
                     eng.chain_layers_max,
@@ -10628,11 +10660,14 @@ pub const VkQwen4Engine = struct {
                 prime_pct,
             },
         );
+        const os_chunks_avg: f64 = if (eng.hg_os_stats.tries > 0) @as(f64, @floatFromInt(eng.hg_os_stats.chunks_submitted)) / os_tries_d else 0.0;
         std.debug.print(
-            "os_rec_avg={d:.1} os_exec_avg={d:.1} os_fb=gate:{d},depth:{d},heretic:{d},lora:{d},set:{d},miss0:{d},miss_mid:{d} aux_gpu_ms={d:.2} aux2_gpu_ms={d:.2} main_gpu_ms={d:.2}\n",
+            "os_rec_avg={d:.1} os_exec_avg={d:.1} os_splits={d} os_chunks={d:.2} os_fb=gate:{d},depth:{d},heretic:{d},lora:{d},set:{d},miss0:{d},miss_mid:{d} aux_gpu_ms={d:.2} aux2_gpu_ms={d:.2} main_gpu_ms={d:.2}\n",
             .{
                 os_rec_avg,
                 os_exec_avg,
+                eng.one_submit_splits,
+                os_chunks_avg,
                 eng.hg_os_stats.fb_gate,
                 eng.hg_os_stats.fb_depth,
                 eng.hg_os_stats.fb_heretic,
@@ -11474,6 +11509,95 @@ pub const VkQwen4Engine = struct {
         return lst.s_b_gdn_in >= 0;
     }
 
+    const OneSubmitChunkRec = struct {
+        recorded: u32 = 0,
+        stop_reason: perf_runtime.OneSubmitReason = .hit,
+    };
+
+    /// Records a contiguous slice `[start_layer .. start_layer + max_len)` of indirect chained layers
+    /// into the currently active command buffer (and optional Layer-0 front when `include_front0`).
+    fn recordOneSubmitChunk(eng: *VkQwen4Engine, start_layer: u32, max_len: u32, include_front0: bool) OneSubmitChunkRec {
+        if (include_front0) {
+            eng.recordFrontM2(eng.layers[0], 0, false);
+        }
+        var rec: u32 = 0;
+        var stop_reason: perf_runtime.OneSubmitReason = .hit;
+        while (rec < max_len) {
+            const slot: u32 = start_layer + rec;
+            const Lc: usize = slot;
+            if (Lc >= eng.mc.layers) break;
+            if (eng.hasHereticMoeColForLayer(Lc)) {
+                stop_reason = .rec_heretic;
+                break;
+            }
+            if (!eng.canChainLoraShGua(Lc)) {
+                stop_reason = .rec_lora;
+                break;
+            }
+            if (Lc + 1 == eng.mc.layers) {
+                eng.recordChainFinalM2(slot);
+                rec += 1;
+                break;
+            }
+            if (eng.hasHereticAttnColForLayer(Lc + 1)) {
+                stop_reason = .rec_heretic;
+                break;
+            }
+            const lsn = eng.layers[Lc + 1];
+            if (lsn.is_linear and lsn.s_gdn_proj < 0) {
+                stop_reason = .rec_layer_set;
+                break;
+            }
+            if (!eng.canChainLoraInProjZ(lsn)) {
+                stop_reason = .rec_lora;
+                break;
+            }
+            if (!lsn.is_linear and (lsn.s_qsa_qkv < 0 or lsn.s_qsa_prep_m2 < 0 or lsn.s_qsa_attn_m2 < 0)) {
+                stop_reason = .rec_layer_set;
+                break;
+            }
+            eng.recordChainLayerM2(Lc, slot);
+            rec += 1;
+        }
+        return .{ .recorded = rec, .stop_reason = stop_reason };
+    }
+
+    fn countOneSubmitExec(eng: *const VkQwen4Engine, start_layer: u32, rec_len: u32) u32 {
+        const ind = eng.b_ind_chain.asU32();
+        var exec: u32 = 0;
+        while (exec < rec_len) : (exec += 1) {
+            const ci: usize = start_layer + exec;
+            if (ind[ci * 160 + 76] == 0) break;
+        }
+        return exec;
+    }
+
+    fn bookkeepOneSubmitRange(eng: *VkQwen4Engine, start_layer: u32, exec_len: u32) void {
+        if (exec_len == 0) return;
+        const hg_on = eng.host_timing_on;
+        const hg_c0: u64 = if (hg_on) nowNs() else 0;
+        const ind = eng.b_ind_chain.asU32();
+        for (0..exec_len) |off| {
+            const ci: usize = @as(usize, start_layer) + off;
+            const ok_u = ind[ci * 160 + 76];
+            if (ok_u == 0) break;
+            if (loraTimingOn(eng)) eng.accountChainedLoraLayer(ci, ci + 1 < eng.mc.layers);
+            eng.ec.ageHeat(ci);
+            for (0..ok_u) |ui| {
+                const packed_e = ind[ci * 160 + 80 + ui];
+                const eid = packed_e & 0xffff;
+                const cnt = packed_e >> 16;
+                const key = ci * 256 + eid;
+                const pslot = eng.ec.key_to_slot[key];
+                if (pslot >= 0) eng.ec.touchLru(pslot);
+                if (eng.ec.evict_lfu) eng.ec.heat[key] +|= cnt << 16;
+                eng.ec.heat_total[key] +|= cnt;
+                eng.ec.hits += 1;
+            }
+        }
+        if (hg_on) eng.hg_chain_post_ns += nowNs() - hg_c0;
+    }
+
     pub fn stepPair(eng: *VkQwen4Engine, tok0: u32, tok1: u32, force_accept: ?bool, want_logits: bool) !struct { id0: u32, id1: u32, accepted: bool } {
         if (eng.pin_big_core and !eng.main_pinned) {
             _ = c.tf_vk_pin_big_core(1);
@@ -11553,78 +11677,153 @@ pub const VkQwen4Engine = struct {
                 try eng.ec.lookupPlePairCached(&eng.r, &ple_ids0, &ple_ids1, ple_dst0, ple_dst1, head_w, eng.ple_info);
                 if (hg_on) eng.hg_emb_ple_ns += nowNs() - hg_ple0;
             }
-            if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
-            eng.recordFrontM2(eng.layers[0], 0, false);
             var os_chained: u32 = 0;
-            var os_rec_stop: perf_runtime.OneSubmitReason = if (@as(usize, one_submit_depth) < eng.mc.layers) .rec_depth_cap else .hit;
-            while (os_chained < one_submit_depth) {
-                const Lc: usize = os_chained;
-                if (Lc >= eng.mc.layers) break;
-                if (eng.hasHereticMoeColForLayer(Lc)) {
-                    os_rec_stop = .rec_heretic;
-                    break;
-                }
-                if (!eng.canChainLoraShGua(Lc)) {
-                    os_rec_stop = .rec_lora;
-                    break;
-                }
-                if (Lc + 1 == eng.mc.layers) {
-                    eng.recordChainFinalM2(os_chained);
-                    os_chained += 1;
-                    break;
-                }
-                if (eng.hasHereticAttnColForLayer(Lc + 1)) {
-                    os_rec_stop = .rec_heretic;
-                    break;
-                }
-                const lsn = eng.layers[Lc + 1];
-                if (lsn.is_linear and lsn.s_gdn_proj < 0) {
-                    os_rec_stop = .rec_layer_set;
-                    break;
-                }
-                if (!eng.canChainLoraInProjZ(lsn)) {
-                    os_rec_stop = .rec_lora;
-                    break;
-                }
-                if (!lsn.is_linear and (lsn.s_qsa_qkv < 0 or lsn.s_qsa_prep_m2 < 0 or lsn.s_qsa_attn_m2 < 0)) {
-                    os_rec_stop = .rec_layer_set;
-                    break;
-                }
-                eng.recordChainLayerM2(Lc, os_chained);
-                os_chained += 1;
-            }
-            if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
-            if (st_on) {
-                step_timing.front_ns += nowNs() - st_t0;
-                step_timing.submits += 1;
-            }
-            if (eng.ec.audit_on and os_chained > 0) {
-                eng.ec.auditCheckChainedBase(0, os_chained, eng.b_ind_chain.asU32(), eng.b_union_chain.asU32());
-            }
             var os_exec: u32 = 0;
-            if (os_chained > 0) {
-                const hg_c0: u64 = if (hg_on) nowNs() else 0;
-                const ind = eng.b_ind_chain.asU32();
-                for (0..os_chained) |ci| {
-                    const ok_u = ind[ci * 160 + 76];
-                    if (ok_u == 0) break;
-                    const Lc: usize = ci;
-                    if (loraTimingOn(eng)) eng.accountChainedLoraLayer(Lc, Lc + 1 < eng.mc.layers);
-                    eng.ec.ageHeat(Lc);
-                    for (0..ok_u) |ui| {
-                        const packed_e = ind[ci * 160 + 80 + ui];
-                        const eid = packed_e & 0xffff;
-                        const cnt = packed_e >> 16;
-                        const key = Lc * 256 + eid;
-                        const pslot = eng.ec.key_to_slot[key];
-                        if (pslot >= 0) eng.ec.touchLru(pslot);
-                        if (eng.ec.evict_lfu) eng.ec.heat[key] +|= cnt << 16;
-                        eng.ec.heat_total[key] +|= cnt;
-                        eng.ec.hits += 1;
-                    }
-                    os_exec += 1;
+            var os_chunks_sub: u32 = 0;
+            var os_rec_stop: perf_runtime.OneSubmitReason = if (@as(usize, one_submit_depth) < eng.mc.layers) .rec_depth_cap else .hit;
+
+            if (eng.one_submit_splits <= 1) {
+                if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
+                const cr = eng.recordOneSubmitChunk(0, one_submit_depth, true);
+                os_chained = cr.recorded;
+                if (cr.stop_reason != .hit) os_rec_stop = cr.stop_reason;
+                if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
+                os_chunks_sub = 1;
+                if (st_on) {
+                    step_timing.front_ns += nowNs() - st_t0;
+                    step_timing.submits += 1;
                 }
-                if (hg_on) eng.hg_chain_post_ns += nowNs() - hg_c0;
+                if (eng.ec.audit_on and os_chained > 0) {
+                    eng.ec.auditCheckChainedBase(0, os_chained, eng.b_ind_chain.asU32(), eng.b_union_chain.asU32());
+                }
+                os_exec = eng.countOneSubmitExec(0, os_chained);
+                eng.bookkeepOneSubmitRange(0, os_exec);
+            } else {
+                // Split-submit path (`TF_VK_ONE_SUBMIT=split` / `2..8`): partitions the 40-layer chain
+                // into K balanced chunks (~12-17 ms / ~300-383 dispatches per CB, well under Adreno's
+                // 1024-dispatch cliff and inside KGSL DVFS / WALT windows). In pipelined mode, Chunk k+1
+                // is pre-recorded into the alternating ring slot and Chunk k-1 bookkeeping runs while
+                // Chunk k executes on the GPU; any miss bails out immediately without submitting later chunks.
+                const split_plan = perf_runtime.planOneSubmitSplits(one_submit_depth, eng.one_submit_splits);
+                const use_pipe = eng.one_submit_pipeline and split_plan.count >= 2 and (c.tf_vk_l0_kprof_enabled(eng.vk) == 0);
+                if (!use_pipe) {
+                    for (0..split_plan.count) |ci| {
+                        const ch = split_plan.chunks[ci];
+                        const rslot: u32 = @intCast(ci & 1);
+                        if (c.tf_vk_l0_begin_slot(eng.vk, rslot) != 0) return error.VkBeginFailed;
+                        const cr = eng.recordOneSubmitChunk(ch.start, ch.len, ci == 0);
+                        if (c.tf_vk_l0_end_slot(eng.vk, rslot) != 0) return error.VkSubmitFailed;
+                        if (cr.recorded == 0 and ci > 0) {
+                            c.tf_vk_l0_discard_slot(eng.vk, rslot);
+                            if (cr.stop_reason != .hit) os_rec_stop = cr.stop_reason;
+                            break;
+                        }
+                        if (c.tf_vk_l0_submit_slot_async(eng.vk, rslot) != 0) return error.VkSubmitFailed;
+                        if (c.tf_vk_l0_wait_slot(eng.vk, rslot) != 0) return error.VkSubmitFailed;
+                        os_chunks_sub += 1;
+                        os_chained += cr.recorded;
+                        if (st_on) step_timing.submits += 1;
+                        if (eng.ec.audit_on and cr.recorded > 0) {
+                            const ind_all = eng.b_ind_chain.asU32();
+                            const u_all = eng.b_union_chain.asU32();
+                            eng.ec.auditCheckChainedBase(@as(usize, ch.start), cr.recorded, ind_all[@as(usize, ch.start) * 160 ..], u_all[@as(usize, ch.start) * 64 ..]);
+                        }
+                        const c_exec = eng.countOneSubmitExec(ch.start, cr.recorded);
+                        eng.bookkeepOneSubmitRange(ch.start, c_exec);
+                        os_exec += c_exec;
+                        if (cr.stop_reason != .hit) {
+                            os_rec_stop = cr.stop_reason;
+                            break;
+                        }
+                        if (c_exec < cr.recorded) break;
+                    }
+                    if (st_on) step_timing.front_ns += nowNs() - st_t0;
+                } else {
+                    const ch0 = split_plan.chunks[0];
+                    if (c.tf_vk_l0_begin_slot(eng.vk, 0) != 0) return error.VkBeginFailed;
+                    const cr0 = eng.recordOneSubmitChunk(ch0.start, ch0.len, true);
+                    if (c.tf_vk_l0_end_slot(eng.vk, 0) != 0) return error.VkSubmitFailed;
+                    if (c.tf_vk_l0_submit_slot_async(eng.vk, 0) != 0) return error.VkSubmitFailed;
+                    os_chunks_sub = 1;
+                    os_chained = cr0.recorded;
+                    if (st_on) step_timing.submits += 1;
+
+                    var cur_slot: u32 = 0;
+                    var cur_start: u32 = ch0.start;
+                    var cur_rec: u32 = cr0.recorded;
+                    var cur_stop: perf_runtime.OneSubmitReason = cr0.stop_reason;
+                    var pending_bk_start: u32 = 0;
+                    var pending_bk_len: u32 = 0;
+
+                    for (0..split_plan.count) |ci| {
+                        // Overlap previous chunk's CPU bookkeeping with current chunk's GPU execution.
+                        if (pending_bk_len > 0) {
+                            eng.bookkeepOneSubmitRange(pending_bk_start, pending_bk_len);
+                            pending_bk_len = 0;
+                        }
+                        var have_next = false;
+                        var next_start: u32 = 0;
+                        var next_cr: OneSubmitChunkRec = .{};
+                        const next_slot: u32 = cur_slot ^ 1;
+                        if (ci + 1 < @as(usize, split_plan.count) and cur_stop == .hit) {
+                            const nxt = split_plan.chunks[ci + 1];
+                            next_start = nxt.start;
+                            if (c.tf_vk_l0_begin_slot(eng.vk, next_slot) != 0) {
+                                _ = c.tf_vk_l0_wait_slot(eng.vk, cur_slot);
+                                return error.VkBeginFailed;
+                            }
+                            next_cr = eng.recordOneSubmitChunk(nxt.start, nxt.len, false);
+                            if (c.tf_vk_l0_end_slot(eng.vk, next_slot) != 0) {
+                                _ = c.tf_vk_l0_wait_slot(eng.vk, cur_slot);
+                                return error.VkSubmitFailed;
+                            }
+                            have_next = true;
+                        }
+
+                        if (c.tf_vk_l0_wait_slot(eng.vk, cur_slot) != 0) {
+                            if (have_next) c.tf_vk_l0_discard_slot(eng.vk, next_slot);
+                            return error.VkSubmitFailed;
+                        }
+                        if (eng.ec.audit_on and cur_rec > 0) {
+                            const ind_all = eng.b_ind_chain.asU32();
+                            const u_all = eng.b_union_chain.asU32();
+                            eng.ec.auditCheckChainedBase(@as(usize, cur_start), cur_rec, ind_all[@as(usize, cur_start) * 160 ..], u_all[@as(usize, cur_start) * 64 ..]);
+                        }
+                        const c_exec = eng.countOneSubmitExec(cur_start, cur_rec);
+                        os_exec += c_exec;
+
+                        if (have_next and c_exec == cur_rec and next_cr.recorded > 0) {
+                            if (c.tf_vk_l0_submit_slot_async(eng.vk, next_slot) != 0) {
+                                c.tf_vk_l0_discard_slot(eng.vk, next_slot);
+                                eng.bookkeepOneSubmitRange(cur_start, c_exec);
+                                return error.VkSubmitFailed;
+                            }
+                            os_chunks_sub += 1;
+                            os_chained += next_cr.recorded;
+                            if (st_on) step_timing.submits += 1;
+                            pending_bk_start = cur_start;
+                            pending_bk_len = c_exec;
+                            cur_slot = next_slot;
+                            cur_start = next_start;
+                            cur_rec = next_cr.recorded;
+                            cur_stop = next_cr.stop_reason;
+                        } else {
+                            if (have_next) {
+                                c.tf_vk_l0_discard_slot(eng.vk, next_slot);
+                                if (cur_stop == .hit and c_exec == cur_rec and next_cr.stop_reason != .hit) {
+                                    os_rec_stop = next_cr.stop_reason;
+                                }
+                            }
+                            if (cur_stop != .hit) os_rec_stop = cur_stop;
+                            eng.bookkeepOneSubmitRange(cur_start, c_exec);
+                            break;
+                        }
+                    }
+                    if (pending_bk_len > 0) {
+                        eng.bookkeepOneSubmitRange(pending_bk_start, pending_bk_len);
+                    }
+                    if (st_on) step_timing.front_ns += nowNs() - st_t0;
+                }
             }
             if (eng.adaptive_chain) {
                 eng.chain_ctrl.observe(os_chained, os_exec);
@@ -11633,7 +11832,7 @@ pub const VkQwen4Engine = struct {
                 eng.hg_chain_rec += os_chained;
                 eng.hg_chain_exec += os_exec;
             }
-            _ = eng.hg_os_stats.recordTry(@intCast(eng.mc.layers), os_chained, os_exec, os_rec_stop);
+            _ = eng.hg_os_stats.recordTryChunks(@intCast(eng.mc.layers), os_chained, os_exec, os_chunks_sub, os_rec_stop);
             L = os_exec;
         } else {
             if (eng.one_submit) {
@@ -11959,12 +12158,16 @@ pub const VkQwen4Engine = struct {
                 // - High-confidence shared miss -> chain 1 layer; low-confidence single-token -> chain 2;
                 //   zero prefetches -> full chain_layers_max (6) layers!
                 const can_chain_pf = (!do_pf_l) or (eng.async_pf and eng.ec.n_bg > 0);
-                const pf_cap: u32 = if (!do_pf_l)
-                    eng.chain_layers_max
-                else if (pf_plan.has_shared)
-                    @min(eng.chain_layers_max, if (eng.one_submit) @as(u32, 2) else @as(u32, 1))
+                const fb_chain_cap: u32 = if (eng.one_submit and eng.one_submit_splits >= 2)
+                    perf_runtime.planOneSubmitSplits(eng.chain_layers_max, eng.one_submit_splits).max_chunk_len
                 else
-                    @min(eng.chain_layers_max, if (eng.one_submit) @as(u32, 4) else @as(u32, 2));
+                    eng.chain_layers_max;
+                const pf_cap: u32 = if (!do_pf_l)
+                    fb_chain_cap
+                else if (pf_plan.has_shared)
+                    @min(fb_chain_cap, if (eng.one_submit) @as(u32, 2) else @as(u32, 1))
+                else
+                    @min(fb_chain_cap, if (eng.one_submit) @as(u32, 4) else @as(u32, 2));
                 const max_chain_here: u32 = if (eng.adaptive_chain)
                     eng.chain_ctrl.nextDepth(check_miss_n > 0, pf_cap)
                 else

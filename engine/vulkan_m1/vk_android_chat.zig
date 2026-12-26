@@ -142,6 +142,8 @@ fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
         .lora_bf16 = getenvSlice("TF_VK_LORA_BF16"),
     });
     const f_os = getenvSlice("TF_VK_ONE_SUBMIT");
+    const f_oss = getenvSlice("TF_VK_ONE_SUBMIT_SPLITS");
+    const f_osp = getenvSlice("TF_VK_ONE_SUBMIT_PIPE");
     const f_lc = getenvSlice("TF_VK_LORA_CHAIN");
     const f_hf = getenvSlice("TF_VK_HERETIC_FOLDED_MOE_COL");
     const f_hg = getenvSlice("TF_VK_HOST_GAP_ALL");
@@ -152,11 +154,11 @@ fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
     const f_wo = getenvSlice("TF_VK_WAVE_OVERLAP");
     const f_gt = getenvSlice("TF_VK_GPU_TIMING");
     const f_kp = getenvSlice("TF_VK_KERNEL_PROF");
-    if (f_os == null and f_lc == null and f_hf == null and f_hg == null and
+    if (f_os == null and f_oss == null and f_osp == null and f_lc == null and f_hf == null and f_hg == null and
         f_cl == null and f_ro == null and f_ho == null and f_so == null and
         f_wo == null and f_gt == null and f_kp == null) return base;
     var h = std.hash.Wyhash.init(base);
-    inline for (.{ f_os, f_lc, f_hf, f_hg, f_cl, f_ro, f_ho, f_so, f_wo, f_gt, f_kp }) |opt| {
+    inline for (.{ f_os, f_oss, f_osp, f_lc, f_hf, f_hg, f_cl, f_ro, f_ho, f_so, f_wo, f_gt, f_kp }) |opt| {
         if (opt) |s| h.update(s);
         h.update(&[_]u8{0xff});
     }
