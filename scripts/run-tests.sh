@@ -257,6 +257,10 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         echo "zig test $tf"
         "$ZIG" test -lc "$tf"
     done
+    if command -v python3 >/dev/null 2>&1; then
+        echo "python host test tests/turn_snapshot_host_test.py"
+        python3 -I -B tests/turn_snapshot_host_test.py
+    fi
     if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy" >/dev/null 2>&1; then
         echo "cross-language sidecar pack test (build_sinkguard_pack.py -> ts_sidecar.zig)"
         sc_dir="$out/ts_sidecar_selftest"
