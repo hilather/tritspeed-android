@@ -5,6 +5,7 @@
  *   - engine/vulkan_m1/dry.zig (presence penalty vs llama.cpp reference + DRY/presence merge)
  *   - engine/vulkan_m1/shaders/dry_penalty.comp (BF16 in-place subtraction & clamping)
  */
+#undef NDEBUG /* desk: zig cc -O2 defines NDEBUG, which compiled every assert out */
 #include <assert.h>
 #include <math.h>
 #include <stdbool.h>
