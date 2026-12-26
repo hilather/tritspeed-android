@@ -1,0 +1,70 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+#include "qsa_kv8_common.glsl"
+
+// Pass 2 of CoopMat f16 chunk attention (KV8 variant, TF_VK_KV8=1):
+// Dequantizes ONE KV head (kvh) from INT8 g=32 + FP16 amax [pos, nkv, 68 u32] into
+// coopMat-ready RowMajor FP16 scratch buffers (K_T and V_P) so qsa_attn_coop_f16.comp runs unchanged.
+// Notice dtile (0..7) is literally the 32-dim quant block index b!
+// Dispatch: (n_blk32, 8, 1) with 256 threads/WG (each WG packs one 32-pos x 32-dim tile).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer KcBuf { uint KC[]; };       // [max_ctx * nkv * 68]
+layout(set = 0, binding = 1) readonly buffer VcBuf { uint VC[]; };       // [max_ctx * nkv * 68]
+layout(set = 0, binding = 2) writeonly buffer KtBuf { float16_t K_T[]; };// [n_blk32 * 256 * 32] FP16
+layout(set = 0, binding = 3) writeonly buffer VpBuf { float16_t V_P[]; };// [n_blk32 * 8 * 32 * 32] FP16
+
+layout(push_constant) uniform PC {
+    uint nkv;      // 2
+    uint kvh;      // 0..nkv-1
+    uint ntok_all; // pos0 + n_tok (valid KV positions)
+    float k_scale; // sqrt(1 / sqrt(256)) = 0.25
+} pc;
+
+shared float16_t shK[32][33]; // +1 col padding for bank-conflict-free 32x32 transpose
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint r0 = tid >> 5u;               // 0..7
+    uint c = tid & 31u;                // 0..31
+    uint blk32 = gl_WorkGroupID.x;
+    uint dtile = gl_WorkGroupID.y;     // 0..7 (exact 32-dim quant block index!)
+    uint pos_base = blk32 * 32u;
+    uint d_base = dtile * 32u;
+    uint vp_base = (blk32 * 8u + dtile) * 1024u;
+
+    uint word_off = dtile * 8u + (c >> 2u);
+    int bit_off = int((c & 3u) << 3u);
+    uint sw_off = 64u + (dtile >> 1u);
+    bool hi_sc = (dtile & 1u) != 0u;
+    float k_mul = pc.k_scale * KV8_INV_127;
+
+    for (uint s = 0u; s < 4u; ++s) {
+        uint j = s * 8u + r0;
+        uint pos = pos_base + j;
+        if (pos < pc.ntok_all) {
+            uint kv_u32 = (pos * pc.nkv + pc.kvh) * KV8_STRIDE_U32;
+            int qk = bitfieldExtract(int(KC[kv_u32 + word_off]), bit_off, 8);
+            vec2 sp_k = unpackHalf2x16(KC[kv_u32 + sw_off]);
+            float sk = hi_sc ? sp_k.y : sp_k.x;
+            shK[j][c] = float16_t((float(qk) * sk) * k_mul);
+
+            int qv = bitfieldExtract(int(VC[kv_u32 + word_off]), bit_off, 8);
+            vec2 sp_v = unpackHalf2x16(VC[kv_u32 + sw_off]);
+            float sv = hi_sc ? sp_v.y : sp_v.x;
+            V_P[vp_base + j * 32u + c] = float16_t((float(qv) * sv) * KV8_INV_127);
+        } else {
+            shK[j][c] = float16_t(0.0);
+            V_P[vp_base + j * 32u + c] = float16_t(0.0);
+        }
+    }
+    barrier();
+
+    uint kt_base = (blk32 * 256u + d_base) * 32u;
+    for (uint s = 0u; s < 4u; ++s) {
+        uint dl = s * 8u + r0;
+        K_T[kt_base + dl * 32u + c] = shK[c][dl];
+    }
+}

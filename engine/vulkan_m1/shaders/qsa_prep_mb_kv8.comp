@@ -1,0 +1,190 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "qsa_kv8_common.glsl"
+
+// Batched QSA Q/K prep with 8-bit KV cache write (TF_VK_KV8=1):
+// RMSNorm + partial RoPE (rd=64) + quantize-on-store K,V to INT8 g=32 with FP16 amax scales (272 B/head).
+// 64 threads/group (1 full Adreno 840 wave): ZERO shared memory and ZERO barriers on 64-lane Adreno!
+// Also supports pc.nq == 0 (KV-only MTP batched absorb).
+// Dispatch: (NQ + NKV, n_tok, 1) with 64 threads/group. Requires hd == 256, rd == 64.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QkvBuf { uint16_t P[]; };  // [n_tok * qsa_pw]
+layout(set = 0, binding = 1) readonly buffer QwBuf { float QW[]; };     // [HD]
+layout(set = 0, binding = 2) readonly buffer KwBuf { float KW[]; };     // [HD]
+layout(set = 0, binding = 3) writeonly buffer QBuf { uint16_t Q[]; };   // [n_tok * NQ * HD]
+layout(set = 0, binding = 4) writeonly buffer KcBuf { uint KC[]; };     // [max_ctx * NKV * 68]
+layout(set = 0, binding = 5) writeonly buffer VcBuf { uint VC[]; };     // [max_ctx * NKV * 68]
+
+layout(push_constant) uniform PC {
+    uint nq;        // 16 (or 0 for KV-only MTP absorb)
+    uint nkv;       // 2
+    uint hd;        // 256
+    uint rd;        // 64
+    uint pos0;      // first token position in chunk
+    uint n_tok;     // tokens in chunk
+    uint qsa_pw;    // stride of P per token
+    float eps;      // 1e-6
+    float log2base; // log2(1e7)
+    uint tok_off;   // starting token offset in P and Q
+} pc;
+
+shared float sh_tmp[64];
+shared uint sh_sc[8];
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..63
+    uint head = gl_WorkGroupID.x;    // 0..NQ+NKV-1
+    uint tok = gl_WorkGroupID.y;     // 0..n_tok-1
+    if (tok >= pc.n_tok) return;
+
+    uint pos = pc.pos0 + tok;
+    uint g_tok = pc.tok_off + tok;
+    uint p_base = g_tok * pc.qsa_pw;
+    bool isq = head < pc.nq;
+    uint src_base = p_base + (isq ? (head * 2u * pc.hd) : (pc.nq * 2u * pc.hd + (head - pc.nq) * pc.hd));
+
+    uint d0 = t, d1 = t + 64u, d2 = t + 128u, d3 = t + 192u;
+    float x0 = bf(P[src_base + d0]);
+    float x1 = bf(P[src_base + d1]);
+    float x2 = bf(P[src_base + d2]);
+    float x3 = bf(P[src_base + d3]);
+
+    // Exact binary-tree reduction order (s=128, s=64, then s=32..1)
+    float ss = (x0 * x0 + x2 * x2) + (x1 * x1 + x3 * x3);
+    bool sg64 = (gl_SubgroupSize >= 64u);
+    if (sg64) {
+        ss += subgroupShuffleXor(ss, 32u);
+    } else {
+        sh_tmp[t] = ss;
+        barrier();
+        ss += sh_tmp[t ^ 32u];
+        barrier();
+    }
+    ss += subgroupShuffleXor(ss, 16u);
+    ss += subgroupShuffleXor(ss, 8u);
+    ss += subgroupShuffleXor(ss, 4u);
+    ss += subgroupShuffleXor(ss, 2u);
+    ss += subgroupShuffleXor(ss, 1u);
+
+    float inv = inversesqrt(ss / float(pc.hd) + pc.eps);
+    float n0 = cut((x0 * inv) * (isq ? QW[d0] : KW[d0]));
+    float n1 = cut((x1 * inv) * (isq ? QW[d1] : KW[d1]));
+    float n2 = cut((x2 * inv) * (isq ? QW[d2] : KW[d2]));
+    float n3 = cut((x3 * inv) * (isq ? QW[d3] : KW[d3]));
+
+    // Partial RoPE on first rd=64 dims (d0 = t in 0..63, partner is t ^ 32).
+    float partner;
+    if (sg64) {
+        partner = subgroupShuffleXor(n0, 32u);
+    } else {
+        sh_tmp[t] = n0;
+        barrier();
+        partner = sh_tmp[t ^ 32u];
+    }
+    uint hr = pc.rd >> 1u; // 32
+    uint i = t & 31u;
+    float freq = exp2(-(float(i) / float(hr)) * pc.log2base);
+    float angle = float(pos) * freq;
+    float co = cos(angle);
+    float si = sin(angle);
+    float r0 = (t < hr) ? (n0 * co - partner * si) : (partner * si + n0 * co);
+
+    if (isq) {
+        uint q_base = (g_tok * pc.nq + head) * pc.hd;
+        Q[q_base + d0] = to_bf16(r0);
+        Q[q_base + d1] = to_bf16(n1);
+        Q[q_base + d2] = to_bf16(n2);
+        Q[q_base + d3] = to_bf16(n3);
+    } else {
+        uint kvh = head - pc.nq;
+        uint kv_u32 = (pos * pc.nkv + kvh) * KV8_STRIDE_U32;
+        uint v_base = p_base + pc.nq * 2u * pc.hd + (pc.nkv + kvh) * pc.hd;
+
+        float v0 = bf(P[v_base + d0]);
+        float v1 = bf(P[v_base + d1]);
+        float v2 = bf(P[v_base + d2]);
+        float v3 = bf(P[v_base + d3]);
+
+        // Lanes 0..31 compute amax for blocks (0, 2, 4, 6); lanes 32..63 for blocks (1, 3, 5, 7).
+        vec4 kmx = kv8_max32_v4(vec4(abs(r0), abs(n1), abs(n2), abs(n3)));
+        vec4 vmx = kv8_max32_v4(vec4(abs(v0), abs(v1), abs(v2), abs(v3)));
+
+        uvec4 ks16 = uvec4(kv8_f32_to_f16_pos(kmx.x), kv8_f32_to_f16_pos(kmx.y),
+                           kv8_f32_to_f16_pos(kmx.z), kv8_f32_to_f16_pos(kmx.w));
+        uvec4 vs16 = uvec4(kv8_f32_to_f16_pos(vmx.x), kv8_f32_to_f16_pos(vmx.y),
+                           kv8_f32_to_f16_pos(vmx.z), kv8_f32_to_f16_pos(vmx.w));
+
+        vec4 ksc = vec4(kv8_f16_pos_to_f32(ks16.x), kv8_f16_pos_to_f32(ks16.y),
+                        kv8_f16_pos_to_f32(ks16.z), kv8_f16_pos_to_f32(ks16.w));
+        vec4 vsc = vec4(kv8_f16_pos_to_f32(vs16.x), kv8_f16_pos_to_f32(vs16.y),
+                        kv8_f16_pos_to_f32(vs16.z), kv8_f16_pos_to_f32(vs16.w));
+
+        vec4 kinv = vec4(
+            ksc.x > 0.0 ? (127.0 / ksc.x) : 0.0,
+            ksc.y > 0.0 ? (127.0 / ksc.y) : 0.0,
+            ksc.z > 0.0 ? (127.0 / ksc.z) : 0.0,
+            ksc.w > 0.0 ? (127.0 / ksc.w) : 0.0
+        );
+        vec4 vinv = vec4(
+            vsc.x > 0.0 ? (127.0 / vsc.x) : 0.0,
+            vsc.y > 0.0 ? (127.0 / vsc.y) : 0.0,
+            vsc.z > 0.0 ? (127.0 / vsc.z) : 0.0,
+            vsc.w > 0.0 ? (127.0 / vsc.w) : 0.0
+        );
+
+        uint pk0 = kv8_pack4_i8(int(clamp(roundEven(r0 * kinv.x), -127.0, 127.0)), t);
+        uint pk1 = kv8_pack4_i8(int(clamp(roundEven(n1 * kinv.y), -127.0, 127.0)), t);
+        uint pk2 = kv8_pack4_i8(int(clamp(roundEven(n2 * kinv.z), -127.0, 127.0)), t);
+        uint pk3 = kv8_pack4_i8(int(clamp(roundEven(n3 * kinv.w), -127.0, 127.0)), t);
+
+        uint pv0 = kv8_pack4_i8(int(clamp(roundEven(v0 * vinv.x), -127.0, 127.0)), t);
+        uint pv1 = kv8_pack4_i8(int(clamp(roundEven(v1 * vinv.y), -127.0, 127.0)), t);
+        uint pv2 = kv8_pack4_i8(int(clamp(roundEven(v2 * vinv.z), -127.0, 127.0)), t);
+        uint pv3 = kv8_pack4_i8(int(clamp(roundEven(v3 * vinv.w), -127.0, 127.0)), t);
+
+        if ((t & 3u) == 0u) {
+            uint w = t >> 2u; // 0..15
+            KC[kv_u32 + w +  0u] = pk0;
+            KC[kv_u32 + w + 16u] = pk1;
+            KC[kv_u32 + w + 32u] = pk2;
+            KC[kv_u32 + w + 48u] = pk3;
+            VC[kv_u32 + w +  0u] = pv0;
+            VC[kv_u32 + w + 16u] = pv1;
+            VC[kv_u32 + w + 32u] = pv2;
+            VC[kv_u32 + w + 48u] = pv3;
+        }
+
+        if (sg64) {
+            uvec4 ks_hi = subgroupShuffleXor(ks16, 32u);
+            uvec4 vs_hi = subgroupShuffleXor(vs16, 32u);
+            if (t == 0u) {
+                KC[kv_u32 + 64u] = ks16.x | (ks_hi.x << 16u);
+                KC[kv_u32 + 65u] = ks16.y | (ks_hi.y << 16u);
+                KC[kv_u32 + 66u] = ks16.z | (ks_hi.z << 16u);
+                KC[kv_u32 + 67u] = ks16.w | (ks_hi.w << 16u);
+                VC[kv_u32 + 64u] = vs16.x | (vs_hi.x << 16u);
+                VC[kv_u32 + 65u] = vs16.y | (vs_hi.y << 16u);
+                VC[kv_u32 + 66u] = vs16.z | (vs_hi.z << 16u);
+                VC[kv_u32 + 67u] = vs16.w | (vs_hi.w << 16u);
+            }
+        } else {
+            if (t == 32u) {
+                sh_sc[0] = ks16.x; sh_sc[1] = ks16.y; sh_sc[2] = ks16.z; sh_sc[3] = ks16.w;
+                sh_sc[4] = vs16.x; sh_sc[5] = vs16.y; sh_sc[6] = vs16.z; sh_sc[7] = vs16.w;
+            }
+            barrier();
+            if (t == 0u) {
+                KC[kv_u32 + 64u] = ks16.x | (sh_sc[0] << 16u);
+                KC[kv_u32 + 65u] = ks16.y | (sh_sc[1] << 16u);
+                KC[kv_u32 + 66u] = ks16.z | (sh_sc[2] << 16u);
+                KC[kv_u32 + 67u] = ks16.w | (sh_sc[3] << 16u);
+                VC[kv_u32 + 64u] = vs16.x | (sh_sc[4] << 16u);
+                VC[kv_u32 + 65u] = vs16.y | (sh_sc[5] << 16u);
+                VC[kv_u32 + 66u] = vs16.z | (sh_sc[6] << 16u);
+                VC[kv_u32 + 67u] = vs16.w | (sh_sc[7] << 16u);
+            }
+        }
+    }
+}

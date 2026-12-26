@@ -1,0 +1,6 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define QSA_SG64
+#include "common.glsl"
+#include "qsa_kv8_common.glsl"
+#include "qsa_attn_chunk_mb_kv8_body.glsl"
