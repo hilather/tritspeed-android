@@ -17,12 +17,15 @@ layout(set = 0, binding = 7) readonly buffer WBuf2 { uint W2[]; };
 layout(set = 0, binding = 8) readonly buffer WBuf3 { uint W3[]; };
 layout(set = 0, binding = 9) readonly buffer ScInfoBuf { uvec2 SCINFO[]; };
 layout(set = 0, binding = 10) readonly buffer ZBuf { float Z[]; };
+#ifdef TS_SCALE_CB8
+layout(set = 0, binding = 11) readonly buffer CbBuf { float CB[]; };
+#endif
 
 layout(push_constant) uniform PC {
     uint n_tiles;
     uint n;   // d_ff (512)
     uint k;   // d_model (2048)
-    uint _pad;
+    uint cb_layer;
 } pc;
 
 struct LaneMap { uint word; uint emask; uint mpk; };
@@ -72,6 +75,81 @@ vec4 lane_trits_swar(uint wv, LaneMap m) {
 #include "ts_bitcos_common.glsl"
 #endif
 
+#ifdef TS_SCALE_CB8
+uint ts_cb8_row_words(uint nb) {
+    return nb * 6u + (nb >> 1u) + ((nb + 3u) >> 2u);
+}
+
+#define TS_CB8_LOAD_TRIT_W(BUF, RP, BLK, BODY_W)                                                                    \
+    ((m.word < 6u)                                                                                                  \
+        ? TS_LOAD_W(BUF, (RP) + (BLK) * 6u + m.word)                                                                \
+        : (TS_LOAD_W(BUF, (RP) + (BODY_W) + ((BLK) >> 1u)) >> (((BLK) & 1u) << 4u)))
+
+#define TS_MB_BODY(PL, CNT, BUF)                                                                                    \
+    uint body_w = nb * 6u;                                                                                          \
+    uint sc_rel = body_w + (nb >> 1u);                                                                              \
+    uint p_rw = ts_cb8_row_words(nb);                                                                               \
+    uint cb_p0 = pc.cb_layer << 9u;                                                                                 \
+    uint cb_p1 = cb_p0 + 256u;                                                                                      \
+    for (uint blk = 0u; blk < nb; ++blk) {                                                                          \
+        uint xoff = blk * 32u + lane;                                                                               \
+        vec4 x0 = X4[xb0 + xoff]; float s0 = (x0.x + x0.y) + (x0.z + x0.w);                                        \
+        vec4 x1 = (CNT >= 2u) ? X4[xb1 + xoff] : vec4(0.0); float s1 = (CNT >= 2u) ? ((x1.x + x1.y) + (x1.z + x1.w)) : 0.0; \
+        vec4 x2 = (CNT >= 3u) ? X4[xb2 + xoff] : vec4(0.0); float s2 = (CNT >= 3u) ? ((x2.x + x2.y) + (x2.z + x2.w)) : 0.0; \
+        vec4 x3 = (CNT >= 4u) ? X4[xb3 + xoff] : vec4(0.0); float s3 = (CNT >= 4u) ? ((x3.x + x3.y) + (x3.z + x3.w)) : 0.0; \
+        uint sc_o = sc_rel + (blk >> 2u);                                                                           \
+        uint sc_sh = (blk & 3u) << 3u;                                                                              \
+        if (PL == 2u && CNT >= 2u) {                                                                                \
+            {                                                                                                       \
+                uint b0 = rg; uint b1 = rg + p_rw;                                                                  \
+                float d0 = CB[cb_p0 + ((TS_LOAD_W(BUF, b0 + sc_o) >> sc_sh) & 0xFFu)];                              \
+                float d1 = CB[cb_p1 + ((TS_LOAD_W(BUF, b1 + sc_o) >> sc_sh) & 0xFFu)];                              \
+                vec4 w = fma(lane_trits_swar(TS_CB8_LOAD_TRIT_W(BUF, b0, blk, body_w), m), vec4(d0),                \
+                             lane_trits_swar(TS_CB8_LOAD_TRIT_W(BUF, b1, blk, body_w), m) * d1);                    \
+                float ds = d0 + d1;                                                                                 \
+                g0 += fma(-s0, ds, dot(w, x0));                                                                     \
+                g1 += fma(-s1, ds, dot(w, x1));                                                                     \
+                if (CNT >= 3u) g2 += fma(-s2, ds, dot(w, x2));                                                      \
+                if (CNT >= 4u) g3 += fma(-s3, ds, dot(w, x3));                                                      \
+            }                                                                                                       \
+            {                                                                                                       \
+                uint b0 = ru; uint b1 = ru + p_rw;                                                                  \
+                float d0 = CB[cb_p0 + ((TS_LOAD_W(BUF, b0 + sc_o) >> sc_sh) & 0xFFu)];                              \
+                float d1 = CB[cb_p1 + ((TS_LOAD_W(BUF, b1 + sc_o) >> sc_sh) & 0xFFu)];                              \
+                vec4 w = fma(lane_trits_swar(TS_CB8_LOAD_TRIT_W(BUF, b0, blk, body_w), m), vec4(d0),                \
+                             lane_trits_swar(TS_CB8_LOAD_TRIT_W(BUF, b1, blk, body_w), m) * d1);                    \
+                float ds = d0 + d1;                                                                                 \
+                u0 += fma(-s0, ds, dot(w, x0));                                                                     \
+                u1 += fma(-s1, ds, dot(w, x1));                                                                     \
+                if (CNT >= 3u) u2 += fma(-s2, ds, dot(w, x2));                                                      \
+                if (CNT >= 4u) u3 += fma(-s3, ds, dot(w, x3));                                                      \
+            }                                                                                                       \
+        } else {                                                                                                    \
+            for (uint p = 0u; p < PL; ++p) {                                                                        \
+                uint po = p * p_rw;                                                                                 \
+                uint cbb = (p == 0u) ? cb_p0 : cb_p1;                                                               \
+                {                                                                                                   \
+                    uint b = rg + po;                                                                               \
+                    float d = CB[cbb + ((TS_LOAD_W(BUF, b + sc_o) >> sc_sh) & 0xFFu)];                              \
+                    vec4 t = lane_trits_swar(TS_CB8_LOAD_TRIT_W(BUF, b, blk, body_w), m);                           \
+                    g0 = fma(dot(t, x0) - s0, d, g0);                                                               \
+                    if (CNT >= 2u) g1 = fma(dot(t, x1) - s1, d, g1);                                                \
+                    if (CNT >= 3u) g2 = fma(dot(t, x2) - s2, d, g2);                                                \
+                    if (CNT >= 4u) g3 = fma(dot(t, x3) - s3, d, g3);                                                \
+                }                                                                                                   \
+                {                                                                                                   \
+                    uint b = ru + po;                                                                               \
+                    float d = CB[cbb + ((TS_LOAD_W(BUF, b + sc_o) >> sc_sh) & 0xFFu)];                              \
+                    vec4 t = lane_trits_swar(TS_CB8_LOAD_TRIT_W(BUF, b, blk, body_w), m);                           \
+                    u0 = fma(dot(t, x0) - s0, d, u0);                                                               \
+                    if (CNT >= 2u) u1 = fma(dot(t, x1) - s1, d, u1);                                                \
+                    if (CNT >= 3u) u2 = fma(dot(t, x2) - s2, d, u2);                                                \
+                    if (CNT >= 4u) u3 = fma(dot(t, x3) - s3, d, u3);                                                \
+                }                                                                                                   \
+            }                                                                                                       \
+        }                                                                                                           \
+    }
+#else
 #define TS_MB_BODY(PL, CNT, BUF)                                                                                    \
     uint bw = 7u * PL;                                                                                              \
     for (uint blk = 0u; blk < nb; ++blk) {                                                                          \
@@ -130,6 +208,7 @@ vec4 lane_trits_swar(uint wv, LaneMap m) {
             }                                                                                                       \
         }                                                                                                           \
     }
+#endif
 
 void run_mb(uint rg, uint ru, uint nb, uint planes, uint buf_id, uint cnt, LaneMap m, uint lane,
             uint xb0, uint xb1, uint xb2, uint xb3,
@@ -197,7 +276,11 @@ void main() {
                         pr0.x * x_stride4, pr1.x * x_stride4, pr2.x * x_stride4, pr3.x * x_stride4,
                         g0, g1, g2, g3, u0, u1, u2, u3);
     } else {
+#ifdef TS_SCALE_CB8
+        uint row_words = ts_cb8_row_words(nb) * planes;
+#else
         uint row_words = nb * 7u * planes;
+#endif
         uint rg = base + col * row_words;
         uint ru = base + (pc.n + col) * row_words;
         LaneMap m = lane_map(lane);
@@ -206,7 +289,11 @@ void main() {
                g0, g1, g2, g3, u0, u1, u2, u3);
     }
 #else
+#ifdef TS_SCALE_CB8
+    uint row_words = ts_cb8_row_words(nb) * planes;
+#else
     uint row_words = nb * 7u * planes;
+#endif
     uint rg = base + col * row_words;
     uint ru = base + (pc.n + col) * row_words;
     LaneMap m = lane_map(lane);

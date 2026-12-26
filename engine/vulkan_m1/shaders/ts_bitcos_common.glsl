@@ -10,7 +10,22 @@
 //
 // Requires caller to define TS_LOAD_W(BUF, IDX) and include common.glsl (GL_KHR_shader_subgroup_shuffle).
 
-#define TS_BC_DECODE_ROW_BLK(BUF, NZP, SCP, BLK, SBIT, SIGN_BASE, W_IDX, B_OFF, PMASK, OUT_T, OUT_D) \
+#ifdef TS_SCALE_CB8
+#define TS_BC_LOAD_SCALE(BUF, SC_BASE, SC_ROW_OFF, BLK, OUT_D)                                       \
+    {                                                                                                \
+        uint _sci = (SC_ROW_OFF) + (BLK);                                                            \
+        uint _scw = TS_LOAD_W(BUF, (SC_BASE) + (_sci >> 2u));                                        \
+        OUT_D = CB[(pc.cb_layer << 9u) + ((_scw >> ((_sci & 3u) << 3u)) & 0xFFu)];                   \
+    }
+#else
+#define TS_BC_LOAD_SCALE(BUF, SCP, _UNUSED_RO, BLK, OUT_D)                                           \
+    {                                                                                                \
+        uint _scw = TS_LOAD_W(BUF, (SCP) + ((BLK) >> 1u));                                           \
+        OUT_D = unpackHalf2x16((((BLK) & 1u) != 0u) ? (_scw >> 16u) : _scw).x;                       \
+    }
+#endif
+
+#define TS_BC_DECODE_ROW_BLK(BUF, NZP, SCP, SC_RO, BLK, SBIT, SIGN_BASE, W_IDX, B_OFF, PMASK, OUT_T, OUT_D) \
     {                                                                                                \
         uint _my_nz = TS_LOAD_W(BUF, (NZP) + (W_IDX));                                               \
         uint _c_own = bitCount(_my_nz);                                                              \
@@ -39,21 +54,34 @@
         uint _b3 = (_nz4 >> 3u) & 1u;                                                                \
         float _t3 = (_b3 == 0u) ? 1.0 : (((_sbits & 1u) != 0u) ? 2.0 : 0.0);                         \
         OUT_T = vec4(_t0, _t1, _t2, _t3);                                                            \
-        uint _scw = TS_LOAD_W(BUF, (SCP) + ((BLK) >> 1u));                                           \
-        OUT_D = unpackHalf2x16((((BLK) & 1u) != 0u) ? (_scw >> 16u) : _scw).x;                       \
+        TS_BC_LOAD_SCALE(BUF, SCP, SC_RO, BLK, OUT_D)                                                \
     }
 
 #ifdef TS_BITCOS_MB
-#define TS_MB_BC_2ROWS_BODY(CNT, BUF)                                                                \
-    uint nb4 = nb * 4u;                                                                              \
+#ifdef TS_SCALE_CB8
+#define TS_MB_BC_SC_INIT                                                                             \
+    uint sign_base = sc_base + ((n_rows * nb + 3u) >> 2u);                                           \
+    uint sc_p0 = sc_base;                                                                            \
+    uint sc_p1 = sc_base;                                                                            \
+    uint sc_ro0 = row0 * nb;                                                                         \
+    uint sc_ro1 = row1 * nb;
+#else
+#define TS_MB_BC_SC_INIT                                                                             \
     uint sc_rw = nb >> 1u;                                                                           \
-    uint nz_base = mat_base + 1u + n_rows;                                                           \
-    uint sc_base = nz_base + n_rows * nb4;                                                           \
     uint sign_base = sc_base + n_rows * sc_rw;                                                       \
-    uint nz_p0 = nz_base + row0 * nb4;                                                               \
-    uint nz_p1 = nz_base + row1 * nb4;                                                               \
     uint sc_p0 = sc_base + row0 * sc_rw;                                                             \
     uint sc_p1 = sc_base + row1 * sc_rw;                                                             \
+    uint sc_ro0 = 0u;                                                                                \
+    uint sc_ro1 = 0u;
+#endif
+
+#define TS_MB_BC_2ROWS_BODY(CNT, BUF)                                                                \
+    uint nb4 = nb * 4u;                                                                              \
+    uint nz_base = mat_base + 1u + n_rows;                                                           \
+    uint sc_base = nz_base + n_rows * nb4;                                                           \
+    TS_MB_BC_SC_INIT                                                                                 \
+    uint nz_p0 = nz_base + row0 * nb4;                                                               \
+    uint nz_p1 = nz_base + row1 * nb4;                                                               \
     uint sbit0 = TS_LOAD_W(BUF, mat_base + 1u + row0);                                               \
     uint sbit1 = TS_LOAD_W(BUF, mat_base + 1u + row1);                                               \
     uint w_idx = lane >> 3u;                                                                         \
@@ -68,7 +96,7 @@
         uint bo = blk * 4u;                                                                          \
         {                                                                                            \
             vec4 t; float d;                                                                         \
-            TS_BC_DECODE_ROW_BLK(BUF, nz_p0 + bo, sc_p0, blk, sbit0, sign_base, w_idx, b_off, pmask, t, d) \
+            TS_BC_DECODE_ROW_BLK(BUF, nz_p0 + bo, sc_p0, sc_ro0, blk, sbit0, sign_base, w_idx, b_off, pmask, t, d) \
             a0 = fma(dot(t, x0) - s0, d, a0);                                                        \
             if (CNT >= 2u) a1 = fma(dot(t, x1) - s1, d, a1);                                         \
             if (CNT >= 3u) a2 = fma(dot(t, x2) - s2, d, a2);                                         \
@@ -76,7 +104,7 @@
         }                                                                                            \
         {                                                                                            \
             vec4 t; float d;                                                                         \
-            TS_BC_DECODE_ROW_BLK(BUF, nz_p1 + bo, sc_p1, blk, sbit1, sign_base, w_idx, b_off, pmask, t, d) \
+            TS_BC_DECODE_ROW_BLK(BUF, nz_p1 + bo, sc_p1, sc_ro1, blk, sbit1, sign_base, w_idx, b_off, pmask, t, d) \
             b0 = fma(dot(t, x0) - s0, d, b0);                                                        \
             if (CNT >= 2u) b1 = fma(dot(t, x1) - s1, d, b1);                                         \
             if (CNT >= 3u) b2 = fma(dot(t, x2) - s2, d, b2);                                         \
