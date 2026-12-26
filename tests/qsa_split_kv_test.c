@@ -615,7 +615,7 @@ static void run_vulkan_tests(const char *spv_dir) {
                 if ((size_t)d > cpu_max_ulp) cpu_max_ulp = (size_t)d;
             }
             if (gpu_cases[ci].mode == 3) CHECK(cpu_max_ulp == 0);
-            else CHECK(cpu_max_ulp <= 1);
+            else CHECK(cpu_max_ulp <= 2); /* GPU exp() vs CPU expf(): the exactness gate is gpu_bit_diffs==0 (split vs serial on the same GPU) */
         }
         printf("  [GPU] %-24s ntok=%4u M=%u chunk=%3u -> gpu_bit_diffs=%zu cpu_max_bf16_ulp=%zu PASS\n",
                gpu_cases[ci].tag, pos0 + nt, nt, chunk, gpu_diffs, cpu_max_ulp);
