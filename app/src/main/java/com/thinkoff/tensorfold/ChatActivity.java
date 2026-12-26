@@ -5775,6 +5775,10 @@ public final class ChatActivity extends Activity {
      * (enforcing taint rules and user confirmations), trims older tool outputs to 600 chars, and starts a
      * follow-up turn up to depth < 3 (when web lookups are on) or depth < 2.
      */
+    static final String TOOL_LIMIT_NUDGE = "That is the last lookup for this question. Answer now from what you already have, "
+            + "without calling any tool, and say plainly if the lookups did not give you enough.";
+    static final String TOOL_LIMIT_NOTE = "⚠️ The lookups ended without an answer. Ask again, or turn web lookups off for this question.";
+
     private void generate(final AssistantBubble reply, final int depth, final boolean tools) {
         generate(reply, depth, tools, 0);
     }
@@ -6185,6 +6189,9 @@ public final class ChatActivity extends Activity {
                     anyAnswer |= r.answer;
                 }
                 final boolean doFollowUp = anyAnswer && (depth < maxDepth) && !stoppedByUser && !destroyed && epoch == turn;
+                // At the lookup limit, one more pass asks for the answer from what is already there, so a turn whose
+                // calls kept failing ends in a reply rather than an empty bubble that looks stuck.
+                final boolean finalPass = anyAnswer && depth == maxDepth && !stoppedByUser && !destroyed && epoch == turn;
                 onUi(() -> {
                     uiHandler.removeCallbacks(elapsedTicker);
                     reply.spinner.setVisibility(View.GONE);
@@ -6220,6 +6227,24 @@ public final class ChatActivity extends Activity {
                         if (!dupOffline) pendingTurnSteps.add(st);
                     }
                     String display = lines.toString();
+                    if (finalPass) {
+                        try {
+                            history.put(new JSONObject().put("role", "user").put("content", TOOL_LIMIT_NUDGE));
+                        } catch (JSONException ignored) {}
+                        busy = false;
+                        if (display.isEmpty() && thinkingText.isEmpty()) {
+                            renderSteps(reply, pendingTurnSteps);
+                            reply.spinner.setVisibility(View.VISIBLE);
+                            reply.showPlainBody();
+                            reply.body.setTextColor(TEXT_MUTED);
+                            reply.body.setTypeface(null, Typeface.ITALIC);
+                            reply.body.setText("Writing the answer…");
+                            failedTurns = 0;
+                            generate(reply, depth + 1, true);
+                            return;
+                        }
+                    }
+                    if (display.isEmpty() && !doFollowUp && !finalPass) display = TOOL_LIMIT_NOTE;
                     boolean reuseBubbleForFollowUp = doFollowUp && display.isEmpty() && thinkingText.isEmpty();
                     if (reuseBubbleForFollowUp) {
                         renderSteps(reply, pendingTurnSteps);
@@ -6264,7 +6289,7 @@ public final class ChatActivity extends Activity {
                         bubbles.put(b);
                     } catch (JSONException ignored) {}
                     failedTurns = 0;
-                    if (doFollowUp) {
+                    if (doFollowUp || finalPass) {
                         busy = false;
                         generate(addAssistantBubble(), depth + 1, true);
                         return;

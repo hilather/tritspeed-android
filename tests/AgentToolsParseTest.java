@@ -6,6 +6,23 @@ public final class AgentToolsParseTest {
         if (!value) throw new AssertionError(what);
     }
     public static void main(String[] args) {
+        // 26 Dec phone: fetch_page calls with URL in capitals, or with the parameter left unclosed, reached the
+        // tool with no url and were blocked as "URL is empty".
+        String upper = "<function=fetch_page>\n<parameter=URL>\nhttps://www.example.com/a\n</parameter>\n</function>";
+        check("https://www.example.com/a".equals(AgentTools.parse(upper).calls.get(0).args.get("url")), "URL upper " + AgentTools.parse(upper).calls.get(0).args);
+        String open = "<function=fetch_page>\n<parameter=url>\nhttps://www.example.com/b\n</function>";
+        check("https://www.example.com/b".equals(AgentTools.parse(open).calls.get(0).args.get("url")), "unclosed " + AgentTools.parse(open).calls.get(0).args);
+        String named = "<function=fetch_page><parameter name=\"url\">https://www.example.com/c</parameter></function>";
+        check("https://www.example.com/c".equals(AgentTools.parse(named).calls.get(0).args.get("url")), "name= " + AgentTools.parse(named).calls.get(0).args);
+        String alias = "<function=fetch_page><parameter=link>https://www.example.com/d</parameter></function>";
+        check("https://www.example.com/d".equals(AgentTools.parse(alias).calls.get(0).args.get("url")), "alias " + AgentTools.parse(alias).calls.get(0).args);
+        String bare = "<function=fetch_page>\nhttps://www.example.com/e).\n</function>";
+        check("https://www.example.com/e".equals(AgentTools.parse(bare).calls.get(0).args.get("url")), "bare " + AgentTools.parse(bare).calls.get(0).args);
+        String qUp = "<function=web_search><parameter=Query>pizza</parameter></function>";
+        check("pizza".equals(AgentTools.parse(qUp).calls.get(0).args.get("query")), "Query upper");
+        String twoP = "<function=add_event><parameter=title>Lunch<parameter=start>2026-12-27 12:00</parameter></function>";
+        java.util.Map<String, String> ta = AgentTools.parse(twoP).calls.get(0).args;
+        check("Lunch".equals(ta.get("title")) && "2026-12-27 12:00".equals(ta.get("start")), "unclosed before next " + ta);
         String ex = "Example only:\n```xml\n<function=save_note>\n<parameter=text>\nmilk\n</parameter>\n</function>\n```\nThat is the format.";
         AgentTools.Parsed p = AgentTools.parse(ex);
         check(p.calls.isEmpty(), "example parsed as a call");
