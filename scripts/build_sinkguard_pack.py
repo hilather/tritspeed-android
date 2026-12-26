@@ -390,12 +390,74 @@ def build_header(
     return hdr
 
 
-def self_test(out_dir: str, bitcos: bool = False) -> None:
+def _load_scale_cb8_module():
+    cb8_path = Path(__file__).resolve().parent / "scale_cb8.py"
+    spec = importlib.util.spec_from_file_location("scale_cb8", str(cb8_path))
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"cannot load {cb8_path}")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def self_test(out_dir: str, bitcos: bool = False, scale_cb8: bool = False) -> None:
     """Pure-NumPy synthetic pack test: writes experts_ts.bin + expected_rot.f32 for ts_sidecar.zig."""
     d = Path(out_dir)
     d.mkdir(parents=True, exist_ok=True)
     if any(d.iterdir()):
         raise SystemExit(f"REFUSE: {d} is not empty")
+
+    if scale_cb8:
+        import tempfile
+        cb8 = _load_scale_cb8_module()
+
+        with tempfile.TemporaryDirectory() as td:
+            src_dir = Path(td) / "src"
+            self_test(str(src_dir), bitcos=bitcos, scale_cb8=False)
+            pack_path = d / "experts_ts.bin"
+            cb8.transcode_pack(
+                in_pack=src_dir / "experts_ts.bin",
+                out_pack=pack_path,
+                use_bitcos=bitcos,
+                verify_samples=6,
+            )
+        # Recompute expected_rot.f32 directly from the CB8 pack so ts_sidecar.zig verifies bit-exact decode.
+        with open(pack_path, "rb") as f:
+            meta = cb8.parse_pack_header(f.read(HEADER_BYTES))
+            f.seek(meta["index_off"])
+            entries = cb8.parse_pack_index(f.read(meta["index_bytes"]), meta["n_layers"] * meta["n_experts"])
+            f.seek(meta["scale_cb_off"])
+            cbs = np.frombuffer(
+                f.read(meta["n_layers"] * cb8.SCALE_CB_PLANES * cb8.SCALE_CB_ENTRIES * 2), dtype="<f2"
+            ).reshape(meta["n_layers"], cb8.SCALE_CB_PLANES, cb8.SCALE_CB_ENTRIES)
+            d_model, d_ff = meta["d_model"], meta["d_ff"]
+            expected_parts: list[bytes] = []
+            for li in range(meta["n_layers"]):
+                for e in range(meta["n_experts"]):
+                    ent = entries[li * meta["n_experts"] + e]
+                    if ent["absent"]:
+                        continue
+                    f.seek(ent["off"])
+                    gu_raw = f.read(ent["gu_bytes"])
+                    dn_raw = f.read(ent["dn_bytes"])
+                    gu_f = cb8.decode_matrix_any(gu_raw, ent["gu_gear"], 2 * d_ff, d_model, cbs[li, 0], cbs[li, 1])
+                    dn_f = cb8.decode_matrix_any(dn_raw, ent["dn_gear"], d_model, d_ff, cbs[li, 0], cbs[li, 1])
+                    sc_b = sidecar_bytes(d_model, d_ff, ent["gu_rank"], ent["dn_rank"])
+                    if sc_b > 0:
+                        f.seek(ent["off"] + ent["sc_off"])
+                        d_gu, d_dn = decode_sidecar_np(f.read(sc_b), d_model, d_ff, ent["gu_rank"], ent["dn_rank"])
+                        if d_gu is not None:
+                            gu_f = gu_f + d_gu
+                        if d_dn is not None:
+                            dn_f = dn_f + d_dn
+                    expected_parts.append(np.ascontiguousarray(gu_f, dtype="<f4").tobytes())
+                    expected_parts.append(np.ascontiguousarray(dn_f, dtype="<f4").tobytes())
+        with open(d / "expected_rot.f32", "wb") as f:
+            for p in expected_parts:
+                f.write(p)
+        mode = "BITCOS+CB8" if bitcos else "PTQ+CB8"
+        print(f"[build_sinkguard_pack] SELF-TEST ({mode}) OK: {pack_path} ({meta['file_bytes']} bytes, kept={meta['kept_entries']})")
+        return
 
     rng = np.random.default_rng(20261222)
     n_layers, n_exp, d_model, d_ff = 2, 6, 256, 256
@@ -936,10 +998,13 @@ def main(argv: list[str]) -> int:
     ap.add_argument("--meta-out", type=Path, help="Companion JSON path (default: <out_stem>.json beside <out>)")
     ap.add_argument("--samples", type=int, default=4, help="1-plane sample experts per layer to decode-verify (plus all sinks)")
     ap.add_argument("--bitcos", action="store_true", help="Encode one-plane experts as variable-length BITCOS (gear 5, flag 4)")
+    ap.add_argument("--scale-cb8", action="store_true", help="Fit per-layer-per-plane 8-bit FP16 scale codebooks (flag 8)")
+    ap.add_argument("--importance", type=Path, default=None, help="Optional expert importance file for --scale-cb8")
+    ap.add_argument("--out-ref-pack", type=Path, default=None, help="Optional dequantized FP16 reference pack when --scale-cb8 is set")
     args = ap.parse_args(argv[1:])
 
     if args.self_test:
-        self_test(args.self_test, bitcos=args.bitcos)
+        self_test(args.self_test, bitcos=args.bitcos, scale_cb8=args.scale_cb8)
         return 0
 
     if not args.out:
@@ -956,7 +1021,25 @@ def main(argv: list[str]) -> int:
             ap.error(f"missing {label}: {p}")
 
     meta_out = args.meta_out or args.out.with_suffix(".json")
-    build_pack(plan_p, ckpt_p, r1b_p, sc_p, asm_p, args.out, meta_out, max(1, args.samples), bitcos=args.bitcos)
+    if args.scale_cb8:
+        import tempfile
+        cb8 = _load_scale_cb8_module()
+
+        with tempfile.TemporaryDirectory() as td:
+            fp16_pack = Path(td) / "experts_ts_fp16.bin"
+            fp16_meta = Path(td) / "experts_ts_fp16.json"
+            build_pack(plan_p, ckpt_p, r1b_p, sc_p, asm_p, fp16_pack, fp16_meta, max(1, args.samples), bitcos=args.bitcos)
+            cb8.transcode_pack(
+                in_pack=fp16_pack,
+                out_pack=args.out,
+                out_ref_pack=args.out_ref_pack,
+                use_bitcos=args.bitcos,
+                importance_path=args.importance,
+                report_json=meta_out,
+                verify_samples=max(1, args.samples),
+            )
+    else:
+        build_pack(plan_p, ckpt_p, r1b_p, sc_p, asm_p, args.out, meta_out, max(1, args.samples), bitcos=args.bitcos)
     return 0
 
 
