@@ -1,0 +1,99 @@
+#version 450
+#include "../common.glsl"
+#include "../p953_common.glsl"
+
+// Bench candidate (Ask #2b + #2c): Packed 3-plane (nz, sign) bit-planes read ONCE and fused
+// in registers into w = 9*t0 + 5*t1 + 3*t2 in a single pass -> 0-bit exact vs p953_gemv_m2!
+// Layout matches p953_bitplane_addsub_m2.comp (6.0625 bpw, 6 u32s per 32 weights + fp16 scales).
+// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group (2 half-waves x 32 lanes x 2 rows/hw).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };
+layout(set = 0, binding = 2) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+} pc;
+
+float bp_weight(uint nz0, uint sg0, uint nz1, uint sg1, uint nz2, uint sg2, uint b) {
+    int t0 = int((nz0 >> b) & 1u) * (1 - 2 * int((sg0 >> b) & 1u));
+    int t1 = int((nz1 >> b) & 1u) * (1 - 2 * int((sg1 >> b) & 1u));
+    int t2 = int((nz2 >> b) & 1u) * (1 - 2 * int((sg2 >> b) & 1u));
+    return float(9 * t0 + 5 * t1 + 3 * t2);
+}
+
+void accum32_bpfused_m2(uint wbase, uint sc_idx, bool hi_sc, uint xi, uint K4,
+                        inout float t, inout float u) {
+    uint nz0 = W[wbase + 0u], sg0 = W[wbase + 1u];
+    uint nz1 = W[wbase + 2u], sg1 = W[wbase + 3u];
+    uint nz2 = W[wbase + 4u], sg2 = W[wbase + 5u];
+
+    float sa = 0.0, sb = 0.0;
+    for (uint j = 0u; j < 8u; ++j) {
+        vec4 a = X4[xi + j];
+        vec4 b = X4[K4 + xi + j];
+        uint b0 = j << 2u;
+        vec4 w = vec4(
+            bp_weight(nz0, sg0, nz1, sg1, nz2, sg2, b0 + 0u),
+            bp_weight(nz0, sg0, nz1, sg1, nz2, sg2, b0 + 1u),
+            bp_weight(nz0, sg0, nz1, sg1, nz2, sg2, b0 + 2u),
+            bp_weight(nz0, sg0, nz1, sg1, nz2, sg2, b0 + 3u)
+        );
+        sa = p953_dot4_fma(w, a, sa);
+        sb = p953_dot4_fma(w, b, sb);
+    }
+
+    vec2 sp = unpackHalf2x16(W[sc_idx]);
+    float d = hi_sc ? sp.y : sp.x;
+    t = fma(sa, d, t);
+    u = fma(sb, d, u);
+}
+
+void main() {
+    uint hw   = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint col0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+    if (col0 >= pc.n) return;
+
+    uint K4 = pc.k >> 2u;
+    uint K32 = pc.k >> 5u;
+    uint sc_off = K32 * 6u;
+    uint row_bytes = (((sc_off * 4u) + (pc.k >> 7u)) + 15u) & ~15u;
+    uint row_u32 = row_bytes >> 2u;
+    uint G10 = pc.k >> 10u;
+    uint lgrp = lane >> 3u;
+    uint lgrp_w = lgrp >> 1u;
+    bool lgrp_hi = (lgrp & 1u) != 0u;
+
+    uint c0 = col0;
+    uint c1 = min(col0 + 1u, pc.n - 1u);
+    uint r0 = c0 * row_u32, r1 = c1 * row_u32;
+
+    float t0 = 0.0, t1 = 0.0, u0 = 0.0, u1 = 0.0;
+
+    for (uint g10 = 0u; g10 < G10; ++g10) {
+        uint wi = (g10 << 5u) + lane;
+        uint sci = sc_off + (g10 << 1u) + lgrp_w;
+        uint xi = wi << 3u;
+        accum32_bpfused_m2(r0 + wi * 6u, r0 + sci, lgrp_hi, xi, K4, t0, u0);
+        accum32_bpfused_m2(r1 + wi * 6u, r1 + sci, lgrp_hi, xi, K4, t1, u1);
+    }
+
+    t0 = xor_reduce32(t0); t1 = xor_reduce32(t1);
+    u0 = xor_reduce32(u0); u1 = xor_reduce32(u1);
+
+    if (lane == 0u) {
+        Y[pc.out_offset + col0] = to_bf16(t0);
+        Y[pc.y_stride + pc.out_offset + col0] = to_bf16(u0);
+        if (col0 + 1u < pc.n) {
+            Y[pc.out_offset + col0 + 1u] = to_bf16(t1);
+            Y[pc.y_stride + pc.out_offset + col0 + 1u] = to_bf16(u1);
+        }
+    }
+}

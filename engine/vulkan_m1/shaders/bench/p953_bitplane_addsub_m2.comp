@@ -1,0 +1,111 @@
+#version 450
+#include "../common.glsl"
+
+// Bench candidate (Ask #2a + #2b): Packed 3-plane (nz, sign) bit-planes read ONCE,
+// add/subtract with ZERO multiplies per plane, combined as 9*S0 + 5*S1 + 3*S2 per 256w group!
+// Layout per row [N, K] (K % 256 == 0):
+//   row_bytes = align16(K/4 * 3 + K/128)  (6 bytes per 8 weights = 6.000 bpw + 0.0625 scale = 6.0625 bpw)
+//   For each 32-weight chunk wi in [0 .. K/32):
+//     6 uint32 words: [nz0, sg0, nz1, sg1, nz2, sg2] (32-bit non-zero mask + 32-bit sign bitmask per plane)
+//     where bit i: nz=0 -> 0; nz=1, sg=0 -> +1; nz=1, sg=1 -> -1.
+//   Followed by SC[K/512] packed fp16 scales at word offset (K/32)*6.
+// Note: split-plane accumulation changes FP32 summation order vs fused dot (1-2 ULP diff, NOT bit-exact).
+// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group (2 half-waves x 32 lanes x 2 rows/hw).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };    // [2 * (K/4)] rotated F32
+layout(set = 0, binding = 1) readonly buffer WBuf { uint W[]; };     // packed bit-planes + scales
+layout(set = 0, binding = 2) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+} pc;
+
+// Branchless add/subtract with ZERO multiplies: x_eff = nz ? (sg ? -x : +x) : 0.0
+float addsub1(uint nz, uint sg, uint bit, float x) {
+    uint m_nz = uint(-int((nz >> bit) & 1u));
+    uint s_xor = ((sg >> bit) & 1u) << 31u;
+    return uintBitsToFloat((floatBitsToUint(x) ^ s_xor) & m_nz);
+}
+
+void accum_plane4(uint nz, uint sg, uint b0, vec4 a, vec4 b, inout float sa, inout float sb) {
+    sa += addsub1(nz, sg, b0 + 0u, a.x); sb += addsub1(nz, sg, b0 + 0u, b.x);
+    sa += addsub1(nz, sg, b0 + 1u, a.y); sb += addsub1(nz, sg, b0 + 1u, b.y);
+    sa += addsub1(nz, sg, b0 + 2u, a.z); sb += addsub1(nz, sg, b0 + 2u, b.z);
+    sa += addsub1(nz, sg, b0 + 3u, a.w); sb += addsub1(nz, sg, b0 + 3u, b.w);
+}
+
+void accum32_addsub_m2(uint wbase, uint sc_idx, bool hi_sc, uint xi, uint K4,
+                       inout float t, inout float u) {
+    uint nz0 = W[wbase + 0u], sg0 = W[wbase + 1u];
+    uint nz1 = W[wbase + 2u], sg1 = W[wbase + 3u];
+    uint nz2 = W[wbase + 4u], sg2 = W[wbase + 5u];
+
+    float p0a = 0.0, p0b = 0.0;
+    float p1a = 0.0, p1b = 0.0;
+    float p2a = 0.0, p2b = 0.0;
+
+    for (uint j = 0u; j < 8u; ++j) {
+        vec4 a = X4[xi + j];
+        vec4 b = X4[K4 + xi + j];
+        uint b0 = j << 2u;
+        accum_plane4(nz0, sg0, b0, a, b, p0a, p0b);
+        accum_plane4(nz1, sg1, b0, a, b, p1a, p1b);
+        accum_plane4(nz2, sg2, b0, a, b, p2a, p2b);
+    }
+
+    vec2 sp = unpackHalf2x16(W[sc_idx]);
+    float d = hi_sc ? sp.y : sp.x;
+    float ca = fma(9.0, p0a, fma(5.0, p1a, 3.0 * p2a));
+    float cb = fma(9.0, p0b, fma(5.0, p1b, 3.0 * p2b));
+    t = fma(ca, d, t);
+    u = fma(cb, d, u);
+}
+
+void main() {
+    uint hw   = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint col0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+    if (col0 >= pc.n) return;
+
+    uint K4 = pc.k >> 2u;
+    uint K32 = pc.k >> 5u;
+    uint sc_off = K32 * 6u;
+    uint row_bytes = (((sc_off * 4u) + (pc.k >> 7u)) + 15u) & ~15u;
+    uint row_u32 = row_bytes >> 2u;
+    uint G10 = pc.k >> 10u;
+    uint lgrp = lane >> 3u;
+    uint lgrp_w = lgrp >> 1u;
+    bool lgrp_hi = (lgrp & 1u) != 0u;
+
+    uint c0 = col0;
+    uint c1 = min(col0 + 1u, pc.n - 1u);
+    uint r0 = c0 * row_u32, r1 = c1 * row_u32;
+
+    float t0 = 0.0, t1 = 0.0, u0 = 0.0, u1 = 0.0;
+
+    for (uint g10 = 0u; g10 < G10; ++g10) {
+        uint wi = (g10 << 5u) + lane;
+        uint sci = sc_off + (g10 << 1u) + lgrp_w;
+        uint xi = wi << 3u;
+        accum32_addsub_m2(r0 + wi * 6u, r0 + sci, lgrp_hi, xi, K4, t0, u0);
+        accum32_addsub_m2(r1 + wi * 6u, r1 + sci, lgrp_hi, xi, K4, t1, u1);
+    }
+
+    t0 = xor_reduce32(t0); t1 = xor_reduce32(t1);
+    u0 = xor_reduce32(u0); u1 = xor_reduce32(u1);
+
+    if (lane == 0u) {
+        Y[pc.out_offset + col0] = to_bf16(t0);
+        Y[pc.y_stride + pc.out_offset + col0] = to_bf16(u0);
+        if (col0 + 1u < pc.n) {
+            Y[pc.out_offset + col0 + 1u] = to_bf16(t1);
+            Y[pc.y_stride + pc.out_offset + col0 + 1u] = to_bf16(u1);
+        }
+    }
+}

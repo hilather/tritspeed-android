@@ -313,7 +313,7 @@ static void cpu_fwht_block(const uint16_t *in_bf16, const int8_t *signs, uint32_
 
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    const char *names[32] = {
+    const char *names[37] = {
         "engine/vulkan_m1/shaders/spv/p953_gemv.spv",                       /* 0  */
         "engine/vulkan_m1/shaders/spv/p953_gemv_m2.spv",                    /* 1  */
         "engine/vulkan_m1/shaders/spv/p953_gemv_sn.spv",                    /* 2  */
@@ -346,12 +346,18 @@ int main(void) {
         "engine/vulkan_m1/shaders/spv/shared_gate_up_act_p953_m2_lora_v2.spv", /* 29 */
         "engine/vulkan_m1/shaders/spv/p953_gemv_m2_lora_v2.spv",            /* 30 */
         "engine/vulkan_m1/shaders/spv/ts_rot_bf16_2048.spv",                /* 31 */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_m2_4r.spv",                 /* 32 */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_sn_m2_1r.spv",              /* 33 */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_esc4.spv",                  /* 34 */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_esc4_m2.spv",               /* 35 */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_sn64_mb_r2.spv",            /* 36 */
     };
-    const uint32_t binds[32] = {
+    const uint32_t binds[37] = {
         4, 4, 4, 4, 4, 6, 5, 5, 6, 6, 6, 4, 3, 7, 5, 5, 5, 5, 4, 8, 9, 6, 8,
         4, 4, 4, 6, 8, 6, 8, 6, 3,
+        4, 4, 4, 4, 4,
     };
-    const uint32_t pcs[32] = {
+    const uint32_t pcs[37] = {
         sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcMb),
         sizeof(PcUpMix), sizeof(PcUpMix), sizeof(PcUpMixMb),
         sizeof(PcShGua), sizeof(PcShGua), sizeof(PcShGuaMb),
@@ -361,15 +367,16 @@ int main(void) {
         sizeof(PcWbNormM2Lora), sizeof(PcQ4M2Lora), sizeof(PcShGuaLora),
         sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcQ8M2), sizeof(PcUpMix), sizeof(PcUpMixRot),
         sizeof(PcShGua), sizeof(PcShGuaLora), sizeof(PcQ4M2Lora), sizeof(PcTsRot),
+        sizeof(PcQ8M2), sizeof(PcQ8M2), sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcMb),
     };
-    TfVkSpv spvs[32];
-    for (int i = 0; i < 32; ++i) {
+    TfVkSpv spvs[37];
+    for (int i = 0; i < 37; ++i) {
         size_t len = 0;
         uint32_t *w = load_spv(names[i], &len);
         if (!w) return 1;
         spvs[i] = (TfVkSpv){ w, len, binds[i], pcs[i] };
     }
-    void *vk = tf_vk_l0_open(spvs, 32);
+    void *vk = tf_vk_l0_open(spvs, 37);
     if (!vk) { fprintf(stderr, "tf_vk_l0_open failed\n"); return 1; }
 
     printf("=== Dense Ternary v2 (5-bit g=256 + Fused Rotations) Differential Test ===\n");
@@ -1573,7 +1580,247 @@ int main(void) {
         }
     }
 
+    /* 12. Round 2 bit-exact differential checks (0 differing bits):
+     *   12a. p953_gemv_m2_4r vs p953_gemv_m2 (K=512, 1536, 2048; tail N; act=0/1)
+     *   12b. p953_gemv_sn_m2_1r vs p953_gemv_sn_m2 (N=256 K=8192 act=1; N=259 K=2048 act=0)
+     *   12c. p953_gemv_esc4{,_m2} vs p953_gemv{,_m2} (K=512, 1536, 2048; zero/all/straddling escape edge rows)
+     *   12d. p953_gemv_sn64_mb_r2 vs p953_gemv_sn_m2 (N=256 K=8192 M=2; N=259 K=2048 M=5 tok_off=2; M=16)
+     */
+    {
+        /* 12a. p953_gemv_m2_4r vs p953_gemv_m2 */
+        const uint32_t r2_ks[3] = { 512u, 1536u, 2048u };
+        for (int ki = 0; ki < 3; ++ki) {
+            uint32_t K = r2_ks[ki], N = 261u, YS = 280u, OFF = 6u;
+            void *px, *pw, *py1, *py2;
+            int32_t bx  = tf_vk_l0_alloc(vk, (size_t)2 * K * 4, &px);
+            int32_t bw  = tf_vk_l0_alloc(vk, (size_t)N * p953_row_bytes(K), &pw);
+            int32_t by1 = tf_vk_l0_alloc(vk, (size_t)2 * YS * 2, &py1);
+            int32_t by2 = tf_vk_l0_alloc(vk, (size_t)2 * YS * 2, &py2);
+            for (size_t i = 0; i < (size_t)2 * K; ++i) ((float *)px)[i] = randf(-1.2f, 1.2f);
+            gen_p953_matrix(N, K, (uint8_t *)pw, NULL);
+            int32_t b1[4] = { bx, bw, bw, by1 };
+            int32_t b2[4] = { bx, bw, bw, by2 };
+            int32_t s_old = tf_vk_l0_make_set(vk, 1, b1, 4);
+            int32_t s_4r  = tf_vk_l0_make_set(vk, 32, b2, 4);
+            for (uint32_t act = 0; act <= 1u; ++act) {
+                memset(py1, 0xA5, (size_t)2 * YS * 2);
+                memset(py2, 0xA5, (size_t)2 * YS * 2);
+                PcQ8M2 pc = { N, K, OFF, act, 4u, YS };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 1,  s_old, &pc, sizeof(pc), (N + 3u) / 4u, 1, 1);
+                tf_vk_l0_dispatch(vk, 32, s_4r,  &pc, sizeof(pc), (N + 3u) / 4u, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "p953_gemv_m2_4r==v1 (K=%u,a=%u)", K, act);
+                check_bf16_vec(lbl, (const uint16_t *)py2, (const uint16_t *)py1, (size_t)2 * YS, 0);
+            }
+        }
+
+        /* 12b. p953_gemv_sn_m2_1r vs p953_gemv_sn_m2 */
+        const uint32_t sn1_ns[2] = { 256u, 259u };
+        const uint32_t sn1_ks[2] = { 8192u, 2048u };
+        const uint32_t sn1_as[2] = { 1u, 0u };
+        for (int ci = 0; ci < 2; ++ci) {
+            uint32_t N = sn1_ns[ci], K = sn1_ks[ci], ACT = sn1_as[ci], YS = N + 8u;
+            void *px, *pw, *py1, *py2;
+            int32_t bx  = tf_vk_l0_alloc(vk, (size_t)2 * K * 4, &px);
+            int32_t bw  = tf_vk_l0_alloc(vk, (size_t)N * p953_row_bytes(K), &pw);
+            int32_t by1 = tf_vk_l0_alloc(vk, (size_t)2 * YS * 2, &py1);
+            int32_t by2 = tf_vk_l0_alloc(vk, (size_t)2 * YS * 2, &py2);
+            for (size_t i = 0; i < (size_t)2 * K; ++i) ((float *)px)[i] = randf(-1.0f, 1.0f);
+            gen_p953_matrix(N, K, (uint8_t *)pw, NULL);
+            int32_t b1[4] = { bx, bw, bw, by1 };
+            int32_t b2[4] = { bx, bw, bw, by2 };
+            int32_t s_old = tf_vk_l0_make_set(vk, 3, b1, 4);
+            int32_t s_1r  = tf_vk_l0_make_set(vk, 33, b2, 4);
+            memset(py1, 0xA5, (size_t)2 * YS * 2);
+            memset(py2, 0xA5, (size_t)2 * YS * 2);
+            PcQ8M2 pc = { N, K, 2u, ACT, 4u, YS };
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, 3,  s_old, &pc, sizeof(pc), N, 1, 1);
+            tf_vk_l0_dispatch(vk, 33, s_1r,  &pc, sizeof(pc), N, 1, 1);
+            tf_vk_l0_submit_wait(vk);
+            char lbl[64];
+            snprintf(lbl, sizeof(lbl), "p953_gemv_sn_m2_1r==v1 (N=%u)", N);
+            check_bf16_vec(lbl, (const uint16_t *)py2, (const uint16_t *)py1, (size_t)2 * YS, 0);
+        }
+
+        /* 12c. p953_gemv_esc4 (M=1) & p953_gemv_esc4_m2 (M=2) vs v1 with adversarial escape rows */
+        for (int ki = 0; ki < 3; ++ki) {
+            uint32_t K = r2_ks[ki], N = 261u, YS = 280u, OFF = 6u;
+            uint32_t NG = K / 256u;
+            uint32_t sc_stride = (K + 511u) / 512u;
+            size_t rb = p953_row_bytes(K);
+            void *px, *pw, *pq4, *pmeta, *py1, *py2;
+            int32_t bx  = tf_vk_l0_alloc(vk, (size_t)2 * K * 4, &px);
+            int32_t bw  = tf_vk_l0_alloc(vk, (size_t)N * rb, &pw);
+            int32_t bq4 = tf_vk_l0_alloc(vk, (size_t)N * (K / 2u), &pq4);
+            int32_t by1 = tf_vk_l0_alloc(vk, (size_t)2 * YS * 2, &py1);
+            int32_t by2 = tf_vk_l0_alloc(vk, (size_t)2 * YS * 2, &py2);
+            for (size_t i = 0; i < (size_t)2 * K; ++i) ((float *)px)[i] = randf(-1.2f, 1.2f);
+
+            int8_t *vals = (int8_t *)malloc((size_t)N * K);
+            uint16_t *scales = (uint16_t *)malloc((size_t)N * NG * 2u);
+            uint32_t *row_offs = (uint32_t *)malloc((size_t)N * 4u);
+            size_t max_esc_words = ((size_t)N * K + 7u) / 8u + 4u;
+            uint32_t *esc_buf = (uint32_t *)calloc(max_esc_words, 4u);
+            const int8_t esc_levels[12] = { 8, -8, 9, -9, 11, -11, 12, -12, 14, -14, 17, -17 };
+            uint32_t total_esc = 0u;
+            uint32_t *q4_u32 = (uint32_t *)pq4;
+
+            for (uint32_t r = 0; r < N; ++r) {
+                row_offs[r] = total_esc;
+                for (uint32_t g = 0; g < NG; ++g) {
+                    scales[(size_t)r * NG + g] = f32_to_f16(randf(0.005f, 0.04f));
+                }
+                for (uint32_t c = 0; c < K; ++c) {
+                    int lv;
+                    if (r == 0u) {
+                        /* All non-escape values in [-7..+7] */
+                        lv = (int)(xorshift32() % 15u) - 7;
+                    } else if (r == 1u) {
+                        /* 100% escape values cycling all 12 escape levels */
+                        lv = esc_levels[(c + ki) % 12u];
+                    } else if (r == 2u) {
+                        /* Dense straddling escapes: 5 escapes per 8-nibble word */
+                        lv = ((c & 7u) < 5u) ? esc_levels[(c * 7u) % 12u] : ((int)(c & 7u) - 6);
+                    } else {
+                        int t0 = (int)(xorshift32() % 3u) - 1;
+                        int t1 = (int)(xorshift32() % 3u) - 1;
+                        int t2 = (int)(xorshift32() % 3u) - 1;
+                        lv = 9 * t0 + 5 * t1 + 3 * t2;
+                    }
+                    vals[(size_t)r * K + c] = (int8_t)lv;
+                }
+                pack_p953_5b_row(vals + (size_t)r * K, scales + (size_t)r * NG, K, (uint8_t *)pw + (size_t)r * rb);
+                for (uint32_t jw = 0; jw < K / 8u; ++jw) {
+                    uint32_t qw = 0u;
+                    for (uint32_t p = 0; p < 8u; ++p) {
+                        int v = vals[(size_t)r * K + jw * 8u + p];
+                        uint32_t nib;
+                        if (v >= -7 && v <= 7) {
+                            nib = ((uint32_t)v) & 0xFu;
+                        } else {
+                            uint32_t neg = (v < 0) ? 8u : 0u;
+                            int av = (v < 0) ? -v : v;
+                            uint32_t midx = (av == 8) ? 0u : (av == 9) ? 1u : (av == 11) ? 2u :
+                                            (av == 12) ? 3u : (av == 14) ? 4u : 5u;
+                            uint32_t ec = neg | midx;
+                            esc_buf[total_esc >> 3u] |= ec << ((total_esc & 7u) << 2u);
+                            total_esc++;
+                            nib = 0x8u;
+                        }
+                        qw |= nib << (p * 4u);
+                    }
+                    q4_u32[(size_t)r * (K / 8u) + jw] = qw;
+                }
+            }
+            size_t esc_words_used = (total_esc + 7u) / 8u;
+            size_t row_off_base = (size_t)N * sc_stride;
+            size_t esc_base = row_off_base + N;
+            size_t meta_words = esc_base + esc_words_used + 2u;
+            int32_t bmeta = tf_vk_l0_alloc(vk, meta_words * 4u, &pmeta);
+            uint32_t *mu = (uint32_t *)pmeta;
+            for (uint32_t r = 0; r < N; ++r) {
+                for (uint32_t si = 0; si < sc_stride; ++si) {
+                    uint32_t g0 = si * 2u;
+                    uint32_t lo = scales[(size_t)r * NG + g0];
+                    uint32_t hi = (g0 + 1u < NG) ? scales[(size_t)r * NG + g0 + 1u] : 0u;
+                    mu[(size_t)r * sc_stride + si] = lo | (hi << 16u);
+                }
+            }
+            memcpy(mu + row_off_base, row_offs, (size_t)N * 4u);
+            if (esc_words_used > 0) memcpy(mu + esc_base, esc_buf, esc_words_used * 4u);
+            mu[esc_base + esc_words_used] = 0u;
+            mu[esc_base + esc_words_used + 1u] = 0u;
+
+            int32_t b1[4] = { bx, bw, bw, by1 };
+            int32_t b2[4] = { bx, bq4, bmeta, by2 };
+            int32_t s_m1_old = tf_vk_l0_make_set(vk, 0,  b1, 4);
+            int32_t s_m1_esc = tf_vk_l0_make_set(vk, 34, b2, 4);
+            int32_t s_m2_old = tf_vk_l0_make_set(vk, 1,  b1, 4);
+            int32_t s_m2_esc = tf_vk_l0_make_set(vk, 35, b2, 4);
+
+            for (uint32_t act = 0; act <= 1u; ++act) {
+                memset(py1, 0xA5, (size_t)YS * 2);
+                memset(py2, 0xA5, (size_t)YS * 2);
+                PcQ8 pc1 = { N, K, OFF, act, 4u };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 0,  s_m1_old, &pc1, sizeof(pc1), (N + 3u) / 4u, 1, 1);
+                tf_vk_l0_dispatch(vk, 34, s_m1_esc, &pc1, sizeof(pc1), (N + 3u) / 4u, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "p953_gemv_esc4==v1 (K=%u,a=%u)", K, act);
+                check_bf16_vec(lbl, (const uint16_t *)py2, (const uint16_t *)py1, YS, 0);
+
+                memset(py1, 0xA5, (size_t)2 * YS * 2);
+                memset(py2, 0xA5, (size_t)2 * YS * 2);
+                PcQ8M2 pc2 = { N, K, OFF, act, 4u, YS };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 1,  s_m2_old, &pc2, sizeof(pc2), (N + 3u) / 4u, 1, 1);
+                tf_vk_l0_dispatch(vk, 35, s_m2_esc, &pc2, sizeof(pc2), (N + 3u) / 4u, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                snprintf(lbl, sizeof(lbl), "p953_gemv_esc4_m2==v1(K=%u,a=%u)", K, act);
+                check_bf16_vec(lbl, (const uint16_t *)py2, (const uint16_t *)py1, (size_t)2 * YS, 0);
+            }
+            free(vals); free(scales); free(row_offs); free(esc_buf);
+        }
+
+        /* 12d. PR 82 p953_gemv_sn64_mb_r2 vs p953_gemv_sn_m2 (0-bit exact across M=2, M=5+tok_off, M=16) */
+        {
+            const uint32_t c_n[3]   = { 256u,  259u,  256u  };
+            const uint32_t c_k[3]   = { 8192u, 2048u, 2048u };
+            const uint32_t c_act[3] = { 1u,    0u,    1u    };
+            const uint32_t c_nt[3]  = { 2u,    5u,    16u   };
+            const uint32_t c_off[3] = { 0u,    2u,    0u    };
+            for (int ci = 0; ci < 3; ++ci) {
+                uint32_t N = c_n[ci], K = c_k[ci], ACT = c_act[ci], NT = c_nt[ci], TOFF = c_off[ci];
+                uint32_t TOTAL_T = TOFF + NT, YS = N + 8u, OUT_OFF = 2u;
+                void *px, *px2, *pw, *py_ref, *py_mb;
+                int32_t bx     = tf_vk_l0_alloc(vk, (size_t)TOTAL_T * K * 4, &px);
+                int32_t bx2    = tf_vk_l0_alloc(vk, (size_t)2 * K * 4, &px2);
+                int32_t bw     = tf_vk_l0_alloc(vk, (size_t)N * p953_row_bytes(K), &pw);
+                int32_t by_ref = tf_vk_l0_alloc(vk, (size_t)2 * YS * 2, &py_ref);
+                int32_t by_mb  = tf_vk_l0_alloc(vk, (size_t)TOTAL_T * YS * 2, &py_mb);
+                for (size_t i = 0; i < (size_t)TOTAL_T * K; ++i) ((float *)px)[i] = randf(-1.0f, 1.0f);
+                gen_p953_matrix(N, K, (uint8_t *)pw, NULL);
+
+                int32_t b_ref[4] = { bx2, bw, bw, by_ref };
+                int32_t b_mb[4]  = { bx,  bw, bw, by_mb  };
+                int32_t s_ref = tf_vk_l0_make_set(vk, 3,  b_ref, 4);
+                int32_t s_mb  = tf_vk_l0_make_set(vk, 36, b_mb,  4);
+
+                /* Run p953_gemv_sn_m2 pair-by-pair into host expected buffer */
+                uint16_t *exp_y = (uint16_t *)malloc((size_t)TOTAL_T * YS * 2);
+                memset(exp_y, 0xA5, (size_t)TOTAL_T * YS * 2);
+                for (uint32_t t = 0; t < NT; t += 2u) {
+                    uint32_t t0 = TOFF + t;
+                    uint32_t t1 = (t + 1u < NT) ? (TOFF + t + 1u) : t0;
+                    memcpy(px2, (const float *)px + (size_t)t0 * K, (size_t)K * 4);
+                    memcpy((float *)px2 + K, (const float *)px + (size_t)t1 * K, (size_t)K * 4);
+                    memset(py_ref, 0xA5, (size_t)2 * YS * 2);
+                    PcQ8M2 pcr = { N, K, OUT_OFF, ACT, 4u, YS };
+                    tf_vk_l0_begin(vk);
+                    tf_vk_l0_dispatch(vk, 3, s_ref, &pcr, sizeof(pcr), N, 1, 1);
+                    tf_vk_l0_submit_wait(vk);
+                    memcpy(exp_y + (size_t)t0 * YS, py_ref, (size_t)YS * 2);
+                    if (t + 1u < NT) memcpy(exp_y + (size_t)t1 * YS, (const uint16_t *)py_ref + YS, (size_t)YS * 2);
+                }
+
+                memset(py_mb, 0xA5, (size_t)TOTAL_T * YS * 2);
+                PcMb pcm = { N, K, OUT_OFF, ACT, 4u, YS, NT, TOFF };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 36, s_mb, &pcm, sizeof(pcm), (N + 3u) / 4u, (NT + 3u) / 4u, 1);
+                tf_vk_l0_submit_wait(vk);
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "p953_sn64_mb_r2==sn_m2(M=%u,o=%u)", NT, TOFF);
+                check_bf16_vec(lbl, (const uint16_t *)py_mb, exp_y, (size_t)TOTAL_T * YS, 0);
+                free(exp_y);
+            }
+        }
+    }
+
     tf_vk_l0_close(vk);
-    printf("=== ALL 32 DENSE TERNARY + COOP-BODY + M2 FUSED LORA + V2 BIT-EXACT KERNELS PASSED ===\n");
+    printf("=== ALL 37 DENSE TERNARY + COOP-BODY + M2 FUSED LORA + V2/R2 BIT-EXACT KERNELS PASSED ===\n");
     return 0;
 }

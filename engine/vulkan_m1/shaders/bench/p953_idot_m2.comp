@@ -1,0 +1,156 @@
+#version 450
+#extension GL_EXT_integer_dot_product : require
+#include "../common.glsl"
+#include "../p953_common.glsl"
+
+// Bench candidate (Ask #2d): Integer accumulation (DP4A dotPacked4x8EXT) with ONE FP32 scale
+// multiply per 256-weight group on production 5-bit P953 weights + INT8 quantized rotated X!
+// Note: quantizing FP32 activations X -> INT8 introduces ~0.38% rel_l2 error (NOT bit-exact).
+// Included in p953-bench to measure the exact speed vs accuracy tradeoff on Adreno 840.
+// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group (2 half-waves x 32 lanes x 2 rows/hw).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XqBuf  { int XQ4[]; };    // [2 * (K/4)] packed 4x int8
+layout(set = 0, binding = 1) readonly buffer XscBuf { float XSC[]; };  // [2 * (K/256)] per-256 scale
+layout(set = 0, binding = 2) readonly buffer WABuf  { uvec4 W_A[]; };  // aliased to P953 W
+layout(set = 0, binding = 3) readonly buffer WBBuf  { uint W_B[]; };   // aliased to P953 W
+layout(set = 0, binding = 4) writeonly buffer YBuf  { uint16_t Y[]; }; // [2 * y_stride]
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+} pc;
+
+int dec5_i8(uint w, int pos) {
+    int v = bitfieldExtract(int(w), pos, 5);
+    return (v == 15) ? 17 : ((v == -15) ? -17 : v);
+}
+
+int pack4_s8(uint w, int p0, int p1, int p2, int p3) {
+    return int((uint(dec5_i8(w, p0)) & 0xFFu)
+             | ((uint(dec5_i8(w, p1)) & 0xFFu) << 8u)
+             | ((uint(dec5_i8(w, p2)) & 0xFFu) << 16u)
+             | ((uint(dec5_i8(w, p3)) & 0xFFu) << 24u));
+}
+
+int pack4_s8_split(uint wa, int p0, int p1, uint wb, int p2, int p3) {
+    return int((uint(dec5_i8(wa, p0)) & 0xFFu)
+             | ((uint(dec5_i8(wa, p1)) & 0xFFu) << 8u)
+             | ((uint(dec5_i8(wb, p2)) & 0xFFu) << 16u)
+             | ((uint(dec5_i8(wb, p3)) & 0xFFu) << 24u));
+}
+
+int xor_reduce8_i32(int v) {
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint hw   = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint col0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+    if (col0 >= pc.n) return;
+
+    uint K4 = pc.k >> 2u;
+    uint NG = pc.k >> 8u;
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint row_u4  = row_bytes >> 4u;
+    uint row_u32 = row_bytes >> 2u;
+    uint wb_off  = pc.k >> 3u;
+    uint sc_off  = wb_off + (pc.k >> 5u);
+    uint G10 = pc.k >> 10u;
+    uint lgrp = lane >> 3u;     // 0..3 (4 x 256-weight groups per 32-lane iter)
+    uint lgrp_w = lgrp >> 1u;
+    bool lgrp_hi = (lgrp & 1u) != 0u;
+    bool is_glead = (lane & 7u) == 0u;
+
+    uint c0 = col0;
+    uint c1 = min(col0 + 1u, pc.n - 1u);
+    uint wa0 = c0 * row_u4, wa1 = c1 * row_u4;
+    uint wb0 = c0 * row_u32 + wb_off, wb1 = c1 * row_u32 + wb_off;
+    uint sc0 = c0 * row_u32 + sc_off, sc1 = c1 * row_u32 + sc_off;
+
+    float t0 = 0.0, t1 = 0.0, u0 = 0.0, u1 = 0.0;
+
+    for (uint g10 = 0u; g10 < G10; ++g10) {
+        uint wi = (g10 << 5u) + lane;
+        uint xi = wi << 3u;
+        uint grp = (g10 << 2u) + lgrp;
+        uint sci = (g10 << 1u) + lgrp_w;
+
+        uvec4 w0a = W_A[wa0 + wi], w1a = W_A[wa1 + wi];
+        int ia0 = 0, ib0 = 0, ia1 = 0, ib1 = 0;
+        int xa, xb, pw;
+
+        xa = XQ4[xi + 0u]; xb = XQ4[K4 + xi + 0u];
+        pw = pack4_s8(w0a.x, 0, 5, 10, 15); ia0 = dotPacked4x8EXT(pw, xa) + ia0; ib0 = dotPacked4x8EXT(pw, xb) + ib0;
+        pw = pack4_s8(w1a.x, 0, 5, 10, 15); ia1 = dotPacked4x8EXT(pw, xa) + ia1; ib1 = dotPacked4x8EXT(pw, xb) + ib1;
+
+        xa = XQ4[xi + 1u]; xb = XQ4[K4 + xi + 1u];
+        pw = pack4_s8_split(w0a.x, 20, 25, w0a.y, 0, 5); ia0 = dotPacked4x8EXT(pw, xa) + ia0; ib0 = dotPacked4x8EXT(pw, xb) + ib0;
+        pw = pack4_s8_split(w1a.x, 20, 25, w1a.y, 0, 5); ia1 = dotPacked4x8EXT(pw, xa) + ia1; ib1 = dotPacked4x8EXT(pw, xb) + ib1;
+
+        xa = XQ4[xi + 2u]; xb = XQ4[K4 + xi + 2u];
+        pw = pack4_s8(w0a.y, 10, 15, 20, 25); ia0 = dotPacked4x8EXT(pw, xa) + ia0; ib0 = dotPacked4x8EXT(pw, xb) + ib0;
+        pw = pack4_s8(w1a.y, 10, 15, 20, 25); ia1 = dotPacked4x8EXT(pw, xa) + ia1; ib1 = dotPacked4x8EXT(pw, xb) + ib1;
+
+        xa = XQ4[xi + 3u]; xb = XQ4[K4 + xi + 3u];
+        pw = pack4_s8(w0a.z, 0, 5, 10, 15); ia0 = dotPacked4x8EXT(pw, xa) + ia0; ib0 = dotPacked4x8EXT(pw, xb) + ib0;
+        pw = pack4_s8(w1a.z, 0, 5, 10, 15); ia1 = dotPacked4x8EXT(pw, xa) + ia1; ib1 = dotPacked4x8EXT(pw, xb) + ib1;
+
+        xa = XQ4[xi + 4u]; xb = XQ4[K4 + xi + 4u];
+        pw = pack4_s8_split(w0a.z, 20, 25, w0a.w, 0, 5); ia0 = dotPacked4x8EXT(pw, xa) + ia0; ib0 = dotPacked4x8EXT(pw, xb) + ib0;
+        pw = pack4_s8_split(w1a.z, 20, 25, w1a.w, 0, 5); ia1 = dotPacked4x8EXT(pw, xa) + ia1; ib1 = dotPacked4x8EXT(pw, xb) + ib1;
+
+        xa = XQ4[xi + 5u]; xb = XQ4[K4 + xi + 5u];
+        pw = pack4_s8(w0a.w, 10, 15, 20, 25); ia0 = dotPacked4x8EXT(pw, xa) + ia0; ib0 = dotPacked4x8EXT(pw, xb) + ib0;
+        pw = pack4_s8(w1a.w, 10, 15, 20, 25); ia1 = dotPacked4x8EXT(pw, xa) + ia1; ib1 = dotPacked4x8EXT(pw, xb) + ib1;
+
+        uint w0b = W_B[wb0 + wi], w1b = W_B[wb1 + wi];
+        xa = XQ4[xi + 6u]; xb = XQ4[K4 + xi + 6u];
+        pw = pack4_s8(w0b, 0, 5, 10, 15); ia0 = dotPacked4x8EXT(pw, xa) + ia0; ib0 = dotPacked4x8EXT(pw, xb) + ib0;
+        pw = pack4_s8(w1b, 0, 5, 10, 15); ia1 = dotPacked4x8EXT(pw, xa) + ia1; ib1 = dotPacked4x8EXT(pw, xb) + ib1;
+
+        uint h0 = p953_hi10(w0a, w0b), h1 = p953_hi10(w1a, w1b);
+        xa = XQ4[xi + 7u]; xb = XQ4[K4 + xi + 7u];
+        pw = pack4_s8_split(w0b, 20, 25, h0, 0, 5); ia0 = dotPacked4x8EXT(pw, xa) + ia0; ib0 = dotPacked4x8EXT(pw, xb) + ib0;
+        pw = pack4_s8_split(w1b, 20, 25, h1, 0, 5); ia1 = dotPacked4x8EXT(pw, xa) + ia1; ib1 = dotPacked4x8EXT(pw, xb) + ib1;
+
+        // Reduce 8 lanes = full 256-weight group in int32, then ONE FP32 scale multiply per group!
+        ia0 = xor_reduce8_i32(ia0); ib0 = xor_reduce8_i32(ib0);
+        ia1 = xor_reduce8_i32(ia1); ib1 = xor_reduce8_i32(ib1);
+        if (is_glead) {
+            vec2 s0p = unpackHalf2x16(W_B[sc0 + sci]);
+            vec2 s1p = unpackHalf2x16(W_B[sc1 + sci]);
+            float d0 = lgrp_hi ? s0p.y : s0p.x;
+            float d1 = lgrp_hi ? s1p.y : s1p.x;
+            float xsa = XSC[grp];
+            float xsb = XSC[NG + grp];
+            t0 = fma(float(ia0), d0 * xsa, t0);
+            u0 = fma(float(ib0), d0 * xsb, u0);
+            t1 = fma(float(ia1), d1 * xsa, t1);
+            u1 = fma(float(ib1), d1 * xsb, u1);
+        }
+    }
+
+    // Reduce the 4 group leaders (lanes 0, 8, 16, 24)
+    t0 += subgroupShuffleXor(t0, 16u); t0 += subgroupShuffleXor(t0, 8u);
+    u0 += subgroupShuffleXor(u0, 16u); u0 += subgroupShuffleXor(u0, 8u);
+    t1 += subgroupShuffleXor(t1, 16u); t1 += subgroupShuffleXor(t1, 8u);
+    u1 += subgroupShuffleXor(u1, 16u); u1 += subgroupShuffleXor(u1, 8u);
+
+    if (lane == 0u) {
+        Y[pc.out_offset + col0] = to_bf16(t0);
+        Y[pc.y_stride + pc.out_offset + col0] = to_bf16(u0);
+        if (col0 + 1u < pc.n) {
+            Y[pc.out_offset + col0 + 1u] = to_bf16(t1);
+            Y[pc.y_stride + pc.out_offset + col0 + 1u] = to_bf16(u1);
+        }
+    }
+}

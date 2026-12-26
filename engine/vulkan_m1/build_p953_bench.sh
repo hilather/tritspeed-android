@@ -24,10 +24,12 @@ compile_bench_shaders() {
     q4_gemv q4_gemv_m2 q4_gemv_sn_m2 hc_up_mix_q4_m2 shared_gate_up_act_q4_m2 q4_gemv_m2_lora \
     p953_gemv p953_gemv_m2 p953_gemv_sn_m2 hc_up_mix_p953_m2 shared_gate_up_act_p953_m2 p953_gemv_m2_lora ts_rot_bf16 \
     p953_gemv_v2 p953_gemv_m2_v2 p953_gemv_sn_m2_v2 hc_up_mix_p953_m2_v2 hc_up_mix_p953_rot_m2 \
-    shared_gate_up_act_p953_m2_v2 p953_gemv_m2_lora_v2 ts_rot_bf16_2048; do
+    shared_gate_up_act_p953_m2_v2 p953_gemv_m2_lora_v2 ts_rot_bf16_2048 \
+    p953_gemv_m2_4r p953_gemv_sn_m2_1r p953_gemv_esc4 p953_gemv_esc4_m2; do
     "$_glslc" --target-env=vulkan1.2 -O "$SCRIPT_DIR/shaders/$s.comp" -o "$SCRIPT_DIR/shaders/spv/$s.spv"
   done
-  for s in p953_gguf_b256 p953_gguf_b256_m2 p953_5b_m2_fast p953_5b_m2_stream; do
+  for s in p953_gguf_b256 p953_gguf_b256_m2 p953_5b_m2_fast p953_5b_m2_stream \
+    p953_bitplane_addsub_m2 p953_bitplane_fused_m2 p953_idot_m2; do
     "$_glslc" --target-env=vulkan1.2 -O "$SCRIPT_DIR/shaders/bench/$s.comp" -o "$SCRIPT_DIR/shaders/spv/$s.spv"
   done
 }
