@@ -2315,7 +2315,7 @@ const ExpertCache = struct {
                 .layer = job.layer,
                 .eid = job.eid,
                 .pslot = job.pslot,
-                .proj_idx = job.proj_idx,
+                .proj_idx = @intCast(job.proj_idx),
                 .chunk_idx = job.chunk_idx,
                 .is_stage = (job.is_stage != 0),
             };
@@ -2772,6 +2772,11 @@ const ExpertCache = struct {
                 }
                 cur = ec.lru_prev[cu];
             }
+            for (lo..hi) |i| {
+                if (ec.perm_pinned.len > 0 and ec.perm_pinned[i]) continue;
+                if (ec.pfq != null and c.pfq_slot_is_inflight(ec.pfq, @intCast(i)) != 0) continue;
+                return @intCast(i);
+            }
             return @intCast(lo);
         }
         return ec.evictVictim(prot);
@@ -2854,7 +2859,7 @@ const ExpertCache = struct {
                     .layer = @intCast(layer),
                     .eid = @intCast(eid),
                     .pslot = @intCast(pslot),
-                    .proj_idx = @intCast(pidx),
+                    .proj_idx = pidx,
                 };
                 n += 1;
             }
@@ -2865,7 +2870,7 @@ const ExpertCache = struct {
                 .layer = @intCast(layer),
                 .eid = @intCast(eid),
                 .pslot = @intCast(pslot),
-                .proj_idx = @intCast(pidx),
+                .proj_idx = pidx,
             };
             n += 1;
         }
@@ -2926,7 +2931,7 @@ const ExpertCache = struct {
                 }
             }
             var jobs_buf: [16]c.PfqJob = undefined;
-            const bid = if (n_wait < picks.len) c.pfq_next_batch_id(q) else 0;
+            var bid: u32 = 0;
             for (picks, 0..) |eid, i| {
                 if (protected[i] >= 0) continue;
                 const key: usize = layer * 256 + eid;
@@ -2938,6 +2943,7 @@ const ExpertCache = struct {
                     ec.slot_key[psu] = -1;
                 }
                 protected[i] = pslot;
+                if (bid == 0) bid = c.pfq_next_batch_id(q);
                 const nj = ec.buildPfqJobsForExpert(layer, eid, psu, 2, &jobs_buf);
                 if (c.pfq_enqueue_slot(q, @intCast(psu), @intCast(key), 0, c.PFQ_PRIO_DEMAND, bid, @intCast(layer), &jobs_buf, @intCast(nj)) != 0) {
                     return error.ExpertReadFailed;
@@ -2955,6 +2961,7 @@ const ExpertCache = struct {
                     return error.ExpertReadFailed;
                 }
                 for (0..n_wait) |wi| {
+                    if (ok_arr[wi] == 0) return error.ExpertReadFailed;
                     const psu: usize = wait_slots[wi];
                     const key = wait_keys[wi];
                     ec.slot_key[psu] = @intCast(key);
@@ -3901,6 +3908,7 @@ const ExpertCache = struct {
         }
         const smap = ec.b_slot_map.asU32();
         for (0..st.n_wait) |wi| {
+            if (ok_arr[wi] == 0) return error.ExpertReadFailed;
             const psu: usize = st.wait_slots[wi];
             const key = st.wait_keys[wi];
             ec.slot_key[psu] = @intCast(key);
@@ -5634,7 +5642,7 @@ pub const VkQwen4Engine = struct {
     pf_full_chain: bool = false,
     pf_xstep_on: bool = false,
     pf_xstep_budget_bytes: usize = 8 * 1024 * 1024,
-    last_step_l012_picks: [3][16]u32 = @splat(@splat(0)),
+    last_step_l012_picks: [3][16]u32 = @splat(@as([16]u32, @splat(0))),
     last_step_l012_cnt: [3]usize = @splat(0),
     router0_w_bf16: []u16 = &.{},
     router0_absent: [256]bool = @splat(false),
@@ -11881,7 +11889,7 @@ pub const VkQwen4Engine = struct {
                 }
                 for (picks1_u32[0..eng.TK]) |e1| {
                     var dup = false;
-                    for (eng.last_step_l012_picks[L][0..uc]) |u0| if (u0 == e1) {
+                    for (eng.last_step_l012_picks[L][0..uc]) |prev_e| if (prev_e == e1) {
                         dup = true;
                         break;
                     };
@@ -12259,9 +12267,8 @@ pub const VkQwen4Engine = struct {
             if (st_on) step_timing.record_ns += st_s0 - st_d1;
             // Spec §4.4: When layer 39 is submitted directly (not chained), issue cross-step reads for next step's
             // layers 0-2 BEFORE submit_wait so they stream during layer 39 GPU + post-step + MTP (~10-12 ms window).
-            // If layer 39 was chained, defer launch until right after submit_wait so K2S evictions never abort the chain.
+            // If layer 39 was chained, defer launch until after chain verification confirms layer 39 actually completed.
             const launch_xstep_pre = (L + 1 == eng.mc.layers and !chained_final and eng.pf_xstep_on and eng.ec.pfq != null and eng.pfActive());
-            const launch_xstep_post = (chained_final and eng.pf_xstep_on and eng.ec.pfq != null and eng.pfActive());
             if (launch_xstep_pre) {
                 const st_xp0: u64 = if (st_on) nowNs() else 0;
                 var xs_budget: usize = eng.pf_xstep_budget_bytes;
@@ -12270,7 +12277,7 @@ pub const VkQwen4Engine = struct {
                     if (cnt == 0 or xs_budget == 0) continue;
                     const prio: u8 = if (xl == 0) c.PFQ_PRIO_PF_D1 else c.PFQ_PRIO_PF_D2;
                     const s0 = eng.last_step_l012_picks[xl][0..cnt];
-                    const s1 = if (xl == 0) s0 else s0[0..0];
+                    const s1: []const u32 = if (xl == 0) s0 else &.{};
                     _ = eng.ec.planAndLaunchPrefetchQueue(xl, s0, s1, 8, eng.pf_guard, false, prio, &xs_budget);
                 }
                 if (st_on) step_timing.prefetch_ns += nowNs() - st_xp0;
@@ -12295,19 +12302,6 @@ pub const VkQwen4Engine = struct {
             if (st_on) {
                 step_timing.gpu_ns += nowNs() - st_s0;
                 step_timing.submits += 1;
-            }
-            if (launch_xstep_post) {
-                const st_xp0: u64 = if (st_on) nowNs() else 0;
-                var xs_budget: usize = eng.pf_xstep_budget_bytes;
-                for (0..@min(@as(usize, 3), eng.mc.layers)) |xl| {
-                    const cnt = eng.last_step_l012_cnt[xl];
-                    if (cnt == 0 or xs_budget == 0) continue;
-                    const prio: u8 = if (xl == 0) c.PFQ_PRIO_PF_D1 else c.PFQ_PRIO_PF_D2;
-                    const s0 = eng.last_step_l012_picks[xl][0..cnt];
-                    const s1 = if (xl == 0) s0 else s0[0..0];
-                    _ = eng.ec.planAndLaunchPrefetchQueue(xl, s0, s1, 8, eng.pf_guard, false, prio, &xs_budget);
-                }
-                if (st_on) step_timing.prefetch_ns += nowNs() - st_xp0;
             }
             if (gp_any) {
                 var tms: [17]f64 = undefined;
@@ -12384,6 +12378,19 @@ pub const VkQwen4Engine = struct {
                 }
             }
             L += advance;
+            if (chained_final and L >= eng.mc.layers and eng.pf_xstep_on and eng.ec.pfq != null and eng.pfActive()) {
+                const st_xp0: u64 = if (st_on) nowNs() else 0;
+                var xs_budget: usize = eng.pf_xstep_budget_bytes;
+                for (0..@min(@as(usize, 3), eng.mc.layers)) |xl| {
+                    const cnt = eng.last_step_l012_cnt[xl];
+                    if (cnt == 0 or xs_budget == 0) continue;
+                    const prio: u8 = if (xl == 0) c.PFQ_PRIO_PF_D1 else c.PFQ_PRIO_PF_D2;
+                    const s0 = eng.last_step_l012_picks[xl][0..cnt];
+                    const s1: []const u32 = if (xl == 0) s0 else &.{};
+                    _ = eng.ec.planAndLaunchPrefetchQueue(xl, s0, s1, 8, eng.pf_guard, false, prio, &xs_budget);
+                }
+                if (st_on) step_timing.prefetch_ns += nowNs() - st_xp0;
+            }
         }
         if (eng.ec.pfq) |pfq_ptr| {
             if (!eng.pf_xstep_on) _ = c.pfq_cancel_stale_layers(pfq_ptr, 40);
@@ -12464,28 +12471,28 @@ pub const VkQwen4Engine = struct {
     /// so they stream concurrently with post-step work and MTP (~10 ms window).
     pub fn prefetchCrossStepFromTokens(eng: *VkQwen4Engine, tok0: u32, draft_tok: ?u32) void {
         if (!eng.pf_xstep_on or eng.ec.pfq == null or !eng.pfActive() or eng.router0_w_bf16.len == 0) return;
+        var fb0: [4096]u16 = undefined;
+        var fb1: [4096]u16 = undefined;
+        if (eng.D > fb0.len) return;
         const d_bytes: usize = @as(usize, eng.D) * 2;
-        if (d_bytes > 8192) return;
-        var fb0: [8192]u8 align(2) = undefined;
-        var fb1: [8192]u8 align(2) = undefined;
-        const raw0 = eng.ec.lookupEmbCached(&eng.r, tok0, d_bytes, fb0[0..d_bytes]) catch return;
-        if (raw0.ptr != &fb0) @memcpy(fb0[0..d_bytes], raw0);
-        const emb0: []const u16 = @as([*]const u16, @ptrCast(&fb0))[0..eng.D];
+        const fb0_bytes: []u8 = std.mem.sliceAsBytes(fb0[0..eng.D]);
+        const raw0 = eng.ec.lookupEmbCached(&eng.r, tok0, d_bytes, fb0_bytes) catch return;
+        if (raw0.ptr != fb0_bytes.ptr) @memcpy(fb0_bytes, raw0);
         var p0: [16]u32 = undefined;
-        const n0 = perf_runtime.cpuRouter0TopK(eng.router0_w_bf16, emb0, eng.NE, eng.D, eng.TK, &eng.router0_absent, &p0);
+        const n0 = perf_runtime.cpuRouter0TopK(eng.router0_w_bf16, fb0[0..eng.D], eng.NE, eng.D, eng.TK, &eng.router0_absent, &p0);
         if (n0 == 0) return;
 
         var p1: [16]u32 = undefined;
         var n1: usize = 0;
         if (draft_tok) |dt| {
-            if (eng.ec.lookupEmbCached(&eng.r, dt, d_bytes, fb1[0..d_bytes])) |raw1| {
-                if (raw1.ptr != &fb1) @memcpy(fb1[0..d_bytes], raw1);
-                const emb1: []const u16 = @as([*]const u16, @ptrCast(&fb1))[0..eng.D];
-                n1 = perf_runtime.cpuRouter0TopK(eng.router0_w_bf16, emb1, eng.NE, eng.D, eng.TK, &eng.router0_absent, &p1);
+            const fb1_bytes: []u8 = std.mem.sliceAsBytes(fb1[0..eng.D]);
+            if (eng.ec.lookupEmbCached(&eng.r, dt, d_bytes, fb1_bytes)) |raw1| {
+                if (raw1.ptr != fb1_bytes.ptr) @memcpy(fb1_bytes, raw1);
+                n1 = perf_runtime.cpuRouter0TopK(eng.router0_w_bf16, fb1[0..eng.D], eng.NE, eng.D, eng.TK, &eng.router0_absent, &p1);
             } else |_| {}
         }
         var xs_budget: usize = eng.pf_xstep_budget_bytes;
-        const pf1_slice: []const u32 = if (n1 > 0) p1[0..n1] else p0[0..0];
+        const pf1_slice: []const u32 = if (n1 > 0) p1[0..n1] else &.{};
         _ = eng.ec.planAndLaunchPrefetchQueue(0, p0[0..n0], pf1_slice, eng.pf_max, eng.pf_guard, eng.pf_shared_only, c.PFQ_PRIO_PF_D1, &xs_budget);
     }
 
