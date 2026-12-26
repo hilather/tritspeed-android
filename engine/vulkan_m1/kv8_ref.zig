@@ -325,7 +325,17 @@ test "kv8 scale boundaries, quiet blocks, outliers, FWHT-256, g=8, and Kv8Config
     const c_rot = Kv8Config.parse("1", "1", null, "16", "128");
     try std.testing.expect(c_rot.k_rot and c_rot.sink_n == 16 and c_rot.recent_w == 128 and c_rot.ringW() == 256);
 
-    // FWHT-256 orthogonality (H^2 = I) and outlier dispersion
+    // FWHT-256 orthogonality (H^2 = I, L2 norm conservation) and exact spike dispersion:
+    // 1. Pure impulse: a 50.0 spike at index 17 disperses uniformly to |H*spike[i]| == 50.0 / 16.0 == 3.125.
+    var spike: [256]f32 = @splat(0.0);
+    spike[17] = 50.0;
+    var h_spike: [256]f32 = undefined;
+    fwht256(&spike, &h_spike);
+    for (0..256) |i| {
+        try std.testing.expect(@abs(@abs(h_spike[i]) - 3.125) < 1e-6);
+    }
+
+    // 2. Composite vector: sin(i*0.37) (max |H*sin| = 6.712) + 50.0 spike (max 3.125) -> max |Hx| = 9.655 < 50.0 * 0.20.
     var x: [256]f32 = @splat(0.0);
     for (0..256) |i| x[i] = @sin(@as(f32, @floatFromInt(i)) * 0.37);
     x[17] = 50.0;
@@ -335,29 +345,42 @@ test "kv8 scale boundaries, quiet blocks, outliers, FWHT-256, g=8, and Kv8Config
     fwht256(&hx, &hhx);
     var max_inv_err: f32 = 0.0;
     var max_hx: f32 = 0.0;
+    var norm2_x: f64 = 0.0;
+    var norm2_hx: f64 = 0.0;
     for (0..256) |i| {
         max_inv_err = @max(max_inv_err, @abs(hhx[i] - x[i]));
         max_hx = @max(max_hx, @abs(hx[i]));
+        norm2_x += @as(f64, x[i]) * @as(f64, x[i]);
+        norm2_hx += @as(f64, hx[i]) * @as(f64, hx[i]);
     }
     try std.testing.expect(max_inv_err < 1e-4);
-    try std.testing.expect(max_hx < 5.0); // 50.0 spike dispersed down to < 5.0!
+    try std.testing.expect(@abs(norm2_hx - norm2_x) / norm2_x < 1e-5);
+    try std.testing.expect(max_hx < 50.0 * 0.20); // >5x peak reduction (actual 9.655 vs 50.0)
 
-    // g=8 isolates channel outlier much better than g=32
+    // Both K_ROT (FWHT-256 + g=32) and K_G8 (g=8) cut quantization MSE dramatically vs baseline g=32
     var q32: [KV8_STRIDE_U32]u32 = undefined;
     var y32: [256]f32 = undefined;
+    var qrot: [KV8_STRIDE_U32]u32 = undefined;
+    var yrot: [256]f32 = undefined;
     var q8: [KV8_G8_STRIDE_U32]u32 = undefined;
     var y8: [256]f32 = undefined;
     quantHead(&x, &q32);
     dequantHead(&q32, &y32);
+    quantHead(&hx, &qrot);
+    dequantHead(&qrot, &yrot);
     quantHeadG8(&x, &q8);
     dequantHeadG8(&q8, &y8);
     var e32: f64 = 0;
+    var erot: f64 = 0;
     var e8: f64 = 0;
     for (0..256) |i| {
         const d32: f64 = y32[i] - x[i];
+        const drot: f64 = yrot[i] - hx[i];
         const d8: f64 = y8[i] - x[i];
         e32 += d32 * d32;
+        erot += drot * drot;
         e8 += d8 * d8;
     }
-    try std.testing.expect(e8 < e32 * 0.5);
+    try std.testing.expect(erot < e32 * 0.15); // actual ratio ~0.0604 (>16x lower MSE)
+    try std.testing.expect(e8 < e32 * 0.5); // actual ratio ~0.1638 (>6x lower MSE)
 }

@@ -318,7 +318,7 @@ if [ "$MODE" = "r4" ] || [ "$MODE" = "all" ] || [ "$MODE" = "kl" ]; then
     run_arm "11k_kv8_krot"   "kv8_krot"   1 "$CTX_LONG_EFF" "msg_long.json" "$GEN_TOKS" "TF_VK_EVAL_TAIL_LOGITS=$WORK_DIR/kl_11k_kv8_krot.bin TF_VK_EVAL_TAIL_N=$TAIL_N TF_VK_EVAL_TAIL_AND_GEN=1"
     run_arm "11k_kv8_kg8"    "kv8_kg8"    1 "$CTX_LONG_EFF" "msg_long.json" "$GEN_TOKS" "TF_VK_EVAL_TAIL_LOGITS=$WORK_DIR/kl_11k_kv8_kg8.bin TF_VK_EVAL_TAIL_N=$TAIL_N TF_VK_EVAL_TAIL_AND_GEN=1"
     run_arm "11k_kv8_sr"     "kv8_sr"     1 "$CTX_LONG_EFF" "msg_long.json" "$GEN_TOKS" "TF_VK_EVAL_TAIL_LOGITS=$WORK_DIR/kl_11k_kv8_sr.bin TF_VK_EVAL_TAIL_N=$TAIL_N TF_VK_EVAL_TAIL_AND_GEN=1"
-    run_arm "11k_bf16_split" "bf16_split" 1 "$CTX_LONG_EFF" "msg_long.json" "$GEN_TOKS" ""
+    run_arm "11k_bf16_split" "bf16_split" 1 "$CTX_LONG_EFF" "msg_long.json" "$GEN_TOKS" "TF_VK_EVAL_TAIL_LOGITS=$WORK_DIR/kl_11k_bf16_split.bin TF_VK_EVAL_TAIL_N=$TAIL_N TF_VK_EVAL_TAIL_AND_GEN=1"
     SHA_11K_BF16_SPL="$LAST_SHA"
     check_sha_match "11k_bf16_serial_vs_split" "$SHA_11K_BF16" "$SHA_11K_BF16_SPL"
 

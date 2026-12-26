@@ -4982,6 +4982,7 @@ pub const VkQwen4Engine = struct {
     mtp_rejected: u64 = 0,
 
     b_h: VkBuf,
+    b_qsa_q: VkBuf,
     b_picks: VkBuf,
     b_rlog: VkBuf,
     b_ple_emb: VkBuf,
@@ -7136,6 +7137,7 @@ pub const VkQwen4Engine = struct {
             .mtp = mtp_sets,
             .ck = ck,
             .b_h = b_h,
+            .b_qsa_q = b_qsa_q,
             .b_picks = b_picks,
             .b_rlog = b_rlog,
             .b_ple_emb = b_ple_emb,
@@ -10466,7 +10468,7 @@ pub const VkQwen4Engine = struct {
         const src = eng.b_qsa_q.asU16();
         for (0..n_tok) |k| {
             const ti = eng.qsa_diag_tok_cursor + k;
-            if (ti >= eng.qsa_diag_q_toks) break;
+            if (ti >= eng.qsa_diag_q_toks or (k + 1) * stride_tok > src.len) break;
             const dst_off = ord * layer_stride + ti * stride_tok;
             @memcpy(buf[dst_off .. dst_off + stride_tok], src[k * stride_tok .. (k + 1) * stride_tok]);
         }
@@ -10489,7 +10491,7 @@ pub const VkQwen4Engine = struct {
         const q_buf = eng.qsa_diag_q_buf orelse return;
         const n_qsa = eng.qsaLayerCount();
         const total_t: usize = eval_start + n_eval;
-        if (n_qsa == 0 or n_eval == 0 or total_t == 0) return;
+        if (n_qsa == 0 or n_eval == 0 or total_t == 0 or total_t > eng.MAX_CTX) return;
 
         const fd = std.c.open(path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
         if (fd < 0) return error.DiagOpenFailed;
@@ -12269,7 +12271,7 @@ pub const VkQwen4Engine = struct {
             step_timing.front_ns += nowNs() - st_t0;
             step_timing.submits += 1;
         }
-        eng.captureQsaDiagQ(0, if (force_accept != null and !force_accept.?) 1 else 2);
+        eng.captureQsaDiagQ(0, @as(usize, n_tok));
 
         const picks_all = eng.b_picks.asU32();
         const pick_stride_u32: usize = PICKS_STRIDE_B / 4;
@@ -12406,7 +12408,7 @@ pub const VkQwen4Engine = struct {
                 step_timing.gpu_ns += nowNs() - st_s0;
                 step_timing.submits += 1;
             }
-            if (L + 1 < eng.mc.layers) eng.captureQsaDiagQ(L + 1, if (force_accept != null and !force_accept.?) 1 else 2);
+            if (L + 1 < eng.mc.layers) eng.captureQsaDiagQ(L + 1, @as(usize, n_tok));
             if (gp) {
                 var tms: [8]f64 = undefined;
                 const nq: u32 = if (L + 1 < eng.mc.layers) 7 else 4;

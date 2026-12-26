@@ -2323,6 +2323,8 @@ static int run_vulkan_tests(void) {
                 }
                 /* M=1: attn_kv8 vs split_kv8 (chunk=64) */
                 {
+                    memset(O1, 0xaa, (size_t)NQ * HD * 2u);
+                    memset(O3, 0xcc, (size_t)NQ * HD * 2u);
                     PcQsaAttn pc_a1 = { NQ, NKV, HD, T_r4, scale };
                     PcQsaSplitQk pc_qk = { NQ, NKV, HD, T_r4 - 1u, 1u, 0u, 64u, MAX_CTX, scale };
                     PcQsaSplitV pc_v   = { NQ, NKV, HD, T_r4 - 1u, 1u, QSA_PW, 0u, MAX_CTX };
@@ -2335,6 +2337,8 @@ static int run_vulkan_tests(void) {
                 }
                 /* M=2: attn_mb_kv8 vs split_kv8 (chunk=17 unaligned) */
                 {
+                    memset(O2, 0xbb, (size_t)2u * NQ * HD * 2u);
+                    memset(O3, 0xcc, (size_t)2u * NQ * HD * 2u);
                     PcQsaAttnMb pc_am = { NQ, NKV, HD, T_r4 - 2u, 2u, QSA_PW, scale, 0u };
                     PcQsaSplitQk pc_qk = { NQ, NKV, HD, T_r4 - 2u, 2u, 0u, 17u, MAX_CTX, scale };
                     PcQsaSplitV pc_v   = { NQ, NKV, HD, T_r4 - 2u, 2u, QSA_PW, 0u, MAX_CTX };
@@ -2347,6 +2351,9 @@ static int run_vulkan_tests(void) {
                 }
                 /* M=4: attn_mb_kv8 vs chunk_mb_kv8 vs split_kv8 (chunk=64) */
                 {
+                    memset(O1, 0xaa, (size_t)4u * NQ * HD * 2u);
+                    memset(O2, 0xbb, (size_t)4u * NQ * HD * 2u);
+                    memset(O3, 0xcc, (size_t)4u * NQ * HD * 2u);
                     PcQsaAttnMb pc_am = { NQ, NKV, HD, T_r4 - 4u, 4u, QSA_PW, scale, 0u };
                     PcQsaSplitQk pc_qk = { NQ, NKV, HD, T_r4 - 4u, 4u, 0u, 64u, MAX_CTX, scale };
                     PcQsaSplitV pc_v   = { NQ, NKV, HD, T_r4 - 4u, 4u, QSA_PW, 0u, MAX_CTX };

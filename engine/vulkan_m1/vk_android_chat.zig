@@ -671,6 +671,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             }
             const eval_start = ids.len - tail_n;
             eng.reset();
+            prefill_start = 0;
             const chunk_max_ev: usize = eng.prefillChunkTokens();
             var ev_i: usize = 0;
             if (chunk_max_ev > 0 and eval_start > 0) {

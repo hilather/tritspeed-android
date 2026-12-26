@@ -1123,8 +1123,8 @@ pub fn computeLoadSig(in: LoadSigInput) u64 {
         const is_kv = std.mem.eql(u8, kv, "1") or std.mem.eql(u8, kv, "true") or std.mem.eql(u8, kv, "kv");
         const is_v = std.mem.eql(u8, kv, "v") or std.mem.eql(u8, kv, "vonly") or std.mem.eql(u8, kv, "v_only");
         if (is_kv or is_v) {
-            const k_rot = !is_v and truthyEnv(in.kv8_k_rot);
-            const k_g8 = !is_v and truthyEnv(in.kv8_k_g8);
+            const k_rot = !is_v and (if (nonEmpty(in.kv8_k_rot)) |s| (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) else false);
+            const k_g8 = !is_v and (if (nonEmpty(in.kv8_k_g8)) |s| (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true")) else false);
             const sink_n: u32 = if (nonEmpty(in.kv8_sink_n)) |s| @min(std.fmt.parseInt(u32, s, 10) catch 0, 255) else 0;
             const rec_w_raw: u32 = if (nonEmpty(in.kv8_recent_w)) |s| (std.fmt.parseInt(u32, s, 10) catch 0) else 0;
             const rec_w: u32 = if (rec_w_raw > 0) (((@max(@as(u32, 16), @min(rec_w_raw, 256)) + 3) / 4) * 4) else 0;
@@ -1217,6 +1217,7 @@ test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
     const kg = computeLoadSig(.{ .kv8 = "1", .kv8_k_g8 = "1" });
     const ks = computeLoadSig(.{ .kv8 = "1", .kv8_sink_n = "16", .kv8_recent_w = "128" });
     try std.testing.expectEqual(k1, kt);
+    try std.testing.expectEqual(k1, computeLoadSig(.{ .kv8 = "1", .kv8_k_rot = "false", .kv8_k_g8 = "0" }));
     try std.testing.expect(k1 != base and kv != base and kv != k1 and kr != k1 and kg != k1 and ks != k1);
 }
 
