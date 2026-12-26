@@ -457,13 +457,12 @@ final class SettingsSheet {
         memCard.addView(innerDivider());
 
         // Heretic & Top-6
-        boolean hereticFile = EngineSetup.hereticExpertsPackFile(activity) != null;
+        final EngineSetup.PackResolution initialPackRes = EngineSetup.resolvePack(activity);
         PhosphorTheme.PhosphorSwitch hereticSw = new PhosphorTheme.PhosphorSwitch(
                 activity, EngineSetup.hereticOn(activity), true);
         memCard.addView(switchRow(
                 "Remove refusals (Heretic)",
-                hereticFile ? "heretic_experts.tshe detected · on by default"
-                        : "Needs heretic_experts.tshe in the model folder",
+                initialPackRes.edit.oneLineStatus(),
                 hereticSw));
         memCard.addView(innerDivider());
 
@@ -958,6 +957,7 @@ final class SettingsSheet {
         }
         tAdv.addView(existingCard, spaced(0, 14));
 
+        final Runnable[] advHereticStatusRefresher = {null};
         // Registry-driven groups (§2.2, §3.2–§3.8)
         for (final AdvancedOptions.Group group : AdvancedOptions.Group.values()) {
             List<AdvancedOptions.Option> groupRows = AdvancedOptions.rowsInGroup(group);
@@ -1004,8 +1004,13 @@ final class SettingsSheet {
             for (int ri = 0; ri < groupRows.size(); ri++) {
                 final AdvancedOptions.Option opt = groupRows.get(ri);
                 if (ri > 0) groupCard.addView(innerDivider());
-                groupCard.addView(buildAdvancedOptionRow(opt, advDraftValues, activeModelDirFile,
-                        helpByAnchor, advResetRefreshers, advEditViews));
+                if (group == AdvancedOptions.Group.MODEL_QUALITY && "TF_VK_HERETIC_EXPERTS_ONLY".equals(opt.env)) {
+                    groupCard.addView(buildAdvancedHereticEditRow(activeModel, activeModelDirFile,
+                            hereticSw, advDraftValues, advResetRefreshers, advHereticStatusRefresher));
+                    groupCard.addView(innerDivider());
+                }
+                groupCard.addView(buildAdvancedOptionRow(opt, activeModel, advDraftValues, activeModelDirFile,
+                        hereticSw, helpByAnchor, advResetRefreshers, advEditViews, advHereticStatusRefresher));
             }
             tAdv.addView(groupCard, spaced(0, 14));
         }
@@ -1477,9 +1482,7 @@ final class SettingsSheet {
             case "pin_experts":
                 return EngineSetup.pinEnabled(activity) ? ("On (" + EngineSetup.pinPct(activity) + "%)") : "Off";
             case "heretic":
-                return EngineSetup.hereticOn(activity)
-                        ? (EngineSetup.hereticExpertsPackFile(activity) != null ? "On (pack present)" : "On (no pack)")
-                        : "Off";
+                return EngineSetup.resolvePack(activity).edit.oneLineStatus();
             case "top6":
                 return EngineSetup.top6(activity) ? "On (6 of 8)" : "Off (8 of 8)";
             case "dry":
@@ -1494,12 +1497,96 @@ final class SettingsSheet {
         }
     }
 
+    private static int packPartColor(EngineSetup.PartState part) {
+        if (part == null) return PhosphorTheme.TEXT_MUTED;
+        switch (part.status) {
+            case ON: return PhosphorTheme.EMERALD;
+            case REFUSED:
+            case UNREADABLE: return PhosphorTheme.DANGER_TEXT;
+            case NOT_FOUND: return PhosphorTheme.AMBER;
+            default: return PhosphorTheme.TEXT_MUTED;
+        }
+    }
+
+    private static EngineSetup.PartState packPartForEnv(EngineSetup.PackResolution res, String env) {
+        if (res == null || env == null) return null;
+        if ("TF_VK_TERNARY_BODY".equals(env)) return res.body;
+        if ("TF_VK_LORA".equals(env)) return res.lora;
+        if ("TF_VK_ROUTER_OVERRIDE".equals(env)) return res.router;
+        return null;
+    }
+
+    private LinearLayout buildAdvancedHereticEditRow(final ModelCatalog.ModelEntry activeModel,
+                                                     final File modelDir,
+                                                     final PhosphorTheme.PhosphorSwitch engineHereticSw,
+                                                     final Map<String, String> draftValues,
+                                                     final List<Runnable> resetRefreshers,
+                                                     final Runnable[] statusRefresherOut) {
+        LinearLayout box = new LinearLayout(activity);
+        box.setOrientation(LinearLayout.VERTICAL);
+        box.setPadding(0, PhosphorTheme.dp(activity, 5), 0, PhosphorTheme.dp(activity, 6));
+
+        LinearLayout top = new LinearLayout(activity);
+        top.setOrientation(LinearLayout.HORIZONTAL);
+        top.setGravity(Gravity.CENTER_VERTICAL);
+        top.addView(rowTitle("Heretic edit"), new LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f));
+        TextView chip = PhosphorTheme.pillAmber(activity, "Changes answers");
+        chip.setTextSize(9.5f);
+        LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
+        clp.setMarginEnd(PhosphorTheme.dp(activity, 8));
+        top.addView(chip, clp);
+
+        final PhosphorTheme.PhosphorSwitch advHereticSw = new PhosphorTheme.PhosphorSwitch(
+                activity, engineHereticSw.isChecked(), true);
+        top.addView(advHereticSw);
+        box.addView(top);
+
+        box.addView(rowSub("Directional refusal-removal edit pack (heretic_experts.tshe); on by default for Twinplane, off for Sinkguard."));
+
+        final TextView liveStatus = new TextView(activity);
+        liveStatus.setTextSize(11f);
+        liveStatus.setTypeface(Typeface.MONOSPACE);
+        Runnable refreshStatus = () -> {
+            EngineSetup.PackResolution pr = EngineSetup.resolvePack(
+                    activeModel, modelDir, false, advHereticSw.isChecked(), draftValues);
+            liveStatus.setText(pr.edit.oneLineStatus());
+            liveStatus.setTextColor(packPartColor(pr.edit));
+        };
+        refreshStatus.run();
+        if (statusRefresherOut != null && statusRefresherOut.length > 0) {
+            statusRefresherOut[0] = refreshStatus;
+        }
+        box.addView(liveStatus, spaced(3, 2));
+
+        TextView envTv = new TextView(activity);
+        envTv.setText("TF_VK_HERETIC_EDIT  ·  read at open (synced with Engine tab)");
+        envTv.setTextSize(10.5f);
+        envTv.setTypeface(Typeface.MONOSPACE);
+        envTv.setTextColor(PhosphorTheme.TEXT_DIM);
+        box.addView(envTv, spaced(0, 2));
+
+        advHereticSw.setOnToggleListener(on -> {
+            engineHereticSw.setCheckedSilently(on);
+            refreshStatus.run();
+        });
+        engineHereticSw.setOnToggleListener(on -> {
+            advHereticSw.setCheckedSilently(on);
+            refreshStatus.run();
+        });
+        resetRefreshers.add(refreshStatus);
+        return box;
+    }
+
     private LinearLayout buildAdvancedOptionRow(final AdvancedOptions.Option opt,
+                                                final ModelCatalog.ModelEntry activeModel,
                                                 final Map<String, String> draftValues,
                                                 final File modelDir,
+                                                final PhosphorTheme.PhosphorSwitch hereticSw,
                                                 final Map<String, String> helpByAnchor,
                                                 final List<Runnable> resetRefreshers,
-                                                final Map<String, EditText> editViews) {
+                                                final Map<String, EditText> editViews,
+                                                final Runnable[] hereticStatusRefresher) {
         LinearLayout box = new LinearLayout(activity);
         box.setOrientation(LinearLayout.VERTICAL);
         box.setPadding(0, PhosphorTheme.dp(activity, 5), 0, PhosphorTheme.dp(activity, 6));
@@ -1584,6 +1671,10 @@ final class SettingsSheet {
                 if (which == 0) draftValues.remove(opt.env);
                 else draftValues.put(opt.env, vals[which]);
                 modDot.setVisibility(opt.isModified(draftValues.get(opt.env)) ? View.VISIBLE : View.GONE);
+                if ("TF_VK_HERETIC_EXPERTS_ONLY".equals(opt.env)
+                        && hereticStatusRefresher != null && hereticStatusRefresher[0] != null) {
+                    hereticStatusRefresher[0].run();
+                }
             }));
             LinearLayout.LayoutParams plp = new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT);
@@ -1612,6 +1703,10 @@ final class SettingsSheet {
                 if (which == 0) draftValues.remove(opt.env);
                 else draftValues.put(opt.env, vals[which]);
                 modDot.setVisibility(opt.isModified(draftValues.get(opt.env)) ? View.VISIBLE : View.GONE);
+                if ("TF_VK_HERETIC_EXPERTS_ONLY".equals(opt.env)
+                        && hereticStatusRefresher != null && hereticStatusRefresher[0] != null) {
+                    hereticStatusRefresher[0].run();
+                }
             }));
             box.addView(pill, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1621,6 +1716,24 @@ final class SettingsSheet {
                 modDot.setVisibility(View.GONE);
             });
         } else if (opt.kind == AdvancedOptions.Kind.PATH_FROM_MODEL_FOLDER) {
+            final TextView livePackStatus = new TextView(activity);
+            livePackStatus.setTextSize(11f);
+            livePackStatus.setTypeface(Typeface.MONOSPACE);
+            final Runnable refreshPackStatus = () -> {
+                EngineSetup.PackResolution pr = EngineSetup.resolvePack(
+                        activeModel, modelDir, false, hereticSw.isChecked(), draftValues);
+                EngineSetup.PartState part = packPartForEnv(pr, opt.env);
+                if (part != null) {
+                    livePackStatus.setText(part.oneLineStatus());
+                    livePackStatus.setTextColor(packPartColor(part));
+                    livePackStatus.setVisibility(View.VISIBLE);
+                } else {
+                    livePackStatus.setVisibility(View.GONE);
+                }
+            };
+            refreshPackStatus.run();
+            box.addView(livePackStatus, spaced(0, 5));
+
             List<String> files = AdvancedOptions.listModelFolderFiles(modelDir, opt.fileHint);
             final List<String> valsList = new ArrayList<>();
             final List<String> labelsList = new ArrayList<>();
@@ -1648,6 +1761,7 @@ final class SettingsSheet {
                 if (which == 0) draftValues.remove(opt.env);
                 else draftValues.put(opt.env, vals[which]);
                 modDot.setVisibility(opt.isModified(draftValues.get(opt.env)) ? View.VISIBLE : View.GONE);
+                refreshPackStatus.run();
             }));
             box.addView(pill, new LinearLayout.LayoutParams(
                     ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT));
@@ -1655,6 +1769,7 @@ final class SettingsSheet {
                 sel[0] = 0;
                 valTv.setText(labels[0]);
                 modDot.setVisibility(View.GONE);
+                refreshPackStatus.run();
             });
         } else {
             int inputType = InputType.TYPE_CLASS_TEXT;

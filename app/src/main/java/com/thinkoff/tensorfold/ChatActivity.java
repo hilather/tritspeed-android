@@ -206,6 +206,7 @@ public final class ChatActivity extends Activity {
                 + "GPU self-check: " + verdict
                 + (getPreferences(0).getBoolean(GPU_CHECK_OVERRIDE, false) ? " (Try anyway on)" : "") + "\n"
                 + "Self-check answer (expected to contain Helsinki): " + answer + "\n"
+                + EngineSetup.resolvePack(this).formatLogLine() + "\n"
                 + formatAdvancedDiagnosticsBlock();
     }
 
@@ -715,6 +716,17 @@ public final class ChatActivity extends Activity {
             Toast.makeText(this, "Wait for the current answer to finish first.", Toast.LENGTH_SHORT).show();
             return;
         }
+        final File dir = entry != null
+                ? ModelCatalog.modelDir(getExternalFilesDir(null), entry)
+                : EngineSetup.modelDir(this);
+        if (dir == null) {
+            Toast.makeText(this, "External storage unavailable.", Toast.LENGTH_LONG).show();
+            return;
+        }
+        if (entry != null && !entry.hasDownloadFiles()) {
+            runLocalPackHashCheck(entry, dir);
+            return;
+        }
         final ModelDownloader.Manifest manifest;
         try {
             if (entry != null && entry.hasDownloadFiles()) {
@@ -724,13 +736,6 @@ public final class ChatActivity extends Activity {
             }
         } catch (Exception e) {
             Toast.makeText(this, "The model file list could not be read: " + e.getMessage(), Toast.LENGTH_LONG).show();
-            return;
-        }
-        final File dir = entry != null
-                ? ModelCatalog.modelDir(getExternalFilesDir(null), entry)
-                : EngineSetup.modelDir(this);
-        if (dir == null) {
-            Toast.makeText(this, "External storage unavailable.", Toast.LENGTH_LONG).show();
             return;
         }
         final java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean(false);
@@ -781,6 +786,65 @@ public final class ChatActivity extends Activity {
                 showModelCheckReport(r, err, dir);
             });
         }, "tf-model-check").start();
+    }
+
+    private void runLocalPackHashCheck(final ModelCatalog.ModelEntry entry, final File dir) {
+        final java.util.concurrent.atomic.AtomicBoolean stop = new java.util.concurrent.atomic.AtomicBoolean(false);
+        busy = true;
+        updateActionButton();
+        TextView progress = new TextView(this);
+        progress.setTextColor(TEXT_SOFT);
+        progress.setTextSize(13f);
+        progress.setTypeface(Typeface.MONOSPACE);
+        progress.setPadding(dp(4), dp(4), dp(4), dp(4));
+        progress.setText("Checking headers & computing SHA-256…");
+        Dialog running = PhosphorTheme.showMessageSheet(
+                this,
+                "Verify files",
+                null,
+                progress,
+                false,
+                PhosphorTheme.SheetAction.danger("Stop", () -> stop.set(true)));
+        final long started = System.nanoTime();
+        final long[] lastShown = {0};
+        new Thread(() -> {
+            ModelCheck.LocalPackReport report = null;
+            String failed = null;
+            try {
+                report = ModelCheck.verifyAndHashModelFiles(dir, entry, stop, (done, total, i, n, file) -> {
+                    long now = System.nanoTime();
+                    if (now - lastShown[0] < 250_000_000L && done < total) return;
+                    lastShown[0] = now;
+                    double secs = (now - started) / 1e9;
+                    double mbs = secs > 0 ? done / 1e6 / secs : 0;
+                    String text = String.format(java.util.Locale.US, "Hashing SHA-256: %s of %s (%.0f MB/s)\nFile %d of %d: %s",
+                            ModelDownloader.formatBytes(done), ModelDownloader.formatBytes(total), mbs, i, n, file);
+                    onUi(() -> progress.setText(text));
+                });
+            } catch (Exception e) {
+                failed = e.toString();
+            }
+            final String text = report != null ? report.summary() : ("Verification failed: " + failed);
+            onUi(() -> {
+                running.dismiss();
+                busy = false;
+                updateActionButton();
+                PhosphorTheme.showMessageSheet(
+                        this,
+                        "Verify files",
+                        text,
+                        null,
+                        true,
+                        PhosphorTheme.SheetAction.ghost("Copy", () -> {
+                            ClipboardManager clip = (ClipboardManager) getSystemService(CLIPBOARD_SERVICE);
+                            if (clip != null) {
+                                clip.setPrimaryClip(ClipData.newPlainText(AppInfo.APP_NAME + " verify files", text));
+                                Toast.makeText(this, "Copied.", Toast.LENGTH_SHORT).show();
+                            }
+                        }),
+                        PhosphorTheme.SheetAction.primary("Close", null));
+            });
+        }, "tf-verify-files").start();
     }
 
     private void showModelCheckReport(ModelCheck.Report r, String err, File dir) {
@@ -1430,7 +1494,112 @@ public final class ChatActivity extends Activity {
         libraryWorker.execute(() -> LibraryIndex.ensureScheduledIfNeeded(getApplicationContext()));
         // Sweep orphaned .tfs.tmp files on worker (serialized with state saves so an active temp file is never touched).
         worker.execute(() -> StateStore.sweepOrphanedTemps(getFilesDir()));
-        if (b == null) handleIncomingShareIntent(getIntent());
+        if (b == null) {
+            if (!maybeRunEngineTestIntent(getIntent())) {
+                handleIncomingShareIntent(getIntent());
+            }
+        }
+    }
+
+    /**
+     * Debug-only adb engine-test entry point used by {@code scripts/phone-app-ternary-body.sh}:
+     *   {@code am start -n io.hilather.tritspeed/com.thinkoff.tensorfold.ChatActivity
+     *          --ez tf_engine_test true --es tf_model_id qwen4-twinplane
+     *          --es tf_prompt "..." --ei tf_max_tokens 32 --ez tf_logits_sha true}
+     * Runs {@link EngineSetup#apply} with zero pack/body/LoRA/router/edit env overrides, emits the
+     * {@code TF_PACK} log line, executes the fixed greedy prompt through {@link EngineBridge#generate},
+     * and logs {@code TF_ENGINE_TEST_DONE}.
+     */
+    private boolean maybeRunEngineTestIntent(Intent intent) {
+        if (intent == null || !intent.getBooleanExtra("tf_engine_test", false)) return false;
+        intent.removeExtra("tf_engine_test");
+        if ((getApplicationInfo().flags & android.content.pm.ApplicationInfo.FLAG_DEBUGGABLE) == 0) {
+            return false;
+        }
+        final String requestedModelId = intent.getStringExtra("tf_model_id");
+        final String promptRaw = intent.getStringExtra("tf_prompt");
+        final String promptText = (promptRaw != null && !promptRaw.trim().isEmpty())
+                ? promptRaw
+                : "Explain in two concise sentences why Helsinki is the capital of Finland.";
+        final int maxTok = Math.max(1, Math.min(256, intent.getIntExtra("tf_max_tokens", 32)));
+        final boolean wantLogitsSha = intent.getBooleanExtra("tf_logits_sha", true);
+
+        if (requestedModelId != null && !requestedModelId.trim().isEmpty()) {
+            ModelCatalog.setActiveModelId(this, requestedModelId.trim());
+            updateActiveModelViews();
+            refreshModelCheck();
+        }
+        final ModelCatalog.ModelEntry active = activeModelEntry();
+        final String modelId = active != null ? active.id : (requestedModelId == null ? "unknown" : requestedModelId.trim());
+        final String modelPath = EngineSetup.modelPath(this);
+        if (modelPath == null || !new File(modelPath).isDirectory()) {
+            android.util.Log.e("tritspeed", "TF_ENGINE_TEST_DONE model=" + modelId + " ok=0 err=model_dir_missing");
+            return true;
+        }
+        if (busy) {
+            android.util.Log.e("tritspeed", "TF_ENGINE_TEST_DONE model=" + modelId + " ok=0 err=engine_busy");
+            return true;
+        }
+        busy = true;
+        updateActionButton();
+        setStatus("Engine test (" + modelId + ")…", MAGENTA, true);
+
+        final String messagesJson;
+        try {
+            messagesJson = new JSONArray()
+                    .put(new JSONObject().put("role", "user").put("content", promptText))
+                    .toString();
+        } catch (JSONException e) {
+            busy = false;
+            updateActionButton();
+            android.util.Log.e("tritspeed", "TF_ENGINE_TEST_DONE model=" + modelId + " ok=0 err=bad_prompt_json");
+            return true;
+        }
+
+        worker.execute(() -> {
+            String error = null;
+            final StringBuilder out = new StringBuilder();
+            String prevSha = Os.getenv("TF_VK_LOGITS_SHA");
+            String prevNoReuse = Os.getenv("TF_VK_DISABLE_PREFIX_REUSE");
+            try {
+                EngineBridge.unloadEngine();
+                EngineBridge.generate(modelPath, messagesJson, () -> {
+                    EngineSetup.apply(this, false, maxTok, EngineSetup.EFFORT_OFF,
+                            0.0, EngineSetup.DEFAULT_DRY_ALLOWED, ContextWindow.DEFAULT_WINDOW, 0);
+                    if (wantLogitsSha) {
+                        try {
+                            Os.setenv("TF_VK_LOGITS_SHA", "1", true);
+                            Os.setenv("TF_VK_DISABLE_PREFIX_REUSE", "1", true);
+                        } catch (Exception ignored) {}
+                    }
+                }, delta -> {
+                    out.setLength(0);
+                    out.append(new String(delta, StandardCharsets.UTF_8));
+                });
+            } catch (Throwable t) {
+                error = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
+            } finally {
+                try {
+                    if (prevSha == null) Os.unsetenv("TF_VK_LOGITS_SHA");
+                    else Os.setenv("TF_VK_LOGITS_SHA", prevSha, true);
+                    if (prevNoReuse == null) Os.unsetenv("TF_VK_DISABLE_PREFIX_REUSE");
+                    else Os.setenv("TF_VK_DISABLE_PREFIX_REUSE", prevNoReuse, true);
+                } catch (Exception ignored) {}
+                final String finalErr = error;
+                final int outLen = out.length();
+                android.util.Log.i("tritspeed", "TF_ENGINE_TEST_DONE model=" + modelId
+                        + " ok=" + (finalErr == null ? 1 : 0)
+                        + " chars=" + outLen
+                        + (finalErr != null ? (" err=" + finalErr.replace('\n', ' ')) : ""));
+                onUi(() -> {
+                    busy = false;
+                    updateActionButton();
+                    setStatus(finalErr == null ? "Engine test complete" : "Engine test failed",
+                            finalErr == null ? DOT_READY : DOT_ERROR, false);
+                });
+            }
+        });
+        return true;
     }
 
     @Override
@@ -1458,7 +1627,9 @@ public final class ChatActivity extends Activity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleIncomingShareIntent(intent);
+        if (!maybeRunEngineTestIntent(intent)) {
+            handleIncomingShareIntent(intent);
+        }
     }
 
     @Override
@@ -4171,23 +4342,17 @@ public final class ChatActivity extends Activity {
         File activeDir = EngineSetup.modelDir(this);
         String modelKey = ModelCatalog.stateKey(active, activeDir);
         String folder = EngineSetup.modelFolder(this);
-        boolean isOnePlane = active != null && active.packKind == ModelCatalog.PackKind.ONEPLANE;
-        boolean effectiveTwoBit = !isOnePlane && fastModeOn();
-        int expBits = effectiveTwoBit ? 2 : 4;
+        EngineSetup.PackResolution packRes = EngineSetup.resolvePack(this);
+        int expBits = packRes.effectiveTwoBit ? 2 : 4;
         boolean top6 = EngineSetup.top6(this);
         boolean draft = EngineSetup.draftingOn(this);
-        File tsPack = effectiveTwoBit ? null : EngineSetup.activeModelPackFile(this);
-        String tsPath = tsPack != null ? tsPack.getAbsolutePath() : "";
-        File hereticPack = (tsPack != null && EngineSetup.hereticOn(this)
-                && (active == null || active.hereticEdit))
-                ? EngineSetup.hereticExpertsPackFile(this) : null;
-        String hereticPath = hereticPack != null ? hereticPack.getAbsolutePath() : "";
-        File bodyPack = EngineSetup.resolveTernaryBodyPack(active, activeDir);
-        String bodyPath = bodyPack != null ? bodyPack.getAbsolutePath() : "";
-        File loraPack = EngineSetup.resolveLoraAdapter(active, activeDir);
-        String loraPath = loraPack != null ? loraPack.getAbsolutePath() : "";
+        String tsPath = packRes.expertPack != null ? packRes.expertPack.getAbsolutePath() : "";
+        String hereticPath = packRes.edit.isOn() ? packRes.edit.file.getAbsolutePath() : "";
+        String bodyPath = packRes.body.isOn() ? packRes.body.file.getAbsolutePath() : "";
+        String loraPath = packRes.lora.isOn() ? packRes.lora.file.getAbsolutePath() : "";
+        String routerPath = packRes.router.isOn() ? packRes.router.file.getAbsolutePath() : "";
         String advAnsHash = AdvancedOptions.answerChangeHash(getPreferences(0), activeDir, getFilesDir());
-        boolean q2Pack = effectiveTwoBit && EngineSetup.packOn(this);
+        boolean q2Pack = packRes.effectiveTwoBit && EngineSetup.packOn(this);
         int pinPct = (EngineSetup.pinEnabled(this) && EngineSetup.pinPct(this) > 0)
                 ? EngineSetup.pinPct(this) : 0;
         String mDir = EngineSetup.modelPath(this);
@@ -4195,7 +4360,7 @@ public final class ChatActivity extends Activity {
         return modelKey + "/" + folder + "/q" + expBits + "/k" + (top6 ? 6 : 8) + "/mtp=" + (draft ? 1 : 0)
                 + "/q2=" + (q2Pack ? 1 : 0) + "/pin=" + pinPct
                 + "/ts=" + tsPath + "/heretic=" + hereticPath + "/body=" + bodyPath
-                + "/lora=" + loraPath + "/adv=" + advAnsHash + "/heat=" + heatPath;
+                + "/lora=" + loraPath + "/router=" + routerPath + "/adv=" + advAnsHash + "/heat=" + heatPath;
     }
 
     private String stateEngineBuildFingerprint() {
