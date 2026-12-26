@@ -243,6 +243,88 @@ static uint8_t *encode_bitcos1_cb8_matrix(const int8_t *trits, const uint8_t *id
     return (uint8_t *)out;
 }
 
+/* CPU expand-on-load helpers mirroring ts_gears.zig (ptq1_cb8/ptq2_cb8/bitcos1_cb8 -> ptq1_0/ptq2_0). */
+static void expand_ptq1_cb8_to_ptq1(const uint8_t *src, const uint16_t cb0[256], size_t rows, size_t cols, uint8_t *dst) {
+    size_t nb = cols / 128u;
+    size_t src_rb = cb8_row_words(nb) * 4u;
+    size_t dst_rb = nb * 28u;
+    size_t body_b = nb * 24u;
+    size_t sc_off = body_b + nb * 2u;
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t *sr = src + r * src_rb;
+        uint8_t *dr = dst + r * dst_rb;
+        const uint8_t *tails = sr + body_b;
+        const uint8_t *idxs = sr + sc_off;
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t *ob = dr + b * 28u;
+            memcpy(ob, sr + b * 24u, 24u);
+            ob[24] = tails[b * 2u + 0u];
+            ob[25] = tails[b * 2u + 1u];
+            uint16_t sc = cb0[idxs[b]];
+            ob[26] = (uint8_t)(sc & 0xFFu);
+            ob[27] = (uint8_t)(sc >> 8u);
+        }
+    }
+}
+
+static void expand_ptq2_cb8_to_ptq2(const uint8_t *src, const uint16_t cb0[256], const uint16_t cb1[256], size_t rows, size_t cols, uint8_t *dst) {
+    size_t nb = cols / 128u;
+    size_t plane_b = cb8_row_words(nb) * 4u;
+    size_t src_rb = plane_b * 2u;
+    size_t dst_rb = nb * 56u;
+    size_t body_b = nb * 24u;
+    size_t sc_off = body_b + nb * 2u;
+    for (size_t r = 0; r < rows; ++r) {
+        const uint8_t *s0 = src + r * src_rb;
+        const uint8_t *s1 = s0 + plane_b;
+        uint8_t *dr = dst + r * dst_rb;
+        for (size_t b = 0; b < nb; ++b) {
+            uint8_t *ob = dr + b * 56u;
+            memcpy(ob, s0 + b * 24u, 24u);
+            ob[24] = s0[body_b + b * 2u + 0u];
+            ob[25] = s0[body_b + b * 2u + 1u];
+            uint16_t d0 = cb0[s0[sc_off + b]];
+            ob[26] = (uint8_t)(d0 & 0xFFu);
+            ob[27] = (uint8_t)(d0 >> 8u);
+            memcpy(ob + 28u, s1 + b * 24u, 24u);
+            ob[52] = s1[body_b + b * 2u + 0u];
+            ob[53] = s1[body_b + b * 2u + 1u];
+            uint16_t d1 = cb1[s1[sc_off + b]];
+            ob[54] = (uint8_t)(d1 & 0xFFu);
+            ob[55] = (uint8_t)(d1 >> 8u);
+        }
+    }
+}
+
+static void expand_bitcos1_cb8_to_ptq1(const uint8_t *src, const uint16_t cb0[256], size_t rows, size_t cols, uint8_t *dst) {
+    const uint32_t *w = (const uint32_t *)src;
+    size_t nb = cols / 128u;
+    size_t nz_base = 1u + rows;
+    size_t sc_base = nz_base + rows * nb * 4u;
+    size_t sign_base = sc_base + ((rows * nb + 3u) >> 2u);
+    int8_t trits[128];
+    for (size_t r = 0; r < rows; ++r) {
+        uint32_t sbit = w[1u + r];
+        for (size_t b = 0; b < nb; ++b) {
+            size_t sc_idx = r * nb + b;
+            uint8_t cb_i = (uint8_t)((w[sc_base + (sc_idx >> 2u)] >> ((sc_idx & 3u) * 8u)) & 0xFFu);
+            for (size_t wi = 0; wi < 4u; ++wi) {
+                uint32_t nz = w[nz_base + (r * nb + b) * 4u + wi];
+                for (size_t bi = 0; bi < 32u; ++bi) {
+                    if (((nz >> bi) & 1u) == 0u) {
+                        trits[wi * 32u + bi] = 0;
+                    } else {
+                        uint32_t sb = (w[sign_base + (sbit >> 5u)] >> (sbit & 31u)) & 1u;
+                        trits[wi * 32u + bi] = sb ? 1 : -1;
+                        sbit++;
+                    }
+                }
+            }
+            pack_ptq1_block(trits, cb0[cb_i], dst + (r * nb + b) * 28u);
+        }
+    }
+}
+
 static size_t sidecar_size(uint32_t gu_r, uint32_t dn_r) {
     size_t tot = 0;
     if (gu_r > 0) tot += (2u * MI) * (gu_r / 8u) + D * (gu_r / 8u) + gu_r * 2u;
@@ -743,6 +825,37 @@ int main(void) {
             r_sinfo[e] = encode_sinfo(off / 4u, raw[e].buf_id, raw[e].two);
             r_scinfo[e * 2 + 0] = raw[e].sc_b ? (uint32_t)((r_gu_b + r_dn_b) / 4u) : 0u;
             r_scinfo[e * 2 + 1] = raw[e].gu_r | (raw[e].dn_r << 16);
+
+            /* Verify expand-on-load from c_wp (ptq1_cb8/ptq2_cb8) and b_wp (bitcos1_cb8) reproduces
+             * the exact FP16-scale slot bytes (0 differing bits), proving standard FP16 GPU shaders
+             * run on expanded slots produce bit-identical outputs to ref_fp16 and CB8 GPU shaders. */
+            uint8_t *exp_gu = (uint8_t *)malloc(r_gu_b);
+            uint8_t *exp_dn = (uint8_t *)malloc(r_dn_b);
+            const uint8_t *c_base = c_wp[raw[e].buf_id] + off;
+            size_t c_gu_len = (size_t)(2 * MI) * cb8_row_words(NB_GU) * 4u * (raw[e].two ? 2u : 1u);
+            if (raw[e].two) {
+                expand_ptq2_cb8_to_ptq2(c_base, cb0, cb1, 2 * MI, D, exp_gu);
+                expand_ptq2_cb8_to_ptq2(c_base + c_gu_len, cb0, cb1, D, MI, exp_dn);
+            } else {
+                expand_ptq1_cb8_to_ptq1(c_base, cb0, 2 * MI, D, exp_gu);
+                expand_ptq1_cb8_to_ptq1(c_base + c_gu_len, cb0, D, MI, exp_dn);
+            }
+            if (memcmp(exp_gu, r_gu, r_gu_b) != 0 || memcmp(exp_dn, r_dn, r_dn_b) != 0) {
+                fprintf(stderr, "FAIL [L%u e%d ptq_cb8_expand]: expanded bytes != FP16 reference\n", L, e);
+                fails++;
+            }
+            if (!raw[e].two) {
+                const uint8_t *b_base = b_wp[raw[e].buf_id] + off;
+                uint32_t b_gu_words = 0;
+                memcpy(&b_gu_words, b_base, 4u);
+                expand_bitcos1_cb8_to_ptq1(b_base, cb0, 2 * MI, D, exp_gu);
+                expand_bitcos1_cb8_to_ptq1(b_base + (size_t)b_gu_words * 4u, cb0, D, MI, exp_dn);
+                if (memcmp(exp_gu, r_gu, r_gu_b) != 0 || memcmp(exp_dn, r_dn, r_dn_b) != 0) {
+                    fprintf(stderr, "FAIL [L%u e%d bitcos_cb8_expand]: expanded bytes != FP16 reference\n", L, e);
+                    fails++;
+                }
+            }
+            free(exp_gu); free(exp_dn);
             free(r_gu); free(r_dn);
         }
 

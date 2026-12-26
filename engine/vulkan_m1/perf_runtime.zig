@@ -1052,6 +1052,7 @@ pub const LoadSigInput = struct {
     lora_path: ?[]const u8 = null,
     lora_bf16: ?[]const u8 = null,
     ts_scale_cb8: ?[]const u8 = null,
+    ts_scale_cb8_expand: ?[]const u8 = null,
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -1117,6 +1118,9 @@ pub fn computeLoadSig(in: LoadSigInput) u64 {
 
     if (truthyEnv(in.ts_scale_cb8)) {
         h.update(&[_]u8{ 0xfd, 1 });
+    }
+    if (truthyEnv(in.ts_scale_cb8_expand)) {
+        h.update(&[_]u8{ 0xfc, 1 });
     }
     return h.final();
 }
@@ -1186,6 +1190,13 @@ test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
     const l_b = computeLoadSig(.{ .lora_path = "/m/lora_b.safetensors" });
     try std.testing.expectEqual(l_a, l_a0);
     try std.testing.expect(l_a != base and l_b != base and l_a != l_b and l_a1 != l_a);
+
+    // ts_scale_cb8 and ts_scale_cb8_expand normalize empty/"0" to unset and hash distinctly when enabled
+    try std.testing.expectEqual(base, computeLoadSig(.{ .ts_scale_cb8 = "", .ts_scale_cb8_expand = "0" }));
+    const cb8_on = computeLoadSig(.{ .ts_scale_cb8 = "1" });
+    const cb8_exp = computeLoadSig(.{ .ts_scale_cb8 = "1", .ts_scale_cb8_expand = "1" });
+    const cb8_exp_only = computeLoadSig(.{ .ts_scale_cb8_expand = "1" });
+    try std.testing.expect(cb8_on != base and cb8_exp != cb8_on and cb8_exp_only != base and cb8_exp != cb8_exp_only);
 }
 
 test "resolveTopK normalizes defaults and redundant norm_k" {

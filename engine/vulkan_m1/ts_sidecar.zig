@@ -430,10 +430,24 @@ test "cross-language sidecar pack file matches Python reference" {
 
     var scale_cbs: []f32 = &.{};
     defer if (scale_cbs.len > 0) a.free(scale_cbs);
+    var scale_cbs_f16: []u16 = &.{};
+    defer if (scale_cbs_f16.len > 0) a.free(scale_cbs_f16);
+    var ref_data: []u8 = &.{};
+    defer if (ref_data.len > 0) a.free(ref_data);
+    var ref_hdr: ts_pack.Header = undefined;
+    var has_ref_pack = false;
     if (h.hasScaleCb8()) {
         const cb_bytes = h.scaleCbBytes().?;
         scale_cbs = try a.alloc(f32, @intCast(cb_bytes / 2));
-        try ts_pack.loadScaleCodebooks(&h, data[h.scale_cb_off..][0..@intCast(cb_bytes)], scale_cbs);
+        scale_cbs_f16 = try a.alloc(u16, @intCast(cb_bytes / 2));
+        try ts_pack.loadScaleCodebooksRaw(&h, data[h.scale_cb_off..][0..@intCast(cb_bytes)], scale_cbs_f16, scale_cbs);
+        var rbuf: [4096]u8 = undefined;
+        const ref_path = try std.fmt.bufPrintSentinel(&rbuf, "{s}/ref_fp16.bin", .{dir}, 0);
+        if (gears.readWholeFile(a, ref_path.ptr)) |rd| {
+            ref_data = rd;
+            ref_hdr = try ts_pack.parseHeader(ref_data, ref_data.len);
+            has_ref_pack = true;
+        } else |_| {}
     }
 
     const D: usize = h.d_model;
@@ -442,6 +456,10 @@ test "cross-language sidecar pack file matches Python reference" {
     defer a.free(gu);
     const dn = try a.alloc(f32, D * MI);
     defer a.free(dn);
+    const gu_exp = try a.alloc(f32, 2 * MI * D);
+    defer a.free(gu_exp);
+    const dn_exp = try a.alloc(f32, D * MI);
+    defer a.free(dn_exp);
 
     var off: usize = 0;
     const want_f32 = std.mem.bytesAsSlice(f32, @as([]align(4) const u8, @alignCast(want_bytes)));
@@ -457,6 +475,47 @@ test "cross-language sidecar pack file matches Python reference" {
         else
             null;
         ts_pack.decodeRecordWithCb(&h, e, rec, lcb, gu, dn);
+
+        // When testing a CB8 pack, also verify expand-on-load to plain ptq1_0/ptq2_0 + sidecar is 0-bit exact!
+        if (h.hasScaleCb8()) {
+            const two = (e.gate_up_gear == .ptq2_cb8);
+            const cb_base = li * gears.SCALE_CB_PLANES * gears.SCALE_CB_ENTRIES;
+            const cb0_f16: *const [gears.SCALE_CB_ENTRIES]u16 = scale_cbs_f16[cb_base..][0..gears.SCALE_CB_ENTRIES];
+            const cb1_f16: *const [gears.SCALE_CB_ENTRIES]u16 = scale_cbs_f16[cb_base + gears.SCALE_CB_ENTRIES ..][0..gears.SCALE_CB_ENTRIES];
+            const exp_gu_b = ts_pack.expandedPtqPartBytes(two, 2 * MI, D);
+            const exp_dn_b = ts_pack.expandedPtqPartBytes(two, D, MI);
+            const exp_rec = try a.alloc(u8, exp_gu_b + exp_dn_b + @as(usize, e.sidecar_bytes));
+            defer a.free(exp_rec);
+            try std.testing.expect(ts_pack.expandRecordToPtq(h.d_model, h.d_ff, e, rec, cb0_f16, cb1_f16, exp_rec));
+
+            // 0-bit float decode equality against decodeRecordWithCb
+            const exp_ent: ts_pack.Entry = .{
+                .off = 0,
+                .gate_up_bytes = @intCast(exp_gu_b),
+                .down_bytes = @intCast(exp_dn_b),
+                .gate_up_gear = if (two) .ptq2_0 else .ptq1_0,
+                .down_gear = if (two) .ptq2_0 else .ptq1_0,
+                .gu_rank = e.gu_rank,
+                .dn_rank = e.dn_rank,
+                .sidecar_off = if (e.hasSidecar()) @intCast(exp_gu_b + exp_dn_b) else 0,
+                .sidecar_bytes = e.sidecar_bytes,
+            };
+            ts_pack.decodeRecord(&h, exp_ent, exp_rec, gu_exp, dn_exp);
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(gu), std.mem.sliceAsBytes(gu_exp));
+            try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(dn), std.mem.sliceAsBytes(dn_exp));
+            if (e.hasSidecar()) {
+                try std.testing.expectEqualSlices(u8, rec[e.sidecar_off..][0..e.sidecar_bytes], exp_rec[exp_gu_b + exp_dn_b ..][0..e.sidecar_bytes]);
+            }
+
+            // When ref_fp16.bin is present and non-BITCOS, expanded bytes must be 0-bit byte-for-byte identical!
+            if (has_ref_pack and !e.gate_up_gear.isVariableLength()) {
+                const ref_idx = ref_data[ref_hdr.index_off..][0..ref_hdr.index_bytes];
+                const re = try ts_pack.parseEntry(&ref_hdr, ref_idx, i);
+                try std.testing.expectEqual(exp_rec.len, re.recordBytes());
+                try std.testing.expectEqualSlices(u8, ref_data[re.off..][0..re.recordBytes()], exp_rec);
+            }
+        }
+
         if (e.hasSidecar()) {
             const sc = rec[e.sidecar_off..][0..e.sidecar_bytes];
             applyToWeightsF32(D, MI, e.gu_rank, e.dn_rank, sc, gu, dn);

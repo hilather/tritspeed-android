@@ -2332,8 +2332,66 @@ def _self_test_impl(d: Path) -> None:
     s_bc2bc = transcode_pack(
         p_bc, d / "out_bc2bc_cb8.bin", out_ref_pack=d / "out_bc2bc_cb8_ref.bin", use_bitcos=True, verify_samples=6
     )
+
+    # Verify expand-on-load reconstruction of ptq1_cb8/ptq2_cb8 -> ptq1_0/ptq2_0 is 0-bit byte-for-byte
+    # identical to out_ptq_cb8_ref.bin (mirrors ts_gears.expandPtq*Cb8MatrixToPtq*).
+    def _expand_ptq_cb8_matrix(raw: bytes, two: bool, rows: int, cols: int, cb0_u16: np.ndarray, cb1_u16: np.ndarray) -> bytes:
+        nb = cols // 128
+        plane_b = (nb * 6 + nb // 2 + (nb + 3) // 4) * 4
+        body_b = nb * 24
+        sc_off = body_b + nb * 2
+        if not two:
+            arr = np.frombuffer(raw, dtype=np.uint8).reshape(rows, plane_b)
+            out = np.empty((rows, nb, 28), dtype=np.uint8)
+            out[:, :, :24] = arr[:, :body_b].reshape(rows, nb, 24)
+            out[:, :, 24:26] = arr[:, body_b:sc_off].reshape(rows, nb, 2)
+            out[:, :, 26:28] = cb0_u16[arr[:, sc_off : sc_off + nb]].view(np.uint8).reshape(rows, nb, 2)
+            return out.tobytes()
+        arr = np.frombuffer(raw, dtype=np.uint8).reshape(rows, 2, plane_b)
+        out = np.empty((rows, nb, 56), dtype=np.uint8)
+        for p, cbu in ((0, cb0_u16), (1, cb1_u16)):
+            bo = p * 28
+            out[:, :, bo : bo + 24] = arr[:, p, :body_b].reshape(rows, nb, 24)
+            out[:, :, bo + 24 : bo + 26] = arr[:, p, body_b:sc_off].reshape(rows, nb, 2)
+            out[:, :, bo + 26 : bo + 28] = cbu[arr[:, p, sc_off : sc_off + nb]].view(np.uint8).reshape(rows, nb, 2)
+        return out.tobytes()
+
+    with open(d / "out_ptq_cb8.bin", "rb") as fc, open(d / "out_ptq_cb8_ref.bin", "rb") as fr:
+        hc = parse_pack_header(fc.read(HEADER_BYTES))
+        hr = parse_pack_header(fr.read(HEADER_BYTES))
+        fc.seek(hc["index_off"])
+        fr.seek(hr["index_off"])
+        ec_list = parse_pack_index(fc.read(hc["index_bytes"]), hc["n_layers"] * hc["n_experts"])
+        er_list = parse_pack_index(fr.read(hr["index_bytes"]), hr["n_layers"] * hr["n_experts"])
+        fc.seek(hc["scale_cb_off"])
+        cbs_u16 = np.frombuffer(
+            fc.read(hc["n_layers"] * SCALE_CB_PLANES * SCALE_CB_ENTRIES * 2), dtype="<u2"
+        ).reshape(hc["n_layers"], SCALE_CB_PLANES, SCALE_CB_ENTRIES)
+        for idx_i, (ec_e, er_e) in enumerate(zip(ec_list, er_list)):
+            if ec_e["absent"]:
+                assert er_e["absent"]
+                continue
+            li = idx_i // hc["n_experts"]
+            two = ec_e["gu_gear"] == GEAR_PTQ2_CB8
+            fc.seek(ec_e["off"])
+            c_gu = fc.read(ec_e["gu_bytes"])
+            c_dn = fc.read(ec_e["dn_bytes"])
+            exp_gu = _expand_ptq_cb8_matrix(c_gu, two, 2 * d_ff, d_model, cbs_u16[li, 0], cbs_u16[li, 1])
+            exp_dn = _expand_ptq_cb8_matrix(c_dn, two, d_model, d_ff, cbs_u16[li, 0], cbs_u16[li, 1])
+            fr.seek(er_e["off"])
+            r_gu = fr.read(er_e["gu_bytes"])
+            r_dn = fr.read(er_e["dn_bytes"])
+            assert exp_gu == r_gu, f"expand-on-load gate_up byte mismatch at entry {idx_i}"
+            assert exp_dn == r_dn, f"expand-on-load down byte mismatch at entry {idx_i}"
+            sc_b = sidecar_bytes_for_ranks(d_model, d_ff, ec_e["gu_rank"], ec_e["dn_rank"])
+            if sc_b > 0:
+                fc.seek(ec_e["off"] + ec_e["sc_off"])
+                fr.seek(er_e["off"] + er_e["sc_off"])
+                assert fc.read(sc_b) == fr.read(sc_b), f"sidecar byte mismatch at entry {idx_i}"
+                assert er_e["sc_off"] == len(exp_gu) + len(exp_dn)
+
     print(
-        f"  [2] Pack transcode OK (0-bit diff vs FP16 ref): "
+        f"  [2] Pack transcode & expand-on-load 0-bit parity OK: "
         f"ptq->ptq_cb8 saved={s_ptq_cb8['saved_bytes']}B, "
         f"ptq->bc_cb8 saved={s_bc_cb8['saved_bytes']}B, "
         f"bc->bc_cb8 saved={s_bc2bc['saved_bytes']}B"

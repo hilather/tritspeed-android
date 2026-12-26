@@ -415,9 +415,11 @@ def self_test(out_dir: str, bitcos: bool = False, scale_cb8: bool = False) -> No
             src_dir = Path(td) / "src"
             self_test(str(src_dir), bitcos=bitcos, scale_cb8=False)
             pack_path = d / "experts_ts.bin"
+            ref_path = d / "ref_fp16.bin"
             cb8.transcode_pack(
                 in_pack=src_dir / "experts_ts.bin",
                 out_pack=pack_path,
+                out_ref_pack=ref_path,
                 use_bitcos=bitcos,
                 verify_samples=6,
             )

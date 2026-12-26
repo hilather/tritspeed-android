@@ -333,6 +333,67 @@ pub fn loadScaleCodebooks(h: *const Header, raw_f16: []const u8, out_f32: []f32)
     if (!gears.decodeScaleCbF16(raw_f16, out_f32)) return error.BadHeader;
 }
 
+/// Parse raw FP16 scale codebook bytes into both raw u16 FP16 bits (for expand-on-load) and finite f32 entries.
+pub fn loadScaleCodebooksRaw(h: *const Header, raw_f16: []const u8, out_f16: []u16, out_f32: []f32) Error!void {
+    const want = h.scaleCbBytes() orelse return error.BadHeader;
+    if (raw_f16.len != want or out_f16.len * 2 != want or out_f32.len * 2 != want) return error.BadHeader;
+    if (!gears.decodeScaleCbF16Raw(raw_f16, out_f16, out_f32)) return error.BadHeader;
+}
+
+/// Byte size of one expanded plain `ptq1_0` (28 B/block) or `ptq2_0` (56 B/block) matrix.
+pub inline fn expandedPtqPartBytes(two_planes: bool, rows: usize, cols: usize) usize {
+    const blk_b: usize = if (two_planes) 56 else 28;
+    return rows * (cols / 128) * blk_b;
+}
+
+/// Total unaligned byte size of one expanded plain `ptq1_0`/`ptq2_0` expert record (including optional sidecar).
+pub inline fn expandedPtqRecordBytes(d_model: u32, d_ff: u32, two_planes: bool, sidecar_bytes: u32) usize {
+    const gu_b = expandedPtqPartBytes(two_planes, 2 * @as(usize, d_ff), @as(usize, d_model));
+    const dn_b = expandedPtqPartBytes(two_planes, @as(usize, d_model), @as(usize, d_ff));
+    return gu_b + dn_b + @as(usize, sidecar_bytes);
+}
+
+/// Expand one CB8 expert record (`ptq1_cb8`, `ptq2_cb8`, or `bitcos1_cb8`, with optional sidecar)
+/// into a plain FP16-scale `ptq1_0` / `ptq2_0` record (sidecar copied verbatim to `dst[exp_gu + exp_dn..]`).
+/// Returns false if a BITCOS+CB8 matrix fails bounds/header checks or `src`/`dst` is undersized.
+pub fn expandRecordToPtq(
+    d_model: u32,
+    d_ff: u32,
+    e: Entry,
+    src: []const u8,
+    cb0_f16: *const [gears.SCALE_CB_ENTRIES]u16,
+    cb1_f16: *const [gears.SCALE_CB_ENTRIES]u16,
+    dst: []u8,
+) bool {
+    if (e.absent) return true;
+    const two = (e.gate_up_gear == .ptq2_cb8);
+    if (two != (e.down_gear == .ptq2_cb8)) return false;
+    const gu_rows: usize = 2 * @as(usize, d_ff);
+    const dn_rows: usize = @as(usize, d_model);
+    const exp_gu = expandedPtqPartBytes(two, gu_rows, @as(usize, d_model));
+    const exp_dn = expandedPtqPartBytes(two, dn_rows, @as(usize, d_ff));
+    if (src.len < e.recordBytes() or dst.len < exp_gu + exp_dn + @as(usize, e.sidecar_bytes)) return false;
+
+    const src_gu = src[0..e.gate_up_bytes];
+    const src_dn = src[e.gate_up_bytes..][0..e.down_bytes];
+    switch (e.gate_up_gear) {
+        .ptq1_cb8 => gears.expandPtq1Cb8MatrixToPtq1(src_gu, cb0_f16, gu_rows, @as(usize, d_model), dst[0..exp_gu]),
+        .ptq2_cb8 => gears.expandPtq2Cb8MatrixToPtq2(src_gu, cb0_f16, cb1_f16, gu_rows, @as(usize, d_model), dst[0..exp_gu]),
+        .bitcos1_cb8 => if (!gears.expandBitcos1Cb8MatrixToPtq1(src_gu, cb0_f16, gu_rows, @as(usize, d_model), dst[0..exp_gu])) return false,
+        else => return false,
+    }
+    switch (e.down_gear) {
+        .ptq1_cb8 => gears.expandPtq1Cb8MatrixToPtq1(src_dn, cb0_f16, dn_rows, @as(usize, d_ff), dst[exp_gu..][0..exp_dn]),
+        .ptq2_cb8 => gears.expandPtq2Cb8MatrixToPtq2(src_dn, cb0_f16, cb1_f16, dn_rows, @as(usize, d_ff), dst[exp_gu..][0..exp_dn]),
+        .bitcos1_cb8 => if (!gears.expandBitcos1Cb8MatrixToPtq1(src_dn, cb0_f16, dn_rows, @as(usize, d_ff), dst[exp_gu..][0..exp_dn])) return false,
+        else => return false,
+    }
+    if (e.sidecar_bytes > 0) {
+        @memcpy(dst[exp_gu + exp_dn ..][0..e.sidecar_bytes], src[e.sidecar_off..][0..e.sidecar_bytes]);
+    }
+    return true;
+}
+
 /// Validate one expert's raw record bytes (including full BITCOS / BITCOS+CB8 matrix integrity when applicable).
 /// Safe to call in ReleaseFast builds before `decodeRecord` / `decodeRecordWithCb`.
 pub fn validateRecord(h: *const Header, e: Entry, rec: []const u8) bool {
@@ -592,6 +653,117 @@ test "scale_cb8 flag, header checks, and bit-exact record round-trip" {
     decodeRecordWithCb(&h, ent_cb, rec_cb, &cb_f32, gu_b, dn_b);
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(gu_a), std.mem.sliceAsBytes(gu_b));
     try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(dn_a), std.mem.sliceAsBytes(dn_b));
+
+    // Verify expandRecordToPtq produces 0-byte identical ptq1_0 + sidecar record vs FP16 reference!
+    var cb0_u16: [gears.SCALE_CB_ENTRIES]u16 = undefined;
+    var cb1_u16: [gears.SCALE_CB_ENTRIES]u16 = undefined;
+    for (0..gears.SCALE_CB_ENTRIES) |ci| {
+        cb0_u16[ci] = @bitCast(cb_f16[0][ci]);
+        cb1_u16[ci] = @bitCast(cb_f16[1][ci]);
+    }
+    const sc_len: usize = 64;
+    var sc_payload: [sc_len]u8 = undefined;
+    prng.random().bytes(&sc_payload);
+
+    const rec_ref_sc = try a.alloc(u8, rec_ref.len + sc_len);
+    defer a.free(rec_ref_sc);
+    @memcpy(rec_ref_sc[0..rec_ref.len], rec_ref);
+    @memcpy(rec_ref_sc[rec_ref.len..], &sc_payload);
+
+    const rec_cb_sc = try a.alloc(u8, rec_cb.len + sc_len);
+    defer a.free(rec_cb_sc);
+    @memcpy(rec_cb_sc[0..rec_cb.len], rec_cb);
+    @memcpy(rec_cb_sc[rec_cb.len..], &sc_payload);
+
+    const ent_cb_sc: Entry = .{
+        .off = 8192,
+        .gate_up_bytes = @intCast(gu_cb_raw.len),
+        .down_bytes = @intCast(dn_cb_raw.len),
+        .gate_up_gear = .ptq1_cb8,
+        .down_gear = .ptq1_cb8,
+        .gu_rank = 32,
+        .dn_rank = 8,
+        .sidecar_off = @intCast(rec_cb.len),
+        .sidecar_bytes = @intCast(sc_len),
+    };
+    const rec_exp = try a.alloc(u8, expandedPtqRecordBytes(h.d_model, h.d_ff, false, @intCast(sc_len)));
+    defer a.free(rec_exp);
+    try std.testing.expect(expandRecordToPtq(h.d_model, h.d_ff, ent_cb_sc, rec_cb_sc, &cb0_u16, &cb1_u16, rec_exp));
+    try std.testing.expectEqualSlices(u8, rec_ref_sc, rec_exp);
+
+    // Also verify bitcos1_cb8 + sidecar expansion decodes bit-exact to rec_ref and preserves sidecar bytes.
+    const gu_bc_cb = try gears.encodeBitcos1Cb8FromPtq1(a, gu_ptq1, gu_idx, 2 * h.d_ff, h.d_model);
+    defer a.free(gu_bc_cb);
+    const dn_bc_cb = try gears.encodeBitcos1Cb8FromPtq1(a, dn_ptq1, dn_idx, h.d_model, h.d_ff);
+    defer a.free(dn_bc_cb);
+    const rec_bc_sc = try a.alloc(u8, gu_bc_cb.len + dn_bc_cb.len + sc_len);
+    defer a.free(rec_bc_sc);
+    @memcpy(rec_bc_sc[0..gu_bc_cb.len], gu_bc_cb);
+    @memcpy(rec_bc_sc[gu_bc_cb.len..][0..dn_bc_cb.len], dn_bc_cb);
+    @memcpy(rec_bc_sc[gu_bc_cb.len + dn_bc_cb.len ..], &sc_payload);
+    const ent_bc_sc: Entry = .{
+        .off = 8192,
+        .gate_up_bytes = @intCast(gu_bc_cb.len),
+        .down_bytes = @intCast(dn_bc_cb.len),
+        .gate_up_gear = .bitcos1_cb8,
+        .down_gear = .bitcos1_cb8,
+        .gu_rank = 32,
+        .dn_rank = 8,
+        .sidecar_off = @intCast(gu_bc_cb.len + dn_bc_cb.len),
+        .sidecar_bytes = @intCast(sc_len),
+    };
+    const rec_bc_exp = try a.alloc(u8, expandedPtqRecordBytes(h.d_model, h.d_ff, false, @intCast(sc_len)));
+    defer a.free(rec_bc_exp);
+    try std.testing.expect(expandRecordToPtq(h.d_model, h.d_ff, ent_bc_sc, rec_bc_sc, &cb0_u16, &cb1_u16, rec_bc_exp));
+    try std.testing.expectEqualSlices(u8, &sc_payload, rec_bc_exp[rec_ref.len..][0..sc_len]);
+    decodeRecord(&h, ent_ref, rec_bc_exp[0..rec_ref.len], gu_b, dn_b);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(gu_a), std.mem.sliceAsBytes(gu_b));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(dn_a), std.mem.sliceAsBytes(dn_b));
+
+    // Also verify ptq2_cb8 record expansion produces 0-byte identical ptq2_0 reference bytes!
+    const gu_ptq2 = try a.alloc(u8, 2 * h.d_ff * nb_gu * 56);
+    defer a.free(gu_ptq2);
+    const dn_ptq2 = try a.alloc(u8, h.d_model * nb_dn * 56);
+    defer a.free(dn_ptq2);
+    const gu_idx1 = try a.alloc(u8, 2 * h.d_ff * nb_gu);
+    defer a.free(gu_idx1);
+    const dn_idx1 = try a.alloc(u8, h.d_model * nb_dn);
+    defer a.free(dn_idx1);
+    prng.random().bytes(gu_ptq2);
+    prng.random().bytes(dn_ptq2);
+    for (0..gu_idx.len) |bi| {
+        gu_idx1[bi] = @intCast((bi * 7 + 5) & 255);
+        std.mem.writeInt(u16, gu_ptq2[bi * 56 + 26 ..][0..2], cb0_u16[gu_idx[bi]], .little);
+        std.mem.writeInt(u16, gu_ptq2[bi * 56 + 54 ..][0..2], cb1_u16[gu_idx1[bi]], .little);
+    }
+    for (0..dn_idx.len) |bi| {
+        dn_idx1[bi] = @intCast((bi * 11 + 3) & 255);
+        std.mem.writeInt(u16, dn_ptq2[bi * 56 + 26 ..][0..2], cb0_u16[dn_idx[bi]], .little);
+        std.mem.writeInt(u16, dn_ptq2[bi * 56 + 54 ..][0..2], cb1_u16[dn_idx1[bi]], .little);
+    }
+    const gu_cb2_raw = try gears.encodePtq2Cb8FromPtq2(a, gu_ptq2, gu_idx, gu_idx1, 2 * h.d_ff, h.d_model);
+    defer a.free(gu_cb2_raw);
+    const dn_cb2_raw = try gears.encodePtq2Cb8FromPtq2(a, dn_ptq2, dn_idx, dn_idx1, h.d_model, h.d_ff);
+    defer a.free(dn_cb2_raw);
+    const rec2_ref = try a.alloc(u8, gu_ptq2.len + dn_ptq2.len);
+    defer a.free(rec2_ref);
+    @memcpy(rec2_ref[0..gu_ptq2.len], gu_ptq2);
+    @memcpy(rec2_ref[gu_ptq2.len..], dn_ptq2);
+    const rec2_cb = try a.alloc(u8, gu_cb2_raw.len + dn_cb2_raw.len);
+    defer a.free(rec2_cb);
+    @memcpy(rec2_cb[0..gu_cb2_raw.len], gu_cb2_raw);
+    @memcpy(rec2_cb[gu_cb2_raw.len..], dn_cb2_raw);
+    const ent2_cb: Entry = .{
+        .off = 8192,
+        .gate_up_bytes = @intCast(gu_cb2_raw.len),
+        .down_bytes = @intCast(dn_cb2_raw.len),
+        .gate_up_gear = .ptq2_cb8,
+        .down_gear = .ptq2_cb8,
+    };
+    const rec2_exp = try a.alloc(u8, expandedPtqRecordBytes(h.d_model, h.d_ff, true, 0));
+    defer a.free(rec2_exp);
+    try std.testing.expect(expandRecordToPtq(h.d_model, h.d_ff, ent2_cb, rec2_cb, &cb0_u16, &cb1_u16, rec2_exp));
+    try std.testing.expectEqualSlices(u8, rec2_ref, rec2_exp);
 }
 
 test "bitcos flag, variable-length bounds, and bit-exact record round-trip vs ptq1_0" {

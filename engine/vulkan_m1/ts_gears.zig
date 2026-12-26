@@ -528,6 +528,219 @@ pub fn decodeScaleCbF16(raw_f16: []const u8, out_f32: []f32) bool {
     return true;
 }
 
+/// Convert raw little-endian FP16 codebook bytes into both raw u16 FP16 bits and f32 entries,
+/// returning false if any entry is non-finite.
+pub fn decodeScaleCbF16Raw(raw_f16: []const u8, out_f16: []u16, out_f32: []f32) bool {
+    if (raw_f16.len != out_f32.len * 2 or out_f16.len != out_f32.len) return false;
+    for (0..out_f32.len) |i| {
+        const bits: u16 = std.mem.readInt(u16, raw_f16[i * 2 ..][0..2], .little);
+        const v: f32 = @floatCast(@as(f16, @bitCast(bits)));
+        if (!std.math.isFinite(v)) return false;
+        out_f16[i] = bits;
+        out_f32[i] = v;
+    }
+    return true;
+}
+
+/// Exact inverse LUTs for `trit(q, pow3[n])` packing 5 base-3 digits (0..242) or 4 base-3 digits (0..80)
+/// into one byte, bit-identical to `packPtq1Block` and `build_sinkguard_pack.py`.
+const base3_lut5: [243]u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var lut: [243]u8 = @splat(0);
+    var seen: [243]bool = @splat(false);
+    const pow3 = [5]u8{ 1, 3, 9, 27, 81 };
+    for (0..256) |q_u| {
+        const q: u8 = @intCast(q_u);
+        var idx: usize = 0;
+        for (0..5) |n| {
+            const shifted: u8 = q *% pow3[n];
+            const dig: usize = (@as(usize, shifted) * 3) >> 8;
+            idx = idx * 3 + dig;
+        }
+        if (!seen[idx]) {
+            lut[idx] = q;
+            seen[idx] = true;
+        }
+    }
+    for (seen) |ok| if (!ok) @compileError("incomplete base3_lut5");
+    break :blk lut;
+};
+
+const base3_lut4: [81]u8 = blk: {
+    @setEvalBranchQuota(20000);
+    var lut: [81]u8 = @splat(0);
+    var seen: [81]bool = @splat(false);
+    const pow3 = [4]u8{ 1, 3, 9, 27 };
+    for (0..256) |q_u| {
+        const q: u8 = @intCast(q_u);
+        var idx: usize = 0;
+        for (0..4) |n| {
+            const shifted: u8 = q *% pow3[n];
+            const dig: usize = (@as(usize, shifted) * 3) >> 8;
+            idx = idx * 3 + dig;
+        }
+        if (!seen[idx]) {
+            lut[idx] = q;
+            seen[idx] = true;
+        }
+    }
+    for (seen) |ok| if (!ok) @compileError("incomplete base3_lut4");
+    break :blk lut;
+};
+
+/// Expand a `rows x cols` `ptq1_cb8` matrix directly into a plain `ptq1_0` matrix (`rows * (cols/128) * 28` bytes),
+/// replacing 8-bit codebook indices with their raw FP16 scales from `cb0_f16`. Byte-for-byte identical to a
+/// `ptq1_0` reference pack holding the codebook-rounded scales.
+pub fn expandPtq1Cb8MatrixToPtq1(
+    src: []const u8,
+    cb0_f16: *const [SCALE_CB_ENTRIES]u16,
+    rows: usize,
+    cols: usize,
+    dst: []u8,
+) void {
+    std.debug.assert(rows > 0 and cols > 0 and cols % 256 == 0);
+    const nb = cols / 128;
+    const src_row_b = ptq1Cb8RowWords(cols) * 4;
+    const dst_row_b = nb * 28;
+    std.debug.assert(src.len >= rows * src_row_b and dst.len >= rows * dst_row_b);
+    const body_b = nb * 24;
+    const sc_off = body_b + nb * 2;
+    for (0..rows) |r| {
+        const srow = src[r * src_row_b ..][0..src_row_b];
+        const drow = dst[r * dst_row_b ..][0..dst_row_b];
+        const tails = srow[body_b..][0 .. nb * 2];
+        const sc_idxs = srow[sc_off..][0..nb];
+        for (0..nb) |b| {
+            const out_blk = drow[b * 28 ..][0..28];
+            @memcpy(out_blk[0..24], srow[b * 24 ..][0..24]);
+            out_blk[24] = tails[b * 2];
+            out_blk[25] = tails[b * 2 + 1];
+            std.mem.writeInt(u16, out_blk[26..28], cb0_f16[sc_idxs[b]], .little);
+        }
+    }
+}
+
+/// Expand a `rows x cols` `ptq2_cb8` matrix directly into a plain `ptq2_0` matrix (`rows * (cols/128) * 56` bytes),
+/// interleaving plane 0 (`cb0_f16`) and plane 1 (`cb1_f16`) into 56-byte `ptq2_0` blocks. Byte-for-byte identical
+/// to a `ptq2_0` reference pack holding the codebook-rounded scales.
+pub fn expandPtq2Cb8MatrixToPtq2(
+    src: []const u8,
+    cb0_f16: *const [SCALE_CB_ENTRIES]u16,
+    cb1_f16: *const [SCALE_CB_ENTRIES]u16,
+    rows: usize,
+    cols: usize,
+    dst: []u8,
+) void {
+    std.debug.assert(rows > 0 and cols > 0 and cols % 256 == 0);
+    const nb = cols / 128;
+    const plane_b = ptq1Cb8RowWords(cols) * 4;
+    const src_row_b = plane_b * 2;
+    const dst_row_b = nb * 56;
+    std.debug.assert(src.len >= rows * src_row_b and dst.len >= rows * dst_row_b);
+    const body_b = nb * 24;
+    const sc_off = body_b + nb * 2;
+    for (0..rows) |r| {
+        const s0 = src[r * src_row_b ..][0..plane_b];
+        const s1 = src[r * src_row_b + plane_b ..][0..plane_b];
+        const drow = dst[r * dst_row_b ..][0..dst_row_b];
+        const tail0 = s0[body_b..][0 .. nb * 2];
+        const idx0_row = s0[sc_off..][0..nb];
+        const tail1 = s1[body_b..][0 .. nb * 2];
+        const idx1_row = s1[sc_off..][0..nb];
+        for (0..nb) |b| {
+            const out_blk = drow[b * 56 ..][0..56];
+            @memcpy(out_blk[0..24], s0[b * 24 ..][0..24]);
+            out_blk[24] = tail0[b * 2];
+            out_blk[25] = tail0[b * 2 + 1];
+            std.mem.writeInt(u16, out_blk[26..28], cb0_f16[idx0_row[b]], .little);
+            @memcpy(out_blk[28..52], s1[b * 24 ..][0..24]);
+            out_blk[52] = tail1[b * 2];
+            out_blk[53] = tail1[b * 2 + 1];
+            std.mem.writeInt(u16, out_blk[54..56], cb1_f16[idx1_row[b]], .little);
+        }
+    }
+}
+
+/// Expand a `rows x cols` `bitcos1_cb8` variable-length matrix directly into a plain `ptq1_0` matrix
+/// (`rows * (cols/128) * 28` bytes), decoding BITCOS nonzero/sign bitstreams and looking up FP16 scales
+/// from `cb0_f16` in a single pass. Returns false if `src` fails structural bounds checks.
+pub fn expandBitcos1Cb8MatrixToPtq1(
+    src: []const u8,
+    cb0_f16: *const [SCALE_CB_ENTRIES]u16,
+    rows: usize,
+    cols: usize,
+    dst: []u8,
+) bool {
+    if (rows == 0 or cols == 0 or cols % 128 != 0) return false;
+    if (src.len % 4 != 0) return false;
+    const min_b = minBitcosCb8Bytes(rows, cols) orelse return false;
+    const max_b = maxBitcosCb8Bytes(rows, cols) orelse return false;
+    if (src.len < min_b or src.len > max_b) return false;
+    const total_words = src.len / 4;
+    if (readU32Le(src, 0) != total_words) return false;
+
+    const nb = cols / 128;
+    const dst_need = rows * nb * 28;
+    if (dst.len < dst_need) return false;
+
+    const nz_base: usize = 1 + rows;
+    const sc_base: usize = nz_base + rows * nb * 4;
+    const sign_base: usize = sc_base + (rows * nb + 3) / 4;
+    const sign_words = total_words - sign_base;
+    if (sign_words < 2) return false;
+    const max_sign_bits: usize = (sign_words - 1) * 32;
+
+    var digits: [128]u8 = undefined;
+    for (0..rows) |r| {
+        var sbit: usize = readU32Le(src, 1 + r);
+        if (sbit > max_sign_bits) return false;
+        const nz_row = nz_base + r * nb * 4;
+        const drow = dst[r * nb * 28 ..][0 .. nb * 28];
+        for (0..nb) |blk| {
+            const sc_idx = r * nb + blk;
+            const sc_w = readU32Le(src, sc_base + (sc_idx >> 2));
+            const cb_idx: u8 = @truncate(sc_w >> @intCast((sc_idx & 3) * 8));
+            const sc_u16: u16 = cb0_f16[cb_idx];
+
+            for (0..4) |wi| {
+                const nz = readU32Le(src, nz_row + blk * 4 + wi);
+                const pop: usize = @popCount(nz);
+                if (sbit + pop > max_sign_bits) return false;
+                if (nz == 0) {
+                    @memset(digits[wi * 32 ..][0..32], 1);
+                } else {
+                    for (0..32) |bi| {
+                        if (((nz >> @intCast(bi)) & 1) == 0) {
+                            digits[wi * 32 + bi] = 1;
+                        } else {
+                            const sw = readU32Le(src, sign_base + (sbit >> 5));
+                            const sb: u8 = @truncate((sw >> @intCast(sbit & 31)) & 1);
+                            digits[wi * 32 + bi] = sb << 1; // 0 => -1, 2 => +1
+                            sbit += 1;
+                        }
+                    }
+                }
+            }
+
+            const out_blk = drow[blk * 28 ..][0..28];
+            for (0..16) |m| {
+                const ix = @as(usize, digits[m]) * 81 + @as(usize, digits[16 + m]) * 27 + @as(usize, digits[32 + m]) * 9 + @as(usize, digits[48 + m]) * 3 + digits[64 + m];
+                out_blk[m] = base3_lut5[ix];
+            }
+            for (0..8) |m| {
+                const ix = @as(usize, digits[80 + m]) * 81 + @as(usize, digits[88 + m]) * 27 + @as(usize, digits[96 + m]) * 9 + @as(usize, digits[104 + m]) * 3 + digits[112 + m];
+                out_blk[16 + m] = base3_lut5[ix];
+            }
+            for (0..2) |m| {
+                const ix = @as(usize, digits[120 + m]) * 27 + @as(usize, digits[122 + m]) * 9 + @as(usize, digits[124 + m]) * 3 + digits[126 + m];
+                out_blk[24 + m] = base3_lut4[ix];
+            }
+            std.mem.writeInt(u16, out_blk[26..28], sc_u16, .little);
+        }
+    }
+    return true;
+}
+
 /// Decode one plane of a `ptq1_cb8` / `ptq2_cb8` row (`ptq1Cb8RowWords(out.len) * 4` bytes) with codebook `cb`.
 fn decodePtqCb8PlaneRow(plane_row: []const u8, cb: *const [SCALE_CB_ENTRIES]f32, out: []f32, accumulate: bool) void {
     const cols = out.len;
@@ -960,7 +1173,56 @@ test "cb8 gears (ptq1_cb8, ptq2_cb8, bitcos1_cb8) are bit-exact against fp16 ref
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref1), std.mem.sliceAsBytes(got1));
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref1), std.mem.sliceAsBytes(got_bc));
         try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref2), std.mem.sliceAsBytes(got2));
+
+        // Expand-on-load parity: expanded ptq1_0 / ptq2_0 must be 0-bit identical to the FP16 reference bytes!
+        var cb0_u16: [SCALE_CB_ENTRIES]u16 = undefined;
+        var cb1_u16: [SCALE_CB_ENTRIES]u16 = undefined;
+        for (0..SCALE_CB_ENTRIES) |ci| {
+            cb0_u16[ci] = @bitCast(cb0_f16[ci]);
+            cb1_u16[ci] = @bitCast(cb1_f16[ci]);
+        }
+        const exp_ptq1 = try a.alloc(u8, rows * nb * 28);
+        defer a.free(exp_ptq1);
+        const exp_ptq2 = try a.alloc(u8, rows * nb * 56);
+        defer a.free(exp_ptq2);
+        const exp_bc_ptq1 = try a.alloc(u8, rows * nb * 28);
+        defer a.free(exp_bc_ptq1);
+
+        expandPtq1Cb8MatrixToPtq1(p1_cb8, &cb0_u16, rows, cols, exp_ptq1);
+        expandPtq2Cb8MatrixToPtq2(p2_cb8, &cb0_u16, &cb1_u16, rows, cols, exp_ptq2);
+        try std.testing.expect(expandBitcos1Cb8MatrixToPtq1(bc_cb8, &cb0_u16, rows, cols, exp_bc_ptq1));
+
+        // Byte-for-byte 0-bit equality against reference FP16 pack bytes.
+        try std.testing.expectEqualSlices(u8, ptq1, exp_ptq1);
+        try std.testing.expectEqualSlices(u8, ptq2, exp_ptq2);
+        // Decoded floats from BITCOS+CB8->PTQ1_0 expansion must match ref1 bit-for-bit (0 ULP).
+        const got_bc_exp = try a.alloc(f32, rows * cols);
+        defer a.free(got_bc_exp);
+        for (0..rows) |r| {
+            decodeRow(.ptq1_0, exp_bc_ptq1[r * nb * 28 ..][0 .. nb * 28], &cbs, got_bc_exp[r * cols ..][0..cols]);
+        }
+        try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(ref1), std.mem.sliceAsBytes(got_bc_exp));
+
+        // Corrupt BITCOS+CB8 header must fail expand cleanly.
+        const bad_bc = try a.dupe(u8, bc_cb8);
+        defer a.free(bad_bc);
+        writeU32Le(bad_bc, 0, readU32Le(bad_bc, 0) + 1);
+        try std.testing.expect(!expandBitcos1Cb8MatrixToPtq1(bad_bc, &cb0_u16, rows, cols, exp_bc_ptq1));
     }
+
+    // Verify decodeScaleCbF16Raw rejects NaN/Inf and preserves raw u16 bits for finite values.
+    var raw_cb: [8]u8 = undefined;
+    std.mem.writeInt(u16, raw_cb[0..2], @bitCast(@as(f16, 0.25)), .little);
+    std.mem.writeInt(u16, raw_cb[2..4], @bitCast(@as(f16, -1.5)), .little);
+    std.mem.writeInt(u16, raw_cb[4..6], @bitCast(@as(f16, 0.0)), .little);
+    std.mem.writeInt(u16, raw_cb[6..8], @bitCast(@as(f16, 3.0)), .little);
+    var out_raw_u16: [4]u16 = undefined;
+    var out_raw_f32: [4]f32 = undefined;
+    try std.testing.expect(decodeScaleCbF16Raw(&raw_cb, &out_raw_u16, &out_raw_f32));
+    try std.testing.expectEqual(@as(u16, @bitCast(@as(f16, -1.5))), out_raw_u16[1]);
+    try std.testing.expectEqual(@as(f32, -1.5), out_raw_f32[1]);
+    std.mem.writeInt(u16, raw_cb[4..6], 0x7E00, .little); // FP16 qNaN
+    try std.testing.expect(!decodeScaleCbF16Raw(&raw_cb, &out_raw_u16, &out_raw_f32));
 }
 
 fn packPtq1Block(trits: [128]i8, scale: f16) [28]u8 {

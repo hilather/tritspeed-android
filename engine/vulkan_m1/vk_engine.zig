@@ -1073,11 +1073,23 @@ const TsPackInfo = struct {
     has_bitcos: bool = false,
     /// Routed experts use 8-bit per-layer-per-plane FP16 scale codebooks (`ts_pack.has_scale_cb8_flag`).
     has_scale_cb8: bool = false,
+    /// Expand CB8 (and BITCOS+CB8) records to plain FP16 `ptq1_0`/`ptq2_0` on cache load (`TF_VK_TS_SCALE_CB8_EXPAND=1`).
+    cb8_expand: bool = false,
     /// Decoded FP32 scale codebook table (`n_layers * 2 * 256` floats) when `has_scale_cb8` is true.
     scale_cb: []f32 = &.{},
+    /// Raw little-endian FP16 codebook bits (`n_layers * 2 * 256` u16) when `cb8_expand` is true.
+    scale_cb_f16: []u16 = &.{},
     layer_has_sc: [41]bool = @splat(false),
     max_gu_rank: u32 = 0,
     max_dn_rank: u32 = 0,
+
+    inline fn gpuScaleCb8(t: TsPackInfo) bool {
+        return t.has_scale_cb8 and !t.cb8_expand;
+    }
+
+    inline fn gpuBitcos(t: TsPackInfo) bool {
+        return t.has_bitcos and !t.cb8_expand;
+    }
 };
 
 fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPackInfo {
@@ -1094,8 +1106,9 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
     var hb: [ts_pack.header_bytes]u8 = undefined;
     if (!preadAll(fd, &hb, 0)) return error.TsPackOpen;
     const h = try ts_pack.parseHeader(&hb, @intCast(fsz_raw));
-    if (h.hasScaleCb8() and !envTsScaleCb8()) {
-        std.debug.print("VK_TS_PACK pack uses 8-bit scale codebooks (cb8) but TF_VK_TS_SCALE_CB8 is off (set TF_VK_TS_SCALE_CB8=1 to enable)\n", .{});
+    const expand_cb8 = h.hasScaleCb8() and envTsScaleCb8Expand();
+    if (h.hasScaleCb8() and !envTsScaleCb8() and !expand_cb8) {
+        std.debug.print("VK_TS_PACK pack uses 8-bit scale codebooks (cb8) but TF_VK_TS_SCALE_CB8 is off (set TF_VK_TS_SCALE_CB8=1 or TF_VK_TS_SCALE_CB8_EXPAND=1 to enable)\n", .{});
         return error.TsPackCb8Disabled;
     }
     if (h.d_model != d_model or h.d_ff != d_ff or h.n_experts != n_exp or h.n_layers != 41) {
@@ -1158,6 +1171,10 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         const rec_aligned: usize = (rec_b + 4095) & ~@as(usize, 4095);
         if (e.off > h.file_bytes or h.file_bytes - e.off < @as(u64, rec_aligned)) return error.TsPackAlign;
         if (one_bc) total_bitcos_aligned += rec_aligned;
+        const slot_rec_b: usize = if (expand_cb8)
+            ts_pack.expandedPtqRecordBytes(h.d_model, h.d_ff, two, e.sidecar_bytes)
+        else
+            rec_b;
         ents[i] = .{
             .off = e.off,
             .gu = e.gate_up_bytes,
@@ -1175,13 +1192,13 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
             max_gu_rank = @max(max_gu_rank, e.gu_rank);
             max_dn_rank = @max(max_dn_rank, e.dn_rank);
         }
-        rec_max = @max(rec_max, rec_b);
-        if (one) rec_max_one = @max(rec_max_one, rec_b);
+        rec_max = @max(rec_max, slot_rec_b);
+        if (one) rec_max_one = @max(rec_max_one, slot_rec_b);
         if (two) {
-            rec_max_two = @max(rec_max_two, rec_b);
+            rec_max_two = @max(rec_max_two, slot_rec_b);
             n_two += 1;
         }
-        part_max = @max(part_max, @max(e.gate_up_bytes, e.down_bytes));
+        part_max = @max(part_max, @max(@max(e.gate_up_bytes, e.down_bytes), rec_aligned));
     }
     if (n_bitcos > 0 and n_ptq1 > 0) {
         std.debug.print("VK_TS_PACK mixes ptq1_0 ({d}) and bitcos1_0 ({d}) one-plane records\n", .{ n_ptq1, n_bitcos });
@@ -1208,19 +1225,28 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
     if (h.rot_mid_off != 0 and !preadAll(fd, @ptrCast(signs_mid[0..rmid]), h.rot_mid_off)) return error.TsPackOpen;
     var scale_cb: []f32 = &.{};
     errdefer if (scale_cb.len > 0) a.free(scale_cb);
+    var scale_cb_f16: []u16 = &.{};
+    errdefer if (scale_cb_f16.len > 0) a.free(scale_cb_f16);
     if (h.hasScaleCb8()) {
         const cb_bytes: usize = @intCast(h.scaleCbBytes() orelse return error.TsPackIndex);
         const cb_raw = try a.alloc(u8, cb_bytes);
         defer a.free(cb_raw);
         if (!preadAll(fd, cb_raw, h.scale_cb_off)) return error.TsPackOpen;
-        scale_cb = try a.alloc(f32, @as(usize, h.n_layers) * ts_gears.SCALE_CB_PLANES * ts_gears.SCALE_CB_ENTRIES);
-        try ts_pack.loadScaleCodebooks(&h, cb_raw, scale_cb);
-        std.debug.print("VK_TS_PACK scale_cb8: {d} layers x {d} planes x {d} entries ({d} KB fp16 -> {d} KB fp32)\n", .{
+        const cb_len = @as(usize, h.n_layers) * ts_gears.SCALE_CB_PLANES * ts_gears.SCALE_CB_ENTRIES;
+        scale_cb = try a.alloc(f32, cb_len);
+        if (expand_cb8) {
+            scale_cb_f16 = try a.alloc(u16, cb_len);
+            try ts_pack.loadScaleCodebooksRaw(&h, cb_raw, scale_cb_f16, scale_cb);
+        } else {
+            try ts_pack.loadScaleCodebooks(&h, cb_raw, scale_cb);
+        }
+        std.debug.print("VK_TS_PACK scale_cb8: {d} layers x {d} planes x {d} entries ({d} KB fp16 -> {d} KB fp32, mode={s})\n", .{
             h.n_layers,
             h.scale_cb_planes,
             ts_gears.SCALE_CB_ENTRIES,
             cb_bytes / 1024,
             (scale_cb.len * 4) / 1024,
+            if (expand_cb8) "expand_to_fp16" else "gpu_lut",
         });
     }
     const dfd = openDirect(ep);
@@ -1287,7 +1313,9 @@ fn openTsPack(a: std.mem.Allocator, d_model: u32, d_ff: u32, n_exp: u32) !?TsPac
         .has_sidecars = h.hasSidecars(),
         .has_bitcos = h.hasBitcos(),
         .has_scale_cb8 = h.hasScaleCb8(),
+        .cb8_expand = expand_cb8,
         .scale_cb = scale_cb,
+        .scale_cb_f16 = scale_cb_f16,
         .layer_has_sc = layer_has_sc,
         .max_gu_rank = max_gu_rank,
         .max_dn_rank = max_dn_rank,
@@ -1529,6 +1557,10 @@ const ExpertCache = struct {
     ts_on: bool = false,
     ts_has_sidecars: bool = false,
     ts_has_bitcos: bool = false,
+    ts_cb8_expand: bool = false,
+    ts_d_model: u32 = 0,
+    ts_d_ff: u32 = 0,
+    ts_scale_cb_f16: []u16 = &.{},
     /// Non-empty when BITCOS 1-plane experts fit 100% resident in variable-length packed W0/W1/W3 slots.
     ts_var_locs: []perf_runtime.TsSlotLoc = &.{},
     /// Maps each 1-plane expert key (layer*256 + eid) to its permanent variable-length slot (-1 otherwise).
@@ -2075,6 +2107,21 @@ const ExpertCache = struct {
         return perf_runtime.tsSlotLocation(sl, ec.slots, ec.slots_p2, ec.p2_w0_end, ec.p2_w1_end, ec.w_stride, ec.w_stride_p1);
     }
 
+    /// In-slot byte offset of an expert's packed sidecar (accounts for CB8-to-FP16 expansion).
+    inline fn slotScOff(ec: *const ExpertCache, e: TsEnt) u32 {
+        if (!e.hasSidecar()) return 0;
+        if (!ec.ts_cb8_expand) return e.sc_off;
+        const exp_gu = ts_pack.expandedPtqPartBytes(e.two, 2 * @as(usize, ec.ts_d_ff), ec.ts_d_model);
+        const exp_dn = ts_pack.expandedPtqPartBytes(e.two, ec.ts_d_model, ec.ts_d_ff);
+        return @intCast(exp_gu + exp_dn);
+    }
+
+    /// In-slot unaligned record byte length (accounts for CB8-to-FP16 expansion).
+    inline fn slotRecBytes(ec: *const ExpertCache, e: TsEnt) usize {
+        if (!ec.ts_cb8_expand) return e.recBytes();
+        return ts_pack.expandedPtqRecordBytes(ec.ts_d_model, ec.ts_d_ff, e.two, e.sc_bytes);
+    }
+
     fn loadOneProj(ec: *ExpertCache, r: *reader_mod.Reader, m: MissProj, tid: usize) void {
         const sl = m.pslot;
         if (m.chunk_idx == 253) {
@@ -2091,13 +2138,6 @@ const ExpertCache = struct {
             // Even 4 KB-aligned split across n_chunks (proj_idx = ci | (n_chunks << 4)).
             const ci: usize = m.proj_idx & 0x0F;
             const nc: usize = @max(@as(usize, 1), @as(usize, m.proj_idx >> 4));
-            const tot_pages = tot >> 12;
-            const p0 = (tot_pages * ci) / nc;
-            const p1 = (tot_pages * (ci + 1)) / nc;
-            const part_off: usize = p0 << 12;
-            const part_len: usize = (p1 - p0) << 12;
-            if (part_len == 0) return;
-
             const loc = ec.slotLocation(sl);
             const wbuf = switch (loc.buf_id) {
                 0 => ec.b_w0,
@@ -2105,6 +2145,93 @@ const ExpertCache = struct {
                 2 => ec.b_w2,
                 3 => ec.b_w3,
             };
+
+            if (ec.ts_cb8_expand) {
+                const slot_tot: usize = (ec.slotRecBytes(e) + 4095) & ~@as(usize, 4095);
+                const slot_dst: []u8 = if (m.is_stage)
+                    ec.stage_w[sl * ec.maxStride() ..][0..slot_tot]
+                else
+                    wbuf.ptr[@as(usize, loc.words) * 4 ..][0..slot_tot];
+                const gu_rows: usize = 2 * @as(usize, ec.ts_d_ff);
+                const dn_rows: usize = @as(usize, ec.ts_d_model);
+                const exp_gu = ts_pack.expandedPtqPartBytes(e.two, gu_rows, ec.ts_d_model);
+                const exp_dn = ts_pack.expandedPtqPartBytes(e.two, dn_rows, ec.ts_d_ff);
+                const cb_base = m.layer * ts_gears.SCALE_CB_PLANES * ts_gears.SCALE_CB_ENTRIES;
+                const cb0_f16: *const [ts_gears.SCALE_CB_ENTRIES]u16 = ec.ts_scale_cb_f16[cb_base..][0..ts_gears.SCALE_CB_ENTRIES];
+                const cb1_f16: *const [ts_gears.SCALE_CB_ENTRIES]u16 = ec.ts_scale_cb_f16[cb_base + ts_gears.SCALE_CB_ENTRIES ..][0..ts_gears.SCALE_CB_ENTRIES];
+
+                if (e.bitcos) {
+                    const pbuf = ec.pack_scratch[tid].?[0..tot];
+                    var ok = preadAll(ec.ts_dir_fd, pbuf, e.off);
+                    if (!ok and ec.ts_dir_fd != ec.ts_fd) ok = preadAll(ec.ts_fd, pbuf, e.off);
+                    if (!ok) {
+                        std.debug.print("FATAL: ternary cb8 bitcos read failed layer={d} eid={d}\n", .{ m.layer, m.eid });
+                        ec.io_err.store(1, .release);
+                        return;
+                    }
+                    if (!ts_gears.expandBitcos1Cb8MatrixToPtq1(pbuf[0..e.gu], cb0_f16, gu_rows, ec.ts_d_model, slot_dst[0..exp_gu]) or
+                        !ts_gears.expandBitcos1Cb8MatrixToPtq1(pbuf[e.gu..][0..e.dn], cb0_f16, dn_rows, ec.ts_d_ff, slot_dst[exp_gu..][0..exp_dn]))
+                    {
+                        std.debug.print("FATAL: ternary cb8 bitcos expand failed layer={d} eid={d}\n", .{ m.layer, m.eid });
+                        ec.io_err.store(1, .release);
+                        return;
+                    }
+                    if (e.sc_bytes > 0) {
+                        @memcpy(slot_dst[exp_gu + exp_dn ..][0..e.sc_bytes], pbuf[e.sc_off..][0..e.sc_bytes]);
+                    }
+                } else if (ci == 0) {
+                    const gu_len: usize = @as(usize, e.gu);
+                    const pbuf = ec.pack_scratch[tid].?[0..gu_len];
+                    var ok = preadAll(ec.ts_dir_fd, pbuf, e.off);
+                    if (!ok and ec.ts_dir_fd != ec.ts_fd) ok = preadAll(ec.ts_fd, pbuf, e.off);
+                    if (!ok) {
+                        std.debug.print("FATAL: ternary cb8 gate_up read failed layer={d} eid={d}\n", .{ m.layer, m.eid });
+                        ec.io_err.store(1, .release);
+                        return;
+                    }
+                    if (e.two) {
+                        ts_gears.expandPtq2Cb8MatrixToPtq2(pbuf, cb0_f16, cb1_f16, gu_rows, ec.ts_d_model, slot_dst[0..exp_gu]);
+                    } else {
+                        ts_gears.expandPtq1Cb8MatrixToPtq1(pbuf, cb0_f16, gu_rows, ec.ts_d_model, slot_dst[0..exp_gu]);
+                    }
+                } else {
+                    const rem_disk: usize = e.recBytes() - @as(usize, e.gu);
+                    const rem_aligned: usize = (rem_disk + 4095) & ~@as(usize, 4095);
+                    const pbuf = ec.pack_scratch[tid].?[0..rem_aligned];
+                    var ok = preadAll(ec.ts_dir_fd, pbuf, e.off + @as(u64, e.gu));
+                    if (!ok and ec.ts_dir_fd != ec.ts_fd) ok = preadAll(ec.ts_fd, pbuf, e.off + @as(u64, e.gu));
+                    if (!ok) {
+                        std.debug.print("FATAL: ternary cb8 down read failed layer={d} eid={d}\n", .{ m.layer, m.eid });
+                        ec.io_err.store(1, .release);
+                        return;
+                    }
+                    if (e.two) {
+                        ts_gears.expandPtq2Cb8MatrixToPtq2(pbuf[0..e.dn], cb0_f16, cb1_f16, dn_rows, ec.ts_d_ff, slot_dst[exp_gu..][0..exp_dn]);
+                    } else {
+                        ts_gears.expandPtq1Cb8MatrixToPtq1(pbuf[0..e.dn], cb0_f16, dn_rows, ec.ts_d_ff, slot_dst[exp_gu..][0..exp_dn]);
+                    }
+                    if (e.sc_bytes > 0) {
+                        @memcpy(slot_dst[exp_gu + exp_dn ..][0..e.sc_bytes], pbuf[e.sc_off - e.gu ..][0..e.sc_bytes]);
+                    }
+                }
+                if (ci == 0 and !m.is_stage) {
+                    ec.b_ts_sinfo.asU32()[sl] = perf_runtime.encodeTsSinfo(loc, e.two);
+                    if (ec.ts_has_sidecars) {
+                        const sci = ec.b_ts_sc_info.asU32();
+                        sci[sl * 2 + 0] = ec.slotScOff(e) >> 2;
+                        sci[sl * 2 + 1] = @as(u32, e.gu_rank) | (@as(u32, e.dn_rank) << 16);
+                    }
+                }
+                return;
+            }
+
+            const tot_pages = tot >> 12;
+            const p0 = (tot_pages * ci) / nc;
+            const p1 = (tot_pages * (ci + 1)) / nc;
+            const part_off: usize = p0 << 12;
+            const part_len: usize = (p1 - p0) << 12;
+            if (part_len == 0) return;
+
             const dst: []u8 = if (m.is_stage)
                 ec.stage_w[sl * ec.maxStride() + part_off ..][0..part_len]
             else
@@ -2526,6 +2653,8 @@ const ExpertCache = struct {
             .b_ts_sc_info = b_ts_sc_info,
             .ts_has_sidecars = ts_has_sidecars,
             .ts_has_bitcos = ts_has_bitcos,
+            .ts_d_model = d,
+            .ts_d_ff = mi,
             .ts_var_locs = if (var_plan) |vp| vp.locs else &.{},
             .ts_fixed_slot = if (var_plan) |vp| vp.key_to_fixed_slot else &.{},
             .key_to_slot = k2s_slice,
@@ -2547,6 +2676,7 @@ const ExpertCache = struct {
         ec.printAuditSummary();
         if (ec.ts_var_locs.len > 0) a.free(ec.ts_var_locs);
         if (ec.ts_fixed_slot.len > 0) a.free(ec.ts_fixed_slot);
+        if (ec.ts_scale_cb_f16.len > 0) a.free(ec.ts_scale_cb_f16);
         if (ec.slot_pending.len > 0) a.free(ec.slot_pending);
         if (ec.ple_cache_keys.len > 0) a.free(ec.ple_cache_keys);
         if (ec.ple_cache_vals.len > 0) a.free(ec.ple_cache_vals);
@@ -2672,7 +2802,10 @@ const ExpertCache = struct {
 
     inline fn enqueueExpertChunks(ec: *ExpertCache, layer: usize, eid: u32, pslot: usize, is_stage: bool, ts_chunks: u8, n_jobs: *usize) void {
         if (ec.ts_on) {
-            const nc: u8 = @max(@as(u8, 1), @min(@as(u8, 4), ts_chunks));
+            const nc: u8 = if (ec.ts_cb8_expand)
+                (if (ec.ts_ents[layer * 256 + eid].bitcos) 1 else 2)
+            else
+                @max(@as(u8, 1), @min(@as(u8, 4), ts_chunks));
             if (ec.audit_on and !is_stage and pslot < ec.slot_pending.len) {
                 _ = ec.slot_pending[pslot].fetchAdd(nc, .acq_rel);
             }
@@ -2750,14 +2883,14 @@ const ExpertCache = struct {
                         2 => ec.b_w2,
                         3 => ec.b_w3,
                     };
-                    const copy_len: usize = if (ec.ts_on) ((ec.ts_ents[key].recBytes() + 4095) & ~@as(usize, 4095)) else loc_st.stride;
+                    const copy_len: usize = if (ec.ts_on) ((ec.slotRecBytes(ec.ts_ents[key]) + 4095) & ~@as(usize, 4095)) else loc_st.stride;
                     @memcpy(wbuf.ptr[@as(usize, loc_st.words) * 4 ..][0..copy_len], ec.stage_w[si * ec.maxStride() ..][0..copy_len]);
                     if (ec.ts_on) {
                         const ent_st = ec.ts_ents[key];
                         ec.b_ts_sinfo.asU32()[psu] = perf_runtime.encodeTsSinfo(loc_st, ent_st.two);
                         if (ec.ts_has_sidecars) {
                             const sci = ec.b_ts_sc_info.asU32();
-                            sci[psu * 2 + 0] = ent_st.sc_off >> 2;
+                            sci[psu * 2 + 0] = ec.slotScOff(ent_st) >> 2;
                             sci[psu * 2 + 1] = @as(u32, ent_st.gu_rank) | (@as(u32, ent_st.dn_rank) << 16);
                         }
                     }
@@ -3504,7 +3637,7 @@ const ExpertCache = struct {
             const in_main = (ec.slots_p2 == ec.slots) or (slot < ec.slots_p2);
             const sc_bad = if (ec.ts_has_sidecars) blk_sc: {
                 const sci = ec.b_ts_sc_info.asU32();
-                const want_off: u32 = ent.sc_off >> 2;
+                const want_off: u32 = ec.slotScOff(ent) >> 2;
                 const want_ranks: u32 = @as(u32, ent.gu_rank) | (@as(u32, ent.dn_rank) << 16);
                 break :blk_sc sci[slot * 2 + 0] != want_off or sci[slot * 2 + 1] != want_ranks;
             } else false;
@@ -4379,6 +4512,17 @@ pub fn envTsScaleCb8() bool {
     return false;
 }
 
+/// Opt-in expand-on-load mode for 8-bit scale codebook packs (TF_VK_TS_SCALE_CB8_EXPAND=1, default OFF).
+/// Expands compact CB8 (and BITCOS+CB8) expert records to plain FP16 `ptq1_0`/`ptq2_0` on CPU cache load
+/// so the GPU runs the standard FP16 PTQ kernels with zero codebook lookup overhead and zero extra pipelines.
+pub fn envTsScaleCb8Expand() bool {
+    if (std.c.getenv("TF_VK_TS_SCALE_CB8_EXPAND")) |ep| {
+        const s = std.mem.span(ep);
+        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+    }
+    return false;
+}
+
 fn makeTsSet(vk: *anyopaque, pipe_id: u32, base_ids: []const i32, has_cb8: bool, cb_id: i32) i32 {
     var ids: [16]i32 = undefined;
     @memcpy(ids[0..base_ids.len], base_ids);
@@ -5093,6 +5237,8 @@ pub const VkQwen4Engine = struct {
     ts_has_sidecars: bool = false,
     ts_has_bitcos: bool = false,
     ts_has_scale_cb8: bool = false,
+    /// True when the on-disk pack uses CB8 scales (even when expanded to FP16 on load for GPU execution).
+    ts_pack_has_scale_cb8: bool = false,
     ts_scale_cb: []f32 = &.{},
     ts_layer_has_sc: [41]bool = @splat(false),
     ts_max_gu_rank: u32 = 0,
@@ -5597,8 +5743,8 @@ pub const VkQwen4Engine = struct {
             if (ts_info) |t| t.stride_one else 0,
             if (ts_info) |t| t.stride_two else 0,
             if (ts_info) |t| t.has_sidecars else false,
-            if (ts_info) |t| t.has_bitcos else false,
-            if (ts_info) |t| t.has_scale_cb8 else false,
+            if (ts_info) |t| t.gpuBitcos() else false,
+            if (ts_info) |t| t.gpuScaleCb8() else false,
             if (ts_info) |t| t.ents else &.{},
             if (ts_info) |t| t.n_one else 0,
             if (ts_info) |t| t.n_two else 0,
@@ -5620,12 +5766,16 @@ pub const VkQwen4Engine = struct {
         var ts_cb_id: i32 = -1;
         var b_ts_h_id: i32 = -1;
         if (ts_info) |t| {
+            const gpu_cb8 = t.gpuScaleCb8();
+            const gpu_bc = t.gpuBitcos();
             ec.ts_on = true;
             ec.ts_fd = t.fd;
             ec.ts_dir_fd = t.dir_fd;
             ec.ts_ents = t.ents;
             ec.ts_part_max = t.part_max;
             ec.ts_source_sig = t.source_sig;
+            ec.ts_cb8_expand = t.cb8_expand;
+            ec.ts_scale_cb_f16 = t.scale_cb_f16;
             const b_ts_xr = try VkBuf.alloc(vk, 4 * D * 4);
             const b_ts_h = try VkBuf.alloc(vk, 4 * TK * MI * 4);
             b_ts_h_id = b_ts_h.id;
@@ -5645,50 +5795,50 @@ pub const VkQwen4Engine = struct {
             ts_smid_id = b_ts_smid.id;
             @memcpy(b_ts_sin.ptr[0..D], @as([]const u8, @ptrCast(t.signs_in)));
             @memcpy(b_ts_smid.ptr[0..MI], @as([]const u8, @ptrCast(t.signs_mid)));
-            if (t.has_scale_cb8) {
+            if (gpu_cb8) {
                 const b_ts_cb = try VkBuf.alloc(vk, t.scale_cb.len * @sizeOf(f32));
                 ts_cb_id = b_ts_cb.id;
                 @memcpy(b_ts_cb.asF32()[0..t.scale_cb.len], t.scale_cb);
             }
             ts_bufs = .{ b_ts_xr, b_moe_ys };
-            if (t.has_scale_cb8) {
-                const cb_lo: u32 = if (t.has_bitcos) c.VK_PIPE_TS_GATE_UP_M2_BC_CB8 else c.VK_PIPE_TS_GATE_UP_M2_CB8;
-                const cb_hi: u32 = if (t.has_bitcos) c.VK_PIPE_TS_DOWN_MB_SC_BC_CB8 else c.VK_PIPE_TS_DOWN_MB_SC_CB8;
+            if (gpu_cb8) {
+                const cb_lo: u32 = if (gpu_bc) c.VK_PIPE_TS_GATE_UP_M2_BC_CB8 else c.VK_PIPE_TS_GATE_UP_M2_CB8;
+                const cb_hi: u32 = if (gpu_bc) c.VK_PIPE_TS_DOWN_MB_SC_BC_CB8 else c.VK_PIPE_TS_DOWN_MB_SC_CB8;
                 var pid: u32 = cb_lo;
                 while (pid <= cb_hi) : (pid += 1) {
                     if (c.tf_vk_l0_compile_pipe(vk, pid) != 0) return error.VkPipeCompileFailed;
                 }
-            } else if (t.has_bitcos) {
+            } else if (gpu_bc) {
                 var bc_id: u32 = c.VK_PIPE_TS_GATE_UP_M2_BC;
                 while (bc_id <= c.VK_PIPE_TS_DOWN_MB_SC_BC) : (bc_id += 1) {
                     if (c.tf_vk_l0_compile_pipe(vk, bc_id) != 0) return error.VkPipeCompileFailed;
                 }
             }
-            const p_ts_gu_m2: u32 = tsPipeGuM2For(t.has_bitcos, t.has_scale_cb8);
-            const p_ts_dn_m2: u32 = tsPipeDnM2For(t.has_bitcos, t.has_scale_cb8);
-            const p_ts_gu_mb: u32 = tsPipeGuMbFor(t.has_bitcos, t.has_scale_cb8);
-            const p_ts_dn_mb: u32 = tsPipeDnMbFor(t.has_bitcos, t.has_scale_cb8);
-            const p_ts_gu_m2_sc: u32 = tsPipeGuM2ScFor(t.has_bitcos, t.has_scale_cb8);
-            const p_ts_dn_m2_sc: u32 = tsPipeDnM2ScFor(t.has_bitcos, t.has_scale_cb8);
-            const p_ts_gu_mb_sc: u32 = tsPipeGuMbScFor(t.has_bitcos, t.has_scale_cb8);
-            const p_ts_dn_mb_sc: u32 = tsPipeDnMbScFor(t.has_bitcos, t.has_scale_cb8);
+            const p_ts_gu_m2: u32 = tsPipeGuM2For(gpu_bc, gpu_cb8);
+            const p_ts_dn_m2: u32 = tsPipeDnM2For(gpu_bc, gpu_cb8);
+            const p_ts_gu_mb: u32 = tsPipeGuMbFor(gpu_bc, gpu_cb8);
+            const p_ts_dn_mb: u32 = tsPipeDnMbFor(gpu_bc, gpu_cb8);
+            const p_ts_gu_m2_sc: u32 = tsPipeGuM2ScFor(gpu_bc, gpu_cb8);
+            const p_ts_dn_m2_sc: u32 = tsPipeDnM2ScFor(gpu_bc, gpu_cb8);
+            const p_ts_gu_mb_sc: u32 = tsPipeGuMbScFor(gpu_bc, gpu_cb8);
+            const p_ts_dn_mb_sc: u32 = tsPipeDnMbScFor(gpu_bc, gpu_cb8);
             ts_sets[0] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mixed.id, b_ts_sin.id, b_ts_xr.id }, 3);
-            ts_sets[1] = makeTsSet(vk, p_ts_gu_m2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, t.has_scale_cb8, ts_cb_id);
+            ts_sets[1] = makeTsSet(vk, p_ts_gu_m2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, gpu_cb8, ts_cb_id);
             ts_sets[2] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_F32, &[_]i32{ b_ts_h.id, b_ts_smid.id, b_ts_hr.id }, 3);
-            ts_sets[3] = makeTsSet(vk, p_ts_dn_m2, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, t.has_scale_cb8, ts_cb_id);
-            ts_sets[4] = makeTsSet(vk, p_ts_gu_m2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union_hit.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, t.has_scale_cb8, ts_cb_id);
-            ts_sets[5] = makeTsSet(vk, p_ts_dn_m2, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union_hit.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, t.has_scale_cb8, ts_cb_id);
-            ts_sets[6] = makeTsSet(vk, p_ts_gu_mb, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_st_hit.id, b_sp_hit.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, t.has_scale_cb8, ts_cb_id);
-            ts_sets[7] = makeTsSet(vk, p_ts_dn_mb, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_st_hit.id, b_sp_hit.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, t.has_scale_cb8, ts_cb_id);
-            ts_sets[8] = makeTsSet(vk, p_ts_gu_mb, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, t.has_scale_cb8, ts_cb_id);
-            ts_sets[9] = makeTsSet(vk, p_ts_dn_mb, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, t.has_scale_cb8, ts_cb_id);
+            ts_sets[3] = makeTsSet(vk, p_ts_dn_m2, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, gpu_cb8, ts_cb_id);
+            ts_sets[4] = makeTsSet(vk, p_ts_gu_m2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union_hit.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, gpu_cb8, ts_cb_id);
+            ts_sets[5] = makeTsSet(vk, p_ts_dn_m2, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union_hit.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, gpu_cb8, ts_cb_id);
+            ts_sets[6] = makeTsSet(vk, p_ts_gu_mb, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_st_hit.id, b_sp_hit.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, gpu_cb8, ts_cb_id);
+            ts_sets[7] = makeTsSet(vk, p_ts_dn_mb, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_st_hit.id, b_sp_hit.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, gpu_cb8, ts_cb_id);
+            ts_sets[8] = makeTsSet(vk, p_ts_gu_mb, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, gpu_cb8, ts_cb_id);
+            ts_sets[9] = makeTsSet(vk, p_ts_dn_mb, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, gpu_cb8, ts_cb_id);
             s_chain_plan = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_CHAIN_PLAN_M2, &[_]i32{ b_picks.id, ec.b_k2s.id, b_union_chain.id, b_ind_chain.id }, 4);
             for (0..6) |ci| {
                 const u_off: u64 = @as(u64, ci) * 256;
                 const o_c = [_]u64{ 0, 0, 0, u_off, 0, 0, 0, 0 };
                 const r_c = [_]u64{ 0, 0, 0, 256, 0, 0, 0, 0 };
-                s_ts_gu_chain[ci] = makeTsSetRanged(vk, p_ts_gu_m2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, &o_c, &r_c, t.has_scale_cb8, ts_cb_id);
-                s_ts_dn_chain[ci] = makeTsSetRanged(vk, p_ts_dn_m2, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, &o_c, &r_c, t.has_scale_cb8, ts_cb_id);
+                s_ts_gu_chain[ci] = makeTsSetRanged(vk, p_ts_gu_m2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id }, &o_c, &r_c, gpu_cb8, ts_cb_id);
+                s_ts_dn_chain[ci] = makeTsSetRanged(vk, p_ts_dn_m2, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id }, &o_c, &r_c, gpu_cb8, ts_cb_id);
             }
             if (t.has_sidecars) {
                 const b_ts_z_m2 = try VkBuf.alloc(vk, 16 * 2 * ts_sidecar.MAX_GU_RANK * 4);
@@ -5697,20 +5847,20 @@ pub const VkQwen4Engine = struct {
                 const b_ts_z_spec_miss = try VkBuf.alloc(vk, 32 * ts_sidecar.MAX_GU_RANK * 4);
                 ts_sc_sets[0] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_SC_PROJ_M2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, ec.b_union.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_m2.id }, 9);
                 ts_sc_sets[1] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_SC_PROJ_M2, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, ec.b_union.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_m2.id }, 9);
-                ts_sc_sets[2] = makeTsSet(vk, p_ts_gu_m2_sc, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_m2.id }, t.has_scale_cb8, ts_cb_id);
-                ts_sc_sets[3] = makeTsSet(vk, p_ts_dn_m2_sc, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_m2.id }, t.has_scale_cb8, ts_cb_id);
+                ts_sc_sets[2] = makeTsSet(vk, p_ts_gu_m2_sc, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_m2.id }, gpu_cb8, ts_cb_id);
+                ts_sc_sets[3] = makeTsSet(vk, p_ts_dn_m2_sc, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_m2.id }, gpu_cb8, ts_cb_id);
                 ts_sc_sets[4] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_SC_PROJ_M2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, ec.b_union_hit.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_hit.id }, 9);
                 ts_sc_sets[5] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_SC_PROJ_M2, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, ec.b_union_hit.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_hit.id }, 9);
-                ts_sc_sets[6] = makeTsSet(vk, p_ts_gu_m2_sc, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union_hit.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_hit.id }, t.has_scale_cb8, ts_cb_id);
-                ts_sc_sets[7] = makeTsSet(vk, p_ts_dn_m2_sc, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union_hit.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_hit.id }, t.has_scale_cb8, ts_cb_id);
+                ts_sc_sets[6] = makeTsSet(vk, p_ts_gu_m2_sc, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union_hit.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_hit.id }, gpu_cb8, ts_cb_id);
+                ts_sc_sets[7] = makeTsSet(vk, p_ts_dn_m2_sc, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_union_hit.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_hit.id }, gpu_cb8, ts_cb_id);
                 ts_sc_sets[8] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_SC_PROJ_MB, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, b_st_hit.id, b_sp_hit.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_spec_hit.id }, 10);
                 ts_sc_sets[9] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_SC_PROJ_MB, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, b_st_hit.id, b_sp_hit.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_spec_hit.id }, 10);
-                ts_sc_sets[10] = makeTsSet(vk, p_ts_gu_mb_sc, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_st_hit.id, b_sp_hit.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_spec_hit.id }, t.has_scale_cb8, ts_cb_id);
-                ts_sc_sets[11] = makeTsSet(vk, p_ts_dn_mb_sc, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_st_hit.id, b_sp_hit.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_spec_hit.id }, t.has_scale_cb8, ts_cb_id);
+                ts_sc_sets[10] = makeTsSet(vk, p_ts_gu_mb_sc, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_st_hit.id, b_sp_hit.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_spec_hit.id }, gpu_cb8, ts_cb_id);
+                ts_sc_sets[11] = makeTsSet(vk, p_ts_dn_mb_sc, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_st_hit.id, b_sp_hit.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_spec_hit.id }, gpu_cb8, ts_cb_id);
                 ts_sc_sets[12] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_SC_PROJ_MB, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_spec_miss.id }, 10);
                 ts_sc_sets[13] = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_SC_PROJ_MB, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_spec_miss.id }, 10);
-                ts_sc_sets[14] = makeTsSet(vk, p_ts_gu_mb_sc, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_spec_miss.id }, t.has_scale_cb8, ts_cb_id);
-                ts_sc_sets[15] = makeTsSet(vk, p_ts_dn_mb_sc, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_spec_miss.id }, t.has_scale_cb8, ts_cb_id);
+                ts_sc_sets[14] = makeTsSet(vk, p_ts_gu_mb_sc, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_spec_miss.id }, gpu_cb8, ts_cb_id);
+                ts_sc_sets[15] = makeTsSet(vk, p_ts_dn_mb_sc, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_st_miss.id, b_sp_miss.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_spec_miss.id }, gpu_cb8, ts_cb_id);
                 for (0..6) |ci| {
                     const u_off: u64 = @as(u64, ci) * 256;
                     const o_p = [_]u64{ 0, 0, 0, 0, 0, u_off, 0, 0, 0 };
@@ -5719,8 +5869,8 @@ pub const VkQwen4Engine = struct {
                     const r_sc = [_]u64{ 0, 0, 0, 256, 0, 0, 0, 0, 0, 0 };
                     s_ts_sc_proj_gu_chain[ci] = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_TS_SC_PROJ_M2, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, b_union_chain.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_m2.id }, &o_p, &r_p, 9);
                     s_ts_sc_proj_dn_chain[ci] = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_TS_SC_PROJ_M2, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, b_union_chain.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_m2.id }, &o_p, &r_p, 9);
-                    s_ts_gu_chain_sc[ci] = makeTsSetRanged(vk, p_ts_gu_m2_sc, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_m2.id }, &o_sc, &r_sc, t.has_scale_cb8, ts_cb_id);
-                    s_ts_dn_chain_sc[ci] = makeTsSetRanged(vk, p_ts_dn_m2_sc, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_m2.id }, &o_sc, &r_sc, t.has_scale_cb8, ts_cb_id);
+                    s_ts_gu_chain_sc[ci] = makeTsSetRanged(vk, p_ts_gu_m2_sc, &[_]i32{ b_ts_xr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_ts_h.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_m2.id }, &o_sc, &r_sc, gpu_cb8, ts_cb_id);
+                    s_ts_dn_chain_sc[ci] = makeTsSetRanged(vk, p_ts_dn_m2_sc, &[_]i32{ b_ts_hr.id, ec.b_w0.id, ec.b_w1.id, b_union_chain.id, ec.b_ts_sinfo.id, b_moe_ys.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_m2.id }, &o_sc, &r_sc, gpu_cb8, ts_cb_id);
                 }
             }
         }
@@ -6925,6 +7075,8 @@ pub const VkQwen4Engine = struct {
                 ck.?.b_moe_tiles_alt = b_mt_alt;
                 ck.?.b_moe_pairs = b_mp;
                 if (ts_info) |ti| {
+                    const gpu_cb8_mb = ti.gpuScaleCb8();
+                    const gpu_bc_mb = ti.gpuBitcos();
                     const b_ts_xr_mb = try VkBuf.alloc(vk, max_t * D * 4);
                     const b_ts_h_mb = try VkBuf.alloc(vk, max_t * TK * MI * 4);
                     const b_ts_hr_mb = try VkBuf.alloc(vk, max_t * TK * MI * 4);
@@ -6932,14 +7084,14 @@ pub const VkQwen4Engine = struct {
                     ck.?.s_ts_rot_in_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_BF16, &[_]i32{ b_mx.id, ts_sin_id, b_ts_xr_mb.id }, 3);
                     ck.?.s_ts_rot_mid_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_F32, &[_]i32{ b_ts_h_mb.id, ts_smid_id, b_ts_hr_mb.id }, 3);
                     ck.?.s_ts_rot_mid_pairs_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_F32_PAIRS, &[_]i32{ b_ts_h_mb.id, ts_smid_id, b_ts_hr_mb.id, b_mp.id }, 4);
-                    const p_mb_gu: u32 = tsPipeGuMbFor(ti.has_bitcos, ti.has_scale_cb8);
-                    const p_mb_dn: u32 = tsPipeDnMbFor(ti.has_bitcos, ti.has_scale_cb8);
-                    const p_mb_gu_sc: u32 = tsPipeGuMbScFor(ti.has_bitcos, ti.has_scale_cb8);
-                    const p_mb_dn_sc: u32 = tsPipeDnMbScFor(ti.has_bitcos, ti.has_scale_cb8);
-                    ck.?.s_moe_gus_mb = makeTsSet(vk, p_mb_gu, &[_]i32{ b_ts_xr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id }, ti.has_scale_cb8, ts_cb_id);
-                    ck.?.s_moe_gus_mb_alt = makeTsSet(vk, p_mb_gu, &[_]i32{ b_ts_xr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id }, ti.has_scale_cb8, ts_cb_id);
-                    ck.?.s_moe_down_mb = makeTsSet(vk, p_mb_dn, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id }, ti.has_scale_cb8, ts_cb_id);
-                    ck.?.s_moe_down_mb_alt = makeTsSet(vk, p_mb_dn, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id }, ti.has_scale_cb8, ts_cb_id);
+                    const p_mb_gu: u32 = tsPipeGuMbFor(gpu_bc_mb, gpu_cb8_mb);
+                    const p_mb_dn: u32 = tsPipeDnMbFor(gpu_bc_mb, gpu_cb8_mb);
+                    const p_mb_gu_sc: u32 = tsPipeGuMbScFor(gpu_bc_mb, gpu_cb8_mb);
+                    const p_mb_dn_sc: u32 = tsPipeDnMbScFor(gpu_bc_mb, gpu_cb8_mb);
+                    ck.?.s_moe_gus_mb = makeTsSet(vk, p_mb_gu, &[_]i32{ b_ts_xr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id }, gpu_cb8_mb, ts_cb_id);
+                    ck.?.s_moe_gus_mb_alt = makeTsSet(vk, p_mb_gu, &[_]i32{ b_ts_xr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id }, gpu_cb8_mb, ts_cb_id);
+                    ck.?.s_moe_down_mb = makeTsSet(vk, p_mb_dn, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id }, gpu_cb8_mb, ts_cb_id);
+                    ck.?.s_moe_down_mb_alt = makeTsSet(vk, p_mb_dn, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id }, gpu_cb8_mb, ts_cb_id);
                     var b_ts_z_mb_id: i32 = -1;
                     if (ti.has_sidecars) {
                         const b_ts_z_mb = try VkBuf.alloc(vk, max_t * TK * ts_sidecar.MAX_GU_RANK * 4);
@@ -6948,20 +7100,20 @@ pub const VkQwen4Engine = struct {
                         ck.?.s_sc_proj_gu_mb_alt = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_SC_PROJ_MB, &[_]i32{ b_ts_xr_mb.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_mb.id }, 10);
                         ck.?.s_sc_proj_dn_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_SC_PROJ_MB, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_mb.id }, 10);
                         ck.?.s_sc_proj_dn_mb_alt = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_SC_PROJ_MB, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, ec.b_w2.id, ec.b_w3.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, ec.b_ts_sc_info.id, b_ts_z_mb.id }, 10);
-                        ck.?.s_moe_gus_mb_sc = makeTsSet(vk, p_mb_gu_sc, &[_]i32{ b_ts_xr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_mb.id }, ti.has_scale_cb8, ts_cb_id);
-                        ck.?.s_moe_gus_mb_sc_alt = makeTsSet(vk, p_mb_gu_sc, &[_]i32{ b_ts_xr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_mb.id }, ti.has_scale_cb8, ts_cb_id);
-                        ck.?.s_moe_down_mb_sc = makeTsSet(vk, p_mb_dn_sc, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_mb.id }, ti.has_scale_cb8, ts_cb_id);
-                        ck.?.s_moe_down_mb_sc_alt = makeTsSet(vk, p_mb_dn_sc, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_mb.id }, ti.has_scale_cb8, ts_cb_id);
+                        ck.?.s_moe_gus_mb_sc = makeTsSet(vk, p_mb_gu_sc, &[_]i32{ b_ts_xr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_mb.id }, gpu_cb8_mb, ts_cb_id);
+                        ck.?.s_moe_gus_mb_sc_alt = makeTsSet(vk, p_mb_gu_sc, &[_]i32{ b_ts_xr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_mb.id }, gpu_cb8_mb, ts_cb_id);
+                        ck.?.s_moe_down_mb_sc = makeTsSet(vk, p_mb_dn_sc, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_mb.id }, gpu_cb8_mb, ts_cb_id);
+                        ck.?.s_moe_down_mb_sc_alt = makeTsSet(vk, p_mb_dn_sc, &[_]i32{ b_ts_hr_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, ec.b_ts_sc_info.id, b_ts_z_mb.id }, gpu_cb8_mb, ts_cb_id);
                     }
 
-                    if (envPrefillMoeIdot() and !ti.has_bitcos) {
+                    if (envPrefillMoeIdot() and !gpu_bc_mb) {
                         const t_id0: u64 = if (prof_open) nowNs() else 0;
                         if (c.tf_vk_l0_has_idot4x8(vk) != 0) {
                             const grain = envInt8Grain();
-                            const p_idot_gu = tsPipeGuIdotMbFor(ti.has_scale_cb8);
-                            const p_idot_dn = tsPipeDnIdotMbFor(ti.has_scale_cb8);
-                            const p_idot_gu_sc = tsPipeGuIdotMbScFor(ti.has_scale_cb8);
-                            const p_idot_dn_sc = tsPipeDnIdotMbScFor(ti.has_scale_cb8);
+                            const p_idot_gu = tsPipeGuIdotMbFor(gpu_cb8_mb);
+                            const p_idot_dn = tsPipeDnIdotMbFor(gpu_cb8_mb);
+                            const p_idot_gu_sc = tsPipeGuIdotMbScFor(gpu_cb8_mb);
+                            const p_idot_dn_sc = tsPipeDnIdotMbScFor(gpu_cb8_mb);
                             const ok_sc = !ti.has_sidecars or (
                                 c.tf_vk_l0_compile_pipe_spec_u32(vk, c.VK_PIPE_TS_ROT_F32_PAIRS_F32_Q8, grain) == 0 and
                                 c.tf_vk_l0_compile_pipe_spec_u32(vk, p_idot_gu_sc, grain) == 0 and
@@ -6991,16 +7143,16 @@ pub const VkQwen4Engine = struct {
                                 ck.?.s_ts_quant_x_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_QUANT_I8, &[_]i32{ b_ts_xr_mb.id, b_ts_xq_mb.id, b_ts_xsc_mb.id }, 3);
                                 ck.?.s_ts_quant_h_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_QUANT_I8, &[_]i32{ b_ts_hr_mb.id, b_ts_hq_mb.id, b_ts_hsc_mb.id }, 3);
                                 ck.?.s_ts_quant_h_pairs_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_QUANT_I8_PAIRS, &[_]i32{ b_ts_hr_mb.id, b_ts_hq_mb.id, b_ts_hsc_mb.id, b_mp.id }, 4);
-                                ck.?.s_moe_gus_idot_mb = makeTsSet(vk, p_idot_gu, &[_]i32{ b_ts_xq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id, b_ts_xsc_mb.id }, ti.has_scale_cb8, ts_cb_id);
-                                ck.?.s_moe_gus_idot_mb_alt = makeTsSet(vk, p_idot_gu, &[_]i32{ b_ts_xq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id, b_ts_xsc_mb.id }, ti.has_scale_cb8, ts_cb_id);
-                                ck.?.s_moe_down_idot_mb = makeTsSet(vk, p_idot_dn, &[_]i32{ b_ts_hq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, b_ts_hsc_mb.id }, ti.has_scale_cb8, ts_cb_id);
-                                ck.?.s_moe_down_idot_mb_alt = makeTsSet(vk, p_idot_dn, &[_]i32{ b_ts_hq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, b_ts_hsc_mb.id }, ti.has_scale_cb8, ts_cb_id);
+                                ck.?.s_moe_gus_idot_mb = makeTsSet(vk, p_idot_gu, &[_]i32{ b_ts_xq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id, b_ts_xsc_mb.id }, gpu_cb8_mb, ts_cb_id);
+                                ck.?.s_moe_gus_idot_mb_alt = makeTsSet(vk, p_idot_gu, &[_]i32{ b_ts_xq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id, b_ts_xsc_mb.id }, gpu_cb8_mb, ts_cb_id);
+                                ck.?.s_moe_down_idot_mb = makeTsSet(vk, p_idot_dn, &[_]i32{ b_ts_hq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, b_ts_hsc_mb.id }, gpu_cb8_mb, ts_cb_id);
+                                ck.?.s_moe_down_idot_mb_alt = makeTsSet(vk, p_idot_dn, &[_]i32{ b_ts_hq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, b_ts_hsc_mb.id }, gpu_cb8_mb, ts_cb_id);
                                 if (ti.has_sidecars) {
                                     ck.?.s_ts_rot_mid_pairs_f32_q8_mb = c.tf_vk_l0_make_set(vk, c.VK_PIPE_TS_ROT_F32_PAIRS_F32_Q8, &[_]i32{ b_ts_h_mb.id, ts_smid_id, b_ts_hq_mb.id, b_ts_hsc_mb.id, b_mp.id, b_ts_hr_mb.id }, 6);
-                                    ck.?.s_moe_gus_idot_mb_sc = makeTsSet(vk, p_idot_gu_sc, &[_]i32{ b_ts_xq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id, b_ts_xsc_mb.id, ec.b_ts_sc_info.id, b_ts_z_mb_id }, ti.has_scale_cb8, ts_cb_id);
-                                    ck.?.s_moe_gus_idot_mb_sc_alt = makeTsSet(vk, p_idot_gu_sc, &[_]i32{ b_ts_xq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id, b_ts_xsc_mb.id, ec.b_ts_sc_info.id, b_ts_z_mb_id }, ti.has_scale_cb8, ts_cb_id);
-                                    ck.?.s_moe_down_idot_mb_sc = makeTsSet(vk, p_idot_dn_sc, &[_]i32{ b_ts_hq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, b_ts_hsc_mb.id, ec.b_ts_sc_info.id, b_ts_z_mb_id }, ti.has_scale_cb8, ts_cb_id);
-                                    ck.?.s_moe_down_idot_mb_sc_alt = makeTsSet(vk, p_idot_dn_sc, &[_]i32{ b_ts_hq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, b_ts_hsc_mb.id, ec.b_ts_sc_info.id, b_ts_z_mb_id }, ti.has_scale_cb8, ts_cb_id);
+                                    ck.?.s_moe_gus_idot_mb_sc = makeTsSet(vk, p_idot_gu_sc, &[_]i32{ b_ts_xq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id, b_ts_xsc_mb.id, ec.b_ts_sc_info.id, b_ts_z_mb_id }, gpu_cb8_mb, ts_cb_id);
+                                    ck.?.s_moe_gus_idot_mb_sc_alt = makeTsSet(vk, p_idot_gu_sc, &[_]i32{ b_ts_xq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_ts_h_mb.id, ec.b_w2.id, ec.b_w3.id, b_ts_xsc_mb.id, ec.b_ts_sc_info.id, b_ts_z_mb_id }, gpu_cb8_mb, ts_cb_id);
+                                    ck.?.s_moe_down_idot_mb_sc = makeTsSet(vk, p_idot_dn_sc, &[_]i32{ b_ts_hq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, b_ts_hsc_mb.id, ec.b_ts_sc_info.id, b_ts_z_mb_id }, gpu_cb8_mb, ts_cb_id);
+                                    ck.?.s_moe_down_idot_mb_sc_alt = makeTsSet(vk, p_idot_dn_sc, &[_]i32{ b_ts_hq_mb.id, ec.b_w0.id, ec.b_w1.id, b_mt_alt.id, b_mp.id, ec.b_ts_sinfo.id, b_my.id, ec.b_w2.id, ec.b_w3.id, b_ts_hsc_mb.id, ec.b_ts_sc_info.id, b_ts_z_mb_id }, gpu_cb8_mb, ts_cb_id);
                                 }
                                 const extra_mb = @as(f64, @floatFromInt(sz_xq + sz_xsc + sz_hq + sz_hsc)) / (1024.0 * 1024.0);
                                 std.debug.print("VK_PREFILL_MOE_IDOT on: max_tok={d} grain={s} BM<=8 sidecars={s} extra_vram={d:.2} MB\n", .{ max_t, int8GrainName(grain), if (ti.has_sidecars) "on" else "off", extra_mb });
@@ -7243,8 +7395,9 @@ pub const VkQwen4Engine = struct {
             eng.s_ts_gu_spec_miss = ts_sets[8];
             eng.s_ts_dn_spec_miss = ts_sets[9];
             eng.ts_has_sidecars = t.has_sidecars;
-            eng.ts_has_bitcos = t.has_bitcos;
-            eng.ts_has_scale_cb8 = t.has_scale_cb8;
+            eng.ts_has_bitcos = t.gpuBitcos();
+            eng.ts_has_scale_cb8 = t.gpuScaleCb8();
+            eng.ts_pack_has_scale_cb8 = t.has_scale_cb8;
             eng.ts_scale_cb = t.scale_cb;
             eng.ts_layer_has_sc = t.layer_has_sc;
             eng.ts_max_gu_rank = t.max_gu_rank;
@@ -10060,7 +10213,7 @@ pub const VkQwen4Engine = struct {
         defer a.free(gu);
         const dn = a.alloc(f32, D * MI) catch return;
         defer a.free(dn);
-        const rec = a.alloc(u8, eng.ec.maxStride()) catch return;
+        const rec = a.alloc(u8, @max(eng.ec.maxStride(), eng.ec.ts_part_max)) catch return;
         defer a.free(rec);
         var hb: [ts_pack.header_bytes]u8 = undefined;
         const fsz = std.c.lseek(eng.ec.ts_fd, 0, std.c.SEEK.END);
@@ -10077,7 +10230,7 @@ pub const VkQwen4Engine = struct {
             const eid: usize = @as(usize, @intCast(key)) % 256;
             const e = eng.ec.ts_ents[L * 256 + eid];
             if (e.absent) continue;
-            const gear_e: ts_gears.Gear = if (eng.ts_has_scale_cb8)
+            const gear_e: ts_gears.Gear = if (eng.ts_pack_has_scale_cb8)
                 (if (e.two) .ptq2_cb8 else if (e.bitcos) .bitcos1_cb8 else .ptq1_cb8)
             else
                 (if (e.two) .ptq2_0 else if (e.bitcos) .bitcos1_0 else .ptq1_0);
@@ -10095,10 +10248,10 @@ pub const VkQwen4Engine = struct {
             const rec_b = e.recBytes();
             if (!preadAll(eng.ec.ts_fd, rec[0..rec_b], e.off)) return;
             if (!ts_pack.validateRecord(&h, ent, rec[0..rec_b])) {
-                std.debug.print("VK_TS_CHECK CORRUPT_RECORD L={d} eid={d} bitcos={} cb8={}\n", .{ L, eid, e.bitcos, eng.ts_has_scale_cb8 });
+                std.debug.print("VK_TS_CHECK CORRUPT_RECORD L={d} eid={d} bitcos={} cb8={}\n", .{ L, eid, e.bitcos, eng.ts_pack_has_scale_cb8 });
                 return;
             }
-            const layer_cb: ?*const [ts_gears.SCALE_CB_PLANES][ts_gears.SCALE_CB_ENTRIES]f32 = if (eng.ts_has_scale_cb8)
+            const layer_cb: ?*const [ts_gears.SCALE_CB_PLANES][ts_gears.SCALE_CB_ENTRIES]f32 = if (eng.ts_pack_has_scale_cb8)
                 @ptrCast(eng.ts_scale_cb[L * ts_gears.SCALE_CB_PLANES * ts_gears.SCALE_CB_ENTRIES ..][0 .. ts_gears.SCALE_CB_PLANES * ts_gears.SCALE_CB_ENTRIES])
             else
                 null;
