@@ -708,7 +708,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         eng.ec.loads - loads_pre,
     });
     eng.onPrefillComplete(prefill_toks);
-    vk_engine.VkQwen4Engine.resetStepTiming();
+    engine_mod.VkQwen4Engine.resetStepTiming();
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);

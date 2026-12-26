@@ -1738,7 +1738,7 @@ test "decode-hot protection preserves top decode slots during prefill and gracef
     heat[1] = 2;
     heat[2] = 3;
     heat[3] = 4;
-    var decode_prot = [_]bool{false} ** slots;
+    var decode_prot: [slots]bool = @splat(false);
 
     const n_prot = try markDecodeProtectedSlots(a, 0, slots, 40, 4, &slot_key, &decode_heat, &.{}, &decode_prot);
     try std.testing.expectEqual(@as(usize, 4), n_prot);
