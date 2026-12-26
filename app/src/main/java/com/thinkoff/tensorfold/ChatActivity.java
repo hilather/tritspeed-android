@@ -1037,6 +1037,10 @@ public final class ChatActivity extends Activity {
         if (getIntent() != null && getIntent().hasExtra("heretic")) {
             EngineSetup.prefs(this).edit().putBoolean(EngineSetup.PREF_HERETIC, getIntent().getBooleanExtra("heretic", true)).apply();
         }
+        if (getIntent() != null && getIntent().hasExtra("bitcos_pack")) {
+            EngineSetup.prefs(this).edit().putBoolean(EngineSetup.PREF_BITCOS_PACK,
+                    getIntent().getBooleanExtra("bitcos_pack", EngineSetup.DEFAULT_BITCOS_PACK)).apply();
+        }
         reasoningEffort = EngineSetup.defaultReasoningEffort(this);
         applyEngineEnv(fastModeOn());
 

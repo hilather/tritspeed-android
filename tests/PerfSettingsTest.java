@@ -130,6 +130,48 @@ public final class PerfSettingsTest {
         check(EngineSetup.resolveTwinplanePack(new java.io.File("/nonexistent_tf_dir"),
                 new java.io.File("/nonexistent_tf_pack.bin")) == null, "missing pack must return null");
 
+        // BITCOS opt-in pack wiring: default off, companion naming, preference + graceful fallback
+        check(!EngineSetup.DEFAULT_BITCOS_PACK, "BITCOS must default OFF");
+        check("experts_oneplane_bitcos.bin".equals(EngineSetup.bitcosPackName("experts_oneplane.bin")),
+                "oneplane bitcos companion name");
+        check("experts_ts_bitcos.bin".equals(EngineSetup.bitcosPackName("experts_ts.bin")),
+                "twinplane bitcos companion name");
+        check("experts_ts_bitcos.bin".equals(EngineSetup.bitcosPackName("experts_ts_bitcos.bin")),
+                "already-suffixed bitcos name stays idempotent");
+        try {
+            java.nio.file.Path tmp = java.nio.file.Files.createTempDirectory("tf_bitcos_test");
+            java.io.File dir = tmp.toFile();
+            java.io.File stdOne = new java.io.File(dir, ModelCatalog.PACK_ONEPLANE);
+            java.io.File bcOne = new java.io.File(dir, "experts_oneplane_bitcos.bin");
+            java.io.File fbStd = new java.io.File(dir, "fb_ts.bin");
+            java.io.File fbBc = new java.io.File(dir, "fb_ts_bitcos.bin");
+            java.nio.file.Files.write(stdOne.toPath(), new byte[]{1, 2, 3, 4});
+            java.nio.file.Files.write(fbStd.toPath(), new byte[]{5, 6, 7, 8});
+            java.nio.file.Files.write(fbBc.toPath(), new byte[]{9, 10, 11, 12});
+
+            ModelCatalog.ModelEntry oneEntry = ModelCatalog.defaultEntries().get(1);
+            ModelCatalog.ModelEntry twoEntry = ModelCatalog.defaultEntries().get(0);
+
+            // BITCOS requested when companion file is absent -> graceful fallback to standard pack (never twinplane fallback)
+            check(stdOne.equals(EngineSetup.resolveModelPack(oneEntry, dir, fbStd, true, fbBc)),
+                    "oneplane missing bitcos pack must fall back to standard oneplane pack");
+            // BITCOS file present: wantBitcos=false keeps standard pack; wantBitcos=true picks BITCOS pack
+            java.nio.file.Files.write(bcOne.toPath(), new byte[]{13, 14, 15, 16});
+            check(stdOne.equals(EngineSetup.resolveModelPack(oneEntry, dir, fbStd, false, fbBc)),
+                    "wantBitcos=false must keep standard pack even when bitcos file exists");
+            check(bcOne.equals(EngineSetup.resolveModelPack(oneEntry, dir, fbStd, true, fbBc)),
+                    "wantBitcos=true must pick companion bitcos pack when present");
+            // Twinplane fallback: wantBitcos=false picks fbStd; wantBitcos=true picks fbBc
+            java.io.File emptyDir = new java.io.File(dir, "empty");
+            check(fbStd.equals(EngineSetup.resolveModelPack(twoEntry, emptyDir, fbStd, false, fbBc)),
+                    "twinplane wantBitcos=false uses standard fallback");
+            check(fbBc.equals(EngineSetup.resolveModelPack(twoEntry, emptyDir, fbStd, true, fbBc)),
+                    "twinplane wantBitcos=true uses bitcos fallback");
+            deleteRecursively(dir);
+        } catch (java.io.IOException e) {
+            throw new AssertionError("bitcos temp dir failed", e);
+        }
+
         // Heretic expert-only pack discovery: missing -> null, fallback -> fallback, alt -> alt, primary wins
         check(EngineSetup.resolveHereticExpertsPack(new java.io.File("/nonexistent_tf_dir"),
                 new java.io.File("/nonexistent_tf_heretic.tshe")) == null, "missing heretic pack must return null");

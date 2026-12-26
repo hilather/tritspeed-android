@@ -262,7 +262,12 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         rm -rf "$sc_dir"
         python3 scripts/build_sinkguard_pack.py --self-test "$sc_dir"
         TS_SIDECAR_TEST_DIR="$sc_dir" "$ZIG" test -lc engine/vulkan_m1/ts_sidecar.zig
-        rm -rf "$sc_dir"
+        echo "cross-language BITCOS sidecar pack test (build_sinkguard_pack.py --bitcos -> ts_sidecar.zig)"
+        sc_bc_dir="$out/ts_sidecar_selftest_bitcos"
+        python3 scripts/build_sinkguard_pack.py --self-test --bitcos "$sc_bc_dir"
+        TS_SIDECAR_TEST_DIR="$sc_bc_dir" "$ZIG" test -lc engine/vulkan_m1/ts_sidecar.zig
+        echo "python test tests/test_bitcos_repack.py"
+        python3 tests/test_bitcos_repack.py
     fi
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
