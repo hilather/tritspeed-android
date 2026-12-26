@@ -1,0 +1,6 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#define P953_SN64_FORCE_SG64 1
+#include "common.glsl"
+#include "p953_common.glsl"
+#include "p953_gemv_sn64_mb_r2_body.glsl"

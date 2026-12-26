@@ -157,6 +157,8 @@ const c = struct {
     pub const VK_PIPE_P953_GEMV_M2_LORA: u32 = 137;
     pub const VK_PIPE_SHARED_GUA_P953_M2_LORA: u32 = 138;
     pub const VK_PIPE_P953_GEMV_SN64_MB: u32 = 139;
+    pub const VK_PIPE_P953_GEMV_SN64_MB_R2: u32 = 140;
+    pub const VK_PIPE_P953_GEMV_SN64_MB_R2_SG64: u32 = 141;
 
     pub const TfVkSpv = batch_selftest.TfVkSpv;
 
@@ -346,6 +348,8 @@ const spv_hc_wb_norm_rot_lora align(4) = @embedFile("shaders/spv/hc_wb_norm_rot_
 const spv_p953_gemv_m2_lora align(4) = @embedFile("shaders/spv/p953_gemv_m2_lora.spv").*;
 const spv_shared_gua_p953_m2_lora align(4) = @embedFile("shaders/spv/shared_gate_up_act_p953_m2_lora.spv").*;
 const spv_p953_gemv_sn64_mb align(4) = @embedFile("shaders/spv/p953_gemv_sn64_mb.spv").*;
+const spv_p953_gemv_sn64_mb_r2 align(4) = @embedFile("shaders/spv/p953_gemv_sn64_mb_r2.spv").*;
+const spv_p953_gemv_sn64_mb_r2_sg64 align(4) = @embedFile("shaders/spv/p953_gemv_sn64_mb_r2_sg64.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -4318,15 +4322,18 @@ pub fn envPrefillGpuBatch() bool {
     return envCoopBody();
 }
 
-/// Enable bit-exact 64-lane/row small-N P953 batched GEMV (p953_gemv_sn64_mb) for hc_attn_down,
-/// hc_mlp_down, and unfused QSA K/V projections so GPU batched P953 prefill matches recordFrontM2
-/// (p953_gemv_sn_m2) with 0-bit-diff. Opt-in (default off).
-pub fn envP953Sn64Mb() bool {
+/// Select bit-exact 64-lane/row small-N P953 batched GEMV for hc_attn_down, hc_mlp_down, and
+/// unfused QSA K/V projections so GPU batched P953 prefill matches recordFrontM2 (p953_gemv_sn_m2)
+/// with 0-bit-diff. Opt-in (default 0 = off / 32-lane P953_GEMV_MB):
+///   1 / true / r1 : Round 1 1r x 4m kernel (p953_gemv_sn64_mb)
+///   2 / r2        : Round 2 fast 4r x 4m kernel (p953_gemv_sn64_mb_r2[_sg64], 4x X4 reuse, 0 SLM/barriers on sg64)
+pub fn envP953Sn64MbMode() u8 {
     if (std.c.getenv("TF_VK_P953_SN64_MB")) |ep| {
         const s = std.mem.span(ep);
-        return std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true");
+        if (std.mem.eql(u8, s, "2") or std.mem.eql(u8, s, "r2")) return 2;
+        if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or std.mem.eql(u8, s, "r1")) return 1;
     }
-    return false;
+    return 0;
 }
 
 /// Per-kernel fallback switches under TF_VK_GPU_PREFILL_BATCH=1 for surgical bisection on device.
@@ -4646,7 +4653,8 @@ const ChunkPrefill = struct {
     s_mtp_abs_prep: i32 = -1,
     // Job 1 GPU chunk-wide Phase A batching + decode-once coop s8 dense body (default off).
     gpu_batch_on: bool = false,
-    p953_sn64_mb_on: bool = false,
+    p953_sn64_mb_mode: u8 = 0, // 0=off (32-lane), 1=R1 (1r x 4m), 2=R2 (4r x 4m)
+    p953_sn64_mb_pipe: u32 = c.VK_PIPE_P953_GEMV_MB,
     batch_fb: BatchFallback = .{},
     s_fb_gdn_in_out: i32 = -1,
     s_fb_qsa_in_out: i32 = -1,
@@ -5211,6 +5219,8 @@ pub const VkQwen4Engine = struct {
             spv(&spv_p953_gemv_m2_lora, 6, 44),
             spv(&spv_shared_gua_p953_m2_lora, 8, 32),
             spv(&spv_p953_gemv_sn64_mb, 4, 32),
+            spv(&spv_p953_gemv_sn64_mb_r2, 4, 32),
+            spv(&spv_p953_gemv_sn64_mb_r2_sg64, 4, 32),
         };
         const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
         errdefer c.tf_vk_l0_close(vk);
@@ -6363,15 +6373,32 @@ pub const VkQwen4Engine = struct {
                 }
                 const batch_fb = if (want_gpu_batch) envBatchFallback() else BatchFallback{};
                 ck.?.batch_fb = batch_fb;
-                if (want_gpu_batch and body_on and envP953Sn64Mb()) {
-                    if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_SN64_MB) == 0) {
-                        ck.?.p953_sn64_mb_on = true;
-                        std.debug.print("VK_P953_SN64_MB on: 64-lane bit-exact P953 small-N batched GEMV (hc_down/unfused_kv)\n", .{});
-                    } else {
-                        std.debug.print("VK_P953_SN64_MB warn: lazy pipeline compile failed; falling back to 32-lane P953_GEMV_MB\n", .{});
+                if (want_gpu_batch and body_on) {
+                    const req_mode = envP953Sn64MbMode();
+                    if (req_mode == 2) {
+                        const use_sg64 = c.tf_vk_l0_has_sg64(vk) != 0;
+                        if (use_sg64 and c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_SN64_MB_R2_SG64) == 0) {
+                            ck.?.p953_sn64_mb_mode = 2;
+                            ck.?.p953_sn64_mb_pipe = c.VK_PIPE_P953_GEMV_SN64_MB_R2_SG64;
+                            std.debug.print("VK_P953_SN64_MB on: mode=r2 (4r x 4m 64-lane bit-exact P953 small-N batched GEMV, sg64=1)\n", .{});
+                        } else if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_SN64_MB_R2) == 0) {
+                            ck.?.p953_sn64_mb_mode = 2;
+                            ck.?.p953_sn64_mb_pipe = c.VK_PIPE_P953_GEMV_SN64_MB_R2;
+                            std.debug.print("VK_P953_SN64_MB on: mode=r2 (4r x 4m 64-lane bit-exact P953 small-N batched GEMV, sg64=0)\n", .{});
+                        } else {
+                            std.debug.print("VK_P953_SN64_MB warn: R2 lazy pipeline compile failed; falling back to 32-lane P953_GEMV_MB\n", .{});
+                        }
+                    } else if (req_mode == 1) {
+                        if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_SN64_MB) == 0) {
+                            ck.?.p953_sn64_mb_mode = 1;
+                            ck.?.p953_sn64_mb_pipe = c.VK_PIPE_P953_GEMV_SN64_MB;
+                            std.debug.print("VK_P953_SN64_MB on: mode=r1 (1r x 4m 64-lane bit-exact P953 small-N batched GEMV)\n", .{});
+                        } else {
+                            std.debug.print("VK_P953_SN64_MB warn: R1 lazy pipeline compile failed; falling back to 32-lane P953_GEMV_MB\n", .{});
+                        }
                     }
                 }
-                const p953_sn_mb_pipe: u32 = if (ck.?.p953_sn64_mb_on) c.VK_PIPE_P953_GEMV_SN64_MB else c.VK_PIPE_P953_GEMV_MB;
+                const p953_sn_mb_pipe: u32 = ck.?.p953_sn64_mb_pipe;
                 if (want_gpu_batch) {
                     for (&layers) |*ls_b| {
                         const out_proj_dst = if (ls_b.is_linear) b_hg.id else b_hq.id;
@@ -12723,11 +12750,8 @@ pub const VkQwen4Engine = struct {
                     eng.dispatchHcWbNormM2(ls.ts_attn_down, ls.s_attn_norm_mb, 0, n_tok);
                     const pc_ad: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = n_tok };
                     if (ls.ts_attn_down) {
-                        if (ck.p953_sn64_mb_on) {
-                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_P953_GEMV_SN64_MB, ls.s_attn_down_mb, &pc_ad, @sizeOf(PcQ4SnMb), eng.LR, (n_tok + 3) / 4, 1);
-                        } else {
-                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_P953_GEMV_MB, ls.s_attn_down_mb, &pc_ad, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, (n_tok + 3) / 4, 1);
-                        }
+                        const ad_gx: u32 = if (ck.p953_sn64_mb_mode == 1) eng.LR else (eng.LR + 3) / 4;
+                        c.tf_vk_l0_dispatch_nb(vk, ck.p953_sn64_mb_pipe, ls.s_attn_down_mb, &pc_ad, @sizeOf(PcQ4SnMb), ad_gx, (n_tok + 3) / 4, 1);
                     } else {
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN64_MB, ls.s_attn_down_mb, &pc_ad, @sizeOf(PcQ4SnMb), eng.LR, (n_tok + 3) / 4, 1);
                     }
@@ -12855,15 +12879,19 @@ pub const VkQwen4Engine = struct {
                 } else {
                     if (ls.ts_q or ls.ts_k or ls.ts_v) eng.bodyRot(ck.s_body_rot_mixed_mb, eng.D, 2048, n_tok);
                     eng.dispatchDenseMbNb(ls.ts_q, ls.s_q_mb, eng.NQ * 2 * eng.HD, eng.D, 0, 0, eng.QSA_PW, n_tok);
-                    if (ls.ts_k and ck.p953_sn64_mb_on) {
-                        const pc_k: PcQ4SnMb = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW, .n_tok = n_tok };
-                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_P953_GEMV_SN64_MB, ls.s_k_mb, &pc_k, @sizeOf(PcQ4SnMb), eng.NKV * eng.HD, (n_tok + 3) / 4, 1);
+                    if (ls.ts_k and ck.p953_sn64_mb_mode != 0) {
+                        const kv_n: u32 = eng.NKV * eng.HD;
+                        const kv_gx: u32 = if (ck.p953_sn64_mb_mode == 1) kv_n else (kv_n + 3) / 4;
+                        const pc_k: PcQ4SnMb = .{ .n = kv_n, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW, .n_tok = n_tok };
+                        c.tf_vk_l0_dispatch_nb(vk, ck.p953_sn64_mb_pipe, ls.s_k_mb, &pc_k, @sizeOf(PcQ4SnMb), kv_gx, (n_tok + 3) / 4, 1);
                     } else {
                         eng.dispatchDenseMbNb(ls.ts_k, ls.s_k_mb, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD, 0, eng.QSA_PW, n_tok);
                     }
-                    if (ls.ts_v and ck.p953_sn64_mb_on) {
-                        const pc_v: PcQ4SnMb = .{ .n = eng.NKV * eng.HD, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW, .n_tok = n_tok };
-                        c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_P953_GEMV_SN64_MB, ls.s_v_mb, &pc_v, @sizeOf(PcQ4SnMb), eng.NKV * eng.HD, (n_tok + 3) / 4, 1);
+                    if (ls.ts_v and ck.p953_sn64_mb_mode != 0) {
+                        const kv_n: u32 = eng.NKV * eng.HD;
+                        const kv_gx: u32 = if (ck.p953_sn64_mb_mode == 1) kv_n else (kv_n + 3) / 4;
+                        const pc_v: PcQ4SnMb = .{ .n = kv_n, .k = eng.D, .out_off = eng.NQ * 2 * eng.HD + kv_n, .act = 0, .streams = eng.S, .y_stride = eng.QSA_PW, .n_tok = n_tok };
+                        c.tf_vk_l0_dispatch_nb(vk, ck.p953_sn64_mb_pipe, ls.s_v_mb, &pc_v, @sizeOf(PcQ4SnMb), kv_gx, (n_tok + 3) / 4, 1);
                     } else {
                         eng.dispatchDenseMbNb(ls.ts_v, ls.s_v_mb, eng.NKV * eng.HD, eng.D, eng.NQ * 2 * eng.HD + eng.NKV * eng.HD, 0, eng.QSA_PW, n_tok);
                     }
@@ -13061,11 +13089,8 @@ pub const VkQwen4Engine = struct {
                     eng.dispatchHcWbNormM2(ls.ts_mlp_down, ls.s_mlp_wbnorm_mb, 1, n_tok);
                     const pc_md: PcQ4SnMb = .{ .n = eng.LR, .k = eng.W, .out_off = 0, .act = 1, .streams = eng.S, .y_stride = eng.LR, .n_tok = n_tok };
                     if (ls.ts_mlp_down) {
-                        if (ck.p953_sn64_mb_on) {
-                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_P953_GEMV_SN64_MB, ls.s_mlp_down_mb, &pc_md, @sizeOf(PcQ4SnMb), eng.LR, (n_tok + 3) / 4, 1);
-                        } else {
-                            c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_P953_GEMV_MB, ls.s_mlp_down_mb, &pc_md, @sizeOf(PcQ4SnMb), (eng.LR + 3) / 4, (n_tok + 3) / 4, 1);
-                        }
+                        const md_gx: u32 = if (ck.p953_sn64_mb_mode == 1) eng.LR else (eng.LR + 3) / 4;
+                        c.tf_vk_l0_dispatch_nb(vk, ck.p953_sn64_mb_pipe, ls.s_mlp_down_mb, &pc_md, @sizeOf(PcQ4SnMb), md_gx, (n_tok + 3) / 4, 1);
                     } else {
                         c.tf_vk_l0_dispatch_nb(vk, c.VK_PIPE_Q4_GEMV_SN64_MB, ls.s_mlp_down_mb, &pc_md, @sizeOf(PcQ4SnMb), eng.LR, (n_tok + 3) / 4, 1);
                     }
