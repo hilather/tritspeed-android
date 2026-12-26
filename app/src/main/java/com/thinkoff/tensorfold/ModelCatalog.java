@@ -50,11 +50,19 @@ final class ModelCatalog {
     static final String IMPORT_MOVED_SUFFIX = ".import.moved";
 
     static final String ID_TWINPLANE = "qwen4-twinplane";
+    static final String ID_SINKGUARD = "qwen4-sinkguard";
     static final String ID_ONEPLANE = "qwen4-oneplane";
     static final String FOLDER_TWINPLANE = "Qwen4-35B-A3B-Heretic-NVFP4";
+    static final String FOLDER_SINKGUARD = "Qwen4-35B-A3B-Sinkguard";
     static final String FOLDER_ONEPLANE = "Qwen4-35B-A3B-OnePlane";
     static final String PACK_TWINPLANE = "experts_ts.bin";
+    static final String PACK_SINKGUARD = "experts_ts.bin";
     static final String PACK_ONEPLANE = "experts_oneplane.bin";
+    static final String BODY_DEFAULT = "body_ts.bin";
+    static final String LORA_TWINPLANE = "lora_tw_r1.safetensors";
+    static final String LORA_SINKGUARD = "lora_adapter.safetensors";
+    static final String ROUTER_SINKGUARD = "router_override.safetensors";
+    static final String HERETIC_TWINPLANE = "heretic_experts.tshe";
 
     private static final int MAX_URL_LEN = 512;
     private static final int MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
@@ -66,6 +74,7 @@ final class ModelCatalog {
 
     enum PackKind {
         TWINPLANE("twinplane", "Twinplane"),
+        SINKGUARD("sinkguard", "Sinkguard"),
         ONEPLANE("oneplane", "One-Plane");
 
         final String wire;
@@ -80,6 +89,7 @@ final class ModelCatalog {
             if (raw == null) throw new IOException("Missing packKind");
             String k = raw.trim().toLowerCase(Locale.ROOT);
             if ("twinplane".equals(k) || "twin-plane".equals(k) || "twin_plane".equals(k)) return TWINPLANE;
+            if ("sinkguard".equals(k) || "sink-guard".equals(k) || "sink_guard".equals(k)) return SINKGUARD;
             if ("oneplane".equals(k) || "one-plane".equals(k) || "one_plane".equals(k)) return ONEPLANE;
             throw new IOException("Unsupported packKind: " + raw);
         }
@@ -95,7 +105,9 @@ final class ModelCatalog {
         final String packFile;
         final String bodyFile;
         final String loraFile;
+        final String routerFile;
         final boolean hereticEdit;
+        final String hereticFile;
         final int recommendedCacheMb;
         final long minFreeBytes;
         final long totalBytes;
@@ -111,7 +123,7 @@ final class ModelCatalog {
                    long minFreeBytes, long totalBytes, String repo, String revision, String requiresCap,
                    String licenseName, List<ModelDownloader.ManifestFile> files,
                    List<ModelDownloader.ManifestCopy> copies) {
-            this(id, name, shortName, description, folder, packKind, packFile, "", "", hereticEdit,
+            this(id, name, shortName, description, folder, packKind, packFile, "", "", "", hereticEdit, "",
                     recommendedCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
                     licenseName, files, copies);
         }
@@ -122,13 +134,25 @@ final class ModelCatalog {
                    String revision, String requiresCap, String licenseName,
                    List<ModelDownloader.ManifestFile> files,
                    List<ModelDownloader.ManifestCopy> copies) {
-            this(id, name, shortName, description, folder, packKind, packFile, bodyFile, "", hereticEdit,
+            this(id, name, shortName, description, folder, packKind, packFile, bodyFile, "", "", hereticEdit, "",
                     recommendedCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
                     licenseName, files, copies);
         }
 
         ModelEntry(String id, String name, String shortName, String description, String folder,
                    PackKind packKind, String packFile, String bodyFile, String loraFile, boolean hereticEdit,
+                   int recommendedCacheMb, long minFreeBytes, long totalBytes, String repo,
+                   String revision, String requiresCap, String licenseName,
+                   List<ModelDownloader.ManifestFile> files,
+                   List<ModelDownloader.ManifestCopy> copies) {
+            this(id, name, shortName, description, folder, packKind, packFile, bodyFile, loraFile, "",
+                    hereticEdit, "", recommendedCacheMb, minFreeBytes, totalBytes, repo, revision,
+                    requiresCap, licenseName, files, copies);
+        }
+
+        ModelEntry(String id, String name, String shortName, String description, String folder,
+                   PackKind packKind, String packFile, String bodyFile, String loraFile, String routerFile,
+                   boolean hereticEdit, String hereticFile,
                    int recommendedCacheMb, long minFreeBytes, long totalBytes, String repo,
                    String revision, String requiresCap, String licenseName,
                    List<ModelDownloader.ManifestFile> files,
@@ -142,8 +166,10 @@ final class ModelCatalog {
             this.packFile = packFile;
             this.bodyFile = bodyFile == null ? "" : bodyFile.trim();
             this.loraFile = loraFile == null ? "" : loraFile.trim();
+            this.routerFile = routerFile == null ? "" : routerFile.trim();
             // Enforce one-plane invariants regardless of manifest claims: always gated and Heretic off.
             this.hereticEdit = packKind != PackKind.ONEPLANE && hereticEdit;
+            this.hereticFile = !this.hereticEdit ? "" : (hereticFile == null ? "" : hereticFile.trim());
             this.recommendedCacheMb = Math.max(0, recommendedCacheMb);
             this.totalBytes = Math.max(0L, totalBytes);
             this.minFreeBytes = minFreeBytes > 0L ? minFreeBytes : (this.totalBytes > 0L ? this.totalBytes + ONE_GIB : 0L);
@@ -195,17 +221,44 @@ final class ModelCatalog {
                 ID_TWINPLANE,
                 "Qwen4 Twinplane",
                 "Twinplane",
-                "Best quality (~13 GB expert pack + base model files). Streams experts from storage through the default expert cache.",
+                "Best quality (~13 GB expert pack + P953 ternary body + attention LoRA + Heretic experts-only edit). Streams experts through the default expert cache.",
                 FOLDER_TWINPLANE,
                 PackKind.TWINPLANE,
                 PACK_TWINPLANE,
-                true,   // Heretic expert edit enabled for twinplane
-                0,      // 0 = default auto cache picker (~5.4 GB on 12-16 GB phones)
+                BODY_DEFAULT,
+                LORA_TWINPLANE,
+                "",                     // No router override on Twinplane
+                true,                   // Heretic expert edit enabled (experts-only)
+                HERETIC_TWINPLANE,
+                0,                      // 0 = default auto cache picker (~5.4 GB on 12-16 GB phones)
                 15L * ONE_GIB,
                 13L * ONE_GIB,
                 "",
                 "",
                 "",
+                "Apache License 2.0",
+                Collections.emptyList(),
+                Collections.emptyList());
+
+        ModelEntry sinkguard = new ModelEntry(
+                ID_SINKGUARD,
+                "Qwen4 Sinkguard",
+                "Sinkguard",
+                "Pruned ternary experts with low-rank sidecars, P953 ternary body, attention LoRA, and retrained router override (no Heretic edit).",
+                FOLDER_SINKGUARD,
+                PackKind.SINKGUARD,
+                PACK_SINKGUARD,
+                BODY_DEFAULT,
+                LORA_SINKGUARD,
+                ROUTER_SINKGUARD,
+                false,                  // No Heretic edit on Sinkguard
+                "",
+                0,                      // 0 = default auto cache picker
+                10L * ONE_GIB,
+                8L * ONE_GIB,
+                "",
+                "",
+                EngineCaps.FLAG_ONE_PLANE_PACK,
                 "Apache License 2.0",
                 Collections.emptyList(),
                 Collections.emptyList());
@@ -229,7 +282,7 @@ final class ModelCatalog {
                 Collections.emptyList(),
                 Collections.emptyList());
 
-        return Collections.unmodifiableList(Arrays.asList(twinplane, oneplane));
+        return Collections.unmodifiableList(Arrays.asList(twinplane, sinkguard, oneplane));
     }
 
     /** Parses a multi-model JSON manifest (schema 1) into validated {@link ModelEntry} cards. */
@@ -274,10 +327,18 @@ final class ModelCatalog {
             if (!bodyFile.isEmpty()) ModelDownloader.validateRelativePath(bodyFile);
             String loraFile = mo.optString("loraFile", "").trim();
             if (!loraFile.isEmpty()) ModelDownloader.validateRelativePath(loraFile);
+            String defaultRouterFile = packKind == PackKind.SINKGUARD ? ROUTER_SINKGUARD : "";
+            String routerFile = mo.has("routerFile")
+                    ? mo.optString("routerFile", "").trim()
+                    : defaultRouterFile;
+            if (!routerFile.isEmpty()) ModelDownloader.validateRelativePath(routerFile);
 
+            boolean defaultHeretic = packKind == PackKind.TWINPLANE;
             boolean hereticEdit = packKind == PackKind.ONEPLANE
                     ? false
-                    : mo.optBoolean("hereticEdit", true);
+                    : mo.optBoolean("hereticEdit", defaultHeretic);
+            String hereticFile = mo.optString("hereticFile", "").trim();
+            if (!hereticFile.isEmpty()) ModelDownloader.validateRelativePath(hereticFile);
             int recCacheMb = mo.optInt("recommendedCacheMb",
                     packKind == PackKind.ONEPLANE ? 5000 : 0);
             if (recCacheMb < 0 || recCacheMb > EngineSetup.MAX_CACHE_MB) {
@@ -288,9 +349,16 @@ final class ModelCatalog {
             if (!repo.isEmpty()) ModelDownloader.validateRepo(repo);
             String revision = mo.optString("revision", "").trim();
             if (!revision.isEmpty()) ModelDownloader.validateRevision(revision);
-            String requiresCap = packKind == PackKind.ONEPLANE
-                    ? EngineCaps.FLAG_ONE_PLANE_PACK
-                    : mo.optString("requiresCap", "").trim();
+            String requiresCap;
+            if (packKind == PackKind.ONEPLANE) {
+                requiresCap = EngineCaps.FLAG_ONE_PLANE_PACK;
+            } else if (packKind == PackKind.SINKGUARD) {
+                requiresCap = mo.has("requiresCap")
+                        ? mo.optString("requiresCap", "").trim()
+                        : EngineCaps.FLAG_ONE_PLANE_PACK;
+            } else {
+                requiresCap = mo.optString("requiresCap", "").trim();
+            }
             String licenseName = mo.optString("licenseName", "Apache License 2.0").trim();
 
             JSONArray filesArr = mo.optJSONArray("files");
@@ -335,8 +403,9 @@ final class ModelCatalog {
                 }
             }
 
-            out.add(new ModelEntry(id, name, shortName, description, folder, packKind, packFile, bodyFile, loraFile,
-                    hereticEdit, recCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
+            out.add(new ModelEntry(id, name, shortName, description, folder, packKind, packFile,
+                    bodyFile, loraFile, routerFile, hereticEdit, hereticFile,
+                    recCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
                     licenseName, files, copies));
         }
         return Collections.unmodifiableList(out);
