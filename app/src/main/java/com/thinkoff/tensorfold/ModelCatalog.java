@@ -50,19 +50,20 @@ final class ModelCatalog {
     static final String IMPORT_MOVED_SUFFIX = ".import.moved";
 
     static final String ID_TWINPLANE = "qwen4-twinplane";
-    static final String ID_SINKGUARD = "qwen4-sinkguard";
     static final String ID_ONEPLANE = "qwen4-oneplane";
+    static final String ID_SINKGUARD = "qwen4-sinkguard";
     static final String FOLDER_TWINPLANE = "Qwen4-35B-A3B-Heretic-NVFP4";
-    static final String FOLDER_SINKGUARD = "Qwen4-35B-A3B-Sinkguard";
     static final String FOLDER_ONEPLANE = "Qwen4-35B-A3B-OnePlane";
     static final String PACK_TWINPLANE = "experts_ts.bin";
-    static final String PACK_SINKGUARD = "experts_ts.bin";
     static final String PACK_ONEPLANE = "experts_oneplane.bin";
     static final String BODY_DEFAULT = "body_ts.bin";
     static final String LORA_TWINPLANE = "lora_tw_r1.safetensors";
-    static final String LORA_SINKGUARD = "lora_adapter.safetensors";
-    static final String ROUTER_SINKGUARD = "router_override.safetensors";
     static final String HERETIC_TWINPLANE = "heretic_experts.tshe";
+    /** Sinkguard lives in the Twinplane folder and shares its base model files (and body_ts.bin). */
+    static final String PACK_SINKGUARD = "experts_sg.bin";
+    static final String BODY_SINKGUARD = "body_ts.bin";
+    static final String LORA_SINKGUARD = "lora_sg.safetensors";
+    static final String ROUTER_SINKGUARD = "router_sg.safetensors";
 
     private static final int MAX_URL_LEN = 512;
     private static final int MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
@@ -74,7 +75,6 @@ final class ModelCatalog {
 
     enum PackKind {
         TWINPLANE("twinplane", "Twinplane"),
-        SINKGUARD("sinkguard", "Sinkguard"),
         ONEPLANE("oneplane", "One-Plane");
 
         final String wire;
@@ -89,7 +89,6 @@ final class ModelCatalog {
             if (raw == null) throw new IOException("Missing packKind");
             String k = raw.trim().toLowerCase(Locale.ROOT);
             if ("twinplane".equals(k) || "twin-plane".equals(k) || "twin_plane".equals(k)) return TWINPLANE;
-            if ("sinkguard".equals(k) || "sink-guard".equals(k) || "sink_guard".equals(k)) return SINKGUARD;
             if ("oneplane".equals(k) || "one-plane".equals(k) || "one_plane".equals(k)) return ONEPLANE;
             throw new IOException("Unsupported packKind: " + raw);
         }
@@ -105,6 +104,7 @@ final class ModelCatalog {
         final String packFile;
         final String bodyFile;
         final String loraFile;
+        /** Router replacement file in the model folder for this model only; empty = legacy router_override.safetensors. */
         final String routerFile;
         final boolean hereticEdit;
         final String hereticFile;
@@ -146,6 +146,17 @@ final class ModelCatalog {
                    List<ModelDownloader.ManifestFile> files,
                    List<ModelDownloader.ManifestCopy> copies) {
             this(id, name, shortName, description, folder, packKind, packFile, bodyFile, loraFile, "",
+                    hereticEdit, "", recommendedCacheMb, minFreeBytes, totalBytes, repo, revision,
+                    requiresCap, licenseName, files, copies);
+        }
+
+        ModelEntry(String id, String name, String shortName, String description, String folder,
+                   PackKind packKind, String packFile, String bodyFile, String loraFile, String routerFile,
+                   boolean hereticEdit, int recommendedCacheMb, long minFreeBytes, long totalBytes, String repo,
+                   String revision, String requiresCap, String licenseName,
+                   List<ModelDownloader.ManifestFile> files,
+                   List<ModelDownloader.ManifestCopy> copies) {
+            this(id, name, shortName, description, folder, packKind, packFile, bodyFile, loraFile, routerFile,
                     hereticEdit, "", recommendedCacheMb, minFreeBytes, totalBytes, repo, revision,
                     requiresCap, licenseName, files, copies);
         }
@@ -240,29 +251,6 @@ final class ModelCatalog {
                 Collections.emptyList(),
                 Collections.emptyList());
 
-        ModelEntry sinkguard = new ModelEntry(
-                ID_SINKGUARD,
-                "Qwen4 Sinkguard",
-                "Sinkguard",
-                "Pruned ternary experts with low-rank sidecars, P953 ternary body, attention LoRA, and retrained router override (no Heretic edit).",
-                FOLDER_SINKGUARD,
-                PackKind.SINKGUARD,
-                PACK_SINKGUARD,
-                BODY_DEFAULT,
-                LORA_SINKGUARD,
-                ROUTER_SINKGUARD,
-                false,                  // No Heretic edit on Sinkguard
-                "",
-                0,                      // 0 = default auto cache picker
-                10L * ONE_GIB,
-                8L * ONE_GIB,
-                "",
-                "",
-                EngineCaps.FLAG_ONE_PLANE_PACK,
-                "Apache License 2.0",
-                Collections.emptyList(),
-                Collections.emptyList());
-
         ModelEntry oneplane = new ModelEntry(
                 ID_ONEPLANE,
                 "Qwen4 One-Plane (Phone)",
@@ -275,6 +263,28 @@ final class ModelCatalog {
                 5000,   // 5,000 MB holds all 7,503 experts; 5,300 MB was killed for low memory on a 12 GB phone
                 7L * ONE_GIB,
                 Math.round(5.2 * ONE_GIB),
+                "",
+                "",
+                EngineCaps.FLAG_ONE_PLANE_PACK,
+                "Apache License 2.0",
+                Collections.emptyList(),
+                Collections.emptyList());
+
+        ModelEntry sinkguard = new ModelEntry(
+                ID_SINKGUARD,
+                "Qwen4 Sinkguard",
+                "Sinkguard",
+                "Fast phone build (~5.2 GB expert pack, all experts resident). Shares the Twinplane folder's base files and adds its own adapter, body and router.",
+                FOLDER_TWINPLANE,
+                PackKind.ONEPLANE,
+                PACK_SINKGUARD,
+                BODY_SINKGUARD,
+                LORA_SINKGUARD,
+                ROUTER_SINKGUARD,
+                false,  // Heretic edit off: Sinkguard carries its own adapter and router
+                5000,   // all experts resident, as on the One-Plane pack
+                7L * ONE_GIB,
+                Math.round(6.8 * ONE_GIB),
                 "",
                 "",
                 EngineCaps.FLAG_ONE_PLANE_PACK,
@@ -327,16 +337,12 @@ final class ModelCatalog {
             if (!bodyFile.isEmpty()) ModelDownloader.validateRelativePath(bodyFile);
             String loraFile = mo.optString("loraFile", "").trim();
             if (!loraFile.isEmpty()) ModelDownloader.validateRelativePath(loraFile);
-            String defaultRouterFile = packKind == PackKind.SINKGUARD ? ROUTER_SINKGUARD : "";
-            String routerFile = mo.has("routerFile")
-                    ? mo.optString("routerFile", "").trim()
-                    : defaultRouterFile;
+            String routerFile = mo.optString("routerFile", "").trim();
             if (!routerFile.isEmpty()) ModelDownloader.validateRelativePath(routerFile);
 
-            boolean defaultHeretic = packKind == PackKind.TWINPLANE;
             boolean hereticEdit = packKind == PackKind.ONEPLANE
                     ? false
-                    : mo.optBoolean("hereticEdit", defaultHeretic);
+                    : mo.optBoolean("hereticEdit", true);
             String hereticFile = mo.optString("hereticFile", "").trim();
             if (!hereticFile.isEmpty()) ModelDownloader.validateRelativePath(hereticFile);
             int recCacheMb = mo.optInt("recommendedCacheMb",
@@ -349,16 +355,9 @@ final class ModelCatalog {
             if (!repo.isEmpty()) ModelDownloader.validateRepo(repo);
             String revision = mo.optString("revision", "").trim();
             if (!revision.isEmpty()) ModelDownloader.validateRevision(revision);
-            String requiresCap;
-            if (packKind == PackKind.ONEPLANE) {
-                requiresCap = EngineCaps.FLAG_ONE_PLANE_PACK;
-            } else if (packKind == PackKind.SINKGUARD) {
-                requiresCap = mo.has("requiresCap")
-                        ? mo.optString("requiresCap", "").trim()
-                        : EngineCaps.FLAG_ONE_PLANE_PACK;
-            } else {
-                requiresCap = mo.optString("requiresCap", "").trim();
-            }
+            String requiresCap = packKind == PackKind.ONEPLANE
+                    ? EngineCaps.FLAG_ONE_PLANE_PACK
+                    : mo.optString("requiresCap", "").trim();
             String licenseName = mo.optString("licenseName", "Apache License 2.0").trim();
 
             JSONArray filesArr = mo.optJSONArray("files");
@@ -1014,12 +1013,80 @@ final class ModelCatalog {
             if (canonExt.equals(canonDir) || !canonExt.equals(canonDir.getParentFile())) {
                 return 0L;
             }
+            List<ModelEntry> sharers = folderSharers(entry);
+            if (!sharers.isEmpty()) {
+                // The folder also holds another built-in model: remove only this model's own files.
+                long freed = 0L;
+                for (String rel : ownFiles(entry, sharers)) {
+                    File f = new File(canonDir, rel);
+                    if (f.isFile()) {
+                        long len = f.length();
+                        if (f.delete()) freed += len;
+                    }
+                }
+                return freed;
+            }
             long bytes = installedSizeBytes(canonDir);
             deleteRecursively(canonDir);
             return bytes;
         } catch (IOException e) {
             return 0L;
         }
+    }
+
+    /** Bytes that {@link #deleteModelFiles(File, ModelEntry)} will remove for {@code entry}. */
+    static long deletableBytes(File extFilesDir, ModelEntry entry) {
+        if (extFilesDir == null || entry == null) return 0L;
+        try {
+            ModelDownloader.validateFolder(entry.folder);
+            File dir = modelDir(extFilesDir, entry);
+            if (dir == null || !dir.exists()) return 0L;
+            File canonExt = extFilesDir.getCanonicalFile();
+            File canonDir = dir.getCanonicalFile();
+            if (canonExt.equals(canonDir) || !canonExt.equals(canonDir.getParentFile())) {
+                return 0L;
+            }
+            List<ModelEntry> sharers = folderSharers(entry);
+            if (!sharers.isEmpty()) {
+                long sum = 0L;
+                for (String rel : ownFiles(entry, sharers)) {
+                    File f = new File(canonDir, rel);
+                    if (f.isFile()) sum += f.length();
+                }
+                return sum;
+            }
+            return installedSizeBytes(canonDir);
+        } catch (IOException e) {
+            return 0L;
+        }
+    }
+
+    /** Other built-in models stored in the same folder as {@code entry}. */
+    static List<ModelEntry> folderSharers(ModelEntry entry) {
+        List<ModelEntry> out = new ArrayList<>();
+        if (entry == null) return out;
+        for (ModelEntry e : defaultEntries()) {
+            if (!e.id.equals(entry.id) && e.folder.equals(entry.folder)) out.add(e);
+        }
+        return out;
+    }
+
+    /** The files that belong to {@code entry} alone: its pack, body, adapter, router and Heretic edit, unless another model names them. */
+    static List<String> ownFiles(ModelEntry entry, List<ModelEntry> sharers) {
+        List<String> out = new ArrayList<>();
+        for (String rel : new String[]{entry.packFile, entry.bodyFile, entry.loraFile, entry.routerFile, entry.hereticFile}) {
+            if (rel == null || rel.isEmpty() || out.contains(rel)) continue;
+            boolean shared = false;
+            for (ModelEntry o : sharers) {
+                if (rel.equals(o.packFile) || rel.equals(o.bodyFile) || rel.equals(o.loraFile)
+                        || rel.equals(o.routerFile) || rel.equals(o.hereticFile)) {
+                    shared = true;
+                    break;
+                }
+            }
+            if (!shared) out.add(rel);
+        }
+        return out;
     }
 
     private static boolean hasNonEmptyInEither(File primary, File fallback, String relPath) {

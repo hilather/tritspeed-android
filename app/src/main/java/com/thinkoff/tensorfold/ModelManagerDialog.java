@@ -421,7 +421,6 @@ final class ModelManagerDialog {
                 boolean isActive = installed && active != null && entry.id.equals(active.id);
                 boolean isDownloadingThis = entry.id.equals(DownloadService.activeModelId());
                 File dir = ModelCatalog.modelDir(ext, entry);
-                long diskBytes = installed ? ModelCatalog.installedSizeBytes(dir) : 0L;
 
                 LinearLayout card = new LinearLayout(ctx);
                 card.setOrientation(LinearLayout.VERTICAL);
@@ -668,11 +667,18 @@ final class ModelManagerDialog {
                             Toast.makeText(ctx, "Wait for generation to finish before deleting a model.", Toast.LENGTH_SHORT).show();
                             return;
                         }
+                        long delBytes = ModelCatalog.deletableBytes(ext, entry);
+                        boolean sharesFolder = !ModelCatalog.folderSharers(entry).isEmpty();
+                        String delMsg = sharesFolder
+                                ? ("Removes " + ModelDownloader.formatBytes(delBytes)
+                                        + " of " + entry.shortName
+                                        + " files and any saved reading states for this model. Shared base files and your chat text stay.")
+                                : ("Removes " + ModelDownloader.formatBytes(delBytes)
+                                        + " of model files and any saved reading states for this model. Your chat text stays.");
                         PhosphorTheme.showMessageSheet(
                                 ctx,
                                 "Delete " + entry.name + "?",
-                                "Removes " + ModelDownloader.formatBytes(diskBytes)
-                                        + " of model files and any saved reading states for this model. Your chat text stays.",
+                                delMsg,
                                 null,
                                 true,
                                 PhosphorTheme.SheetAction.ghost("Cancel", null),

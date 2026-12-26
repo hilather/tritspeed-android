@@ -4342,7 +4342,9 @@ public final class ChatActivity extends Activity {
         File activeDir = EngineSetup.modelDir(this);
         String modelKey = ModelCatalog.stateKey(active, activeDir);
         String folder = EngineSetup.modelFolder(this);
-        EngineSetup.PackResolution packRes = EngineSetup.resolvePack(this);
+        EngineSetup.PackResolution packRes = EngineSetup.resolvePack(
+                active, activeDir, EngineSetup.expertBits(this) == 2,
+                EngineSetup.hereticOn(this), AdvancedOptions.readOverrides(EngineSetup.prefs(this)));
         int expBits = packRes.effectiveTwoBit ? 2 : 4;
         boolean top6 = EngineSetup.top6(this);
         boolean draft = EngineSetup.draftingOn(this);

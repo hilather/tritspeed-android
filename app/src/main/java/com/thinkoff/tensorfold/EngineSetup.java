@@ -547,7 +547,25 @@ final class EngineSetup {
 
     /** The model folder's verified router replacement (when declared or overridden), or null. */
     static File routerOverrideFile(Context c) {
-        return resolvePack(c).router.file;
+        ModelCatalog.ModelEntry active = activeModel(c, EngineBridge.caps(modelPath(c)));
+        File dir = modelDir(c);
+        SharedPreferences p = prefs(c);
+        return resolvePack(active, dir, expertBits(c) == 2, hereticOn(c),
+                AdvancedOptions.readOverrides(p)).router.file;
+    }
+
+    /**
+     * A model that names its own {@code routerFile} uses only that file; any other model uses the
+     * folder's legacy {@link #ROUTER_OVERRIDE_FILE}. Two models sharing a folder never pick up each other's router.
+     * Verifies the safetensors header and router tensor shapes before returning.
+     */
+    static File resolveRouterOverride(ModelCatalog.ModelEntry entry, File dir) {
+        if (dir == null) return null;
+        String name = (entry != null && entry.routerFile != null && !entry.routerFile.isEmpty())
+                ? entry.routerFile : ROUTER_OVERRIDE_FILE;
+        File f = new File(dir, name);
+        if (!f.isFile() || !f.canRead() || f.length() <= 0L) return null;
+        return PackVerifier.verifyRouterOverride(f, dir).ok ? f : null;
     }
 
     // ---------- Unified Pack Resolution, Verification, Status & TF_PACK Startup Line ----------
@@ -705,11 +723,9 @@ final class EngineSetup {
                                       boolean twoBitExperts, boolean hereticPref,
                                       Map<String, String> advOverrides) {
         String modelId = (entry != null && entry.id != null) ? entry.id : "";
-        boolean isPrunedPack = entry != null
-                && (entry.packKind == ModelCatalog.PackKind.ONEPLANE
-                || entry.packKind == ModelCatalog.PackKind.SINKGUARD);
+        boolean isOnePlane = entry != null && entry.packKind == ModelCatalog.PackKind.ONEPLANE;
         File ternaryPack = resolveModelPack(entry, modelDir, null);
-        boolean effTwoBit = effectiveTwoBit(isPrunedPack, twoBitExperts, ternaryPack);
+        boolean effTwoBit = effectiveTwoBit(isOnePlane, twoBitExperts, ternaryPack);
         File activePack = effTwoBit ? null : ternaryPack;
         boolean usePack = (activePack != null);
         PackVerifier.ModelGeometry geom = PackVerifier.ModelGeometry.fromModelDir(modelDir);
@@ -780,6 +796,8 @@ final class EngineSetup {
         }
 
         // 3. Router replacement (TF_VK_ROUTER_OVERRIDE)
+        // A model that declares routerFile uses only that file; any other model probes legacy
+        // ROUTER_OVERRIDE_FILE when present so two models sharing a folder never cross-load routers.
         String entryRouter = (entry != null && entry.routerFile != null) ? entry.routerFile.trim() : "";
         String advRouter = cleanAdvOverride(advOverrides, "TF_VK_ROUTER_OVERRIDE");
         PartState routerState;
@@ -787,6 +805,12 @@ final class EngineSetup {
             routerState = PartState.off("Router replacement", entryRouter, "disabled in Advanced");
         } else {
             String candidate = !advRouter.isEmpty() ? advRouter : (usePack ? entryRouter : "");
+            if (candidate.isEmpty() && usePack && entryRouter.isEmpty() && modelDir != null) {
+                File legacy = new File(modelDir, ROUTER_OVERRIDE_FILE);
+                if (legacy.isFile()) {
+                    candidate = ROUTER_OVERRIDE_FILE;
+                }
+            }
             if (candidate.isEmpty()) {
                 if (!entryRouter.isEmpty() && !usePack) {
                     routerState = PartState.off("Router replacement", entryRouter, "no expert pack");

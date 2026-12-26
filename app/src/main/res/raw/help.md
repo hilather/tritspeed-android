@@ -300,13 +300,13 @@ Experimental engine switches grouped into Prompt reading, Answering speed, Memor
 - **Ternary body**: Loads the P953 ternary dense body pack (body_ts.bin) from the model folder after checking its TFVTSBD1 v2 header and exact file size. Changes answers. Default: On when present for Twinplane and Sinkguard (or when declared by a manifest bodyFile); off for One-Plane. Measured: Champion setup.
 
 <!-- adv: adv_lora -->
-- **Attention adapter**: Loads the runtime HF PEFT attention LoRA adapter from the model folder after checking tensor names, layer types, shapes, and scale metadata. Changes answers. Default: On when present (Twinplane declares lora_tw_r1.safetensors; Sinkguard declares lora_adapter.safetensors; manifests may override loraFile). Measured: Champion setup.
+- **Attention adapter**: Loads the runtime HF PEFT attention LoRA adapter from the model folder after checking tensor names, layer types, shapes, and scale metadata. Changes answers. Default: On when present (Twinplane declares lora_tw_r1.safetensors; Sinkguard declares lora_sg.safetensors; manifests may override loraFile). Measured: Champion setup.
 
 <!-- adv: adv_lora_bf16 -->
 - **Attention adapter BF16 weights**: Stores runtime attention adapter weights in BF16 instead of FP32. Changes answers. Default: Off (FP32). Measured: Not measured on the phone yet.
 
 <!-- adv: adv_router_override -->
-- **Router replacement**: Loads a retrained router override file from the model folder after checking its safetensors header and layer shapes. Changes answers. Default: On when present for Sinkguard (router_override.safetensors) or when declared by a manifest routerFile; off for Twinplane and One-Plane. Measured: Sinkguard recipe; trained routers cost about 10–14 trivia answers on twinplane.
+- **Router replacement**: Loads a retrained router override file from the model folder after checking its safetensors header and layer shapes. Changes answers. Default: On when present for Sinkguard (router_sg.safetensors) or when declared by a manifest routerFile; models without a routerFile only load legacy router_override.safetensors if placed in the folder (never another model's router). Measured: Sinkguard recipe; trained routers cost about 10–14 trivia answers on twinplane.
 
 <!-- adv: adv_heretic_experts_only -->
 - **Heretic experts-only**: Zeros the attention half of the refusal-removal edit so dense weights are not edited twice. Changes answers. Default: On (1) with a pack. Measured: Shipping.

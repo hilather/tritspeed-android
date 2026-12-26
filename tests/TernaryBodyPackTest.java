@@ -172,25 +172,38 @@ public final class TernaryBodyPackTest {
             File body = new File(dir, ModelCatalog.BODY_DEFAULT);
             File lora = new File(dir, ModelCatalog.LORA_TWINPLANE);
             File heretic = new File(dir, ModelCatalog.HERETIC_TWINPLANE);
-            File strayRouter = new File(dir, ModelCatalog.ROUTER_SINKGUARD);
+            // Co-located Sinkguard files in the shared folder must never be picked up by Twinplane!
+            File sgPack = new File(dir, ModelCatalog.PACK_SINKGUARD);
+            File sgLora = new File(dir, ModelCatalog.LORA_SINKGUARD);
+            File sgRouter = new File(dir, ModelCatalog.ROUTER_SINKGUARD);
 
             writeValidExpertPackFile(pack);
             writeValidBodyFile(body);
             writeValidLoraFile(lora);
             writeValidHereticFile(heretic);
-            writeValidRouterFile(strayRouter); // Even if present, Twinplane must NOT load router override by default!
+            writeValidExpertPackFile(sgPack);
+            writeValidLoraFile(sgLora);
+            writeValidRouterFile(sgRouter);
 
             EngineSetup.PackResolution full = EngineSetup.resolvePack(twin, dir, false, true, Collections.emptyMap());
             check(full.expertPack != null && pack.equals(full.expertPack), "twinplane expert pack active");
             check(full.body.isOn() && full.body.fileBytes == body.length(), "twinplane body ON by default");
             check(full.lora.isOn() && lora.equals(full.lora.file), "twinplane LoRA ON by default");
-            check(!full.router.isOn(), "twinplane must NOT load router override by default");
+            check(!full.router.isOn(), "twinplane must NOT pick up sinkguard router_sg.safetensors");
             check(full.edit.isOn() && full.editExpertsOnly, "twinplane Heretic edit ON with experts_only=1");
 
             String expectedLine = "TF_PACK model=qwen4-twinplane body=on body_bytes=" + body.length()
                     + " lora=lora_tw_r1.safetensors router=off edit=on experts_only=1";
             check(expectedLine.equals(full.formatLogLine()),
                     "unexpected twinplane TF_PACK line: " + full.formatLogLine());
+
+            // Legacy router_override.safetensors (when explicitly placed) is verified & loaded on models with empty routerFile
+            File legacyRouter = new File(dir, EngineSetup.ROUTER_OVERRIDE_FILE);
+            writeValidRouterFile(legacyRouter);
+            EngineSetup.PackResolution withLegacyRouter = EngineSetup.resolvePack(twin, dir, false, true, Collections.emptyMap());
+            check(withLegacyRouter.router.isOn() && legacyRouter.equals(withLegacyRouter.router.file),
+                    "twinplane with empty routerFile loads verified legacy router_override.safetensors when placed");
+            legacyRouter.delete();
 
             // Missing body_ts.bin -> body off with exact required one-line status; other parts stay on
             body.delete();
@@ -233,38 +246,55 @@ public final class TernaryBodyPackTest {
             check(sg != null, "sinkguard built-in entry exists");
 
             File pack = new File(dir, ModelCatalog.PACK_SINKGUARD);
-            File body = new File(dir, ModelCatalog.BODY_DEFAULT);
+            File body = new File(dir, ModelCatalog.BODY_SINKGUARD);
             File lora = new File(dir, ModelCatalog.LORA_SINKGUARD);
             File router = new File(dir, ModelCatalog.ROUTER_SINKGUARD);
+            // Co-located Twinplane files & legacy router_override.safetensors must NOT interfere with Sinkguard
+            File twinPack = new File(dir, ModelCatalog.PACK_TWINPLANE);
+            File twinLora = new File(dir, ModelCatalog.LORA_TWINPLANE);
             File strayHeretic = new File(dir, ModelCatalog.HERETIC_TWINPLANE);
+            File legacyRouter = new File(dir, EngineSetup.ROUTER_OVERRIDE_FILE);
 
             writeValidExpertPackFile(pack);
             writeValidBodyFile(body);
             writeValidLoraFile(lora);
             writeValidRouterFile(router);
+            writeValidExpertPackFile(twinPack);
+            writeValidLoraFile(twinLora);
             writeValidHereticFile(strayHeretic); // Even if present, Sinkguard must NOT load Heretic edit!
+            writeValidRouterFile(legacyRouter);  // Sinkguard declares routerFile=router_sg.safetensors
 
             EngineSetup.PackResolution full = EngineSetup.resolvePack(sg, dir, false, true, Collections.emptyMap());
-            check(full.expertPack != null && pack.equals(full.expertPack), "sinkguard expert pack active");
+            check(full.expertPack != null && pack.equals(full.expertPack), "sinkguard expert pack active (experts_sg.bin)");
             check(full.body.isOn() && full.body.fileBytes == body.length(), "sinkguard body ON");
-            check(full.lora.isOn() && lora.equals(full.lora.file), "sinkguard LoRA ON");
-            check(full.router.isOn() && router.equals(full.router.file), "sinkguard router override ON");
+            check(full.lora.isOn() && lora.equals(full.lora.file), "sinkguard LoRA ON (lora_sg.safetensors)");
+            check(full.router.isOn() && router.equals(full.router.file), "sinkguard router override ON (router_sg.safetensors)");
             check(!full.edit.isOn() && !full.editExpertsOnly, "sinkguard has no Heretic edit");
 
             String expectedLine = "TF_PACK model=qwen4-sinkguard body=on body_bytes=" + body.length()
-                    + " lora=lora_adapter.safetensors router=router_override.safetensors edit=off experts_only=0";
+                    + " lora=lora_sg.safetensors router=router_sg.safetensors edit=off experts_only=0";
             check(expectedLine.equals(full.formatLogLine()),
                     "unexpected sinkguard TF_PACK line: " + full.formatLogLine());
 
-            // Missing router -> router off with clear status; body and LoRA stay on
+            // Missing router_sg.safetensors -> router off with clear status (must NOT fall back to router_override.safetensors!)
             router.delete();
             EngineSetup.PackResolution noRouter = EngineSetup.resolvePack(sg, dir, false, true, Collections.emptyMap());
             check(!noRouter.router.isOn() && noRouter.router.status == EngineSetup.PartStatus.NOT_FOUND,
-                    "missing router -> NOT_FOUND");
-            check("Router replacement: not found (router_override.safetensors)".equals(noRouter.router.oneLineStatus()),
+                    "missing router_sg.safetensors -> NOT_FOUND (never falls back to legacy router_override.safetensors)");
+            check("Router replacement: not found (router_sg.safetensors)".equals(noRouter.router.oneLineStatus()),
                     "missing router status: " + noRouter.router.oneLineStatus());
             check(noRouter.body.isOn() && noRouter.lora.isOn(), "body & LoRA stay on when router missing");
             check(noRouter.formatLogLine().contains("router=off"), "noRouter TF_PACK: " + noRouter.formatLogLine());
+            writeValidRouterFile(router);
+
+            // Missing lora_sg.safetensors -> NOT_FOUND (never picks up Twinplane's lora_tw_r1.safetensors)
+            lora.delete();
+            EngineSetup.PackResolution noLora = EngineSetup.resolvePack(sg, dir, false, true, Collections.emptyMap());
+            check(!noLora.lora.isOn() && noLora.lora.status == EngineSetup.PartStatus.NOT_FOUND,
+                    "missing lora_sg.safetensors -> NOT_FOUND");
+            check("Attention adapter: not found (lora_sg.safetensors)".equals(noLora.lora.oneLineStatus()),
+                    "missing sinkguard LoRA status: " + noLora.lora.oneLineStatus());
+            check(noLora.body.isOn() && noLora.router.isOn(), "body & router stay on when sinkguard LoRA missing");
         } finally {
             deleteRecursively(dir);
         }
@@ -299,6 +329,7 @@ public final class TernaryBodyPackTest {
             ModelCatalog.ModelEntry sg = ModelCatalog.findById(ModelCatalog.defaultEntries(), ModelCatalog.ID_SINKGUARD);
 
             writeValidExpertPackFile(new File(dir, ModelCatalog.PACK_TWINPLANE));
+            writeValidExpertPackFile(new File(dir, ModelCatalog.PACK_SINKGUARD));
             writeValidBodyFile(new File(dir, ModelCatalog.BODY_DEFAULT));
             writeValidLoraFile(new File(dir, ModelCatalog.LORA_TWINPLANE));
             writeValidLoraFile(new File(dir, ModelCatalog.LORA_SINKGUARD));
@@ -368,8 +399,8 @@ public final class TernaryBodyPackTest {
                     + "    \"id\":\"qwen4-sinkguard\","
                     + "    \"name\":\"Custom Sinkguard\","
                     + "    \"folder\":\"CustomSG\","
-                    + "    \"packKind\":\"sinkguard\","
-                    + "    \"packFile\":\"experts_ts.bin\","
+                    + "    \"packKind\":\"oneplane\","
+                    + "    \"packFile\":\"experts_sg.bin\","
                     + "    \"bodyFile\":\"body_ts.bin\","
                     + "    \"loraFile\":\"lora_sg_r32.safetensors\","
                     + "    \"routerFile\":\"router_unif45k_sg2p53_raw_fp32.safetensors\""
@@ -384,13 +415,14 @@ public final class TernaryBodyPackTest {
                     && "lora_custom.safetensors".equals(tw.loraFile)
                     && "heretic_custom.tshe".equals(tw.hereticFile)
                     && tw.routerFile.isEmpty(), "manifest twinplane overrides");
-            check(sg.packKind == ModelCatalog.PackKind.SINKGUARD
+            check(sg.packKind == ModelCatalog.PackKind.ONEPLANE
+                    && "experts_sg.bin".equals(sg.packFile)
                     && "body_ts.bin".equals(sg.bodyFile)
                     && "lora_sg_r32.safetensors".equals(sg.loraFile)
                     && "router_unif45k_sg2p53_raw_fp32.safetensors".equals(sg.routerFile)
                     && !sg.hereticEdit, "manifest sinkguard overrides");
 
-            writeValidExpertPackFile(new File(dir, "experts_ts.bin"));
+            writeValidExpertPackFile(new File(dir, "experts_sg.bin"));
             writeValidBodyFile(new File(dir, "body_ts.bin"));
             writeValidLoraFile(new File(dir, "lora_sg_r32.safetensors"));
             writeValidRouterFile(new File(dir, "router_unif45k_sg2p53_raw_fp32.safetensors"));
@@ -404,7 +436,7 @@ public final class TernaryBodyPackTest {
             boolean badRouter = false;
             try {
                 ModelCatalog.parseCatalogJson("{\"schema\":1,\"models\":[{\"id\":\"s\",\"name\":\"S\",\"folder\":\"S\","
-                        + "\"packKind\":\"sinkguard\",\"routerFile\":\"../evil.safetensors\"}]}");
+                        + "\"packKind\":\"oneplane\",\"routerFile\":\"../evil.safetensors\"}]}");
             } catch (Exception expected) {
                 badRouter = true;
             }
@@ -623,11 +655,15 @@ public final class TernaryBodyPackTest {
         File dir = Files.createTempDirectory("tf-local-hash").toFile();
         try {
             ModelCatalog.ModelEntry twin = ModelCatalog.findById(ModelCatalog.defaultEntries(), ModelCatalog.ID_TWINPLANE);
+            ModelCatalog.ModelEntry sg = ModelCatalog.findById(ModelCatalog.defaultEntries(), ModelCatalog.ID_SINKGUARD);
             Files.write(new File(dir, "config.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
             Files.write(new File(dir, "tokenizer.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
             writeValidExpertPackFile(new File(dir, ModelCatalog.PACK_TWINPLANE));
+            writeValidExpertPackFile(new File(dir, ModelCatalog.PACK_SINKGUARD));
             writeValidBodyFile(new File(dir, ModelCatalog.BODY_DEFAULT));
             writeValidLoraFile(new File(dir, ModelCatalog.LORA_TWINPLANE));
+            writeValidLoraFile(new File(dir, ModelCatalog.LORA_SINKGUARD));
+            writeValidRouterFile(new File(dir, ModelCatalog.ROUTER_SINKGUARD));
             writeValidHereticFile(new File(dir, ModelCatalog.HERETIC_TWINPLANE));
 
             AtomicBoolean stop = new AtomicBoolean(false);
@@ -637,6 +673,14 @@ public final class TernaryBodyPackTest {
             String summary = rep.summary();
             check(summary.contains("body_ts.bin") && summary.contains("TFVTSBD1 v2") && summary.contains("sha256:"),
                     "summary includes header check + sha256: " + summary);
+
+            ModelCheck.LocalPackReport sgRep = ModelCheck.verifyAndHashModelFiles(dir, sg, stop, null);
+            check(!sgRep.stopped && sgRep.headerFailures() == 0 && sgRep.hashedCount == 6,
+                    "all 6 sinkguard files verified & hashed: " + sgRep.summary());
+            String sgSummary = sgRep.summary();
+            check(sgSummary.contains("experts_sg.bin") && sgSummary.contains("lora_sg.safetensors")
+                    && sgSummary.contains("router_sg.safetensors") && sgSummary.contains("sha256:"),
+                    "sinkguard summary includes PR 87 file names + sha256: " + sgSummary);
         } finally {
             deleteRecursively(dir);
         }

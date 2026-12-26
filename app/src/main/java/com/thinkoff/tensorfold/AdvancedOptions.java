@@ -462,7 +462,7 @@ final class AdvancedOptions {
 
         r.add(pathOpt("TF_VK_LORA", "Attention adapter",
                 "Runtime attention LoRA adapter from the model folder; shape-checked and on by default when present.",
-                Group.MODEL_QUALITY, "On when present (Twinplane: lora_tw_r1.safetensors; Sinkguard: lora_adapter.safetensors)", ".safetensors",
+                Group.MODEL_QUALITY, "On when present (Twinplane: lora_tw_r1.safetensors; Sinkguard: lora_sg.safetensors)", ".safetensors",
                 Label.CHANGES_ANSWERS, ReadAt.OPEN, "Champion setup (on when file present)", "adv_lora"));
 
         r.add(boolOpt("TF_VK_LORA_BF16", "Attention adapter BF16 weights",
@@ -471,9 +471,9 @@ final class AdvancedOptions {
                 Label.CHANGES_ANSWERS, ReadAt.OPEN, "Not measured on the phone yet", "adv_lora_bf16", false));
 
         r.add(pathOpt("TF_VK_ROUTER_OVERRIDE", "Router replacement",
-                "Retrained router weights in the model folder (router_override.safetensors); on by default for Sinkguard, off on Twinplane.",
-                Group.MODEL_QUALITY, "On when present for Sinkguard; off for Twinplane", ".safetensors",
-                Label.CHANGES_ANSWERS, ReadAt.OPEN, "Sinkguard recipe (off on Twinplane)", "adv_router_override"));
+                "Retrained router weights in the model folder (per-model routerFile such as router_sg.safetensors, or legacy router_override.safetensors).",
+                Group.MODEL_QUALITY, "On when present for Sinkguard (router_sg.safetensors); legacy router_override.safetensors otherwise", ".safetensors",
+                Label.CHANGES_ANSWERS, ReadAt.OPEN, "Sinkguard recipe (off on Twinplane unless router_override.safetensors is placed)", "adv_router_override"));
 
         r.add(boolOpt("TF_VK_HERETIC_EXPERTS_ONLY", "Heretic experts-only",
                 "Zero the attention half of the Heretic edit because dense weights already carry it.",

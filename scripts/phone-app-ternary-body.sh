@@ -19,9 +19,11 @@
 #   APP_PKG=io.hilather.tritspeed \
 #   APP_FILES_ROOT=/sdcard/Android/data/io.hilather.tritspeed/files \
 #   TWINPLANE_DIR=$APP_FILES_ROOT/Qwen4-35B-A3B-Heretic-NVFP4 \
-#   SINKGUARD_DIR=$APP_FILES_ROOT/Qwen4-35B-A3B-Sinkguard \
-#   SINKGUARD_LORA=lora_adapter.safetensors \
-#   SINKGUARD_ROUTER=router_override.safetensors \
+#   SINKGUARD_DIR=$TWINPLANE_DIR \
+#   TWINPLANE_PACK=experts_ts.bin \
+#   SINKGUARD_PACK=experts_sg.bin \
+#   SINKGUARD_LORA=lora_sg.safetensors \
+#   SINKGUARD_ROUTER=router_sg.safetensors \
 #   PHONE_CLI=/data/local/tmp/fold8-vk-chat \
 #   PACKS="twinplane sinkguard" MAX_TOKENS=32 COOLDOWN_S=15 \
 #     bash scripts/phone-app-ternary-body.sh
@@ -33,13 +35,14 @@ APP_PKG="${APP_PKG:-io.hilather.tritspeed}"
 APP_ACTIVITY="${APP_ACTIVITY:-com.thinkoff.tensorfold.ChatActivity}"
 APP_FILES_ROOT="${APP_FILES_ROOT:-/sdcard/Android/data/${APP_PKG}/files}"
 TWINPLANE_DIR="${TWINPLANE_DIR:-$APP_FILES_ROOT/Qwen4-35B-A3B-Heretic-NVFP4}"
-SINKGUARD_DIR="${SINKGUARD_DIR:-$APP_FILES_ROOT/Qwen4-35B-A3B-Sinkguard}"
+SINKGUARD_DIR="${SINKGUARD_DIR:-$TWINPLANE_DIR}"
+TWINPLANE_PACK="${TWINPLANE_PACK:-experts_ts.bin}"
+SINKGUARD_PACK="${SINKGUARD_PACK:-experts_sg.bin}"
 TWINPLANE_LORA="${TWINPLANE_LORA:-lora_tw_r1.safetensors}"
 TWINPLANE_HERETIC="${TWINPLANE_HERETIC:-heretic_experts.tshe}"
-SINKGUARD_LORA="${SINKGUARD_LORA:-lora_adapter.safetensors}"
-SINKGUARD_ROUTER="${SINKGUARD_ROUTER:-router_override.safetensors}"
+SINKGUARD_LORA="${SINKGUARD_LORA:-lora_sg.safetensors}"
+SINKGUARD_ROUTER="${SINKGUARD_ROUTER:-router_sg.safetensors}"
 BODY_FILE="${BODY_FILE:-body_ts.bin}"
-PACK_FILE="${PACK_FILE:-experts_ts.bin}"
 PACKS="${PACKS:-twinplane sinkguard}"
 MAX_TOKENS="${MAX_TOKENS:-32}"
 COOLDOWN_S="${COOLDOWN_S:-15}"
@@ -113,21 +116,25 @@ OVERALL_OK=1
 
 verify_pack() {
   local pack_name="$1"
-  local model_id model_dir exp_lora exp_router exp_edit exp_eo
+  local model_id model_dir exp_pack exp_lora exp_router exp_edit exp_eo exp_cache_mb
   if [ "$pack_name" = "twinplane" ]; then
     model_id="qwen4-twinplane"
     model_dir="$TWINPLANE_DIR"
+    exp_pack="$TWINPLANE_PACK"
     exp_lora="$TWINPLANE_LORA"
     exp_router="off"
     exp_edit="on"
     exp_eo="1"
+    exp_cache_mb=""
   elif [ "$pack_name" = "sinkguard" ]; then
     model_id="qwen4-sinkguard"
     model_dir="$SINKGUARD_DIR"
+    exp_pack="$SINKGUARD_PACK"
     exp_lora="$SINKGUARD_LORA"
     exp_router="$SINKGUARD_ROUTER"
     exp_edit="off"
     exp_eo="0"
+    exp_cache_mb="5000"
   else
     echo "ERROR: unknown pack '$pack_name' (expected twinplane or sinkguard)" >&2
     OVERALL_OK=0
@@ -135,7 +142,7 @@ verify_pack() {
   fi
 
   # Verify required pack files already exist in the phone's model folder.
-  local req_files=("$model_dir/config.json" "$model_dir/$PACK_FILE" "$model_dir/$BODY_FILE" "$model_dir/$exp_lora")
+  local req_files=("$model_dir/config.json" "$model_dir/$exp_pack" "$model_dir/$BODY_FILE" "$model_dir/$exp_lora")
   if [ "$exp_router" != "off" ]; then
     req_files+=("$model_dir/$exp_router")
   fi
@@ -188,7 +195,10 @@ verify_pack() {
   # ------------------------------------------------------------------
   local ref_out="$OUT_DIR/${pack_name}_ref_stdout.txt"
   local ref_err="$OUT_DIR/${pack_name}_ref_stderr.log"
-  local ref_env="LD_LIBRARY_PATH='$PHONE_CLI_DIR' TF_VK_TS_PACK='$model_dir/$PACK_FILE' TF_VK_TERNARY_BODY='$model_dir/$BODY_FILE' TF_VK_LORA='$model_dir/$exp_lora' TF_VK_PREFILL_CHUNK=512 TF_VK_PREFILL_MOE_MB=1 TF_VK_PREFILL_MB=1 TF_VK_GDN_CHUNK=16 TF_VK_PF_AUTO=1 TF_VK_CACHE_SAFE_CLAMP=1 TF_VK_MAX_CTX=4096 TF_VK_CHAT_MAX_TOKENS=$MAX_TOKENS TF_VK_REASONING_EFFORT=off TF_VK_MTP=1 TF_VK_EXP_Q2=0 TF_VK_HMX_PREFILL=0 TF_VK_LOGITS_SHA=1 TF_VK_DISABLE_PREFIX_REUSE=1 TF_VK_HEAT_FILE='$PHONE_TMP_DIR/heat_${pack_name}_${RUN_STAMP}.bin'"
+  local ref_env="LD_LIBRARY_PATH='$PHONE_CLI_DIR' TF_VK_TS_PACK='$model_dir/$exp_pack' TF_VK_TERNARY_BODY='$model_dir/$BODY_FILE' TF_VK_LORA='$model_dir/$exp_lora' TF_VK_PREFILL_CHUNK=512 TF_VK_PREFILL_MOE_MB=1 TF_VK_PREFILL_MB=1 TF_VK_GDN_CHUNK=16 TF_VK_PF_AUTO=1 TF_VK_CACHE_SAFE_CLAMP=1 TF_VK_MAX_CTX=4096 TF_VK_CHAT_MAX_TOKENS=$MAX_TOKENS TF_VK_REASONING_EFFORT=off TF_VK_MTP=1 TF_VK_EXP_Q2=0 TF_VK_HMX_PREFILL=0 TF_VK_LOGITS_SHA=1 TF_VK_DISABLE_PREFIX_REUSE=1 TF_VK_HEAT_FILE='$PHONE_TMP_DIR/heat_${pack_name}_${RUN_STAMP}.bin'"
+  if [ -n "$exp_cache_mb" ]; then
+    ref_env="$ref_env TF_VK_CACHE_MB=$exp_cache_mb"
+  fi
   if [ "$exp_router" != "off" ]; then
     ref_env="$ref_env TF_VK_ROUTER_OVERRIDE='$model_dir/$exp_router'"
   fi
