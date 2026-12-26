@@ -638,12 +638,12 @@ const Esc4Stats = struct {
         var nz1: u64 = 0;
         var nz2: u64 = 0;
         // Exact unique (t0, t1, t2) in {-1, 0, +1}^3 decomposition for 9*t0 + 5*t1 + 3*t2:
-        for (0..3) |i0| {
-            const t0: i32 = @as(i32, @intCast(i0)) - 1;
-            for (0..3) |i1| {
-                const t1: i32 = @as(i32, @intCast(i1)) - 1;
-                for (0..3) |i2| {
-                    const t2: i32 = @as(i32, @intCast(i2)) - 1;
+        for (0..3) |d0| {
+            const t0: i32 = @as(i32, @intCast(d0)) - 1;
+            for (0..3) |d1| {
+                const t1: i32 = @as(i32, @intCast(d1)) - 1;
+                for (0..3) |d2| {
+                    const t2: i32 = @as(i32, @intCast(d2)) - 1;
                     const v: i32 = 9 * t0 + 5 * t1 + 3 * t2;
                     const cnt = self.hist[@intCast(v + 17)];
                     if (cnt == 0) continue;
