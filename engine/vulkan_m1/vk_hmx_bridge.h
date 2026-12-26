@@ -59,6 +59,46 @@ int tf_hmx_gemm_q4_bf16(
     uint32_t N
 );
 
+/* Piece 2: reusable ION staging buffers + Hexagon v81 CDSP method 3 (gemm_ts_int8). */
+void *tf_hmx_alloc_staging(size_t bytes, int *out_is_rpcmem);
+void tf_hmx_free_staging(void *ptr, int is_rpcmem);
+int tf_hmx_gemm_ts_int8(
+    const int8_t *A_i8_rpcmem,
+    const float *A_sc_rpcmem,
+    uint32_t n_scales,
+    const uint8_t *B_ptq_rpcmem,
+    size_t b_ptq_bytes,
+    float *C_f32_rpcmem,
+    uint32_t M,
+    uint32_t K,
+    uint32_t N,
+    uint32_t planes,
+    uint32_t grain,
+    uint32_t pass_mode
+);
+
+/* PR D: Method 6 single-call batched fused-expert NPU INT8 execution. */
+int tf_hmx_gemm_ts_int8_batch(
+    const uint16_t *X_bf16_rpcmem,
+    uint32_t n_tok,
+    const uint8_t *signs_in_mid_rpcmem,
+    uint32_t signs_bytes,
+    const int32_t *tok_idx_rpcmem,
+    uint32_t total_rows,
+    const int32_t *desc_rpcmem,
+    uint32_t n_experts,
+    const uint8_t *B_ptq_all_rpcmem,
+    size_t b_ptq_all_bytes,
+    uint16_t *Y_bf16_rpcmem,
+    int32_t *out_stats_rpcmem,
+    uint32_t D,
+    uint32_t MI,
+    uint32_t rot_in,
+    uint32_t rot_mid,
+    uint32_t grain,
+    uint32_t flags
+);
+
 #ifdef __cplusplus
 }
 #endif

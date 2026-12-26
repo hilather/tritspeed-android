@@ -173,6 +173,8 @@ int tf_vk_l0_flush_pipe_cache(void *ctx);
 
 /* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT storage buffer. Returns handle >= 0 or -1. */
 int32_t tf_vk_l0_alloc(void *ctx, size_t bytes, void **out_mapped);
+/* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT|HOST_CACHED storage buffer (for CPU/NPU reads). */
+int32_t tf_vk_l0_alloc_cached(void *ctx, size_t bytes, void **out_mapped);
 
 /* Allocate and write a descriptor set once at init. Returns set_id >= 0 or -1. */
 int32_t tf_vk_l0_make_set(void *ctx, uint32_t pipe_id, const int32_t *buf_ids, uint32_t count);
@@ -182,6 +184,11 @@ int32_t tf_vk_l0_make_set_ranged(void *ctx, uint32_t pipe_id, const int32_t *buf
 int tf_vk_l0_begin(void *ctx);
 int tf_vk_l0_begin_aux(void *ctx);
 int tf_vk_l0_submit_aux(void *ctx);
+int tf_vk_l0_has_timeline(void *ctx);
+int tf_vk_l0_begin_coexec(void *ctx);
+int tf_vk_l0_end_coexec(void *ctx);
+int tf_vk_l0_submit_coexec_async(void *ctx, uint64_t *out_seq);
+int tf_vk_l0_signal_coexec(void *ctx, uint64_t seq, int *out_gpu_was_idle);
 void tf_vk_l0_dispatch(void *ctx, uint32_t pipe_id, int32_t set_id,
                        const void *pc, uint32_t pc_bytes,
                        uint32_t gx, uint32_t gy, uint32_t gz);
