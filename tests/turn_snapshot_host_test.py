@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Host unit tests for Job A cross-turn snapshot ring, answer-start detection,
-rollback state equivalence, and TFSTATE1 v1/v2 binary wire format with CRC32.
+"""Host unit tests for Job A cross-turn think-opener snapshot ring, exact suffix reuse
+when thinking is off, bit-exact rollback equivalence, TFSTATE1 v1/v2 binary wire format
+with CRC32, and EngineSetup.promptBudget + ChatContext.fit document retention.
 """
 import struct
 import zlib
@@ -21,32 +22,67 @@ def longest_common_prefix(a, b):
     return i
 
 
-def find_answer_start_pos(prompt_ids, think_start_id, im_start_id, align_even):
-    if not prompt_ids:
-        return 0
-    target = len(prompt_ids)
-    if think_start_id is not None:
-        floor = max(0, len(prompt_ids) - 16)
-        i = len(prompt_ids)
-        while i > floor:
-            i -= 1
-            tok = prompt_ids[i]
-            if im_start_id is not None and tok == im_start_id:
+def find_think_opener_pos(prompt_ids, think_start_id, think_end_id, im_start_id, align_even):
+    """Exact mirror of turn_snapshot.zig findThinkOpenerPos."""
+    if think_start_id is None or len(prompt_ids) <= 1:
+        return None
+    floor = max(0, len(prompt_ids) - 16)
+    i = len(prompt_ids)
+    while i > floor:
+        i -= 1
+        tok = prompt_ids[i]
+        if im_start_id is not None and tok == im_start_id:
+            return None
+        if think_end_id is not None and tok == think_end_id:
+            return None
+        if tok == think_start_id:
+            if i == 0:
+                return None
+            target = (i & ~1) if align_even else i
+            return target if target > 0 else None
+    return None
+
+
+def prompt_budget(reply_tokens, window_ctx=4096):
+    """Exact mirror of EngineSetup.promptBudget: always max(256, win - max(256, reply) - 64)."""
+    win = window_ctx if window_ctx in (4096, 8192, 16384, 32768) else 4096
+    return max(256, win - max(256, reply_tokens) - 64)
+
+
+def estimate_msg_tokens(msg):
+    s = msg.get("content", "")
+    narrow = sum(1 for ch in s if ord(ch) < 0x0250 or (0x2000 <= ord(ch) < 0x2E80))
+    wide = len(s) - narrow
+    return 8 + (narrow + 2) // 3 + wide
+
+
+def chat_context_fit(history, budget):
+    """Exact mirror of ChatContext.fit."""
+    if sum(estimate_msg_tokens(m) for m in history) <= budget:
+        return history
+    has_sys = bool(history) and history[0].get("role") == "system"
+    first = 1 if has_sys else 0
+    used = estimate_msg_tokens(history[0]) if has_sys else 0
+    start = len(history)
+    run = 0
+    for i in range(len(history) - 1, first - 1, -1):
+        run += estimate_msg_tokens(history[i])
+        if history[i].get("role") == "user":
+            if used + run > budget and start < len(history):
                 break
-            if tok == think_start_id:
-                if i > 0:
-                    target = i
-                break
-    if align_even:
-        target &= ~1
-    return target
+            used += run
+            run = 0
+            start = i
+    out = [history[0]] if has_sys else []
+    out.extend(history[start:])
+    return out
 
 
 class FakeEngine:
     """Deterministic fake engine with GDN recurrent state, GDN conv, GDN undo,
     PLE tail, hidden state, MTP saved_h, main KV cache, and MTP KV cache.
     Simulates M=2 pair-parity sensitive GDN updates so we verify 0-bit-diff
-    between fresh full read and snapshot rollback!
+    between fresh full read and exact/snapshot reuse.
     """
 
     def __init__(self, has_mtp=True):
@@ -87,7 +123,6 @@ class FakeEngine:
 
     def step_pair(self, tok0, tok1, accept):
         self.flush_gdn_pending()
-        # Pair-parity sensitive update: combines (tok0, tok1) together!
         pair_seed = (tok0 * 131 + (tok1 if accept else tok0) * 17 + self.pos) & 0xFFFFFFFF
         self._mix(self.gdn_conv, tok0)
         self._mix(self.gdn_state, pair_seed)
@@ -116,6 +151,9 @@ class FakeEngine:
         h_slice = bytes(self.b_h[stream_idx * 8 : (stream_idx + 1) * 8])
         self.mtp_kv[self.mtp_pos] = (h_slice, next_tok)
         self.mtp_pos += 1
+
+    def mtp_save_last_streams(self, stream_idx):
+        self.mtp_saved_h[:] = self.b_h[stream_idx * 8 : (stream_idx + 1) * 8]
 
     def mtp_absorb_saved(self, next_tok):
         self.mtp_kv[self.mtp_pos] = (bytes(self.mtp_saved_h), next_tok)
@@ -148,14 +186,16 @@ class FakeEngine:
             "blob": bytes(blob),
         }
         self.next_seq += 1
-        # Overwrite same pos if present, else append, evicting oldest if > MAX_SNAPSHOTS
         self.snapshots = [s for s in self.snapshots if s["pos"] != self.pos]
         self.snapshots.append(snap)
         if len(self.snapshots) > MAX_SNAPSHOTS:
             self.snapshots.sort(key=lambda s: (s["seq"], s["pos"]))
             self.snapshots = self.snapshots[-MAX_SNAPSHOTS:]
+        return self.pos
 
     def try_rollback(self, prompt_ids):
+        if not self.snapshots:
+            return None
         lcp = longest_common_prefix(prompt_ids, self.stepped_ids[: self.pos])
         if lcp == 0 or len(prompt_ids) <= 1:
             return None
@@ -192,7 +232,6 @@ class FakeEngine:
         self.gdn_pending = snap["gdn_pending"]
         self.gdn_pending_undo = snap["gdn_pending_undo"]
         self.ple_tail_toks = list(snap["ple_tail_toks"])
-        # Invalidate snapshots strictly beyond rollback pos
         self.snapshots = [s for s in self.snapshots if s["pos"] <= self.pos]
         return self.pos
 
@@ -214,12 +253,28 @@ class FakeEngine:
                 i += 1
         return last_stream
 
-    def run_turn(self, ids, cross_turn, think_id, im_start_id, gen_tokens):
+    def run_turn(self, ids, thinking_enabled, cross_turn, think_id, think_end_id, im_start_id, gen_tokens, disable_reuse=False):
         prefill_start = 0
-        if cross_turn:
+        snapshot_pos = 0
+        snapshot_saved = 0
+        prev_len = len(self.stepped_ids)
+
+        if (
+            not disable_reuse
+            and prev_len > 0
+            and len(ids) > prev_len
+            and self.pos == prev_len
+            and ids[:prev_len] == self.stepped_ids[:prev_len]
+            and (not self.has_mtp or self.mtp_pos + 1 == prev_len)
+        ):
+            prefill_start = prev_len
+            if self.has_mtp:
+                self.mtp_absorb_saved(ids[prefill_start])
+        elif not disable_reuse and cross_turn:
             rb = self.try_rollback(ids)
             if rb is not None:
                 prefill_start = rb
+                snapshot_pos = rb
                 if self.has_mtp:
                     self.mtp_absorb_saved(ids[prefill_start])
             else:
@@ -227,28 +282,33 @@ class FakeEngine:
         else:
             self.reset()
 
-        snap_target = find_answer_start_pos(ids, think_id, im_start_id, self.has_mtp) if cross_turn else 0
-        if cross_turn and prefill_start < snap_target < len(ids):
+        snap_target = 0
+        if not disable_reuse and cross_turn and thinking_enabled:
+            st = find_think_opener_pos(ids, think_id, think_end_id, im_start_id, self.has_mtp)
+            if st is not None and st > prefill_start:
+                snap_target = st
+
+        if snap_target > 0:
             s1 = self.prefill_segment(ids, prefill_start, snap_target)
-            self.capture_snapshot(s1)
+            snapshot_saved = self.capture_snapshot(s1)
             if self.has_mtp:
                 self.mtp_absorb(s1, ids[snap_target])
             last_stream = self.prefill_segment(ids, snap_target, len(ids))
         else:
             last_stream = self.prefill_segment(ids, prefill_start, len(ids))
-            if cross_turn and snap_target == len(ids) and snap_target > prefill_start:
-                self.capture_snapshot(last_stream)
 
         prompt_logits = self.logits_digest()
-        # Simulate generation (advancing pos/mtp_pos and mutating KV[pos..] and GDN/conv)
         if gen_tokens:
             if self.has_mtp:
                 self.mtp_absorb(last_stream, gen_tokens[0])
-            self.prefill_segment(gen_tokens, 0, len(gen_tokens))
-        return prefill_start, prompt_logits
+            gen_stream = self.prefill_segment(gen_tokens, 0, len(gen_tokens))
+            if self.has_mtp:
+                self.mtp_save_last_streams(gen_stream)
+        elif self.has_mtp:
+            self.mtp_save_last_streams(last_stream)
+        return prefill_start, snapshot_pos, snapshot_saved, prompt_logits
 
     def logits_digest(self):
-        # Depends on ALL live state: GDN (flushed), conv, PLE, KV[0..pos], MTP KV[0..mtp_pos], b_h!
         st = bytearray(self.gdn_state)
         if self.gdn_pending or self.gdn_pending_undo > 0:
             for i in range(len(st)):
@@ -264,7 +324,6 @@ class FakeEngine:
         return h & 0xFFFFFFFF
 
     def serialize_state(self):
-        """Serializes TFSTATE1 v1 (0 snaps) or v2 (1..2 snaps) with CRC32."""
         snaps = sorted(self.snapshots, key=lambda s: (s["seq"], s["pos"]))
         ver = STATE_VERSION_SNAP if snaps else STATE_VERSION
         payload = bytearray()
@@ -339,6 +398,7 @@ class FakeEngine:
         self.ple_tail_toks = [pt0, pt1]
         for _ in range(scount):
             sh = struct.unpack(SNAP_HDR_FMT, payload[off : off + 48]); off += 48
+            assert sh[2] <= 1 and sh[3] < (5 if self.has_mtp else 2)
             blob = payload[off : off + sh[10]]; off += sh[10]
             self.snapshots.append({
                 "seq": self.next_seq,
@@ -352,73 +412,135 @@ class FakeEngine:
 
 
 def run_tests():
-    IM_START, THINK, END_THINK = 151644, 151667, 151668
+    IM_START, IM_END, THINK, END_THINK = 151644, 151645, 151667, 151668
+    ASST, USER, NL, NL2 = 77091, 872, 198, 271
 
-    # Test both EVEN and ODD prefix lengths before <think>, with both thinking OFF and HIGH!
+    # 1. find_think_opener_pos edge cases
+    assert find_think_opener_pos([10, 20, 30, IM_START, ASST, NL, THINK, NL], THINK, END_THINK, IM_START, True) == 6
+    assert find_think_opener_pos([10, 20, 30, 40, IM_START, ASST, NL, THINK, NL], THINK, END_THINK, IM_START, True) == 6
+    assert find_think_opener_pos([10, 20, 30, 40, IM_START, ASST, NL, THINK, NL], THINK, END_THINK, IM_START, False) == 7
+    assert find_think_opener_pos([10, 20, 30, IM_START, ASST, NL, THINK], THINK, END_THINK, IM_START, True) == 6
+    # Closed empty think block (thinking OFF) -> None
+    assert find_think_opener_pos([10, 20, 30, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2], THINK, END_THINK, IM_START, True) is None
+    # User-authored <think> before <|im_start|>assistant\n -> None
+    assert find_think_opener_pos([IM_START, USER, NL, THINK, 42, IM_START, ASST, NL], THINK, END_THINK, IM_START, True) is None
+    # Raw prompt or pos 0/1 -> None
+    assert find_think_opener_pos([1, 2, 3, 4, 5], THINK, END_THINK, IM_START, True) is None
+    assert find_think_opener_pos([THINK, NL], THINK, END_THINK, IM_START, True) is None
+    assert find_think_opener_pos([10, THINK, NL], THINK, END_THINK, IM_START, True) is None
+
+    # 2. Effort high (thinking ON): 3 turns, EVEN & ODD prefixes, bit-exact vs fresh full read + reopen + branch rollback
     for prefix_len in (12, 13, 20, 21):
-        base_prefix = [100 + i for i in range(prefix_len - 3)] + [IM_START, 77091, 198]
-        for mode, opener in (("off", [THINK, 271, END_THINK, 271]), ("high", [THINK, 198])):
-            t1_prompt = base_prefix + opener
-            t1_gen = [500, 501, 502, END_THINK, 600, 601, 602]
-            # Turn 2 strips <think>...</think> and appends new user turn + opener!
-            t2_prompt = base_prefix + [600, 601, 602, IM_START, 872, 198, 700, 701, IM_START, 77091, 198] + opener
-            t3_prompt = (
-                base_prefix
-                + [600, 601, 602, IM_START, 872, 198, 700, 701, IM_START, 77091, 198, 800, 801]
-                + [IM_START, 872, 198, 900, 901, IM_START, 77091, 198]
-                + opener
-            )
+        base_prefix = [100 + i for i in range(prefix_len - 3)] + [IM_START, ASST, NL]
+        t1_prompt = base_prefix + [THINK, NL]
+        t1_gen = [500, 501, 502, END_THINK, NL, 600, 601, 602]
+        t2_prompt = base_prefix + [600, 601, 602, IM_END, NL, IM_START, USER, NL, 700, 701, IM_END, NL, IM_START, ASST, NL, THINK, NL]
+        t2_gen = [510, 511, END_THINK, NL, 800, 801]
+        t3_prompt = (
+            t2_prompt[:-2]
+            + [800, 801, IM_END, NL, IM_START, USER, NL, 900, 901, IM_END, NL, IM_START, ASST, NL, THINK, NL]
+        )
 
-            # Reference: fresh full read of Turn 2 and Turn 3
-            ref = FakeEngine(has_mtp=True)
-            _, ref_t2_logits = ref.run_turn(t2_prompt, False, THINK, IM_START, [])
-            _, ref_t3_logits = ref.run_turn(t3_prompt, False, THINK, IM_START, [])
+        ref = FakeEngine(has_mtp=True)
+        _, _, _, ref_t2_logits = ref.run_turn(t2_prompt, True, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
+        _, _, _, ref_t3_logits = ref.run_turn(t3_prompt, True, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
 
-            # Cross-turn reuse: Turn 1 -> Turn 2 -> Turn 3
-            eng = FakeEngine(has_mtp=True)
-            reused1, _ = eng.run_turn(t1_prompt, True, THINK, IM_START, t1_gen)
-            assert reused1 == 0
-            assert len(eng.snapshots) == 1
-            saved_bytes = eng.serialize_state()
+        eng = FakeEngine(has_mtp=True)
+        reused1, spos1, saved1, _ = eng.run_turn(t1_prompt, True, True, THINK, END_THINK, IM_START, t1_gen)
+        assert reused1 == 0 and spos1 == 0 and saved1 == (prefix_len & ~1)
+        assert len(eng.snapshots) == 1
+        saved_v2 = eng.serialize_state()
+        assert struct.unpack("<I", saved_v2[8:12])[0] == STATE_VERSION_SNAP
+        assert struct.unpack("<I", saved_v2[84:88])[0] == 1
 
-            reused2, on_t2_logits = eng.run_turn(t2_prompt, True, THINK, IM_START, [800, 801])
-            assert reused2 == (prefix_len & ~1), f"expected {prefix_len & ~1}, got {reused2}"
-            assert on_t2_logits == ref_t2_logits, f"T2 mismatch for len={prefix_len} mode={mode}"
-            assert len(eng.snapshots) == 2
+        reused2, spos2, saved2, on_t2_logits = eng.run_turn(t2_prompt, True, True, THINK, END_THINK, IM_START, t2_gen)
+        assert reused2 > 0 and reused2 == (prefix_len & ~1) and spos2 == reused2
+        assert saved2 > spos2 and len(eng.snapshots) == 2
+        assert on_t2_logits == ref_t2_logits, f"T2 mismatch for len={prefix_len}"
 
-            reused3, on_t3_logits = eng.run_turn(t3_prompt, True, THINK, IM_START, [950])
-            assert reused3 > reused2
-            assert on_t3_logits == ref_t3_logits, f"T3 mismatch for len={prefix_len} mode={mode}"
-            assert len(eng.snapshots) == 2  # capped at MAX_SNAPSHOTS
+        reused3, spos3, saved3, on_t3_logits = eng.run_turn(t3_prompt, True, True, THINK, END_THINK, IM_START, [950])
+        assert reused3 > reused2 and spos3 == reused3
+        assert saved3 > spos3 and len(eng.snapshots) == MAX_SNAPSHOTS
+        assert on_t3_logits == ref_t3_logits, f"T3 mismatch for len={prefix_len}"
 
-            # Reopen test: deserialize saved Turn 1 state into a fresh engine and run Turn 2!
-            reopened = FakeEngine(has_mtp=True)
-            reopened.deserialize_state(saved_bytes)
-            assert len(reopened.snapshots) == 1
-            reused_reopen, reopen_t2_logits = reopened.run_turn(t2_prompt, True, THINK, IM_START, [])
-            assert reused_reopen == (prefix_len & ~1)
-            assert reopen_t2_logits == ref_t2_logits, f"Reopen T2 mismatch for len={prefix_len} mode={mode}"
+        # Reopen v2 state from Turn 1 -> Turn 2
+        reopened = FakeEngine(has_mtp=True)
+        reopened.deserialize_state(saved_v2)
+        assert len(reopened.snapshots) == 1
+        reused_ro, spos_ro, _, ro_t2_logits = reopened.run_turn(t2_prompt, True, True, THINK, END_THINK, IM_START, [])
+        assert reused_ro == (prefix_len & ~1) and spos_ro == reused_ro
+        assert ro_t2_logits == ref_t2_logits
 
-            # Branch/regenerate test: rolling back to Turn 1's snapshot after Turn 2 invalidates Turn 2's snapshot
-            eng2 = FakeEngine(has_mtp=True)
-            eng2.run_turn(t1_prompt, True, THINK, IM_START, t1_gen)
-            eng2.run_turn(t2_prompt, True, THINK, IM_START, [800, 801])
-            assert len(eng2.snapshots) == 2
-            # Alternate Turn 2 branching off Turn 1's answer start
-            t2_alt = base_prefix + [600, 601, 602, IM_START, 872, 198, 777, 778, IM_START, 77091, 198] + opener
-            ref_alt = FakeEngine(has_mtp=True)
-            _, ref_alt_logits = ref_alt.run_turn(t2_alt, False, THINK, IM_START, [])
-            reused_alt, on_alt_logits = eng2.run_turn(t2_alt, True, THINK, IM_START, [])
-            assert reused_alt == (prefix_len & ~1)
-            assert on_alt_logits == ref_alt_logits
+        # Thinking ON (Turn 1) -> Thinking OFF (Turn 2): rolls back to Turn 1 snapshot, captures NO new snapshot
+        sw = FakeEngine(has_mtp=True)
+        sw.run_turn(t1_prompt, True, True, THINK, END_THINK, IM_START, t1_gen)
+        t2_off = t2_prompt[:-2] + [THINK, NL2, END_THINK, NL2]
+        _, _, _, ref_sw_logits = ref.run_turn(t2_off, False, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
+        sw_reused, sw_spos, sw_saved, sw_logits = sw.run_turn(t2_off, False, True, THINK, END_THINK, IM_START, [810, 811])
+        assert sw_reused == (prefix_len & ~1) and sw_spos == sw_reused and sw_saved == 0
+        assert sw_logits == ref_sw_logits
 
-    # Verify v1 (no snapshots) format stays version=1, snap_count=0, and CRC corruption fails
-    v1_eng = FakeEngine(has_mtp=True)
-    v1_eng.run_turn([1, 2, 3, 4, 5, 6], False, THINK, IM_START, [])
-    v1_raw = v1_eng.serialize_state()
-    ver = struct.unpack("<I", v1_raw[8:12])[0]
-    sc = struct.unpack("<I", v1_raw[84:88])[0]
-    assert ver == STATE_VERSION and sc == 0
+        # Branch rollback: rolling back to Turn 1's snapshot after Turn 2 invalidates Turn 2's snapshot
+        eng2 = FakeEngine(has_mtp=True)
+        eng2.run_turn(t1_prompt, True, True, THINK, END_THINK, IM_START, t1_gen)
+        eng2.run_turn(t2_prompt, True, True, THINK, END_THINK, IM_START, t2_gen)
+        assert len(eng2.snapshots) == 2
+        t2_alt = base_prefix + [600, 601, 602, IM_END, NL, IM_START, USER, NL, 777, 778, IM_END, NL, IM_START, ASST, NL, THINK, NL]
+        _, _, _, ref_alt_logits = ref.run_turn(t2_alt, True, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
+        reused_alt, spos_alt, _, on_alt_logits = eng2.run_turn(t2_alt, True, True, THINK, END_THINK, IM_START, [])
+        assert reused_alt == (prefix_len & ~1) and spos_alt == reused_alt
+        assert on_alt_logits == ref_alt_logits
+
+    # 3. Thinking OFF: 3 turns reuse full prefix via exact suffix reuse with ZERO snapshots and TFSTATE1 v1!
+    t1_off = [10, 20, 30, 40, 50, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2]
+    a1_off = [600, 601]
+    t2_off = t1_off + a1_off + [IM_END, NL, IM_START, USER, NL, 700, 701, IM_END, NL, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2]
+    a2_off = [800, 801]
+    t3_off = t2_off + a2_off + [IM_END, NL, IM_START, USER, NL, 900, 901, IM_END, NL, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2]
+
+    ref = FakeEngine(has_mtp=True)
+    _, _, _, ref_off_t2 = ref.run_turn(t2_off, False, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
+    _, _, _, ref_off_t3 = ref.run_turn(t3_off, False, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
+
+    off_eng = FakeEngine(has_mtp=True)
+    r1, sp1, sv1, _ = off_eng.run_turn(t1_off, False, True, THINK, END_THINK, IM_START, a1_off)
+    assert r1 == 0 and sp1 == 0 and sv1 == 0 and len(off_eng.snapshots) == 0
+    v1_raw = off_eng.serialize_state()
+    assert struct.unpack("<I", v1_raw[8:12])[0] == STATE_VERSION and struct.unpack("<I", v1_raw[84:88])[0] == 0
+
+    r2, sp2, sv2, l2 = off_eng.run_turn(t2_off, False, True, THINK, END_THINK, IM_START, a2_off)
+    assert r2 == len(t1_off) + len(a1_off) and sp2 == 0 and sv2 == 0 and len(off_eng.snapshots) == 0
+    assert l2 == ref_off_t2
+
+    r3, sp3, sv3, l3 = off_eng.run_turn(t3_off, False, True, THINK, END_THINK, IM_START, [])
+    assert r3 == len(t2_off) + len(a2_off) and sp3 == 0 and sv3 == 0 and len(off_eng.snapshots) == 0
+    assert l3 == ref_off_t3
+
+    # Reopen v1 state from Turn 1 (thinking OFF) -> Turn 2 reuses via exact suffix reuse
+    ro_off = FakeEngine(has_mtp=True)
+    ro_off.deserialize_state(v1_raw)
+    assert len(ro_off.snapshots) == 0
+    ro_r2, ro_sp2, ro_sv2, ro_l2 = ro_off.run_turn(t2_off, False, True, THINK, END_THINK, IM_START, [])
+    assert ro_r2 == len(t1_off) + len(a1_off) and ro_sp2 == 0 and ro_sv2 == 0 and ro_l2 == ref_off_t2
+
+    # 4. Document chat promptBudget & Turn 1 retention on Turn 2
+    assert prompt_budget(128, 4096) == 4096 - 256 - 64
+    assert prompt_budget(512, 4096) == 4096 - 512 - 64
+    assert prompt_budget(768, 4096) == 4096 - 768 - 64
+    assert prompt_budget(2048, 4096) == 4096 - 2048 - 64
+    assert prompt_budget(768, 8192) == 8192 - 768 - 64
+    doc_body = "Section summary: ocean survey station data. " * 150
+    doc_chat = [
+        {"role": "system", "content": "Be concise."},
+        {"role": "user", "content": f"Attached file: survey.txt\n\n<file>\n{doc_body}\n</file>\n\nWhich station?"},
+        {"role": "assistant", "content": "Station 127."},
+        {"role": "user", "content": "What about seasonal mixing?"},
+    ]
+    assert estimate_msg_tokens(doc_chat[1]) > 1792
+    kept = chat_context_fit(doc_chat, prompt_budget(768, 4096))
+    assert len(kept) == 4 and "survey.txt" in kept[1]["content"]
+
+    # 5. CRC corruption check
     bad = bytearray(v1_raw)
     bad[-1] ^= 0xFF
     try:
@@ -428,7 +550,11 @@ def run_tests():
         if "corrupt CRC" in str(exc):
             raise
 
-    print("PASS turn_snapshot_host_test (even/odd prefixes, off/high modes, 3-turn eviction, branch rollback, v1/v2 saveState+reopen, CRC check)")
+    print(
+        "PASS turn_snapshot_host_test "
+        "(think-opener only, effort-high 3-turn prefix_reused>0, thinking-off exact reuse w/ 0 snapshots, "
+        "ON->OFF switch, doc promptBudget Turn 1 retention, v1/v2 saveState+reopen, CRC check)"
+    )
 
 
 if __name__ == "__main__":

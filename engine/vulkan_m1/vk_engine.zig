@@ -4748,7 +4748,9 @@ pub fn envMtpAllowed() bool {
     return true;
 }
 
-/// Opt-in cross-turn answer-start snapshot reuse (TF_VK_CROSS_TURN_REUSE=1, default off).
+/// Opt-in cross-turn think-opener snapshot reuse (TF_VK_CROSS_TURN_REUSE=1, default off).
+/// Only captures snapshots when thinking is enabled and a trailing `<think>` opener is present
+/// (thinking-off chats already reuse the full prefix via exact suffix reuse).
 pub fn envCrossTurnReuse() bool {
     if (std.c.getenv("TF_VK_CROSS_TURN_REUSE")) |ep| {
         const s = std.mem.span(ep);
@@ -7976,7 +7978,7 @@ pub const VkQwen4Engine = struct {
         }
     }
 
-    /// Captures an answer-start snapshot of non-KV recurrent/conv/PLE/MTP state at the current `eng.pos`.
+    /// Captures a think-opener snapshot of non-KV recurrent/conv/PLE/MTP state at the current `eng.pos`.
     /// When MTP is active, `stream_idx` selects the hidden stream in `eng.b_h` for token `eng.pos - 1`
     /// (which has not yet been absorbed with token `eng.pos`, so `eng.mtp_pos + 1 == eng.pos`).
     pub fn captureSnapshot(eng: *VkQwen4Engine, stream_idx: u32) !u32 {
@@ -8014,6 +8016,7 @@ pub const VkQwen4Engine = struct {
     /// KV caches are truncated by restoring `eng.pos` / `eng.mtp_pos`; GDN/conv/PLE/MTP state is
     /// restored from the snapshot copy. Returns the restored position, or `null` if no snapshot fits.
     pub fn tryRollbackSnapshot(eng: *VkQwen4Engine, prompt_ids: []const u32) !?u32 {
+        if (eng.snap_ring.count() == 0) return null;
         const prev_len: usize = @min(@as(usize, eng.stepped_len), @as(usize, eng.pos));
         if (prev_len == 0 or prompt_ids.len <= 1) return null;
         const lcp = turn_snapshot.longestCommonPrefix(prompt_ids, eng.stepped_ids[0..prev_len]);
@@ -8232,6 +8235,8 @@ pub const VkQwen4Engine = struct {
                     if (shdr.mtp_pos != 0) return error.StateFormat;
                 }
                 if (shdr.gdn_pending_undo > max_undo) return error.StateFormat;
+                const max_conv_banks: u32 = if (eng.has_mtp) 5 else 2;
+                if (shdr.cur_bank > 1 or shdr.conv_bank >= max_conv_banks) return error.StateFormat;
                 const need_bytes = eng.snapshotPayloadBytes(shdr.gdn_pending != 0 or shdr.gdn_pending_undo != 0);
                 if (shdr.data_bytes != need_bytes) return error.StateMismatch;
                 if (payload_read + shdr.data_bytes > hdr.payload_bytes) return error.StateMismatch;

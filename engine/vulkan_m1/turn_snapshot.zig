@@ -1,7 +1,9 @@
-//! Cross-turn answer-start snapshot ring and prefix/rollback helpers.
-//! Keeps at most MAX_SNAPSHOTS (2) snapshots of non-KV recurrent/conv/PLE/MTP state
-//! so multi-turn Qwen4 chats (where past answers are re-rendered with preserve_thinking=false)
-//! can roll back to the answer start instead of re-reading the entire chat from token 0.
+//! Cross-turn think-opener snapshot ring and prefix/rollback helpers.
+//! With thinking off, Qwen4's prompt already reuses the full prefix via exact suffix reuse.
+//! With thinking on, past answers are re-rendered with `preserve_thinking=false` (stripping
+//! `<think>...</think>`), so exact suffix reuse fails at the trailing `<think>` opener.
+//! Keeps at most MAX_SNAPSHOTS (2) snapshots of non-KV recurrent/conv/PLE/MTP state right
+//! before the `<think>` opener so later turns roll back there instead of re-reading from token 0.
 const std = @import("std");
 
 pub const MAX_SNAPSHOTS: usize = 2;
@@ -251,44 +253,48 @@ pub fn longestCommonPrefix(a: []const u32, b: []const u32) usize {
     return i;
 }
 
-/// Finds the answer-start snapshot boundary in `prompt_ids`.
+/// Finds the trailing open `<think>` opener boundary in `prompt_ids`.
 ///
-/// Qwen4's chat template (with `preserve_thinking=false` on past turns) appends a trailing think opener
-/// after `<|im_start|>assistant\n` (`<think>\n` when thinking is on, `<think>\n\n</think>\n\n` when off).
-/// On turn N+1, past answers are rendered right after `<|im_start|>assistant\n` WITHOUT that think block,
-/// so the LCP with turn N stops right before `<think>`.
+/// With thinking off, Qwen4's prompt already reuses the full prefix via exact suffix reuse, so
+/// snapshots are only needed for the open `<think>` opener when thinking is enabled (e.g.
+/// `<|im_start|>assistant\n<think>\n`). On turn N+1, past answers are re-rendered with
+/// `preserve_thinking=false` (stripping `<think>...</think>`), so the LCP with turn N stops
+/// before `<think>`.
 ///
-/// Scanning backwards within the last 16 tokens (stopping at `<|im_start|>` so user-authored `<think>`
-/// tokens are never matched) finds that opener. When `align_even` is true (MTP 2-token pair prefill),
-/// rounds down to an even token index so turn N+1's 2-token GDN pair parity matches a fresh full read
-/// from token 0 (0-ULP bit-exact).
-pub fn findAnswerStartPos(
+/// Scans backwards within the trailing 16 tokens:
+/// - Stops and returns `null` if `<|im_start|>` is reached first (user-authored `<think>` is ignored).
+/// - Stops and returns `null` if `</think>` is reached before `<think>` (closed empty think block).
+/// - Returns `null` if no trailing `<think>` opener exists or if the aligned target would be 0.
+/// - When `align_even` is true (MTP 2-token pair prefill), rounds down to an even token index so
+///   turn N+1's 2-token GDN pair parity matches a fresh full read from token 0 (0-ULP bit-exact).
+/// Always returns a position strictly `< prompt_ids.len` when non-null.
+pub fn findThinkOpenerPos(
     prompt_ids: []const u32,
     think_start_id: ?u32,
+    think_end_id: ?u32,
     im_start_id: ?u32,
     align_even: bool,
-) usize {
-    if (prompt_ids.len == 0) return 0;
-    var target: usize = prompt_ids.len;
-    if (think_start_id) |ts| {
-        const floor = prompt_ids.len -| 16;
-        var i: usize = prompt_ids.len;
-        while (i > floor) {
-            i -= 1;
-            const tok = prompt_ids[i];
-            if (im_start_id) |ims| {
-                if (tok == ims) break;
-            }
-            if (tok == ts) {
-                if (i > 0) target = i;
-                break;
-            }
+) ?usize {
+    const ts = think_start_id orelse return null;
+    if (prompt_ids.len <= 1) return null;
+    const floor = prompt_ids.len -| 16;
+    var i: usize = prompt_ids.len;
+    while (i > floor) {
+        i -= 1;
+        const tok = prompt_ids[i];
+        if (im_start_id) |ims| {
+            if (tok == ims) return null;
+        }
+        if (think_end_id) |te| {
+            if (tok == te) return null;
+        }
+        if (tok == ts) {
+            if (i == 0) return null;
+            const target: usize = if (align_even) (i & ~@as(usize, 1)) else i;
+            return if (target > 0) target else null;
         }
     }
-    if (align_even) {
-        target &= ~@as(usize, 1);
-    }
-    return target;
+    return null;
 }
 
 // ============================================================================
@@ -302,34 +308,45 @@ test "longestCommonPrefix handles empty, partial, and exact matches" {
     try std.testing.expectEqual(@as(usize, 4), longestCommonPrefix(&.{ 1, 2, 3, 4 }, &.{ 1, 2, 3, 4 }));
 }
 
-test "findAnswerStartPos locates trailing <think> opener and aligns pair parity" {
+test "findThinkOpenerPos matches open <think> opener only and aligns pair parity" {
     const IM_START: u32 = 151644;
     const THINK: u32 = 151667;
     const END_THINK: u32 = 151668;
 
-    // Thinking OFF: ... <|im_start|> assistant \n <think> \n\n </think> \n\n (think at index 6, even)
-    const p_off_even = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK, 271, END_THINK, 271 };
-    try std.testing.expectEqual(@as(usize, 6), findAnswerStartPos(&p_off_even, THINK, IM_START, true));
-    try std.testing.expectEqual(@as(usize, 6), findAnswerStartPos(&p_off_even, THINK, IM_START, false));
+    // Thinking HIGH: ... <|im_start|> assistant \n <think> \n (think at even index 6)
+    const p_high_even = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK, 198 };
+    try std.testing.expectEqual(@as(?usize, 6), findThinkOpenerPos(&p_high_even, THINK, END_THINK, IM_START, true));
+    try std.testing.expectEqual(@as(?usize, 6), findThinkOpenerPos(&p_high_even, THINK, END_THINK, IM_START, false));
 
-    // Thinking OFF with <think> at odd index 7 -> align_even rounds down to 6
-    const p_off_odd = [_]u32{ 10, 20, 30, 40, IM_START, 77091, 198, THINK, 271, END_THINK, 271 };
-    try std.testing.expectEqual(@as(usize, 6), findAnswerStartPos(&p_off_odd, THINK, IM_START, true));
-    try std.testing.expectEqual(@as(usize, 7), findAnswerStartPos(&p_off_odd, THINK, IM_START, false));
+    // Thinking HIGH with <think> at odd index 7 -> align_even rounds down to 6
+    const p_high_odd = [_]u32{ 10, 20, 30, 40, IM_START, 77091, 198, THINK, 198 };
+    try std.testing.expectEqual(@as(?usize, 6), findThinkOpenerPos(&p_high_odd, THINK, END_THINK, IM_START, true));
+    try std.testing.expectEqual(@as(?usize, 7), findThinkOpenerPos(&p_high_odd, THINK, END_THINK, IM_START, false));
 
-    // Thinking HIGH: ... <|im_start|> assistant \n <think> \n (think at index 6)
-    const p_high = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK, 198 };
-    try std.testing.expectEqual(@as(usize, 6), findAnswerStartPos(&p_high, THINK, IM_START, true));
+    // Thinking HIGH with <think> as very last token (no trailing newline) -> still < len
+    const p_high_last = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK };
+    try std.testing.expectEqual(@as(?usize, 6), findThinkOpenerPos(&p_high_last, THINK, END_THINK, IM_START, true));
 
-    // User message contains <think>, but assistant opener has no <think>: must stop at <|im_start|>!
+    // Thinking OFF: closed empty think block <think>\n\n</think>\n\n -> returns null (exact suffix reuse handles off mode)
+    const p_off = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK, 271, END_THINK, 271 };
+    try std.testing.expectEqual(@as(?usize, null), findThinkOpenerPos(&p_off, THINK, END_THINK, IM_START, true));
+    try std.testing.expectEqual(@as(?usize, null), findThinkOpenerPos(&p_off, THINK, END_THINK, IM_START, false));
+
+    // User message contains <think>, but assistant opener has no <think>: must stop at <|im_start|> -> null
     const p_user_think = [_]u32{ IM_START, 872, 198, THINK, 42, IM_START, 77091, 198 };
-    try std.testing.expectEqual(@as(usize, 8), findAnswerStartPos(&p_user_think, THINK, IM_START, true));
-    try std.testing.expectEqual(@as(usize, 8), findAnswerStartPos(&p_user_think, THINK, IM_START, false));
+    try std.testing.expectEqual(@as(?usize, null), findThinkOpenerPos(&p_user_think, THINK, END_THINK, IM_START, true));
+    try std.testing.expectEqual(@as(?usize, null), findThinkOpenerPos(&p_user_think, THINK, END_THINK, IM_START, false));
 
-    // Raw prompt without <think> (odd length 5 -> align_even=4, align_even=false -> 5)
+    // Raw prompt without <think> -> null
     const p_raw = [_]u32{ 1, 2, 3, 4, 5 };
-    try std.testing.expectEqual(@as(usize, 4), findAnswerStartPos(&p_raw, THINK, IM_START, true));
-    try std.testing.expectEqual(@as(usize, 5), findAnswerStartPos(&p_raw, THINK, IM_START, false));
+    try std.testing.expectEqual(@as(?usize, null), findThinkOpenerPos(&p_raw, THINK, END_THINK, IM_START, true));
+
+    // <think> at index 0 or index 1 with align_even=true -> null (never snapshot at pos 0)
+    const p_short0 = [_]u32{ THINK, 198 };
+    const p_short1 = [_]u32{ 10, THINK, 198 };
+    try std.testing.expectEqual(@as(?usize, null), findThinkOpenerPos(&p_short0, THINK, END_THINK, IM_START, true));
+    try std.testing.expectEqual(@as(?usize, null), findThinkOpenerPos(&p_short1, THINK, END_THINK, IM_START, true));
+    try std.testing.expectEqual(@as(?usize, 1), findThinkOpenerPos(&p_short1, THINK, END_THINK, IM_START, false));
 }
 
 test "SnapshotRing captures, evicts oldest past MAX_SNAPSHOTS=2, rolls back fake GDN/MTP state, and invalidates newer branches" {
@@ -346,7 +363,7 @@ test "SnapshotRing captures, evicts oldest past MAX_SNAPSHOTS=2, rolls back fake
     var mtp_saved_h: [8]u8 = undefined;
     var kv_cache: [64]u32 = @splat(0);
 
-    // Turn 1: prefill up to answer start pos=10 (mtp_pos=9)
+    // Turn 1: prefill up to think opener pos=10 (mtp_pos=9)
     @memset(&gdn_conv, 0x11);
     @memset(&gdn_state, 0x22);
     @memset(&gdn_undo, 0x33);
@@ -420,6 +437,390 @@ test "SnapshotRing captures, evicts oldest past MAX_SNAPSHOTS=2, rolls back fake
     try std.testing.expect(ring.findBestRollback(24, 24, true) == null);
     // MTP mismatch must NOT match
     try std.testing.expect(ring.findBestRollback(24, 30, false) == null);
+}
+
+test "multi-turn effort high (thinking on) achieves prefix_reused > 0 bit-exact; thinking off uses exact suffix reuse with zero snapshots" {
+    const IM_START: u32 = 151644;
+    const IM_END: u32 = 151645;
+    const THINK: u32 = 151667;
+    const END_THINK: u32 = 151668;
+    const ASST: u32 = 77091;
+    const USER: u32 = 872;
+    const NL: u32 = 198;
+    const NL2: u32 = 271;
+
+    const FakeEng = struct {
+        ring: SnapshotRing = .{},
+        pos: u32 = 0,
+        mtp_pos: u32 = 0,
+        cur_bank: u32 = 0,
+        conv_bank: u32 = 0,
+        gdn_pending: bool = false,
+        gdn_pending_undo: u32 = 0,
+        ple_tail_toks: [2]u32 = .{ 0, 0 },
+        stepped_ids: [256]u32 = @splat(0),
+        stepped_len: u32 = 0,
+        gdn_conv: [16]u8 = @splat(0),
+        gdn_state: [32]u8 = @splat(0),
+        gdn_undo: [16]u8 = @splat(0),
+        ple_tail: [8]u8 = @splat(0),
+        b_h: [16]u8 = @splat(0), // 2 streams * 8 bytes
+        mtp_saved_h: [8]u8 = @splat(0),
+        kv_tok: [256]u32 = @splat(0),
+        kv_val: [256]u32 = @splat(0),
+        mtp_kv_tok: [256]u32 = @splat(0),
+        mtp_kv_h: [256][8]u8 = @splat(@as([8]u8, @splat(0))),
+
+        const TurnResult = struct {
+            prefix_reused: usize,
+            snapshot_pos: usize,
+            snapshot_saved: usize,
+            digest: u32,
+        };
+
+        fn reset(self: *@This()) void {
+            self.pos = 0;
+            self.mtp_pos = 0;
+            self.cur_bank = 0;
+            self.conv_bank = 0;
+            self.gdn_pending = false;
+            self.gdn_pending_undo = 0;
+            self.ple_tail_toks = .{ 0, 0 };
+            self.stepped_len = 0;
+            @memset(&self.gdn_conv, 0);
+            @memset(&self.gdn_state, 0);
+            @memset(&self.gdn_undo, 0);
+            @memset(&self.ple_tail, 0);
+            @memset(&self.b_h, 0);
+            @memset(&self.mtp_saved_h, 0);
+            self.ring.clear();
+        }
+
+        fn mix(buf: []u8, seed: u32) void {
+            var crc = std.hash.Crc32.init();
+            crc.update(buf);
+            crc.update(std.mem.asBytes(&seed));
+            const h = crc.final();
+            for (buf, 0..) |*b, idx| {
+                const shift: u5 = @intCast((idx % 4) * 8);
+                b.* ^= @as(u8, @truncate(h >> shift)) ^ @as(u8, @truncate(seed));
+            }
+        }
+
+        fn flushPending(self: *@This()) void {
+            if (self.gdn_pending or self.gdn_pending_undo > 0) {
+                for (&self.gdn_state, 0..) |*b, idx| {
+                    b.* ^= self.gdn_undo[idx % self.gdn_undo.len];
+                }
+                self.gdn_pending = false;
+                self.gdn_pending_undo = 0;
+            }
+        }
+
+        fn stepPair(self: *@This(), tok0: u32, tok1: u32, accept: bool) void {
+            self.flushPending();
+            const pair_seed: u32 = tok0 *% 131 +% (if (accept) tok1 else tok0) *% 17 +% self.pos;
+            mix(&self.gdn_conv, tok0);
+            mix(&self.gdn_state, pair_seed);
+            mix(&self.ple_tail, tok0);
+            self.ple_tail_toks = .{ self.ple_tail_toks[1], tok0 };
+            self.kv_tok[self.pos] = tok0;
+            self.kv_val[self.pos] = std.mem.readInt(u32, self.gdn_state[0..4], .little);
+            @memcpy(self.b_h[0..8], self.gdn_state[0..8]);
+            self.stepped_ids[self.pos] = tok0;
+            self.pos += 1;
+            self.stepped_len = self.pos;
+            if (accept) {
+                self.cur_bank ^= 1;
+                self.conv_bank = self.cur_bank;
+                mix(&self.gdn_conv, tok1);
+                mix(&self.gdn_undo, tok1 *% 37 +% self.pos);
+                self.gdn_pending = true;
+                self.gdn_pending_undo = 1;
+                mix(&self.ple_tail, tok1);
+                self.ple_tail_toks = .{ self.ple_tail_toks[1], tok1 };
+                self.kv_tok[self.pos] = tok1;
+                self.kv_val[self.pos] = std.mem.readInt(u32, self.gdn_state[4..8], .little);
+                @memcpy(self.b_h[8..16], self.gdn_state[8..16]);
+                self.stepped_ids[self.pos] = tok1;
+                self.pos += 1;
+                self.stepped_len = self.pos;
+            }
+        }
+
+        fn mtpAbsorb(self: *@This(), stream_idx: u32, next_tok: u32) void {
+            const off: usize = @as(usize, stream_idx) * 8;
+            @memcpy(&self.mtp_kv_h[self.mtp_pos], self.b_h[off..][0..8]);
+            self.mtp_kv_tok[self.mtp_pos] = next_tok;
+            self.mtp_pos += 1;
+        }
+
+        fn mtpSave(self: *@This(), stream_idx: u32) void {
+            const off: usize = @as(usize, stream_idx) * 8;
+            @memcpy(&self.mtp_saved_h, self.b_h[off..][0..8]);
+        }
+
+        fn mtpAbsorbSaved(self: *@This(), next_tok: u32) void {
+            @memcpy(&self.mtp_kv_h[self.mtp_pos], &self.mtp_saved_h);
+            self.mtp_kv_tok[self.mtp_pos] = next_tok;
+            self.mtp_pos += 1;
+        }
+
+        fn prefillSeg(self: *@This(), ids: []const u32, seg_start: usize, seg_end: usize) u32 {
+            var i: usize = seg_start;
+            var last_stream: u32 = 0;
+            while (i < seg_end) {
+                if (i + 1 < seg_end) {
+                    self.stepPair(ids[i], ids[i + 1], true);
+                    self.mtpAbsorb(0, ids[i + 1]);
+                    if (i + 2 < seg_end) self.mtpAbsorb(1, ids[i + 2]);
+                    last_stream = 1;
+                    i += 2;
+                } else {
+                    self.stepPair(ids[i], ids[i], false);
+                    last_stream = 0;
+                    i += 1;
+                }
+            }
+            return last_stream;
+        }
+
+        fn digest(self: *const @This()) u32 {
+            var st = self.gdn_state;
+            if (self.gdn_pending or self.gdn_pending_undo > 0) {
+                for (&st, 0..) |*b, idx| b.* ^= self.gdn_undo[idx % self.gdn_undo.len];
+            }
+            var crc = std.hash.Crc32.init();
+            crc.update(&st);
+            crc.update(&self.gdn_conv);
+            crc.update(&self.ple_tail);
+            crc.update(&self.b_h);
+            const hdr = [_]u32{ self.pos, self.mtp_pos, self.ple_tail_toks[0], self.ple_tail_toks[1] };
+            crc.update(std.mem.asBytes(&hdr));
+            crc.update(std.mem.sliceAsBytes(self.kv_tok[0..self.pos]));
+            crc.update(std.mem.sliceAsBytes(self.kv_val[0..self.pos]));
+            crc.update(std.mem.sliceAsBytes(self.mtp_kv_tok[0..self.mtp_pos]));
+            for (0..self.mtp_pos) |mp| crc.update(&self.mtp_kv_h[mp]);
+            return crc.final();
+        }
+
+        fn runTurn(
+            self: *@This(),
+            a: std.mem.Allocator,
+            ids: []const u32,
+            gen: []const u32,
+            thinking_enabled: bool,
+            cross_turn: bool,
+            disable_reuse: bool,
+        ) !TurnResult {
+            var prefill_start: usize = 0;
+            var snapshot_pos: usize = 0;
+            var snapshot_saved: usize = 0;
+            const prev_len: usize = self.stepped_len;
+
+            if (!disable_reuse and prev_len > 0 and ids.len > prev_len and self.pos == prev_len and
+                std.mem.eql(u32, ids[0..prev_len], self.stepped_ids[0..prev_len]) and self.mtp_pos + 1 == prev_len)
+            {
+                prefill_start = prev_len;
+                self.mtpAbsorbSaved(ids[prefill_start]);
+            } else if (!disable_reuse and cross_turn and self.ring.count() > 0) {
+                const lcp = longestCommonPrefix(ids, self.stepped_ids[0..@min(@as(usize, self.stepped_len), @as(usize, self.pos))]);
+                if (self.ring.findBestRollback(lcp, ids.len, true)) |sidx| {
+                    const smeta = self.ring.slots[sidx].meta;
+                    const pend = smeta.gdn_pending or smeta.gdn_pending_undo > 0;
+                    const meta = if (pend)
+                        try self.ring.restore(sidx, &.{ &self.gdn_conv, &self.gdn_state, &self.gdn_undo, &self.ple_tail, &self.b_h, &self.mtp_saved_h })
+                    else
+                        try self.ring.restore(sidx, &.{ &self.gdn_conv, &self.gdn_state, &self.ple_tail, &self.b_h, &self.mtp_saved_h });
+                    self.pos = meta.pos;
+                    self.stepped_len = meta.pos;
+                    self.mtp_pos = meta.mtp_pos;
+                    self.cur_bank = meta.cur_bank;
+                    self.conv_bank = meta.conv_bank;
+                    self.gdn_pending = meta.gdn_pending;
+                    self.gdn_pending_undo = meta.gdn_pending_undo;
+                    self.ple_tail_toks = meta.ple_tail_toks;
+                    prefill_start = meta.pos;
+                    snapshot_pos = meta.pos;
+                    self.mtpAbsorbSaved(ids[prefill_start]);
+                } else {
+                    self.reset();
+                }
+            } else {
+                self.reset();
+            }
+
+            const snap_target: usize = blk: {
+                if (!disable_reuse and cross_turn and thinking_enabled) {
+                    if (findThinkOpenerPos(ids, THINK, END_THINK, IM_START, true)) |st| {
+                        if (st > prefill_start) break :blk st;
+                    }
+                }
+                break :blk 0;
+            };
+
+            var last_stream: u32 = 0;
+            if (snap_target > 0) {
+                const s1 = self.prefillSeg(ids, prefill_start, snap_target);
+                const pend = self.gdn_pending or self.gdn_pending_undo > 0;
+                const mh = self.b_h[@as(usize, s1) * 8 ..][0..8];
+                const meta: SnapshotMeta = .{
+                    .pos = self.pos,
+                    .mtp_pos = self.mtp_pos,
+                    .cur_bank = self.cur_bank,
+                    .conv_bank = self.conv_bank,
+                    .gdn_pending = self.gdn_pending,
+                    .gdn_pending_undo = self.gdn_pending_undo,
+                    .ple_tail_toks = self.ple_tail_toks,
+                    .has_mtp = true,
+                };
+                if (pend) {
+                    _ = try self.ring.capture(a, meta, &.{ &self.gdn_conv, &self.gdn_state, &self.gdn_undo, &self.ple_tail, &self.b_h, mh });
+                } else {
+                    _ = try self.ring.capture(a, meta, &.{ &self.gdn_conv, &self.gdn_state, &self.ple_tail, &self.b_h, mh });
+                }
+                snapshot_saved = self.pos;
+                self.mtpAbsorb(s1, ids[snap_target]);
+                last_stream = self.prefillSeg(ids, snap_target, ids.len);
+            } else {
+                last_stream = self.prefillSeg(ids, prefill_start, ids.len);
+            }
+
+            const d = self.digest();
+            if (gen.len > 0) {
+                self.mtpAbsorb(last_stream, gen[0]);
+                const gen_stream = self.prefillSeg(gen, 0, gen.len);
+                self.mtpSave(gen_stream);
+            } else {
+                self.mtpSave(last_stream);
+            }
+            return .{
+                .prefix_reused = prefill_start,
+                .snapshot_pos = snapshot_pos,
+                .snapshot_saved = snapshot_saved,
+                .digest = d,
+            };
+        }
+    };
+
+    const a = std.testing.allocator;
+
+    // 1) Effort high (thinking ON), 3 turns, both EVEN and ODD prefix lengths before `<think>`:
+    for ([_]usize{ 12, 13 }) |prefix_len| {
+        var t1_buf: [64]u32 = undefined;
+        var t2_buf: [128]u32 = undefined;
+        var t3_buf: [192]u32 = undefined;
+
+        var n1: usize = 0;
+        for (0..prefix_len - 3) |k| {
+            t1_buf[n1] = @intCast(100 + k);
+            n1 += 1;
+        }
+        for ([_]u32{ IM_START, ASST, NL, THINK, NL }) |tok| {
+            t1_buf[n1] = tok;
+            n1 += 1;
+        }
+        const t1_ids = t1_buf[0..n1];
+        const t1_gen = [_]u32{ 500, 501, 502, END_THINK, NL, 600, 601, 602 };
+
+        // Turn 2 strips Turn 1's `<think>...</think>` block (preserve_thinking=false)
+        @memcpy(t2_buf[0..prefix_len], t1_buf[0..prefix_len]);
+        var n2: usize = prefix_len;
+        for ([_]u32{ 600, 601, 602, IM_END, NL, IM_START, USER, NL, 700, 701, IM_END, NL, IM_START, ASST, NL, THINK, NL }) |tok| {
+            t2_buf[n2] = tok;
+            n2 += 1;
+        }
+        const t2_ids = t2_buf[0..n2];
+        const t2_gen = [_]u32{ 510, 511, END_THINK, NL, 800, 801 };
+
+        // Turn 3 strips Turn 2's `<think>...</think>` block
+        const t2_prefix_len = n2 - 2; // before trailing `<think>\n`
+        @memcpy(t3_buf[0..t2_prefix_len], t2_buf[0..t2_prefix_len]);
+        var n3: usize = t2_prefix_len;
+        for ([_]u32{ 800, 801, IM_END, NL, IM_START, USER, NL, 900, 901, IM_END, NL, IM_START, ASST, NL, THINK, NL }) |tok| {
+            t3_buf[n3] = tok;
+            n3 += 1;
+        }
+        const t3_ids = t3_buf[0..n3];
+
+        var ref: FakeEng = .{};
+        defer ref.ring.deinit(a);
+        const ref_t2 = try ref.runTurn(a, t2_ids, &.{}, true, false, true);
+        const ref_t3 = try ref.runTurn(a, t3_ids, &.{}, true, false, true);
+
+        var eng: FakeEng = .{};
+        defer eng.ring.deinit(a);
+        const r1 = try eng.runTurn(a, t1_ids, &t1_gen, true, true, false);
+        try std.testing.expectEqual(@as(usize, 0), r1.prefix_reused);
+        try std.testing.expectEqual(prefix_len & ~@as(usize, 1), r1.snapshot_saved);
+
+        const r2 = try eng.runTurn(a, t2_ids, &t2_gen, true, true, false);
+        try std.testing.expect(r2.prefix_reused > 0);
+        try std.testing.expectEqual(prefix_len & ~@as(usize, 1), r2.prefix_reused);
+        try std.testing.expectEqual(r2.prefix_reused, r2.snapshot_pos);
+        try std.testing.expect(r2.snapshot_saved > r2.snapshot_pos);
+        try std.testing.expectEqual(ref_t2.digest, r2.digest);
+
+        const r3 = try eng.runTurn(a, t3_ids, &.{}, true, true, false);
+        try std.testing.expect(r3.prefix_reused > r2.prefix_reused);
+        try std.testing.expectEqual(r3.prefix_reused, r3.snapshot_pos);
+        try std.testing.expectEqual(@as(u32, MAX_SNAPSHOTS), eng.ring.count());
+        try std.testing.expectEqual(ref_t3.digest, r3.digest);
+
+        // Switching thinking ON (Turn 1) -> thinking OFF (Turn 2) still rolls back to Turn 1's snapshot
+        // and does NOT capture a new snapshot on Turn 2.
+        var sw: FakeEng = .{};
+        defer sw.ring.deinit(a);
+        _ = try sw.runTurn(a, t1_ids, &t1_gen, true, true, false);
+        var t2_off_buf: [128]u32 = undefined;
+        @memcpy(t2_off_buf[0..t2_prefix_len], t2_buf[0..t2_prefix_len]);
+        var n2_off: usize = t2_prefix_len;
+        for ([_]u32{ THINK, NL2, END_THINK, NL2 }) |tok| {
+            t2_off_buf[n2_off] = tok;
+            n2_off += 1;
+        }
+        const sw_r2 = try sw.runTurn(a, t2_off_buf[0..n2_off], &.{ 810, 811 }, false, true, false);
+        const ref_sw = try ref.runTurn(a, t2_off_buf[0..n2_off], &.{}, false, false, true);
+        try std.testing.expectEqual(prefix_len & ~@as(usize, 1), sw_r2.prefix_reused);
+        try std.testing.expectEqual(sw_r2.prefix_reused, sw_r2.snapshot_pos);
+        try std.testing.expectEqual(@as(usize, 0), sw_r2.snapshot_saved);
+        try std.testing.expectEqual(ref_sw.digest, sw_r2.digest);
+    }
+
+    // 2) Thinking OFF, 3 turns: exact suffix reuse handles every turn with ZERO snapshots captured!
+    {
+        const t1_off = [_]u32{ 10, 20, 30, 40, 50, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2 };
+        const a1_off = [_]u32{ 600, 601 };
+        const t2_off = t1_off ++ a1_off ++ [_]u32{ IM_END, NL, IM_START, USER, NL, 700, 701, IM_END, NL, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2 };
+        const a2_off = [_]u32{ 800, 801 };
+        const t3_off = t2_off ++ a2_off ++ [_]u32{ IM_END, NL, IM_START, USER, NL, 900, 901, IM_END, NL, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2 };
+
+        var ref: FakeEng = .{};
+        defer ref.ring.deinit(a);
+        const ref_t2 = try ref.runTurn(a, &t2_off, &.{}, false, false, true);
+        const ref_t3 = try ref.runTurn(a, &t3_off, &.{}, false, false, true);
+
+        var eng: FakeEng = .{};
+        defer eng.ring.deinit(a);
+        const r1 = try eng.runTurn(a, &t1_off, &a1_off, false, true, false);
+        try std.testing.expectEqual(@as(usize, 0), r1.prefix_reused);
+        try std.testing.expectEqual(@as(usize, 0), r1.snapshot_saved);
+        try std.testing.expectEqual(@as(u32, 0), eng.ring.count());
+
+        const r2 = try eng.runTurn(a, &t2_off, &a2_off, false, true, false);
+        try std.testing.expectEqual(t1_off.len + a1_off.len, r2.prefix_reused);
+        try std.testing.expectEqual(@as(usize, 0), r2.snapshot_pos);
+        try std.testing.expectEqual(@as(usize, 0), r2.snapshot_saved);
+        try std.testing.expectEqual(@as(u32, 0), eng.ring.count());
+        try std.testing.expectEqual(ref_t2.digest, r2.digest);
+
+        const r3 = try eng.runTurn(a, &t3_off, &.{}, false, true, false);
+        try std.testing.expectEqual(t2_off.len + a2_off.len, r3.prefix_reused);
+        try std.testing.expectEqual(@as(usize, 0), r3.snapshot_pos);
+        try std.testing.expectEqual(@as(usize, 0), r3.snapshot_saved);
+        try std.testing.expectEqual(@as(u32, 0), eng.ring.count());
+        try std.testing.expectEqual(ref_t3.digest, r3.digest);
+    }
 }
 
 test "SnapDiskHeader round-trip and orderedValid" {

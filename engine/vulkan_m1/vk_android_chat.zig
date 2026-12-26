@@ -546,9 +546,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     eng.setDryConfig(dry_cfg, dry_breakers[0..n_dry_breakers]);
 
     // Multi-turn KV/GDN prefix reuse:
-    // 1. Exact suffix reuse if the new prompt extends the full stepped token history.
-    // 2. Opt-in cross-turn snapshot rollback (TF_VK_CROSS_TURN_REUSE=1): roll back to the newest
-    //    answer-start snapshot at or below LCP(ids, stepped_ids) (KV by truncation, GDN/MTP by copy).
+    // 1. Exact suffix reuse if the new prompt extends the full stepped token history
+    //    (covers all thinking-off turns with zero snapshot overhead).
+    // 2. Opt-in cross-turn think-opener snapshot rollback (TF_VK_CROSS_TURN_REUSE=1): when a prior
+    //    thinking-on turn captured a snapshot right before `<think>`, roll back to the newest
+    //    snapshot at or below LCP(ids, stepped_ids) (KV by truncation, GDN/MTP by copy).
     var prefill_start: usize = 0;
     var snapshot_pos: usize = 0;
     var snapshot_saved: usize = 0;
@@ -731,14 +733,19 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     }.call;
 
     const think_start_id = tokenizer.specialTokenId("<think>");
+    const think_end_id = tokenizer.specialTokenId("</think>");
     const im_start_id = tokenizer.specialTokenId("<|im_start|>");
-    const snap_target: usize = if (cross_turn)
-        engine_mod.turn_snapshot.findAnswerStartPos(ids, think_start_id, im_start_id, eng.has_mtp)
-    else
-        0;
+    const snap_target: usize = blk: {
+        if (cross_turn and thinking_enabled) {
+            if (engine_mod.turn_snapshot.findThinkOpenerPos(ids, think_start_id, think_end_id, im_start_id, eng.has_mtp)) |st| {
+                if (st > prefill_start) break :blk st;
+            }
+        }
+        break :blk 0;
+    };
 
-    if (cross_turn and snap_target > prefill_start and snap_target < ids.len) {
-        // Phase 1: prefill up to the answer-start boundary (before trailing <think> opener),
+    if (snap_target > 0) {
+        // Phase 1: prefill up to the think-opener boundary (before trailing `<think>`),
         // capture non-KV snapshot, then bridge MTP and finish the remaining opener tokens.
         const seg1 = try prefillSegment(eng, ids, prefill_start, snap_target, false, chunk_max, false, &sha);
         chunked_tokens += seg1.chunked;
@@ -762,13 +769,6 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         if (seg.aborted) return;
         next_tok = seg.next_tok;
         last_stream_idx = seg.last_stream_idx;
-        if (cross_turn and snap_target == ids.len and snap_target > prefill_start) {
-            if (eng.captureSnapshot(last_stream_idx)) |sp| {
-                snapshot_saved = sp;
-            } else |err| {
-                std.debug.print("VK_SNAPSHOT_WARN capture failed: {s}\n", .{@errorName(err)});
-            }
-        }
     }
 
     if (eng.has_mtp) {
@@ -810,7 +810,6 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const acc0 = eng.mtp_accepted;
     const rej0 = eng.mtp_rejected;
     // Thinking split: where </think> lands, and draft acceptance before / after it (VK_THINK_SPLIT).
-    const think_end_id = tokenizer.specialTokenId("</think>");
     var think_at: ?usize = null;
     var acc_think: @TypeOf(eng.mtp_accepted) = 0;
     var rej_think: @TypeOf(eng.mtp_rejected) = 0;
