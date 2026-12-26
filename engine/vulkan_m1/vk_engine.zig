@@ -5003,6 +5003,7 @@ pub const VkQwen4Engine = struct {
     s_dry_p3: i32 = -1,
 
     dry_cfg: dry.Config = .{},
+    presence_cfg: dry.PresenceConfig = .{},
     dry_breakers: [16]u32 = @splat(0),
     dry_n_breakers: usize = 0,
     dry_scratch: ?*dry.Scratch = null,
@@ -5399,8 +5400,8 @@ pub const VkQwen4Engine = struct {
         const b_ple_tail = try VkBuf.alloc(vk, (if (want_mtp) @as(usize, 5) else 1) * (mc.ple_conv - 1) * mc.ngram * W * 2);
         @memset(b_ple_tail.asU16(), 0);
         const b_logits = try VkBuf.alloc(vk, m4_mult * VOCAB * 2);
-        // 4 slots * 64 entries * 8 bytes = 2048 bytes (each slot 512-byte aligned)
-        const b_dry = try VkBuf.alloc(vk, 4 * dry.MAX_CANDIDATES * @sizeOf(dry.Candidate));
+        // 4 slots * MAX_PENALTY_CANDIDATES (4160) * 8 bytes = 133,120 bytes (each slot 33,280 B, 256-byte aligned)
+        const b_dry = try VkBuf.alloc(vk, 4 * dry.MAX_PENALTY_CANDIDATES * @sizeOf(dry.Candidate));
 
         const ts_info = try openTsPack(a, D, MI, NE);
         if (ts_info != null and exp_bits != 4) return error.TsPackNeedsDefaultBits;
@@ -6031,7 +6032,7 @@ pub const VkQwen4Engine = struct {
         var s_dry_p1: i32 = -1;
         var s_dry_p2: i32 = -1;
         var s_dry_p3: i32 = -1;
-        const dry_slot_bytes: u64 = dry.MAX_CANDIDATES * @sizeOf(dry.Candidate);
+        const dry_slot_bytes: u64 = dry.MAX_PENALTY_CANDIDATES * @sizeOf(dry.Candidate);
         const o_dry0 = [_]u64{ 0, 0 };
         const r_dry0 = [_]u64{ VOCAB * 2, dry_slot_bytes };
         const s_dry_p0 = c.tf_vk_l0_make_set_ranged(vk, c.VK_PIPE_DRY_PENALTY, &[_]i32{ b_logits.id, b_dry.id }, &o_dry0, &r_dry0, 2);
@@ -10143,12 +10144,21 @@ pub const VkQwen4Engine = struct {
         eng.dry_n_breakers = n;
     }
 
+    pub fn setPresenceConfig(eng: *VkQwen4Engine, pcfg: dry.PresenceConfig) void {
+        eng.presence_cfg = pcfg;
+    }
+
     fn prepareDrySlot(eng: *VkQwen4Engine, slot: usize, extra: []const u32) u32 {
-        if (!eng.dry_cfg.enabled()) return 0;
+        const dry_on = eng.dry_cfg.enabled();
+        const pres_on = eng.presence_cfg.enabled();
+        if (!dry_on and !pres_on) return 0;
         const base_len: usize = @min(@as(usize, eng.pos), eng.stepped_ids.len);
         const need_total = base_len + extra.len;
-        const win_cap = @min(@as(usize, eng.dry_cfg.penalty_last_n), dry.MAX_WINDOW);
-        if (win_cap == 0 or need_total < eng.dry_cfg.allowed_length + 1) return 0;
+        const dry_win: usize = if (dry_on) @min(@as(usize, eng.dry_cfg.penalty_last_n), dry.MAX_WINDOW) else 0;
+        const pres_win: usize = if (pres_on) @min(@as(usize, eng.presence_cfg.penalty_last_n), dry.MAX_WINDOW) else 0;
+        const win_cap: usize = @max(dry_win, pres_win);
+        if (win_cap == 0 or need_total == 0) return 0;
+        if (!pres_on and need_total < eng.dry_cfg.allowed_length + 1) return 0;
 
         const scratch = eng.dry_scratch orelse blk: {
             const s = eng.a.create(dry.Scratch) catch return 0;
@@ -10172,10 +10182,16 @@ pub const VkQwen4Engine = struct {
             out_i += copy_extra;
         }
 
-        var cands: [dry.MAX_CANDIDATES]dry.Candidate = undefined;
-        const list = dry.computeCandidatesWithScratch(hist_buf[0..out_i], eng.dry_breakers[0..eng.dry_n_breakers], eng.dry_cfg, &cands, scratch);
+        const list = dry.computeCombinedPenaltiesWithScratch(
+            hist_buf[0..out_i],
+            eng.dry_breakers[0..eng.dry_n_breakers],
+            eng.dry_cfg,
+            eng.presence_cfg,
+            &scratch.combined_out,
+            scratch,
+        );
         if (list.len == 0) return 0;
-        const slot_bytes = dry.MAX_CANDIDATES * @sizeOf(dry.Candidate);
+        const slot_bytes = dry.MAX_PENALTY_CANDIDATES * @sizeOf(dry.Candidate);
         const dst_bytes = eng.b_dry.ptr[slot * slot_bytes ..][0 .. list.len * @sizeOf(dry.Candidate)];
         @memcpy(dst_bytes, std.mem.sliceAsBytes(list));
         return @intCast(list.len);

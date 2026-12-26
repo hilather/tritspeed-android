@@ -13,7 +13,7 @@ final class PerfStats {
     private PerfStats() {}
 
     static final class Snapshot {
-        static final Snapshot EMPTY = new Snapshot(0, 0, 0, 0, 0, 0, 0, 0, 0f, 0f, 0f, 0, 0, 0, 0, false);
+        static final Snapshot EMPTY = new Snapshot(0, 0, 0, 0, 0, 0, 0, 0, 0f, 0f, 0f, 0, 0, 0, 0, false, false);
 
         final int generated;
         final int decodeMs;
@@ -31,6 +31,7 @@ final class PerfStats {
         final int promptTokensDone;
         final int promptTokensTotal;
         final boolean prefillNpu;
+        final boolean reserveForced;
 
         Snapshot(int generated, int decodeMs, int prefillTokens, int prefillMs,
                  int mtpAccepted, int mtpDrafted, long cacheHits, long cacheMisses,
@@ -38,7 +39,7 @@ final class PerfStats {
                  int pinnedSlots, int cacheSlots) {
             this(generated, decodeMs, prefillTokens, prefillMs, mtpAccepted, mtpDrafted,
                     cacheHits, cacheMisses, first256Tps, last256Tps, paceTps,
-                    pinnedSlots, cacheSlots, 0, 0, false);
+                    pinnedSlots, cacheSlots, 0, 0, false, false);
         }
 
         Snapshot(int generated, int decodeMs, int prefillTokens, int prefillMs,
@@ -47,7 +48,7 @@ final class PerfStats {
                  int pinnedSlots, int cacheSlots, int promptTokensDone, int promptTokensTotal) {
             this(generated, decodeMs, prefillTokens, prefillMs, mtpAccepted, mtpDrafted,
                     cacheHits, cacheMisses, first256Tps, last256Tps, paceTps,
-                    pinnedSlots, cacheSlots, promptTokensDone, promptTokensTotal, false);
+                    pinnedSlots, cacheSlots, promptTokensDone, promptTokensTotal, false, false);
         }
 
         Snapshot(int generated, int decodeMs, int prefillTokens, int prefillMs,
@@ -55,6 +56,16 @@ final class PerfStats {
                  float first256Tps, float last256Tps, float paceTps,
                  int pinnedSlots, int cacheSlots, int promptTokensDone, int promptTokensTotal,
                  boolean prefillNpu) {
+            this(generated, decodeMs, prefillTokens, prefillMs, mtpAccepted, mtpDrafted,
+                    cacheHits, cacheMisses, first256Tps, last256Tps, paceTps,
+                    pinnedSlots, cacheSlots, promptTokensDone, promptTokensTotal, prefillNpu, false);
+        }
+
+        Snapshot(int generated, int decodeMs, int prefillTokens, int prefillMs,
+                 int mtpAccepted, int mtpDrafted, long cacheHits, long cacheMisses,
+                 float first256Tps, float last256Tps, float paceTps,
+                 int pinnedSlots, int cacheSlots, int promptTokensDone, int promptTokensTotal,
+                 boolean prefillNpu, boolean reserveForced) {
             this.generated = generated;
             this.decodeMs = decodeMs;
             this.prefillTokens = prefillTokens;
@@ -71,6 +82,7 @@ final class PerfStats {
             this.promptTokensDone = Math.max(0, promptTokensDone);
             this.promptTokensTotal = Math.max(0, promptTokensTotal);
             this.prefillNpu = prefillNpu;
+            this.reserveForced = reserveForced;
         }
 
         static Snapshot fromRaw(long[] v) {
@@ -78,11 +90,12 @@ final class PerfStats {
             int pDone = v.length >= 15 ? (int) v[13] : 0;
             int pTotal = v.length >= 15 ? (int) v[14] : 0;
             boolean pNpu = v.length >= 16 && v[15] != 0;
+            boolean resForced = v.length >= 17 && v[16] != 0;
             return new Snapshot(
                     (int) v[0], (int) v[1], (int) v[2], (int) v[3],
                     (int) v[4], (int) v[5], v[6], v[7],
                     v[8] / 1000.0f, v[9] / 1000.0f, v[10] / 1000.0f,
-                    (int) v[11], (int) v[12], pDone, pTotal, pNpu);
+                    (int) v[11], (int) v[12], pDone, pTotal, pNpu, resForced);
         }
 
         double decodeTps() {
@@ -184,6 +197,7 @@ final class PerfStats {
         if (batteryTempC != null) {
             sb.append(String.format(Locale.US, " battery_c=%.1f", batteryTempC));
         }
+        sb.append(" reserve_forced=").append(s.reserveForced ? 1 : 0);
         sb.append(" thermal=").append(thermalAvailable && thermalLabel != null ? thermalLabel : "none");
         return sb.toString();
     }

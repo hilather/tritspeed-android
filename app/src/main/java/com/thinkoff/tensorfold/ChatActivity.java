@@ -197,7 +197,9 @@ public final class ChatActivity extends Activity {
                 + ", images " + (currentCaps().vision ? "on" : "off") + "\n"
                 + "Web lookups: " + (WebTools.enabled(this) ? WebTools.providerDisplayName(WebTools.provider(this)) : "off")
                 + " (max chars " + WebTools.maxFetchChars(this) + ")\n"
-                + "DRY: " + (EngineSetup.dryEnabled(this) ? (EngineSetup.dryMultiplier(this) + " / len " + EngineSetup.dryAllowedLength(this)) : "off") + "\n"
+                + "DRY: " + (EngineSetup.dryEnabled(this) ? (EngineSetup.dryMultiplier(this) + " / len " + EngineSetup.dryAllowedLength(this) + " / last " + EngineSetup.DRY_LAST_N + " (high only)") : "off") + "\n"
+                + "Think reserve: " + (EngineSetup.thinkReserveTokens(this) > 0 ? (EngineSetup.thinkReserveTokens(this) + " (" + EngineSetup.thinkReserveMode(this) + ")") : "off")
+                + ", presence penalty: " + (EngineSetup.presencePenalty(this) > 0.0 ? String.format(java.util.Locale.US, "%.2f (last %d)", EngineSetup.presencePenalty(this), EngineSetup.PRESENCE_LAST_N) : "off") + "\n"
                 + PerfStats.formatDiagnostics(lastPerfStats, Pace.batteryTempC(this),
                         Pace.currentThermalLabel(this), Pace.isThermalAvailable(this)) + "\n"
                 + "GPU self-check: " + verdict
@@ -961,10 +963,10 @@ public final class ChatActivity extends Activity {
      * and more than 1024 tokens, and a tap game on the Mac took 1446.
      */
     static final int CHAT_REPLY_TOKENS = 768, CANVAS_REPLY_TOKENS = EngineSetup.MAX_REPLY;
+    static final int THINK_HIGH_REPLY_TOKENS = EngineSetup.THINK_HIGH_MAX_REPLY;
 
     private int currentReplyTokens() {
-        return (canvasMode || !EngineSetup.EFFORT_OFF.equals(reasoningEffort))
-                ? CANVAS_REPLY_TOKENS : CHAT_REPLY_TOKENS;
+        return EngineSetup.defaultReplyTokensForEffort(reasoningEffort, canvasMode);
     }
 
     private EngineCaps currentCaps() {
@@ -5217,7 +5219,7 @@ public final class ChatActivity extends Activity {
         final int baseReplyTokens = currentReplyTokens();
         final int replyTokens = estimatedPromptTokens > 0
                 ? Math.max(1, Math.min(baseReplyTokens, Math.max(minReply, win - estimatedPromptTokens)))
-                : baseReplyTokens;
+                : Math.min(baseReplyTokens, Math.max(minReply, win - 512));
         final int webMaxChars = (webOn || libraryOn || turnGuard.hasAnyUntrusted()) ? WebTools.maxFetchChars(this) : 0;
 
         // Keep history[0] (system prompt) byte-for-byte immutable so engine KV exact-prefix reuse
@@ -6274,9 +6276,9 @@ public final class ChatActivity extends Activity {
         top6Box.setPadding(0, dp(8), 0, dp(2));
         fields.addView(top6Box);
 
-        // --- DRY repetition sampler ---
+        // --- DRY repetition sampler (thinking-high only when enabled) ---
         android.widget.CheckBox dryBox = new android.widget.CheckBox(this);
-        dryBox.setText("Stop repeating phrases in long answers (off by default)");
+        dryBox.setText("Stop repeating phrases in thinking-high answers (DRY 0.8 / 1.75 / 2 / 4096; off by default)");
         dryBox.setTextColor(LAVENDER);
         dryBox.setTextSize(13.5f);
         dryBox.setChecked(EngineSetup.dryEnabled(this));
@@ -6315,6 +6317,78 @@ public final class ChatActivity extends Activity {
         daLp.setMarginStart(dp(10));
         dryRow.addView(dryAllowCol, daLp);
         fields.addView(dryRow);
+
+        // --- Advanced: In-budget reasoning reserve & presence penalty (both off by default) ---
+        TextView advSamplerHdr = new TextView(this);
+        advSamplerHdr.setText("Advanced: Reasoning reserve & presence penalty (off by default)");
+        advSamplerHdr.setTextColor(MAGENTA);
+        advSamplerHdr.setTextSize(13.5f);
+        advSamplerHdr.setTypeface(null, Typeface.BOLD);
+        advSamplerHdr.setPadding(0, dp(12), 0, dp(4));
+        fields.addView(advSamplerHdr);
+
+        LinearLayout advSamplerRow = new LinearLayout(this);
+        advSamplerRow.setOrientation(LinearLayout.HORIZONTAL);
+
+        LinearLayout reserveCol = new LinearLayout(this);
+        reserveCol.setOrientation(LinearLayout.VERTICAL);
+        TextView reserveLbl = new TextView(this);
+        reserveLbl.setText("Thinking answer reserve");
+        reserveLbl.setTextColor(TEXT_SOFT);
+        reserveLbl.setTextSize(12);
+        reserveCol.addView(reserveLbl);
+
+        final String[] reserveModeValues = {
+                EngineSetup.RESERVE_MODE_OFF,
+                EngineSetup.RESERVE_MODE_1024,
+                EngineSetup.RESERVE_MODE_CUSTOM
+        };
+        final String[] reserveModeNames = {"Off (default)", "1024 (Dell)", "Custom"};
+        android.widget.Spinner reserveSpinner = new android.widget.Spinner(this);
+        reserveSpinner.setAdapter(new android.widget.ArrayAdapter<>(
+                this, android.R.layout.simple_spinner_dropdown_item, reserveModeNames));
+        String curReserveMode = EngineSetup.thinkReserveMode(this);
+        for (int i = 0; i < reserveModeValues.length; i++) {
+            if (reserveModeValues[i].equals(curReserveMode)) reserveSpinner.setSelection(i);
+        }
+        reserveCol.addView(reserveSpinner);
+
+        EditText reserveCustomEdit = new EditText(this);
+        reserveCustomEdit.setTextColor(Color.WHITE);
+        reserveCustomEdit.setInputType(InputType.TYPE_CLASS_NUMBER);
+        reserveCustomEdit.setHint("1–4096 tokens");
+        reserveCustomEdit.setHintTextColor(TEXT_DIM);
+        reserveCustomEdit.setText(String.valueOf(EngineSetup.thinkReserveCustom(this)));
+        reserveCustomEdit.setVisibility(
+                EngineSetup.RESERVE_MODE_CUSTOM.equals(curReserveMode) ? View.VISIBLE : View.GONE);
+        reserveCol.addView(reserveCustomEdit);
+        reserveSpinner.setOnItemSelectedListener(new android.widget.AdapterView.OnItemSelectedListener() {
+            @Override public void onItemSelected(android.widget.AdapterView<?> p, View v, int pos, long id) {
+                boolean isCustom = EngineSetup.RESERVE_MODE_CUSTOM.equals(reserveModeValues[pos]);
+                reserveCustomEdit.setVisibility(isCustom ? View.VISIBLE : View.GONE);
+            }
+            @Override public void onNothingSelected(android.widget.AdapterView<?> p) {}
+        });
+        advSamplerRow.addView(reserveCol, new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f));
+
+        LinearLayout presenceCol = new LinearLayout(this);
+        presenceCol.setOrientation(LinearLayout.VERTICAL);
+        TextView presenceLbl = new TextView(this);
+        presenceLbl.setText("Presence penalty (0.0=off; Dell: 0.15)");
+        presenceLbl.setTextColor(TEXT_SOFT);
+        presenceLbl.setTextSize(12);
+        presenceCol.addView(presenceLbl);
+        EditText presenceEdit = new EditText(this);
+        presenceEdit.setTextColor(Color.WHITE);
+        presenceEdit.setInputType(InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_DECIMAL);
+        presenceEdit.setHint("0.00 (off)");
+        presenceEdit.setHintTextColor(TEXT_DIM);
+        presenceEdit.setText(String.format(java.util.Locale.US, "%.2f", EngineSetup.presencePenalty(this)));
+        presenceCol.addView(presenceEdit);
+        LinearLayout.LayoutParams prLp = new LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
+        prLp.setMarginStart(dp(10));
+        advSamplerRow.addView(presenceCol, prLp);
+        fields.addView(advSamplerRow);
 
         // --- Tools & Web lookups ---
         android.widget.CheckBox toolsBox = new android.widget.CheckBox(this);
@@ -6811,6 +6885,36 @@ public final class ChatActivity extends Activity {
                 dryAllowEdit.setError("Enter 2 to 64");
                 return;
             }
+            int resPos = reserveSpinner.getSelectedItemPosition();
+            String chosenReserveMode = (resPos >= 0 && resPos < reserveModeValues.length)
+                    ? reserveModeValues[resPos] : EngineSetup.RESERVE_MODE_OFF;
+            int chosenReserveCustom = EngineSetup.thinkReserveCustom(this);
+            if (EngineSetup.RESERVE_MODE_CUSTOM.equals(chosenReserveMode)) {
+                try {
+                    chosenReserveCustom = Integer.parseInt(reserveCustomEdit.getText().toString().trim());
+                } catch (NumberFormatException e) {
+                    reserveCustomEdit.setError("Enter " + EngineSetup.MIN_THINK_RESERVE + " to " + EngineSetup.MAX_THINK_RESERVE);
+                    return;
+                }
+                if (chosenReserveCustom < EngineSetup.MIN_THINK_RESERVE || chosenReserveCustom > EngineSetup.MAX_THINK_RESERVE) {
+                    reserveCustomEdit.setError("Enter " + EngineSetup.MIN_THINK_RESERVE + " to " + EngineSetup.MAX_THINK_RESERVE);
+                    return;
+                }
+            }
+            double chosenPresence;
+            try {
+                String ps = presenceEdit.getText().toString().replace(',', '.').trim();
+                chosenPresence = ps.isEmpty() ? 0.0 : Double.parseDouble(ps);
+            } catch (NumberFormatException e) {
+                presenceEdit.setError("Enter 0.0 to 2.0");
+                return;
+            }
+            if (!Double.isFinite(chosenPresence)
+                    || chosenPresence < EngineSetup.MIN_PRESENCE_PENALTY
+                    || chosenPresence > EngineSetup.MAX_PRESENCE_PENALTY) {
+                presenceEdit.setError("Enter 0.0 to 2.0");
+                return;
+            }
             int webMaxChars;
             try {
                 webMaxChars = Integer.parseInt(webCharsEdit.getText().toString().trim());
@@ -6894,7 +6998,10 @@ public final class ChatActivity extends Activity {
                     || hereticBox.isChecked() != EngineSetup.hereticOn(this)
                     || dryBox.isChecked() != EngineSetup.dryEnabled(this)
                     || Math.abs(dryMult - EngineSetup.dryMultiplier(this)) > 1e-4
-                    || dryAllowed != EngineSetup.dryAllowedLength(this);
+                    || dryAllowed != EngineSetup.dryAllowedLength(this)
+                    || !chosenReserveMode.equals(EngineSetup.thinkReserveMode(this))
+                    || chosenReserveCustom != EngineSetup.thinkReserveCustom(this)
+                    || Math.abs(chosenPresence - EngineSetup.presencePenalty(this)) > 1e-4;
 
             int stateCapPos = stateCapSpinner.getSelectedItemPosition();
             int newStateCapMb = (stateCapPos >= 0 && stateCapPos < StateStore.CAP_MB_CHOICES.length)
@@ -6929,6 +7036,9 @@ public final class ChatActivity extends Activity {
                     .putBoolean(EngineSetup.PREF_DRY_ENABLED, dryBox.isChecked())
                     .putFloat(EngineSetup.PREF_DRY_MULT, (float) dryMult)
                     .putInt(EngineSetup.PREF_DRY_ALLOWED, dryAllowed)
+                    .putString(EngineSetup.PREF_THINK_RESERVE_MODE, chosenReserveMode)
+                    .putInt(EngineSetup.PREF_THINK_RESERVE_CUSTOM, chosenReserveCustom)
+                    .putFloat(EngineSetup.PREF_PRESENCE_PENALTY, (float) chosenPresence)
                     .putBoolean(AgentTools.PREF, toolsBox.isChecked())
                     .putBoolean(LibraryIndex.PREF_ENABLED, libraryBox.isChecked())
                     .putBoolean(WebTools.PREF_ENABLED, webBox.isChecked())

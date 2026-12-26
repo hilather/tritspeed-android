@@ -24,8 +24,8 @@ import java.util.concurrent.atomic.AtomicBoolean;
 final class ConnectServer {
     static final int PORT = 8765;
     static final String MODEL_ID = "qwen4-35b-a3b-heretic";
-    /** A caller may ask for replies up to the engine's limit; the prompt is fitted next to it (EngineSetup). */
-    static final int DEFAULT_REPLY_TOKENS = 768, MAX_REPLY_TOKENS = EngineSetup.MAX_REPLY;
+    /** A caller may ask for replies up to the thinking-high cap (8192); the prompt is fitted next to it (EngineSetup). */
+    static final int DEFAULT_REPLY_TOKENS = 768, MAX_REPLY_TOKENS = EngineSetup.THINK_HIGH_MAX_REPLY;
     private static final String TAG = "tritspeedConnect";
 
     private final Context app;
@@ -140,8 +140,10 @@ final class ConnectServer {
         int maxTokens;
         boolean stream;
         String reasoningEffort = EngineSetup.EFFORT_OFF;
-        double dryMultiplier = 0.0;
-        int dryAllowedLength = EngineSetup.DEFAULT_DRY_ALLOWED;
+        Double dryMultiplier = null;
+        Integer dryAllowedLength = null;
+        Integer thinkReserveOverride = null;
+        Double presenceOverride = null;
         try {
             JSONObject body = new JSONObject(req.bodyText());
             JSONArray raw = body.getJSONArray("messages");
@@ -186,8 +188,24 @@ final class ConnectServer {
             if (body.has("dry_allowed_length") && !body.isNull("dry_allowed_length")) {
                 dryAllowedLength = EngineSetup.clampDryAllowedLength(body.getInt("dry_allowed_length"));
             }
+            if (body.has("reasoning_budget_reserve") && !body.isNull("reasoning_budget_reserve")) {
+                int r = body.getInt("reasoning_budget_reserve");
+                if (r < 0) throw new IllegalArgumentException("reasoning_budget_reserve must be >= 0.");
+                thinkReserveOverride = r == 0 ? 0 : Math.min(EngineSetup.MAX_THINK_RESERVE, r);
+            } else if (body.has("think_reserve") && !body.isNull("think_reserve")) {
+                int r = body.getInt("think_reserve");
+                if (r < 0) throw new IllegalArgumentException("think_reserve must be >= 0.");
+                thinkReserveOverride = r == 0 ? 0 : Math.min(EngineSetup.MAX_THINK_RESERVE, r);
+            }
+            if (body.has("presence_penalty") && !body.isNull("presence_penalty")) {
+                double p = body.getDouble("presence_penalty");
+                if (!Double.isFinite(p) || p < EngineSetup.MIN_PRESENCE_API || p > EngineSetup.MAX_PRESENCE_PENALTY) {
+                    throw new IllegalArgumentException("presence_penalty must be between -2.0 and 2.0.");
+                }
+                presenceOverride = p;
+            }
 
-            int defaultTokens = EngineSetup.EFFORT_OFF.equals(reasoningEffort) ? DEFAULT_REPLY_TOKENS : MAX_REPLY_TOKENS;
+            int defaultTokens = EngineSetup.defaultReplyTokensForEffort(reasoningEffort, false);
             int asked = body.has("max_completion_tokens") ? body.getInt("max_completion_tokens") : body.optInt("max_tokens", defaultTokens);
             maxTokens = Math.max(1, Math.min(asked, MAX_REPLY_TOKENS));
             stream = body.optBoolean("stream", false);
@@ -209,22 +227,35 @@ final class ConnectServer {
                     "Open " + AppInfo.APP_NAME + " and ask one question first, so it can check this phone's GPU."));
             return;
         }
+        int cfgCtx = EngineSetup.maxCtx(app);
+        int capsLimit = EngineBridge.caps(model).maxCtxLimit;
+        int ctxOverride = 0;
+        int effectiveCtx = cfgCtx;
+        if (maxTokens > EngineSetup.MAX_REPLY && cfgCtx < 16384 && capsLimit >= 16384) {
+            ctxOverride = 16384;
+            effectiveCtx = 16384;
+        }
         JSONArray cleaned = ThinkParser.stripThinkingFromHistory(messages);
-        JSONArray sent = ChatContext.fit(cleaned, EngineSetup.promptBudget(maxTokens));
+        JSONArray sent = ChatContext.fit(cleaned, EngineSetup.promptBudget(maxTokens, 0, effectiveCtx, false));
         String id = "chatcmpl-" + UUID.randomUUID().toString().replace("-", "").substring(0, 24);
         StringBuilder rawText = new StringBuilder();
         StringBuilder sentReasoning = new StringBuilder();
         StringBuilder sentContent = new StringBuilder();
         int[] pieces = {0};
         long[] firstPieceNs = {0};
+        boolean[] reserveForcedSeen = {false};
         AtomicBoolean gone = new AtomicBoolean(false);
         if (stream) out.write(ConnectHttp.STREAM_HEAD);
         Log.i(TAG, "request from " + pkg + ", " + sent.length() + " messages, max " + maxTokens
-                + " tokens, effort=" + reasoningEffort + ", dry=" + dryMultiplier);
+                + " tokens, effort=" + reasoningEffort + ", dry=" + dryMultiplier
+                + ", reserve=" + thinkReserveOverride + ", presence=" + presenceOverride);
         final int replyTokens = maxTokens;
         final String effFinal = reasoningEffort;
-        final double dryMultFinal = dryMultiplier;
-        final int dryAllowFinal = dryAllowedLength;
+        final Double dryMultFinal = dryMultiplier;
+        final Integer dryAllowFinal = dryAllowedLength;
+        final int ctxOverrideFinal = ctxOverride;
+        final Integer reserveOverrideFinal = thinkReserveOverride;
+        final Double presenceOverrideFinal = presenceOverride;
         String effectivePace = EngineSetup.coolMode(app) ? Pace.MODE_COOL : EngineSetup.paceMode(app);
         boolean readPaceAvail = EngineBridge.caps(model).readPace;
         Pace.Monitor paceMonitor = new Pace.Monitor(app, effectivePace, EngineSetup.paceFixedTps(app), readPaceAvail, null);
@@ -232,9 +263,13 @@ final class ConnectServer {
         boolean ran;
         try {
             ran = EngineBridge.tryGenerate(model, sent.toString(),
-                    () -> EngineSetup.apply(app, EngineSetup.fastModeOn(app), replyTokens, effFinal, dryMultFinal, dryAllowFinal), delta -> {
+                    () -> EngineSetup.apply(app, EngineSetup.fastModeOn(app), replyTokens, effFinal,
+                            dryMultFinal, dryAllowFinal, ctxOverrideFinal, 0,
+                            reserveOverrideFinal, presenceOverrideFinal), delta -> {
                 if (gone.get()) return;
-                paceMonitor.observeStats(EngineBridge.readStats());
+                PerfStats.Snapshot liveSnap = EngineBridge.readStats();
+                if (liveSnap.reserveForced) reserveForcedSeen[0] = true;
+                paceMonitor.observeStats(liveSnap);
                 String full = new String(delta, StandardCharsets.UTF_8);
                 rawText.setLength(0);
                 rawText.append(full);
@@ -287,9 +322,10 @@ final class ConnectServer {
         Runnable r = onServed;
         if (r != null) r.run();
         if (gone.get()) return;
+        boolean reserveForced = reserveForcedSeen[0] || EngineBridge.readStats().reserveForced;
         String finish = pieces[0] >= maxTokens ? "length" : "stop";
         if (stream) {
-            out.write(ConnectHttp.event(chunk(id, created, null, finish)));
+            out.write(ConnectHttp.event(finalChunk(id, created, finish, reserveForced)));
             out.write(ConnectHttp.DONE);
         } else {
             ThinkParser.State st = ThinkParser.parse(rawText.toString());
@@ -301,16 +337,23 @@ final class ConnectServer {
             msgJson.append("}");
             String json = "{\"id\":\"" + id + "\",\"object\":\"chat.completion\",\"created\":" + created + ",\"model\":\"" + MODEL_ID
                     + "\",\"choices\":[{\"index\":0,\"message\":" + msgJson
-                    + ",\"finish_reason\":\"" + finish + "\"}],\"usage\":{\"completion_tokens\":" + pieces[0] + "}}";
+                    + ",\"finish_reason\":\"" + finish + "\"}],\"usage\":{\"completion_tokens\":" + pieces[0]
+                    + "},\"reserve_forced\":" + reserveForced + "}";
             out.write(ConnectHttp.response(200, json));
         }
-        Log.i(TAG, "answered " + pkg + ", " + pieces[0] + " pieces, " + finish);
+        Log.i(TAG, "answered " + pkg + ", " + pieces[0] + " pieces, " + finish + ", reserve_forced=" + reserveForced);
     }
 
     private static String chunk(String id, long created, String delta, String finish) {
         return "{\"id\":\"" + id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + created + ",\"model\":\"" + MODEL_ID
                 + "\",\"choices\":[{\"index\":0,\"delta\":" + (delta == null ? "{}" : "{\"content\":" + ConnectHttp.quote(delta) + "}")
                 + ",\"finish_reason\":" + (finish == null ? "null" : "\"" + finish + "\"") + "}]}";
+    }
+
+    private static String finalChunk(String id, long created, String finish, boolean reserveForced) {
+        return "{\"id\":\"" + id + "\",\"object\":\"chat.completion.chunk\",\"created\":" + created + ",\"model\":\"" + MODEL_ID
+                + "\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"" + finish
+                + "\"}],\"reserve_forced\":" + reserveForced + "}";
     }
 
     private static String reasoningChunk(String id, long created, String reasoningDelta) {
