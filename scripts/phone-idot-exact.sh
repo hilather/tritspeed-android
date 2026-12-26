@@ -1,27 +1,28 @@
 #!/usr/bin/env bash
-# Interleaved & cooled S26 phone benchmark and 0-bit-exactness gate for Sinkguard:
-#   - Compares 6 arms:
+# Interleaved & cooled S26 phone benchmark and per-family 0-bit-exactness gate for Sinkguard:
+#   - Compares 5 core arms (per-family bisection so the first failing family shows up immediately):
 #       base       : unbatched exact reference (TF_VK_GPU_PREFILL_BATCH=0, TF_VK_PREFILL_MB=1)
 #       exact_r2   : PR 77 exact batched default (TF_VK_GPU_PREFILL_BATCH=1, TF_VK_P953_SN64_MB=2)
-#       b3_old     : old non-exact B3 (TF_VK_PREFILL_MOE_IDOT=1 + TF_VK_COOP_BODY=1)
-#       only_idot  : single flag (TF_VK_PREFILL_MOE_IDOT=1 + exact batched body)
-#       only_coop  : single flag (TF_VK_COOP_BODY=1 + exact FP32 MoE)
-#       exact_m16  : new exact candidate (TF_VK_PREFILL_EXACT_M16=1 + exact batched prefill)
+#       exact_body : Round 2 dense body only (TF_VK_PREFILL_EXACT_M16=body: 2r x 8m A2 + 4r x 4m R2 A4/sh_down)
+#       exact_moe  : Round 2 MoE only        (TF_VK_PREFILL_EXACT_M16=moe:  BM<=8 256t SLM-X + baseline sc_proj)
+#       exact_all  : Round 2 body + MoE      (TF_VK_PREFILL_EXACT_M16=1)
+#     Optional (INCLUDE_B3=1, default 0 to stay < 25 min):
+#       b3_old, only_idot, only_coop, only_coop_no_qsa
 #   - Runs BOTH:
-#       1) p863 : 863-token-class prompt (default ROUNDS_863=2 mirrored ABBA rounds)
-#       2) p4k  : ~4k-token technical document (default ROUNDS_4K=1 interleaved round)
-#   - Budgeted under 25 minutes total on S26 with inter-run cooling & MemAvailable guard.
+#       1) p863 : 863-token-class prompt (default ROUNDS_863=2 mirrored ABBA rounds -> 10 runs, ~6.5 min)
+#       2) p4k  : ~4k-token technical document (default ROUNDS_4K=1 interleaved round -> 5 runs, ~11 min)
+#     Total budgeted runtime on S26: ~17-19 minutes (< 25 min cap) with inter-run cooling & MemAvailable guard.
 #   - Records TF_VK_LOGITS_SHA=1, read (prefill) tok/s, answer (decode) tok/s, and VK_PREFILL_PROF
-#     stage timings (a1..a5, b_io, c_moe) on every run.
-#   - Gate: PASS (exit 0) ONLY if every exact_m16 run succeeds and matches base's logits_sha
-#     on BOTH p863 and p4k!
+#     stage timings (a1..a5, b_io, b_gpu_wait, c_moe) on every run.
+#   - Gate: PASS (exit 0) ONLY if every exact_body, exact_moe, and exact_all run succeeds AND matches
+#     base's logits_sha on BOTH p863 and p4k! Reports FIRST_FAILING_FAMILY if any family diverges.
 #
 # Usage:
 #   MODEL_DIR=/sdcard/Android/data/io.hilather.tritspeed/files/Qwen4-35B-A3B-Heretic-NVFP4 \
 #     BODY_TS=/data/local/tmp/body_ts.bin \
-#     TS_PACK=/sdcard/Android/data/io.hilather.tritspeed/files/Qwen4-35B-A3B-Heretic-NVFP4/experts_ts.bin \
-#     [ROUNDS_863=2] [ROUNDS_4K=1] [COOLDOWN_863_S=25] [COOLDOWN_4K_S=45] \
-#     [MAX_TEMP_C=42] [MIN_MEM_MB=1024] [SKIP_BUILD=0] \
+#     TS_PACK=/data/local/tmp/experts_sg.bin \
+#     [ROUNDS_863=2] [ROUNDS_4K=1] [COOLDOWN_863_S=20] [COOLDOWN_4K_S=35] \
+#     [MAX_TEMP_C=36] [MIN_MEM_MB=1024] [SKIP_BUILD=0] [INCLUDE_B3=0] \
 #     bash scripts/phone-idot-exact.sh
 set -euo pipefail
 
@@ -30,10 +31,10 @@ ADB="${ADB:-adb}"
 PHONE_DIR="${PHONE_DIR:-/data/local/tmp/tritspeed-idot-exact}"
 ROUNDS_863="${ROUNDS_863:-2}"
 ROUNDS_4K="${ROUNDS_4K:-1}"
-COOLDOWN_863_S="${COOLDOWN_863_S:-25}"
-COOLDOWN_4K_S="${COOLDOWN_4K_S:-45}"
-MAX_TEMP_C="${MAX_TEMP_C:-35}"
-MAX_WAIT_COOL_S="${MAX_WAIT_COOL_S:-120}"
+COOLDOWN_863_S="${COOLDOWN_863_S:-20}"
+COOLDOWN_4K_S="${COOLDOWN_4K_S:-35}"
+MAX_TEMP_C="${MAX_TEMP_C:-36}"
+MAX_WAIT_COOL_S="${MAX_WAIT_COOL_S:-90}"
 MIN_MEM_MB="${MIN_MEM_MB:-1024}"
 SKIP_BUILD="${SKIP_BUILD:-0}"
 CACHE_MB="${CACHE_MB:-5000}"
@@ -46,6 +47,7 @@ ROUTER_OVERRIDE="${ROUTER_OVERRIDE:-}"
 LORA_FILE="${LORA_FILE:-}"
 PROMPT_863_JSON="${PROMPT_863_JSON:-}"
 PROMPT_4K_JSON="${PROMPT_4K_JSON:-}"
+INCLUDE_B3="${INCLUDE_B3:-0}"
 INCLUDE_COOP_NO_QSA="${INCLUDE_COOP_NO_QSA:-0}"
 STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 OUT_DIR="${OUT_DIR:-$ROOT/.phone-idot-exact-$STAMP}"
@@ -140,7 +142,7 @@ PROMPT_4K_LOCAL="$OUT_DIR/prompt_4k.json"
 if [ -n "$PROMPT_863_JSON" ] && [ -f "$PROMPT_863_JSON" ]; then
   cp "$PROMPT_863_JSON" "$PROMPT_863_LOCAL"
 else
-  # Identical 13-section synthetic prompt (~863 Qwen4 tokens) used in PR 77.
+  # Identical 13-section synthetic prompt (~863 Qwen4 tokens) used in PR 77 / Round 1.
   python3 - "$PROMPT_863_LOCAL" <<'PYEOF'
 import json, sys
 topics = [
@@ -253,6 +255,12 @@ arm_env() {
       echo "TF_VK_GPU_PREFILL_BATCH=0 TF_VK_PREFILL_MB=1 TF_VK_P953_SN64_MB=0 TF_VK_PREFILL_MOE_IDOT=0 TF_VK_COOP_BODY=0 TF_VK_QSA_COOP_ATTN=0 TF_VK_PREFILL_EXACT_M16=0" ;;
     exact_r2)
       echo "TF_VK_GPU_PREFILL_BATCH=1 TF_VK_P953_SN64_MB=2 TF_VK_PREFILL_MOE_IDOT=0 TF_VK_COOP_BODY=0 TF_VK_QSA_COOP_ATTN=0 TF_VK_PREFILL_EXACT_M16=0" ;;
+    exact_body)
+      echo "TF_VK_GPU_PREFILL_BATCH=1 TF_VK_P953_SN64_MB=2 TF_VK_PREFILL_MOE_IDOT=0 TF_VK_COOP_BODY=0 TF_VK_QSA_COOP_ATTN=0 TF_VK_PREFILL_EXACT_M16=body" ;;
+    exact_moe)
+      echo "TF_VK_GPU_PREFILL_BATCH=1 TF_VK_P953_SN64_MB=2 TF_VK_PREFILL_MOE_IDOT=0 TF_VK_COOP_BODY=0 TF_VK_QSA_COOP_ATTN=0 TF_VK_PREFILL_EXACT_M16=moe" ;;
+    exact_all)
+      echo "TF_VK_GPU_PREFILL_BATCH=1 TF_VK_P953_SN64_MB=2 TF_VK_PREFILL_MOE_IDOT=0 TF_VK_COOP_BODY=0 TF_VK_QSA_COOP_ATTN=0 TF_VK_PREFILL_EXACT_M16=1" ;;
     b3_old)
       echo "TF_VK_GPU_PREFILL_BATCH=1 TF_VK_P953_SN64_MB=2 TF_VK_PREFILL_MOE_IDOT=1 TF_VK_COOP_BODY=1 TF_VK_PREFILL_EXACT_M16=0" ;;
     only_idot)
@@ -261,8 +269,6 @@ arm_env() {
       echo "TF_VK_GPU_PREFILL_BATCH=1 TF_VK_P953_SN64_MB=2 TF_VK_PREFILL_MOE_IDOT=0 TF_VK_COOP_BODY=1 TF_VK_PREFILL_EXACT_M16=0" ;;
     only_coop_no_qsa)
       echo "TF_VK_GPU_PREFILL_BATCH=1 TF_VK_P953_SN64_MB=2 TF_VK_PREFILL_MOE_IDOT=0 TF_VK_COOP_BODY=1 TF_VK_QSA_COOP_ATTN=0 TF_VK_PREFILL_EXACT_M16=0" ;;
-    exact_m16)
-      echo "TF_VK_GPU_PREFILL_BATCH=1 TF_VK_P953_SN64_MB=2 TF_VK_PREFILL_MOE_IDOT=0 TF_VK_COOP_BODY=0 TF_VK_QSA_COOP_ATTN=0 TF_VK_PREFILL_EXACT_M16=1" ;;
     *)
       echo "ERROR: unknown arm '$1'" >&2; exit 2 ;;
   esac
@@ -274,7 +280,16 @@ printf "prompt\tround\tarm\tprefill_tok\tprefill_tps\tprefill_ms\ta1_ms\ta2_ms\t
 BASE_SHA_863=""
 BASE_SHA_4K=""
 FAILURES=0
+FIRST_FAILING_FAMILY=""
 FIRST_RUN=1
+
+record_family_fail() {
+  local fam="$1"
+  FAILURES=$((FAILURES + 1))
+  if [ -z "$FIRST_FAILING_FAMILY" ]; then
+    FIRST_FAILING_FAMILY="$fam"
+  fi
+}
 
 run_arm() {
   local ptag="$1"
@@ -361,9 +376,9 @@ PYEOF
   local status="INFO"
   if [ "$run_rc" -ne 0 ] || [ "$sha" = "na" ]; then
     status="RUN_FAIL(rc=$run_rc)"
-    if [ "$arm" = "base" ] || [ "$arm" = "exact_m16" ]; then
-      FAILURES=$((FAILURES + 1))
-    fi
+    case "$arm" in
+      base|exact_body|exact_moe|exact_all) record_family_fail "${ptag}:${arm}(rc=${run_rc})" ;;
+    esac
   elif [ "$arm" = "base" ]; then
     if [ -z "$base_ref" ]; then
       if [ "$ptag" = "p863" ]; then BASE_SHA_863="$sha"; else BASE_SHA_4K="$sha"; fi
@@ -372,14 +387,14 @@ PYEOF
       status="BASE_OK"
     else
       status="BASE_DRIFT"
-      FAILURES=$((FAILURES + 1))
+      record_family_fail "${ptag}:base_drift"
     fi
-  elif [ "$arm" = "exact_m16" ]; then
+  elif [ "$arm" = "exact_body" ] || [ "$arm" = "exact_moe" ] || [ "$arm" = "exact_all" ]; then
     if [ -n "$base_ref" ] && [ "$sha" = "$base_ref" ]; then
-      status="EXACT_M16_PASS"
+      status="EXACT_PASS"
     else
-      status="EXACT_M16_FAIL"
-      FAILURES=$((FAILURES + 1))
+      status="EXACT_FAIL"
+      record_family_fail "${ptag}:${arm}"
     fi
   elif [ "$arm" = "exact_r2" ]; then
     if [ -n "$base_ref" ] && [ "$sha" = "$base_ref" ]; then
@@ -403,15 +418,21 @@ PYEOF
   echo "RUN prompt=$ptag round=$round arm=$arm tok=$pre_tok read_tps=$pre_tps answer_tps=$dec_tps a2=${a2_ms}ms a4=${a4_ms}ms qsa=${qsa_ms}ms b_gw=${bgw_ms}ms c_moe=${cmoe_ms}ms sha=$sha gate=$status temp=${temp0}->${temp1}C mem=${mem_mb}MB"
 }
 
-ARMS_FWD="base exact_r2 exact_m16 only_idot only_coop b3_old"
-ARMS_REV="b3_old only_coop only_idot exact_m16 exact_r2 base"
-if [ "$INCLUDE_COOP_NO_QSA" = "1" ]; then
-  ARMS_FWD="base exact_r2 exact_m16 only_idot only_coop only_coop_no_qsa b3_old"
-  ARMS_REV="b3_old only_coop_no_qsa only_coop only_idot exact_m16 exact_r2 base"
+ARMS_FWD="base exact_r2 exact_body exact_moe exact_all"
+ARMS_REV="exact_all exact_moe exact_body exact_r2 base"
+if [ "$INCLUDE_B3" = "1" ]; then
+  if [ "$INCLUDE_COOP_NO_QSA" = "1" ]; then
+    ARMS_FWD="$ARMS_FWD only_idot only_coop only_coop_no_qsa b3_old"
+    ARMS_REV="b3_old only_coop_no_qsa only_coop only_idot $ARMS_REV"
+  else
+    ARMS_FWD="$ARMS_FWD only_idot only_coop b3_old"
+    ARMS_REV="b3_old only_coop only_idot $ARMS_REV"
+  fi
 fi
 
-echo "# Exactness Salvage Interleaved S26 Phone Benchmark (Sinkguard)"
+echo "# Exact Prefill Round 2 Per-Family Bisection & Benchmark (Sinkguard S26)"
 echo "# MODEL_DIR=$MODEL_DIR BODY_TS=$BODY_TS TS_PACK=$TS_PACK"
+echo "# ARMS_FWD=$ARMS_FWD"
 echo "# ROUNDS_863=$ROUNDS_863 (cool=${COOLDOWN_863_S}s) ROUNDS_4K=$ROUNDS_4K (cool=${COOLDOWN_4K_S}s) MAX_TEMP_C=$MAX_TEMP_C OUT_DIR=$OUT_DIR"
 
 for r in $(seq 1 "$ROUNDS_863"); do
@@ -444,32 +465,34 @@ for ptag in ("p863", "p4k"):
         vals = [float(r[key]) for r in rs if r[key] not in ("na", "")]
         return statistics.mean(vals) if vals else float("nan")
     base_tps = mean_num(by_arm.get("base", []), "prefill_tps")
+    r2_tps = mean_num(by_arm.get("exact_r2", []), "prefill_tps")
     base_shas = {r["logits_sha"] for r in by_arm.get("base", []) if r["logits_sha"] != "na"}
     print(f"\n=== Prompt: {ptag} (base_sha={','.join(sorted(base_shas)) or 'na'}) ===")
-    print(f"{'Arm':<18} {'Runs':>4} {'Read tok/s':>11} {'vs Base':>8} {'Ans tok/s':>10} {'A2+A4 ms':>9} {'QSA ms':>7} {'MoE ms':>8} {'Exact?':<7} {'logits_sha'}")
-    for arm in ("base", "exact_r2", "exact_m16", "only_idot", "only_coop", "only_coop_no_qsa", "b3_old"):
+    print(f"{'Arm':<18} {'Runs':>4} {'Read tok/s':>11} {'vs Base':>8} {'vs R2':>7} {'Ans tok/s':>10} {'A2+A4 ms':>9} {'b_gw ms':>8} {'c_moe ms':>9} {'Exact?':<7} {'logits_sha'}")
+    for arm in ("base", "exact_r2", "exact_body", "exact_moe", "exact_all", "only_idot", "only_coop", "only_coop_no_qsa", "b3_old"):
         rs = by_arm.get(arm, [])
         if not rs:
             continue
         rtps = mean_num(rs, "prefill_tps")
         atps = mean_num(rs, "decode_tps")
         a24 = mean_num(rs, "a2_ms") + mean_num(rs, "a4_ms")
-        qsa = mean_num(rs, "qsa_ms")
-        moe = mean_num(rs, "b_gw_ms") + mean_num(rs, "c_moe_ms")
+        bgw = mean_num(rs, "b_gw_ms")
+        cmoe = mean_num(rs, "c_moe_ms")
         spd = (rtps / base_tps) if (base_tps > 0 and rtps == rtps) else float("nan")
+        spdr2 = (rtps / r2_tps) if (r2_tps > 0 and rtps == rtps) else float("nan")
         shas = sorted({r["logits_sha"] for r in rs})
         exact = "YES" if (base_shas and set(shas) == base_shas) else "NO"
-        print(f"{arm:<18} {len(rs):>4} {rtps:>11.2f} {spd:>7.2f}x {atps:>10.2f} {a24:>9.0f} {qsa:>7.0f} {moe:>8.0f} {exact:<7} {','.join(shas)}")
+        print(f"{arm:<18} {len(rs):>4} {rtps:>11.2f} {spd:>7.2f}x {spdr2:>6.2f}x {atps:>10.2f} {a24:>9.0f} {bgw:>8.0f} {cmoe:>9.0f} {exact:<7} {','.join(shas)}")
 PYEOF
 
 echo ""
-echo "# Logs saved in $OUT_DIR (base_sha_863=${BASE_SHA_863:-na} base_sha_4k=${BASE_SHA_4K:-na} failures=$FAILURES)"
+echo "# Logs saved in $OUT_DIR (base_sha_863=${BASE_SHA_863:-na} base_sha_4k=${BASE_SHA_4K:-na} failures=$FAILURES first_failing_family=${FIRST_FAILING_FAMILY:-none})"
 if [ -z "$BASE_SHA_863" ] || [ "$FAILURES" -gt 0 ]; then
-  echo "FAIL: exact_m16 did not pass 0-bit-exact logits_sha gate against base!" >&2
+  echo "FAIL: per-family 0-bit-exact logits_sha gate failed (FIRST_FAILING_FAMILY=${FIRST_FAILING_FAMILY:-missing_base})!" >&2
   exit 1
 fi
 if [ "$ROUNDS_4K" -gt 0 ] && [ -z "$BASE_SHA_4K" ]; then
   echo "FAIL: missing 4k base logits_sha!" >&2
   exit 1
 fi
-echo "PASS: exact_m16 logits_sha == base on all prompts (p863=${BASE_SHA_863}, p4k=${BASE_SHA_4K:-skipped})!"
+echo "PASS: exact_body, exact_moe, and exact_all all match base logits_sha on all prompts (p863=${BASE_SHA_863}, p4k=${BASE_SHA_4K:-skipped})!"

@@ -152,7 +152,8 @@ enum {
     VK_PIPE_TS_GATE_UP_MB_M16_SC = 146,
     VK_PIPE_TS_DOWN_MB_M16_SC = 147,
     VK_PIPE_TS_SC_PROJ_MB_M16 = 148,
-    VK_PIPE_COUNT = 149
+    VK_PIPE_P953_GEMV_MB_R2 = 149,
+    VK_PIPE_COUNT = 150
 };
 
 typedef struct TfVkSpv {

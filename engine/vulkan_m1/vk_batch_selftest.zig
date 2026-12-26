@@ -127,11 +127,11 @@ pub fn envP953Sn64MbMode() u8 {
     return parseP953Sn64MbMode(null);
 }
 
-/// Bit-exact M=16 prefill acceleration flag (`TF_VK_PREFILL_EXACT_M16`, default OFF):
+/// Bit-exact prefill acceleration flag (`TF_VK_PREFILL_EXACT_M16`, default OFF):
 ///   0 / false / off / unset : disabled (default)
-///   1 / true / on / all     : enable both exact M=16 dense body AND exact BM<=16 MoE
-///   body / 2                : exact M=16 dense body only (p953_gemv_mb_m16 / q4_gemv_sn_mb_m16)
-///   moe / 3                 : exact BM<=16 ternary MoE only (moe_ptq_*_mb_m16[_sc] + moe_sc_proj_mb_m16)
+///   1 / true / on / all     : enable both exact dense body AND exact BM<=8 256t SLM-X MoE
+///   body / 2                : exact dense body only (p953_gemv_mb_m16 2r x 8m + p953_gemv_mb_r2 4r x 4m / q4_gemv_sn_mb_m16)
+///   moe / 3                 : exact BM<=8 256t SLM-X ternary MoE only (moe_ptq_*_mb_m16[_sc] + baseline moe_sc_proj_mb)
 pub const ExactM16Mode = struct {
     body: bool = false,
     moe: bool = false,
@@ -427,13 +427,13 @@ const GdnHarness = struct {
 
     fn init(all_pipes: []const TfVkSpv, keys: u32, values: u32, x_stride: u32, max_tot_tok: u32, want_dyn: bool) ?GdnHarness {
         if (all_pipes.len <= VK_PIPE_GDN_RECUR_M2_DYN) return null;
-        var subset: [128]TfVkSpv = @splat(.{ .words = null, .byte_len = 0, .binding_count = 0, .pc_bytes = 0 });
+        var subset: [160]TfVkSpv = @splat(.{ .words = null, .byte_len = 0, .binding_count = 0, .pc_bytes = 0 });
         subset[VK_PIPE_GDN_RECUR_M2] = all_pipes[VK_PIPE_GDN_RECUR_M2];
         subset[VK_PIPE_GDN_RECUR_MB] = all_pipes[VK_PIPE_GDN_RECUR_MB];
         if (want_dyn) {
             subset[VK_PIPE_GDN_RECUR_M2_DYN] = all_pipes[VK_PIPE_GDN_RECUR_M2_DYN];
         }
-        const vk = c.tf_vk_l0_open_ephemeral(&subset, @intCast(all_pipes.len)) orelse return null;
+        const vk = c.tf_vk_l0_open_ephemeral(&subset, @intCast(@min(all_pipes.len, subset.len))) orelse return null;
 
         const ch: u32 = keys * 256 + values * 128;
         const out_stride: u32 = values * 128;
@@ -1228,46 +1228,48 @@ test "TF_VK_PREFILL_EXACT_M16 defaults off and parses all modes" {
     }
 }
 
-test "emitExactMoETiles preserves baseline cap=4 (cnt>=2 vs cnt==1) parity for all counts 1..64" {
+test "emitExactMoETiles preserves baseline cap=4 (cnt>=2 vs cnt==1) parity for cap=8 and cap=16 across counts 1..64" {
     var base_tiles: [64 * 4]u32 = undefined;
-    var m16_tiles: [64 * 4]u32 = undefined;
+    var cand_tiles: [64 * 4]u32 = undefined;
     var base_ge2: [64]bool = undefined;
-    var m16_ge2: [64]bool = undefined;
+    var cand_ge2: [64]bool = undefined;
 
-    for (1..65) |cnt_us| {
-        const count: u32 = @intCast(cnt_us);
-        var n_base: u32 = 0;
-        var n_m16: u32 = 0;
-        emitExactMoETiles(&base_tiles, &n_base, 7, 100, count, 4, false);
-        emitExactMoETiles(&m16_tiles, &n_m16, 7, 100, count, 16, true);
+    for ([_]u32{ 8, 16 }) |tile_cap| {
+        for (1..65) |cnt_us| {
+            const count: u32 = @intCast(cnt_us);
+            var n_base: u32 = 0;
+            var n_cand: u32 = 0;
+            emitExactMoETiles(&base_tiles, &n_base, 7, 100, count, 4, false);
+            emitExactMoETiles(&cand_tiles, &n_cand, 7, 100, count, tile_cap, true);
 
-        try std.testing.expect(n_m16 <= n_base);
-        var covered_base: u32 = 0;
-        for (0..n_base) |ti| {
-            const off = base_tiles[ti * 4 + 1] - 100;
-            const tc = base_tiles[ti * 4 + 2];
-            try std.testing.expectEqual(@as(u32, 7), base_tiles[ti * 4 + 0]);
-            try std.testing.expectEqual(covered_base, off);
-            try std.testing.expect(tc >= 1 and tc <= 4);
-            for (0..tc) |k| base_ge2[off + k] = (tc >= 2);
-            covered_base += tc;
-        }
-        try std.testing.expectEqual(count, covered_base);
+            try std.testing.expect(n_cand <= n_base);
+            var covered_base: u32 = 0;
+            for (0..n_base) |ti| {
+                const off = base_tiles[ti * 4 + 1] - 100;
+                const tc = base_tiles[ti * 4 + 2];
+                try std.testing.expectEqual(@as(u32, 7), base_tiles[ti * 4 + 0]);
+                try std.testing.expectEqual(covered_base, off);
+                try std.testing.expect(tc >= 1 and tc <= 4);
+                for (0..tc) |k| base_ge2[off + k] = (tc >= 2);
+                covered_base += tc;
+            }
+            try std.testing.expectEqual(count, covered_base);
 
-        var covered_m16: u32 = 0;
-        for (0..n_m16) |ti| {
-            const off = m16_tiles[ti * 4 + 1] - 100;
-            const tc = m16_tiles[ti * 4 + 2];
-            try std.testing.expectEqual(@as(u32, 7), m16_tiles[ti * 4 + 0]);
-            try std.testing.expectEqual(covered_m16, off);
-            try std.testing.expect(tc >= 1 and tc <= 16);
-            for (0..tc) |k| m16_ge2[off + k] = (tc >= 2);
-            covered_m16 += tc;
-        }
-        try std.testing.expectEqual(count, covered_m16);
+            var covered_cand: u32 = 0;
+            for (0..n_cand) |ti| {
+                const off = cand_tiles[ti * 4 + 1] - 100;
+                const tc = cand_tiles[ti * 4 + 2];
+                try std.testing.expectEqual(@as(u32, 7), cand_tiles[ti * 4 + 0]);
+                try std.testing.expectEqual(covered_cand, off);
+                try std.testing.expect(tc >= 1 and tc <= tile_cap);
+                for (0..tc) |k| cand_ge2[off + k] = (tc >= 2);
+                covered_cand += tc;
+            }
+            try std.testing.expectEqual(count, covered_cand);
 
-        for (0..count) |k| {
-            try std.testing.expectEqual(base_ge2[k], m16_ge2[k]);
+            for (0..count) |k| {
+                try std.testing.expectEqual(base_ge2[k], cand_ge2[k]);
+            }
         }
     }
 }

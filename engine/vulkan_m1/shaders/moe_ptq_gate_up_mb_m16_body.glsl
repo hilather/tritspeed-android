@@ -1,14 +1,15 @@
-// Shared body for bit-exact BM <= 16 streamed-X ternary-plane MoE gate_proj + up_proj [+ sidecar] + SiLU.
-// 100% 0-bit identical to moe_ptq_gate_up_mb[_sc].comp when paired with emitExactMoETiles():
-//   - Same 32-lane LaneMap + lane_trits_swar weight decode (reused across up to 16 tokens -> 4x fewer decodes!)
-//   - Same exact FP32 dot/fma order:
-//       * (planes == 2 && cnt >= 2): w = fma(t0, d0, t1*d1); g += fma(-s, d0+d1, dot(w, x));
-//       * else:                      g = fma(dot(t, x) - s, d, g);
-//   - Same lane-distributed PR 56 sidecar accumulation before xor_reduce32 (#ifdef HAS_SIDECAR)
-//   - Streamed 1-vec4 X + workgroup-uniform pair metadata in 128 B SLM + pure SSA accumulators
-//     (0 OpVariable Function arrays, 0 barriers inside K loop, ~54 VGPRs -> zero spill on Adreno 840).
-// Dispatch: ((n + 1) / 2, n_tiles, 1) with 64 threads/WG (each 32-lane half takes 1 gate + 1 up col).
-layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+// Shared body for bit-exact BM <= 8, 256-thread SLM-cached-X ternary-plane MoE gate_proj + up_proj [+ sidecar] + SiLU.
+// 100% 0-bit identical to moe_ptq_gate_up_mb[_sc].comp when paired with emitExactMoETiles(..., 8, is_p2):
+//   - 8 half-waves x 32 lanes = 8 output cols (16 rows) per WG, 1D local_size_x = 256 (32-lane & 64-lane safe).
+//   - Cooperative coalesced block load into 5.06 KB bank-conflict-free SLM (sh_x0..3[8][32] + sh_s[8][32]):
+//       * 8x fewer global X4 loads (16.8 GB/layer -> 2.1 GB/layer) and 8x fewer _s sums!
+//       * 2x fewer weight reads & SWAR trit decodes (BM <= 8 vs BM <= 4), plus reuses baseline moe_sc_proj_mb!
+//   - Scalar FP32 accumulators (g0..g7, u0..u7 = 16 VGPRs) + sequential {rg}/{ru} decode (only 1 row's t/d live):
+//       * ~36 VGPRs total -> ZERO register spilling on Adreno 840!
+//       * Compile-time BUF specialization (TS_LOAD_W outside loop), ZERO OpVariable Function arrays.
+//       * Exact same scalar expression structure as moe_ptq_gate_up_mb[_sc].comp (no vec4 composite extract/insert).
+// Dispatch: ((n + 7) / 8, n_tiles, 1) with 256 threads/WG.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer XBuf { vec4 X4[]; };
 layout(set = 0, binding = 1) readonly buffer WBuf0 { uint W0[]; };
@@ -31,8 +32,13 @@ layout(push_constant) uniform PC {
     uint _pad;
 } pc;
 
-shared uint sh_xb[16];
-shared uint sh_out[16];
+shared uint  sh_xb[8];
+shared uint  sh_out[8];
+shared float sh_x0[8][32];
+shared float sh_x1[8][32];
+shared float sh_x2[8][32];
+shared float sh_x3[8][32];
+shared float sh_s[8][32];
 
 struct LaneMap { uint word; uint emask; uint mpk; };
 
@@ -81,32 +87,92 @@ vec4 lane_trits_swar(uint wv, LaneMap m) {
     return vec4(float(e & 3u), float(o & 3u), float((e >> 16u) & 3u), float((o >> 16u) & 3u));
 }
 
-uint load_w(uint buf_id, uint idx) {
-    if (buf_id == 0u) return W0[idx];
-    if (buf_id == 1u) return W1[idx];
-    if (buf_id == 2u) return W2[idx];
-    return W3[idx];
+#define TS_LOAD_W(BUF, IDX) ((BUF == 0u) ? W0[IDX] : (BUF == 1u) ? W1[IDX] : (BUF == 2u) ? W2[IDX] : W3[IDX])
+
+#define SH_X(M_IDX) vec4(sh_x0[(M_IDX)][lane], sh_x1[(M_IDX)][lane], sh_x2[(M_IDX)][lane], sh_x3[(M_IDX)][lane])
+
+#define GU_M8_P2_ROW(BUF, ROW_OFF, A0, A1, A2, A3, A4, A5, A6, A7) { \
+    uint b = (ROW_OFF) + bo; \
+    float d0 = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x; \
+    float d1 = unpackHalf2x16(TS_LOAD_W(BUF, b + 13u) >> 16u).x; \
+    vec4 w = fma(lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m), vec4(d0), \
+                 lane_trits_swar(TS_LOAD_W(BUF, b + 7u + m.word), m) * d1); \
+    float ds = d0 + d1; \
+    (A0) += fma(-sh_s[0][lane], ds, dot(w, SH_X(0))); \
+    (A1) += fma(-sh_s[1][lane], ds, dot(w, SH_X(1))); \
+    if (cnt >= 3u) (A2) += fma(-sh_s[2][lane], ds, dot(w, SH_X(2))); \
+    if (cnt >= 4u) (A3) += fma(-sh_s[3][lane], ds, dot(w, SH_X(3))); \
+    if (cnt >= 5u) (A4) += fma(-sh_s[4][lane], ds, dot(w, SH_X(4))); \
+    if (cnt >= 6u) (A5) += fma(-sh_s[5][lane], ds, dot(w, SH_X(5))); \
+    if (cnt >= 7u) (A6) += fma(-sh_s[6][lane], ds, dot(w, SH_X(6))); \
+    if (cnt >= 8u) (A7) += fma(-sh_s[7][lane], ds, dot(w, SH_X(7))); \
 }
 
-#define GU_P2_STEP(M_IDX, G_VAR, U_VAR) { \
-    vec4 _x = X4[sh_xb[(M_IDX)] + xoff]; \
-    float _s = (_x.x + _x.y) + (_x.z + _x.w); \
-    (G_VAR) += fma(-_s, dsg, dot(wg, _x)); \
-    (U_VAR) += fma(-_s, dsu, dot(wu, _x)); \
+#define GU_M8_P1_ROW(BUF, ROW_OFF, A0, A1, A2, A3, A4, A5, A6, A7) { \
+    uint b = (ROW_OFF) + po; \
+    float d = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x; \
+    vec4 tv = lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m); \
+    (A0) = fma(dot(tv, SH_X(0)) - sh_s[0][lane], d, (A0)); \
+    if (cnt >= 2u) (A1) = fma(dot(tv, SH_X(1)) - sh_s[1][lane], d, (A1)); \
+    if (cnt >= 3u) (A2) = fma(dot(tv, SH_X(2)) - sh_s[2][lane], d, (A2)); \
+    if (cnt >= 4u) (A3) = fma(dot(tv, SH_X(3)) - sh_s[3][lane], d, (A3)); \
+    if (cnt >= 5u) (A4) = fma(dot(tv, SH_X(4)) - sh_s[4][lane], d, (A4)); \
+    if (cnt >= 6u) (A5) = fma(dot(tv, SH_X(5)) - sh_s[5][lane], d, (A5)); \
+    if (cnt >= 7u) (A6) = fma(dot(tv, SH_X(6)) - sh_s[6][lane], d, (A6)); \
+    if (cnt >= 8u) (A7) = fma(dot(tv, SH_X(7)) - sh_s[7][lane], d, (A7)); \
 }
 
-#define GU_P1_STEP(M_IDX, G_VAR, U_VAR) { \
-    vec4 _x = X4[sh_xb[(M_IDX)] + xoff]; \
-    float _s = (_x.x + _x.y) + (_x.z + _x.w); \
-    (G_VAR) = fma(dot(tg, _x) - _s, dg, (G_VAR)); \
-    (U_VAR) = fma(dot(tu, _x) - _s, du, (U_VAR)); \
+#define GU_M8_LOAD_BLK() { \
+    if (hw < cnt) { \
+        vec4 _xv = X4[sh_xb[hw] + blk * 32u + lane]; \
+        sh_x0[hw][lane] = _xv.x; \
+        sh_x1[hw][lane] = _xv.y; \
+        sh_x2[hw][lane] = _xv.z; \
+        sh_x3[hw][lane] = _xv.w; \
+        sh_s[hw][lane]  = (_xv.x + _xv.y) + (_xv.z + _xv.w); \
+    } \
+    barrier(); \
 }
 
-#define GU_SC_STEP(M_IDX, G_VAR, U_VAR) { \
-    float _z = Z[(pair_off + (M_IDX)) * 128u + rk]; \
-    (G_VAR) = fma(sg, _z, (G_VAR)); \
-    (U_VAR) = fma(su, _z, (U_VAR)); \
-}
+#define GU_M8_BODY_P2(BUF) \
+    for (uint blk = 0u; blk < nb; ++blk) { \
+        GU_M8_LOAD_BLK() \
+        uint bo = blk * 14u; \
+        GU_M8_P2_ROW(BUF, rg, g0, g1, g2, g3, g4, g5, g6, g7) \
+        GU_M8_P2_ROW(BUF, ru, u0, u1, u2, u3, u4, u5, u6, u7) \
+        if (blk + 1u < nb) barrier(); \
+    }
+
+#define GU_M8_BODY_P1(BUF) \
+    for (uint blk = 0u; blk < nb; ++blk) { \
+        GU_M8_LOAD_BLK() \
+        uint po = blk * 7u; \
+        GU_M8_P1_ROW(BUF, rg, g0, g1, g2, g3, g4, g5, g6, g7) \
+        GU_M8_P1_ROW(BUF, ru, u0, u1, u2, u3, u4, u5, u6, u7) \
+        if (blk + 1u < nb) barrier(); \
+    }
+
+#define GU_M8_BODY_P2_SINGLE(BUF) \
+    for (uint blk = 0u; blk < nb; ++blk) { \
+        GU_M8_LOAD_BLK() \
+        uint bo = blk * 14u; \
+        for (uint p = 0u; p < 2u; ++p) { \
+            uint po = bo + 7u * p; \
+            { \
+                uint b = rg + po; \
+                float d = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x; \
+                vec4 tv = lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m); \
+                g0 = fma(dot(tv, SH_X(0)) - sh_s[0][lane], d, g0); \
+            } \
+            { \
+                uint b = ru + po; \
+                float d = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x; \
+                vec4 tv = lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m); \
+                u0 = fma(dot(tv, SH_X(0)) - sh_s[0][lane], d, u0); \
+            } \
+        } \
+        if (blk + 1u < nb) barrier(); \
+    }
 
 void main() {
     uint t = gl_LocalInvocationID.x;
@@ -116,186 +182,51 @@ void main() {
     uvec4 tile = TILES[tid];
     uint pslot = tile.x;
     uint pair_off = tile.y;
-    uint cnt = min(tile.z, 16u);
+    uint cnt = min(tile.z, 8u);
     if (cnt == 0u) return;
 
-    uint col = gl_WorkGroupID.x * 2u + (t >> 5u);
+    uint hw   = t >> 5u;   // 0..7
+    uint lane = t & 31u;   // 0..31
+    uint col  = gl_WorkGroupID.x * 8u + hw;
     bool col_valid = (col < pc.n);
     uint col_clamped = col_valid ? col : (pc.n - 1u);
-    uint lane = t & 31u;
 
     uint info = SINFO[pslot];
     uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
     uint planes = ((info >> 30u) & 1u) + 1u;
     uint base = info & 0x1fffffffu;
     uint nb = pc.k >> 7u;
-    uint bw = 7u * planes;
-    uint row_words = nb * bw;
+    uint row_words = nb * 7u * planes;
     uint rg = base + col_clamped * row_words;
     uint ru = base + (pc.n + col_clamped) * row_words;
 
     uint x_stride4 = pc.k >> 2u;
-    if (t < 16u) {
+    if (t < 8u) {
         uvec2 pr = PAIRS[pair_off + min(t, cnt - 1u)];
         sh_xb[t] = pr.x * x_stride4;
         sh_out[t] = pr.y;
     }
-    memoryBarrierShared();
     barrier();
 
     LaneMap m = lane_map(lane);
-    vec4 g0 = vec4(0.0), g1 = vec4(0.0), g2 = vec4(0.0), g3 = vec4(0.0);
-    vec4 u0 = vec4(0.0), u1 = vec4(0.0), u2 = vec4(0.0), u3 = vec4(0.0);
+    float g0 = 0.0, g1 = 0.0, g2 = 0.0, g3 = 0.0, g4 = 0.0, g5 = 0.0, g6 = 0.0, g7 = 0.0;
+    float u0 = 0.0, u1 = 0.0, u2 = 0.0, u3 = 0.0, u4 = 0.0, u5 = 0.0, u6 = 0.0, u7 = 0.0;
 
-    if (planes == 2u && cnt >= 2u) {
-        if (cnt <= 4u) {
-            for (uint blk = 0u; blk < nb; ++blk) {
-                uint xoff = blk * 32u + lane;
-                uint bo = blk * bw;
-                uint bg = rg + bo;
-                float dg0 = unpackHalf2x16(load_w(buf_id, bg + 6u) >> 16u).x;
-                float dg1 = unpackHalf2x16(load_w(buf_id, bg + 13u) >> 16u).x;
-                vec4 wg = fma(lane_trits_swar(load_w(buf_id, bg + m.word), m), vec4(dg0),
-                              lane_trits_swar(load_w(buf_id, bg + 7u + m.word), m) * dg1);
-                float dsg = dg0 + dg1;
-                uint bu = ru + bo;
-                float du0 = unpackHalf2x16(load_w(buf_id, bu + 6u) >> 16u).x;
-                float du1 = unpackHalf2x16(load_w(buf_id, bu + 13u) >> 16u).x;
-                vec4 wu = fma(lane_trits_swar(load_w(buf_id, bu + m.word), m), vec4(du0),
-                              lane_trits_swar(load_w(buf_id, bu + 7u + m.word), m) * du1);
-                float dsu = du0 + du1;
-                GU_P2_STEP(0u, g0.x, u0.x)
-                GU_P2_STEP(1u, g0.y, u0.y)
-                if (cnt >= 3u) { GU_P2_STEP(2u, g0.z, u0.z) }
-                if (cnt >= 4u) { GU_P2_STEP(3u, g0.w, u0.w) }
-            }
-        } else if (cnt <= 8u) {
-            for (uint blk = 0u; blk < nb; ++blk) {
-                uint xoff = blk * 32u + lane;
-                uint bo = blk * bw;
-                uint bg = rg + bo;
-                float dg0 = unpackHalf2x16(load_w(buf_id, bg + 6u) >> 16u).x;
-                float dg1 = unpackHalf2x16(load_w(buf_id, bg + 13u) >> 16u).x;
-                vec4 wg = fma(lane_trits_swar(load_w(buf_id, bg + m.word), m), vec4(dg0),
-                              lane_trits_swar(load_w(buf_id, bg + 7u + m.word), m) * dg1);
-                float dsg = dg0 + dg1;
-                uint bu = ru + bo;
-                float du0 = unpackHalf2x16(load_w(buf_id, bu + 6u) >> 16u).x;
-                float du1 = unpackHalf2x16(load_w(buf_id, bu + 13u) >> 16u).x;
-                vec4 wu = fma(lane_trits_swar(load_w(buf_id, bu + m.word), m), vec4(du0),
-                              lane_trits_swar(load_w(buf_id, bu + 7u + m.word), m) * du1);
-                float dsu = du0 + du1;
-                GU_P2_STEP(0u, g0.x, u0.x)
-                GU_P2_STEP(1u, g0.y, u0.y)
-                GU_P2_STEP(2u, g0.z, u0.z)
-                GU_P2_STEP(3u, g0.w, u0.w)
-                GU_P2_STEP(4u, g1.x, u1.x)
-                if (cnt >= 6u) { GU_P2_STEP(5u, g1.y, u1.y) }
-                if (cnt >= 7u) { GU_P2_STEP(6u, g1.z, u1.z) }
-                if (cnt >= 8u) { GU_P2_STEP(7u, g1.w, u1.w) }
-            }
-        } else {
-            for (uint blk = 0u; blk < nb; ++blk) {
-                uint xoff = blk * 32u + lane;
-                uint bo = blk * bw;
-                uint bg = rg + bo;
-                float dg0 = unpackHalf2x16(load_w(buf_id, bg + 6u) >> 16u).x;
-                float dg1 = unpackHalf2x16(load_w(buf_id, bg + 13u) >> 16u).x;
-                vec4 wg = fma(lane_trits_swar(load_w(buf_id, bg + m.word), m), vec4(dg0),
-                              lane_trits_swar(load_w(buf_id, bg + 7u + m.word), m) * dg1);
-                float dsg = dg0 + dg1;
-                uint bu = ru + bo;
-                float du0 = unpackHalf2x16(load_w(buf_id, bu + 6u) >> 16u).x;
-                float du1 = unpackHalf2x16(load_w(buf_id, bu + 13u) >> 16u).x;
-                vec4 wu = fma(lane_trits_swar(load_w(buf_id, bu + m.word), m), vec4(du0),
-                              lane_trits_swar(load_w(buf_id, bu + 7u + m.word), m) * du1);
-                float dsu = du0 + du1;
-                GU_P2_STEP( 0u, g0.x, u0.x)
-                GU_P2_STEP( 1u, g0.y, u0.y)
-                GU_P2_STEP( 2u, g0.z, u0.z)
-                GU_P2_STEP( 3u, g0.w, u0.w)
-                GU_P2_STEP( 4u, g1.x, u1.x)
-                GU_P2_STEP( 5u, g1.y, u1.y)
-                GU_P2_STEP( 6u, g1.z, u1.z)
-                GU_P2_STEP( 7u, g1.w, u1.w)
-                GU_P2_STEP( 8u, g2.x, u2.x)
-                if (cnt >= 10u) { GU_P2_STEP( 9u, g2.y, u2.y) }
-                if (cnt >= 11u) { GU_P2_STEP(10u, g2.z, u2.z) }
-                if (cnt >= 12u) { GU_P2_STEP(11u, g2.w, u2.w) }
-                if (cnt >= 13u) { GU_P2_STEP(12u, g3.x, u3.x) }
-                if (cnt >= 14u) { GU_P2_STEP(13u, g3.y, u3.y) }
-                if (cnt >= 15u) { GU_P2_STEP(14u, g3.z, u3.z) }
-                if (cnt >= 16u) { GU_P2_STEP(15u, g3.w, u3.w) }
-            }
-        }
+    if (planes == 1u) {
+        if (buf_id == 0u) { GU_M8_BODY_P1(0u) }
+        else if (buf_id == 1u) { GU_M8_BODY_P1(1u) }
+        else if (buf_id == 2u) { GU_M8_BODY_P1(2u) }
+        else { GU_M8_BODY_P1(3u) }
+    } else if (cnt >= 2u) {
+        if (buf_id == 0u) { GU_M8_BODY_P2(0u) }
+        else if (buf_id == 1u) { GU_M8_BODY_P2(1u) }
+        else if (buf_id == 2u) { GU_M8_BODY_P2(2u) }
+        else { GU_M8_BODY_P2(3u) }
     } else {
-        if (cnt <= 4u) {
-            for (uint blk = 0u; blk < nb; ++blk) {
-                uint xoff = blk * 32u + lane;
-                uint bo = blk * bw;
-                for (uint p = 0u; p < planes; ++p) {
-                    uint po = bo + 7u * p;
-                    uint bg = rg + po;
-                    float dg = unpackHalf2x16(load_w(buf_id, bg + 6u) >> 16u).x;
-                    vec4 tg = lane_trits_swar(load_w(buf_id, bg + m.word), m);
-                    uint bu = ru + po;
-                    float du = unpackHalf2x16(load_w(buf_id, bu + 6u) >> 16u).x;
-                    vec4 tu = lane_trits_swar(load_w(buf_id, bu + m.word), m);
-                    GU_P1_STEP(0u, g0.x, u0.x)
-                    if (cnt >= 2u) { GU_P1_STEP(1u, g0.y, u0.y) }
-                    if (cnt >= 3u) { GU_P1_STEP(2u, g0.z, u0.z) }
-                    if (cnt >= 4u) { GU_P1_STEP(3u, g0.w, u0.w) }
-                }
-            }
-        } else if (cnt <= 8u) {
-            // Here planes == 1u (since planes == 2u && cnt >= 2u took the branch above).
-            for (uint blk = 0u; blk < nb; ++blk) {
-                uint xoff = blk * 32u + lane;
-                uint bo = blk * 7u;
-                uint bg = rg + bo;
-                float dg = unpackHalf2x16(load_w(buf_id, bg + 6u) >> 16u).x;
-                vec4 tg = lane_trits_swar(load_w(buf_id, bg + m.word), m);
-                uint bu = ru + bo;
-                float du = unpackHalf2x16(load_w(buf_id, bu + 6u) >> 16u).x;
-                vec4 tu = lane_trits_swar(load_w(buf_id, bu + m.word), m);
-                GU_P1_STEP(0u, g0.x, u0.x)
-                GU_P1_STEP(1u, g0.y, u0.y)
-                GU_P1_STEP(2u, g0.z, u0.z)
-                GU_P1_STEP(3u, g0.w, u0.w)
-                GU_P1_STEP(4u, g1.x, u1.x)
-                if (cnt >= 6u) { GU_P1_STEP(5u, g1.y, u1.y) }
-                if (cnt >= 7u) { GU_P1_STEP(6u, g1.z, u1.z) }
-                if (cnt >= 8u) { GU_P1_STEP(7u, g1.w, u1.w) }
-            }
-        } else {
-            // Here planes == 1u (hot 9..16 path).
-            for (uint blk = 0u; blk < nb; ++blk) {
-                uint xoff = blk * 32u + lane;
-                uint bo = blk * 7u;
-                uint bg = rg + bo;
-                float dg = unpackHalf2x16(load_w(buf_id, bg + 6u) >> 16u).x;
-                vec4 tg = lane_trits_swar(load_w(buf_id, bg + m.word), m);
-                uint bu = ru + bo;
-                float du = unpackHalf2x16(load_w(buf_id, bu + 6u) >> 16u).x;
-                vec4 tu = lane_trits_swar(load_w(buf_id, bu + m.word), m);
-                GU_P1_STEP( 0u, g0.x, u0.x)
-                GU_P1_STEP( 1u, g0.y, u0.y)
-                GU_P1_STEP( 2u, g0.z, u0.z)
-                GU_P1_STEP( 3u, g0.w, u0.w)
-                GU_P1_STEP( 4u, g1.x, u1.x)
-                GU_P1_STEP( 5u, g1.y, u1.y)
-                GU_P1_STEP( 6u, g1.z, u1.z)
-                GU_P1_STEP( 7u, g1.w, u1.w)
-                GU_P1_STEP( 8u, g2.x, u2.x)
-                if (cnt >= 10u) { GU_P1_STEP( 9u, g2.y, u2.y) }
-                if (cnt >= 11u) { GU_P1_STEP(10u, g2.z, u2.z) }
-                if (cnt >= 12u) { GU_P1_STEP(11u, g2.w, u2.w) }
-                if (cnt >= 13u) { GU_P1_STEP(12u, g3.x, u3.x) }
-                if (cnt >= 14u) { GU_P1_STEP(13u, g3.y, u3.y) }
-                if (cnt >= 15u) { GU_P1_STEP(14u, g3.z, u3.z) }
-                if (cnt >= 16u) { GU_P1_STEP(15u, g3.w, u3.w) }
-            }
-        }
+        if (buf_id == 0u) { GU_M8_BODY_P2_SINGLE(0u) }
+        else if (buf_id == 1u) { GU_M8_BODY_P2_SINGLE(1u) }
+        else if (buf_id == 2u) { GU_M8_BODY_P2_SINGLE(2u) }
+        else { GU_M8_BODY_P2_SINGLE(3u) }
     }
 
 #ifdef HAS_SIDECAR
@@ -308,61 +239,38 @@ void main() {
         uint row_u = u_base + (pc.n + col_clamped) * u_rw;
         for (uint rw = 0u; rw < u_rw; ++rw) {
             uint rk = (rw << 5u) + lane;
-            float sg = fma(float((load_w(buf_id, row_g + rw) >> lane) & 1u), 2.0, -1.0);
-            float su = fma(float((load_w(buf_id, row_u + rw) >> lane) & 1u), 2.0, -1.0);
-            GU_SC_STEP(0u, g0.x, u0.x)
-            if (cnt >=  2u) { GU_SC_STEP( 1u, g0.y, u0.y) }
-            if (cnt >=  3u) { GU_SC_STEP( 2u, g0.z, u0.z) }
-            if (cnt >=  4u) { GU_SC_STEP( 3u, g0.w, u0.w) }
-            if (cnt >=  5u) { GU_SC_STEP( 4u, g1.x, u1.x) }
-            if (cnt >=  6u) { GU_SC_STEP( 5u, g1.y, u1.y) }
-            if (cnt >=  7u) { GU_SC_STEP( 6u, g1.z, u1.z) }
-            if (cnt >=  8u) { GU_SC_STEP( 7u, g1.w, u1.w) }
-            if (cnt >=  9u) { GU_SC_STEP( 8u, g2.x, u2.x) }
-            if (cnt >= 10u) { GU_SC_STEP( 9u, g2.y, u2.y) }
-            if (cnt >= 11u) { GU_SC_STEP(10u, g2.z, u2.z) }
-            if (cnt >= 12u) { GU_SC_STEP(11u, g2.w, u2.w) }
-            if (cnt >= 13u) { GU_SC_STEP(12u, g3.x, u3.x) }
-            if (cnt >= 14u) { GU_SC_STEP(13u, g3.y, u3.y) }
-            if (cnt >= 15u) { GU_SC_STEP(14u, g3.z, u3.z) }
-            if (cnt >= 16u) { GU_SC_STEP(15u, g3.w, u3.w) }
+            float sg = fma(float((TS_LOAD_W(buf_id, row_g + rw) >> lane) & 1u), 2.0, -1.0);
+            float su = fma(float((TS_LOAD_W(buf_id, row_u + rw) >> lane) & 1u), 2.0, -1.0);
+            float z0 = Z[(pair_off + 0u) * 128u + rk];
+            g0 = fma(sg, z0, g0); u0 = fma(su, z0, u0);
+            if (cnt >= 2u) { float z1 = Z[(pair_off + 1u) * 128u + rk]; g1 = fma(sg, z1, g1); u1 = fma(su, z1, u1); }
+            if (cnt >= 3u) { float z2 = Z[(pair_off + 2u) * 128u + rk]; g2 = fma(sg, z2, g2); u2 = fma(su, z2, u2); }
+            if (cnt >= 4u) { float z3 = Z[(pair_off + 3u) * 128u + rk]; g3 = fma(sg, z3, g3); u3 = fma(su, z3, u3); }
+            if (cnt >= 5u) { float z4 = Z[(pair_off + 4u) * 128u + rk]; g4 = fma(sg, z4, g4); u4 = fma(su, z4, u4); }
+            if (cnt >= 6u) { float z5 = Z[(pair_off + 5u) * 128u + rk]; g5 = fma(sg, z5, g5); u5 = fma(su, z5, u5); }
+            if (cnt >= 7u) { float z6 = Z[(pair_off + 6u) * 128u + rk]; g6 = fma(sg, z6, g6); u6 = fma(su, z6, u6); }
+            if (cnt >= 8u) { float z7 = Z[(pair_off + 7u) * 128u + rk]; g7 = fma(sg, z7, g7); u7 = fma(su, z7, u7); }
         }
     }
 #endif
 
-    g0.x = xor_reduce32(g0.x); u0.x = xor_reduce32(u0.x);
-    if (cnt >=  2u) { g0.y = xor_reduce32(g0.y); u0.y = xor_reduce32(u0.y); }
-    if (cnt >=  3u) { g0.z = xor_reduce32(g0.z); u0.z = xor_reduce32(u0.z); }
-    if (cnt >=  4u) { g0.w = xor_reduce32(g0.w); u0.w = xor_reduce32(u0.w); }
-    if (cnt >=  5u) { g1.x = xor_reduce32(g1.x); u1.x = xor_reduce32(u1.x); }
-    if (cnt >=  6u) { g1.y = xor_reduce32(g1.y); u1.y = xor_reduce32(u1.y); }
-    if (cnt >=  7u) { g1.z = xor_reduce32(g1.z); u1.z = xor_reduce32(u1.z); }
-    if (cnt >=  8u) { g1.w = xor_reduce32(g1.w); u1.w = xor_reduce32(u1.w); }
-    if (cnt >=  9u) { g2.x = xor_reduce32(g2.x); u2.x = xor_reduce32(u2.x); }
-    if (cnt >= 10u) { g2.y = xor_reduce32(g2.y); u2.y = xor_reduce32(u2.y); }
-    if (cnt >= 11u) { g2.z = xor_reduce32(g2.z); u2.z = xor_reduce32(u2.z); }
-    if (cnt >= 12u) { g2.w = xor_reduce32(g2.w); u2.w = xor_reduce32(u2.w); }
-    if (cnt >= 13u) { g3.x = xor_reduce32(g3.x); u3.x = xor_reduce32(u3.x); }
-    if (cnt >= 14u) { g3.y = xor_reduce32(g3.y); u3.y = xor_reduce32(u3.y); }
-    if (cnt >= 15u) { g3.z = xor_reduce32(g3.z); u3.z = xor_reduce32(u3.z); }
-    if (cnt >= 16u) { g3.w = xor_reduce32(g3.w); u3.w = xor_reduce32(u3.w); }
+    g0 = xor_reduce32(g0); u0 = xor_reduce32(u0);
+    if (cnt >= 2u) { g1 = xor_reduce32(g1); u1 = xor_reduce32(u1); }
+    if (cnt >= 3u) { g2 = xor_reduce32(g2); u2 = xor_reduce32(u2); }
+    if (cnt >= 4u) { g3 = xor_reduce32(g3); u3 = xor_reduce32(u3); }
+    if (cnt >= 5u) { g4 = xor_reduce32(g4); u4 = xor_reduce32(u4); }
+    if (cnt >= 6u) { g5 = xor_reduce32(g5); u5 = xor_reduce32(u5); }
+    if (cnt >= 7u) { g6 = xor_reduce32(g6); u6 = xor_reduce32(u6); }
+    if (cnt >= 8u) { g7 = xor_reduce32(g7); u7 = xor_reduce32(u7); }
 
     if (lane == 0u && col_valid) {
-        H[sh_out[ 0] * pc.n + col] = tf_silu(g0.x) * u0.x;
-        if (cnt >=  2u) H[sh_out[ 1] * pc.n + col] = tf_silu(g0.y) * u0.y;
-        if (cnt >=  3u) H[sh_out[ 2] * pc.n + col] = tf_silu(g0.z) * u0.z;
-        if (cnt >=  4u) H[sh_out[ 3] * pc.n + col] = tf_silu(g0.w) * u0.w;
-        if (cnt >=  5u) H[sh_out[ 4] * pc.n + col] = tf_silu(g1.x) * u1.x;
-        if (cnt >=  6u) H[sh_out[ 5] * pc.n + col] = tf_silu(g1.y) * u1.y;
-        if (cnt >=  7u) H[sh_out[ 6] * pc.n + col] = tf_silu(g1.z) * u1.z;
-        if (cnt >=  8u) H[sh_out[ 7] * pc.n + col] = tf_silu(g1.w) * u1.w;
-        if (cnt >=  9u) H[sh_out[ 8] * pc.n + col] = tf_silu(g2.x) * u2.x;
-        if (cnt >= 10u) H[sh_out[ 9] * pc.n + col] = tf_silu(g2.y) * u2.y;
-        if (cnt >= 11u) H[sh_out[10] * pc.n + col] = tf_silu(g2.z) * u2.z;
-        if (cnt >= 12u) H[sh_out[11] * pc.n + col] = tf_silu(g2.w) * u2.w;
-        if (cnt >= 13u) H[sh_out[12] * pc.n + col] = tf_silu(g3.x) * u3.x;
-        if (cnt >= 14u) H[sh_out[13] * pc.n + col] = tf_silu(g3.y) * u3.y;
-        if (cnt >= 15u) H[sh_out[14] * pc.n + col] = tf_silu(g3.z) * u3.z;
-        if (cnt >= 16u) H[sh_out[15] * pc.n + col] = tf_silu(g3.w) * u3.w;
+        H[sh_out[0] * pc.n + col] = tf_silu(g0) * u0;
+        if (cnt >= 2u) H[sh_out[1] * pc.n + col] = tf_silu(g1) * u1;
+        if (cnt >= 3u) H[sh_out[2] * pc.n + col] = tf_silu(g2) * u2;
+        if (cnt >= 4u) H[sh_out[3] * pc.n + col] = tf_silu(g3) * u3;
+        if (cnt >= 5u) H[sh_out[4] * pc.n + col] = tf_silu(g4) * u4;
+        if (cnt >= 6u) H[sh_out[5] * pc.n + col] = tf_silu(g5) * u5;
+        if (cnt >= 7u) H[sh_out[6] * pc.n + col] = tf_silu(g6) * u6;
+        if (cnt >= 8u) H[sh_out[7] * pc.n + col] = tf_silu(g7) * u7;
     }
 }

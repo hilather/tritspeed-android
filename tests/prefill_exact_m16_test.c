@@ -1,15 +1,19 @@
-/* Host Vulkan 0-bit-diff verification test for TF_VK_PREFILL_EXACT_M16 (all 7 new shaders):
- *   1. p953_gemv_mb_m16.spv       vs p953_gemv_mb.spv + CPU ref (K=512, K=2048, K=4096 2-pass split, odd N, offsets)
- *   2. q4_gemv_sn_mb_m16.spv      vs q4_gemv_sn_mb.spv + CPU ref (K=2048 & K=4096, odd N, act_mode=0 & 1, offsets)
- *   3. moe_ptq_gate_up_mb_m16.spv + moe_ptq_down_mb_m16.spv
- *      vs moe_ptq_gate_up_mb.spv  + moe_ptq_down_mb.spv
- *      (1P & 2P experts across W0..W3, counts 1, 2, 4, 5, 7, 8, 9, 13, 16, 17, 18, 21 with PL==2 singleton split)
- *   4. moe_sc_proj_mb_m16.spv + moe_ptq_gate_up_mb_m16_sc.spv + moe_ptq_down_mb_m16_sc.spv
- *      vs moe_sc_proj_mb.spv  + moe_ptq_gate_up_mb_sc.spv     + moe_ptq_down_mb_sc.spv
- *      (1P & 2P experts across W0..W3, gu_rank=64, dn_rank=16, counts 1, 5, 9, 16, 17, 18)
+/* Host Vulkan 0-bit-diff verification test for TF_VK_PREFILL_EXACT_M16 Round 2:
+ *   1. p953_gemv_sn64_mb_r2.spv   vs 64-lane CPU SN64 phone base order (K=2048 & K=8192, act=0/1)
+ *   2. p953_gemv_mb_m16.spv       (N-major 2r x 8m) vs p953_gemv_mb.spv + CPU ref (K=2048, K=4096, odd N, offsets)
+ *   3. p953_gemv_mb_r2.spv        (N-major 4r x 4m) vs p953_gemv_mb.spv + CPU ref (K=512, K=2048, K=4096, odd N, offsets)
+ *   4. q4_gemv_sn_mb_m16.spv      (N-major 2r x 8m) vs q4_gemv_sn_mb.spv + CPU ref (K=2048, K=4096, act=0/1, odd N)
+ *   5. moe_ptq_gate_up_mb_m16.spv + moe_ptq_down_mb_m16.spv (BM<=8, 256t SLM-X)
+ *      vs moe_ptq_gate_up_mb.spv  + moe_ptq_down_mb.spv (cap=4)
+ *      with asymmetric D=512, MI=256, scattered non-identity pr.y, 1P & 2P across W0..W3,
+ *      counts {1, 5, 8, 9, 13, 16, 17, 21} with PL==2 mod4==1 singleton preservation
+ *   6. baseline moe_sc_proj_mb.spv + moe_ptq_gate_up_mb_m16_sc.spv + moe_ptq_down_mb_m16_sc.spv (BM<=8, 256t SLM-X)
+ *      vs moe_sc_proj_mb.spv       + moe_ptq_gate_up_mb_sc.spv     + moe_ptq_down_mb_sc.spv (cap=4)
+ *      with asymmetric D=512, MI=256, scattered pr.y, and mixed sidecar ranks (0, 8, 16, 32, 64)
+ *   7. moe_sc_proj_mb_m16.spv (pipe 148 ABI smoke check) vs moe_sc_proj_mb.spv at BM<=8
  *
  * All comparisons require 0-bit diff on every FP32 / BF16 output element and 0 NaN/Inf.
- * Also verifies lazy pipeline compilation on all 7 new pipe slots (142..148).
+ * Also verifies lazy pipeline compilation on all Round 2 pipe slots (140, 142..149).
  */
 #include <math.h>
 #include <stdint.h>
@@ -48,6 +52,13 @@ static uint16_t to_bf16(float x) {
 }
 static float bf(uint16_t h) {
     return bits_f32(((uint32_t)h) << 16);
+}
+static float cut(float x) {
+    return bf(to_bf16(x));
+}
+static float tf_silu(float x) {
+    float e = expf(-fabsf(x));
+    return (x < 0.0f ? x * e : x) / (1.0f + e);
 }
 static uint16_t f32_to_f16(float x) {
     uint32_t u = f32_bits(x);
@@ -110,7 +121,7 @@ static int32_t make_set_ok(void *vk, uint32_t pipe_id, const int32_t *bufs, uint
     return id;
 }
 
-/* ---------------- P953 packing & CPU 32/16-lane ref ---------------- */
+/* ---------------- P953 packing & CPU 64/32/16-lane refs ---------------- */
 static size_t p953_row_bytes(uint32_t K) {
     return ((size_t)(K / 2u) + (size_t)(K / 8u) + (size_t)(K / 128u) + 15u) & ~15u;
 }
@@ -155,10 +166,44 @@ static float xor_reduce32_cpu(const float in[32]) {
     }
     return v[0];
 }
+static void cpu_p953_sn64_ref(const float *X, const int8_t *W_i8, const uint16_t *sc_f16,
+                              uint32_t N, uint32_t K, uint32_t tok_off, uint32_t n_tok,
+                              uint32_t out_off, uint32_t y_stride, uint32_t act_mode, uint32_t streams,
+                              uint16_t *Y) {
+    uint32_t K32 = K / 32u;
+    float f_streams = (float)streams;
+    for (uint32_t lt = 0; lt < n_tok; ++lt) {
+        uint32_t tok = tok_off + lt;
+        const float *xt = X + (size_t)tok * K;
+        for (uint32_t r = 0; r < N; ++r) {
+            const int8_t *wr = W_i8 + (size_t)r * K;
+            const uint16_t *sr = sc_f16 + (size_t)r * (K / 256u);
+            float hw0[32], hw1[32];
+            for (uint32_t tid = 0; tid < 64u; ++tid) {
+                float acc = 0.0f;
+                for (uint32_t base = 0; base < K32; base += 64u) {
+                    uint32_t wi = base + tid;
+                    if (wi < K32) {
+                        float s = 0.0f;
+                        for (uint32_t j = 0; j < 32u; ++j) s = fmaf((float)wr[wi * 32u + j], xt[wi * 32u + j], s);
+                        acc = fmaf(s, f16_to_f32(sr[wi >> 3u]), acc);
+                    }
+                }
+                if (tid < 32u) hw0[tid] = acc; else hw1[tid - 32u] = acc;
+            }
+            float res = xor_reduce32_cpu(hw0) + xor_reduce32_cpu(hw1);
+            uint16_t va = to_bf16(res);
+            if (act_mode == 1u) va = to_bf16(tf_silu(cut(bf(va) / f_streams)));
+            Y[(size_t)tok * y_stride + out_off + r] = va;
+        }
+    }
+}
 static void cpu_p953_ref(const float *X, const int8_t *W_i8, const uint16_t *sc_f16,
                          uint32_t N, uint32_t K, uint32_t tok_off, uint32_t n_tok,
-                         uint32_t out_off, uint32_t y_stride, uint16_t *Y) {
+                         uint32_t out_off, uint32_t y_stride, uint32_t act_mode, uint32_t streams,
+                         uint16_t *Y) {
     uint32_t K32 = K / 32u;
+    float f_streams = (float)streams;
     for (uint32_t lt = 0; lt < n_tok; ++lt) {
         uint32_t tok = tok_off + lt;
         const float *xt = X + (size_t)tok * K;
@@ -190,7 +235,9 @@ static void cpu_p953_ref(const float *X, const int8_t *W_i8, const uint16_t *sc_
                 }
                 res = xor_reduce32_cpu(lanes);
             }
-            Y[(size_t)tok * y_stride + out_off + r] = to_bf16(res);
+            uint16_t va = to_bf16(res);
+            if (act_mode == 1u) va = to_bf16(tf_silu(cut(bf(va) / f_streams)));
+            Y[(size_t)tok * y_stride + out_off + r] = va;
         }
     }
 }
@@ -285,38 +332,42 @@ typedef struct { uint32_t n_tiles, n, k, _pad; } PcTsMb;
 typedef struct { uint32_t n_tiles, k, other_dim, mode, _pad; } PcScProjMb;
 
 int main(void) {
-    size_t sz[14];
-    uint32_t *w_p953_mb    = load_spv("p953_gemv_mb.spv", &sz[0]);
-    uint32_t *w_p953_m16   = load_spv("p953_gemv_mb_m16.spv", &sz[1]);
-    uint32_t *w_q4_mb      = load_spv("q4_gemv_sn_mb.spv", &sz[2]);
-    uint32_t *w_q4_m16     = load_spv("q4_gemv_sn_mb_m16.spv", &sz[3]);
-    uint32_t *w_gu_mb      = load_spv("moe_ptq_gate_up_mb.spv", &sz[4]);
-    uint32_t *w_dn_mb      = load_spv("moe_ptq_down_mb.spv", &sz[5]);
-    uint32_t *w_gu_sc      = load_spv("moe_ptq_gate_up_mb_sc.spv", &sz[6]);
-    uint32_t *w_dn_sc      = load_spv("moe_ptq_down_mb_sc.spv", &sz[7]);
-    uint32_t *w_scp_mb     = load_spv("moe_sc_proj_mb.spv", &sz[8]);
-    uint32_t *w_gu_m16     = load_spv("moe_ptq_gate_up_mb_m16.spv", &sz[9]);
-    uint32_t *w_dn_m16     = load_spv("moe_ptq_down_mb_m16.spv", &sz[10]);
-    uint32_t *w_gu_m16_sc  = load_spv("moe_ptq_gate_up_mb_m16_sc.spv", &sz[11]);
-    uint32_t *w_dn_m16_sc  = load_spv("moe_ptq_down_mb_m16_sc.spv", &sz[12]);
-    uint32_t *w_scp_m16    = load_spv("moe_sc_proj_mb_m16.spv", &sz[13]);
+    size_t sz[16];
+    uint32_t *w_p953_mb     = load_spv("p953_gemv_mb.spv", &sz[0]);
+    uint32_t *w_p953_m16    = load_spv("p953_gemv_mb_m16.spv", &sz[1]);
+    uint32_t *w_p953_r2     = load_spv("p953_gemv_mb_r2.spv", &sz[2]);
+    uint32_t *w_p953_sn64   = load_spv("p953_gemv_sn64_mb_r2.spv", &sz[3]);
+    uint32_t *w_q4_mb       = load_spv("q4_gemv_sn_mb.spv", &sz[4]);
+    uint32_t *w_q4_m16      = load_spv("q4_gemv_sn_mb_m16.spv", &sz[5]);
+    uint32_t *w_gu_mb       = load_spv("moe_ptq_gate_up_mb.spv", &sz[6]);
+    uint32_t *w_dn_mb       = load_spv("moe_ptq_down_mb.spv", &sz[7]);
+    uint32_t *w_gu_sc       = load_spv("moe_ptq_gate_up_mb_sc.spv", &sz[8]);
+    uint32_t *w_dn_sc       = load_spv("moe_ptq_down_mb_sc.spv", &sz[9]);
+    uint32_t *w_scp_mb      = load_spv("moe_sc_proj_mb.spv", &sz[10]);
+    uint32_t *w_gu_m16      = load_spv("moe_ptq_gate_up_mb_m16.spv", &sz[11]);
+    uint32_t *w_dn_m16      = load_spv("moe_ptq_down_mb_m16.spv", &sz[12]);
+    uint32_t *w_gu_m16_sc   = load_spv("moe_ptq_gate_up_mb_m16_sc.spv", &sz[13]);
+    uint32_t *w_dn_m16_sc   = load_spv("moe_ptq_down_mb_m16_sc.spv", &sz[14]);
+    uint32_t *w_scp_m16     = load_spv("moe_sc_proj_mb_m16.spv", &sz[15]);
 
     TfVkSpv pipes[VK_PIPE_COUNT];
     memset(pipes, 0, sizeof(pipes));
-    pipes[VK_PIPE_Q4_GEMV_SN_MB]         = (TfVkSpv){ w_q4_mb,     sz[2],  5, 32 };
-    pipes[VK_PIPE_TS_GATE_UP_MB]         = (TfVkSpv){ w_gu_mb,     sz[4],  9, 16 };
-    pipes[VK_PIPE_TS_DOWN_MB]            = (TfVkSpv){ w_dn_mb,     sz[5],  9, 16 };
-    pipes[VK_PIPE_TS_SC_PROJ_MB]         = (TfVkSpv){ w_scp_mb,    sz[8], 10, 20 };
-    pipes[VK_PIPE_TS_GATE_UP_MB_SC]      = (TfVkSpv){ w_gu_sc,     sz[6], 11, 16 };
-    pipes[VK_PIPE_TS_DOWN_MB_SC]         = (TfVkSpv){ w_dn_sc,     sz[7], 11, 16 };
+    pipes[VK_PIPE_Q4_GEMV_SN_MB]         = (TfVkSpv){ w_q4_mb,     sz[4],  5, 32 };
+    pipes[VK_PIPE_TS_GATE_UP_MB]         = (TfVkSpv){ w_gu_mb,     sz[6],  9, 16 };
+    pipes[VK_PIPE_TS_DOWN_MB]            = (TfVkSpv){ w_dn_mb,     sz[7],  9, 16 };
+    pipes[VK_PIPE_TS_SC_PROJ_MB]         = (TfVkSpv){ w_scp_mb,    sz[10],10, 20 };
+    pipes[VK_PIPE_TS_GATE_UP_MB_SC]      = (TfVkSpv){ w_gu_sc,     sz[8], 11, 16 };
+    pipes[VK_PIPE_TS_DOWN_MB_SC]         = (TfVkSpv){ w_dn_sc,     sz[9], 11, 16 };
     pipes[VK_PIPE_P953_GEMV_MB]          = (TfVkSpv){ w_p953_mb,   sz[0],  4, 32 };
+    pipes[VK_PIPE_P953_GEMV_SN64_MB_R2]  = (TfVkSpv){ w_p953_sn64, sz[3],  4, 32 };
     pipes[VK_PIPE_P953_GEMV_MB_M16]      = (TfVkSpv){ w_p953_m16,  sz[1],  4, 32 };
-    pipes[VK_PIPE_Q4_GEMV_SN_MB_M16]     = (TfVkSpv){ w_q4_m16,    sz[3],  5, 32 };
-    pipes[VK_PIPE_TS_GATE_UP_MB_M16]     = (TfVkSpv){ w_gu_m16,    sz[9],  9, 16 };
-    pipes[VK_PIPE_TS_DOWN_MB_M16]        = (TfVkSpv){ w_dn_m16,    sz[10], 9, 16 };
-    pipes[VK_PIPE_TS_GATE_UP_MB_M16_SC]  = (TfVkSpv){ w_gu_m16_sc, sz[11],11, 16 };
-    pipes[VK_PIPE_TS_DOWN_MB_M16_SC]     = (TfVkSpv){ w_dn_m16_sc, sz[12],11, 16 };
-    pipes[VK_PIPE_TS_SC_PROJ_MB_M16]     = (TfVkSpv){ w_scp_m16,   sz[13],10, 20 };
+    pipes[VK_PIPE_Q4_GEMV_SN_MB_M16]     = (TfVkSpv){ w_q4_m16,    sz[5],  5, 32 };
+    pipes[VK_PIPE_TS_GATE_UP_MB_M16]     = (TfVkSpv){ w_gu_m16,    sz[11], 9, 16 };
+    pipes[VK_PIPE_TS_DOWN_MB_M16]        = (TfVkSpv){ w_dn_m16,    sz[12], 9, 16 };
+    pipes[VK_PIPE_TS_GATE_UP_MB_M16_SC]  = (TfVkSpv){ w_gu_m16_sc, sz[13],11, 16 };
+    pipes[VK_PIPE_TS_DOWN_MB_M16_SC]     = (TfVkSpv){ w_dn_m16_sc, sz[14],11, 16 };
+    pipes[VK_PIPE_TS_SC_PROJ_MB_M16]     = (TfVkSpv){ w_scp_m16,   sz[15],10, 20 };
+    pipes[VK_PIPE_P953_GEMV_MB_R2]       = (TfVkSpv){ w_p953_r2,   sz[2],  4, 32 };
 
     void *vk = tf_vk_l0_open_ephemeral(pipes, VK_PIPE_COUNT);
     if (!vk) {
@@ -324,9 +375,11 @@ int main(void) {
         return 1;
     }
 
-    const uint32_t lazy_pipes[8] = {
+    const uint32_t lazy_pipes[10] = {
         VK_PIPE_P953_GEMV_MB,
+        VK_PIPE_P953_GEMV_SN64_MB_R2,
         VK_PIPE_P953_GEMV_MB_M16,
+        VK_PIPE_P953_GEMV_MB_R2,
         VK_PIPE_Q4_GEMV_SN_MB_M16,
         VK_PIPE_TS_GATE_UP_MB_M16,
         VK_PIPE_TS_DOWN_MB_M16,
@@ -334,7 +387,7 @@ int main(void) {
         VK_PIPE_TS_DOWN_MB_M16_SC,
         VK_PIPE_TS_SC_PROJ_MB_M16,
     };
-    for (int i = 0; i < 8; ++i) {
+    for (int i = 0; i < 10; ++i) {
         if (tf_vk_l0_compile_pipe(vk, lazy_pipes[i]) != 0) {
             fprintf(stderr, "FAIL: compile_pipe(%u) failed\n", lazy_pipes[i]);
             return 1;
@@ -342,22 +395,69 @@ int main(void) {
     }
 
     int fails = 0;
-    printf("=== TF_VK_PREFILL_EXACT_M16 Host Vulkan 0-Bit-Diff Test ===\n");
+    printf("=== TF_VK_PREFILL_EXACT_M16 Round 2 Host Vulkan 0-Bit-Diff Test ===\n");
 
-    /* 1. P953 dense M16 vs MB + CPU ref across K=512, K=2048, K=4096 (with 2-pass split) */
+    /* 1. 64-lane SN64 phone-base check: p953_gemv_sn64_mb_r2 vs 64-lane CPU SN64 ref */
+    {
+        static const int8_t levels[27] = {-17,-14,-12,-11,-9,-8,-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7,8,9,11,12,14,17};
+        const uint32_t Ks[2] = {2048u, 8192u};
+        const uint32_t Ns[2] = {67u, 32u};
+        const uint32_t acts[2] = {0u, 1u};
+        for (int ci = 0; ci < 2; ++ci) {
+            uint32_t K = Ks[ci], N = Ns[ci], T = 17u, off = 2u, y_off = 3u, stride = N + 5u;
+            size_t rb = p953_row_bytes(K);
+            void *px = NULL, *pw = NULL, *py = NULL;
+            int32_t bx = alloc_ok(vk, (size_t)(T + off) * K * 4u, &px);
+            int32_t bw = alloc_ok(vk, (size_t)N * rb, &pw);
+            int32_t by = alloc_ok(vk, (size_t)(T + off) * stride * 2u, &py);
+            int8_t *w_i8 = (int8_t *)malloc((size_t)N * K);
+            uint16_t *sc_f16 = (uint16_t *)malloc((size_t)N * (K / 256u) * 2u);
+            uint16_t *y_cpu = (uint16_t *)malloc((size_t)(T + off) * stride * 2u);
+            for (size_t i = 0; i < (size_t)(T + off) * K; ++i) ((float *)px)[i] = randf(-1.5f, 1.5f);
+            for (uint32_t r = 0; r < N; ++r) {
+                for (uint32_t k = 0; k < K; ++k) w_i8[(size_t)r * K + k] = levels[xorshift32() % 27u];
+                for (uint32_t g = 0; g < K / 256u; ++g) sc_f16[(size_t)r * (K / 256u) + g] = f32_to_f16(randf(0.004f, 0.04f));
+                pack_p953_row(w_i8 + (size_t)r * K, sc_f16 + (size_t)r * (K / 256u), K, (uint8_t *)pw + (size_t)r * rb);
+            }
+            for (size_t i = 0; i < (size_t)(T + off) * stride; ++i) {
+                ((uint16_t *)py)[i] = 0x3F80u;
+                y_cpu[i] = 0x3F80u;
+            }
+            int32_t s_sn = make_set_ok(vk, VK_PIPE_P953_GEMV_SN64_MB_R2, (int32_t[]){ bx, bw, bw, by }, 4);
+            if (tf_vk_l0_begin(vk) != 0) return 2;
+            PcQ4SnMb pc = { N, K, y_off, acts[ci], 4u, stride, T, off };
+            tf_vk_l0_dispatch(vk, VK_PIPE_P953_GEMV_SN64_MB_R2, s_sn, &pc, sizeof(pc), (N + 3u) / 4u, (T + 3u) / 4u, 1u);
+            if (tf_vk_l0_submit_wait(vk) != 0) return 2;
+
+            cpu_p953_sn64_ref((const float *)px, w_i8, sc_f16, N, K, off, T, y_off, stride, acts[ci], 4u, y_cpu);
+            size_t d_cpu = 0, nans = 0;
+            for (size_t i = 0; i < (size_t)(T + off) * stride; ++i) {
+                uint16_t b = ((uint16_t *)py)[i];
+                if (is_bf16_nan_or_inf(b)) nans++;
+                if (b != y_cpu[i]) d_cpu++;
+            }
+            printf("  %s p953_gemv_sn64_mb_r2 vs 64-lane CPU SN64 (N=%u K=%u T=%u act=%u) diffs=%zu nans=%zu\n",
+                   (d_cpu == 0 && nans == 0) ? "PASS" : "FAIL", N, K, T, acts[ci], d_cpu, nans);
+            if (d_cpu != 0 || nans != 0) fails++;
+            free(w_i8); free(sc_f16); free(y_cpu);
+        }
+    }
+
+    /* 2 & 3. P953 dense Round 2: p953_gemv_mb_m16 (2r x 8m) & p953_gemv_mb_r2 (4r x 4m) vs MB + CPU ref */
     {
         static const int8_t levels[27] = {-17,-14,-12,-11,-9,-8,-7,-6,-5,-4,-3,-2,-1,0,1,2,3,4,5,6,7,8,9,11,12,14,17};
         const uint32_t Ks[3] = {512u, 2048u, 4096u};
         const uint32_t Ns[3] = {259u, 259u, 131u};
-        const uint32_t Ts[3] = {21u, 35u, 273u}; /* 273 triggers 256 + 17 split at K=4096 */
+        const uint32_t Ts[3] = {21u, 35u, 43u};
         for (int ci = 0; ci < 3; ++ci) {
             uint32_t K = Ks[ci], N = Ns[ci], T = Ts[ci], off = 3u, y_off = 2u, stride = N + 5u;
             size_t rb = p953_row_bytes(K);
-            void *px = NULL, *pw = NULL, *py0 = NULL, *py1 = NULL;
-            int32_t bx  = alloc_ok(vk, (size_t)(T + off) * K * 4u, &px);
-            int32_t bw  = alloc_ok(vk, (size_t)N * rb, &pw);
-            int32_t by0 = alloc_ok(vk, (size_t)(T + off) * stride * 2u, &py0);
-            int32_t by1 = alloc_ok(vk, (size_t)(T + off) * stride * 2u, &py1);
+            void *px = NULL, *pw = NULL, *py0 = NULL, *py_r2 = NULL, *py_m8 = NULL;
+            int32_t bx    = alloc_ok(vk, (size_t)(T + off) * K * 4u, &px);
+            int32_t bw    = alloc_ok(vk, (size_t)N * rb, &pw);
+            int32_t by0   = alloc_ok(vk, (size_t)(T + off) * stride * 2u, &py0);
+            int32_t by_r2 = alloc_ok(vk, (size_t)(T + off) * stride * 2u, &py_r2);
+            int32_t by_m8 = alloc_ok(vk, (size_t)(T + off) * stride * 2u, &py_m8);
             int8_t *w_i8 = (int8_t *)malloc((size_t)N * K);
             uint16_t *sc_f16 = (uint16_t *)malloc((size_t)N * (K / 256u) * 2u);
             uint16_t *y_cpu = (uint16_t *)malloc((size_t)(T + off) * stride * 2u);
@@ -369,40 +469,44 @@ int main(void) {
             }
             for (size_t i = 0; i < (size_t)(T + off) * stride; ++i) {
                 ((uint16_t *)py0)[i] = 0x3F80u;
-                ((uint16_t *)py1)[i] = 0x3F80u;
+                ((uint16_t *)py_r2)[i] = 0x3F80u;
+                ((uint16_t *)py_m8)[i] = 0x3F80u;
                 y_cpu[i] = 0x3F80u;
             }
-            int32_t s_mb  = make_set_ok(vk, VK_PIPE_P953_GEMV_MB,     (int32_t[]){ bx, bw, bw, by0 }, 4);
-            int32_t s_m16 = make_set_ok(vk, VK_PIPE_P953_GEMV_MB_M16, (int32_t[]){ bx, bw, bw, by1 }, 4);
+            int32_t s_mb = make_set_ok(vk, VK_PIPE_P953_GEMV_MB,     (int32_t[]){ bx, bw, bw, by0   }, 4);
+            int32_t s_r2 = make_set_ok(vk, VK_PIPE_P953_GEMV_MB_R2,  (int32_t[]){ bx, bw, bw, by_r2 }, 4);
+            int32_t s_m8 = make_set_ok(vk, VK_PIPE_P953_GEMV_MB_M16, (int32_t[]){ bx, bw, bw, by_m8 }, 4);
 
             if (tf_vk_l0_begin(vk) != 0) return 2;
-            PcQ4SnMb pc0 = { N, K, y_off, 0u, 4u, stride, T, off };
-            tf_vk_l0_dispatch(vk, VK_PIPE_P953_GEMV_MB, s_mb, &pc0, sizeof(pc0), (N + 3u) / 4u, (T + 3u) / 4u, 1u);
-            uint32_t step = (K >= 4096u && T > 256u) ? 256u : T;
-            uint32_t gy = (K == 512u) ? ((N + 3u) / 4u) : ((N + 1u) / 2u);
-            for (uint32_t po = 0; po < T; po += step) {
-                uint32_t pm = (T - po < step) ? (T - po) : step;
-                PcQ4SnMb pc1 = { N, K, y_off, 0u, 4u, stride, pm, off + po };
-                tf_vk_l0_dispatch(vk, VK_PIPE_P953_GEMV_MB_M16, s_m16, &pc1, sizeof(pc1), (pm + 15u) / 16u, gy, 1u);
+            PcQ4SnMb pc = { N, K, y_off, (ci == 1) ? 1u : 0u, 4u, stride, T, off };
+            tf_vk_l0_dispatch(vk, VK_PIPE_P953_GEMV_MB,    s_mb, &pc, sizeof(pc), (N + 3u) / 4u, (T + 3u) / 4u, 1u);
+            tf_vk_l0_dispatch(vk, VK_PIPE_P953_GEMV_MB_R2, s_r2, &pc, sizeof(pc), (N + 3u) / 4u, (T + 3u) / 4u, 1u);
+            if (K >= 1024u) {
+                tf_vk_l0_dispatch(vk, VK_PIPE_P953_GEMV_MB_M16, s_m8, &pc, sizeof(pc), (N + 1u) / 2u, (T + 7u) / 8u, 1u);
             }
             if (tf_vk_l0_submit_wait(vk) != 0) return 2;
 
-            cpu_p953_ref((const float *)px, w_i8, sc_f16, N, K, off, T, y_off, stride, y_cpu);
-            size_t d_gpu = 0, d_cpu = 0, nans = 0;
+            cpu_p953_ref((const float *)px, w_i8, sc_f16, N, K, off, T, y_off, stride, pc.act, 4u, y_cpu);
+            size_t dr2_gpu = 0, dr2_cpu = 0, dm8_gpu = 0, dm8_cpu = 0, nans = 0;
             for (size_t i = 0; i < (size_t)(T + off) * stride; ++i) {
-                uint16_t a = ((uint16_t *)py0)[i], b = ((uint16_t *)py1)[i], cc = y_cpu[i];
-                if (is_bf16_nan_or_inf(a) || is_bf16_nan_or_inf(b)) nans++;
-                if (a != b) d_gpu++;
-                if (b != cc) d_cpu++;
+                uint16_t a = ((uint16_t *)py0)[i], r2v = ((uint16_t *)py_r2)[i], m8v = ((uint16_t *)py_m8)[i], cc = y_cpu[i];
+                if (is_bf16_nan_or_inf(a) || is_bf16_nan_or_inf(r2v) || (K >= 1024u && is_bf16_nan_or_inf(m8v))) nans++;
+                if (a != r2v) dr2_gpu++;
+                if (r2v != cc) dr2_cpu++;
+                if (K >= 1024u) {
+                    if (a != m8v) dm8_gpu++;
+                    if (m8v != cc) dm8_cpu++;
+                }
             }
-            printf("  %s p953_gemv_mb_m16 (N=%u K=%u T=%u) vs_mb_diffs=%zu vs_cpu_diffs=%zu nans=%zu\n",
-                   (d_gpu == 0 && d_cpu == 0 && nans == 0) ? "PASS" : "FAIL", N, K, T, d_gpu, d_cpu, nans);
-            if (d_gpu != 0 || d_cpu != 0 || nans != 0) fails++;
+            printf("  %s p953_mb_r2 & p953_mb_m16 (N=%u K=%u T=%u act=%u) r2_gpu=%zu r2_cpu=%zu m8_gpu=%zu m8_cpu=%zu nans=%zu\n",
+                   (dr2_gpu == 0 && dr2_cpu == 0 && dm8_gpu == 0 && dm8_cpu == 0 && nans == 0) ? "PASS" : "FAIL",
+                   N, K, T, pc.act, dr2_gpu, dr2_cpu, dm8_gpu, dm8_cpu, nans);
+            if (dr2_gpu != 0 || dr2_cpu != 0 || dm8_gpu != 0 || dm8_cpu != 0 || nans != 0) fails++;
             free(w_i8); free(sc_f16); free(y_cpu);
         }
     }
 
-    /* 2. Q4 dense M16 vs MB + CPU ref across K=2048 & K=4096 (act_mode 0 & 1) */
+    /* 4. Q4 dense N-major 2r x 8m vs MB + CPU ref across K=2048 & K=4096 (act_mode 0 & 1) */
     {
         const uint32_t Ks[2] = {2048u, 4096u};
         const uint32_t acts[2] = {0u, 1u};
@@ -430,8 +534,8 @@ int main(void) {
 
             if (tf_vk_l0_begin(vk) != 0) return 2;
             PcQ4SnMb pc = { N, K, y_off, acts[ci], 4u, stride, T, off };
-            tf_vk_l0_dispatch(vk, VK_PIPE_Q4_GEMV_SN_MB, s_mb, &pc, sizeof(pc), (N + 3u) / 4u, (T + 3u) / 4u, 1u);
-            tf_vk_l0_dispatch(vk, VK_PIPE_Q4_GEMV_SN_MB_M16, s_m16, &pc, sizeof(pc), (T + 15u) / 16u, (N + 1u) / 2u, 1u);
+            tf_vk_l0_dispatch(vk, VK_PIPE_Q4_GEMV_SN_MB,     s_mb,  &pc, sizeof(pc), (N + 3u) / 4u, (T + 3u) / 4u, 1u);
+            tf_vk_l0_dispatch(vk, VK_PIPE_Q4_GEMV_SN_MB_M16, s_m16, &pc, sizeof(pc), (N + 1u) / 2u, (T + 7u) / 8u, 1u);
             if (tf_vk_l0_submit_wait(vk) != 0) return 2;
 
             size_t d_gpu = 0, d_cpu = 0, nans = 0;
@@ -455,18 +559,24 @@ int main(void) {
         }
     }
 
-    /* 3 & 4. MoE M16 (both plain and PR 56 sidecar) vs baseline cap=4 across 1P/2P, W0..W3, diverse counts */
+    /* 5, 6 & 7. Round 2 MoE BM<=8 (256t SLM-X) vs baseline cap=4:
+     *   - Asymmetric D=512, MI=256 (catches any D/MI swap bugs)
+     *   - Scattered bijective pr.y permutation (gcd(17, 90) == 1 -> catches pair_off+m vs pr.y bugs)
+     *   - Mixed sidecar ranks across the 8 experts: {0, 32, 64} x {0, 8, 16}
+     *   - Reuses baseline VK_PIPE_TS_SC_PROJ_MB for BM<=8 (and smoke-tests pipe 148 too) */
     {
-        const uint32_t D = 256u, MI = 256u, GU_RANK = 64u, DN_RANK = 16u;
+        const uint32_t D = 512u, MI = 256u, MAX_GU_RANK = 64u, MAX_DN_RANK = 16u;
         static const uint32_t exp_counts[8] = {1u, 5u, 8u, 9u, 13u, 16u, 17u, 21u}; /* 90 pairs total */
+        static const uint32_t exp_gu_rank[8] = {64u, 0u, 32u, 64u, 0u, 64u, 32u, 64u};
+        static const uint32_t exp_dn_rank[8] = {16u, 0u, 8u,  0u, 16u, 16u, 8u, 16u};
         const uint32_t N_EXP = 8u, N_PAIRS = 90u, N_TOK = 24u;
         const uint32_t nb_d = D / 128u, nb_m = MI / 128u;
-        const uint32_t sc_gu_words = 2u * MI * (GU_RANK >> 5u) + D * (GU_RANK >> 5u) + (GU_RANK >> 1u);
-        const uint32_t sc_dn_words = D * (DN_RANK >> 3u) + DN_RANK * (MI >> 3u) + DN_RANK;
-        const uint32_t max_exp_words = (2u * MI * nb_d + D * nb_m) * 14u + sc_gu_words + sc_dn_words;
+        const uint32_t max_sc_gu_w = 2u * MI * (MAX_GU_RANK >> 5u) + D * (MAX_GU_RANK >> 5u) + (MAX_GU_RANK >> 1u);
+        const uint32_t max_sc_dn_w = D * (MAX_DN_RANK >> 3u) + MAX_DN_RANK * (MI >> 3u) + MAX_DN_RANK;
+        const uint32_t max_exp_words = (2u * MI * nb_d + D * nb_m) * 14u + max_sc_gu_w + max_sc_dn_w;
 
         void *px = NULL, *ph0 = NULL, *ph1 = NULL, *py0 = NULL, *py1 = NULL;
-        void *pz0 = NULL, *pz1 = NULL, *pt4 = NULL, *pt16 = NULL, *ppairs = NULL, *psinfo = NULL, *pscinfo = NULL;
+        void *pz0 = NULL, *pz1 = NULL, *pz2 = NULL, *pt4 = NULL, *pt8 = NULL, *ppairs = NULL, *psinfo = NULL, *pscinfo = NULL;
         void *pw[4] = {NULL, NULL, NULL, NULL};
         int32_t bx      = alloc_ok(vk, (size_t)N_TOK * D * 4u, &px);
         int32_t bh0     = alloc_ok(vk, (size_t)N_PAIRS * MI * 4u, &ph0);
@@ -475,8 +585,9 @@ int main(void) {
         int32_t by1     = alloc_ok(vk, (size_t)N_PAIRS * D * 2u, &py1);
         int32_t bz0     = alloc_ok(vk, (size_t)N_PAIRS * 128u * 4u, &pz0);
         int32_t bz1     = alloc_ok(vk, (size_t)N_PAIRS * 128u * 4u, &pz1);
+        int32_t bz2     = alloc_ok(vk, (size_t)N_PAIRS * 128u * 4u, &pz2);
         int32_t bt4     = alloc_ok(vk, (size_t)N_PAIRS * 16u, &pt4);
-        int32_t bt16    = alloc_ok(vk, (size_t)N_PAIRS * 16u, &pt16);
+        int32_t bt8     = alloc_ok(vk, (size_t)N_PAIRS * 16u, &pt8);
         int32_t bpairs  = alloc_ok(vk, (size_t)N_PAIRS * 8u, &ppairs);
         int32_t bsinfo  = alloc_ok(vk, (size_t)N_EXP * 4u, &psinfo);
         int32_t bscinfo = alloc_ok(vk, (size_t)N_EXP * 8u, &pscinfo);
@@ -488,18 +599,19 @@ int main(void) {
         for (size_t i = 0; i < (size_t)N_TOK * D; ++i) ((float *)px)[i] = randf(-1.5f, 1.5f);
 
         uint32_t *sinfo = (uint32_t *)psinfo, *scinfo = (uint32_t *)pscinfo, *pairs = (uint32_t *)ppairs;
-        uint32_t nt4 = 0, nt16 = 0, pcur = 0;
+        uint32_t nt4 = 0, nt8 = 0, pcur = 0;
         for (uint32_t e = 0; e < N_EXP; ++e) {
             uint32_t pl = (e & 1u) + 1u; /* even=1P, odd=2P (counts 5, 9, 16, 21 are 2P!) */
             uint32_t buf_id = e & 3u;
             uint32_t base_w = (e / 4u) * max_exp_words;
             sinfo[e] = (base_w & 0x1FFFFFFFu) | ((pl - 1u) << 30u) | ((buf_id & 1u) << 31u) | (((buf_id >> 1u) & 1u) << 29u);
             for (uint32_t m = 0; m < exp_counts[e]; ++m) {
-                pairs[(pcur + m) * 2u + 0u] = (pcur + m) % N_TOK;
-                pairs[(pcur + m) * 2u + 1u] = pcur + m;
+                uint32_t pidx = pcur + m;
+                pairs[pidx * 2u + 0u] = (pidx * 5u + 1u) % N_TOK;
+                pairs[pidx * 2u + 1u] = (pidx * 17u + 11u) % N_PAIRS; /* bijective scatter! */
             }
-            emit_exact_tiles((uint32_t *)pt4,  &nt4,  e, pcur, exp_counts[e],  4u, 0);
-            emit_exact_tiles((uint32_t *)pt16, &nt16, e, pcur, exp_counts[e], 16u, (pl == 2u));
+            emit_exact_tiles((uint32_t *)pt4, &nt4, e, pcur, exp_counts[e], 4u, 0);
+            emit_exact_tiles((uint32_t *)pt8, &nt8, e, pcur, exp_counts[e], 8u, (pl == 2u));
             pcur += exp_counts[e];
 
             uint32_t *wbuf = (uint32_t *)pw[buf_id] + base_w;
@@ -519,35 +631,41 @@ int main(void) {
                         for (uint32_t j = 0; j < 128u; ++j) { uint32_t rv = xorshift32() & 3u; t128[j] = (rv == 0) ? 0 : (rv == 1 ? 2 : 1); }
                         pack_ptq_plane128(t128, f32_to_f16(randf(0.01f, 0.04f)), dn_w + (r * nb_m + blk) * wbw + 7u * p);
                     }
+            uint32_t gu_r = exp_gu_rank[e], dn_r = exp_dn_rank[e];
             uint32_t sc_off = (2u * MI * nb_d + D * nb_m) * wbw;
             scinfo[e * 2u + 0u] = sc_off;
-            scinfo[e * 2u + 1u] = GU_RANK | (DN_RANK << 16u);
+            scinfo[e * 2u + 1u] = gu_r | (dn_r << 16u);
             uint32_t *scw = wbuf + sc_off;
-            for (uint32_t i = 0; i < 2u * MI * (GU_RANK >> 5u) + D * (GU_RANK >> 5u); ++i) scw[i] = xorshift32();
-            for (uint32_t i = 0; i < (GU_RANK >> 1u); ++i)
-                scw[2u * MI * (GU_RANK >> 5u) + D * (GU_RANK >> 5u) + i] =
-                    (uint32_t)to_bf16(randf(0.001f, 0.004f)) | ((uint32_t)to_bf16(randf(0.001f, 0.004f)) << 16u);
-            uint32_t *dn_sc = scw + sc_gu_words;
-            for (uint32_t i = 0; i < D * (DN_RANK >> 3u) + DN_RANK * (MI >> 3u); ++i) dn_sc[i] = xorshift32();
-            for (uint32_t r = 0; r < DN_RANK; ++r) {
-                float adv = randf(0.0005f, 0.002f);
-                memcpy(&dn_sc[D * (DN_RANK >> 3u) + DN_RANK * (MI >> 3u) + r], &adv, 4);
+            uint32_t sc_gu_words = (gu_r > 0u) ? (2u * MI * (gu_r >> 5u) + D * (gu_r >> 5u) + (gu_r >> 1u)) : 0u;
+            if (gu_r > 0u) {
+                for (uint32_t i = 0; i < 2u * MI * (gu_r >> 5u) + D * (gu_r >> 5u); ++i) scw[i] = xorshift32();
+                for (uint32_t i = 0; i < (gu_r >> 1u); ++i)
+                    scw[2u * MI * (gu_r >> 5u) + D * (gu_r >> 5u) + i] =
+                        (uint32_t)to_bf16(randf(0.001f, 0.004f)) | ((uint32_t)to_bf16(randf(0.001f, 0.004f)) << 16u);
+            }
+            if (dn_r > 0u) {
+                uint32_t *dn_sc = scw + sc_gu_words;
+                for (uint32_t i = 0; i < D * (dn_r >> 3u) + dn_r * (MI >> 3u); ++i) dn_sc[i] = xorshift32();
+                for (uint32_t r = 0; r < dn_r; ++r) {
+                    float adv = randf(0.0005f, 0.002f);
+                    memcpy(&dn_sc[D * (dn_r >> 3u) + dn_r * (MI >> 3u) + r], &adv, 4);
+                }
             }
         }
 
         /* Non-sidecar sets */
-        int32_t s_gu4   = make_set_ok(vk, VK_PIPE_TS_GATE_UP_MB,     (int32_t[]){ bx,  bw[0], bw[1], bt4,  bpairs, bsinfo, bh0, bw[2], bw[3] }, 9);
-        int32_t s_dn4   = make_set_ok(vk, VK_PIPE_TS_DOWN_MB,        (int32_t[]){ bh0, bw[0], bw[1], bt4,  bpairs, bsinfo, by0, bw[2], bw[3] }, 9);
-        int32_t s_gu16  = make_set_ok(vk, VK_PIPE_TS_GATE_UP_MB_M16, (int32_t[]){ bx,  bw[0], bw[1], bt16, bpairs, bsinfo, bh1, bw[2], bw[3] }, 9);
-        int32_t s_dn16  = make_set_ok(vk, VK_PIPE_TS_DOWN_MB_M16,    (int32_t[]){ bh1, bw[0], bw[1], bt16, bpairs, bsinfo, by1, bw[2], bw[3] }, 9);
+        int32_t s_gu4 = make_set_ok(vk, VK_PIPE_TS_GATE_UP_MB,     (int32_t[]){ bx,  bw[0], bw[1], bt4, bpairs, bsinfo, bh0, bw[2], bw[3] }, 9);
+        int32_t s_dn4 = make_set_ok(vk, VK_PIPE_TS_DOWN_MB,        (int32_t[]){ bh0, bw[0], bw[1], bt4, bpairs, bsinfo, by0, bw[2], bw[3] }, 9);
+        int32_t s_gu8 = make_set_ok(vk, VK_PIPE_TS_GATE_UP_MB_M16, (int32_t[]){ bx,  bw[0], bw[1], bt8, bpairs, bsinfo, bh1, bw[2], bw[3] }, 9);
+        int32_t s_dn8 = make_set_ok(vk, VK_PIPE_TS_DOWN_MB_M16,    (int32_t[]){ bh1, bw[0], bw[1], bt8, bpairs, bsinfo, by1, bw[2], bw[3] }, 9);
 
         if (tf_vk_l0_begin(vk) != 0) return 2;
-        PcTsMb pc_gu4  = { nt4,  MI, D, 0u }, pc_dn4  = { nt4,  D, MI, 0u };
-        PcTsMb pc_gu16 = { nt16, MI, D, 0u }, pc_dn16 = { nt16, D, MI, 0u };
-        tf_vk_l0_dispatch(vk, VK_PIPE_TS_GATE_UP_MB,     s_gu4,  &pc_gu4,  sizeof(pc_gu4),  (MI + 1u) / 2u, nt4,  1u);
-        tf_vk_l0_dispatch(vk, VK_PIPE_TS_DOWN_MB,        s_dn4,  &pc_dn4,  sizeof(pc_dn4),  (D + 3u) / 4u,  nt4,  1u);
-        tf_vk_l0_dispatch(vk, VK_PIPE_TS_GATE_UP_MB_M16, s_gu16, &pc_gu16, sizeof(pc_gu16), (MI + 1u) / 2u, nt16, 1u);
-        tf_vk_l0_dispatch(vk, VK_PIPE_TS_DOWN_MB_M16,    s_dn16, &pc_dn16, sizeof(pc_dn16), (D + 3u) / 4u,  nt16, 1u);
+        PcTsMb pc_gu4 = { nt4, MI, D, 0u }, pc_dn4 = { nt4, D, MI, 0u };
+        PcTsMb pc_gu8 = { nt8, MI, D, 0u }, pc_dn8 = { nt8, D, MI, 0u };
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_GATE_UP_MB,     s_gu4, &pc_gu4, sizeof(pc_gu4), (MI + 1u) / 2u, nt4, 1u);
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_DOWN_MB,        s_dn4, &pc_dn4, sizeof(pc_dn4), (D + 3u) / 4u,  nt4, 1u);
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_GATE_UP_MB_M16, s_gu8, &pc_gu8, sizeof(pc_gu8), (MI + 7u) / 8u, nt8, 1u);
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_DOWN_MB_M16,    s_dn8, &pc_dn8, sizeof(pc_dn8), (D + 15u) / 16u, nt8, 1u);
         if (tf_vk_l0_submit_wait(vk) != 0) return 2;
 
         size_t dh = 0, dy = 0, nans = 0;
@@ -561,37 +679,46 @@ int main(void) {
             if (is_bf16_nan_or_inf(a) || is_bf16_nan_or_inf(b)) nans++;
             if (a != b) dy++;
         }
-        printf("  %s moe_ptq_*_mb_m16 vs cap=4 (nt4=%u nt16=%u, 1P+2P, W0..W3) h_diffs=%zu y_diffs=%zu nans=%zu\n",
-               (dh == 0 && dy == 0 && nans == 0) ? "PASS" : "FAIL", nt4, nt16, dh, dy, nans);
+        printf("  %s moe_ptq_*_mb_m16 (256t SLM-X BM<=8 vs cap=4, D=%u MI=%u, scattered pr.y) h_diffs=%zu y_diffs=%zu nans=%zu\n",
+               (dh == 0 && dy == 0 && nans == 0) ? "PASS" : "FAIL", D, MI, dh, dy, nans);
         if (dh != 0 || dy != 0 || nans != 0) fails++;
 
-        /* PR 56 sidecar sets */
-        int32_t s_pgu4  = make_set_ok(vk, VK_PIPE_TS_SC_PROJ_MB,        (int32_t[]){ bx,  bw[0], bw[1], bw[2], bw[3], bt4,  bpairs, bsinfo, bscinfo, bz0 }, 10);
-        int32_t s_pdn4  = make_set_ok(vk, VK_PIPE_TS_SC_PROJ_MB,        (int32_t[]){ bh0, bw[0], bw[1], bw[2], bw[3], bt4,  bpairs, bsinfo, bscinfo, bz0 }, 10);
-        int32_t s_gusc4 = make_set_ok(vk, VK_PIPE_TS_GATE_UP_MB_SC,     (int32_t[]){ bx,  bw[0], bw[1], bt4,  bpairs, bsinfo, bh0, bw[2], bw[3], bscinfo, bz0 }, 11);
-        int32_t s_dnsc4 = make_set_ok(vk, VK_PIPE_TS_DOWN_MB_SC,        (int32_t[]){ bh0, bw[0], bw[1], bt4,  bpairs, bsinfo, by0, bw[2], bw[3], bscinfo, bz0 }, 11);
+        /* PR 56 sidecar sets: Round 2 BM<=8 reuses baseline VK_PIPE_TS_SC_PROJ_MB! */
+        int32_t s_pgu4  = make_set_ok(vk, VK_PIPE_TS_SC_PROJ_MB,        (int32_t[]){ bx,  bw[0], bw[1], bw[2], bw[3], bt4, bpairs, bsinfo, bscinfo, bz0 }, 10);
+        int32_t s_pdn4  = make_set_ok(vk, VK_PIPE_TS_SC_PROJ_MB,        (int32_t[]){ bh0, bw[0], bw[1], bw[2], bw[3], bt4, bpairs, bsinfo, bscinfo, bz0 }, 10);
+        int32_t s_gusc4 = make_set_ok(vk, VK_PIPE_TS_GATE_UP_MB_SC,     (int32_t[]){ bx,  bw[0], bw[1], bt4, bpairs, bsinfo, bh0, bw[2], bw[3], bscinfo, bz0 }, 11);
+        int32_t s_dnsc4 = make_set_ok(vk, VK_PIPE_TS_DOWN_MB_SC,        (int32_t[]){ bh0, bw[0], bw[1], bt4, bpairs, bsinfo, by0, bw[2], bw[3], bscinfo, bz0 }, 11);
 
-        int32_t s_pgu16  = make_set_ok(vk, VK_PIPE_TS_SC_PROJ_MB_M16,    (int32_t[]){ bx,  bw[0], bw[1], bw[2], bw[3], bt16, bpairs, bsinfo, bscinfo, bz1 }, 10);
-        int32_t s_pdn16  = make_set_ok(vk, VK_PIPE_TS_SC_PROJ_MB_M16,    (int32_t[]){ bh1, bw[0], bw[1], bw[2], bw[3], bt16, bpairs, bsinfo, bscinfo, bz1 }, 10);
-        int32_t s_gusc16 = make_set_ok(vk, VK_PIPE_TS_GATE_UP_MB_M16_SC, (int32_t[]){ bx,  bw[0], bw[1], bt16, bpairs, bsinfo, bh1, bw[2], bw[3], bscinfo, bz1 }, 11);
-        int32_t s_dnsc16 = make_set_ok(vk, VK_PIPE_TS_DOWN_MB_M16_SC,    (int32_t[]){ bh1, bw[0], bw[1], bt16, bpairs, bsinfo, by1, bw[2], bw[3], bscinfo, bz1 }, 11);
+        int32_t s_pgu8  = make_set_ok(vk, VK_PIPE_TS_SC_PROJ_MB,        (int32_t[]){ bx,  bw[0], bw[1], bw[2], bw[3], bt8, bpairs, bsinfo, bscinfo, bz1 }, 10);
+        int32_t s_pdn8  = make_set_ok(vk, VK_PIPE_TS_SC_PROJ_MB,        (int32_t[]){ bh1, bw[0], bw[1], bw[2], bw[3], bt8, bpairs, bsinfo, bscinfo, bz1 }, 10);
+        int32_t s_gusc8 = make_set_ok(vk, VK_PIPE_TS_GATE_UP_MB_M16_SC, (int32_t[]){ bx,  bw[0], bw[1], bt8, bpairs, bsinfo, bh1, bw[2], bw[3], bscinfo, bz1 }, 11);
+        int32_t s_dnsc8 = make_set_ok(vk, VK_PIPE_TS_DOWN_MB_M16_SC,    (int32_t[]){ bh1, bw[0], bw[1], bt8, bpairs, bsinfo, by1, bw[2], bw[3], bscinfo, bz1 }, 11);
+
+        int32_t s_pgu8_abi = make_set_ok(vk, VK_PIPE_TS_SC_PROJ_MB_M16, (int32_t[]){ bx,  bw[0], bw[1], bw[2], bw[3], bt8, bpairs, bsinfo, bscinfo, bz2 }, 10);
 
         memset(pz0, 0, (size_t)N_PAIRS * 128u * 4u);
         memset(pz1, 0, (size_t)N_PAIRS * 128u * 4u);
+        memset(pz2, 0, (size_t)N_PAIRS * 128u * 4u);
         if (tf_vk_l0_begin(vk) != 0) return 2;
-        PcScProjMb pp_gu4  = { nt4,  D, MI, 0u, 0u }, pp_dn4  = { nt4,  MI, D, 1u, 0u };
-        PcScProjMb pp_gu16 = { nt16, D, MI, 0u, 0u }, pp_dn16 = { nt16, MI, D, 1u, 0u };
-        tf_vk_l0_dispatch(vk, VK_PIPE_TS_SC_PROJ_MB,        s_pgu4,   &pp_gu4,  sizeof(pp_gu4),  GU_RANK >> 5u, nt4,  1u);
-        tf_vk_l0_dispatch(vk, VK_PIPE_TS_GATE_UP_MB_SC,     s_gusc4,  &pc_gu4,  sizeof(pc_gu4),  (MI + 1u) / 2u, nt4, 1u);
-        tf_vk_l0_dispatch(vk, VK_PIPE_TS_SC_PROJ_MB,        s_pdn4,   &pp_dn4,  sizeof(pp_dn4),  DN_RANK >> 1u, nt4,  1u);
-        tf_vk_l0_dispatch(vk, VK_PIPE_TS_DOWN_MB_SC,        s_dnsc4,  &pc_dn4,  sizeof(pc_dn4),  (D + 3u) / 4u,  nt4, 1u);
-        tf_vk_l0_dispatch(vk, VK_PIPE_TS_SC_PROJ_MB_M16,    s_pgu16,  &pp_gu16, sizeof(pp_gu16), GU_RANK >> 5u, nt16, 1u);
-        tf_vk_l0_dispatch(vk, VK_PIPE_TS_GATE_UP_MB_M16_SC, s_gusc16, &pc_gu16, sizeof(pc_gu16), (MI + 1u) / 2u, nt16, 1u);
-        tf_vk_l0_dispatch(vk, VK_PIPE_TS_SC_PROJ_MB_M16,    s_pdn16,  &pp_dn16, sizeof(pp_dn16), DN_RANK >> 1u, nt16, 1u);
-        tf_vk_l0_dispatch(vk, VK_PIPE_TS_DOWN_MB_M16_SC,    s_dnsc16, &pc_dn16, sizeof(pc_dn16), (D + 3u) / 4u,  nt16, 1u);
+        PcScProjMb pp_gu4 = { nt4, D, MI, 0u, 0u }, pp_dn4 = { nt4, MI, D, 1u, 0u };
+        PcScProjMb pp_gu8 = { nt8, D, MI, 0u, 0u }, pp_dn8 = { nt8, MI, D, 1u, 0u };
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_SC_PROJ_MB,        s_pgu4,     &pp_gu4, sizeof(pp_gu4), MAX_GU_RANK >> 5u, nt4, 1u);
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_GATE_UP_MB_SC,     s_gusc4,    &pc_gu4, sizeof(pc_gu4), (MI + 1u) / 2u,    nt4, 1u);
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_SC_PROJ_MB,        s_pdn4,     &pp_dn4, sizeof(pp_dn4), MAX_DN_RANK >> 1u, nt4, 1u);
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_DOWN_MB_SC,        s_dnsc4,    &pc_dn4, sizeof(pc_dn4), (D + 3u) / 4u,     nt4, 1u);
+
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_SC_PROJ_MB,        s_pgu8,     &pp_gu8, sizeof(pp_gu8), MAX_GU_RANK >> 5u, nt8, 1u);
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_SC_PROJ_MB_M16,    s_pgu8_abi, &pp_gu8, sizeof(pp_gu8), MAX_GU_RANK >> 5u, nt8, 1u);
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_GATE_UP_MB_M16_SC, s_gusc8,    &pc_gu8, sizeof(pc_gu8), (MI + 7u) / 8u,    nt8, 1u);
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_SC_PROJ_MB,        s_pdn8,     &pp_dn8, sizeof(pp_dn8), MAX_DN_RANK >> 1u, nt8, 1u);
+        tf_vk_l0_dispatch(vk, VK_PIPE_TS_DOWN_MB_M16_SC,    s_dnsc8,    &pc_dn8, sizeof(pc_dn8), (D + 15u) / 16u,   nt8, 1u);
         if (tf_vk_l0_submit_wait(vk) != 0) return 2;
 
+        size_t dz_abi = 0;
         dh = 0; dy = 0; nans = 0;
+        for (size_t i = 0; i < (size_t)N_PAIRS * 128u; ++i) {
+            if (f32_bits(((float *)pz1)[i]) != f32_bits(((float *)pz2)[i])) dz_abi++;
+        }
         for (size_t i = 0; i < (size_t)N_PAIRS * MI; ++i) {
             float a = ((float *)ph0)[i], b = ((float *)ph1)[i];
             if (is_f32_nan_or_inf(a) || is_f32_nan_or_inf(b)) nans++;
@@ -602,13 +729,14 @@ int main(void) {
             if (is_bf16_nan_or_inf(a) || is_bf16_nan_or_inf(b)) nans++;
             if (a != b) dy++;
         }
-        printf("  %s moe_ptq_*_mb_m16_sc vs cap=4 (nt4=%u nt16=%u, PR56 sidecars) h_diffs=%zu y_diffs=%zu nans=%zu\n",
-               (dh == 0 && dy == 0 && nans == 0) ? "PASS" : "FAIL", nt4, nt16, dh, dy, nans);
-        if (dh != 0 || dy != 0 || nans != 0) fails++;
+        printf("  %s moe_ptq_*_mb_m16_sc (256t SLM-X BM<=8 + baseline sc_proj, mixed ranks, scattered pr.y) h_diffs=%zu y_diffs=%zu abi_z_diffs=%zu nans=%zu\n",
+               (dh == 0 && dy == 0 && dz_abi == 0 && nans == 0) ? "PASS" : "FAIL", dh, dy, dz_abi, nans);
+        if (dh != 0 || dy != 0 || dz_abi != 0 || nans != 0) fails++;
     }
 
     tf_vk_l0_close(vk);
-    free(w_p953_mb); free(w_p953_m16); free(w_q4_mb); free(w_q4_m16);
+    free(w_p953_mb); free(w_p953_m16); free(w_p953_r2); free(w_p953_sn64);
+    free(w_q4_mb); free(w_q4_m16);
     free(w_gu_mb); free(w_dn_mb); free(w_gu_sc); free(w_dn_sc); free(w_scp_mb);
     free(w_gu_m16); free(w_dn_m16); free(w_gu_m16_sc); free(w_dn_m16_sc); free(w_scp_m16);
 
@@ -616,6 +744,6 @@ int main(void) {
         fprintf(stderr, "FAIL: %d Vulkan 0-bit check(s) failed\n", fails);
         return 1;
     }
-    printf("PASS: all TF_VK_PREFILL_EXACT_M16 Vulkan 0-bit-diff checks passed!\n");
+    printf("PASS: all TF_VK_PREFILL_EXACT_M16 Round 2 Vulkan 0-bit-diff checks passed!\n");
     return 0;
 }
