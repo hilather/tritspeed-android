@@ -224,7 +224,7 @@ export fn tf_vk_state_save(path_c: ?[*:0]const u8) i64 {
         std.debug.print("VK_STATE_SAVE_ERROR {s}\n", .{@errorName(err)});
         return if (err == error.NothingToSave) -1 else -3;
     };
-    std.debug.print("VK_STATE_SAVED tokens={d} bytes={d}\n", .{ eng.stepped_len, n });
+    std.debug.print("VK_STATE_SAVED tokens={d} bytes={d} snaps={d}\n", .{ eng.stepped_len, n, eng.snapshotCount() });
     return @intCast(n);
 }
 
@@ -244,7 +244,7 @@ export fn tf_vk_state_load(path_c: ?[*:0]const u8) i64 {
                 state_load_outcome.store(rc, .release);
                 return rc;
             };
-            std.debug.print("VK_STATE_LOADED tokens={d}\n", .{n});
+            std.debug.print("VK_STATE_LOADED tokens={d} snaps={d}\n", .{ n, eng.snapshotCount() });
             state_load_outcome.store(n, .release);
             return n;
         }
@@ -498,7 +498,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             pending_state = null;
             defer std.heap.c_allocator.free(ps);
             if (eng.loadState(a, ps, state_sig)) |n| {
-                std.debug.print("VK_STATE_LOADED tokens={d} (deferred)\n", .{n});
+                std.debug.print("VK_STATE_LOADED tokens={d} snaps={d} (deferred)\n", .{ n, eng.snapshotCount() });
                 state_load_outcome.store(n, .release);
             } else |err| {
                 std.debug.print("VK_STATE_LOAD_ERROR {s} (deferred)\n", .{@errorName(err)});
@@ -545,18 +545,33 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     }
     eng.setDryConfig(dry_cfg, dry_breakers[0..n_dry_breakers]);
 
-    // Multi-turn KV/GDN prefix reuse: if the new prompt extends the exact stepped token history,
-    // skip reset() and only prefill the new suffix tokens!
+    // Multi-turn KV/GDN prefix reuse:
+    // 1. Exact suffix reuse if the new prompt extends the full stepped token history.
+    // 2. Opt-in cross-turn snapshot rollback (TF_VK_CROSS_TURN_REUSE=1): roll back to the newest
+    //    answer-start snapshot at or below LCP(ids, stepped_ids) (KV by truncation, GDN/MTP by copy).
     var prefill_start: usize = 0;
+    var snapshot_pos: usize = 0;
+    var snapshot_saved: usize = 0;
     const prev_len: usize = eng.stepped_len;
     const disable_reuse = blk: {
         if (std.c.getenv("TF_VK_DISABLE_PREFIX_REUSE")) |v| break :blk std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1';
         break :blk false;
     };
+    const cross_turn = !disable_reuse and engine_mod.envCrossTurnReuse();
     if (!disable_reuse and prev_len > 0 and ids.len > prev_len and eng.pos == prev_len and std.mem.eql(u32, ids[0..prev_len], eng.stepped_ids[0..prev_len]) and (!eng.has_mtp or eng.mtp_pos + 1 == prev_len)) {
         prefill_start = prev_len;
         if (eng.has_mtp) {
             try eng.mtpAbsorbSaved(ids[prefill_start]);
+        }
+    } else if (!disable_reuse and cross_turn) {
+        if (try eng.tryRollbackSnapshot(ids)) |spos| {
+            prefill_start = spos;
+            snapshot_pos = spos;
+            if (eng.has_mtp) {
+                try eng.mtpAbsorbSaved(ids[prefill_start]);
+            }
+        } else {
+            eng.reset();
         }
     } else {
         eng.reset();
@@ -628,76 +643,152 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const loads_pre = eng.ec.loads;
     var chunked_tokens: usize = 0;
     const chunk_max: usize = eng.prefillChunkTokens();
-    var ck_i: usize = prefill_start;
-    if (chunk_max > 0 and ids.len > prefill_start) {
-        const n_new = ids.len - prefill_start;
-        const body = if (eng.has_mtp) 2 * ((n_new - 1) / 2) else n_new - 1;
-        const body_end = prefill_start + body;
-        while (ck_i < body_end) {
-            if (stopped.load(.acquire)) return;
-            const n = @min(chunk_max, body_end - ck_i);
-            try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
-            ck_i += n;
-            const pace = read_pace_ms.load(.acquire);
-            if (pace > 0 and ck_i < body_end) {
-                var waited: u32 = 0;
-                while (waited < pace and !stopped.load(.acquire)) : (waited += 50) {
-                    perf.posixSleepNs({}, @as(u64, @min(50, pace - waited)) * 1_000_000);
+
+    const PrefillSegOut = struct {
+        next_tok: u32 = 0,
+        last_stream_idx: u32 = 0,
+        chunked: usize = 0,
+        aborted: bool = false,
+    };
+    const prefillSegment = struct {
+        fn call(
+            e: *engine_mod.VkQwen4Engine,
+            prompt_ids: []const u32,
+            seg_start: usize,
+            seg_end: usize,
+            want_logits: bool,
+            ck_max: usize,
+            sha_on: bool,
+            sha_ctx: *std.crypto.hash.sha2.Sha256,
+        ) !PrefillSegOut {
+            var out: PrefillSegOut = .{};
+            var ck_i: usize = seg_start;
+            if (ck_max > 0 and seg_end > seg_start) {
+                const n_new = seg_end - seg_start;
+                const body = if (e.has_mtp) 2 * ((n_new - 1) / 2) else n_new - 1;
+                const body_end = seg_start + body;
+                while (ck_i < body_end) {
+                    if (stopped.load(.acquire)) {
+                        out.aborted = true;
+                        return out;
+                    }
+                    const n = @min(ck_max, body_end - ck_i);
+                    try e.prefillChunk(prompt_ids[ck_i .. ck_i + n], prompt_ids[ck_i + n]);
+                    ck_i += n;
+                    const pace = read_pace_ms.load(.acquire);
+                    if (pace > 0 and ck_i < body_end) {
+                        var waited: u32 = 0;
+                        while (waited < pace and !stopped.load(.acquire)) : (waited += 50) {
+                            perf.posixSleepNs({}, @as(u64, @min(50, pace - waited)) * 1_000_000);
+                        }
+                    }
+                    // Prompt progress for the app's "Reading the file: X of N tokens" line, once per chunk.
+                    publishPromptProgress(ck_i);
                 }
+                out.chunked = body;
             }
-            // Prompt progress for the app's "Reading the file: X of N tokens" line, once per chunk.
-            publishPromptProgress(ck_i);
+            if (e.has_mtp) {
+                var i: usize = ck_i;
+                while (i < seg_end) {
+                    if (stopped.load(.acquire)) {
+                        out.aborted = true;
+                        return out;
+                    }
+                    if (i + 1 < seg_end) {
+                        const is_last = (i + 2 == seg_end);
+                        const pr = try e.stepPair(prompt_ids[i], prompt_ids[i + 1], true, want_logits and is_last);
+                        try e.mtpAbsorb(0, prompt_ids[i + 1]);
+                        if (is_last) {
+                            out.next_tok = pr.id1;
+                            out.last_stream_idx = 1;
+                            if (want_logits and sha_on) sha_ctx.update(std.mem.sliceAsBytes(e.b_logits.asU16()[e.VOCAB .. 2 * e.VOCAB]));
+                        } else {
+                            try e.mtpAbsorb(1, prompt_ids[i + 2]);
+                        }
+                        i += 2;
+                        if ((i - ck_i) % 32 == 0) publishPromptProgress(i);
+                    } else {
+                        const pr = try e.stepPair(prompt_ids[i], prompt_ids[i], false, want_logits);
+                        out.next_tok = pr.id0;
+                        out.last_stream_idx = 0;
+                        if (want_logits and sha_on) sha_ctx.update(std.mem.sliceAsBytes(e.b_logits.asU16()[0..e.VOCAB]));
+                        i += 1;
+                    }
+                }
+            } else {
+                for (prompt_ids[ck_i..seg_end], ck_i..) |pid, i| {
+                    if (stopped.load(.acquire)) {
+                        out.aborted = true;
+                        return out;
+                    }
+                    const is_last = (i + 1 == seg_end);
+                    out.next_tok = try e.step(pid, want_logits and is_last);
+                }
+                if (want_logits and sha_on) sha_ctx.update(std.mem.sliceAsBytes(e.b_logits.asU16()[0..e.VOCAB]));
+            }
+            return out;
         }
-        chunked_tokens = body;
+    }.call;
+
+    const think_start_id = tokenizer.specialTokenId("<think>");
+    const im_start_id = tokenizer.specialTokenId("<|im_start|>");
+    const snap_target: usize = if (cross_turn)
+        engine_mod.turn_snapshot.findAnswerStartPos(ids, think_start_id, im_start_id, eng.has_mtp)
+    else
+        0;
+
+    if (cross_turn and snap_target > prefill_start and snap_target < ids.len) {
+        // Phase 1: prefill up to the answer-start boundary (before trailing <think> opener),
+        // capture non-KV snapshot, then bridge MTP and finish the remaining opener tokens.
+        const seg1 = try prefillSegment(eng, ids, prefill_start, snap_target, false, chunk_max, false, &sha);
+        chunked_tokens += seg1.chunked;
+        if (seg1.aborted) return;
+        if (eng.captureSnapshot(seg1.last_stream_idx)) |sp| {
+            snapshot_saved = sp;
+        } else |err| {
+            std.debug.print("VK_SNAPSHOT_WARN capture failed: {s}\n", .{@errorName(err)});
+        }
+        if (eng.has_mtp) {
+            try eng.mtpAbsorb(seg1.last_stream_idx, ids[snap_target]);
+        }
+        const seg2 = try prefillSegment(eng, ids, snap_target, ids.len, true, chunk_max, do_sha, &sha);
+        chunked_tokens += seg2.chunked;
+        if (seg2.aborted) return;
+        next_tok = seg2.next_tok;
+        last_stream_idx = seg2.last_stream_idx;
+    } else {
+        const seg = try prefillSegment(eng, ids, prefill_start, ids.len, true, chunk_max, do_sha, &sha);
+        chunked_tokens += seg.chunked;
+        if (seg.aborted) return;
+        next_tok = seg.next_tok;
+        last_stream_idx = seg.last_stream_idx;
+        if (cross_turn and snap_target == ids.len and snap_target > prefill_start) {
+            if (eng.captureSnapshot(last_stream_idx)) |sp| {
+                snapshot_saved = sp;
+            } else |err| {
+                std.debug.print("VK_SNAPSHOT_WARN capture failed: {s}\n", .{@errorName(err)});
+            }
+        }
     }
 
     if (eng.has_mtp) {
-        var i: usize = ck_i;
-        while (i < ids.len) {
-            if (stopped.load(.acquire)) return;
-            if (i + 1 < ids.len) {
-                const is_last = (i + 2 == ids.len);
-                const pr = try eng.stepPair(ids[i], ids[i + 1], true, is_last);
-                try eng.mtpAbsorb(0, ids[i + 1]);
-                if (is_last) {
-                    next_tok = pr.id1;
-                    last_stream_idx = 1;
-                    if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[eng.VOCAB .. 2 * eng.VOCAB]));
-                } else {
-                    try eng.mtpAbsorb(1, ids[i + 2]);
-                }
-                i += 2;
-                if ((i - ck_i) % 32 == 0) publishPromptProgress(i);
-            } else {
-                const pr = try eng.stepPair(ids[i], ids[i], false, true);
-                next_tok = pr.id0;
-                last_stream_idx = 0;
-                if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
-                i += 1;
-            }
-        }
         if (!isEos(next_tok, eos_im_end, eos_eot) and max_tokens > 1) {
             draft_tok = try eng.mtpDraft(last_stream_idx, next_tok);
             has_draft = true;
         } else {
             eng.mtpSaveLastStreams(last_stream_idx);
         }
-    } else {
-        for (ids[ck_i..], ck_i..) |pid, i| {
-            if (stopped.load(.acquire)) return;
-            const is_last = (i + 1 == ids.len);
-            next_tok = try eng.step(pid, is_last);
-        }
-        if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
     }
     const t_prefilled = nowNs();
     const prefill_toks: u32 = @intCast(ids.len - prefill_start);
     const prefill_ms = (t_prefilled - t_loaded) / 1_000_000;
     const prefill_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(prefill_toks)) * 1000.0 / @as(f64, @floatFromInt(prefill_ms)) else 0.0;
-    std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_expert_loads={d}\n", .{
+    std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} snapshot_pos={d} snapshot_saved={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_expert_loads={d}\n", .{
         (t_loaded - t_load0) / 1_000_000,
         prefill_toks,
         prefill_start,
+        snapshot_pos,
+        snapshot_saved,
         prefill_ms,
         prefill_tps,
         @intFromBool(eng.has_mtp),
