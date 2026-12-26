@@ -10572,7 +10572,7 @@ pub const VkQwen4Engine = struct {
         const submits_per_tok: f64 = @as(f64, @floatFromInt(total_submits)) / tok_denom;
         const ms_per_tok: f64 = if (gen_tokens > 1) @as(f64, @floatFromInt(dec_ms)) / @as(f64, @floatFromInt(gen_tokens - 1)) else @as(f64, @floatFromInt(dec_ms));
         std.debug.print(
-            "VK_HOST_GAP steps={d} tokens={d} begin_ms={d:.2} rec_ms={d:.2} end_ms={d:.2} submit_ms={d:.2} wait_ms={d:.2} aux_ms={d:.2} emb_ple_ms={d:.2} plan_ms={d:.2} ufs_io_ms={d:.2} chain_post_ms={d:.2} mtp_ms={d:.2} post_step_ms={d:.2} post_sha_ms={d:.2} post_dec_ms={d:.2} post_cb_ms={d:.2} post_other_ms={d:.2} submits={d:.2} aux_submits={d:.2} aux2_submits={d:.2} submits_per_tok={d:.2} ms_per_tok={d:.2} gpu_busy_ms={d:.2} gpu_idle_step_ms={d:.2} gpu_idle_all_ms={d:.2} gpu_wait_oh_ms={d:.2} gpu_busy_per_tok={d:.2} gpu_idle_per_tok={d:.2} post_step_per_tok={d:.2} post_sha_per_tok={d:.2} post_dec_per_tok={d:.2} post_cb_per_tok={d:.2} flash_read_per_tok={d:.2} one_submit={d}/{d} chain_exec={d}/{d} wave_splits={d} evict_scans={d:.1} evict_slots={d:.0} set_skip={d} prime_pct={d:.1}\n",
+            "VK_HOST_GAP steps={d} tokens={d} begin_ms={d:.2} rec_ms={d:.2} end_ms={d:.2} submit_ms={d:.2} wait_ms={d:.2} aux_ms={d:.2} emb_ple_ms={d:.2} plan_ms={d:.2} ufs_io_ms={d:.2} chain_post_ms={d:.2} mtp_ms={d:.2} post_step_ms={d:.2} post_sha_ms={d:.2} post_dec_ms={d:.2} post_cb_ms={d:.2} post_other_ms={d:.2} submits={d:.2} aux_submits={d:.2} aux2_submits={d:.2} ",
             .{
                 units,
                 gen_tokens,
@@ -10595,6 +10595,11 @@ pub const VkQwen4Engine = struct {
                 @as(f64, @floatFromInt(ht.submits)) / denom,
                 @as(f64, @floatFromInt(ht.aux_submits)) / denom,
                 @as(f64, @floatFromInt(ht.aux2_submits)) / denom,
+            },
+        );
+        std.debug.print(
+            "submits_per_tok={d:.2} ms_per_tok={d:.2} gpu_busy_ms={d:.2} gpu_idle_step_ms={d:.2} gpu_idle_all_ms={d:.2} gpu_wait_oh_ms={d:.2} gpu_busy_per_tok={d:.2} gpu_idle_per_tok={d:.2} post_step_per_tok={d:.2} post_sha_per_tok={d:.2} post_dec_per_tok={d:.2} post_cb_per_tok={d:.2} flash_read_per_tok={d:.2} one_submit={d}/{d} chain_exec={d}/{d} wave_splits={d} evict_scans={d:.1} evict_slots={d:.0} set_skip={d} prime_pct={d:.1}\n",
+            .{
                 submits_per_tok,
                 ms_per_tok,
                 ms(ht.gpu_busy_ns, denom),
