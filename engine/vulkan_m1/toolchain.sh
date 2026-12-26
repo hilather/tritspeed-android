@@ -78,6 +78,16 @@ compile_shaders() {
       "$ROOT/vulkan_m1/shaders/$base.comp" \
       -o "$ROOT/vulkan_m1/shaders/spv/${base}_bc.spv"
   done
+  for base in \
+    moe_ptq_gate_up_mb moe_ptq_down_mb \
+    moe_ptq_gate_up_mb_sc moe_ptq_down_mb_sc; do
+    "$GLSLC" --target-env=vulkan1.2 -O -DTS_EXACT_MB=1 \
+      "$ROOT/vulkan_m1/shaders/$base.comp" \
+      -o "$ROOT/vulkan_m1/shaders/spv/${base}_exact.spv"
+    "$GLSLC" --target-env=vulkan1.2 -O -DTS_BITCOS_1P=1 -DTS_EXACT_MB=1 \
+      "$ROOT/vulkan_m1/shaders/$base.comp" \
+      -o "$ROOT/vulkan_m1/shaders/spv/${base}_bc_exact.spv"
+  done
 }
 
 # write_libc <api level> <file>: the libc description Zig needs to link against the NDK's Bionic.

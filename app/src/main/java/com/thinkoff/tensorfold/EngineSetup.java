@@ -574,32 +574,20 @@ final class EngineSetup {
     }
 
     static final int MAX_CTX = 4096, MAX_REPLY = 2048;
-    /** Default prompt cap when web tools aren't configured for larger page excerpts. */
-    private static final int PROMPT_CAP = 1792;
 
-    /** Prompt tokens that fit next to a reply of this length; 64 are kept spare for the chat template. */
+    /** Prompt tokens that fit next to a reply of this length in the default window; 64 are kept spare for the chat template. */
     static int promptBudget(int replyTokens) {
-        return Math.min(PROMPT_CAP, MAX_CTX - replyTokens) - 64;
+        return promptBudget(replyTokens, 0, MAX_CTX, false);
     }
 
-    /**
-     * Prompt token budget taking into account a user-configured web fetch char limit.
-     * When webMaxChars > 4000, opens the prompt cap up to the engine's actual available context
-     * (MAX_CTX - max(256, replyTokens) - 64) so larger fetched pages fit instead of being truncated.
-     */
+    /** Prompt token budget in the default window (webMaxChars kept for call-site compatibility). */
     static int promptBudget(int replyTokens, int webMaxChars) {
-        int base = promptBudget(replyTokens);
-        if (webMaxChars <= 4000) return base;
-        int neededCap = Math.min(MAX_CTX - 256, Math.max(PROMPT_CAP, (webMaxChars / 3) + 768));
-        return Math.min(neededCap, MAX_CTX - replyTokens) - 64;
+        return promptBudget(replyTokens, webMaxChars, MAX_CTX, false);
     }
 
-    /** Prompt budget for a configurable context window (4,096..32,768) and optional attachment/web usage. */
+    /** Prompt budget for a configurable context window (4,096..32,768): always win - max(256, replyTokens) - 64. */
     static int promptBudget(int replyTokens, int webMaxChars, int windowCtx, boolean hasAttachment) {
         int win = ContextWindow.normalize(windowCtx);
-        if (win == MAX_CTX && !hasAttachment) {
-            return promptBudget(replyTokens, webMaxChars);
-        }
         return Math.max(256, win - Math.max(256, replyTokens) - 64);
     }
 

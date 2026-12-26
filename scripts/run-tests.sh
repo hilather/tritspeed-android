@@ -251,11 +251,16 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         engine/vulkan_m1/router_override.zig \
         engine/vulkan_m1/ts_pack.zig \
         engine/vulkan_m1/ts_sidecar.zig \
+        engine/vulkan_m1/turn_snapshot.zig \
         engine/vulkan_m1/vk_batch_selftest.zig \
         engine/zig/src/families/flashnext/ngram_geometry.zig; do
         echo "zig test $tf"
         "$ZIG" test -lc "$tf"
     done
+    if command -v python3 >/dev/null 2>&1; then
+        echo "python host test tests/turn_snapshot_host_test.py"
+        python3 -I -B tests/turn_snapshot_host_test.py
+    fi
     if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy" >/dev/null 2>&1; then
         echo "cross-language sidecar pack test (build_sinkguard_pack.py -> ts_sidecar.zig)"
         sc_dir="$out/ts_sidecar_selftest"
@@ -316,6 +321,11 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
             echo "c test tests/ts_bitcos_vk_test.c"
             "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/ts_bitcos_vk_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_bitcos_vk_test"
             env $vk_env "$out/ts_bitcos_vk_test"
+        fi
+        if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_mb_exact.spv ] && [ -f tests/ts_mb_exact_vk_test.c ]; then
+            echo "c test tests/ts_mb_exact_vk_test.c"
+            "$ZIG" cc -O2 -Wall -Wextra -Werror -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/ts_mb_exact_vk_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_mb_exact_vk_test"
+            env $vk_env "$out/ts_mb_exact_vk_test"
         fi
     fi
 else
