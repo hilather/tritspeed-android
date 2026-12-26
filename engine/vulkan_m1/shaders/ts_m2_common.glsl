@@ -51,6 +51,8 @@ vec4 lane_trits_swar(uint wv, LaneMap m) {
     return vec4(float(e & 3u), float(o & 3u), float(e >> 16u), float(o >> 16u));
 }
 
+#include "ts_exact_dot.glsl"
+
 #define TS_LOAD_W(BUF, IDX) ((BUF == 0u) ? W0[IDX] : (BUF == 1u) ? W1[IDX] : (BUF == 2u) ? W2[IDX] : W3[IDX])
 
 #define TS_ROW_P1(BUF, ROW, PO, TWO, RA_C, RB_C)                                                                    \
@@ -58,28 +60,20 @@ vec4 lane_trits_swar(uint wv, LaneMap m) {
         uint b = (ROW) + (PO);                                                                                      \
         float d = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                                  \
         vec4 t = lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m);                                                    \
-        RA_C = fma(dot(t, xa) - sa, d, RA_C);                                                                       \
-        if (TWO) RB_C = fma(dot(t, xb) - sb, d, RB_C);                                                              \
+        RA_C = ts_p1_accum(RA_C, t, xa, sa, d);                                                                     \
+        if (TWO) RB_C = ts_p1_accum(RB_C, t, xb, sb, d);                                                            \
     }
 
-#define TS_ROW_P2_TWO(BUF, ROW, BO, RA_C, RB_C)                                                                     \
+#define TS_ROW_P2(BUF, ROW, BO, TWO, RA_C, RB_C)                                                                    \
     {                                                                                                               \
         uint b = (ROW) + (BO);                                                                                      \
-        float d1 = unpackHalf2x16(TS_LOAD_W(BUF, b + 13u) >> 16u).x;                                                \
-        vec4 w = lane_trits_swar(TS_LOAD_W(BUF, b + 7u + m.word), m) * d1;                                          \
         float d0 = unpackHalf2x16(TS_LOAD_W(BUF, b + 6u) >> 16u).x;                                                 \
-        w = fma(lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m), vec4(d0), w);                                       \
-        float ds = d0 + d1;                                                                                         \
-        RA_C = fma(-sa, ds, RA_C);                                                                                  \
-        RA_C = fma(w.x, xa.x, RA_C);                                                                                \
-        RA_C = fma(w.y, xa.y, RA_C);                                                                                \
-        RA_C = fma(w.z, xa.z, RA_C);                                                                                \
-        RA_C = fma(w.w, xa.w, RA_C);                                                                                \
-        RB_C = fma(-sb, ds, RB_C);                                                                                  \
-        RB_C = fma(w.x, xb.x, RB_C);                                                                                \
-        RB_C = fma(w.y, xb.y, RB_C);                                                                                \
-        RB_C = fma(w.z, xb.z, RB_C);                                                                                \
-        RB_C = fma(w.w, xb.w, RB_C);                                                                                \
+        float d1 = unpackHalf2x16(TS_LOAD_W(BUF, b + 13u) >> 16u).x;                                                \
+        vec4 w = ts_p2_weight(lane_trits_swar(TS_LOAD_W(BUF, b + m.word), m), d0,                                   \
+                              lane_trits_swar(TS_LOAD_W(BUF, b + 7u + m.word), m), d1);                             \
+        float ds = ts_p2_dsum(d0, d1);                                                                              \
+        RA_C = ts_p2_accum(RA_C, w, xa, sa, ds);                                                                    \
+        if (TWO) RB_C = ts_p2_accum(RB_C, w, xb, sb, ds);                                                           \
     }
 
 #define TS_ROWS4_BODY(PL, TWO, BUF)                                                                                \
@@ -87,22 +81,19 @@ vec4 lane_trits_swar(uint wv, LaneMap m) {
     for (uint blk = 0u; blk < nb; ++blk) {                                                                          \
         vec4 xa = XV(xa4 + blk * 32u + lane);                                                                       \
         vec4 xb = TWO ? XV(xb4 + blk * 32u + lane) : vec4(0.0);                                                     \
-        float sa = (xa.x + xa.y) + (xa.z + xa.w);                                                                   \
-        float sb = TWO ? ((xb.x + xb.y) + (xb.z + xb.w)) : 0.0;                                                     \
+        float sa = ts_sum4(xa);                                                                                     \
+        float sb = TWO ? ts_sum4(xb) : 0.0;                                                                         \
         uint bo = blk * bw;                                                                                         \
-        if (PL == 2u && TWO) {                                                                                      \
-            TS_ROW_P2_TWO(BUF, row_w.x, bo, ra.x, rb.x)                                                             \
-            TS_ROW_P2_TWO(BUF, row_w.y, bo, ra.y, rb.y)                                                             \
-            TS_ROW_P2_TWO(BUF, row_w.z, bo, ra.z, rb.z)                                                             \
-            TS_ROW_P2_TWO(BUF, row_w.w, bo, ra.w, rb.w)                                                             \
+        if (PL == 2u) {                                                                                             \
+            TS_ROW_P2(BUF, row_w.x, bo, TWO, ra.x, rb.x)                                                            \
+            TS_ROW_P2(BUF, row_w.y, bo, TWO, ra.y, rb.y)                                                            \
+            TS_ROW_P2(BUF, row_w.z, bo, TWO, ra.z, rb.z)                                                            \
+            TS_ROW_P2(BUF, row_w.w, bo, TWO, ra.w, rb.w)                                                            \
         } else {                                                                                                    \
-            for (uint p = 0u; p < PL; ++p) {                                                                        \
-                uint po = bo + 7u * p;                                                                              \
-                TS_ROW_P1(BUF, row_w.x, po, TWO, ra.x, rb.x)                                                        \
-                TS_ROW_P1(BUF, row_w.y, po, TWO, ra.y, rb.y)                                                        \
-                TS_ROW_P1(BUF, row_w.z, po, TWO, ra.z, rb.z)                                                        \
-                TS_ROW_P1(BUF, row_w.w, po, TWO, ra.w, rb.w)                                                        \
-            }                                                                                                       \
+            TS_ROW_P1(BUF, row_w.x, bo, TWO, ra.x, rb.x)                                                            \
+            TS_ROW_P1(BUF, row_w.y, bo, TWO, ra.y, rb.y)                                                            \
+            TS_ROW_P1(BUF, row_w.z, bo, TWO, ra.z, rb.z)                                                            \
+            TS_ROW_P1(BUF, row_w.w, bo, TWO, ra.w, rb.w)                                                            \
         }                                                                                                           \
     }
 
@@ -168,8 +159,8 @@ void rows4_dot(uvec4 row_w, uint nb, uint planes, uint buf_id, bool two, LaneMap
         vec4 _t;                                                                                    \
         float _d;                                                                                   \
         TS_BC_DECODE_ROW_BLK(BUF, NZP, SCP, BLK, SBIT, sign_base, w_idx, b_off, pmask, _t, _d)      \
-        RA_C = fma(dot(_t, xa) - sa, _d, RA_C);                                                     \
-        if (TWO) RB_C = fma(dot(_t, xb) - sb, _d, RB_C);                                            \
+        RA_C = ts_p1_accum(RA_C, _t, xa, sa, _d);                                                   \
+        if (TWO) RB_C = ts_p1_accum(RB_C, _t, xb, sb, _d);                                          \
     }
 
 #define TS_ROWS4_BC_BODY(TWO, BUF)                                                                  \
@@ -190,8 +181,8 @@ void rows4_dot(uvec4 row_w, uint nb, uint planes, uint buf_id, bool two, LaneMap
     for (uint blk = 0u; blk < nb; ++blk) {                                                          \
         vec4 xa = XV(xa4 + blk * 32u + lane);                                                       \
         vec4 xb = TWO ? XV(xb4 + blk * 32u + lane) : vec4(0.0);                                     \
-        float sa = (xa.x + xa.y) + (xa.z + xa.w);                                                   \
-        float sb = TWO ? ((xb.x + xb.y) + (xb.z + xb.w)) : 0.0;                                     \
+        float sa = ts_sum4(xa);                                                                     \
+        float sb = TWO ? ts_sum4(xb) : 0.0;                                                         \
         uint bo = blk * 4u;                                                                         \
         TS_ROW_BC_M2(BUF, nz_p.x + bo, sc_p.x, blk, sbit0, TWO, ra.x, rb.x)                         \
         TS_ROW_BC_M2(BUF, nz_p.y + bo, sc_p.y, blk, sbit1, TWO, ra.y, rb.y)                         \

@@ -251,11 +251,16 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         engine/vulkan_m1/router_override.zig \
         engine/vulkan_m1/ts_pack.zig \
         engine/vulkan_m1/ts_sidecar.zig \
+        engine/vulkan_m1/turn_snapshot.zig \
         engine/vulkan_m1/vk_batch_selftest.zig \
         engine/zig/src/families/flashnext/ngram_geometry.zig; do
         echo "zig test $tf"
         "$ZIG" test -lc "$tf"
     done
+    if command -v python3 >/dev/null 2>&1; then
+        echo "python host test tests/turn_snapshot_host_test.py"
+        python3 -I -B tests/turn_snapshot_host_test.py
+    fi
     if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy" >/dev/null 2>&1; then
         echo "cross-language sidecar pack test (build_sinkguard_pack.py -> ts_sidecar.zig)"
         sc_dir="$out/ts_sidecar_selftest"

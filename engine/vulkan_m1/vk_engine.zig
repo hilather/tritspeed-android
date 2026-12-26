@@ -15,6 +15,7 @@ const lora = @import("lora_adapter.zig");
 const batch_selftest = @import("vk_batch_selftest.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
+pub const turn_snapshot = @import("turn_snapshot.zig");
 
 const c = struct {
     pub const VK_PIPE_HC_WB_NORM: u32 = 0;
@@ -4747,6 +4748,28 @@ pub fn envMtpAllowed() bool {
     return true;
 }
 
+/// Opt-in bit-exact cross-turn snapshot reuse (TF_VK_CROSS_TURN_REUSE=1, default off).
+/// Captures clean prefill-only snapshots (before `<think>` when thinking is on, or at the even
+/// prefill body end before decoded answer tokens when thinking is off) and rolls back on later
+/// turns so reused turns match a fresh full read bit-for-bit.
+pub fn envCrossTurnReuse() bool {
+    if (std.c.getenv("TF_VK_CROSS_TURN_REUSE")) |ep| {
+        const s = std.mem.span(ep);
+        return s.len > 0 and s[0] != '0';
+    }
+    return false;
+}
+
+/// Opt-in full-chunk alignment for cross-turn snapshots (TF_VK_CROSS_TURN_CHUNK_ALIGN=1).
+/// Automatically enabled when a chunk-schedule-sensitive / non-exact prefill mode is active.
+pub fn envCrossTurnChunkAlign() bool {
+    if (std.c.getenv("TF_VK_CROSS_TURN_CHUNK_ALIGN")) |ep| {
+        const s = std.mem.span(ep);
+        return s.len > 0 and s[0] != '0';
+    }
+    return false;
+}
+
 pub fn envPinPct() u32 {
     if (std.c.getenv("TF_VK_PIN_PCT")) |ep| {
         if (std.fmt.parseInt(u32, std.mem.span(ep), 10)) |v| return @min(v, 80) else |_| {}
@@ -5040,6 +5063,7 @@ pub const VkQwen4Engine = struct {
     // Every fed token, for prefix reuse and DRY. Sized for the largest window (MAX_CTX_LIMIT in vk_android_chat.zig).
     stepped_ids: [32768]u32 = undefined,
     stepped_len: u32 = 0,
+    snap_ring: turn_snapshot.SnapshotRing = .{},
 
     fn keepOf(eng: *const VkQwen4Engine, L: usize) KeepMask {
         const km = eng.keep_masks orelse return keep_all;
@@ -7857,6 +7881,7 @@ pub const VkQwen4Engine = struct {
         if (eng.ts_signs_in.len > 0) eng.a.free(eng.ts_signs_in);
         if (eng.ts_signs_mid.len > 0) eng.a.free(eng.ts_signs_mid);
         if (eng.dry_scratch) |ds| eng.a.destroy(ds);
+        eng.snap_ring.deinit(eng.a);
         eng.ec.deinit(eng.a);
         eng.ple_policy.deinit();
         eng.r.close();
@@ -7878,6 +7903,7 @@ pub const VkQwen4Engine = struct {
     };
     pub const STATE_MAGIC = "TFSTATE1".*;
     pub const STATE_VERSION: u32 = 1;
+    pub const STATE_VERSION_SNAP: u32 = 2;
 
     const StateHeader = extern struct {
         magic: [8]u8,
@@ -7897,8 +7923,149 @@ pub const VkQwen4Engine = struct {
         ple_tail1: u32,
         has_mtp: u32,
         crc: u32, // CRC32 of the payload
-        _pad: u32 = 0,
+        snap_count: u32 = 0, // 0 in v1; 1..MAX_SNAPSHOTS in v2
     };
+
+    pub fn snapshotCount(eng: *const VkQwen4Engine) u32 {
+        return eng.snap_ring.count();
+    }
+
+    /// Required token-index alignment for bit-exact cross-turn snapshots:
+    /// - `chunk_max` (e.g. 512) when a chunk-size-thresholded / non-exact prefill path is active
+    ///   (HMX, INT8 coop body, INT8 IDOT MoE, FP16 coop QSA, WY chunk GDN) or
+    ///   `TF_VK_CROSS_TURN_CHUNK_ALIGN=1`.
+    /// - `2` when MTP M=2 prefill is active under exact kernels (matching GDN pair parity).
+    /// - `1` when MTP is inactive.
+    pub fn snapshotAlignTokens(eng: *const VkQwen4Engine) usize {
+        if (eng.ck) |k| {
+            const chunk_sensitive = eng.hmx_prefill or k.coop_body_on or k.moe_idot_on or k.qsa_coop_on or (k.gdn_mb_on and !k.gpu_batch_on and envGdnChunk() != 0);
+            if (chunk_sensitive or envCrossTurnChunkAlign()) return @as(usize, k.max_tok);
+        }
+        return if (eng.has_mtp) 2 else 1;
+    }
+
+    fn snapshotPayloadBytes(eng: *const VkQwen4Engine, pending: bool) usize {
+        var total: usize = 0;
+        for (0..eng.mc.layers) |L| {
+            const l = eng.layers[L];
+            if (l.b_conv) |b| total += b.len;
+            if (l.b_state) |b| total += b.len;
+            if (pending) if (l.b_undo) |b| {
+                total += b.len;
+            };
+        }
+        total += eng.b_ple_tail.len;
+        total += eng.b_h.len;
+        if (eng.mtp) |ms| total += ms.b_saved_h.len;
+        return total;
+    }
+
+    fn snapshotPartsConst(
+        eng: *const VkQwen4Engine,
+        out: *std.ArrayListUnmanaged([]const u8),
+        a: std.mem.Allocator,
+        pending: bool,
+        mtp_h_override: ?[]const u8,
+    ) !void {
+        for (0..eng.mc.layers) |L| {
+            const l = eng.layers[L];
+            if (l.b_conv) |b| try out.append(a, b.ptr[0..b.len]);
+            if (l.b_state) |b| try out.append(a, b.ptr[0..b.len]);
+            if (pending) if (l.b_undo) |b| try out.append(a, b.ptr[0..b.len]);
+        }
+        try out.append(a, eng.b_ple_tail.ptr[0..eng.b_ple_tail.len]);
+        try out.append(a, eng.b_h.ptr[0..eng.b_h.len]);
+        if (eng.mtp) |ms| {
+            if (mtp_h_override) |mh| {
+                try out.append(a, mh);
+            } else {
+                try out.append(a, ms.b_saved_h.ptr[0..ms.b_saved_h.len]);
+            }
+        }
+    }
+
+    fn snapshotPartsMut(
+        eng: *VkQwen4Engine,
+        out: *std.ArrayListUnmanaged([]u8),
+        a: std.mem.Allocator,
+        pending: bool,
+    ) !void {
+        for (0..eng.mc.layers) |L| {
+            const l = eng.layers[L];
+            if (l.b_conv) |b| try out.append(a, b.ptr[0..b.len]);
+            if (l.b_state) |b| try out.append(a, b.ptr[0..b.len]);
+            if (pending) if (l.b_undo) |b| try out.append(a, b.ptr[0..b.len]);
+        }
+        try out.append(a, eng.b_ple_tail.ptr[0..eng.b_ple_tail.len]);
+        try out.append(a, eng.b_h.ptr[0..eng.b_h.len]);
+        if (eng.mtp) |ms| {
+            try out.append(a, ms.b_saved_h.ptr[0..ms.b_saved_h.len]);
+        }
+    }
+
+    /// Captures a think-opener snapshot of non-KV recurrent/conv/PLE/MTP state at the current `eng.pos`.
+    /// When MTP is active, `stream_idx` selects the hidden stream in `eng.b_h` for token `eng.pos - 1`
+    /// (which has not yet been absorbed with token `eng.pos`, so `eng.mtp_pos + 1 == eng.pos`).
+    pub fn captureSnapshot(eng: *VkQwen4Engine, stream_idx: u32) !u32 {
+        if (eng.pos == 0 or eng.pos != eng.stepped_len) return error.InvalidSnapshotPos;
+        if (eng.has_mtp) {
+            if (eng.mtp == null or eng.mtp_pos + 1 != eng.pos) return error.InvalidSnapshotMtp;
+        }
+        const pending = eng.gdn_pending or eng.gdn_pending_undo > 0;
+        const mtp_h_override: ?[]const u8 = if (eng.mtp) |ms| blk: {
+            const w_bytes: usize = @as(usize, eng.W) * 2;
+            const off: usize = @as(usize, stream_idx) * w_bytes;
+            if (off + ms.b_saved_h.len > eng.b_h.len) return error.InvalidSnapshotStream;
+            break :blk eng.b_h.ptr[off..][0..ms.b_saved_h.len];
+        } else null;
+
+        var parts: std.ArrayListUnmanaged([]const u8) = .empty;
+        defer parts.deinit(eng.a);
+        try eng.snapshotPartsConst(&parts, eng.a, pending, mtp_h_override);
+
+        const meta: turn_snapshot.SnapshotMeta = .{
+            .pos = eng.pos,
+            .mtp_pos = eng.mtp_pos,
+            .cur_bank = eng.cur_bank,
+            .conv_bank = eng.conv_bank,
+            .gdn_pending = eng.gdn_pending,
+            .gdn_pending_undo = eng.gdn_pending_undo,
+            .ple_tail_toks = eng.ple_tail_toks,
+            .has_mtp = eng.has_mtp,
+        };
+        _ = try eng.snap_ring.capture(eng.a, meta, parts.items);
+        return eng.pos;
+    }
+
+    /// Attempts to roll back to the newest snapshot at or below `LCP(prompt_ids, stepped_ids)`.
+    /// KV caches are truncated by restoring `eng.pos` / `eng.mtp_pos`; GDN/conv/PLE/MTP state is
+    /// restored from the snapshot copy. Returns the restored position, or `null` if no snapshot fits.
+    pub fn tryRollbackSnapshot(eng: *VkQwen4Engine, prompt_ids: []const u32) !?u32 {
+        if (eng.snap_ring.count() == 0) return null;
+        const prev_len: usize = @min(@as(usize, eng.stepped_len), @as(usize, eng.pos));
+        if (prev_len == 0 or prompt_ids.len <= 1) return null;
+        const lcp = turn_snapshot.longestCommonPrefix(prompt_ids, eng.stepped_ids[0..prev_len]);
+        const slot_idx = eng.snap_ring.findBestRollbackAligned(lcp, prompt_ids.len, eng.has_mtp, eng.snapshotAlignTokens()) orelse return null;
+        const smeta = eng.snap_ring.slots[slot_idx].meta;
+        if (smeta.pos > eng.pos) return null;
+
+        const pending = smeta.gdn_pending or smeta.gdn_pending_undo > 0;
+        var dst_parts: std.ArrayListUnmanaged([]u8) = .empty;
+        defer dst_parts.deinit(eng.a);
+        try eng.snapshotPartsMut(&dst_parts, eng.a, pending);
+
+        const meta = try eng.snap_ring.restore(slot_idx, dst_parts.items);
+        eng.pos = meta.pos;
+        eng.stepped_len = meta.pos;
+        eng.mtp_pos = meta.mtp_pos;
+        eng.cur_bank = meta.cur_bank;
+        eng.conv_bank = meta.conv_bank;
+        eng.gdn_pending = meta.gdn_pending;
+        eng.gdn_pending_undo = meta.gdn_pending_undo;
+        eng.ple_tail_toks = meta.ple_tail_toks;
+        eng.ec.stage_count = 0;
+        return meta.pos;
+    }
 
     pub fn stateShape(eng: *const VkQwen4Engine) u64 {
         var h = std.hash.Wyhash.init(0x7f5c_57a7);
@@ -7932,6 +8099,7 @@ pub const VkQwen4Engine = struct {
     }
 
     /// Writes the state to `path` (via path.tmp and a rename). Returns the bytes written. Call only while no generation runs.
+    /// Writes v1 format when no cross-turn snapshots are active (byte-identical to PR 60), or v2 format with appended snapshots.
     pub fn saveState(eng: *VkQwen4Engine, a: std.mem.Allocator, path: [:0]const u8, sig: u64) !u64 {
         if (eng.stepped_len == 0 or eng.pos != eng.stepped_len) return error.NothingToSave;
         var parts: std.ArrayListUnmanaged([]u8) = .empty;
@@ -7945,13 +8113,43 @@ pub const VkQwen4Engine = struct {
             crc.update(p);
             payload += p.len;
         }
+        var snap_order: [turn_snapshot.MAX_SNAPSHOTS]usize = undefined;
+        const n_valid = eng.snap_ring.orderedValid(&snap_order);
+        var save_snaps: [turn_snapshot.MAX_SNAPSHOTS]usize = undefined;
+        var save_shdrs: [turn_snapshot.MAX_SNAPSHOTS]turn_snapshot.SnapDiskHeader = undefined;
+        var n_save_snaps: usize = 0;
+        for (0..n_valid) |k| {
+            const slot = &eng.snap_ring.slots[snap_order[k]];
+            if (slot.meta.pos == 0 or slot.meta.pos > eng.pos) continue;
+            if (slot.meta.has_mtp != (eng.mtp != null)) continue;
+            const shdr = slot.meta.toDiskHeader(slot.data_len);
+            const blob = slot.activeSlice();
+            crc.update(std.mem.asBytes(&shdr));
+            crc.update(blob);
+            payload += @sizeOf(turn_snapshot.SnapDiskHeader) + blob.len;
+            save_snaps[n_save_snaps] = snap_order[k];
+            save_shdrs[n_save_snaps] = shdr;
+            n_save_snaps += 1;
+        }
         const hdr: StateHeader = .{
-            .magic = STATE_MAGIC, .version = STATE_VERSION, .hdr_bytes = @sizeOf(StateHeader), .sig = sig,
-            .shape = eng.stateShape(), .payload_bytes = payload, .pos = eng.pos, .stepped_len = eng.stepped_len,
-            .mtp_pos = eng.mtp_pos, .cur_bank = eng.cur_bank, .conv_bank = eng.conv_bank,
-            .gdn_pending = @intFromBool(eng.gdn_pending), .gdn_pending_undo = eng.gdn_pending_undo,
-            .ple_tail0 = eng.ple_tail_toks[0], .ple_tail1 = eng.ple_tail_toks[1], .has_mtp = @intFromBool(eng.mtp != null),
+            .magic = STATE_MAGIC,
+            .version = if (n_save_snaps > 0) STATE_VERSION_SNAP else STATE_VERSION,
+            .hdr_bytes = @sizeOf(StateHeader),
+            .sig = sig,
+            .shape = eng.stateShape(),
+            .payload_bytes = payload,
+            .pos = eng.pos,
+            .stepped_len = eng.stepped_len,
+            .mtp_pos = eng.mtp_pos,
+            .cur_bank = eng.cur_bank,
+            .conv_bank = eng.conv_bank,
+            .gdn_pending = @intFromBool(eng.gdn_pending),
+            .gdn_pending_undo = eng.gdn_pending_undo,
+            .ple_tail0 = eng.ple_tail_toks[0],
+            .ple_tail1 = eng.ple_tail_toks[1],
+            .has_mtp = @intFromBool(eng.mtp != null),
             .crc = crc.final(),
+            .snap_count = @intCast(n_save_snaps),
         };
         var tmp_buf: [4096]u8 = undefined;
         const tmp_s = try std.fmt.bufPrint(tmp_buf[0 .. tmp_buf.len - 1], "{s}.tmp", .{path});
@@ -7964,6 +8162,16 @@ pub const VkQwen4Engine = struct {
         for (parts.items) |p| {
             if (!ok) break;
             if (std.c.fwrite(p.ptr, 1, p.len, f) != p.len) ok = false;
+        }
+        for (0..n_save_snaps) |k| {
+            if (!ok) break;
+            const shdr_bytes = std.mem.asBytes(&save_shdrs[k]);
+            if (std.c.fwrite(shdr_bytes.ptr, 1, shdr_bytes.len, f) != shdr_bytes.len) {
+                ok = false;
+                break;
+            }
+            const blob = eng.snap_ring.slots[save_snaps[k]].activeSlice();
+            if (std.c.fwrite(blob.ptr, 1, blob.len, f) != blob.len) ok = false;
         }
         if (stdio.fflush(f) != 0) ok = false;
         if (stdio.fsync(stdio.fileno(f)) != 0) ok = false;
@@ -7981,7 +8189,14 @@ pub const VkQwen4Engine = struct {
         defer _ = std.c.fclose(f);
         var hdr: StateHeader = undefined;
         if (std.c.fread(std.mem.asBytes(&hdr).ptr, 1, @sizeOf(StateHeader), f) != @sizeOf(StateHeader)) return error.StateTruncated;
-        if (!std.mem.eql(u8, &hdr.magic, &STATE_MAGIC) or hdr.version != STATE_VERSION or hdr.hdr_bytes != @sizeOf(StateHeader)) return error.StateFormat;
+        if (!std.mem.eql(u8, &hdr.magic, &STATE_MAGIC) or hdr.hdr_bytes != @sizeOf(StateHeader)) return error.StateFormat;
+        if (hdr.version == STATE_VERSION) {
+            if (hdr.snap_count != 0) return error.StateFormat;
+        } else if (hdr.version == STATE_VERSION_SNAP) {
+            if (hdr.snap_count > turn_snapshot.MAX_SNAPSHOTS) return error.StateFormat;
+        } else {
+            return error.StateFormat;
+        }
         return hdr.stepped_len;
     }
 
@@ -7992,7 +8207,14 @@ pub const VkQwen4Engine = struct {
         defer _ = std.c.fclose(f);
         var hdr: StateHeader = undefined;
         if (std.c.fread(std.mem.asBytes(&hdr).ptr, 1, @sizeOf(StateHeader), f) != @sizeOf(StateHeader)) return error.StateTruncated;
-        if (!std.mem.eql(u8, &hdr.magic, &STATE_MAGIC) or hdr.version != STATE_VERSION or hdr.hdr_bytes != @sizeOf(StateHeader)) return error.StateFormat;
+        if (!std.mem.eql(u8, &hdr.magic, &STATE_MAGIC) or hdr.hdr_bytes != @sizeOf(StateHeader)) return error.StateFormat;
+        if (hdr.version == STATE_VERSION) {
+            if (hdr.snap_count != 0) return error.StateFormat;
+        } else if (hdr.version == STATE_VERSION_SNAP) {
+            if (hdr.snap_count > turn_snapshot.MAX_SNAPSHOTS) return error.StateFormat;
+        } else {
+            return error.StateFormat;
+        }
         if (hdr.sig != sig or hdr.shape != eng.stateShape()) return error.StateMismatch;
         if (hdr.stepped_len == 0 or hdr.pos != hdr.stepped_len or hdr.pos > eng.MAX_CTX or hdr.stepped_len > eng.stepped_ids.len or hdr.mtp_pos > eng.MAX_CTX) return error.StateFormat;
         const max_undo: u32 = if (eng.has_mtp) 3 else 1;
@@ -8009,9 +8231,13 @@ pub const VkQwen4Engine = struct {
         defer parts.deinit(a);
         try eng.stateParts(&parts, a, hdr.pos, hdr.gdn_pending != 0 or hdr.gdn_pending_undo != 0);
         const ids_bytes = std.mem.sliceAsBytes(eng.stepped_ids[0..hdr.stepped_len]);
-        var payload: u64 = ids_bytes.len;
-        for (parts.items) |p| payload += p.len;
-        if (payload != hdr.payload_bytes) return error.StateMismatch;
+        var payload_read: u64 = ids_bytes.len;
+        for (parts.items) |p| payload_read += p.len;
+        if (hdr.version == STATE_VERSION) {
+            if (payload_read != hdr.payload_bytes) return error.StateMismatch;
+        } else {
+            if (payload_read > hdr.payload_bytes) return error.StateMismatch;
+        }
         var crc = std.hash.Crc32.init();
         if (std.c.fread(ids_bytes.ptr, 1, ids_bytes.len, f) != ids_bytes.len) return error.StateTruncated;
         crc.update(ids_bytes);
@@ -8019,6 +8245,40 @@ pub const VkQwen4Engine = struct {
             if (std.c.fread(p.ptr, 1, p.len, f) != p.len) return error.StateTruncated;
             crc.update(p);
         }
+        if (hdr.version == STATE_VERSION_SNAP and hdr.snap_count > 0) {
+            for (0..hdr.snap_count) |_| {
+                var shdr: turn_snapshot.SnapDiskHeader = undefined;
+                const shdr_bytes = std.mem.asBytes(&shdr);
+                if (std.c.fread(shdr_bytes.ptr, 1, shdr_bytes.len, f) != shdr_bytes.len) return error.StateTruncated;
+                crc.update(shdr_bytes);
+                payload_read += shdr_bytes.len;
+                if (shdr.pos == 0 or shdr.pos > hdr.pos) return error.StateFormat;
+                if ((shdr.has_mtp != 0) != (eng.mtp != null)) return error.StateMismatch;
+                if (eng.mtp != null) {
+                    if (shdr.mtp_pos + 1 != shdr.pos) return error.StateFormat;
+                } else {
+                    if (shdr.mtp_pos != 0) return error.StateFormat;
+                }
+                if (shdr.gdn_pending_undo > max_undo) return error.StateFormat;
+                const max_conv_banks: u32 = if (eng.has_mtp) 5 else 2;
+                if (shdr.cur_bank > 1 or shdr.conv_bank >= max_conv_banks) return error.StateFormat;
+                const need_bytes = eng.snapshotPayloadBytes(shdr.gdn_pending != 0 or shdr.gdn_pending_undo != 0);
+                if (shdr.data_bytes != need_bytes) return error.StateMismatch;
+                if (payload_read + shdr.data_bytes > hdr.payload_bytes) return error.StateMismatch;
+
+                const sidx = eng.snap_ring.pickWriteSlot(shdr.pos);
+                eng.snap_ring.slots[sidx].valid = false;
+                const dst = try eng.snap_ring.slots[sidx].ensureCap(eng.a, need_bytes);
+                if (std.c.fread(dst.ptr, 1, dst.len, f) != dst.len) return error.StateTruncated;
+                crc.update(dst);
+                payload_read += dst.len;
+                eng.snap_ring.slots[sidx].meta = turn_snapshot.SnapshotMeta.fromDiskHeader(shdr);
+                eng.snap_ring.slots[sidx].seq = eng.snap_ring.next_seq;
+                eng.snap_ring.next_seq += 1;
+                eng.snap_ring.slots[sidx].valid = true;
+            }
+        }
+        if (payload_read != hdr.payload_bytes) return error.StateMismatch;
         if (crc.final() != hdr.crc) return error.StateCorrupt;
         eng.pos = hdr.pos;
         eng.stepped_len = hdr.stepped_len;
@@ -8048,6 +8308,7 @@ pub const VkQwen4Engine = struct {
         eng.mtp_pos = 0;
         eng.mtp_hi_misses = 0;
         eng.stepped_len = 0;
+        eng.snap_ring.clear();
         eng.pf_gate.reset();
     }
 
@@ -11878,11 +12139,10 @@ pub const VkQwen4Engine = struct {
     /// Layer-major prefill of `toks` (no logits). Leaves the engine exactly where the token-major loop
     /// would: same KV / GDN / PLE state, pos, cur_bank and stepped ids; with the draft head loaded it also
     /// runs the same mtpAbsorb calls (stream 0 with the pair's second token, stream 1 with the token after
-    /// the pair, `mtp_next` for the last pair). Every unit (pair with the draft head, token without) runs
-    /// the identical decode kernels with identical inputs, so results are bit-identical to stepPair/step;
-    /// only the expert reads change: per layer, the union of the chunk's picks is loaded once.
+    /// the pair, `mtp_next` for the last pair — or skipped when `mtp_next == null` so a clean snapshot can
+    /// be captured at `eng.pos` with `eng.mtp_pos == eng.pos - 1` and `eng.b_h[1]` holding `h[eng.pos - 1]`).
     /// toks.len must be a multiple of the unit size and <= prefillChunkTokens().
-    pub fn prefillChunk(eng: *VkQwen4Engine, toks: []const u32, mtp_next: u32) !void {
+    pub fn prefillChunk(eng: *VkQwen4Engine, toks: []const u32, mtp_next: ?u32) !void {
         eng.syncSpecToM2();
         eng.flushGdnPending();
         if (std.c.getenv("TF_VK_CK_SUBMIT_UNITS")) |v| ck_submit_units = @max(@as(usize, 1), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 64);
@@ -12012,8 +12272,10 @@ pub const VkQwen4Engine = struct {
                 n_emb_reqs += 1;
             }
             if (has_mtp_stage) {
-                emb_reqs[n_emb_reqs] = .{ .tok = mtp_next, .ti = @intCast(n_tok_all - 1), .is_mtp_tail = true };
-                n_emb_reqs += 1;
+                if (mtp_next) |mn| {
+                    emb_reqs[n_emb_reqs] = .{ .tok = mn, .ti = @intCast(n_tok_all - 1), .is_mtp_tail = true };
+                    n_emb_reqs += 1;
+                }
             }
             std.mem.sortUnstable(EmbReq, emb_reqs[0..n_emb_reqs], {}, struct {
                 fn lt(_: void, a: EmbReq, b: EmbReq) bool {
@@ -12253,10 +12515,12 @@ pub const VkQwen4Engine = struct {
                     const raw = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, tok) * D2, D2, emb[0..D2]);
                     for (0..eng.S) |s_idx| @memcpy(dst[s_idx * D2 ..][0..D2], raw);
                     if (ut == 2 and eng.mtp != null and ck.s_mtp_emb_in >= 0) {
-                        const next_t = if (ti + 1 < toks.len) toks[ti + 1] else mtp_next;
-                        const mdst = ck.b_mtp_emb_ck.ptr[ti * D2 ..][0..D2];
-                        const mraw = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, next_t) * D2, D2, mdst);
-                        if (mraw.ptr != mdst.ptr) @memcpy(mdst, mraw);
+                        const next_opt: ?u32 = if (ti + 1 < toks.len) toks[ti + 1] else mtp_next;
+                        if (next_opt) |next_t| {
+                            const mdst = ck.b_mtp_emb_ck.ptr[ti * D2 ..][0..D2];
+                            const mraw = try tensor_bytes.slice(&eng.r, "model.language_model.embed_tokens.weight", @as(usize, next_t) * D2, D2, mdst);
+                            if (mraw.ptr != mdst.ptr) @memcpy(mdst, mraw);
+                        }
                     }
                     if (eng.mc.ple[1]) {
                         var ple_ids: [16]usize = undefined;
@@ -13657,7 +13921,8 @@ pub const VkQwen4Engine = struct {
         if (ut == 2 and eng.mtp != null) {
             if (ck.s_mtp_emb_in >= 0) {
                 const ms = eng.mtp.?;
-                if (eng.mtp_pos + toks.len > eng.MAX_CTX) return error.ContextOverflow;
+                const n_abs: usize = if (mtp_next != null) toks.len else toks.len - 1;
+                if (eng.mtp_pos + n_abs > eng.MAX_CTX) return error.ContextOverflow;
                 if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
                 for (0..n_units) |u| {
                     eng.copyBytes(ck.s_h_in, u * ck.h_bytes, 0, ck.h_bytes);
@@ -13666,20 +13931,26 @@ pub const VkQwen4Engine = struct {
                     eng.recordMtpAbsorb(ms.s_pre_norm0);
                     eng.mtp_pos += 1;
                     c.tf_vk_l0_barrier(vk);
-                    eng.copyBytes(ck.s_mtp_emb_in, (2 * u + 1) * D2, 0, D2);
-                    c.tf_vk_l0_barrier(vk);
-                    eng.recordMtpAbsorb(ms.s_pre_norm1);
-                    eng.mtp_pos += 1;
-                    c.tf_vk_l0_barrier(vk);
+                    if (u + 1 < n_units or mtp_next != null) {
+                        eng.copyBytes(ck.s_mtp_emb_in, (2 * u + 1) * D2, 0, D2);
+                        c.tf_vk_l0_barrier(vk);
+                        eng.recordMtpAbsorb(ms.s_pre_norm1);
+                        eng.mtp_pos += 1;
+                        c.tf_vk_l0_barrier(vk);
+                    }
                 }
                 if (c.tf_vk_l0_submit_wait(vk) != 0) {
-                return error.VkSubmitFailed;
-            }
+                    return error.VkSubmitFailed;
+                }
             } else {
                 for (0..n_units) |u| {
                     @memcpy(eng.b_h.ptr[0..ck.h_bytes], ck.b_h.ptr[u * ck.h_bytes ..][0..ck.h_bytes]);
                     try eng.mtpAbsorb(0, toks[2 * u + 1]);
-                    try eng.mtpAbsorb(1, if (2 * u + 2 < toks.len) toks[2 * u + 2] else mtp_next);
+                    if (u + 1 < n_units) {
+                        try eng.mtpAbsorb(1, toks[2 * u + 2]);
+                    } else if (mtp_next) |mn| {
+                        try eng.mtpAbsorb(1, mn);
+                    }
                 }
             }
         } else if (ut == 1) {
