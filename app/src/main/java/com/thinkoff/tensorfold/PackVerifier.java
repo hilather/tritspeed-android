@@ -36,6 +36,11 @@ final class PackVerifier {
     static final byte[] PACK_MAGIC = "TFVTSPK1".getBytes(StandardCharsets.US_ASCII);
     static final int PACK_VERSION = 1;
     static final int PACK_HEADER_BYTES = 4096;
+    static final int PACK_FLAG_HAS_ABSENT = 1;
+    static final int PACK_FLAG_HAS_SIDECARS = 2;
+    static final int PACK_FLAG_HAS_BITCOS = 4;
+    static final int PACK_KNOWN_FLAGS = PACK_FLAG_HAS_ABSENT | PACK_FLAG_HAS_SIDECARS | PACK_FLAG_HAS_BITCOS;
+    private static final long MAX_PACK_META_JSON_BYTES = 2L * 1024L * 1024L;
 
     // heretic_experts.tshe (engine/vulkan_m1/heretic_edit.zig)
     static final byte[] HERETIC_MAGIC = "TSHE".getBytes(StandardCharsets.US_ASCII);
@@ -523,39 +528,208 @@ final class PackVerifier {
         return Result.pass(actualLen, "TSHE v" + ver + ", layers " + startLayer + ".." + endLayer + ", rank " + rank);
     }
 
+    /** Parsed header fields from a ternary expert pack ({@code TFVTSPK1}). */
+    static final class ExpertPackInfo {
+        final boolean ok;
+        final int nLayers;
+        final int nExperts;
+        final int dModel;
+        final int dFf;
+        final int flags;
+        final int keptEntries;
+        final long dataOff;
+        final long dataBytes;
+        final long fileBytes;
+        final String error;
+
+        private ExpertPackInfo(boolean ok, int nLayers, int nExperts, int dModel, int dFf,
+                               int flags, int keptEntries, long dataOff, long dataBytes,
+                               long fileBytes, String error) {
+            this.ok = ok;
+            this.nLayers = nLayers;
+            this.nExperts = nExperts;
+            this.dModel = dModel;
+            this.dFf = dFf;
+            this.flags = flags;
+            this.keptEntries = keptEntries;
+            this.dataOff = dataOff;
+            this.dataBytes = Math.max(0L, dataBytes);
+            this.fileBytes = Math.max(0L, fileBytes);
+            this.error = error == null ? "" : error;
+        }
+
+        static ExpertPackInfo fail(long fileBytes, String error) {
+            return new ExpertPackInfo(false, 0, 0, 0, 0, 0, 0, 0L, 0L, fileBytes, error);
+        }
+
+        boolean hasAbsent() {
+            return (flags & PACK_FLAG_HAS_ABSENT) != 0;
+        }
+
+        boolean hasSidecars() {
+            return (flags & PACK_FLAG_HAS_SIDECARS) != 0;
+        }
+
+        boolean hasBitcos() {
+            return (flags & PACK_FLAG_HAS_BITCOS) != 0;
+        }
+    }
+
+    /** Optional companion metadata from {@code <pack_stem>.json} (e.g. {@code experts_sg.json} or {@code experts_ts.json}). */
+    static final class ExpertPackMeta {
+        final boolean ok;
+        final int keptTotal;
+        final long residentBytes;
+        final File jsonFile;
+
+        private ExpertPackMeta(boolean ok, int keptTotal, long residentBytes, File jsonFile) {
+            this.ok = ok;
+            this.keptTotal = Math.max(0, keptTotal);
+            this.residentBytes = Math.max(0L, residentBytes);
+            this.jsonFile = jsonFile;
+        }
+
+        static ExpertPackMeta absent() {
+            return new ExpertPackMeta(false, 0, 0L, null);
+        }
+    }
+
+    /**
+     * Reads only the first 256 bytes of a {@code TFVTSPK1} expert pack header and returns geometry,
+     * flags, exact kept-expert count ({@code kept_entries} at offset 224 when pruned, else {@code nLayers * nExperts}),
+     * and on-disk aligned data byte size ({@code file_bytes - data_off}).
+     */
+    static ExpertPackInfo inspectExpertPackHeader(File file) {
+        if (file == null || !file.isFile()) return ExpertPackInfo.fail(0L, "file not found");
+        if (!file.canRead()) return ExpertPackInfo.fail(0L, "file unreadable");
+        long actualLen = file.length();
+        if (actualLen < PACK_HEADER_BYTES) {
+            return ExpertPackInfo.fail(actualLen, "file too small (" + actualLen + " B)");
+        }
+        byte[] hdr = new byte[256];
+        try {
+            if (!readFully(file, hdr, hdr.length)) {
+                return ExpertPackInfo.fail(actualLen, "short header read");
+            }
+        } catch (IOException e) {
+            return ExpertPackInfo.fail(actualLen, "read error: " + e.getMessage());
+        }
+        if (!bytesEqual(hdr, 0, PACK_MAGIC)) {
+            return ExpertPackInfo.fail(actualLen, "bad header magic (expected TFVTSPK1)");
+        }
+        long ver = u32le(hdr, 8);
+        if (ver != PACK_VERSION) {
+            return ExpertPackInfo.fail(actualLen, "unsupported pack version " + ver + " (expected " + PACK_VERSION + ")");
+        }
+        long nLayers = u32le(hdr, 12);
+        long nExperts = u32le(hdr, 16);
+        long dModel = u32le(hdr, 20);
+        long dFf = u32le(hdr, 24);
+        long dataOff = i64le(hdr, 48);
+        long fileBytes = i64le(hdr, 56);
+        long flags = u32le(hdr, 220);
+        long keptRaw = u32le(hdr, 224);
+        if (fileBytes != actualLen) {
+            return ExpertPackInfo.fail(actualLen, "size mismatch (header " + fileBytes + " B, file " + actualLen + " B)");
+        }
+        if (nLayers <= 0L || nLayers > 1024L || nExperts <= 0L || nExperts > 4096L) {
+            return ExpertPackInfo.fail(actualLen, "invalid pack shape (" + nLayers + "x" + nExperts + ")");
+        }
+        if ((flags & ~((long) PACK_KNOWN_FLAGS)) != 0L) {
+            return ExpertPackInfo.fail(actualLen, "unsupported pack flags 0x" + Long.toHexString(flags));
+        }
+        boolean hasAbsent = (flags & PACK_FLAG_HAS_ABSENT) != 0L;
+        if (hasAbsent != (keptRaw != 0L)) {
+            return ExpertPackInfo.fail(actualLen, "inconsistent pack kept_entries (" + keptRaw + ") for flags 0x" + Long.toHexString(flags));
+        }
+        long totalEntries = nLayers * nExperts;
+        if (totalEntries > 65536L) {
+            return ExpertPackInfo.fail(actualLen, "pack entry count out of range (" + totalEntries + ")");
+        }
+        long kept = hasAbsent ? keptRaw : totalEntries;
+        if (kept <= 0L || kept > totalEntries) {
+            return ExpertPackInfo.fail(actualLen, "invalid kept_entries (" + kept + " > " + totalEntries + ")");
+        }
+        long dataBytes = (dataOff >= PACK_HEADER_BYTES && dataOff <= fileBytes) ? (fileBytes - dataOff) : 0L;
+        return new ExpertPackInfo(true, (int) nLayers, (int) nExperts, (int) dModel, (int) dFf,
+                (int) flags, (int) kept, dataOff, dataBytes, actualLen, "");
+    }
+
+    /**
+     * Reads optional companion pack JSON ({@code <pack_stem>.json} next to {@code packFile}, e.g.
+     * {@code experts_sg.json} or {@code experts_ts.json}) written by {@code build_sinkguard_pack.py}.
+     * Never probes another model's JSON in a shared folder.
+     */
+    static ExpertPackMeta readExpertPackMetaJson(File packFile) {
+        if (packFile == null) return ExpertPackMeta.absent();
+        File dir = packFile.getParentFile();
+        String name = packFile.getName();
+        if (dir == null || name == null || name.isEmpty()) return ExpertPackMeta.absent();
+        int dot = name.lastIndexOf('.');
+        String stem = dot > 0 ? name.substring(0, dot) : name;
+        File metaFile = new File(dir, stem + ".json");
+        if (!metaFile.isFile() || !metaFile.canRead()) return ExpertPackMeta.absent();
+        long len = metaFile.length();
+        if (len <= 0L || len > MAX_PACK_META_JSON_BYTES) return ExpertPackMeta.absent();
+        try {
+            String raw = new String(Files.readAllBytes(metaFile.toPath()), StandardCharsets.UTF_8);
+            JSONObject obj = new JSONObject(raw);
+            int keptTotal = obj.optInt("kept_total", obj.optInt("kept_entries", 0));
+            if (keptTotal < 0 || keptTotal > 65536) keptTotal = 0;
+
+            long residentBytes = 0L;
+            long explicitBytes = obj.optLong("resident_bytes", 0L);
+            if (explicitBytes > 0L) {
+                residentBytes = explicitBytes;
+            } else {
+                int flags = obj.optInt("flags", 0);
+                boolean hasSidecars = (flags & PACK_FLAG_HAS_SIDECARS) != 0;
+                boolean bitcos = obj.optBoolean("bitcos", (flags & PACK_FLAG_HAS_BITCOS) != 0);
+                long metaPerSlot = 256L + 12L + (hasSidecars ? 8L : 0L);
+                int nTwo = Math.max(0, obj.optInt("two_plane_sinks", 0));
+                int nOne = keptTotal > nTwo ? (keptTotal - nTwo) : 0;
+                if (bitcos && obj.has("one_plane_aligned_mib")) {
+                    double oneMib = obj.optDouble("one_plane_aligned_mib", 0.0);
+                    if (Double.isFinite(oneMib) && oneMib > 0.0 && keptTotal > 0) {
+                        long oneB = Math.round(oneMib * 1024.0 * 1024.0);
+                        long twoB = safeMulNonNeg(nTwo, 1_376_256L);
+                        long metaB = safeMulNonNeg(keptTotal, metaPerSlot);
+                        if (twoB >= 0L && metaB >= 0L) {
+                            residentBytes = oneB + 8192L + twoB + metaB;
+                        }
+                    }
+                } else if (!bitcos && keptTotal > 0 && obj.optInt("one_plane_max_aligned_kb", 0) > 0) {
+                    long wOne = obj.optInt("one_plane_max_aligned_kb", 0) * 1024L;
+                    long wTwo = 1_376_256L;
+                    long oneB = safeMulNonNeg(nOne, wOne + metaPerSlot);
+                    long twoB = safeMulNonNeg(nTwo, wTwo + metaPerSlot);
+                    long auxFloor = safeMulNonNeg(twoB, 8L);
+                    if (oneB >= 0L && twoB >= 0L && auxFloor >= 0L) {
+                        residentBytes = Math.max(oneB + twoB, auxFloor);
+                    }
+                }
+                if (residentBytes <= 0L) {
+                    long totalB = obj.optLong("total_bytes", 0L);
+                    if (totalB > 0L) residentBytes = totalB;
+                }
+            }
+            if (keptTotal <= 0 && residentBytes <= 0L) return ExpertPackMeta.absent();
+            return new ExpertPackMeta(true, keptTotal, residentBytes, metaFile);
+        } catch (Exception ignored) {
+            return ExpertPackMeta.absent();
+        }
+    }
+
     /**
      * Lightweight header check for ternary expert packs ({@code experts_ts.bin}, {@code TFVTSPK1}),
      * used by the optional Verify files action.
      */
     static Result verifyExpertPackHeader(File file) {
-        if (file == null || !file.isFile()) return Result.fail(0L, "file not found");
-        if (!file.canRead()) return Result.fail(0L, "file unreadable");
-        long actualLen = file.length();
-        if (actualLen < PACK_HEADER_BYTES) {
-            return Result.fail(actualLen, "file too small (" + actualLen + " B)");
-        }
-        byte[] hdr = new byte[64];
-        try {
-            if (!readFully(file, hdr, hdr.length)) {
-                return Result.fail(actualLen, "short header read");
-            }
-        } catch (IOException e) {
-            return Result.fail(actualLen, "read error: " + e.getMessage());
-        }
-        if (!bytesEqual(hdr, 0, PACK_MAGIC)) {
-            return Result.fail(actualLen, "bad header magic (expected TFVTSPK1)");
-        }
-        long ver = u32le(hdr, 8);
-        if (ver != PACK_VERSION) {
-            return Result.fail(actualLen, "unsupported pack version " + ver + " (expected " + PACK_VERSION + ")");
-        }
-        long nLayers = u32le(hdr, 12);
-        long nExperts = u32le(hdr, 16);
-        long fileBytes = i64le(hdr, 56);
-        if (fileBytes != actualLen) {
-            return Result.fail(actualLen, "size mismatch (header " + fileBytes + " B, file " + actualLen + " B)");
-        }
-        return Result.pass(actualLen, "TFVTSPK1 v" + ver + ", " + nLayers + "x" + nExperts + " experts");
+        ExpertPackInfo info = inspectExpertPackHeader(file);
+        if (!info.ok) return Result.fail(info.fileBytes, info.error);
+        String keptPart = info.hasAbsent() ? (", " + info.keptEntries + " kept") : "";
+        return Result.pass(info.fileBytes,
+                "TFVTSPK1 v" + PACK_VERSION + ", " + info.nLayers + "x" + info.nExperts + " experts" + keptPart);
     }
 
     // ---------- Helpers ----------
