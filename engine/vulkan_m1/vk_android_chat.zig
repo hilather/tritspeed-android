@@ -799,6 +799,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         chunked_tokens,
         eng.ec.loads - loads_pre,
     });
+    engine_mod.VkQwen4Engine.resetStepTiming();
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
@@ -1239,6 +1240,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     if (generated.items.len > 0 or prefill_toks > 0) {
         eng.saveHeatFile(a);
     }
+    eng.flushStepTiming();
     var digest: [32]u8 = undefined;
     sha.final(&digest);
     if (std.c.getenv("TF_VK_PRINT_IDS")) |ep| {

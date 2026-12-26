@@ -19,6 +19,9 @@
  *          qsa_attn_kv8.spv == qsa_attn_mb_kv8.spv (cnt=1,2,3,4) == qsa_attn_chunk_mb_kv8.spv (and sg64).
  *     4. Live end-to-end GPU KV8 vs BF16 attention accuracy at T=4096 (real-shaped data).
  *     5. qsa_pack_kv_f16_kv8.spv bit-exact check vs CPU reference (when GPU supports shaderFloat16).
+ *     6. Split-KV8 (qsa_attn_split_qk_kv8.spv + qsa_attn_split_v_kv8.spv) 0-bit-diff parity vs serial
+ *        KV8 up to 4K across M=1, M=2, specM=3/4, MTP ranged t1, determinism, and ts_chain_plan_m2
+ *        indirect Split-KV slots 36 & 37 (plus CPU 64-lane and 32-lane emulation).
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -724,6 +727,284 @@ static int test_cpu_subgroup_order_equivalence(void) {
     return fail;
 }
 
+/* Exact CPU emulation of two-pass Split-KV8 (qsa_attn_split_qk_kv8 + qsa_attn_split_v_kv8).
+ * sg_width == 64 emulates 64-lane Adreno (XOR 32..1 + 6-step Hillis-Steele shuffle prefix-max);
+ * sg_width == 32 emulates 32-lane desktop GPUs (sh_half[t^32] + sh_m[64] barrier prefix-max).
+ * out_tok_off controls the destination token slot in OUT (0 for MTP ranged s_qsa_split_v_t1). */
+static void cpu_qsa_split_kv8_emul(
+    const uint16_t *Q, const uint16_t *P, const uint32_t *KC, const uint32_t *VC,
+    uint16_t *OUT, uint32_t nq, uint32_t nkv, uint32_t hd,
+    uint32_t pos0, uint32_t n_tok, uint32_t qsa_pw, float scale,
+    uint32_t tok_off_qk, uint32_t tok_off_v, uint32_t out_tok_off,
+    uint32_t chunk_pos, uint32_t score_stride, uint32_t sg_width
+) {
+    const uint32_t g = nq / nkv;
+    const uint32_t ntok_max = pos0 + n_tok;
+    const uint32_t n_splits = (ntok_max + chunk_pos - 1u) / chunk_pos;
+    const float eff_scale = scale * KV8_INV_127;
+
+    float *SCORES = (float *)calloc((size_t)n_tok * nq * score_stride, sizeof(float));
+
+    /* Pass 1: qsa_attn_split_qk_kv8.comp */
+    for (uint32_t head = 0; head < nq; ++head) {
+        uint32_t kvh = head / g;
+        for (uint32_t split = 0; split < n_splits; ++split) {
+            uint32_t pos_start = split * chunk_pos;
+            if (pos_start >= ntok_max) continue;
+            uint32_t pos_end = pos_start + chunk_pos;
+            if (pos_end > ntok_max) pos_end = ntok_max;
+
+            for (uint32_t pos = pos_start; pos < pos_end; ++pos) {
+                const uint32_t *kc = KC + ((size_t)pos * nkv + kvh) * KV8_STRIDE_U32;
+                for (uint32_t tk = 0; tk < n_tok; ++tk) {
+                    if (pos > pos0 + tk) continue;
+                    const uint16_t *qh = Q + ((size_t)(tok_off_qk + tk) * nq + head) * hd;
+                    float lane_v[64];
+                    for (uint32_t t = 0; t < 64u; ++t) {
+                        uint32_t d0 = t << 2u;
+                        uint32_t b = t >> 3u;
+                        uint32_t sw = kc[64u + (b >> 1u)];
+                        uint32_t sc_shift = (b & 1u) << 4u;
+                        float sk = kv8_f16_pos_to_f32((sw >> sc_shift) & 0xffffu);
+                        uint32_t kw = kc[t];
+                        float pk0 = bf16_to_f32(qh[d0 + 0u]) * (float)(int8_t)(kw & 0xffu);
+                        float pk1 = bf16_to_f32(qh[d0 + 1u]) * (float)(int8_t)((kw >> 8u) & 0xffu);
+                        float pk2 = bf16_to_f32(qh[d0 + 2u]) * (float)(int8_t)((kw >> 16u) & 0xffu);
+                        float pk3 = bf16_to_f32(qh[d0 + 3u]) * (float)(int8_t)((kw >> 24u) & 0xffu);
+                        float s01 = pk0 + pk1;
+                        float s23 = pk2 + pk3;
+                        float d4 = s01 + s23;
+                        lane_v[t] = d4 * sk;
+                    }
+                    if (sg_width >= 64u) {
+                        float tmp[64];
+                        for (uint32_t m = 32u; m > 0u; m >>= 1u) {
+                            for (uint32_t t = 0; t < 64u; ++t) tmp[t] = lane_v[t] + lane_v[t ^ m];
+                            memcpy(lane_v, tmp, sizeof(lane_v));
+                        }
+                    } else {
+                        float sh[64];
+                        memcpy(sh, lane_v, sizeof(sh));
+                        for (uint32_t t = 0; t < 64u; ++t) lane_v[t] += sh[t ^ 32u];
+                        float tmp[64];
+                        for (uint32_t m = 16u; m > 0u; m >>= 1u) {
+                            for (uint32_t t = 0; t < 64u; ++t) tmp[t] = lane_v[t] + lane_v[t ^ m];
+                            memcpy(lane_v, tmp, sizeof(lane_v));
+                        }
+                    }
+                    SCORES[((size_t)tk * nq + head) * score_stride + pos] = lane_v[0] * eff_scale;
+                }
+            }
+        }
+    }
+
+    /* Pass 2: qsa_attn_split_v_kv8.comp (4 dtiles x 64 dims = 256) */
+    for (uint32_t tk = 0; tk < n_tok; ++tk) {
+        uint32_t ntok_tok = pos0 + tk + 1u;
+        for (uint32_t head = 0; head < nq; ++head) {
+            uint32_t kvh = head / g;
+            const float *sc_row = SCORES + ((size_t)tk * nq + head) * score_stride;
+            const uint16_t *gate = P + (size_t)(tok_off_v + tk) * qsa_pw + (size_t)head * 2u * hd + hd;
+            uint16_t *dst = OUT + ((size_t)(out_tok_off + tk) * nq + head) * hd;
+
+            for (uint32_t dtile = 0; dtile < 4u; ++dtile) {
+                uint32_t sw_off = 64u + dtile;
+                float m_prev = -3.402823466e38f;
+                float l_lane[64];
+                float acc_lane[64];
+                for (uint32_t t = 0; t < 64u; ++t) { l_lane[t] = 0.0f; acc_lane[t] = 0.0f; }
+
+                for (uint32_t base = 0; base < ntok_tok; base += 64u) {
+                    uint32_t tile = ntok_tok - base;
+                    if (tile > 64u) tile = 64u;
+
+                    float s[64], sv0[64], sv1[64], cur_m[64], m_before[64];
+                    for (uint32_t t = 0; t < 64u; ++t) {
+                        if (t < tile) {
+                            s[t] = sc_row[base + t];
+                            uint32_t sw = VC[((size_t)(base + t) * nkv + kvh) * KV8_STRIDE_U32 + sw_off];
+                            sv0[t] = kv8_f16_pos_to_f32(sw & 0xffffu);
+                            sv1[t] = kv8_f16_pos_to_f32((sw >> 16u) & 0xffffu);
+                        } else {
+                            s[t] = -3.402823466e38f;
+                            sv0[t] = 0.0f;
+                            sv1[t] = 0.0f;
+                        }
+                        cur_m[t] = (t == 0u)
+                            ? ((s[t] > m_prev) ? s[t] : m_prev)
+                            : ((s[t] > -3.402823466e38f) ? s[t] : -3.402823466e38f);
+                    }
+                    /* 64-wide inclusive prefix max (identical for sg64 shuffle and sg32 sh_m) */
+                    for (uint32_t step_d = 1u; step_d < 64u; step_d <<= 1u) {
+                        float prev[64];
+                        memcpy(prev, cur_m, sizeof(prev));
+                        for (uint32_t t = 0; t < 64u; ++t) {
+                            if (t >= step_d && prev[t - step_d] > cur_m[t]) cur_m[t] = prev[t - step_d];
+                        }
+                    }
+                    for (uint32_t t = 0; t < 64u; ++t) {
+                        m_before[t] = (t == 0u) ? m_prev : cur_m[t - 1u];
+                    }
+                    float m_next = cur_m[63u];
+
+                    float sh_a[64], sh_p[64], sh_ps[2][64];
+                    int all_one = (m_next == m_prev);
+                    if (all_one) {
+                        for (uint32_t t = 0; t < 64u; ++t) {
+                            float pv = (t < tile) ? expf(s[t] - m_before[t]) : 0.0f;
+                            sh_a[t] = 1.0f;
+                            sh_p[t] = pv;
+                            sh_ps[0][t] = pv * sv0[t];
+                            sh_ps[1][t] = pv * sv1[t];
+                        }
+                    } else {
+                        for (uint32_t t = 0; t < 64u; ++t) {
+                            float av = 1.0f, pv = 0.0f;
+                            if (t < tile) {
+                                if (s[t] > m_before[t]) { av = expf(m_before[t] - s[t]); pv = 1.0f; }
+                                else { av = 1.0f; pv = expf(s[t] - m_before[t]); }
+                            }
+                            sh_a[t] = av;
+                            sh_p[t] = pv;
+                            sh_ps[0][t] = pv * sv0[t];
+                            sh_ps[1][t] = pv * sv1[t];
+                        }
+                    }
+
+                    for (uint32_t k = 0; k < tile; ++k) {
+                        const uint32_t *vc = VC + ((size_t)(base + k) * nkv + kvh) * KV8_STRIDE_U32;
+                        float ak = sh_a[k];
+                        float pk = sh_p[k];
+                        for (uint32_t t = 0; t < 64u; ++t) {
+                            uint32_t half_b = t >> 5u;
+                            uint32_t w = vc[dtile * 16u + (t >> 2u)];
+                            int8_t qi = (int8_t)((w >> ((t & 3u) << 3u)) & 0xffu);
+                            float vv = (float)qi;
+                            float psk = sh_ps[half_b][k];
+                            acc_lane[t] = fmaf(acc_lane[t], ak, psk * vv);
+                            l_lane[t] = fmaf(l_lane[t], ak, pk);
+                        }
+                    }
+                    m_prev = m_next;
+                }
+
+                for (uint32_t t = 0; t < 64u; ++t) {
+                    uint32_t d = dtile * 64u + t;
+                    float l_s = l_lane[t] * 127.0f;
+                    dst[d] = f32_to_bf16(cut_bf16(acc_lane[t] / l_s) * cut_bf16(tf_sigmoid_f(bf16_to_f32(gate[d]))));
+                }
+            }
+        }
+    }
+    free(SCORES);
+}
+
+static int test_cpu_split_kv8_emulation(void) {
+    printf("[1c/4] CPU 64-lane & 32-lane Split-KV8 emulation vs serial KV8 (0 bit diffs up to 4K)...\n");
+    uint32_t saved_rng = rng_st;
+    rng_st = 0x51782026u;
+    const uint32_t NQ = 16u, NKV = 2u, HD = 256u, QSA_PW = 9216u;
+    const uint32_t MAX_CTX = 4096u, MAX_TOK = 4u;
+    const float scale = 1.0f / sqrtf((float)HD);
+
+    uint16_t *Q = (uint16_t *)malloc((size_t)MAX_TOK * NQ * HD * 2u);
+    uint16_t *P = (uint16_t *)malloc((size_t)MAX_TOK * QSA_PW * 2u);
+    uint32_t *KC = (uint32_t *)malloc((size_t)MAX_CTX * NKV * KV8_STRIDE_U32 * 4u);
+    uint32_t *VC = (uint32_t *)malloc((size_t)MAX_CTX * NKV * KV8_STRIDE_U32 * 4u);
+    uint16_t *O_ser = (uint16_t *)malloc((size_t)MAX_TOK * NQ * HD * 2u);
+    uint16_t *O_s64 = (uint16_t *)malloc((size_t)MAX_TOK * NQ * HD * 2u);
+    uint16_t *O_s32 = (uint16_t *)malloc((size_t)MAX_TOK * NQ * HD * 2u);
+
+    for (size_t i = 0; i < (size_t)MAX_TOK * NQ * HD; ++i) Q[i] = f32_to_bf16(randn() * 1.1f);
+    for (size_t i = 0; i < (size_t)MAX_TOK * QSA_PW; ++i) P[i] = f32_to_bf16(randn() * 1.5f);
+    for (uint32_t p = 0; p < MAX_CTX; ++p) {
+        float sink = (p < 4u) ? 3.5f : ((p == MAX_CTX - 1u) ? 5.0f : 1.0f);
+        for (uint32_t kvh = 0; kvh < NKV; ++kvh) {
+            float kf[256], vf[256];
+            for (uint32_t d = 0; d < HD; ++d) {
+                kf[d] = cut_bf16(randn() * sink);
+                vf[d] = cut_bf16(randn() * ((d == 44u || d == 200u) ? 12.0f : 0.9f) * sink);
+            }
+            cpu_kv8_quant_head(kf, KC + ((size_t)p * NKV + kvh) * KV8_STRIDE_U32);
+            cpu_kv8_quant_head(vf, VC + ((size_t)p * NKV + kvh) * KV8_STRIDE_U32);
+        }
+    }
+
+    const struct { const char *tag; uint32_t pos0, n_tok, tok_off, chunk; int mtp_ranged; } cases[] = {
+        { "M1_ntok1",          0u,    1u, 0u,  64u, 0 },
+        { "M2_ntok2",          0u,    2u, 0u,  64u, 0 },
+        { "M1_chunk_edge63",   62u,   1u, 0u,  64u, 0 },
+        { "M1_chunk_edge64",   63u,   1u, 0u,  64u, 0 },
+        { "M1_chunk_edge65",   64u,   1u, 0u,  64u, 0 },
+        { "M1_513_c64",        512u,  1u, 0u,  64u, 0 },
+        { "M2_514_c17",        512u,  2u, 0u,  17u, 0 },
+        { "specM3_1027_c64",   1024u, 3u, 0u,  64u, 0 },
+        { "specM4_2052_c128",  2048u, 4u, 0u, 128u, 0 },
+        { "M1_4096_c64",       4095u, 1u, 0u,  64u, 0 },
+        { "M2_4096_c64",       4094u, 2u, 0u,  64u, 0 },
+        { "MTP_t1_ranged_4k",  4095u, 1u, 1u,  64u, 1 },
+    };
+
+    int fail = 0;
+    for (size_t ci = 0; ci < sizeof(cases) / sizeof(cases[0]); ++ci) {
+        uint32_t pos0 = cases[ci].pos0, nt = cases[ci].n_tok, toff = cases[ci].tok_off, ch = cases[ci].chunk;
+        uint32_t out_off = cases[ci].mtp_ranged ? 0u : toff;
+        memset(O_ser, 0xaa, (size_t)MAX_TOK * NQ * HD * 2u);
+        memset(O_s64, 0xbb, (size_t)MAX_TOK * NQ * HD * 2u);
+        memset(O_s32, 0xcc, (size_t)MAX_TOK * NQ * HD * 2u);
+
+        cpu_qsa_attn_kv8_exact(Q, P, KC, VC, O_ser, NQ, NKV, HD, pos0, nt, QSA_PW, scale, toff);
+        cpu_qsa_split_kv8_emul(Q, P, KC, VC, O_s64, NQ, NKV, HD, pos0, nt, QSA_PW, scale, toff, toff, out_off, ch, MAX_CTX, 64u);
+        cpu_qsa_split_kv8_emul(Q, P, KC, VC, O_s32, NQ, NKV, HD, pos0, nt, QSA_PW, scale, toff, toff, out_off, ch, MAX_CTX, 32u);
+
+        size_t d64 = 0, d32 = 0;
+        const uint16_t *ref_p = O_ser + (size_t)toff * NQ * HD;
+        const uint16_t *s64_p = O_s64 + (size_t)out_off * NQ * HD;
+        const uint16_t *s32_p = O_s32 + (size_t)out_off * NQ * HD;
+        size_t n_el = (size_t)nt * NQ * HD;
+        for (size_t i = 0; i < n_el; ++i) {
+            if (ref_p[i] != s64_p[i]) d64++;
+            if (ref_p[i] != s32_p[i]) d32++;
+        }
+        if (d64 > 0 || d32 > 0) {
+            fprintf(stderr, "  FAIL [CPU] %-18s ntok=%4u M=%u c=%3u diffs(sg64=%zu, sg32=%zu)\n",
+                    cases[ci].tag, pos0 + nt, nt, ch, d64, d32);
+            fail++;
+        }
+    }
+
+    /* Special stress: monotonic increasing scores (exercises !all_one on every single 64-pos block) + all-zero scores */
+    for (int stress = 0; stress < 2; ++stress) {
+        uint32_t pos0 = 255u;
+        for (uint32_t p = 0; p <= pos0; ++p) {
+            float k_val = (stress == 0) ? ((float)(p + 1u) * 0.02f) : 0.0f;
+            float kf[256], vf[256];
+            for (uint32_t d = 0; d < HD; ++d) {
+                kf[d] = k_val;
+                vf[d] = (stress == 0) ? (0.5f * sinf((float)(p * 3u + d))) : (float)((d & 7u) - 3u);
+            }
+            for (uint32_t kvh = 0; kvh < NKV; ++kvh) {
+                cpu_kv8_quant_head(kf, KC + ((size_t)p * NKV + kvh) * KV8_STRIDE_U32);
+                cpu_kv8_quant_head(vf, VC + ((size_t)p * NKV + kvh) * KV8_STRIDE_U32);
+            }
+        }
+        for (uint32_t i = 0; i < NQ * HD; ++i) Q[i] = f32_to_bf16((stress == 0) ? 0.5f : 0.0f);
+        cpu_qsa_attn_kv8_exact(Q, P, KC, VC, O_ser, NQ, NKV, HD, pos0, 1u, QSA_PW, scale, 0u);
+        cpu_qsa_split_kv8_emul(Q, P, KC, VC, O_s64, NQ, NKV, HD, pos0, 1u, QSA_PW, scale, 0u, 0u, 0u, 64u, MAX_CTX, 64u);
+        cpu_qsa_split_kv8_emul(Q, P, KC, VC, O_s32, NQ, NKV, HD, pos0, 1u, QSA_PW, scale, 0u, 0u, 0u, 64u, MAX_CTX, 32u);
+        for (size_t i = 0; i < (size_t)NQ * HD; ++i) {
+            if (O_ser[i] != O_s64[i] || O_ser[i] != O_s32[i]) { fail++; break; }
+        }
+    }
+
+    free(Q); free(P); free(KC); free(VC); free(O_ser); free(O_s64); free(O_s32);
+    rng_st = saved_rng;
+    if (fail == 0) {
+        printf("  PASS CPU Split-KV8 emulation (12 cases up to 4K + monotonic + zero-score): 0 bit diffs (sg64 & sg32)\n");
+    }
+    return fail;
+}
+
 typedef struct {
     double rel_l2;
     double cos_sim;
@@ -902,6 +1183,13 @@ typedef struct { uint32_t nq, nkv, hd, rd, pos0, n_tok, qsa_pw; float eps, log2b
 typedef struct { uint32_t nq, nkv, hd, ntok; float scale; } PcQsaAttn;
 typedef struct { uint32_t nq, nkv, hd, pos0, n_tok, qsa_pw; float scale; uint32_t tok_off; } PcQsaAttnMb;
 typedef struct { uint32_t nkv, kvh, ntok_all; float k_scale; } PcQsaPackKvF16;
+typedef struct { uint32_t nq, nkv, hd, pos0, n_tok, tok_off, chunk_pos, score_stride; float scale; } PcQsaSplitQk;
+typedef struct { uint32_t nq, nkv, hd, pos0, n_tok, qsa_pw, tok_off, score_stride; } PcQsaSplitV;
+typedef struct {
+    uint32_t layer, slot, topk, pick_stride, D, MI, S, LR, CH, VH, NQ, NKV, NE;
+    uint32_t gdn_proj_gx, qsa_qkv_gx, rot_in, rot_mid, sc_gu_gx, sc_dn_gx, lora_rank;
+    uint32_t body_flags, lm_spec_gx, attn_rot_gx, qsa_split_gy;
+} PcChainPlanM2;
 
 static size_t cmp_u16(const char *tag, const uint16_t *a, const uint16_t *b, size_t n) {
     size_t diffs = 0, first = 0;
@@ -986,6 +1274,7 @@ static int run_vulkan_tests(void) {
     memset(pipes, 0, sizeof(pipes));
 
     size_t l_prep_k8, l_prepmb_k8, l_attn_k8, l_attnmb_k8, l_chk_k8, l_chk64_k8, l_pkv_k8;
+    size_t l_sqk_k8, l_sv_k8, l_cp_m2;
     size_t l_prepmb_bf, l_attnmb_bf;
     uint32_t *w_prep_k8   = load_spv(spv_dir, "qsa_prep_kv8.spv", &l_prep_k8);
     uint32_t *w_prepmb_k8 = load_spv(spv_dir, "qsa_prep_mb_kv8.spv", &l_prepmb_k8);
@@ -994,18 +1283,24 @@ static int run_vulkan_tests(void) {
     uint32_t *w_chk_k8    = load_spv(spv_dir, "qsa_attn_chunk_mb_kv8.spv", &l_chk_k8);
     uint32_t *w_chk64_k8  = load_spv(spv_dir, "qsa_attn_chunk_mb_sg64_kv8.spv", &l_chk64_k8);
     uint32_t *w_pkv_k8    = load_spv(spv_dir, "qsa_pack_kv_f16_kv8.spv", &l_pkv_k8);
+    uint32_t *w_sqk_k8    = load_spv(spv_dir, "qsa_attn_split_qk_kv8.spv", &l_sqk_k8);
+    uint32_t *w_sv_k8     = load_spv(spv_dir, "qsa_attn_split_v_kv8.spv", &l_sv_k8);
+    uint32_t *w_cp_m2     = load_spv(spv_dir, "ts_chain_plan_m2.spv", &l_cp_m2);
     uint32_t *w_prepmb_bf = load_spv(spv_dir, "qsa_prep_mb.spv", &l_prepmb_bf);
     uint32_t *w_attnmb_bf = load_spv(spv_dir, "qsa_attn_mb.spv", &l_attnmb_bf);
 
-    pipes[VK_PIPE_QSA_PREP_MB]              = (TfVkSpv){ w_prepmb_bf, l_prepmb_bf, 6, 40 };
-    pipes[VK_PIPE_QSA_ATTN_MB]              = (TfVkSpv){ w_attnmb_bf, l_attnmb_bf, 5, 32 };
-    pipes[VK_PIPE_QSA_PREP_KV8]             = (TfVkSpv){ w_prep_k8,   l_prep_k8,   6, 28 };
-    pipes[VK_PIPE_QSA_PREP_MB_KV8]          = (TfVkSpv){ w_prepmb_k8, l_prepmb_k8, 6, 40 };
-    pipes[VK_PIPE_QSA_ATTN_KV8]             = (TfVkSpv){ w_attn_k8,   l_attn_k8,   5, 20 };
-    pipes[VK_PIPE_QSA_ATTN_MB_KV8]          = (TfVkSpv){ w_attnmb_k8, l_attnmb_k8, 5, 32 };
-    pipes[VK_PIPE_QSA_ATTN_CHUNK_MB_KV8]    = (TfVkSpv){ w_chk_k8,    l_chk_k8,    5, 32 };
-    pipes[VK_PIPE_QSA_ATTN_CHUNK_MB_SG64_KV8] = (TfVkSpv){ w_chk64_k8, l_chk64_k8, 5, 32 };
-    pipes[VK_PIPE_QSA_PACK_KV_F16_KV8]      = (TfVkSpv){ w_pkv_k8,    l_pkv_k8,    4, 16 };
+    pipes[VK_PIPE_QSA_PREP_MB]                = (TfVkSpv){ w_prepmb_bf, l_prepmb_bf, 6, 40 };
+    pipes[VK_PIPE_QSA_ATTN_MB]                = (TfVkSpv){ w_attnmb_bf, l_attnmb_bf, 5, 32 };
+    pipes[VK_PIPE_TS_CHAIN_PLAN_M2]           = (TfVkSpv){ w_cp_m2,     l_cp_m2,     4, sizeof(PcChainPlanM2) };
+    pipes[VK_PIPE_QSA_PREP_KV8]               = (TfVkSpv){ w_prep_k8,   l_prep_k8,   6, 28 };
+    pipes[VK_PIPE_QSA_PREP_MB_KV8]            = (TfVkSpv){ w_prepmb_k8, l_prepmb_k8, 6, 40 };
+    pipes[VK_PIPE_QSA_ATTN_KV8]               = (TfVkSpv){ w_attn_k8,   l_attn_k8,   5, 20 };
+    pipes[VK_PIPE_QSA_ATTN_MB_KV8]            = (TfVkSpv){ w_attnmb_k8, l_attnmb_k8, 5, 32 };
+    pipes[VK_PIPE_QSA_ATTN_CHUNK_MB_KV8]      = (TfVkSpv){ w_chk_k8,    l_chk_k8,    5, 32 };
+    pipes[VK_PIPE_QSA_ATTN_CHUNK_MB_SG64_KV8] = (TfVkSpv){ w_chk64_k8,  l_chk64_k8,  5, 32 };
+    pipes[VK_PIPE_QSA_PACK_KV_F16_KV8]        = (TfVkSpv){ w_pkv_k8,    l_pkv_k8,    4, 16 };
+    pipes[VK_PIPE_QSA_ATTN_SPLIT_QK_KV8]      = (TfVkSpv){ w_sqk_k8,    l_sqk_k8,    3, sizeof(PcQsaSplitQk) };
+    pipes[VK_PIPE_QSA_ATTN_SPLIT_V_KV8]       = (TfVkSpv){ w_sv_k8,     l_sv_k8,     4, sizeof(PcQsaSplitV) };
 
     void *vk = tf_vk_l0_open_ephemeral(pipes, VK_PIPE_COUNT);
     if (!vk) { fprintf(stderr, "tf_vk_l0_open_ephemeral failed\n"); return 1; }
@@ -1015,8 +1310,10 @@ static int run_vulkan_tests(void) {
         tf_vk_l0_compile_pipe(vk, VK_PIPE_QSA_PREP_MB_KV8) != 0 ||
         tf_vk_l0_compile_pipe(vk, VK_PIPE_QSA_ATTN_KV8) != 0 ||
         tf_vk_l0_compile_pipe(vk, VK_PIPE_QSA_ATTN_MB_KV8) != 0 ||
-        tf_vk_l0_compile_pipe(vk, VK_PIPE_QSA_ATTN_CHUNK_MB_KV8) != 0) {
-        fprintf(stderr, "failed to compile core KV8 pipelines\n");
+        tf_vk_l0_compile_pipe(vk, VK_PIPE_QSA_ATTN_CHUNK_MB_KV8) != 0 ||
+        tf_vk_l0_compile_pipe(vk, VK_PIPE_QSA_ATTN_SPLIT_QK_KV8) != 0 ||
+        tf_vk_l0_compile_pipe(vk, VK_PIPE_QSA_ATTN_SPLIT_V_KV8) != 0) {
+        fprintf(stderr, "failed to compile core KV8 + Split-KV8 pipelines\n");
         tf_vk_l0_close(vk);
         return 1;
     }
@@ -1336,6 +1633,159 @@ static int run_vulkan_tests(void) {
             printf("  Live GPU KV8 vs BF16 (T=4096, 18 query toks): relL2=%.6f\n", rel);
             if (!(rel < 0.025)) { fprintf(stderr, "  FAIL live GPU KV8 vs BF16 relL2=%.6f\n", rel); fail++; }
         }
+
+        /* Test 4: Strict 0-bit-diff GPU Split-KV8 vs Serial KV8 up to 4K (M=1, M=2, specM=3/4, MTP ranged t1, chain) */
+        printf("  Testing GPU Split-KV8 (qsa_attn_split_qk_kv8 + qsa_attn_split_v_kv8) vs serial KV8 up to 4K...\n");
+        {
+            void *mp_scores = NULL;
+            int32_t b_scores = tf_vk_l0_alloc(vk, (size_t)4u * NQ * MAX_CTX * 4u, &mp_scores);
+            if (b_scores < 0) {
+                fprintf(stderr, "  FAIL alloc b_scores\n");
+                fail++;
+            } else {
+                int32_t s_sqk = tf_vk_l0_make_set(vk, VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, (int32_t[]){ b_q1, b_kc1, b_scores }, 3);
+                int32_t s_sv  = tf_vk_l0_make_set(vk, VK_PIPE_QSA_ATTN_SPLIT_V_KV8,  (int32_t[]){ b_scores, b_p, b_vc1, b_o3 }, 4);
+                /* MTP ranged t1 sets: P offset QSA_PW*2, OUT offset 0 (exact match to o_mqa_t1 / o_msv_t1 in vk_engine.zig) */
+                uint64_t o_mqa_t1[5] = { (uint64_t)NQ * HD * 2u, (uint64_t)QSA_PW * 2u, 0, 0, 0 };
+                uint64_t r_mqa_t1[5] = { (uint64_t)NQ * HD * 2u, (uint64_t)QSA_PW * 2u, 0, 0, (uint64_t)NQ * HD * 2u };
+                int32_t s_a1_t1 = tf_vk_l0_make_set_ranged(vk, VK_PIPE_QSA_ATTN_KV8, (int32_t[]){ b_q1, b_p, b_kc1, b_vc1, b_o1 }, o_mqa_t1, r_mqa_t1, 5);
+                uint64_t o_msv_t1[4] = { 0, (uint64_t)QSA_PW * 2u, 0, 0 };
+                uint64_t r_msv_t1[4] = { 0, (uint64_t)QSA_PW * 2u, 0, (uint64_t)NQ * HD * 2u };
+                int32_t s_sv_t1 = tf_vk_l0_make_set_ranged(vk, VK_PIPE_QSA_ATTN_SPLIT_V_KV8, (int32_t[]){ b_scores, b_p, b_vc1, b_o3 }, o_msv_t1, r_msv_t1, 4);
+                int32_t s_a1_0  = tf_vk_l0_make_set(vk, VK_PIPE_QSA_ATTN_KV8, (int32_t[]){ b_q1, b_p, b_kc1, b_vc1, b_o1 }, 5);
+
+                const struct { const char *tag; uint32_t pos0, n_tok, chunk; int is_mtp_t1; } split_cases[] = {
+                    { "split_kv8 M1 512 c64",       511u,  1u,  64u, 0 },
+                    { "split_kv8 M1 2048 c17",      2047u, 1u,  17u, 0 },
+                    { "split_kv8 M1 4096 c64",      4095u, 1u,  64u, 0 },
+                    { "split_kv8 M2 513 c64",       511u,  2u,  64u, 0 },
+                    { "split_kv8 M2 2049 c128",     2047u, 2u, 128u, 0 },
+                    { "split_kv8 M2 4096 c64",      4094u, 2u,  64u, 0 },
+                    { "split_kv8 specM3 1027 c64",  1024u, 3u,  64u, 0 },
+                    { "split_kv8 specM3 4096 c64",  4093u, 3u,  64u, 0 },
+                    { "split_kv8 specM4 1028 c64",  1024u, 4u,  64u, 0 },
+                    { "split_kv8 specM4 4096 c64",  4092u, 4u,  64u, 0 },
+                    { "split_kv8 MTP t1 4096 c64",  4095u, 1u,  64u, 1 },
+                };
+
+                for (size_t ci = 0; ci < sizeof(split_cases) / sizeof(split_cases[0]); ++ci) {
+                    uint32_t pos0 = split_cases[ci].pos0;
+                    uint32_t nt = split_cases[ci].n_tok;
+                    uint32_t chunk = split_cases[ci].chunk;
+                    int mtp_t1 = split_cases[ci].is_mtp_t1;
+                    uint32_t n_splits = (pos0 + nt + chunk - 1u) / chunk;
+
+                    memset(O1, 0xaa, (size_t)nt * NQ * HD * 2u);
+                    memset(O2, 0xbb, (size_t)nt * NQ * HD * 2u);
+                    memset(O3, 0xcc, (size_t)nt * NQ * HD * 2u);
+                    memset(mp_scores, 0xdd, (size_t)nt * NQ * MAX_CTX * 4u);
+
+                    const uint16_t *ref_out = NULL;
+                    if (mtp_t1) {
+                        PcQsaAttn pca = { NQ, NKV, HD, pos0 + 1u, scale };
+                        tf_vk_l0_begin(vk);
+                        tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_KV8, s_a1_t1, &pca, sizeof(pca), NQ, 1u, 1u);
+                        tf_vk_l0_submit_wait(vk);
+                        ref_out = O1;
+                    } else if (nt == 1u) {
+                        PcQsaAttn pca = { NQ, NKV, HD, pos0 + 1u, scale };
+                        tf_vk_l0_begin(vk);
+                        tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_KV8, s_a1_0, &pca, sizeof(pca), NQ, 1u, 1u);
+                        tf_vk_l0_submit_wait(vk);
+                        ref_out = O1;
+                    } else {
+                        PcQsaAttnMb pcmb = { NQ, NKV, HD, pos0, nt, QSA_PW, scale, 0u };
+                        tf_vk_l0_begin(vk);
+                        tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_MB_KV8, s_attn_mb, &pcmb, sizeof(pcmb), NQ, 1u, 1u);
+                        tf_vk_l0_submit_wait(vk);
+                        ref_out = O2;
+                    }
+
+                    PcQsaSplitQk pc_qk = { NQ, NKV, HD, pos0, nt, mtp_t1 ? 1u : 0u, chunk, MAX_CTX, scale };
+                    PcQsaSplitV  pc_v  = { NQ, NKV, HD, pos0, nt, QSA_PW, 0u, MAX_CTX };
+                    tf_vk_l0_begin(vk);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, s_sqk, &pc_qk, sizeof(pc_qk), NQ, n_splits, 1u);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_V_KV8, mtp_t1 ? s_sv_t1 : s_sv, &pc_v, sizeof(pc_v), NQ, 4u, nt);
+                    tf_vk_l0_submit_wait(vk);
+
+                    fail += (cmp_u16(split_cases[ci].tag, O3, ref_out, (size_t)nt * NQ * HD) > 0);
+                }
+
+                /* Run-to-run determinism on Split-KV8 at 4K M=2 */
+                {
+                    uint16_t *O_prev = (uint16_t *)malloc((size_t)2u * NQ * HD * 2u);
+                    PcQsaSplitQk pc_qk = { NQ, NKV, HD, 4094u, 2u, 0u, 64u, MAX_CTX, scale };
+                    PcQsaSplitV  pc_v  = { NQ, NKV, HD, 4094u, 2u, QSA_PW, 0u, MAX_CTX };
+                    uint32_t n_splits = (4096u + 63u) / 64u;
+                    tf_vk_l0_begin(vk);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, s_sqk, &pc_qk, sizeof(pc_qk), NQ, n_splits, 1u);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_V_KV8, s_sv, &pc_v, sizeof(pc_v), NQ, 4u, 2u);
+                    tf_vk_l0_submit_wait(vk);
+                    memcpy(O_prev, O3, (size_t)2u * NQ * HD * 2u);
+                    memset(O3, 0x55, (size_t)2u * NQ * HD * 2u);
+                    memset(mp_scores, 0x55, (size_t)2u * NQ * MAX_CTX * 4u);
+                    tf_vk_l0_begin(vk);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_QK_KV8, s_sqk, &pc_qk, sizeof(pc_qk), NQ, n_splits, 1u);
+                    tf_vk_l0_dispatch(vk, VK_PIPE_QSA_ATTN_SPLIT_V_KV8, s_sv, &pc_v, sizeof(pc_v), NQ, 4u, 2u);
+                    tf_vk_l0_submit_wait(vk);
+                    fail += (cmp_u16("split_kv8 M2 4K run1 vs run2", O_prev, O3, (size_t)2u * NQ * HD) > 0);
+                    free(O_prev);
+                }
+
+                /* Verify ts_chain_plan_m2.spv indirect Split-KV slots 36 & 37 (zero-miss hit + miss zeroing) */
+                {
+                    void *p_picks = NULL, *p_k2s = NULL, *p_union = NULL, *p_ind = NULL;
+                    int32_t b_picks = tf_vk_l0_alloc(vk, 2u * 128u * 4u, &p_picks);
+                    int32_t b_k2s   = tf_vk_l0_alloc(vk, 41u * 256u * 4u, &p_k2s);
+                    int32_t b_union = tf_vk_l0_alloc(vk, 6u * 16u * 16u, &p_union);
+                    int32_t b_ind   = tf_vk_l0_alloc(vk, 6u * 160u * 4u, &p_ind);
+                    if (b_picks < 0 || b_k2s < 0 || b_union < 0 || b_ind < 0) {
+                        fprintf(stderr, "  FAIL alloc ts_chain_plan_m2 buffers\n");
+                        fail++;
+                    } else {
+                        int32_t s_cp = tf_vk_l0_make_set(vk, VK_PIPE_TS_CHAIN_PLAN_M2, (int32_t[]){ b_picks, b_k2s, b_union, b_ind }, 4);
+                        uint32_t *picks_u = (uint32_t *)p_picks;
+                        int32_t *k2s_i = (int32_t *)p_k2s;
+                        memset(picks_u, 0, 2u * 128u * 4u);
+                        for (uint32_t i = 0; i < 41u * 256u; ++i) k2s_i[i] = -1;
+                        for (uint32_t i = 0; i < 8u; ++i) {
+                            picks_u[i] = i;
+                            picks_u[32u + i] = i + 4u;
+                            k2s_i[2u * 256u + i] = (int32_t)(10u + i);
+                            k2s_i[2u * 256u + i + 4u] = (int32_t)(14u + i);
+                        }
+                        PcChainPlanM2 pc_cp;
+                        memset(&pc_cp, 0, sizeof(pc_cp));
+                        pc_cp.layer = 2u; pc_cp.slot = 0u; pc_cp.topk = 8u; pc_cp.pick_stride = 32u;
+                        pc_cp.D = 2048u; pc_cp.MI = 512u; pc_cp.S = 4u; pc_cp.LR = 256u;
+                        pc_cp.CH = 8192u; pc_cp.VH = 32u; pc_cp.NQ = 16u; pc_cp.NKV = 2u; pc_cp.NE = 256u;
+                        pc_cp.gdn_proj_gx = 1024u; pc_cp.qsa_qkv_gx = 1024u; pc_cp.rot_in = 128u; pc_cp.rot_mid = 128u;
+                        pc_cp.qsa_split_gy = 64u;
+
+                        tf_vk_l0_begin(vk);
+                        tf_vk_l0_dispatch(vk, VK_PIPE_TS_CHAIN_PLAN_M2, s_cp, &pc_cp, sizeof(pc_cp), 1u, 1u, 1u);
+                        tf_vk_l0_submit_wait(vk);
+                        const uint32_t *ind_u = (const uint32_t *)p_ind;
+                        if (ind_u[76] != 12u ||
+                            ind_u[36u * 4u + 0u] != 16u || ind_u[36u * 4u + 1u] != 64u || ind_u[36u * 4u + 2u] != 1u ||
+                            ind_u[37u * 4u + 0u] != 16u || ind_u[37u * 4u + 1u] != 4u  || ind_u[37u * 4u + 2u] != 2u) {
+                            fprintf(stderr, "  FAIL ts_chain_plan_m2 Split-KV hit slots 36/37 mismatch\n");
+                            fail++;
+                        }
+                        /* Inject cache miss -> must zero slots 36 & 37 */
+                        k2s_i[2u * 256u + 0u] = -1;
+                        tf_vk_l0_begin(vk);
+                        tf_vk_l0_dispatch(vk, VK_PIPE_TS_CHAIN_PLAN_M2, s_cp, &pc_cp, sizeof(pc_cp), 1u, 1u, 1u);
+                        tf_vk_l0_submit_wait(vk);
+                        if (ind_u[76] != 0u || ind_u[36u * 4u + 0u] != 0u || ind_u[36u * 4u + 1u] != 0u ||
+                            ind_u[37u * 4u + 0u] != 0u || ind_u[37u * 4u + 1u] != 0u) {
+                            fprintf(stderr, "  FAIL ts_chain_plan_m2 Split-KV miss zeroing mismatch\n");
+                            fail++;
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /* ---- [4/4] qsa_pack_kv_f16_kv8 bit-exact check vs CPU (if GPU supports shaderFloat16) ---- */
@@ -1365,7 +1815,8 @@ static int run_vulkan_tests(void) {
 
     tf_vk_l0_close(vk);
     free(w_prep_k8); free(w_prepmb_k8); free(w_attn_k8); free(w_attnmb_k8);
-    free(w_chk_k8); free(w_chk64_k8); free(w_pkv_k8); free(w_prepmb_bf); free(w_attnmb_bf);
+    free(w_chk_k8); free(w_chk64_k8); free(w_pkv_k8); free(w_sqk_k8); free(w_sv_k8); free(w_cp_m2);
+    free(w_prepmb_bf); free(w_attnmb_bf);
     return fail;
 }
 #endif
@@ -1374,6 +1825,7 @@ int main(void) {
     int fail = 0;
     fail += test_cpu_edge_cases();
     fail += test_cpu_subgroup_order_equivalence();
+    fail += test_cpu_split_kv8_emulation();
     fail += test_cpu_accuracy_4k_32k();
 #ifndef KV8_TEST_CPU_ONLY
     fail += run_vulkan_tests();

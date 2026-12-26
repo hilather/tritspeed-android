@@ -37,7 +37,7 @@ void main() {
     uint d0 = t << 2u; // 4*t + {0, 1, 2, 3}
     uint b = t >> 3u;  // 0..7 (32-dim block index)
     uint sw_off = 64u + (b >> 1u);
-    bool hi_sc = (b & 1u) != 0u;
+    uint sc_shift = (b & 1u) << 4u; // 0 (low fp16) or 16 (high fp16), branchless
 
     uint qb = head * pc.hd + d0;
     float q0 = bf(Q[qb + 0u]);
@@ -46,15 +46,18 @@ void main() {
     float q3 = bf(Q[qb + 3u]);
 
     precise float eff_scale = pc.scale * KV8_INV_127;
+    uint kv_step = pc.nkv * KV8_STRIDE_U32;
+    uint kv_t = kvh * KV8_STRIDE_U32 + t;
+    uint kv_sw = kvh * KV8_STRIDE_U32 + sw_off;
+
     float m = -3.402823466e38;
     precise float l = 0.0;
     precise vec4 acc = vec4(0.0);
 
     for (uint pos = 0u; pos < pc.ntok; ++pos) {
-        uint kv_u32 = (pos * pc.nkv + kvh) * KV8_STRIDE_U32;
-        uint kw = KC[kv_u32 + t];
-        vec2 sp_k = unpackHalf2x16(KC[kv_u32 + sw_off]);
-        float sk = hi_sc ? sp_k.y : sp_k.x;
+        uint kw = KC[kv_t];
+        uint sw_k = KC[kv_sw];
+        float sk = unpackHalf2x16(sw_k >> sc_shift).x;
         vec4 kf = kv8_unpack_i8x4(kw);
 
         precise float pk0 = q0 * kf.x;
@@ -65,6 +68,10 @@ void main() {
         precise float s23 = pk2 + pk3;
         precise float d4  = s01 + s23;
         precise float v   = d4 * sk;
+
+        // Overlap V global loads with the 6-stage XOR reduction and exp() SFU latency.
+        uint vw = VC[kv_t];
+        uint sw_v = VC[kv_sw];
 
         if (sg64) {
             v += subgroupShuffleXor(v, 32u);
@@ -91,14 +98,14 @@ void main() {
             p = exp(score - m);
         }
 
-        uint vw = VC[kv_u32 + t];
-        vec2 sp_v = unpackHalf2x16(VC[kv_u32 + sw_off]);
-        float sv = hi_sc ? sp_v.y : sp_v.x;
+        float sv = unpackHalf2x16(sw_v >> sc_shift).x;
         vec4 vf = kv8_unpack_i8x4(vw);
         precise float ps = p * sv;
         precise vec4 pv = ps * vf;
         acc = fma(acc, vec4(alpha), pv);
         l = fma(l, alpha, p);
+        kv_t += kv_step;
+        kv_sw += kv_step;
     }
 
     precise float l_scaled = l * 127.0;

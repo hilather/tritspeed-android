@@ -97,10 +97,13 @@ void main() {
     uint d0 = t << 2u;
     uint b = t >> 3u;
     uint sw_off = 64u + (b >> 1u);
-    bool hi_sc = (b & 1u) != 0u;
+    uint sc_shift = (b & 1u) << 4u; // 0 (low fp16) or 16 (high fp16), branchless
     precise float eff_scale = pc.scale * KV8_INV_127;
+    uint kv_step = pc.nkv * KV8_STRIDE_U32;
+    uint kv_t = kvh * KV8_STRIDE_U32 + t;
+    uint kv_sw = kvh * KV8_STRIDE_U32 + sw_off;
 
-    // Fast specialized M=2 decode path (half register pressure, zero branch overhead on cnt > 2).
+    // Fast specialized M=2 decode path (half register pressure, branchless interior + 1 tail pos).
     if (cnt == 2u) {
         uint g0 = pc.tok_off + t0;
         uint g1 = g0 + 1u;
@@ -116,13 +119,12 @@ void main() {
         precise vec4 acc0 = vec4(0.0);
         precise vec4 acc1 = vec4(0.0);
         uint p0_lim = pc.pos0 + t0;
-        uint ntok_max = p0_lim + 2u;
 
-        for (uint pos = 0u; pos < ntok_max; ++pos) {
-            uint kv_u32 = (pos * pc.nkv + kvh) * KV8_STRIDE_U32;
-            uint kw = KC[kv_u32 + t];
-            vec2 sp_k = unpackHalf2x16(KC[kv_u32 + sw_off]);
-            float sk = hi_sc ? sp_k.y : sp_k.x;
+        // Branchless interior loop: both tokens attend to pos = 0 .. p0_lim.
+        for (uint pos = 0u; pos <= p0_lim; ++pos) {
+            uint kw = KC[kv_t];
+            uint sw_k = KC[kv_sw];
+            float sk = unpackHalf2x16(sw_k >> sc_shift).x;
             vec4 kf = kv8_unpack_i8x4(kw);
 
             precise vec2 pk0 = q0 * kf.x;
@@ -133,14 +135,41 @@ void main() {
             precise vec2 s23 = pk2 + pk3;
             precise vec2 d4  = s01 + s23;
             precise vec2 v   = d4 * sk;
+
+            uint vw = VC[kv_t];
+            uint sw_v = VC[kv_sw];
             precise vec2 dots = reduce64_v2(v, t, sg64);
 
-            uint vw = VC[kv_u32 + t];
-            vec2 sp_v = unpackHalf2x16(VC[kv_u32 + sw_off]);
-            float sv = hi_sc ? sp_v.y : sp_v.x;
+            float sv = unpackHalf2x16(sw_v >> sc_shift).x;
             vec4 vf = kv8_unpack_i8x4(vw);
-            if (pos <= p0_lim) { QSA_KV8_MB_ONLINE_STEP(dots.x, m0, l0, acc0) }
-            { QSA_KV8_MB_ONLINE_STEP(dots.y, m1, l1, acc1) }
+            QSA_KV8_MB_ONLINE_STEP(dots.x, m0, l0, acc0)
+            QSA_KV8_MB_ONLINE_STEP(dots.y, m1, l1, acc1)
+            kv_t += kv_step;
+            kv_sw += kv_step;
+        }
+        // Final causal position (pos = p0_lim + 1): token 1 only.
+        {
+            uint kw = KC[kv_t];
+            uint sw_k = KC[kv_sw];
+            float sk = unpackHalf2x16(sw_k >> sc_shift).x;
+            vec4 kf = kv8_unpack_i8x4(kw);
+
+            precise vec2 pk0 = q0 * kf.x;
+            precise vec2 pk1 = q1 * kf.y;
+            precise vec2 pk2 = q2 * kf.z;
+            precise vec2 pk3 = q3 * kf.w;
+            precise vec2 s01 = pk0 + pk1;
+            precise vec2 s23 = pk2 + pk3;
+            precise vec2 d4  = s01 + s23;
+            precise vec2 v   = d4 * sk;
+
+            uint vw = VC[kv_t];
+            uint sw_v = VC[kv_sw];
+            precise vec2 dots = reduce64_v2(v, t, sg64);
+
+            float sv = unpackHalf2x16(sw_v >> sc_shift).x;
+            vec4 vf = kv8_unpack_i8x4(vw);
+            QSA_KV8_MB_ONLINE_STEP(dots.y, m1, l1, acc1)
         }
 
         precise float l0_s = l0 * 127.0;
@@ -191,10 +220,9 @@ void main() {
     if (cnt == 4u) {
         // Branchless interior loop: all 4 tokens are strictly causal for pos <= p0_lim.
         for (uint pos = 0u; pos <= p0_lim; ++pos) {
-            uint kv_u32 = (pos * pc.nkv + kvh) * KV8_STRIDE_U32;
-            uint kw = KC[kv_u32 + t];
-            vec2 sp_k = unpackHalf2x16(KC[kv_u32 + sw_off]);
-            float sk = hi_sc ? sp_k.y : sp_k.x;
+            uint kw = KC[kv_t];
+            uint sw_k = KC[kv_sw];
+            float sk = unpackHalf2x16(sw_k >> sc_shift).x;
             vec4 kf = kv8_unpack_i8x4(kw);
 
             precise vec4 pk0 = q0 * kf.x;
@@ -205,23 +233,25 @@ void main() {
             precise vec4 s23 = pk2 + pk3;
             precise vec4 d4  = s01 + s23;
             precise vec4 v   = d4 * sk;
+
+            uint vw = VC[kv_t];
+            uint sw_v = VC[kv_sw];
             precise vec4 dots = reduce64_v4(v, t, sg64);
 
-            uint vw = VC[kv_u32 + t];
-            vec2 sp_v = unpackHalf2x16(VC[kv_u32 + sw_off]);
-            float sv = hi_sc ? sp_v.y : sp_v.x;
+            float sv = unpackHalf2x16(sw_v >> sc_shift).x;
             vec4 vf = kv8_unpack_i8x4(vw);
             QSA_KV8_MB_ONLINE_STEP(dots.x, m0, l0, acc0)
             QSA_KV8_MB_ONLINE_STEP(dots.y, m1, l1, acc1)
             QSA_KV8_MB_ONLINE_STEP(dots.z, m2, l2, acc2)
             QSA_KV8_MB_ONLINE_STEP(dots.w, m3, l3, acc3)
+            kv_t += kv_step;
+            kv_sw += kv_step;
         }
         // Final 3 causal triangle positions (p0_lim + 1 .. p0_lim + 3).
         for (uint pos = p0_lim + 1u; pos < ntok_max; ++pos) {
-            uint kv_u32 = (pos * pc.nkv + kvh) * KV8_STRIDE_U32;
-            uint kw = KC[kv_u32 + t];
-            vec2 sp_k = unpackHalf2x16(KC[kv_u32 + sw_off]);
-            float sk = hi_sc ? sp_k.y : sp_k.x;
+            uint kw = KC[kv_t];
+            uint sw_k = KC[kv_sw];
+            float sk = unpackHalf2x16(sw_k >> sc_shift).x;
             vec4 kf = kv8_unpack_i8x4(kw);
 
             precise vec4 pk0 = q0 * kf.x;
@@ -232,22 +262,24 @@ void main() {
             precise vec4 s23 = pk2 + pk3;
             precise vec4 d4  = s01 + s23;
             precise vec4 v   = d4 * sk;
+
+            uint vw = VC[kv_t];
+            uint sw_v = VC[kv_sw];
             precise vec4 dots = reduce64_v4(v, t, sg64);
 
-            uint vw = VC[kv_u32 + t];
-            vec2 sp_v = unpackHalf2x16(VC[kv_u32 + sw_off]);
-            float sv = hi_sc ? sp_v.y : sp_v.x;
+            float sv = unpackHalf2x16(sw_v >> sc_shift).x;
             vec4 vf = kv8_unpack_i8x4(vw);
             if (pos <= p1_lim) { QSA_KV8_MB_ONLINE_STEP(dots.y, m1, l1, acc1) }
             if (pos <= p2_lim) { QSA_KV8_MB_ONLINE_STEP(dots.z, m2, l2, acc2) }
             { QSA_KV8_MB_ONLINE_STEP(dots.w, m3, l3, acc3) }
+            kv_t += kv_step;
+            kv_sw += kv_step;
         }
     } else {
         for (uint pos = 0u; pos < ntok_max; ++pos) {
-            uint kv_u32 = (pos * pc.nkv + kvh) * KV8_STRIDE_U32;
-            uint kw = KC[kv_u32 + t];
-            vec2 sp_k = unpackHalf2x16(KC[kv_u32 + sw_off]);
-            float sk = hi_sc ? sp_k.y : sp_k.x;
+            uint kw = KC[kv_t];
+            uint sw_k = KC[kv_sw];
+            float sk = unpackHalf2x16(sw_k >> sc_shift).x;
             vec4 kf = kv8_unpack_i8x4(kw);
 
             precise vec4 pk0 = q0 * kf.x;
@@ -258,15 +290,18 @@ void main() {
             precise vec4 s23 = pk2 + pk3;
             precise vec4 d4  = s01 + s23;
             precise vec4 v   = d4 * sk;
+
+            uint vw = VC[kv_t];
+            uint sw_v = VC[kv_sw];
             precise vec4 dots = reduce64_v4(v, t, sg64);
 
-            uint vw = VC[kv_u32 + t];
-            vec2 sp_v = unpackHalf2x16(VC[kv_u32 + sw_off]);
-            float sv = hi_sc ? sp_v.y : sp_v.x;
+            float sv = unpackHalf2x16(sw_v >> sc_shift).x;
             vec4 vf = kv8_unpack_i8x4(vw);
             if (pos <= p0_lim) { QSA_KV8_MB_ONLINE_STEP(dots.x, m0, l0, acc0) }
             if (cnt > 1u && pos <= p1_lim) { QSA_KV8_MB_ONLINE_STEP(dots.y, m1, l1, acc1) }
             if (cnt > 2u && pos <= p2_lim) { QSA_KV8_MB_ONLINE_STEP(dots.z, m2, l2, acc2) }
+            kv_t += kv_step;
+            kv_sw += kv_step;
         }
     }
 

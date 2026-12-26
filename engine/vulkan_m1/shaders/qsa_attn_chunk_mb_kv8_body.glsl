@@ -117,7 +117,7 @@ void main() {
     uint d0 = t << 2u;
     uint b = t >> 3u;
     uint sw_off = 64u + (b >> 1u);
-    bool hi_sc = (b & 1u) != 0u;
+    uint sc_shift = (b & 1u) << 4u;
     precise float eff_scale = pc.scale * KV8_INV_127;
 
     uint p_row = tid >> 5u;             // 0..7 (8 KV positions loaded in parallel)
@@ -175,8 +175,7 @@ void main() {
         if (cnt == 4u && base + 7u <= p0_lim) {
             for (uint p = 0u; p < 8u; ++p) {
                 uint kw = shK[cur][p][t];
-                vec2 sp_k = unpackHalf2x16(shK[cur][p][sw_off]);
-                float sk = hi_sc ? sp_k.y : sp_k.x;
+                float sk = unpackHalf2x16(shK[cur][p][sw_off] >> sc_shift).x;
                 vec4 kf = kv8_unpack_i8x4(kw);
 
                 precise vec4 pk0 = q0 * kf.x;
@@ -190,8 +189,7 @@ void main() {
                 precise vec4 dots = reduce64_v4(v, t, wy, sgsz);
 
                 uint vw = shV[cur][p][t];
-                vec2 sp_v = unpackHalf2x16(shV[cur][p][sw_off]);
-                float sv = hi_sc ? sp_v.y : sp_v.x;
+                float sv = unpackHalf2x16(shV[cur][p][sw_off] >> sc_shift).x;
                 vec4 vf = kv8_unpack_i8x4(vw);
                 QSA_KV8_ONLINE_STEP(dots.x, m0, l0, acc0)
                 QSA_KV8_ONLINE_STEP(dots.y, m1, l1, acc1)
@@ -203,8 +201,7 @@ void main() {
             for (uint p = 0u; p < tile; ++p) {
                 uint pos = base + p;
                 uint kw = shK[cur][p][t];
-                vec2 sp_k = unpackHalf2x16(shK[cur][p][sw_off]);
-                float sk = hi_sc ? sp_k.y : sp_k.x;
+                float sk = unpackHalf2x16(shK[cur][p][sw_off] >> sc_shift).x;
                 vec4 kf = kv8_unpack_i8x4(kw);
 
                 precise vec4 pk0 = q0 * kf.x;
@@ -218,8 +215,7 @@ void main() {
                 precise vec4 dots = reduce64_v4(v, t, wy, sgsz);
 
                 uint vw = shV[cur][p][t];
-                vec2 sp_v = unpackHalf2x16(shV[cur][p][sw_off]);
-                float sv = hi_sc ? sp_v.y : sp_v.x;
+                float sv = unpackHalf2x16(shV[cur][p][sw_off] >> sc_shift).x;
                 vec4 vf = kv8_unpack_i8x4(vw);
                 if (pos <= p0_lim) { QSA_KV8_ONLINE_STEP(dots.x, m0, l0, acc0) }
                 if (cnt > 1u && pos <= p1_lim) { QSA_KV8_ONLINE_STEP(dots.y, m1, l1, acc1) }
