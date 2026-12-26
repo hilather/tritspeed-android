@@ -80,32 +80,49 @@ public final class ModelCatalogTest {
 
     private static void testDefaultsAndCapsGating() {
         List<ModelCatalog.ModelEntry> defaults = ModelCatalog.defaultEntries();
-        check(defaults.size() == 2, "expected 2 default models");
+        check(defaults.size() == 3, "expected 3 default models (twinplane, sinkguard, oneplane)");
         ModelCatalog.ModelEntry twin = ModelCatalog.findById(defaults, ModelCatalog.ID_TWINPLANE);
+        ModelCatalog.ModelEntry sink = ModelCatalog.findById(defaults, ModelCatalog.ID_SINKGUARD);
         ModelCatalog.ModelEntry one = ModelCatalog.findById(defaults, ModelCatalog.ID_ONEPLANE);
-        check(twin != null && one != null, "both default models present");
+        check(twin != null && sink != null && one != null, "all 3 default models present");
 
         // No download hosts or files baked into defaults
         check(twin.repo.isEmpty() && twin.files.isEmpty(), "twinplane default must not bake download host/files");
+        check(sink.repo.isEmpty() && sink.files.isEmpty(), "sinkguard default must not bake download host/files");
         check(one.repo.isEmpty() && one.files.isEmpty(), "oneplane default must not bake download host/files");
 
         // Per-model engine settings defaults matching engine contract
         check(twin.hereticEdit && twin.recommendedCacheMb == 0, "twinplane: Heretic on, default auto cache");
-        check(!one.hereticEdit && one.recommendedCacheMb == 5000, "oneplane: Heretic off, ~5000 MB cache");
-        check(!twin.folder.equals(one.folder), "distinct folders per model");
+        check(ModelCatalog.BODY_DEFAULT.equals(twin.bodyFile), "twinplane declares body_ts.bin");
+        check(ModelCatalog.LORA_TWINPLANE.equals(twin.loraFile), "twinplane declares lora_tw_r1.safetensors");
+        check(twin.routerFile.isEmpty(), "twinplane has no router override");
+        check(ModelCatalog.HERETIC_TWINPLANE.equals(twin.hereticFile), "twinplane declares heretic_experts.tshe");
 
-        // Caps gating: one-plane hidden by default, shown when engine advertises one_plane_pack or dropped_experts
+        check(sink.packKind == ModelCatalog.PackKind.SINKGUARD, "sinkguard packKind");
+        check(ModelCatalog.PACK_SINKGUARD.equals(sink.packFile), "sinkguard packFile");
+        check(ModelCatalog.BODY_DEFAULT.equals(sink.bodyFile), "sinkguard declares body_ts.bin");
+        check(ModelCatalog.LORA_SINKGUARD.equals(sink.loraFile), "sinkguard declares loraFile");
+        check(ModelCatalog.ROUTER_SINKGUARD.equals(sink.routerFile), "sinkguard declares router_override.safetensors");
+        check(!sink.hereticEdit && sink.hereticFile.isEmpty(), "sinkguard: Heretic off");
+
+        check(!one.hereticEdit && one.recommendedCacheMb == 5000, "oneplane: Heretic off, ~5000 MB cache");
+        check(one.bodyFile.isEmpty() && one.loraFile.isEmpty() && one.routerFile.isEmpty(),
+                "oneplane stays unchanged (no body/lora/router)");
+        check(!twin.folder.equals(one.folder) && !twin.folder.equals(sink.folder) && !sink.folder.equals(one.folder),
+                "distinct folders per model");
+
+        // Caps gating: sinkguard & one-plane hidden by default, shown when engine advertises one_plane_pack or dropped_experts
         List<ModelCatalog.ModelEntry> visDefault = ModelCatalog.visibleEntries(defaults, EngineCaps.DEFAULT);
         check(visDefault.size() == 1 && ModelCatalog.ID_TWINPLANE.equals(visDefault.get(0).id),
-                "one-plane card must be hidden behind caps flag by default");
+                "pruned-pack cards must be hidden behind caps flag by default");
 
         EngineCaps withOnePlane = EngineCaps.parse("{\"one_plane_pack\":true}");
-        check(withOnePlane.onePlanePack && ModelCatalog.visibleEntries(defaults, withOnePlane).size() == 2,
-                "one_plane_pack=true shows both models");
+        check(withOnePlane.onePlanePack && ModelCatalog.visibleEntries(defaults, withOnePlane).size() == 3,
+                "one_plane_pack=true shows all 3 models");
 
         EngineCaps withDropped = EngineCaps.parse("{\"dropped_experts\":true}");
-        check(withDropped.onePlanePack && ModelCatalog.visibleEntries(defaults, withDropped).size() == 2,
-                "dropped_experts=true also enables one-plane card");
+        check(withDropped.onePlanePack && ModelCatalog.visibleEntries(defaults, withDropped).size() == 3,
+                "dropped_experts=true also enables sinkguard and one-plane cards");
     }
 
     private static void testManifestParsingAndValidation() throws Exception {
@@ -400,11 +417,11 @@ public final class ModelCatalogTest {
             check(fakeTwinFallback.equals(EngineSetup.resolveModelPack(twin, new File(ext, "empty"), fakeTwinFallback)),
                     "twinplane still allows legacy fallback");
 
-            // Ternary body pack gating: strictly model-folder only and gated by catalog entry bodyFile
+            // Ternary body pack gating: strictly model-folder only, header-verified, and gated by catalog bodyFile
             File bodyFile = new File(oneDir, EngineSetup.TERNARY_BODY_PACK_NAME);
-            Files.write(bodyFile.toPath(), new byte[]{7, 7, 7, 7});
-            check(EngineSetup.resolveTernaryBodyPack(twin, oneDir) == null,
-                    "twinplane must not pick up body_ts.bin without catalog bodyFile");
+            TernaryBodyPackTest.writeValidBodyFile(bodyFile);
+            check(bodyFile.equals(EngineSetup.resolveTernaryBodyPack(twin, oneDir)),
+                    "twinplane built-in entry declares body_ts.bin and resolves valid body");
             check(EngineSetup.resolveTernaryBodyPack(one, oneDir) == null,
                     "one-plane must not pick up body_ts.bin without catalog bodyFile");
             ModelCatalog.ModelEntry ternaryBodyModel = new ModelCatalog.ModelEntry(
@@ -417,9 +434,9 @@ public final class ModelCatalogTest {
             check(EngineSetup.resolveTernaryBodyPack(ternaryBodyModel, new File(ext, "empty")) == null,
                     "catalog entry with bodyFile returns null when absent from model dir");
 
-            // Attention adapter (Finding 1): manifest loraFile resolves exact file; default model auto-detects standard adapter names
+            // Attention adapter: manifest loraFile resolves exact verified file; undeclared entry auto-detects standard names
             File loraFile = new File(oneDir, "sinkguard_attn_lora.safetensors");
-            Files.write(loraFile.toPath(), new byte[]{4, 3, 2, 1});
+            TernaryBodyPackTest.writeValidLoraFile(loraFile);
             ModelCatalog.ModelEntry loraModel = new ModelCatalog.ModelEntry(
                     "qwen4-lora", "Qwen4 LoRA", "LoRA", "",
                     "Qwen4-LoRA", ModelCatalog.PackKind.TWINPLANE, ModelCatalog.PACK_TWINPLANE,
@@ -430,11 +447,11 @@ public final class ModelCatalogTest {
             check(EngineSetup.resolveLoraAdapter(loraModel, new File(ext, "empty")) == null,
                     "catalog entry with loraFile returns null when file missing");
             check(EngineSetup.resolveLoraAdapter(twin, oneDir) == null,
-                    "custom-named adapter not auto-picked without manifest loraFile");
+                    "custom-named adapter not auto-picked when twinplane declares lora_tw_r1.safetensors");
             File stdLora = new File(oneDir, EngineSetup.LORA_ADAPTER_NAME);
-            Files.write(stdLora.toPath(), new byte[]{9, 8, 7, 6});
-            check(stdLora.equals(EngineSetup.resolveLoraAdapter(twin, oneDir)),
-                    "standard lora_adapter.safetensors auto-detected when present in model dir");
+            TernaryBodyPackTest.writeValidLoraFile(stdLora);
+            check(stdLora.equals(EngineSetup.resolveLoraAdapter(one, oneDir)),
+                    "entry without loraFile auto-detects verified lora_adapter.safetensors when present");
             check(loraFile.equals(EngineSetup.resolveLoraAdapter(loraModel, oneDir)),
                     "manifest loraFile takes precedence over standard adapter name");
             // Catalog JSON parsing of loraFile (valid & traversal rejected)
