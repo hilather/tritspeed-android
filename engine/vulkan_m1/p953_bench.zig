@@ -36,9 +36,31 @@ const spv_p953_5b_m2_fast align(4) = @embedFile("shaders/spv/p953_5b_m2_fast.spv
 const spv_p953_5b_m2_stream align(4) = @embedFile("shaders/spv/p953_5b_m2_stream.spv").*;
 const spv_p953_gguf_b256 align(4) = @embedFile("shaders/spv/p953_gguf_b256.spv").*;
 const spv_p953_gguf_b256_m2 align(4) = @embedFile("shaders/spv/p953_gguf_b256_m2.spv").*;
+const spv_p953_gemv_v2 align(4) = @embedFile("shaders/spv/p953_gemv_v2.spv").*;
+const spv_p953_gemv_m2_v2 align(4) = @embedFile("shaders/spv/p953_gemv_m2_v2.spv").*;
+const spv_q4_gemv_sn_m2 align(4) = @embedFile("shaders/spv/q4_gemv_sn_m2.spv").*;
+const spv_p953_gemv_sn_m2 align(4) = @embedFile("shaders/spv/p953_gemv_sn_m2.spv").*;
+const spv_p953_gemv_sn_m2_v2 align(4) = @embedFile("shaders/spv/p953_gemv_sn_m2_v2.spv").*;
+const spv_hc_up_mix_q4_m2 align(4) = @embedFile("shaders/spv/hc_up_mix_q4_m2.spv").*;
+const spv_hc_up_mix_p953_m2 align(4) = @embedFile("shaders/spv/hc_up_mix_p953_m2.spv").*;
+const spv_hc_up_mix_p953_m2_v2 align(4) = @embedFile("shaders/spv/hc_up_mix_p953_m2_v2.spv").*;
+const spv_hc_up_mix_p953_rot_m2 align(4) = @embedFile("shaders/spv/hc_up_mix_p953_rot_m2.spv").*;
+const spv_shared_gua_q4_m2 align(4) = @embedFile("shaders/spv/shared_gate_up_act_q4_m2.spv").*;
+const spv_shared_gua_p953_m2 align(4) = @embedFile("shaders/spv/shared_gate_up_act_p953_m2.spv").*;
+const spv_shared_gua_p953_m2_v2 align(4) = @embedFile("shaders/spv/shared_gate_up_act_p953_m2_v2.spv").*;
+const spv_q4_gemv_m2_lora align(4) = @embedFile("shaders/spv/q4_gemv_m2_lora.spv").*;
+const spv_p953_gemv_m2_lora align(4) = @embedFile("shaders/spv/p953_gemv_m2_lora.spv").*;
+const spv_p953_gemv_m2_lora_v2 align(4) = @embedFile("shaders/spv/p953_gemv_m2_lora_v2.spv").*;
+const spv_ts_rot_bf16 align(4) = @embedFile("shaders/spv/ts_rot_bf16.spv").*;
+const spv_ts_rot_bf16_2048 align(4) = @embedFile("shaders/spv/ts_rot_bf16_2048.spv").*;
 
 const PcGemv = extern struct { n: u32, k: u32, out_offset: u32, act_mode: u32, streams: u32 };
 const PcGemvM2 = extern struct { n: u32, k: u32, out_offset: u32, act_mode: u32, streams: u32, y_stride: u32 };
+const PcUpMix = extern struct { hidden: u32, streams: u32, k: u32 };
+const PcUpMixRot = extern struct { hidden: u32, streams: u32, k: u32, inv_sqrt_128: f32 };
+const PcShGua = extern struct { n: u32, k: u32 };
+const PcGemvM2Lora = extern struct { n: u32, k: u32, out_offset: u32, act_mode: u32, streams: u32, y_stride: u32, rank: u32, b_off: u32, h_off: u32, lora_y0: u32, lora_y1: u32 };
+const PcTsRot = extern struct { len: u32, n: u32, inv_sqrt_n: f32 };
 
 fn makeSpv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -180,19 +202,43 @@ const Buf = struct {
     }
 };
 
-fn runBench(
+fn fillValidP953Matrix(a: std.mem.Allocator, rng: std.Random, n: u32, k: u32, dst: []u8) !void {
+    @memset(dst, 0);
+    const rb = p953RowBytes(k);
+    const ng = k / 256;
+    const vals = try a.alloc(i8, k);
+    defer a.free(vals);
+    const sc = try a.alloc(u16, ng);
+    defer a.free(sc);
+    for (0..n) |row| {
+        for (0..ng) |g| {
+            const sf: f16 = @floatCast(0.005 + rng.float(f32) * 0.035);
+            sc[g] = @bitCast(sf);
+            for (0..256) |i| {
+                const t0: i32 = @as(i32, rng.uintLessThan(u8, 3)) - 1;
+                const t1: i32 = @as(i32, rng.uintLessThan(u8, 3)) - 1;
+                const t2: i32 = @as(i32, rng.uintLessThan(u8, 3)) - 1;
+                vals[g * 256 + i] = @intCast(9 * t0 + 5 * t1 + 3 * t2);
+            }
+        }
+        pack5bRow(vals, sc, dst[row * rb ..][0..rb]);
+    }
+}
+
+fn runBenchGy(
     vk: *anyopaque,
     pipe: u32,
     sets: []const i32,
     pc_ptr: *const anyopaque,
     pc_bytes: u32,
     gx: u32,
+    gy: u32,
     warmup: usize,
     iters: usize,
 ) !struct { gpu_us: f64, wall_us: f64 } {
     if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
     for (0..warmup) |i| {
-        c.tf_vk_l0_dispatch(vk, pipe, sets[i % sets.len], pc_ptr, pc_bytes, gx, 1, 1);
+        c.tf_vk_l0_dispatch(vk, pipe, sets[i % sets.len], pc_ptr, pc_bytes, gx, gy, 1);
     }
     if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
 
@@ -207,7 +253,7 @@ fn runBench(
         c.tf_vk_l0_ts_reset(vk, 2);
         c.tf_vk_l0_ts(vk, 0);
         for (0..take) |j| {
-            c.tf_vk_l0_dispatch(vk, pipe, sets[(done + j) % sets.len], pc_ptr, pc_bytes, gx, 1, 1);
+            c.tf_vk_l0_dispatch(vk, pipe, sets[(done + j) % sets.len], pc_ptr, pc_bytes, gx, gy, 1);
         }
         c.tf_vk_l0_ts(vk, 1);
         if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
@@ -223,6 +269,19 @@ fn runBench(
     const wall_us = (@as(f64, @floatFromInt(wall_ns)) / 1000.0) / @as(f64, @floatFromInt(iters));
     const gpu_us = if (ts_ok) (gpu_ms_total * 1000.0) / @as(f64, @floatFromInt(iters)) else wall_us;
     return .{ .gpu_us = gpu_us, .wall_us = wall_us };
+}
+
+fn runBench(
+    vk: *anyopaque,
+    pipe: u32,
+    sets: []const i32,
+    pc_ptr: *const anyopaque,
+    pc_bytes: u32,
+    gx: u32,
+    warmup: usize,
+    iters: usize,
+) !struct { gpu_us: f64, wall_us: f64 } {
+    return runBenchGy(vk, pipe, sets, pc_ptr, pc_bytes, gx, 1, warmup, iters);
 }
 
 fn checkOne(
@@ -261,14 +320,31 @@ pub fn main() !void {
     const ITERS: usize = 1000;
 
     const pipes = [_]c.TfVkSpv{
-        makeSpv(&spv_q4_gemv, 5, @sizeOf(PcGemv)),               // 0
-        makeSpv(&spv_q4_gemv_m2, 5, @sizeOf(PcGemvM2)),          // 1
-        makeSpv(&spv_p953_gemv, 4, @sizeOf(PcGemv)),             // 2
-        makeSpv(&spv_p953_gemv_m2, 4, @sizeOf(PcGemvM2)),        // 3
-        makeSpv(&spv_p953_5b_m2_fast, 4, @sizeOf(PcGemvM2)),     // 4 (2r/WG streamed)
-        makeSpv(&spv_p953_5b_m2_stream, 4, @sizeOf(PcGemvM2)),   // 5 (4r/WG streamed)
-        makeSpv(&spv_p953_gguf_b256, 3, @sizeOf(PcGemv)),        // 6 (base-3 M=1)
-        makeSpv(&spv_p953_gguf_b256_m2, 3, @sizeOf(PcGemvM2)),   // 7 (base-3 M=2)
+        makeSpv(&spv_q4_gemv, 5, @sizeOf(PcGemv)),                    // 0
+        makeSpv(&spv_q4_gemv_m2, 5, @sizeOf(PcGemvM2)),               // 1
+        makeSpv(&spv_p953_gemv, 4, @sizeOf(PcGemv)),                  // 2
+        makeSpv(&spv_p953_gemv_m2, 4, @sizeOf(PcGemvM2)),             // 3
+        makeSpv(&spv_p953_5b_m2_fast, 4, @sizeOf(PcGemvM2)),          // 4 (2r/WG streamed)
+        makeSpv(&spv_p953_5b_m2_stream, 4, @sizeOf(PcGemvM2)),        // 5 (4r/WG streamed)
+        makeSpv(&spv_p953_gguf_b256, 3, @sizeOf(PcGemv)),             // 6 (base-3 M=1)
+        makeSpv(&spv_p953_gguf_b256_m2, 3, @sizeOf(PcGemvM2)),        // 7 (base-3 M=2)
+        makeSpv(&spv_p953_gemv_v2, 4, @sizeOf(PcGemv)),               // 8 (v2 8r/WG FP32 M=1)
+        makeSpv(&spv_p953_gemv_m2_v2, 4, @sizeOf(PcGemvM2)),          // 9 (v2 8r/WG FP32 M=2)
+        makeSpv(&spv_q4_gemv_sn_m2, 5, @sizeOf(PcGemvM2)),            // 10
+        makeSpv(&spv_p953_gemv_sn_m2, 4, @sizeOf(PcGemvM2)),          // 11
+        makeSpv(&spv_p953_gemv_sn_m2_v2, 4, @sizeOf(PcGemvM2)),       // 12
+        makeSpv(&spv_hc_up_mix_q4_m2, 6, @sizeOf(PcUpMix)),           // 13
+        makeSpv(&spv_hc_up_mix_p953_m2, 5, @sizeOf(PcUpMix)),         // 14
+        makeSpv(&spv_hc_up_mix_p953_m2_v2, 6, @sizeOf(PcUpMix)),      // 15
+        makeSpv(&spv_hc_up_mix_p953_rot_m2, 8, @sizeOf(PcUpMixRot)),  // 16
+        makeSpv(&spv_shared_gua_q4_m2, 8, @sizeOf(PcShGua)),          // 17
+        makeSpv(&spv_shared_gua_p953_m2, 6, @sizeOf(PcShGua)),        // 18
+        makeSpv(&spv_shared_gua_p953_m2_v2, 6, @sizeOf(PcShGua)),     // 19
+        makeSpv(&spv_q4_gemv_m2_lora, 7, @sizeOf(PcGemvM2Lora)),      // 20
+        makeSpv(&spv_p953_gemv_m2_lora, 6, @sizeOf(PcGemvM2Lora)),    // 21
+        makeSpv(&spv_p953_gemv_m2_lora_v2, 6, @sizeOf(PcGemvM2Lora)), // 22
+        makeSpv(&spv_ts_rot_bf16, 3, @sizeOf(PcTsRot)),               // 23
+        makeSpv(&spv_ts_rot_bf16_2048, 3, @sizeOf(PcTsRot)),          // 24
     };
     const vk = c.tf_vk_l0_open(&pipes, pipes.len) orelse return error.VkOpenFailed;
     defer c.tf_vk_l0_close(vk);
@@ -362,19 +438,32 @@ pub fn main() !void {
     const s_p9_m2s = c.tf_vk_l0_make_set(vk, 5, &[_]i32{ b_x_f32.id, b_p953_w0.id, b_p953_w0.id, b_y.id }, 4);
     const s_gg_m1 = c.tf_vk_l0_make_set(vk, 6, &[_]i32{ b_x_f32.id, b_gguf_w0.id, b_y.id }, 3);
     const s_gg_m2 = c.tf_vk_l0_make_set(vk, 7, &[_]i32{ b_x_f32.id, b_gguf_w0.id, b_y.id }, 3);
+    const s_p9_m1_v2 = c.tf_vk_l0_make_set(vk, 8, &[_]i32{ b_x_f32.id, b_p953_w0.id, b_p953_w0.id, b_y.id }, 4);
+    const s_p9_m2_v2 = c.tf_vk_l0_make_set(vk, 9, &[_]i32{ b_x_f32.id, b_p953_w0.id, b_p953_w0.id, b_y.id }, 4);
 
     const chk_p1 = try checkOne(vk, 2, s_p9_m1, &pc1, @sizeOf(PcGemv), N / 4, b_y, ref_m1, N);
+    const v1_m1_save = try a.alloc(u16, N);
+    defer a.free(v1_m1_save);
+    @memcpy(v1_m1_save, b_y.asU16()[0..N]);
+    const chk_p1_v2 = try checkOne(vk, 8, s_p9_m1_v2, &pc1, @sizeOf(PcGemv), N / 8, b_y, v1_m1_save, N);
+
     const chk_p2 = try checkOne(vk, 3, s_p9_m2, &pc2, @sizeOf(PcGemvM2), N / 4, b_y, ref_m2, 2 * N);
+    const v1_m2_save = try a.alloc(u16, 2 * N);
+    defer a.free(v1_m2_save);
+    @memcpy(v1_m2_save, b_y.asU16()[0 .. 2 * N]);
+    const chk_p2_v2 = try checkOne(vk, 9, s_p9_m2_v2, &pc2, @sizeOf(PcGemvM2), N / 8, b_y, v1_m2_save, 2 * N);
+
     const chk_p2f = try checkOne(vk, 4, s_p9_m2f, &pc2, @sizeOf(PcGemvM2), N / 2, b_y, ref_m2, 2 * N);
     const chk_p2s = try checkOne(vk, 5, s_p9_m2s, &pc2, @sizeOf(PcGemvM2), N / 4, b_y, ref_m2, 2 * N);
     const chk_g1 = try checkOne(vk, 6, s_gg_m1, &pc1, @sizeOf(PcGemv), N / 8, b_y, ref_m1, N);
     const chk_g2 = try checkOne(vk, 7, s_gg_m2, &pc2, @sizeOf(PcGemvM2), N / 8, b_y, ref_m2, 2 * N);
 
     std.debug.print(
-        \\=== P953 5-bit vs Base-3 gguf_block256 vs Q4 Microbenchmark (N={d}, K={d}, {d} iters) ===
+        \\=== P953 5-bit v2 vs v1 vs Base-3 gguf_block256 vs Q4 Microbenchmark (N={d}, K={d}, {d} iters) ===
         \\Weights: q4={d} B ({d:.4} bpw), p953_5b={d} B ({d:.4} bpw, {d:.3}x q4), gguf_b256={d} B ({d:.4} bpw, {d:.3}x q4)
-        \\CPU Checks (vs fp64 ref):
-        \\  p953_5b    M=1: diffs={d}/{d} max_ulp={d} | M=2: diffs={d}/{d} max_ulp={d}
+        \\CPU Checks (vs fp64 ref) + Bit-Exactness (v2 vs v1):
+        \\  p953_5b v1 M=1: diffs={d}/{d} max_ulp={d} | M=2: diffs={d}/{d} max_ulp={d}
+        \\  p953_5b v2 vs v1 (0-bit exact): M=1 diffs={d}/{d} | M=2 diffs={d}/{d}
         \\  p953_5b_m2 fast(2r): diffs={d}/{d} max_ulp={d} | stream(4r): diffs={d}/{d} max_ulp={d}
         \\  gguf_b256  M=1: diffs={d}/{d} max_ulp={d} | M=2: diffs={d}/{d} max_ulp={d}
         \\
@@ -386,16 +475,19 @@ pub fn main() !void {
         gguf_bytes, @as(f64, @floatFromInt(gguf_bytes * 8)) / @as(f64, @floatFromInt(N * K)),
         @as(f64, @floatFromInt(gguf_bytes)) / @as(f64, @floatFromInt(q4_total_bytes)),
         chk_p1.diffs, N, chk_p1.max_ulp, chk_p2.diffs, 2 * N, chk_p2.max_ulp,
+        chk_p1_v2.diffs, N, chk_p2_v2.diffs, 2 * N,
         chk_p2f.diffs, 2 * N, chk_p2f.max_ulp, chk_p2s.diffs, 2 * N, chk_p2s.max_ulp,
         chk_g1.diffs, N, chk_g1.max_ulp, chk_g2.diffs, 2 * N, chk_g2.max_ulp,
     });
-    if (chk_p1.max_ulp > 1 or chk_p2.max_ulp > 1 or chk_p2f.max_ulp > 1 or chk_p2s.max_ulp > 1 or chk_g1.max_ulp > 1 or chk_g2.max_ulp > 1)
+    if (chk_p1.max_ulp > 1 or chk_p2.max_ulp > 1 or chk_p1_v2.diffs != 0 or chk_p2_v2.diffs != 0 or chk_p2f.max_ulp > 1 or chk_p2s.max_ulp > 1 or chk_g1.max_ulp > 1 or chk_g2.max_ulp > 1)
         return error.CpuCheckFailed;
 
     const r_q4_m1 = try runBench(vk, 0, &.{s_q4_m1}, &pc1, @sizeOf(PcGemv), N / 8, WARMUP, ITERS);
     const r_q4_m2 = try runBench(vk, 1, &.{s_q4_m2}, &pc2, @sizeOf(PcGemvM2), N / 8, WARMUP, ITERS);
     const r_p9_m1 = try runBench(vk, 2, &.{s_p9_m1}, &pc1, @sizeOf(PcGemv), N / 4, WARMUP, ITERS);
     const r_p9_m2 = try runBench(vk, 3, &.{s_p9_m2}, &pc2, @sizeOf(PcGemvM2), N / 4, WARMUP, ITERS);
+    const r_p9_m1_v2 = try runBench(vk, 8, &.{s_p9_m1_v2}, &pc1, @sizeOf(PcGemv), N / 8, WARMUP, ITERS);
+    const r_p9_m2_v2 = try runBench(vk, 9, &.{s_p9_m2_v2}, &pc2, @sizeOf(PcGemvM2), N / 8, WARMUP, ITERS);
     const r_p9_m2f = try runBench(vk, 4, &.{s_p9_m2f}, &pc2, @sizeOf(PcGemvM2), N / 2, WARMUP, ITERS);
     const r_p9_m2s = try runBench(vk, 5, &.{s_p9_m2s}, &pc2, @sizeOf(PcGemvM2), N / 4, WARMUP, ITERS);
     const r_gg_m1 = try runBench(vk, 6, &.{s_gg_m1}, &pc1, @sizeOf(PcGemv), N / 8, WARMUP, ITERS);
@@ -404,7 +496,8 @@ pub fn main() !void {
     std.debug.print(
         \\[L2-warm, 1 matrix]
         \\  q4_gemv          M=1: {d:6.1} us ({d:5.1} GB/s)            | M=2: {d:6.1} us ({d:5.1} GB/s)
-        \\  p953_5b (prod)   M=1: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4) | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
+        \\  p953_5b v1 (old) M=1: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4) | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
+        \\  p953_5b v2 (new) M=1: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4) | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
         \\  p953_5b_m2_fast  (2r/WG stream+i17)                       | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
         \\  p953_5b_m2_strm  (4r/WG stream+i17)                       | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
         \\  p953_gguf_b256   M=1: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4) | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
@@ -414,6 +507,8 @@ pub fn main() !void {
         r_q4_m2.gpu_us, @as(f64, @floatFromInt(q4_total_bytes)) / (r_q4_m2.gpu_us * 1e3),
         r_p9_m1.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (r_p9_m1.gpu_us * 1e3), r_p9_m1.gpu_us / r_q4_m1.gpu_us,
         r_p9_m2.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (r_p9_m2.gpu_us * 1e3), r_p9_m2.gpu_us / r_q4_m2.gpu_us,
+        r_p9_m1_v2.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (r_p9_m1_v2.gpu_us * 1e3), r_p9_m1_v2.gpu_us / r_q4_m1.gpu_us,
+        r_p9_m2_v2.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (r_p9_m2_v2.gpu_us * 1e3), r_p9_m2_v2.gpu_us / r_q4_m2.gpu_us,
         r_p9_m2f.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (r_p9_m2f.gpu_us * 1e3), r_p9_m2f.gpu_us / r_q4_m2.gpu_us,
         r_p9_m2s.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (r_p9_m2s.gpu_us * 1e3), r_p9_m2s.gpu_us / r_q4_m2.gpu_us,
         r_gg_m1.gpu_us, @as(f64, @floatFromInt(gguf_bytes)) / (r_gg_m1.gpu_us * 1e3), r_gg_m1.gpu_us / r_q4_m1.gpu_us,
@@ -424,12 +519,15 @@ pub fn main() !void {
     var q4_sets_m2: [MAX_RING]i32 = undefined;
     var p9_sets_m1: [MAX_RING]i32 = undefined;
     var p9_sets_m2: [MAX_RING]i32 = undefined;
+    var p9_sets_m1_v2: [MAX_RING]i32 = undefined;
+    var p9_sets_m2_v2: [MAX_RING]i32 = undefined;
     var p9_sets_m2f: [MAX_RING]i32 = undefined;
     var p9_sets_m2s: [MAX_RING]i32 = undefined;
     var gg_sets_m1: [MAX_RING]i32 = undefined;
     var gg_sets_m2: [MAX_RING]i32 = undefined;
     q4_sets_m1[0] = s_q4_m1; q4_sets_m2[0] = s_q4_m2;
     p9_sets_m1[0] = s_p9_m1; p9_sets_m2[0] = s_p9_m2;
+    p9_sets_m1_v2[0] = s_p9_m1_v2; p9_sets_m2_v2[0] = s_p9_m2_v2;
     p9_sets_m2f[0] = s_p9_m2f; p9_sets_m2s[0] = s_p9_m2s;
     gg_sets_m1[0] = s_gg_m1; gg_sets_m2[0] = s_gg_m2;
 
@@ -449,6 +547,8 @@ pub fn main() !void {
         q4_sets_m2[ring] = c.tf_vk_l0_make_set(vk, 1, &[_]i32{ b_x_bf16.id, qw.id, qs.id, qb.id, b_y.id }, 5);
         p9_sets_m1[ring] = c.tf_vk_l0_make_set(vk, 2, &[_]i32{ b_x_f32.id, pw.id, pw.id, b_y.id }, 4);
         p9_sets_m2[ring] = c.tf_vk_l0_make_set(vk, 3, &[_]i32{ b_x_f32.id, pw.id, pw.id, b_y.id }, 4);
+        p9_sets_m1_v2[ring] = c.tf_vk_l0_make_set(vk, 8, &[_]i32{ b_x_f32.id, pw.id, pw.id, b_y.id }, 4);
+        p9_sets_m2_v2[ring] = c.tf_vk_l0_make_set(vk, 9, &[_]i32{ b_x_f32.id, pw.id, pw.id, b_y.id }, 4);
         p9_sets_m2f[ring] = c.tf_vk_l0_make_set(vk, 4, &[_]i32{ b_x_f32.id, pw.id, pw.id, b_y.id }, 4);
         p9_sets_m2s[ring] = c.tf_vk_l0_make_set(vk, 5, &[_]i32{ b_x_f32.id, pw.id, pw.id, b_y.id }, 4);
         gg_sets_m1[ring] = c.tf_vk_l0_make_set(vk, 6, &[_]i32{ b_x_f32.id, gw.id, b_y.id }, 3);
@@ -459,6 +559,8 @@ pub fn main() !void {
         const d_q4_m2 = try runBench(vk, 1, q4_sets_m2[0..ring], &pc2, @sizeOf(PcGemvM2), N / 8, WARMUP, ITERS);
         const d_p9_m1 = try runBench(vk, 2, p9_sets_m1[0..ring], &pc1, @sizeOf(PcGemv), N / 4, WARMUP, ITERS);
         const d_p9_m2 = try runBench(vk, 3, p9_sets_m2[0..ring], &pc2, @sizeOf(PcGemvM2), N / 4, WARMUP, ITERS);
+        const d_p9_m1_v2 = try runBench(vk, 8, p9_sets_m1_v2[0..ring], &pc1, @sizeOf(PcGemv), N / 8, WARMUP, ITERS);
+        const d_p9_m2_v2 = try runBench(vk, 9, p9_sets_m2_v2[0..ring], &pc2, @sizeOf(PcGemvM2), N / 8, WARMUP, ITERS);
         const d_p9_m2f = try runBench(vk, 4, p9_sets_m2f[0..ring], &pc2, @sizeOf(PcGemvM2), N / 2, WARMUP, ITERS);
         const d_p9_m2s = try runBench(vk, 5, p9_sets_m2s[0..ring], &pc2, @sizeOf(PcGemvM2), N / 4, WARMUP, ITERS);
         const d_gg_m1 = try runBench(vk, 6, gg_sets_m1[0..ring], &pc1, @sizeOf(PcGemv), N / 8, WARMUP, ITERS);
@@ -466,7 +568,8 @@ pub fn main() !void {
         std.debug.print(
             \\[DRAM-streaming, ring={d}]
             \\  q4_gemv          M=1: {d:6.1} us ({d:5.1} GB/s)            | M=2: {d:6.1} us ({d:5.1} GB/s)
-            \\  p953_5b (prod)   M=1: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4) | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
+            \\  p953_5b v1 (old) M=1: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4) | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
+            \\  p953_5b v2 (new) M=1: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4) | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
             \\  p953_5b_m2_fast  (2r/WG stream+i17)                       | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
             \\  p953_5b_m2_strm  (4r/WG stream+i17)                       | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
             \\  p953_gguf_b256   M=1: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4) | M=2: {d:6.1} us ({d:5.1} GB/s, {d:.2}x q4)
@@ -477,10 +580,199 @@ pub fn main() !void {
             d_q4_m2.gpu_us, @as(f64, @floatFromInt(q4_total_bytes)) / (d_q4_m2.gpu_us * 1e3),
             d_p9_m1.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (d_p9_m1.gpu_us * 1e3), d_p9_m1.gpu_us / d_q4_m1.gpu_us,
             d_p9_m2.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (d_p9_m2.gpu_us * 1e3), d_p9_m2.gpu_us / d_q4_m2.gpu_us,
+            d_p9_m1_v2.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (d_p9_m1_v2.gpu_us * 1e3), d_p9_m1_v2.gpu_us / d_q4_m1.gpu_us,
+            d_p9_m2_v2.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (d_p9_m2_v2.gpu_us * 1e3), d_p9_m2_v2.gpu_us / d_q4_m2.gpu_us,
             d_p9_m2f.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (d_p9_m2f.gpu_us * 1e3), d_p9_m2f.gpu_us / d_q4_m2.gpu_us,
             d_p9_m2s.gpu_us, @as(f64, @floatFromInt(p953_bytes)) / (d_p9_m2s.gpu_us * 1e3), d_p9_m2s.gpu_us / d_q4_m2.gpu_us,
             d_gg_m1.gpu_us, @as(f64, @floatFromInt(gguf_bytes)) / (d_gg_m1.gpu_us * 1e3), d_gg_m1.gpu_us / d_q4_m1.gpu_us,
             d_gg_m2.gpu_us, @as(f64, @floatFromInt(gguf_bytes)) / (d_gg_m2.gpu_us * 1e3), d_gg_m2.gpu_us / d_q4_m2.gpu_us,
         });
+    }
+
+    // Per-kernel decode body shape breakdown (M=2): hc_down, hc_up (+rot), sh_gua, sh_down (+LoRA), rot_2048.
+    std.debug.print("\n=== Decode Body Shape Breakdown (M=2, Q4 vs P953 v1 vs P953 v2, {d} iters) ===\n", .{ITERS});
+    {
+        // 1. hc_down: N=256, K=8192 (act_mode=1)
+        const DN: u32 = 256;
+        const DK: u32 = 8192;
+        const bx_bf = try Buf.alloc(vk, 2 * DK * 2);
+        const bx_f32 = try Buf.alloc(vk, 2 * DK * 4);
+        const by_d = try Buf.alloc(vk, 2 * DN * 2);
+        const qw = try Buf.alloc(vk, DN * DK / 2);
+        const qs = try Buf.alloc(vk, DN * (DK / 64) * 2);
+        const qb = try Buf.alloc(vk, DN * (DK / 64) * 2);
+        const pw = try Buf.alloc(vk, DN * p953RowBytes(DK));
+        for (bx_bf.asU16()) |*v| v.* = f32ToBf16((rng.float(f32) * 2.0 - 1.0));
+        for (bx_f32.asF32()) |*v| v.* = (rng.float(f32) * 2.0 - 1.0);
+        rng.bytes(qw.ptr[0..qw.bytes]);
+        try fillValidP953Matrix(a, rng, DN, DK, pw.ptr[0..pw.bytes]);
+        for (qs.asU16()) |*v| v.* = f32ToBf16(0.02);
+        for (qb.asU16()) |*v| v.* = f32ToBf16(0.0);
+        const sq = c.tf_vk_l0_make_set(vk, 10, &[_]i32{ bx_bf.id, qw.id, qs.id, qb.id, by_d.id }, 5);
+        const sp1 = c.tf_vk_l0_make_set(vk, 11, &[_]i32{ bx_f32.id, pw.id, pw.id, by_d.id }, 4);
+        const sp2 = c.tf_vk_l0_make_set(vk, 12, &[_]i32{ bx_f32.id, pw.id, pw.id, by_d.id }, 4);
+        const pcd: PcGemvM2 = .{ .n = DN, .k = DK, .out_offset = 0, .act_mode = 1, .streams = 4, .y_stride = DN };
+        const ref_sn = try a.alloc(u16, 2 * DN);
+        defer a.free(ref_sn);
+        _ = try checkOne(vk, 11, sp1, &pcd, @sizeOf(PcGemvM2), DN, by_d, ref_sn, 0);
+        @memcpy(ref_sn, by_d.asU16()[0 .. 2 * DN]);
+        const c_sn = try checkOne(vk, 12, sp2, &pcd, @sizeOf(PcGemvM2), DN / 4, by_d, ref_sn, 2 * DN);
+        const tq = try runBench(vk, 10, &.{sq}, &pcd, @sizeOf(PcGemvM2), DN, WARMUP, ITERS);
+        const tp1 = try runBench(vk, 11, &.{sp1}, &pcd, @sizeOf(PcGemvM2), DN, WARMUP, ITERS);
+        const tp2 = try runBench(vk, 12, &.{sp2}, &pcd, @sizeOf(PcGemvM2), DN / 4, WARMUP, ITERS);
+        std.debug.print("  hc_down (256x8192)  q4={d:5.1}us | v1={d:5.1}us ({d:.2}x) | v2={d:5.1}us ({d:.2}x) | v2_vs_v1_diffs={d}\n", .{ tq.gpu_us, tp1.gpu_us, tp1.gpu_us / tq.gpu_us, tp2.gpu_us, tp2.gpu_us / tq.gpu_us, c_sn.diffs });
+        if (c_sn.diffs != 0) return error.CpuCheckFailed;
+    }
+    {
+        // 2. hc_up: D=2048, S=4, K=256 (Q4 vs v1 vs v2 fused B=256 vs v2+WHT128)
+        const HD: u32 = 2048;
+        const HS: u32 = 4;
+        const HK: u32 = 256;
+        const b_low = try Buf.alloc(vk, 2 * HK * 2);
+        const b_low_r = try Buf.alloc(vk, 2 * HK * 4);
+        const b_nrm = try Buf.alloc(vk, 2 * HS * HD * 2);
+        const b_mix = try Buf.alloc(vk, 2 * HD * 2);
+        const b_tsx = try Buf.alloc(vk, 2 * HD * 4);
+        const b_s256 = try Buf.alloc(vk, 256);
+        const b_s128 = try Buf.alloc(vk, 128);
+        const qw = try Buf.alloc(vk, HS * HD * HK / 2);
+        const qs = try Buf.alloc(vk, HS * HD * (HK / 64) * 2);
+        const qb = try Buf.alloc(vk, HS * HD * (HK / 64) * 2);
+        const pw = try Buf.alloc(vk, HS * HD * p953RowBytes(HK));
+        for (b_low.asU16()) |*v| v.* = f32ToBf16((rng.float(f32) * 2.0 - 1.0));
+        for (b_nrm.asU16()) |*v| v.* = f32ToBf16((rng.float(f32) * 2.0 - 1.0));
+        for (0..256) |i| b_s256.ptr[i] = if ((rng.int(u32) & 1) != 0) 1 else @bitCast(@as(i8, -1));
+        for (0..128) |i| b_s128.ptr[i] = if ((rng.int(u32) & 1) != 0) 1 else @bitCast(@as(i8, -1));
+        rng.bytes(qw.ptr[0..qw.bytes]);
+        try fillValidP953Matrix(a, rng, HS * HD, HK, pw.ptr[0..pw.bytes]);
+        for (qs.asU16()) |*v| v.* = f32ToBf16(0.02);
+        for (qb.asU16()) |*v| v.* = f32ToBf16(0.0);
+        const s_r256 = c.tf_vk_l0_make_set(vk, 23, &[_]i32{ b_low.id, b_s256.id, b_low_r.id }, 3);
+        const sq = c.tf_vk_l0_make_set(vk, 13, &[_]i32{ b_low.id, qw.id, qs.id, qb.id, b_nrm.id, b_mix.id }, 6);
+        const sp1 = c.tf_vk_l0_make_set(vk, 14, &[_]i32{ b_low_r.id, pw.id, pw.id, b_nrm.id, b_mix.id }, 5);
+        const sp2 = c.tf_vk_l0_make_set(vk, 15, &[_]i32{ b_low.id, pw.id, pw.id, b_nrm.id, b_s256.id, b_mix.id }, 6);
+        const sp2r = c.tf_vk_l0_make_set(vk, 16, &[_]i32{ b_low.id, pw.id, pw.id, b_nrm.id, b_s256.id, b_mix.id, b_s128.id, b_tsx.id }, 8);
+        const pcu: PcUpMix = .{ .hidden = HD, .streams = HS, .k = HK };
+        const pcur: PcUpMixRot = .{ .hidden = HD, .streams = HS, .k = HK, .inv_sqrt_128 = 1.0 / @sqrt(@as(f32, 128.0)) };
+        const pr256: PcTsRot = .{ .len = HK, .n = 256, .inv_sqrt_n = 1.0 / 16.0 };
+        if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+        c.tf_vk_l0_dispatch(vk, 23, s_r256, &pr256, @sizeOf(PcTsRot), 1, 2, 1);
+        c.tf_vk_l0_dispatch(vk, 14, sp1, &pcu, @sizeOf(PcUpMix), HD / 8, 1, 1);
+        if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+        const ref_mix = try a.alloc(u16, 2 * HD);
+        defer a.free(ref_mix);
+        @memcpy(ref_mix, b_mix.asU16()[0 .. 2 * HD]);
+        const c_u2 = try checkOne(vk, 15, sp2, &pcu, @sizeOf(PcUpMix), HD / 32, b_mix, ref_mix, 2 * HD);
+        const c_u2r = try checkOne(vk, 16, sp2r, &pcur, @sizeOf(PcUpMixRot), HD / 128, b_mix, ref_mix, 2 * HD);
+        const tq = try runBench(vk, 13, &.{sq}, &pcu, @sizeOf(PcUpMix), HD / 4, WARMUP, ITERS);
+        const tp1 = try runBench(vk, 14, &.{sp1}, &pcu, @sizeOf(PcUpMix), HD / 8, WARMUP, ITERS);
+        const tp2 = try runBench(vk, 15, &.{sp2}, &pcu, @sizeOf(PcUpMix), HD / 32, WARMUP, ITERS);
+        const tp2r = try runBench(vk, 16, &.{sp2r}, &pcur, @sizeOf(PcUpMixRot), HD / 128, WARMUP, ITERS);
+        std.debug.print("  hc_up (8192x256)    q4={d:5.1}us | v1(no-rot)={d:5.1}us | v2(+rot256)={d:5.1}us ({d:.2}x q4) | v2(+rot256+128)={d:5.1}us ({d:.2}x q4) | diffs={d}/{d}\n", .{ tq.gpu_us, tp1.gpu_us, tp2.gpu_us, tp2.gpu_us / tq.gpu_us, tp2r.gpu_us, tp2r.gpu_us / tq.gpu_us, c_u2.diffs, c_u2r.diffs });
+        if (c_u2.diffs != 0 or c_u2r.diffs != 0) return error.CpuCheckFailed;
+    }
+    {
+        // 3. sh_gua: N=512, K=2048
+        const SN: u32 = 512;
+        const SK: u32 = 2048;
+        const bx_bf = try Buf.alloc(vk, 2 * SK * 2);
+        const bx_f32 = try Buf.alloc(vk, 2 * SK * 4);
+        const by_s = try Buf.alloc(vk, 2 * SN * 2);
+        const qwg = try Buf.alloc(vk, SN * SK / 2);
+        const qsg = try Buf.alloc(vk, SN * (SK / 64) * 2);
+        const qbg = try Buf.alloc(vk, SN * (SK / 64) * 2);
+        const qwu = try Buf.alloc(vk, SN * SK / 2);
+        const qsu = try Buf.alloc(vk, SN * (SK / 64) * 2);
+        const qbu = try Buf.alloc(vk, SN * (SK / 64) * 2);
+        const pwg = try Buf.alloc(vk, SN * p953RowBytes(SK));
+        const pwu = try Buf.alloc(vk, SN * p953RowBytes(SK));
+        for (bx_bf.asU16()) |*v| v.* = f32ToBf16((rng.float(f32) * 2.0 - 1.0));
+        for (bx_f32.asF32()) |*v| v.* = (rng.float(f32) * 2.0 - 1.0);
+        rng.bytes(qwg.ptr[0..qwg.bytes]);
+        rng.bytes(qwu.ptr[0..qwu.bytes]);
+        try fillValidP953Matrix(a, rng, SN, SK, pwg.ptr[0..pwg.bytes]);
+        try fillValidP953Matrix(a, rng, SN, SK, pwu.ptr[0..pwu.bytes]);
+        for (qsg.asU16()) |*v| v.* = f32ToBf16(0.02);
+        for (qbg.asU16()) |*v| v.* = f32ToBf16(0.0);
+        for (qsu.asU16()) |*v| v.* = f32ToBf16(0.02);
+        for (qbu.asU16()) |*v| v.* = f32ToBf16(0.0);
+        const sq = c.tf_vk_l0_make_set(vk, 17, &[_]i32{ bx_bf.id, qwg.id, qsg.id, qbg.id, qwu.id, qsu.id, qbu.id, by_s.id }, 8);
+        const sp1 = c.tf_vk_l0_make_set(vk, 18, &[_]i32{ bx_f32.id, pwg.id, pwg.id, pwu.id, pwu.id, by_s.id }, 6);
+        const sp2 = c.tf_vk_l0_make_set(vk, 19, &[_]i32{ bx_f32.id, pwg.id, pwg.id, pwu.id, pwu.id, by_s.id }, 6);
+        const pcs: PcShGua = .{ .n = SN, .k = SK };
+        const ref_sg = try a.alloc(u16, 2 * SN);
+        defer a.free(ref_sg);
+        _ = try checkOne(vk, 18, sp1, &pcs, @sizeOf(PcShGua), SN / 4, by_s, ref_sg, 0);
+        @memcpy(ref_sg, by_s.asU16()[0 .. 2 * SN]);
+        const c_sg = try checkOne(vk, 19, sp2, &pcs, @sizeOf(PcShGua), SN / 4, by_s, ref_sg, 2 * SN);
+        const tq = try runBench(vk, 17, &.{sq}, &pcs, @sizeOf(PcShGua), SN / 8, WARMUP, ITERS);
+        const tp1 = try runBench(vk, 18, &.{sp1}, &pcs, @sizeOf(PcShGua), SN / 4, WARMUP, ITERS);
+        const tp2 = try runBench(vk, 19, &.{sp2}, &pcs, @sizeOf(PcShGua), SN / 4, WARMUP, ITERS);
+        std.debug.print("  sh_gua (512x2048)   q4={d:5.1}us | v1={d:5.1}us ({d:.2}x) | v2={d:5.1}us ({d:.2}x) | v2_vs_v1_diffs={d}\n", .{ tq.gpu_us, tp1.gpu_us, tp1.gpu_us / tq.gpu_us, tp2.gpu_us, tp2.gpu_us / tq.gpu_us, c_sg.diffs });
+        if (c_sg.diffs != 0) return error.CpuCheckFailed;
+    }
+    {
+        // 4. sh_down + LoRA R=16: N=2048, K=512
+        const DN: u32 = 2048;
+        const DK: u32 = 512;
+        const R: u32 = 16;
+        const bx_bf = try Buf.alloc(vk, 2 * DK * 2);
+        const bx_f32 = try Buf.alloc(vk, 2 * DK * 4);
+        const by_d = try Buf.alloc(vk, 2 * DN * 2);
+        const qw = try Buf.alloc(vk, DN * DK / 2);
+        const qs = try Buf.alloc(vk, DN * (DK / 64) * 2);
+        const qb = try Buf.alloc(vk, DN * (DK / 64) * 2);
+        const pw = try Buf.alloc(vk, DN * p953RowBytes(DK));
+        const blw = try Buf.alloc(vk, DN * R * 4);
+        const blh = try Buf.alloc(vk, 2 * R * 4);
+        for (bx_bf.asU16()) |*v| v.* = f32ToBf16((rng.float(f32) * 2.0 - 1.0));
+        for (bx_f32.asF32()) |*v| v.* = (rng.float(f32) * 2.0 - 1.0);
+        rng.bytes(qw.ptr[0..qw.bytes]);
+        try fillValidP953Matrix(a, rng, DN, DK, pw.ptr[0..pw.bytes]);
+        for (qs.asU16()) |*v| v.* = f32ToBf16(0.02);
+        for (qb.asU16()) |*v| v.* = f32ToBf16(0.0);
+        for (blw.asF32()) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.1;
+        for (blh.asF32()) |*v| v.* = (rng.float(f32) * 2.0 - 1.0) * 0.5;
+        const sq = c.tf_vk_l0_make_set(vk, 20, &[_]i32{ bx_bf.id, qw.id, qs.id, qb.id, by_d.id, blw.id, blh.id }, 7);
+        const sp1 = c.tf_vk_l0_make_set(vk, 21, &[_]i32{ bx_f32.id, pw.id, pw.id, by_d.id, blw.id, blh.id }, 6);
+        const sp2 = c.tf_vk_l0_make_set(vk, 22, &[_]i32{ bx_f32.id, pw.id, pw.id, by_d.id, blw.id, blh.id }, 6);
+        const pcl: PcGemvM2Lora = .{ .n = DN, .k = DK, .out_offset = 0, .act_mode = 0, .streams = 4, .y_stride = DN, .rank = R, .b_off = 0, .h_off = 0, .lora_y0 = 0, .lora_y1 = DN };
+        const ref_sd = try a.alloc(u16, 2 * DN);
+        defer a.free(ref_sd);
+        _ = try checkOne(vk, 21, sp1, &pcl, @sizeOf(PcGemvM2Lora), DN / 4, by_d, ref_sd, 0);
+        @memcpy(ref_sd, by_d.asU16()[0 .. 2 * DN]);
+        const c_sd = try checkOne(vk, 22, sp2, &pcl, @sizeOf(PcGemvM2Lora), DN / 8, by_d, ref_sd, 2 * DN);
+        const tq = try runBench(vk, 20, &.{sq}, &pcl, @sizeOf(PcGemvM2Lora), DN / 8, WARMUP, ITERS);
+        const tp1 = try runBench(vk, 21, &.{sp1}, &pcl, @sizeOf(PcGemvM2Lora), DN / 4, WARMUP, ITERS);
+        const tp2 = try runBench(vk, 22, &.{sp2}, &pcl, @sizeOf(PcGemvM2Lora), DN / 8, WARMUP, ITERS);
+        std.debug.print("  sh_down+L (2048x512)q4={d:5.1}us | v1={d:5.1}us ({d:.2}x) | v2={d:5.1}us ({d:.2}x) | v2_vs_v1_diffs={d}\n", .{ tq.gpu_us, tp1.gpu_us, tp1.gpu_us / tq.gpu_us, tp2.gpu_us, tp2.gpu_us / tq.gpu_us, c_sd.diffs });
+        if (c_sd.diffs != 0) return error.CpuCheckFailed;
+    }
+    {
+        // 5. rot_2048: 2 x 4096 BF16 -> FP32
+        const RL: u32 = 4096;
+        const bin = try Buf.alloc(vk, 2 * RL * 2);
+        const bsgn = try Buf.alloc(vk, 2048);
+        const bout1 = try Buf.alloc(vk, 2 * RL * 4);
+        const bout2 = try Buf.alloc(vk, 2 * RL * 4);
+        for (bin.asU16()) |*v| v.* = f32ToBf16((rng.float(f32) * 2.0 - 1.0));
+        for (0..2048) |i| bsgn.ptr[i] = if ((rng.int(u32) & 1) != 0) 1 else @bitCast(@as(i8, -1));
+        const sr1 = c.tf_vk_l0_make_set(vk, 23, &[_]i32{ bin.id, bsgn.id, bout1.id }, 3);
+        const sr2 = c.tf_vk_l0_make_set(vk, 24, &[_]i32{ bin.id, bsgn.id, bout2.id }, 3);
+        const pr: PcTsRot = .{ .len = RL, .n = 2048, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, 2048.0)) };
+        if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+        c.tf_vk_l0_dispatch(vk, 23, sr1, &pr, @sizeOf(PcTsRot), RL / 2048, 2, 1);
+        c.tf_vk_l0_dispatch(vk, 24, sr2, &pr, @sizeOf(PcTsRot), RL / 2048, 2, 1);
+        if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+        var r_diffs: usize = 0;
+        const o1 = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(bout1.ptr[0..bout1.bytes])));
+        const o2 = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(bout2.ptr[0..bout2.bytes])));
+        for (o1, o2) |a1, a2| {
+            if (a1 != a2) r_diffs += 1;
+        }
+        const t1 = try runBenchGy(vk, 23, &.{sr1}, &pr, @sizeOf(PcTsRot), RL / 2048, 2, WARMUP, ITERS);
+        const t2 = try runBenchGy(vk, 24, &.{sr2}, &pr, @sizeOf(PcTsRot), RL / 2048, 2, WARMUP, ITERS);
+        std.debug.print("  rot_2048 (2x4096)   v1(64t)={d:5.1}us | v2(256t)={d:5.1}us ({d:.2}x speedup) | bit_diffs={d}\n", .{ t1.gpu_us, t2.gpu_us, t1.gpu_us / t2.gpu_us, r_diffs });
+        if (r_diffs != 0) return error.CpuCheckFailed;
     }
 }

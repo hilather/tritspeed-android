@@ -676,6 +676,8 @@ final class AdvancedOptions {
         internal.put("TF_VK_GPU_INT8_V2", "Legacy alias for TF_VK_PREFILL_MOE_IDOT");
         internal.put("TF_VK_APP_LOAD_SIG", "App-managed OPEN-time advanced settings reload signature");
         internal.put("TF_VK_APP_STATE_SIG", "App-managed CHANGES_ANSWERS signature for saved readings");
+        internal.put("TF_VK_KERNEL_PROF", "Per-kernel GPU timestamp profiler for CLI benchmarks");
+        internal.put("TF_VK_P953_LEGACY", "A/B switch forcing legacy P953 decode kernels and scheduling");
         INTERNAL_ONLY = Collections.unmodifiableMap(internal);
     }
 

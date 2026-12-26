@@ -142,7 +142,16 @@ enum {
     VK_PIPE_HC_WB_NORM_ROT_LORA = 136,
     VK_PIPE_P953_GEMV_M2_LORA = 137,
     VK_PIPE_SHARED_GUA_P953_M2_LORA = 138,
-    VK_PIPE_COUNT = 139
+    VK_PIPE_P953_GEMV_V2 = 139,
+    VK_PIPE_P953_GEMV_M2_V2 = 140,
+    VK_PIPE_P953_GEMV_SN_M2_V2 = 141,
+    VK_PIPE_HC_UP_MIX_P953_M2_V2 = 142,
+    VK_PIPE_HC_UP_MIX_P953_ROT_M2 = 143,
+    VK_PIPE_SHARED_GUA_P953_M2_V2 = 144,
+    VK_PIPE_SHARED_GUA_P953_M2_LORA_V2 = 145,
+    VK_PIPE_P953_GEMV_M2_LORA_V2 = 146,
+    VK_PIPE_TS_ROT_BF16_2048 = 147,
+    VK_PIPE_COUNT = 148
 };
 
 typedef struct TfVkSpv {
@@ -213,6 +222,10 @@ int tf_vk_l0_submit_static_wait(void *ctx, uint32_t slot);
 void tf_vk_l0_ts_reset(void *ctx, uint32_t count);
 void tf_vk_l0_ts(void *ctx, uint32_t idx);
 int tf_vk_l0_ts_read(void *ctx, uint32_t count, double *out_ms);
+void tf_vk_l0_kprof_set_names(void *ctx, const char *const *names, uint32_t count);
+void tf_vk_l0_kprof_reset(void *ctx);
+void tf_vk_l0_kprof_dump(void *ctx, const char *tag, uint64_t units);
+void tf_vk_l0_get_counts(void *ctx, uint64_t *out_dispatches, uint64_t *out_barriers, uint64_t *out_submits);
 int tf_vk_thermal_status(void);
 void tf_vk_install_sigusr1_noop(void);
 uint32_t tf_vk_sigusr1_count(void);

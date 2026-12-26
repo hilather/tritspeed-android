@@ -20,7 +20,11 @@ export ZIG
 compile_bench_shaders() {
   _glslc="$1"
   mkdir -p "$SCRIPT_DIR/shaders/spv"
-  for s in q4_gemv q4_gemv_m2 p953_gemv p953_gemv_m2; do
+  for s in \
+    q4_gemv q4_gemv_m2 q4_gemv_sn_m2 hc_up_mix_q4_m2 shared_gate_up_act_q4_m2 q4_gemv_m2_lora \
+    p953_gemv p953_gemv_m2 p953_gemv_sn_m2 hc_up_mix_p953_m2 shared_gate_up_act_p953_m2 p953_gemv_m2_lora ts_rot_bf16 \
+    p953_gemv_v2 p953_gemv_m2_v2 p953_gemv_sn_m2_v2 hc_up_mix_p953_m2_v2 hc_up_mix_p953_rot_m2 \
+    shared_gate_up_act_p953_m2_v2 p953_gemv_m2_lora_v2 ts_rot_bf16_2048; do
     "$_glslc" --target-env=vulkan1.2 -O "$SCRIPT_DIR/shaders/$s.comp" -o "$SCRIPT_DIR/shaders/spv/$s.spv"
   done
   for s in p953_gguf_b256 p953_gguf_b256_m2 p953_5b_m2_fast p953_5b_m2_stream; do
