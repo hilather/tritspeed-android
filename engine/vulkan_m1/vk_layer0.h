@@ -213,6 +213,23 @@ int tf_vk_l0_submit_static_wait(void *ctx, uint32_t slot);
 void tf_vk_l0_ts_reset(void *ctx, uint32_t count);
 void tf_vk_l0_ts(void *ctx, uint32_t idx);
 int tf_vk_l0_ts_read(void *ctx, uint32_t count, double *out_ms);
+typedef struct TfVkHostTiming {
+    uint64_t begin_ns;
+    uint64_t rec_ns;
+    uint64_t end_ns;
+    uint64_t submit_ns;
+    uint64_t wait_ns;
+    uint64_t aux_ns;
+    uint64_t submits;
+    uint64_t aux_submits;
+    uint64_t set_binds_skipped;
+} TfVkHostTiming;
+
+int tf_vk_l0_host_timing_enabled(void *ctx);
+void tf_vk_l0_host_timing_reset(void *ctx);
+void tf_vk_l0_host_timing_get(void *ctx, TfVkHostTiming *out);
+int tf_vk_pin_big_core(int role);
+int tf_vk_cpu_tier_sample(int *out_cpu, int *out_is_prime);
 int tf_vk_thermal_status(void);
 void tf_vk_install_sigusr1_noop(void);
 uint32_t tf_vk_sigusr1_count(void);
