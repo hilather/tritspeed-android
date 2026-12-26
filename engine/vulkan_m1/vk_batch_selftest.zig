@@ -127,6 +127,81 @@ pub fn envP953Sn64MbMode() u8 {
     return parseP953Sn64MbMode(null);
 }
 
+/// Bit-exact prefill acceleration flag (`TF_VK_PREFILL_EXACT_M16`, default OFF):
+///   0 / false / off / unset : disabled (default)
+///   1 / true / on / all     : enable both exact dense body AND exact BM<=8 256t SLM-X MoE
+///   body / 2                : exact dense body only (p953_gemv_mb_m16 2r x 8m + p953_gemv_mb_r2 4r x 4m / q4_gemv_sn_mb_m16)
+///   moe / 3                 : exact BM<=8 256t SLM-X ternary MoE only (moe_ptq_*_mb_m16[_sc] + baseline moe_sc_proj_mb)
+pub const ExactM16Mode = struct {
+    body: bool = false,
+    moe: bool = false,
+
+    pub fn any(self: ExactM16Mode) bool {
+        return self.body or self.moe;
+    }
+};
+
+pub fn parsePrefillExactM16(raw: ?[]const u8) ExactM16Mode {
+    const s = std.mem.trim(u8, raw orelse return .{}, " \t\r\n");
+    if (s.len == 0) return .{};
+    if (std.mem.eql(u8, s, "1") or std.mem.eql(u8, s, "true") or
+        std.mem.eql(u8, s, "on") or std.mem.eql(u8, s, "all"))
+    {
+        return .{ .body = true, .moe = true };
+    }
+    if (std.mem.eql(u8, s, "body") or std.mem.eql(u8, s, "2")) {
+        return .{ .body = true, .moe = false };
+    }
+    if (std.mem.eql(u8, s, "moe") or std.mem.eql(u8, s, "3")) {
+        return .{ .body = false, .moe = true };
+    }
+    return .{};
+}
+
+pub fn envPrefillExactM16() ExactM16Mode {
+    if (std.c.getenv("TF_VK_PREFILL_EXACT_M16")) |ep| {
+        return parsePrefillExactM16(std.mem.span(ep));
+    }
+    return .{};
+}
+
+/// Emit grouped-by-expert MoE tiles for one expert slot.
+/// When `preserve_p2_mod4_singleton` is true (2-plane expert with `tile_cap > 4`), splits off the
+/// final single token whenever `count % 4 == 1` so every token executes the exact same
+/// `(planes == 2 && cnt >= 2)` vs `(cnt == 1)` FP32 formula as baseline `tile_cap == 4`.
+pub fn emitExactMoETiles(
+    tiles_u32: []u32,
+    tile_idx: *u32,
+    sl: u32,
+    pos_start: u32,
+    count: u32,
+    tile_cap: u32,
+    preserve_p2_mod4_singleton: bool,
+) void {
+    var pos_e = pos_start;
+    const split_last_one = preserve_p2_mod4_singleton and tile_cap > 4 and (count % 4 == 1);
+    var rem_e: u32 = if (split_last_one) count - 1 else count;
+    while (rem_e > 0) {
+        const cnt: u32 = @min(rem_e, tile_cap);
+        const ti = tile_idx.*;
+        tiles_u32[ti * 4 + 0] = sl;
+        tiles_u32[ti * 4 + 1] = pos_e;
+        tiles_u32[ti * 4 + 2] = cnt;
+        tiles_u32[ti * 4 + 3] = 0;
+        tile_idx.* = ti + 1;
+        pos_e += cnt;
+        rem_e -= cnt;
+    }
+    if (split_last_one) {
+        const ti = tile_idx.*;
+        tiles_u32[ti * 4 + 0] = sl;
+        tiles_u32[ti * 4 + 1] = pos_e;
+        tiles_u32[ti * 4 + 2] = 1;
+        tiles_u32[ti * 4 + 3] = 0;
+        tile_idx.* = ti + 1;
+    }
+}
+
 /// Deterministic Xorshift32 PRNG for reproducible on-device inputs.
 pub const Rng = struct {
     state: u32 = 0x20261223,
@@ -352,13 +427,13 @@ const GdnHarness = struct {
 
     fn init(all_pipes: []const TfVkSpv, keys: u32, values: u32, x_stride: u32, max_tot_tok: u32, want_dyn: bool) ?GdnHarness {
         if (all_pipes.len <= VK_PIPE_GDN_RECUR_M2_DYN) return null;
-        var subset: [128]TfVkSpv = @splat(.{ .words = null, .byte_len = 0, .binding_count = 0, .pc_bytes = 0 });
+        var subset: [160]TfVkSpv = @splat(.{ .words = null, .byte_len = 0, .binding_count = 0, .pc_bytes = 0 });
         subset[VK_PIPE_GDN_RECUR_M2] = all_pipes[VK_PIPE_GDN_RECUR_M2];
         subset[VK_PIPE_GDN_RECUR_MB] = all_pipes[VK_PIPE_GDN_RECUR_MB];
         if (want_dyn) {
             subset[VK_PIPE_GDN_RECUR_M2_DYN] = all_pipes[VK_PIPE_GDN_RECUR_M2_DYN];
         }
-        const vk = c.tf_vk_l0_open_ephemeral(&subset, @intCast(all_pipes.len)) orelse return null;
+        const vk = c.tf_vk_l0_open_ephemeral(&subset, @intCast(@min(all_pipes.len, subset.len))) orelse return null;
 
         const ch: u32 = keys * 256 + values * 128;
         const out_stride: u32 = values * 128;
@@ -1126,6 +1201,76 @@ test "p953 sn64 mb mode defaults to 2 (r2 exact) and keeps raw opt-in only" {
     try std.testing.expectEqual(@as(u8, 0), parseP953Sn64MbMode("raw"));
     if (std.c.getenv("TF_VK_P953_SN64_MB") == null) {
         try std.testing.expectEqual(@as(u8, 2), envP953Sn64MbMode());
+    }
+}
+
+test "TF_VK_PREFILL_EXACT_M16 defaults off and parses all modes" {
+    const off = ExactM16Mode{};
+    const all = ExactM16Mode{ .body = true, .moe = true };
+    const body = ExactM16Mode{ .body = true, .moe = false };
+    const moe = ExactM16Mode{ .body = false, .moe = true };
+    try std.testing.expectEqual(off, parsePrefillExactM16(null));
+    try std.testing.expectEqual(off, parsePrefillExactM16(""));
+    try std.testing.expectEqual(off, parsePrefillExactM16("0"));
+    try std.testing.expectEqual(off, parsePrefillExactM16("false"));
+    try std.testing.expectEqual(off, parsePrefillExactM16("off"));
+    try std.testing.expectEqual(off, parsePrefillExactM16("unknown"));
+    try std.testing.expectEqual(all, parsePrefillExactM16("1"));
+    try std.testing.expectEqual(all, parsePrefillExactM16("true"));
+    try std.testing.expectEqual(all, parsePrefillExactM16("on"));
+    try std.testing.expectEqual(all, parsePrefillExactM16("all"));
+    try std.testing.expectEqual(body, parsePrefillExactM16("body"));
+    try std.testing.expectEqual(body, parsePrefillExactM16("2"));
+    try std.testing.expectEqual(moe, parsePrefillExactM16("moe"));
+    try std.testing.expectEqual(moe, parsePrefillExactM16("3"));
+    if (std.c.getenv("TF_VK_PREFILL_EXACT_M16") == null) {
+        try std.testing.expectEqual(off, envPrefillExactM16());
+    }
+}
+
+test "emitExactMoETiles preserves baseline cap=4 (cnt>=2 vs cnt==1) parity for cap=8 and cap=16 across counts 1..64" {
+    var base_tiles: [64 * 4]u32 = undefined;
+    var cand_tiles: [64 * 4]u32 = undefined;
+    var base_ge2: [64]bool = undefined;
+    var cand_ge2: [64]bool = undefined;
+
+    for ([_]u32{ 8, 16 }) |tile_cap| {
+        for (1..65) |cnt_us| {
+            const count: u32 = @intCast(cnt_us);
+            var n_base: u32 = 0;
+            var n_cand: u32 = 0;
+            emitExactMoETiles(&base_tiles, &n_base, 7, 100, count, 4, false);
+            emitExactMoETiles(&cand_tiles, &n_cand, 7, 100, count, tile_cap, true);
+
+            try std.testing.expect(n_cand <= n_base);
+            var covered_base: u32 = 0;
+            for (0..n_base) |ti| {
+                const off = base_tiles[ti * 4 + 1] - 100;
+                const tc = base_tiles[ti * 4 + 2];
+                try std.testing.expectEqual(@as(u32, 7), base_tiles[ti * 4 + 0]);
+                try std.testing.expectEqual(covered_base, off);
+                try std.testing.expect(tc >= 1 and tc <= 4);
+                for (0..tc) |k| base_ge2[off + k] = (tc >= 2);
+                covered_base += tc;
+            }
+            try std.testing.expectEqual(count, covered_base);
+
+            var covered_cand: u32 = 0;
+            for (0..n_cand) |ti| {
+                const off = cand_tiles[ti * 4 + 1] - 100;
+                const tc = cand_tiles[ti * 4 + 2];
+                try std.testing.expectEqual(@as(u32, 7), cand_tiles[ti * 4 + 0]);
+                try std.testing.expectEqual(covered_cand, off);
+                try std.testing.expect(tc >= 1 and tc <= tile_cap);
+                for (0..tc) |k| cand_ge2[off + k] = (tc >= 2);
+                covered_cand += tc;
+            }
+            try std.testing.expectEqual(count, covered_cand);
+
+            for (0..count) |k| {
+                try std.testing.expectEqual(base_ge2[k], cand_ge2[k]);
+            }
+        }
     }
 }
 

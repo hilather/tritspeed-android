@@ -272,6 +272,11 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         "$ZIG" cc -O2 -Wall -Wextra -Werror -ffp-contract=off tests/p953_sn64_cpu_ref_test.c -lm -o "$out/p953_sn64_cpu_ref_test"
         "$out/p953_sn64_cpu_ref_test"
     fi
+    if [ -f tests/prefill_exact_m16_cpu_ref_test.c ]; then
+        echo "c test tests/prefill_exact_m16_cpu_ref_test.c"
+        "$ZIG" cc -O2 -Wall -Wextra -Werror -ffp-contract=off tests/prefill_exact_m16_cpu_ref_test.c -lm -o "$out/prefill_exact_m16_cpu_ref_test"
+        "$out/prefill_exact_m16_cpu_ref_test"
+    fi
     if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_idot_v2_mb.spv ] && [ -f /usr/lib/libvulkan.so -o -f /usr/lib/x86_64-linux-gnu/libvulkan.so.1 -o -f /usr/lib/libvulkan.so.1 ]; then
         vk_inc=""
         if [ ! -f /usr/include/vulkan/vulkan.h ]; then
@@ -321,6 +326,11 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
             echo "c test tests/p953_batch_bitexact_test.c"
             "$ZIG" cc -O2 -Wall -Wextra -Werror -ffp-contract=off -DSLAB_BYTES='(128ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/p953_batch_bitexact_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/p953_batch_bitexact_test"
             env $vk_env "$out/p953_batch_bitexact_test"
+        fi
+        if [ -f engine/vulkan_m1/shaders/spv/p953_gemv_mb_m16.spv ] && [ -f tests/prefill_exact_m16_test.c ]; then
+            echo "c test tests/prefill_exact_m16_test.c"
+            "$ZIG" cc -O2 -Wall -Wextra -Werror -ffp-contract=off -DSLAB_BYTES='(128ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/prefill_exact_m16_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/prefill_exact_m16_test"
+            env $vk_env "$out/prefill_exact_m16_test"
         fi
         if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_m2_bc.spv ] && [ -f tests/ts_bitcos_vk_test.c ]; then
             echo "c test tests/ts_bitcos_vk_test.c"

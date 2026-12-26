@@ -1,0 +1,176 @@
+#version 450
+#include "common.glsl"
+
+// Bit-exact zero-spill N-major 2r x 8m Q4 (group=64, bf16 scales & biases) GEMM.
+// 100% 0-bit identical to q4_gemv_m2.comp and q4_gemv_sn_mb.comp:
+//   - Preserves exact 16-element FMA association order, exact 8+8 asum tree, exact fma(sa, sc, bi*asum),
+//     and exact 32-lane xor_reduce32 (with precise / NoContraction).
+//   - 2 half-waves x 32 lanes = 2 rows/WG x 8 tokens/WG -> 2x fewer W16/SC/BI loads & nibble unpacks
+//     vs q4_gemv_sn_mb (BM=4), ZERO SLM, ZERO barriers, ZERO OpVariable Function arrays, ~38 VGPRs (0 spills!).
+//   - N-major dispatch: ((N + 1) / 2, (n_tok + 7) / 8, 1) -> adjacent WGs share the same 8 tokens
+//     of BF16 X (32 KB at K=2048, L1-hot!).
+// Requires K % 512 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
+layout(set = 0, binding = 1) readonly buffer WBuf { uvec2 W16[]; };
+layout(set = 0, binding = 2) readonly buffer SBuf { uint16_t SC[]; };
+layout(set = 0, binding = 3) readonly buffer BBuf { uint16_t BI[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+    uint n_tok;
+    uint tok_off;
+} pc;
+
+float q4_xor_reduce32(float v) {
+    precise float r = v;
+    r += subgroupShuffleXor(r, 16u);
+    r += subgroupShuffleXor(r, 8u);
+    r += subgroupShuffleXor(r, 4u);
+    r += subgroupShuffleXor(r, 2u);
+    r += subgroupShuffleXor(r, 1u);
+    return r;
+}
+
+void dot8_1r_lo(uvec4 xv, vec4 wl, vec4 wh, out float sa, out float asum) {
+    float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv.x & 0xffff0000u);
+    float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv.y & 0xffff0000u);
+    float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv.z & 0xffff0000u);
+    float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv.w & 0xffff0000u);
+    precise float u = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+    precise float s0 = wl.x * a0;
+    precise float s = fma(wh.w, a7, fma(wh.z, a6, fma(wh.y, a5, fma(wh.x, a4,
+                      fma(wl.w, a3, fma(wl.z, a2, fma(wl.y, a1, s0)))))));
+    asum = u;
+    sa = s;
+}
+
+void dot8_1r_hi(uvec4 xv, vec4 wl, vec4 wh, inout float sa, inout float asum) {
+    float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv.x & 0xffff0000u);
+    float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv.y & 0xffff0000u);
+    float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv.z & 0xffff0000u);
+    float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv.w & 0xffff0000u);
+    precise float u = asum + (((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7)));
+    precise float s = fma(wh.w, a7, fma(wh.z, a6, fma(wh.y, a5, fma(wh.x, a4,
+                      fma(wl.w, a3, fma(wl.z, a2, fma(wl.y, a1, fma(wl.x, a0, sa))))))));
+    asum = u;
+    sa = s;
+}
+
+void accum16_8tok(uvec2 w0, float sc, float bi, uint xi,
+                  uint xb0, uint xb1, uint xb2, uint xb3,
+                  uint xb4, uint xb5, uint xb6, uint xb7,
+                  inout vec4 acc_lo, inout vec4 acc_hi) {
+    vec4 wl = vec4(float(w0.x & 15u), float((w0.x >> 4u) & 15u), float((w0.x >> 8u) & 15u), float((w0.x >> 12u) & 15u));
+    vec4 wh = vec4(float((w0.x >> 16u) & 15u), float((w0.x >> 20u) & 15u), float((w0.x >> 24u) & 15u), float(w0.x >> 28u));
+    float s0, s1, s2, s3, s4, s5, s6, s7;
+    float u0, u1, u2, u3, u4, u5, u6, u7;
+    dot8_1r_lo(X8[xb0 + xi], wl, wh, s0, u0);
+    dot8_1r_lo(X8[xb1 + xi], wl, wh, s1, u1);
+    dot8_1r_lo(X8[xb2 + xi], wl, wh, s2, u2);
+    dot8_1r_lo(X8[xb3 + xi], wl, wh, s3, u3);
+    dot8_1r_lo(X8[xb4 + xi], wl, wh, s4, u4);
+    dot8_1r_lo(X8[xb5 + xi], wl, wh, s5, u5);
+    dot8_1r_lo(X8[xb6 + xi], wl, wh, s6, u6);
+    dot8_1r_lo(X8[xb7 + xi], wl, wh, s7, u7);
+
+    wl = vec4(float(w0.y & 15u), float((w0.y >> 4u) & 15u), float((w0.y >> 8u) & 15u), float((w0.y >> 12u) & 15u));
+    wh = vec4(float((w0.y >> 16u) & 15u), float((w0.y >> 20u) & 15u), float((w0.y >> 24u) & 15u), float(w0.y >> 28u));
+    uint xi1 = xi + 1u;
+    dot8_1r_hi(X8[xb0 + xi1], wl, wh, s0, u0);
+    dot8_1r_hi(X8[xb1 + xi1], wl, wh, s1, u1);
+    dot8_1r_hi(X8[xb2 + xi1], wl, wh, s2, u2);
+    dot8_1r_hi(X8[xb3 + xi1], wl, wh, s3, u3);
+    dot8_1r_hi(X8[xb4 + xi1], wl, wh, s4, u4);
+    dot8_1r_hi(X8[xb5 + xi1], wl, wh, s5, u5);
+    dot8_1r_hi(X8[xb6 + xi1], wl, wh, s6, u6);
+    dot8_1r_hi(X8[xb7 + xi1], wl, wh, s7, u7);
+
+    precise float b0 = bi * u0, b1 = bi * u1, b2 = bi * u2, b3 = bi * u3;
+    precise float b4 = bi * u4, b5 = bi * u5, b6 = bi * u6, b7 = bi * u7;
+    precise vec4 t0 = vec4(fma(s0, sc, b0), fma(s1, sc, b1), fma(s2, sc, b2), fma(s3, sc, b3));
+    precise vec4 t1 = vec4(fma(s4, sc, b4), fma(s5, sc, b5), fma(s6, sc, b6), fma(s7, sc, b7));
+    precise vec4 n0 = acc_lo + t0;
+    precise vec4 n1 = acc_hi + t1;
+    acc_lo = n0;
+    acc_hi = n1;
+}
+
+void store_val(uint tok, uint row, float v, float f_streams) {
+    uint16_t va = to_bf16(v);
+    if (pc.act_mode == 1u) {
+        precise float q = bf(va) / f_streams;
+        va = to_bf16(tf_silu(cut(q)));
+    }
+    Y[tok * pc.y_stride + pc.out_offset + row] = va;
+}
+
+void main() {
+    uint loc0 = gl_WorkGroupID.y * 8u;
+    if (loc0 >= pc.n_tok || pc.n == 0u) return;
+
+    uint tid  = gl_LocalInvocationID.x;
+    uint hw   = tid >> 5u;
+    uint lane = tid & 31u;
+    uint raw_row = gl_WorkGroupID.x * 2u + hw;
+    bool row_valid = (raw_row < pc.n);
+    uint row = row_valid ? raw_row : (pc.n - 1u);
+
+    uint cnt  = min(8u, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
+    uint K8   = pc.k >> 3u;
+    uint K16  = pc.k >> 4u;
+    uint G    = pc.k >> 6u;
+    uint G8   = pc.k >> 9u;
+    uint qg   = lane >> 2u;
+
+    uint xb0 = tok0 * K8;
+    uint xb1 = (tok0 + min(1u, cnt - 1u)) * K8;
+    uint xb2 = (tok0 + min(2u, cnt - 1u)) * K8;
+    uint xb3 = (tok0 + min(3u, cnt - 1u)) * K8;
+    uint xb4 = (tok0 + min(4u, cnt - 1u)) * K8;
+    uint xb5 = (tok0 + min(5u, cnt - 1u)) * K8;
+    uint xb6 = (tok0 + min(6u, cnt - 1u)) * K8;
+    uint xb7 = (tok0 + min(7u, cnt - 1u)) * K8;
+
+    precise vec4 acc0 = vec4(0.0);
+    precise vec4 acc1 = vec4(0.0);
+
+    for (uint g8 = 0u; g8 < G8; ++g8) {
+        uint wi = (g8 << 5u) + lane;
+        uint xi = wi << 1u;
+        uint gi = row * G + (g8 << 3u) + qg;
+        uvec2 w0 = W16[row * K16 + wi];
+        float sc = bf(SC[gi]);
+        float bi = bf(BI[gi]);
+        accum16_8tok(w0, sc, bi, xi, xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, acc0, acc1);
+    }
+
+    precise float r0 = q4_xor_reduce32(acc0.x);
+    precise float r1 = (cnt >= 2u) ? q4_xor_reduce32(acc0.y) : 0.0;
+    precise float r2 = (cnt >= 3u) ? q4_xor_reduce32(acc0.z) : 0.0;
+    precise float r3 = (cnt >= 4u) ? q4_xor_reduce32(acc0.w) : 0.0;
+    precise float r4 = (cnt >= 5u) ? q4_xor_reduce32(acc1.x) : 0.0;
+    precise float r5 = (cnt >= 6u) ? q4_xor_reduce32(acc1.y) : 0.0;
+    precise float r6 = (cnt >= 7u) ? q4_xor_reduce32(acc1.z) : 0.0;
+    precise float r7 = (cnt >= 8u) ? q4_xor_reduce32(acc1.w) : 0.0;
+
+    if (lane == 0u && row_valid) {
+        float f_streams = float(pc.streams);
+        store_val(tok0 + 0u, row, r0, f_streams);
+        if (cnt >= 2u) store_val(tok0 + 1u, row, r1, f_streams);
+        if (cnt >= 3u) store_val(tok0 + 2u, row, r2, f_streams);
+        if (cnt >= 4u) store_val(tok0 + 3u, row, r3, f_streams);
+        if (cnt >= 5u) store_val(tok0 + 4u, row, r4, f_streams);
+        if (cnt >= 6u) store_val(tok0 + 5u, row, r5, f_streams);
+        if (cnt >= 7u) store_val(tok0 + 6u, row, r6, f_streams);
+        if (cnt >= 8u) store_val(tok0 + 7u, row, r7, f_streams);
+    }
+}

@@ -1,0 +1,182 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Bit-exact zero-spill N-major 2r x 8m Dense P953 (5-bit packed, g=256 fp16 scale) GEMM.
+// Used for large-N K=2048 projections (A2 wproj/wqkv, 12-16 MB weights > L2):
+//   - 100% 0-bit identical to p953_gemv_m2.comp and p953_gemv_mb.comp (32-lane K32 stride base += 32,
+//     exact 0..31 p953_dot4_fma order, precise fma(s, d, acc), precise xor_reduce32).
+//   - 2 half-waves x 32 lanes x 1 row/half-wave = 2 rows/WG x up to 8 tokens/WG:
+//       * 2x fewer W DRAM reads & 2x fewer 5-bit ALU decodes vs BM=4 p953_gemv_mb.
+//       * Only 16 accumulator VGPRs (acc0..1 + s0..1) -> ~36 total VGPRs, ZERO spilling on Adreno 840!
+//       * ZERO SLM, ZERO WG barriers, ZERO OpVariable Function arrays.
+//       * N-major dispatch ((N + 1) / 2, (n_tok + 7) / 8, 1) -> adjacent WGs share the same 8 tokens
+//         of X (64 KB at K=2048, L1/L2 hot!).
+//       * Pure-FP32 branchless +-17 decode (fma(trunc(f*0.067), 2.0, f), 0-bit exact over [-15..+15])
+//         + progressive dead-word release + deferred FP16 scale loads.
+// Requires K >= 1024 and K % 256 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf  { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer WABuf { uvec4 W_A[]; };
+layout(set = 0, binding = 2) readonly buffer WBBuf { uint W_B[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+    uint n_tok;
+    uint tok_off;
+} pc;
+
+vec4 m8_dec4_fp32(uint w, int p0, int p1, int p2, int p3) {
+    vec4 f = vec4(bitfieldExtract(int(w), p0, 5), bitfieldExtract(int(w), p1, 5),
+                  bitfieldExtract(int(w), p2, 5), bitfieldExtract(int(w), p3, 5));
+    return fma(trunc(f * 0.067), vec4(2.0), f);
+}
+
+vec4 m8_dec4_split_fp32(uint wa, int p0, int p1, uint wb, int p2, int p3) {
+    vec4 f = vec4(bitfieldExtract(int(wa), p0, 5), bitfieldExtract(int(wa), p1, 5),
+                  bitfieldExtract(int(wb), p2, 5), bitfieldExtract(int(wb), p3, 5));
+    return fma(trunc(f * 0.067), vec4(2.0), f);
+}
+
+float m8_xor_reduce32(float v) {
+    precise float r = v;
+    r += subgroupShuffleXor(r, 16u);
+    r += subgroupShuffleXor(r, 8u);
+    r += subgroupShuffleXor(r, 4u);
+    r += subgroupShuffleXor(r, 2u);
+    r += subgroupShuffleXor(r, 1u);
+    return r;
+}
+
+void dot4_1r_m8(vec4 w, uint xo,
+                uint xb0, uint xb1, uint xb2, uint xb3,
+                uint xb4, uint xb5, uint xb6, uint xb7,
+                inout vec4 s0, inout vec4 s1) {
+    s0.x = p953_dot4_fma(w, X4[xb0 + xo], s0.x);
+    s0.y = p953_dot4_fma(w, X4[xb1 + xo], s0.y);
+    s0.z = p953_dot4_fma(w, X4[xb2 + xo], s0.z);
+    s0.w = p953_dot4_fma(w, X4[xb3 + xo], s0.w);
+    s1.x = p953_dot4_fma(w, X4[xb4 + xo], s1.x);
+    s1.y = p953_dot4_fma(w, X4[xb5 + xo], s1.y);
+    s1.z = p953_dot4_fma(w, X4[xb6 + xo], s1.z);
+    s1.w = p953_dot4_fma(w, X4[xb7 + xo], s1.w);
+}
+
+void store_val(uint tok, uint row, float v, float f_streams) {
+    uint16_t va = to_bf16(v);
+    if (pc.act_mode == 1u) {
+        precise float q = bf(va) / f_streams;
+        va = to_bf16(tf_silu(cut(q)));
+    }
+    Y[tok * pc.y_stride + pc.out_offset + row] = va;
+}
+
+void main() {
+    uint loc0 = gl_WorkGroupID.y * 8u;
+    if (loc0 >= pc.n_tok || pc.n == 0u) return;
+
+    uint tid  = gl_LocalInvocationID.x;
+    uint hw   = tid >> 5u;
+    uint lane = tid & 31u;
+    uint raw_row = gl_WorkGroupID.x * 2u + hw;
+    bool row_valid = (raw_row < pc.n);
+    uint row = row_valid ? raw_row : (pc.n - 1u);
+
+    uint cnt  = min(8u, pc.n_tok - loc0);
+    uint tok0 = pc.tok_off + loc0;
+    uint K4   = pc.k >> 2u;
+    uint K32  = pc.k >> 5u;
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint row_u4  = row_bytes >> 4u;
+    uint row_u32 = row_bytes >> 2u;
+    uint wb_off  = pc.k >> 3u;
+    uint sc_off  = wb_off + K32;
+
+    uint wa0 = row * row_u4;
+    uint wb0 = row * row_u32 + wb_off;
+    uint sc0 = row * row_u32 + sc_off;
+
+    // Workgroup-uniform token bases (SGPRs on Adreno 840, zero SLM, zero barriers).
+    uint xb0 = tok0 * K4;
+    uint xb1 = (tok0 + min(1u, cnt - 1u)) * K4;
+    uint xb2 = (tok0 + min(2u, cnt - 1u)) * K4;
+    uint xb3 = (tok0 + min(3u, cnt - 1u)) * K4;
+    uint xb4 = (tok0 + min(4u, cnt - 1u)) * K4;
+    uint xb5 = (tok0 + min(5u, cnt - 1u)) * K4;
+    uint xb6 = (tok0 + min(6u, cnt - 1u)) * K4;
+    uint xb7 = (tok0 + min(7u, cnt - 1u)) * K4;
+
+    uint lgrp = lane >> 3u;
+    uint lgrp_w = lgrp >> 1u;
+    bool lgrp_hi = (lgrp & 1u) != 0u;
+
+    precise vec4 acc0 = vec4(0.0);
+    precise vec4 acc1 = vec4(0.0);
+
+    for (uint base = 0u; base < K32; base += 32u) {
+        uint wi = base + lane;
+        if (wi < K32) {
+            uvec4 wa = W_A[wa0 + wi];
+            uint hi10 = (wa.x >> 30u) | ((wa.y >> 28u) & 12u) | ((wa.z >> 26u) & 48u) | ((wa.w >> 24u) & 192u);
+            uint xi = wi << 3u;
+            vec4 s0 = vec4(0.0), s1 = vec4(0.0);
+
+            dot4_1r_m8(m8_dec4_fp32(wa.x, 0, 5, 10, 15), xi + 0u,
+                       xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, s0, s1);
+            dot4_1r_m8(m8_dec4_split_fp32(wa.x, 20, 25, wa.y, 0, 5), xi + 1u,
+                       xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, s0, s1);
+            dot4_1r_m8(m8_dec4_fp32(wa.y, 10, 15, 20, 25), xi + 2u,
+                       xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, s0, s1);
+            dot4_1r_m8(m8_dec4_fp32(wa.z, 0, 5, 10, 15), xi + 3u,
+                       xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, s0, s1);
+            dot4_1r_m8(m8_dec4_split_fp32(wa.z, 20, 25, wa.w, 0, 5), xi + 4u,
+                       xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, s0, s1);
+            dot4_1r_m8(m8_dec4_fp32(wa.w, 10, 15, 20, 25), xi + 5u,
+                       xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, s0, s1);
+
+            uint wb = W_B[wb0 + wi];
+            dot4_1r_m8(m8_dec4_fp32(wb, 0, 5, 10, 15), xi + 6u,
+                       xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, s0, s1);
+            hi10 |= (wb >> 22u) & 768u;
+            dot4_1r_m8(m8_dec4_split_fp32(wb, 20, 25, hi10, 0, 5), xi + 7u,
+                       xb0, xb1, xb2, xb3, xb4, xb5, xb6, xb7, s0, s1);
+
+            // Deferred scale load after weight words are dead.
+            uint sci = (base >> 4u) + lgrp_w;
+            vec2 sp = unpackHalf2x16(W_B[sc0 + sci]);
+            float d = lgrp_hi ? sp.y : sp.x;
+            precise vec4 p0 = fma(s0, vec4(d), acc0);
+            precise vec4 p1 = fma(s1, vec4(d), acc1);
+            acc0 = p0;
+            acc1 = p1;
+        }
+    }
+
+    precise float r0 = m8_xor_reduce32(acc0.x);
+    precise float r1 = (cnt >= 2u) ? m8_xor_reduce32(acc0.y) : 0.0;
+    precise float r2 = (cnt >= 3u) ? m8_xor_reduce32(acc0.z) : 0.0;
+    precise float r3 = (cnt >= 4u) ? m8_xor_reduce32(acc0.w) : 0.0;
+    precise float r4 = (cnt >= 5u) ? m8_xor_reduce32(acc1.x) : 0.0;
+    precise float r5 = (cnt >= 6u) ? m8_xor_reduce32(acc1.y) : 0.0;
+    precise float r6 = (cnt >= 7u) ? m8_xor_reduce32(acc1.z) : 0.0;
+    precise float r7 = (cnt >= 8u) ? m8_xor_reduce32(acc1.w) : 0.0;
+
+    if (lane == 0u && row_valid) {
+        float f_streams = float(pc.streams);
+        store_val(tok0 + 0u, row, r0, f_streams);
+        if (cnt >= 2u) store_val(tok0 + 1u, row, r1, f_streams);
+        if (cnt >= 3u) store_val(tok0 + 2u, row, r2, f_streams);
+        if (cnt >= 4u) store_val(tok0 + 3u, row, r3, f_streams);
+        if (cnt >= 5u) store_val(tok0 + 4u, row, r4, f_streams);
+        if (cnt >= 6u) store_val(tok0 + 5u, row, r5, f_streams);
+        if (cnt >= 7u) store_val(tok0 + 6u, row, r6, f_streams);
+        if (cnt >= 8u) store_val(tok0 + 7u, row, r7, f_streams);
+    }
+}
