@@ -271,6 +271,10 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         bccb8_dir="$out/ts_bc_cb8_selftest"
         python3 -I -B scripts/build_sinkguard_pack.py --self-test "$bccb8_dir" --bitcos --scale-cb8
         TS_SIDECAR_TEST_DIR="$bccb8_dir" "$ZIG" test -lc engine/vulkan_m1/ts_sidecar.zig
+        if python3 -c "import torch" >/dev/null 2>&1; then
+            echo "python test scripts/plan_q8_direct_cb8.py --self-test-synthetic"
+            python3 -I -B scripts/plan_q8_direct_cb8.py --self-test-synthetic
+        fi
     fi
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
