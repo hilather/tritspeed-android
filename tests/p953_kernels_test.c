@@ -154,7 +154,7 @@ static void gen_p953_matrix(uint32_t N, uint32_t K, uint8_t *dst, float *w_f32) 
                 int t2 = (int)(xorshift32() % 3u) - 1;
                 int lv = 9 * t0 + 5 * t1 + 3 * t2;
                 vals[g * 256u + i] = (int8_t)lv;
-                w_f32[(size_t)r * K + g * 256u + i] = (float)lv * sf;
+                if (w_f32) w_f32[(size_t)r * K + g * 256u + i] = (float)lv * sf;
             }
         }
         pack_p953_5b_row(vals, scales, K, dst + (size_t)r * rb);
@@ -312,6 +312,7 @@ static void cpu_fwht_block(const uint16_t *in_bf16, const int8_t *signs, uint32_
 }
 
 int main(void) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
     const char *names[32] = {
         "engine/vulkan_m1/shaders/spv/p953_gemv.spv",                       /* 0  */
         "engine/vulkan_m1/shaders/spv/p953_gemv_m2.spv",                    /* 1  */
@@ -1381,6 +1382,11 @@ int main(void) {
             PcTsRot    pr128 = { D, 128u, 1.0f / sqrtf(128.0f) };
             PcUpMix    pcu   = { D, S, K };
             PcUpMixRot pcur  = { D, S, K, 1.0f / sqrtf(128.0f) };
+            memset(pmix1, 0xA5, (size_t)2 * D * 2);
+            memset(pmix2, 0x5A, (size_t)2 * D * 2);
+            memset(pmix3, 0x3C, (size_t)2 * D * 2);
+            memset(ptsx1, 0xA5, (size_t)2 * D * 4);
+            memset(ptsx3, 0x5A, (size_t)2 * D * 4);
             tf_vk_l0_begin(vk);
             tf_vk_l0_dispatch(vk, 12, s_r256, &pr256, sizeof(pr256), K / 256u, 2, 1);
             tf_vk_l0_dispatch(vk, 6,  s_u1,   &pcu,   sizeof(pcu),   (D + 7u) / 8u, 1, 1);
@@ -1420,6 +1426,8 @@ int main(void) {
             int32_t s1 = tf_vk_l0_make_set(vk, 9, b1, 6);
             int32_t s2 = tf_vk_l0_make_set(vk, 28, b2, 6);
             PcShGua pc = { N, K };
+            memset(py1, 0xA5, (size_t)2 * N * 2);
+            memset(py2, 0x5A, (size_t)2 * N * 2);
             tf_vk_l0_begin(vk);
             tf_vk_l0_dispatch(vk, 9, s1, &pc, sizeof(pc), (N + 3u) / 4u, 1, 1);
             tf_vk_l0_dispatch(vk, 28, s2, &pc, sizeof(pc), (N + 3u) / 4u, 1, 1);
@@ -1516,6 +1524,8 @@ int main(void) {
                     int32_t s1 = tf_vk_l0_make_set(cvk, p_gua1, b1, 8);
                     int32_t s2 = tf_vk_l0_make_set(cvk, p_gua2, b2, 8);
                     PcShGuaLora pc = { N, K, 2u, R | (R << 16u), 0u, N * R, 0u, H_HALF };
+                    memset(py1, 0xA5, (size_t)2 * N * 2);
+                    memset(py2, 0x5A, (size_t)2 * N * 2);
                     tf_vk_l0_begin(cvk);
                     tf_vk_l0_dispatch(cvk, p_gua1, s1, &pc, sizeof(pc), (N + 3u) / 4u, 1, 1);
                     tf_vk_l0_dispatch(cvk, p_gua2, s2, &pc, sizeof(pc), (N + 3u) / 4u, 1, 1);
@@ -1546,6 +1556,8 @@ int main(void) {
                 int32_t s1 = tf_vk_l0_make_set(vk, 12, b1, 3);
                 int32_t s2 = tf_vk_l0_make_set(vk, 31, b2, 3);
                 PcTsRot pr = { LEN, 2048u, 1.0f / sqrtf(2048.0f) };
+                memset(po1, 0xA5, (size_t)VEC * LEN * 4);
+                memset(po2, 0x5A, (size_t)VEC * LEN * 4);
                 tf_vk_l0_begin(vk);
                 tf_vk_l0_dispatch(vk, 12, s1, &pr, sizeof(pr), LEN / 2048u, VEC, 1);
                 tf_vk_l0_dispatch(vk, 31, s2, &pr, sizeof(pr), LEN / 2048u, VEC, 1);
@@ -1562,6 +1574,6 @@ int main(void) {
     }
 
     tf_vk_l0_close(vk);
-    printf("=== ALL 31 DENSE TERNARY + COOP-BODY + M2 FUSED LORA + V2 BIT-EXACT KERNELS PASSED ===\n");
+    printf("=== ALL 32 DENSE TERNARY + COOP-BODY + M2 FUSED LORA + V2 BIT-EXACT KERNELS PASSED ===\n");
     return 0;
 }
