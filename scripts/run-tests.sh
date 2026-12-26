@@ -267,6 +267,9 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
     "$out/vk_pipe_cache_test"
+    echo "c test tests/ts_fuse_rot_mid_read_cpu_test.c"
+    "$ZIG" cc -O2 -Wall -Wextra -Werror tests/ts_fuse_rot_mid_read_cpu_test.c -lm -o "$out/ts_fuse_rot_mid_read_cpu_test"
+    "$out/ts_fuse_rot_mid_read_cpu_test"
     if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_idot_v2_mb.spv ] && [ -f /usr/lib/libvulkan.so -o -f /usr/lib/x86_64-linux-gnu/libvulkan.so.1 -o -f /usr/lib/libvulkan.so.1 ]; then
         vk_inc=""
         if [ ! -f /usr/include/vulkan/vulkan.h ]; then
@@ -316,6 +319,11 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
             echo "c test tests/ts_bitcos_vk_test.c"
             "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/ts_bitcos_vk_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_bitcos_vk_test"
             env $vk_env "$out/ts_bitcos_vk_test"
+        fi
+        if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_rot_mb_sc_bc.spv ] && [ -f tests/ts_fuse_rot_mid_read_vk_test.c ]; then
+            echo "c test tests/ts_fuse_rot_mid_read_vk_test.c"
+            "$ZIG" cc -O2 -Wall -Wextra -Werror -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/ts_fuse_rot_mid_read_vk_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_fuse_rot_mid_read_vk_test"
+            env $vk_env "$out/ts_fuse_rot_mid_read_vk_test"
         fi
     fi
 else
