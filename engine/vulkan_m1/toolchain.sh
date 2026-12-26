@@ -73,7 +73,8 @@ compile_shaders() {
     moe_ptq_gate_up_m2 moe_ptq_down_m2 \
     moe_ptq_gate_up_m2_sc moe_ptq_down_m2_sc \
     moe_ptq_gate_up_mb moe_ptq_down_mb \
-    moe_ptq_gate_up_mb_sc moe_ptq_down_mb_sc; do
+    moe_ptq_gate_up_mb_sc moe_ptq_down_mb_sc \
+    moe_ptq_gate_up_rot_mb moe_ptq_gate_up_rot_mb_sc; do
     "$GLSLC" --target-env=vulkan1.2 -O -DTS_BITCOS_1P=1 \
       "$ROOT/vulkan_m1/shaders/$base.comp" \
       -o "$ROOT/vulkan_m1/shaders/spv/${base}_bc.spv"
