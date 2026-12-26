@@ -1073,8 +1073,12 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 }
                 next_tok = pr.id1;
                 if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
+                    eng.prefetchCrossStepFromTokens(next_tok, null);
                     draft_tok = try eng.mtpAbsorbAndDraft(pr.id0, next_tok);
                     has_draft = true;
+                    if (!isEos(draft_tok, eos_im_end, eos_eot)) {
+                        eng.prefetchCrossStepFromTokens(next_tok, draft_tok);
+                    }
                     if (chain_probe and !isEos(draft_tok, eos_im_end, eos_eot)) {
                         chain_d2 = try eng.mtpDraftSelf(true, draft_tok, true);
                         has_d2 = true;
@@ -1095,8 +1099,12 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             } else {
                 next_tok = pr.id0;
                 if (!isEos(next_tok, eos_im_end, eos_eot) and generated.items.len + 1 < max_tokens) {
+                    eng.prefetchCrossStepFromTokens(next_tok, null);
                     draft_tok = try eng.mtpDraft(0, next_tok);
                     has_draft = true;
+                    if (!isEos(draft_tok, eos_im_end, eos_eot)) {
+                        eng.prefetchCrossStepFromTokens(next_tok, draft_tok);
+                    }
                     if (chain_probe and !isEos(draft_tok, eos_im_end, eos_eot)) {
                         chain_d2 = try eng.mtpDraftSelf(false, draft_tok, true);
                         has_d2 = true;

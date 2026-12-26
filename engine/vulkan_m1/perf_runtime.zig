@@ -801,8 +801,9 @@ test "variable-length BITCOS full-residency pool packs Sinkguard under 5000 MiB 
 }
 
 /// Shared eviction victim selector used by both ExpertCache and host unit tests.
-/// Never returns a slot marked `pinned[i]` or `perm_pinned[i]` or listed in `prot`.
-pub fn pickEvictVictimLfuRange(
+/// Never returns a slot marked `pinned[i]`, `perm_pinned[i]`, listed in `prot`, or
+/// currently in flight (`is_inflight_fn(inflight_ctx, i) != 0`).
+pub fn pickEvictVictimLfuRangeGuarded(
     lo: usize,
     hi: usize,
     slot_key: []const i32,
@@ -811,6 +812,8 @@ pub fn pickEvictVictimLfuRange(
     perm_pinned: []const bool,
     prot: []const i32,
     here: u64,
+    inflight_ctx: ?*const anyopaque,
+    is_inflight_fn: ?*const fn (?*const anyopaque, u32) callconv(.c) c_int,
 ) i32 {
     var best: i32 = -1;
     var best_heat: u64 = 0;
@@ -825,6 +828,9 @@ pub fn pickEvictVictimLfuRange(
     for (lo..hi) |i| {
         if ((has_pin and pinned[i]) or (!has_pin and pinned.len > i and pinned[i])) continue;
         if ((has_perm and perm_pinned[i]) or (!has_perm and perm_pinned.len > i and perm_pinned[i])) continue;
+        if (is_inflight_fn) |chk| {
+            if (chk(inflight_ctx, @intCast(i)) != 0) continue;
+        }
         const k = slot_key[i];
         const si: i32 = @intCast(i);
         if (k < 0) {
@@ -854,9 +860,26 @@ pub fn pickEvictVictimLfuRange(
     }
     if (best >= 0) return best;
     for (lo..hi) |i| {
-        if (!(perm_pinned.len > i and perm_pinned[i])) return @intCast(i);
+        if (perm_pinned.len > i and perm_pinned[i]) continue;
+        if (is_inflight_fn) |chk| {
+            if (chk(inflight_ctx, @intCast(i)) != 0) continue;
+        }
+        return @intCast(i);
     }
     return @intCast(lo);
+}
+
+pub fn pickEvictVictimLfuRange(
+    lo: usize,
+    hi: usize,
+    slot_key: []const i32,
+    heat: []const u32,
+    pinned: []const bool,
+    perm_pinned: []const bool,
+    prot: []const i32,
+    here: u64,
+) i32 {
+    return pickEvictVictimLfuRangeGuarded(lo, hi, slot_key, heat, pinned, perm_pinned, prot, here, null, null);
 }
 
 pub fn pickEvictVictimLfu(
@@ -1272,4 +1295,185 @@ test "sinkguard champion (6998 1p+sidecar + 53 2p) fits completely inside 5000 M
         try std.testing.expectEqual(loc.buf_id, dec.buf_id);
         try std.testing.expectEqual(@as(u8, if (is_two) 2 else 1), dec.planes);
     }
+}
+
+// ---------- M2 Binary Route Trace (TFVRT2, Spec §4.1) & Cross-Step Router-0 CPU Helper (Spec §4.4) ----------
+
+pub const M2_TRACE_MAGIC: [8]u8 = .{ 'T', 'F', 'V', 'R', 'T', '2', 0, 0 };
+pub const M2_TRACE_VERSION: u32 = 1;
+pub const M2_TRACE_HEADER_BYTES: usize = 32;
+pub const M2_TRACE_RECORD_BYTES: usize = 208;
+pub const M2_TRACE_FLAG_HAS_D1: u32 = 1 << 0;
+pub const M2_TRACE_FLAG_HAS_D2: u32 = 1 << 1;
+pub const M2_TRACE_FLAG_CHAINED: u32 = 1 << 2;
+pub const M2_TRACE_PAD_EXPERT: u16 = 0xFFFF;
+
+pub fn encodeM2RouteHeader(n_layers: u32, n_experts: u32, top_k: u32, header_flags: u32) [M2_TRACE_HEADER_BYTES]u8 {
+    var buf: [M2_TRACE_HEADER_BYTES]u8 = @splat(0);
+    @memcpy(buf[0..8], &M2_TRACE_MAGIC);
+    std.mem.writeInt(u32, buf[8..12], M2_TRACE_VERSION, .little);
+    std.mem.writeInt(u32, buf[12..16], n_layers, .little);
+    std.mem.writeInt(u32, buf[16..20], n_experts, .little);
+    std.mem.writeInt(u32, buf[20..24], top_k, .little);
+    std.mem.writeInt(u32, buf[24..28], header_flags, .little);
+    std.mem.writeInt(u32, buf[28..32], 0, .little);
+    return buf;
+}
+
+fn writePicks16(dst: []u8, picks: ?[]const u32, tk: usize) void {
+    const n = if (picks) |p| @min(@min(p.len, tk), 16) else 0;
+    for (0..16) |i| {
+        const val: u16 = if (i < n) @intCast(@min(picks.?[i], @as(u32, 0xFFFE))) else M2_TRACE_PAD_EXPERT;
+        std.mem.writeInt(u16, dst[i * 2 ..][0..2], val, .little);
+    }
+}
+
+pub fn encodeM2RouteRecord(
+    pos0: u32,
+    pos1: u32,
+    layer: u32,
+    flags: u32,
+    tk: usize,
+    true0: []const u32,
+    true1: []const u32,
+    pf1_0: ?[]const u32,
+    pf1_1: ?[]const u32,
+    pf2_0: ?[]const u32,
+    pf2_1: ?[]const u32,
+) [M2_TRACE_RECORD_BYTES]u8 {
+    var buf: [M2_TRACE_RECORD_BYTES]u8 = @splat(0);
+    std.mem.writeInt(u32, buf[0..4], pos0, .little);
+    std.mem.writeInt(u32, buf[4..8], pos1, .little);
+    std.mem.writeInt(u32, buf[8..12], layer, .little);
+    std.mem.writeInt(u32, buf[12..16], flags, .little);
+    writePicks16(buf[16..48], true0, tk);
+    writePicks16(buf[48..80], true1, tk);
+    writePicks16(buf[80..112], pf1_0, tk);
+    writePicks16(buf[112..144], pf1_1, tk);
+    writePicks16(buf[144..176], pf2_0, tk);
+    writePicks16(buf[176..208], pf2_1, tk);
+    return buf;
+}
+
+inline fn bf16ToF32(bits: u16) f32 {
+    return @bitCast(@as(u32, bits) << 16);
+}
+
+/// CPU BF16 router-0 top-k prediction on a token embedding `emb_bf16[0..d]` for cross-step prefetch (Spec §4.4).
+/// `w_bf16` has shape `[n_experts * d]` row-major; `absent_mask` (optional, len `n_experts`) masks pruned experts.
+/// Writes up to `top_k` expert IDs into `out_picks` (sorted descending by logit) and returns count written.
+pub fn cpuRouter0TopK(
+    w_bf16: []const u16,
+    emb_bf16: []const u16,
+    n_experts: usize,
+    d: usize,
+    top_k: usize,
+    absent_mask: ?[]const bool,
+    out_picks: []u32,
+) usize {
+    const k_out = @min(@min(top_k, out_picks.len), 16);
+    if (k_out == 0 or n_experts == 0 or d == 0 or w_bf16.len < n_experts * d or emb_bf16.len < d) return 0;
+
+    var emb_f32: [4096]f32 = undefined;
+    if (d > emb_f32.len) return 0;
+    for (0..d) |j| emb_f32[j] = bf16ToF32(emb_bf16[j]);
+
+    var best_val: [16]f32 = @splat(-std.math.inf(f32));
+    var best_id: [16]u32 = @splat(0xFFFF_FFFF);
+    var filled: usize = 0;
+
+    for (0..n_experts) |e| {
+        if (absent_mask) |am| {
+            if (e < am.len and am[e]) continue;
+        }
+        const row = w_bf16[e * d ..][0..d];
+        var acc0: f32 = 0.0;
+        var acc1: f32 = 0.0;
+        var acc2: f32 = 0.0;
+        var acc3: f32 = 0.0;
+        var j: usize = 0;
+        while (j + 4 <= d) : (j += 4) {
+            acc0 = @mulAdd(f32, bf16ToF32(row[j + 0]), emb_f32[j + 0], acc0);
+            acc1 = @mulAdd(f32, bf16ToF32(row[j + 1]), emb_f32[j + 1], acc1);
+            acc2 = @mulAdd(f32, bf16ToF32(row[j + 2]), emb_f32[j + 2], acc2);
+            acc3 = @mulAdd(f32, bf16ToF32(row[j + 3]), emb_f32[j + 3], acc3);
+        }
+        var sum = (acc0 + acc1) + (acc2 + acc3);
+        while (j < d) : (j += 1) {
+            sum = @mulAdd(f32, bf16ToF32(row[j]), emb_f32[j], sum);
+        }
+
+        if (filled < k_out or sum > best_val[k_out - 1]) {
+            var pos: usize = if (filled < k_out) filled else k_out - 1;
+            if (filled < k_out) filled += 1;
+            while (pos > 0 and sum > best_val[pos - 1]) : (pos -= 1) {
+                best_val[pos] = best_val[pos - 1];
+                best_id[pos] = best_id[pos - 1];
+            }
+            best_val[pos] = sum;
+            best_id[pos] = @intCast(e);
+        }
+    }
+    for (0..filled) |i| out_picks[i] = best_id[i];
+    return filled;
+}
+
+test "TFVRT2 M2 route trace encoding matches 32-byte header + 208-byte record spec" {
+    const hdr = encodeM2RouteHeader(40, 256, 8, M2_TRACE_FLAG_HAS_D1 | M2_TRACE_FLAG_HAS_D2);
+    try std.testing.expectEqualSlices(u8, &M2_TRACE_MAGIC, hdr[0..8]);
+    try std.testing.expectEqual(@as(u32, 1), std.mem.readInt(u32, hdr[8..12], .little));
+    try std.testing.expectEqual(@as(u32, 40), std.mem.readInt(u32, hdr[12..16], .little));
+    try std.testing.expectEqual(@as(u32, 256), std.mem.readInt(u32, hdr[16..20], .little));
+    try std.testing.expectEqual(@as(u32, 8), std.mem.readInt(u32, hdr[20..24], .little));
+
+    const t0 = [_]u32{ 3, 7, 11, 19 };
+    const t1 = [_]u32{ 3, 8, 12, 20 };
+    const p1 = [_]u32{ 5, 9, 13, 21 };
+    const rec = encodeM2RouteRecord(100, 101, 14, M2_TRACE_FLAG_HAS_D1, 4, &t0, &t1, &p1, &t1, null, null);
+    try std.testing.expectEqual(@as(u32, 100), std.mem.readInt(u32, rec[0..4], .little));
+    try std.testing.expectEqual(@as(u32, 101), std.mem.readInt(u32, rec[4..8], .little));
+    try std.testing.expectEqual(@as(u32, 14), std.mem.readInt(u32, rec[8..12], .little));
+    try std.testing.expectEqual(@as(u16, 3), std.mem.readInt(u16, rec[16..18], .little));
+    try std.testing.expectEqual(M2_TRACE_PAD_EXPERT, std.mem.readInt(u16, rec[24..26], .little));
+    try std.testing.expectEqual(@as(u16, 5), std.mem.readInt(u16, rec[80..82], .little));
+    try std.testing.expectEqual(M2_TRACE_PAD_EXPERT, std.mem.readInt(u16, rec[144..146], .little));
+}
+
+test "cpuRouter0TopK selects highest kept experts and skips absent experts" {
+    const f32ToBf16 = struct {
+        fn f(v: f32) u16 {
+            return @intCast(@as(u32, @bitCast(v)) >> 16);
+        }
+    }.f;
+    var w: [6 * 4]u16 = undefined;
+    // Expert e has weight vector [e+1, 0, 0, 0]; emb = [1, 0, 0, 0] -> scores = 1, 2, 3, 4, 5, 6
+    for (0..6) |e| {
+        w[e * 4 + 0] = f32ToBf16(@floatFromInt(e + 1));
+        w[e * 4 + 1] = 0;
+        w[e * 4 + 2] = 0;
+        w[e * 4 + 3] = 0;
+    }
+    const emb = [_]u16{ f32ToBf16(1.0), 0, 0, 0 };
+    const absent = [_]bool{ false, false, false, false, false, true }; // expert 5 pruned!
+    var picks: [3]u32 = undefined;
+    const n = cpuRouter0TopK(&w, &emb, 6, 4, 3, &absent, &picks);
+    try std.testing.expectEqual(@as(usize, 3), n);
+    try std.testing.expectEqual(@as(u32, 4), picks[0]);
+    try std.testing.expectEqual(@as(u32, 3), picks[1]);
+    try std.testing.expectEqual(@as(u32, 2), picks[2]);
+}
+
+test "pickEvictVictimLfuRangeGuarded never evicts in-flight slots" {
+    const slots = 4;
+    const slot_key = [_]i32{ 0, 1, 2, 3 };
+    var heat: [HEAT_TOTAL_KEYS]u32 = @splat(10 << 16);
+    heat[0] = 0; // Coldest, would be evicted first — but mark it in-flight!
+    heat[1] = 1; // Second coldest — also mark it in-flight!
+    const FakeInf = struct {
+        fn chk(_: ?*const anyopaque, sl: u32) callconv(.c) c_int {
+            return if (sl == 0 or sl == 1) 1 else 0;
+        }
+    };
+    const v = pickEvictVictimLfuRangeGuarded(0, slots, &slot_key, &heat, &.{}, &.{}, &.{}, 0, null, &FakeInf.chk);
+    try std.testing.expect(v == 2 or v == 3);
 }
