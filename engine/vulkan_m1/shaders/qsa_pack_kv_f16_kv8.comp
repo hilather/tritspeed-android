@@ -1,0 +1,109 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+#include "qsa_kv8_common.glsl"
+
+// Pass 2 of CoopMat f16 chunk attention (KV8 variant, TF_VK_KV8=1|v + KV8_CFG variants):
+// Dequantizes ONE KV head (kvh) into coopMat-ready RowMajor FP16 scratch buffers (K_T and V_P)
+// so qsa_attn_coop_f16.comp runs unchanged.
+// Dispatch: (n_blk32, 8, 1) with 256 threads/WG (each WG packs one 32-pos x 32-dim tile).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer KcBuf { uint KC[]; };       // [K_FP_PREFIX + max_ctx * nkv * K_STRIDE_U32]
+layout(set = 0, binding = 1) readonly buffer VcBuf { uint VC[]; };       // [V_FP_PREFIX + max_ctx * nkv * 68]
+layout(set = 0, binding = 2) writeonly buffer KtBuf { float16_t K_T[]; };// [n_blk32 * 256 * 32] FP16
+layout(set = 0, binding = 3) writeonly buffer VpBuf { float16_t V_P[]; };// [n_blk32 * 8 * 32 * 32] FP16
+
+layout(push_constant) uniform PC {
+    uint nkv;      // 2
+    uint kvh;      // 0..nkv-1
+    uint ntok_all; // pos0 + n_tok (valid KV positions)
+    float k_scale; // sqrt(1 / sqrt(256)) = 0.25
+} pc;
+
+shared float16_t shK[32][33]; // +1 col padding for bank-conflict-free 32x32 transpose
+
+void main() {
+    uint tid = gl_LocalInvocationID.x; // 0..255
+    uint r0 = tid >> 5u;               // 0..7
+    uint c = tid & 31u;                // 0..31
+    uint blk32 = gl_WorkGroupID.x;
+    uint dtile = gl_WorkGroupID.y;     // 0..7
+    uint pos_base = blk32 * 32u;
+    uint d_base = dtile * 32u;
+    uint d = d_base + c;
+    uint vp_base = (blk32 * 8u + dtile) * 1024u;
+
+    uint word_off = dtile * 8u + (c >> 2u);
+    int bit_off = int((c & 3u) << 3u);
+    uint v_sw_off = 64u + (dtile >> 1u);
+    uint v_sc_shift = (dtile & 1u) << 4u;
+
+    uint b_k = KV8_K_G8 ? (d >> 3u) : dtile;
+    uint k_sw_off = 64u + (b_k >> 1u);
+    uint k_sc_shift = (b_k & 1u) << 4u;
+
+    uint fp_d_off = d >> 1u;
+    bool odd_d = (d & 1u) != 0u;
+    uint fp_rec_start = kv8_fp_rec_start(pc.ntok_all);
+    uint fp_prefix_u32 = KV8_FP_SLOTS * pc.nkv * KV8_FP_STRIDE_U32;
+    uint k_base0 = KV8_K_BF16 ? 0u : fp_prefix_u32;
+    uint v_base0 = fp_prefix_u32;
+
+    precise float k_mul = pc.k_scale * KV8_INV_127;
+
+    for (uint s = 0u; s < 4u; ++s) {
+        uint j = s * 8u + r0;
+        uint pos = pos_base + j;
+        if (pos < pc.ntok_all) {
+            bool use_fp = KV8_HAS_FP && kv8_pos_is_fp(pos, fp_rec_start);
+            uint fp_head = use_fp ? ((kv8_fp_slot(pos) * pc.nkv + pc.kvh) * KV8_FP_STRIDE_U32) : 0u;
+
+            float k_val;
+            if (KV8_K_BF16) {
+                uint w = KC[(pos * pc.nkv + pc.kvh) * KV8_FP_STRIDE_U32 + fp_d_off];
+                float kf = odd_d ? uintBitsToFloat(w & 0xffff0000u) : uintBitsToFloat(w << 16u);
+                precise float kv = kf * pc.k_scale;
+                k_val = kv;
+            } else if (use_fp) {
+                uint w = KC[fp_head + fp_d_off];
+                float kf = odd_d ? uintBitsToFloat(w & 0xffff0000u) : uintBitsToFloat(w << 16u);
+                precise float kv = kf * pc.k_scale;
+                k_val = kv;
+            } else {
+                uint k_u32 = k_base0 + (pos * pc.nkv + pc.kvh) * KV8_K_STRIDE_U32;
+                int qk = bitfieldExtract(int(KC[k_u32 + word_off]), bit_off, 8);
+                float sk = unpackHalf2x16(KC[k_u32 + k_sw_off] >> k_sc_shift).x;
+                precise float k_deq = float(qk) * sk;
+                precise float kv = k_deq * k_mul;
+                k_val = kv;
+            }
+            shK[j][c] = float16_t(k_val);
+
+            float v_val;
+            if (use_fp) {
+                uint w = VC[fp_head + fp_d_off];
+                v_val = odd_d ? uintBitsToFloat(w & 0xffff0000u) : uintBitsToFloat(w << 16u);
+            } else {
+                uint v_u32 = v_base0 + (pos * pc.nkv + pc.kvh) * KV8_V_STRIDE_U32;
+                int qv = bitfieldExtract(int(VC[v_u32 + word_off]), bit_off, 8);
+                float sv = unpackHalf2x16(VC[v_u32 + v_sw_off] >> v_sc_shift).x;
+                precise float v_deq = float(qv) * sv;
+                precise float vv = v_deq * KV8_INV_127;
+                v_val = vv;
+            }
+            V_P[vp_base + j * 32u + c] = float16_t(v_val);
+        } else {
+            shK[j][c] = float16_t(0.0);
+            V_P[vp_base + j * 32u + c] = float16_t(0.0);
+        }
+    }
+    barrier();
+
+    uint kt_base = (blk32 * 256u + d_base) * 32u;
+    for (uint s = 0u; s < 4u; ++s) {
+        uint dl = s * 8u + r0;
+        K_T[kt_base + dl * 32u + c] = shK[c][dl];
+    }
+}

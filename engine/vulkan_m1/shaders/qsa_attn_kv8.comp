@@ -1,0 +1,163 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "qsa_kv8_common.glsl"
+
+// QSA single-token decode attention over 8-bit KV cache (TF_VK_KV8=1|v + quality-fix spec constants in KV8_CFG).
+// 64 threads/group, thread t owns 4 consecutive dims [4*t..4*t+3].
+// Exact binary-tree reduction order + NoContraction (precise) matching qsa_attn_mb_kv8, qsa_attn_chunk_mb_kv8,
+// and Split-KV8 (qsa_attn_split_qk_kv8 + qsa_attn_split_v_kv8) with 0 differing bits across EVERY KV8_CFG variant.
+// Dispatch: (NQ, 1, 1) = (16, 1, 1) with 64 threads/group. Requires hd == 256.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };     // [NQ * HD]
+layout(set = 0, binding = 1) readonly buffer QkvBuf { uint16_t P[]; };   // [NQ * 2 * HD]
+layout(set = 0, binding = 2) readonly buffer KcBuf { uint KC[]; };       // [K_FP_PREFIX + max_ctx * NKV * K_STRIDE_U32]
+layout(set = 0, binding = 3) readonly buffer VcBuf { uint VC[]; };       // [V_FP_PREFIX + max_ctx * NKV * 68]
+layout(set = 0, binding = 4) writeonly buffer OutBuf { uint16_t OUT[]; };// [NQ * HD]
+
+layout(push_constant) uniform PC {
+    uint nq;    // 16
+    uint nkv;   // 2
+    uint hd;    // 256
+    uint ntok;  // pos + 1
+    float scale;// 1 / sqrt(256) = 0.0625
+} pc;
+
+shared float sh_half[64];
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..63
+    uint head = gl_WorkGroupID.x;    // 0..15
+    uint kvh = head / (pc.nq / pc.nkv);
+    bool sg64 = (gl_SubgroupSize >= 64u);
+
+    uint d0 = t << 2u; // 4*t + {0, 1, 2, 3}
+    uint b_v = t >> 3u;
+    uint v_sw_off = 64u + (b_v >> 1u);
+    uint v_sc_shift = (b_v & 1u) << 4u;
+
+    uint b_k = KV8_K_G8 ? (t >> 1u) : (t >> 3u);
+    uint k_sw_off = 64u + (b_k >> 1u);
+    uint k_sc_shift = (b_k & 1u) << 4u;
+
+    uint qb = head * pc.hd + d0;
+    float q0 = bf(Q[qb + 0u]);
+    float q1 = bf(Q[qb + 1u]);
+    float q2 = bf(Q[qb + 2u]);
+    float q3 = bf(Q[qb + 3u]);
+
+    precise float eff_scale = pc.scale * KV8_INV_127;
+    uint fp_prefix_u32 = KV8_FP_SLOTS * pc.nkv * KV8_FP_STRIDE_U32;
+    uint fp_rec_start = kv8_fp_rec_start(pc.ntok);
+    uint k_base0 = KV8_K_BF16 ? 0u : fp_prefix_u32;
+    uint v_base0 = fp_prefix_u32;
+
+    uint k_step = pc.nkv * KV8_K_STRIDE_U32;
+    uint v_step = pc.nkv * KV8_V_STRIDE_U32;
+    uint k_t = k_base0 + kvh * KV8_K_STRIDE_U32 + (KV8_K_BF16 ? (t << 1u) : t);
+    uint k_sw = k_base0 + kvh * KV8_K_STRIDE_U32 + k_sw_off;
+    uint v_t = v_base0 + kvh * KV8_V_STRIDE_U32 + t;
+    uint v_sw = v_base0 + kvh * KV8_V_STRIDE_U32 + v_sw_off;
+
+    float m = -3.402823466e38;
+    precise float l = 0.0;
+    precise vec4 acc = vec4(0.0);
+
+    for (uint pos = 0u; pos < pc.ntok; ++pos) {
+        bool use_fp = KV8_HAS_FP && kv8_pos_is_fp(pos, fp_rec_start);
+        uint fp_base = use_fp ? ((kv8_fp_slot(pos) * pc.nkv + kvh) * KV8_FP_STRIDE_U32 + (t << 1u)) : 0u;
+
+        precise float v;
+        if (KV8_K_BF16) {
+            vec2 k01 = kv8_unpack_bf16x2(KC[k_t]);
+            vec2 k23 = kv8_unpack_bf16x2(KC[k_t + 1u]);
+            precise float pk0 = q0 * k01.x;
+            precise float pk1 = q1 * k01.y;
+            precise float pk2 = q2 * k23.x;
+            precise float pk3 = q3 * k23.y;
+            precise float s01 = pk0 + pk1;
+            precise float s23 = pk2 + pk3;
+            v = s01 + s23;
+        } else if (use_fp) {
+            vec2 k01 = kv8_unpack_bf16x2(KC[fp_base]);
+            vec2 k23 = kv8_unpack_bf16x2(KC[fp_base + 1u]);
+            precise float pk0 = q0 * k01.x;
+            precise float pk1 = q1 * k01.y;
+            precise float pk2 = q2 * k23.x;
+            precise float pk3 = q3 * k23.y;
+            precise float s01 = pk0 + pk1;
+            precise float s23 = pk2 + pk3;
+            v = s01 + s23;
+        } else {
+            uint kw = KC[k_t];
+            uint sw_k = KC[k_sw];
+            float sk = unpackHalf2x16(sw_k >> k_sc_shift).x;
+            vec4 kf = kv8_unpack_i8x4(kw);
+            precise float pk0 = q0 * kf.x;
+            precise float pk1 = q1 * kf.y;
+            precise float pk2 = q2 * kf.z;
+            precise float pk3 = q3 * kf.w;
+            precise float s01 = pk0 + pk1;
+            precise float s23 = pk2 + pk3;
+            precise float d4  = s01 + s23;
+            v = d4 * sk;
+        }
+
+        // Overlap V global loads with the 6-stage XOR reduction and exp() SFU latency.
+        uint vw0 = use_fp ? VC[fp_base] : VC[v_t];
+        uint vw1 = use_fp ? VC[fp_base + 1u] : VC[v_sw];
+
+        if (sg64) {
+            v += subgroupShuffleXor(v, 32u);
+        } else {
+            sh_half[t] = v;
+            barrier();
+            v += sh_half[t ^ 32u];
+            barrier();
+        }
+        v += subgroupShuffleXor(v, 16u);
+        v += subgroupShuffleXor(v, 8u);
+        v += subgroupShuffleXor(v, 4u);
+        v += subgroupShuffleXor(v, 2u);
+        v += subgroupShuffleXor(v, 1u);
+
+        precise float score = (KV8_K_BF16 || use_fp) ? (v * pc.scale) : (v * eff_scale);
+        precise float alpha, p;
+        if (score > m) {
+            alpha = exp(m - score);
+            p = 1.0;
+            m = score;
+        } else {
+            alpha = 1.0;
+            p = exp(score - m);
+        }
+
+        float sv;
+        vec4 vf;
+        if (use_fp) {
+            sv = 127.0;
+            vec2 v01 = kv8_unpack_bf16x2(vw0);
+            vec2 v23 = kv8_unpack_bf16x2(vw1);
+            vf = vec4(v01.x, v01.y, v23.x, v23.y);
+        } else {
+            sv = unpackHalf2x16(vw1 >> v_sc_shift).x;
+            vf = kv8_unpack_i8x4(vw0);
+        }
+        precise float ps = p * sv;
+        precise vec4 pv = ps * vf;
+        acc = fma(acc, vec4(alpha), pv);
+        l = fma(l, alpha, p);
+        k_t += k_step;
+        k_sw += k_step;
+        v_t += v_step;
+        v_sw += v_step;
+    }
+
+    precise float l_scaled = l * 127.0;
+    uint gb = head * 2u * pc.hd + pc.hd + d0;
+    OUT[qb + 0u] = to_bf16(cut(acc.x / l_scaled) * cut(tf_sigmoid(bf(P[gb + 0u]))));
+    OUT[qb + 1u] = to_bf16(cut(acc.y / l_scaled) * cut(tf_sigmoid(bf(P[gb + 1u]))));
+    OUT[qb + 2u] = to_bf16(cut(acc.z / l_scaled) * cut(tf_sigmoid(bf(P[gb + 2u]))));
+    OUT[qb + 3u] = to_bf16(cut(acc.w / l_scaled) * cut(tf_sigmoid(bf(P[gb + 3u]))));
+}

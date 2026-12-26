@@ -1,0 +1,252 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "qsa_kv8_common.glsl"
+
+// Pass 2 of exact Split-KV decode attention over 8-bit KV cache (TF_VK_KV8=1|v + KV8_CFG variants):
+// dim-parallel + token-parallel exact-order V-accumulation with 64-wide parallel prefix-max, 64-wide parallel
+// exp(), and 64-wide hoisted scale decode + p*sv pre-multiply + optional sink/recent BF16 fast-path + sigmoid gate.
+//
+// Produces 0-bit-diff output IDENTICAL to qsa_attn_kv8.comp and qsa_attn_mb_kv8.comp across EVERY KV8_CFG variant.
+// For >96% of 64-pos tiles (when tile_all_kv8), runs the exact 4x-unrolled branchless KV8 loop.
+// Dispatch: (NQ, 4, n_tok) = 64 waves (M=1/MTP), 128 waves (M=2), 192-256 waves (specM); local_size_x = 64.
+// Requires hd == 256.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer ScoreBuf { float SCORES[]; };// [n_tok * NQ * score_stride]
+layout(set = 0, binding = 1) readonly buffer QkvBuf { uint16_t P[]; };    // [(tok_off + n_tok) * qsa_pw]
+layout(set = 0, binding = 2) readonly buffer VcBuf { uint VC[]; };        // [V_FP_PREFIX + max_ctx * NKV * 68]
+layout(set = 0, binding = 3) writeonly buffer OutBuf { uint16_t OUT[]; }; // [(tok_off + n_tok) * NQ * HD]
+
+layout(push_constant) uniform PC {
+    uint nq;           // 16
+    uint nkv;          // 2
+    uint hd;           // 256
+    uint pos0;         // KV position of token 0 (token z has ntok_z = pos0 + z + 1)
+    uint n_tok;        // 1..4
+    uint qsa_pw;       // stride of P per token (for sigmoid output gate)
+    uint tok_off;      // starting token offset in P and OUT (0 normally; 1 for MTP t1)
+    uint score_stride; // stride in floats per (tok, head) in SCORES
+} pc;
+
+shared float sh_m[64];
+shared float sh_a[64];
+shared float sh_p[64];
+shared float sh_ps[2][64];
+shared uint sh_fp_w[64];
+
+float load_fp_v(uint fp_w_idx, bool odd_d) {
+    uint w = VC[fp_w_idx];
+    return odd_d ? uintBitsToFloat(w & 0xffff0000u) : uintBitsToFloat(w << 16u);
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..63
+    uint head = gl_WorkGroupID.x;    // 0..NQ-1
+    uint dtile = gl_WorkGroupID.y;   // 0..3 (4 tiles x 64 dims = 256)
+    uint tok = gl_WorkGroupID.z;     // 0..n_tok-1
+    if (tok >= pc.n_tok) return;
+
+    uint kvh = head / (pc.nq / pc.nkv);
+    uint d = dtile * 64u + t;
+    uint half_b = t >> 5u;           // 0 for block 2*dtile (lanes 0..31), 1 for block 2*dtile+1 (lanes 32..63)
+    uint w_off = dtile * 16u + (t >> 2u);
+    int bit_off = int((t & 3u) << 3u);
+    uint sw_off = 64u + dtile;
+    uint fp_d_off = d >> 1u;
+    bool odd_d = (d & 1u) != 0u;
+
+    uint ntok_all = pc.pos0 + pc.n_tok;
+    uint ntok_tok = pc.pos0 + tok + 1u;
+    uint fp_rec_start = kv8_fp_rec_start(ntok_all);
+    uint v_base0 = KV8_FP_SLOTS * pc.nkv * KV8_FP_STRIDE_U32;
+    uint score_base = (tok * pc.nq + head) * pc.score_stride;
+    uint kv_step = pc.nkv * KV8_V_STRIDE_U32;
+    uint kv_step2 = kv_step + kv_step;
+    uint kv_step3 = kv_step2 + kv_step;
+    uint kv_step4 = kv_step2 + kv_step2;
+    uint kv_head_base = v_base0 + kvh * KV8_V_STRIDE_U32;
+    uint kv_head_w = kv_head_base + w_off;
+    uint kv_head_sw = kv_head_base + sw_off;
+    bool sg64 = (gl_SubgroupSize >= 64u);
+
+    float m_prev = -3.402823466e38;
+    precise float l = 0.0;
+    precise float acc = 0.0;
+
+    for (uint base = 0u; base < ntok_tok; base += 64u) {
+        uint tile = min(64u, ntok_tok - base);
+        uint pos_t = base + t;
+        float s = (t < tile) ? SCORES[score_base + pos_t] : -3.402823466e38;
+        bool tile_all_kv8 = !KV8_HAS_FP || (base >= KV8_SINK_N && (base + tile) <= fp_rec_start);
+        bool t_fp = !tile_all_kv8 && (t < tile) && kv8_pos_is_fp(pos_t, fp_rec_start);
+        vec2 sv_pair;
+        if (t < tile) {
+            if (t_fp) {
+                sv_pair = vec2(127.0, 127.0);
+            } else {
+                sv_pair = unpackHalf2x16(VC[pos_t * kv_step + kv_head_sw]);
+            }
+        } else {
+            sv_pair = vec2(0.0);
+        }
+        if (!tile_all_kv8) {
+            sh_fp_w[t] = t_fp ? ((kv8_fp_slot(pos_t) * pc.nkv + kvh) * KV8_FP_STRIDE_U32) : 0xffffffffu;
+        }
+
+        // Exact 64-wide inclusive prefix max starting from m_prev (strict '>' matches qsa_attn_kv8.comp).
+        float cur_m = (t == 0u)
+            ? ((s > m_prev) ? s : m_prev)
+            : ((s > -3.402823466e38) ? s : -3.402823466e38);
+        float m_before;
+        float m_next;
+        if (sg64) {
+            float u;
+            u = subgroupShuffle(cur_m, (t >= 1u)  ? (t - 1u)  : 0u); if (t >= 1u  && u > cur_m) cur_m = u;
+            u = subgroupShuffle(cur_m, (t >= 2u)  ? (t - 2u)  : 0u); if (t >= 2u  && u > cur_m) cur_m = u;
+            u = subgroupShuffle(cur_m, (t >= 4u)  ? (t - 4u)  : 0u); if (t >= 4u  && u > cur_m) cur_m = u;
+            u = subgroupShuffle(cur_m, (t >= 8u)  ? (t - 8u)  : 0u); if (t >= 8u  && u > cur_m) cur_m = u;
+            u = subgroupShuffle(cur_m, (t >= 16u) ? (t - 16u) : 0u); if (t >= 16u && u > cur_m) cur_m = u;
+            u = subgroupShuffle(cur_m, (t >= 32u) ? (t - 32u) : 0u); if (t >= 32u && u > cur_m) cur_m = u;
+            float prev_m = subgroupShuffle(cur_m, (t >= 1u) ? (t - 1u) : 0u);
+            m_before = (t == 0u) ? m_prev : prev_m;
+            m_next = subgroupShuffle(cur_m, 63u);
+        } else {
+            sh_m[t] = cur_m;
+            barrier();
+            for (uint step_d = 1u; step_d < 64u; step_d <<= 1u) {
+                float u = (t >= step_d) ? sh_m[t - step_d] : cur_m;
+                barrier();
+                if (t >= step_d && u > cur_m) cur_m = u;
+                sh_m[t] = cur_m;
+                barrier();
+            }
+            m_before = (t == 0u) ? m_prev : sh_m[t - 1u];
+            m_next = sh_m[63u];
+            barrier();
+        }
+
+        bool all_one = (m_next == m_prev);
+        uint kv_w = base * kv_step + kv_head_w;
+        if (all_one) {
+            precise float p_val = (t < tile) ? exp(s - m_before) : 0.0;
+            precise float ps0_val = p_val * sv_pair.x;
+            precise float ps1_val = p_val * sv_pair.y;
+            sh_p[t] = p_val;
+            sh_ps[0][t] = ps0_val;
+            sh_ps[1][t] = ps1_val;
+            barrier();
+            if (tile_all_kv8) {
+                uint k = 0u;
+                for (; k + 4u <= tile; k += 4u) {
+                    uint w0 = VC[kv_w];
+                    uint w1 = VC[kv_w + kv_step];
+                    uint w2 = VC[kv_w + kv_step2];
+                    uint w3 = VC[kv_w + kv_step3];
+                    float v0 = float(bitfieldExtract(int(w0), bit_off, 8));
+                    float v1 = float(bitfieldExtract(int(w1), bit_off, 8));
+                    float v2 = float(bitfieldExtract(int(w2), bit_off, 8));
+                    float v3 = float(bitfieldExtract(int(w3), bit_off, 8));
+                    precise float p0 = sh_p[k];
+                    precise float p1 = sh_p[k + 1u];
+                    precise float p2 = sh_p[k + 2u];
+                    precise float p3 = sh_p[k + 3u];
+                    precise float ps0 = sh_ps[half_b][k];
+                    precise float ps1 = sh_ps[half_b][k + 1u];
+                    precise float ps2 = sh_ps[half_b][k + 2u];
+                    precise float ps3 = sh_ps[half_b][k + 3u];
+                    precise float pv0 = ps0 * v0;
+                    acc = fma(acc, 1.0, pv0);
+                    l = fma(l, 1.0, p0);
+                    precise float pv1 = ps1 * v1;
+                    acc = fma(acc, 1.0, pv1);
+                    l = fma(l, 1.0, p1);
+                    precise float pv2 = ps2 * v2;
+                    acc = fma(acc, 1.0, pv2);
+                    l = fma(l, 1.0, p2);
+                    precise float pv3 = ps3 * v3;
+                    acc = fma(acc, 1.0, pv3);
+                    l = fma(l, 1.0, p3);
+                    kv_w += kv_step4;
+                }
+                for (; k < tile; ++k) {
+                    float vv = float(bitfieldExtract(int(VC[kv_w]), bit_off, 8));
+                    precise float pk = sh_p[k];
+                    precise float psk = sh_ps[half_b][k];
+                    precise float pv = psk * vv;
+                    acc = fma(acc, 1.0, pv);
+                    l = fma(l, 1.0, pk);
+                    kv_w += kv_step;
+                }
+            } else {
+                for (uint k = 0u; k < tile; ++k) {
+                    uint fpb = sh_fp_w[k];
+                    float vv = (fpb != 0xffffffffu)
+                        ? load_fp_v(fpb + fp_d_off, odd_d)
+                        : float(bitfieldExtract(int(VC[kv_w]), bit_off, 8));
+                    precise float pk = sh_p[k];
+                    precise float psk = sh_ps[half_b][k];
+                    precise float pv = psk * vv;
+                    acc = fma(acc, 1.0, pv);
+                    l = fma(l, 1.0, pk);
+                    kv_w += kv_step;
+                }
+            }
+        } else {
+            precise float a_val, p_val;
+            if (t < tile) {
+                if (s > m_before) {
+                    a_val = exp(m_before - s);
+                    p_val = 1.0;
+                } else {
+                    a_val = 1.0;
+                    p_val = exp(s - m_before);
+                }
+            } else {
+                a_val = 1.0;
+                p_val = 0.0;
+            }
+            precise float ps0_val = p_val * sv_pair.x;
+            precise float ps1_val = p_val * sv_pair.y;
+            sh_a[t] = a_val;
+            sh_p[t] = p_val;
+            sh_ps[0][t] = ps0_val;
+            sh_ps[1][t] = ps1_val;
+            barrier();
+            if (tile_all_kv8) {
+                for (uint k = 0u; k < tile; ++k) {
+                    float vv = float(bitfieldExtract(int(VC[kv_w]), bit_off, 8));
+                    precise float ak = sh_a[k];
+                    precise float pk = sh_p[k];
+                    precise float psk = sh_ps[half_b][k];
+                    precise float pv = psk * vv;
+                    acc = fma(acc, ak, pv);
+                    l = fma(l, ak, pk);
+                    kv_w += kv_step;
+                }
+            } else {
+                for (uint k = 0u; k < tile; ++k) {
+                    uint fpb = sh_fp_w[k];
+                    float vv = (fpb != 0xffffffffu)
+                        ? load_fp_v(fpb + fp_d_off, odd_d)
+                        : float(bitfieldExtract(int(VC[kv_w]), bit_off, 8));
+                    precise float ak = sh_a[k];
+                    precise float pk = sh_p[k];
+                    precise float psk = sh_ps[half_b][k];
+                    precise float pv = psk * vv;
+                    acc = fma(acc, ak, pv);
+                    l = fma(l, ak, pk);
+                    kv_w += kv_step;
+                }
+            }
+        }
+        m_prev = m_next;
+        if (base + 64u < ntok_tok) barrier();
+    }
+
+    precise float l_scaled = l * 127.0;
+    uint g_tok = pc.tok_off + tok;
+    uint qb = g_tok * (pc.nq * pc.hd) + head * pc.hd;
+    uint gb = g_tok * pc.qsa_pw + head * 2u * pc.hd + pc.hd;
+    OUT[qb + d] = to_bf16(cut(acc / l_scaled) * cut(tf_sigmoid(bf(P[gb + d]))));
+}

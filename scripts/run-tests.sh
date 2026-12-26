@@ -243,6 +243,7 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     for tf in \
         engine/vulkan_m1/dry.zig \
         engine/vulkan_m1/heretic_edit.zig \
+        engine/vulkan_m1/kv8_ref.zig \
         engine/vulkan_m1/lora_adapter.zig \
         engine/vulkan_m1/perf_runtime.zig \
         engine/vulkan_m1/ple_decode.zig \
@@ -263,6 +264,10 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         python3 scripts/build_sinkguard_pack.py --self-test "$sc_dir"
         TS_SIDECAR_TEST_DIR="$sc_dir" "$ZIG" test -lc engine/vulkan_m1/ts_sidecar.zig
         rm -rf "$sc_dir"
+        if [ -f scripts/compare_kv8_logits.py ]; then
+            echo "python test scripts/compare_kv8_logits.py --self-test"
+            python3 scripts/compare_kv8_logits.py --self-test
+        fi
     fi
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
@@ -316,6 +321,11 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
             echo "c test tests/ts_bitcos_vk_test.c"
             "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/ts_bitcos_vk_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_bitcos_vk_test"
             env $vk_env "$out/ts_bitcos_vk_test"
+        fi
+        if [ -f engine/vulkan_m1/shaders/spv/qsa_attn_kv8.spv ] && [ -f tests/qsa_kv8_test.c ]; then
+            echo "c test tests/qsa_kv8_test.c"
+            "$ZIG" cc -O2 -Wall -Wextra -Werror -DSLAB_BYTES='(64ull*1024ull*1024ull)' $vk_inc -Iengine/vulkan_m1 tests/qsa_kv8_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/qsa_kv8_test"
+            env $vk_env "$out/qsa_kv8_test"
         fi
     fi
 else
