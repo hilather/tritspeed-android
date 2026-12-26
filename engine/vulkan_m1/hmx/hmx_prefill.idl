@@ -4,11 +4,11 @@
 #include "AEEStdDef.idl"
 
 interface hmx_prefill {
-    /* Power up CDSP turbo + acquire persistent 2 MB VTCM context. */
+    /* Method 0: Power up CDSP turbo + acquire persistent 2-6 MB VTCM context. */
     AEEResult open_session(rout long lock_api_used);
 
     /*
-     * Compute C[M x N] = A[M x K] * dequant_q4(B_q4) on Hexagon v81 HMX.
+     * Method 1: Compute C[M x N] = A[M x K] * dequant_q4(B_q4) on Hexagon v81 HMX.
      * Supports any 1 <= M <= 128 (internally padded to multiple of 32),
      * K % 512 == 0, N % 64 == 0.
      * B_q4 is packed in HMX crouton Q4 layout (20,480 bytes per 512x64 tile).
@@ -22,8 +22,86 @@ interface hmx_prefill {
         in long N
     );
 
-    /* Release persistent VTCM context. */
+    /* Method 2: Release persistent VTCM context. */
     AEEResult close_session();
+
+    /*
+     * Method 3 (reserved for NPU exact-opts PR #25 so gemm_ts_int8 sits at method 5):
+     * BF16-I/O Q4 GEMM on Hexagon v81 HMX.
+     */
+    AEEResult gemm_q4_bf16(
+        in sequence<unsigned short> A_bf16,
+        in sequence<octet> B_q4,
+        rout sequence<unsigned short> C_bf16,
+        in long M,
+        in long K,
+        in long N,
+        in long a_stride,
+        in long c_stride,
+        in long c_col_off
+    );
+
+    /*
+     * Method 4 (reserved for NPU exact-opts PR #25 so gemm_ts_int8 sits at method 5):
+     * Batched 1..3 BF16-I/O Q4 GEMMs sharing A_bf16 and C_bf16.
+     */
+    AEEResult gemm_q4_bf16_list(
+        in sequence<unsigned short> A_bf16,
+        in sequence<octet> B0_q4,
+        in sequence<octet> B1_q4,
+        in sequence<octet> B2_q4,
+        rout sequence<unsigned short> C_bf16,
+        in sequence<long> ops
+    );
+
+    /*
+     * Method 5 (Piece 2): INT8-activation twinplane (ptq1_0 / ptq2_0) expert matmul on Hexagon v81 CDSP.
+     * Bit-exact against Piece 0 (ts_int8_ref.h) across all 4 activation grains (0=per_token, 1=per_128,
+     * 2=per_32, 3=per_expert_call). Uses the real Hexagon v81 HMX int8 path (activation.ub x weight.b +
+     * bias = mxmem2 + non-retain after.uh = acc:2x1) by default, with HVX vrmpy fallback when pass_mode
+     * bit 1 is set, grain == 2 (per_32), N % 32 != 0, or HMX lock is unavailable.
+     */
+    AEEResult gemm_ts_int8(
+        in sequence<octet> A_i8,
+        in sequence<float> A_sc,
+        in sequence<octet> B_ptq,
+        rout sequence<float> C_f32,
+        in long M,
+        in long K,
+        in long N,
+        in long planes,
+        in long grain,
+        in long pass_mode
+    );
+
+    /*
+     * Method 6 (PR D / B3): Batched fused-expert NPU INT8 execution (1 FastRPC call per layer/batch).
+     * Runs input H128 rotation + INT8 quant ONCE on DSP HVX across n_tok tokens, then for every expert
+     * in desc[e*4 + {0:rec_byte_off, 1:planes, 2:pair_off, 3:M}]:
+     *   gate_up (HMX INT8 with 4T prologue / 3W pipelined HVX unpack + VTCM HVX Vsf readout)
+     *   -> exact 0-ULP SiLU -> rot_mid -> quant -> down -> BF16 out.
+     * flags: bit 0 = pass_mode, bit 1 = force_hvx, bit 2 = merge64 (1-pass lossless), bit 3 = skip_selftest.
+     * out_stats[8]: [0]=selftest_status, [1]=hmx_tiles_run, [2]=hvx_fallback_experts,
+     *               [3]=prep_in_kcyc, [4]=unpack_kcyc, [5]=hmx_mac_kcyc,
+     *               [6]=readout_scale_kcyc, [7]=prep_mid_bf16_kcyc (all >> 10 upcycle).
+     */
+    AEEResult gemm_ts_int8_batch(
+        in sequence<unsigned short> X_bf16,
+        in sequence<octet> signs_in_mid,
+        in sequence<long> tok_idx,
+        in sequence<long> desc,
+        in sequence<octet> B_ptq_all,
+        rout sequence<unsigned short> Y_bf16,
+        rout sequence<long> out_stats,
+        in long n_tok,
+        in long n_experts,
+        in long D,
+        in long MI,
+        in long rot_in,
+        in long rot_mid,
+        in long grain,
+        in long flags
+    );
 };
 
 #endif
