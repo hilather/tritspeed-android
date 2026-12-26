@@ -64,7 +64,11 @@ static int l0_pipe_requires_idot4x8(uint32_t pipe_id) {
     return pipe_id == VK_PIPE_TS_GATE_UP_IDOT_V2_MB ||
            pipe_id == VK_PIPE_TS_DOWN_IDOT_V2_MB ||
            pipe_id == VK_PIPE_TS_GATE_UP_IDOT_V2_MB_SC ||
-           pipe_id == VK_PIPE_TS_DOWN_IDOT_V2_MB_SC;
+           pipe_id == VK_PIPE_TS_DOWN_IDOT_V2_MB_SC ||
+           pipe_id == VK_PIPE_TS_GATE_UP_IDOT_V2_MB_CB8 ||
+           pipe_id == VK_PIPE_TS_DOWN_IDOT_V2_MB_CB8 ||
+           pipe_id == VK_PIPE_TS_GATE_UP_IDOT_V2_MB_SC_CB8 ||
+           pipe_id == VK_PIPE_TS_DOWN_IDOT_V2_MB_SC_CB8;
 }
 
 static int l0_pipe_requires_coop_s8(uint32_t pipe_id) {
@@ -96,7 +100,8 @@ static int l0_pipe_is_lazy(uint32_t pipe_id) {
            (pipe_id >= VK_PIPE_LORA_A_PAIR && pipe_id <= VK_PIPE_GDN_RECUR_M2_LORA) ||
            (pipe_id >= VK_PIPE_P953_GEMV && pipe_id <= VK_PIPE_SHARED_GUA_P953_LORA) ||
            (pipe_id >= VK_PIPE_TS_GATE_UP_M2_BC && pipe_id <= VK_PIPE_TS_DOWN_MB_SC_BC) ||
-           (pipe_id >= VK_PIPE_HC_WB_NORM_ROT_LORA && pipe_id <= VK_PIPE_SHARED_GUA_P953_M2_LORA);
+           (pipe_id >= VK_PIPE_HC_WB_NORM_ROT_LORA && pipe_id <= VK_PIPE_SHARED_GUA_P953_M2_LORA) ||
+           (pipe_id >= VK_PIPE_TS_GATE_UP_M2_CB8 && pipe_id <= VK_PIPE_TS_DOWN_IDOT_V2_MB_SC_CB8);
 }
 
 static void *l0_pipe_worker(void *arg) {
@@ -115,7 +120,7 @@ static void *l0_pipe_worker(void *arg) {
 
 #define MAX_BUFS 4096
 #define MAX_SETS 8192
-#define MAX_PIPES 160
+#define MAX_PIPES 192
 #define MAX_SLABS 64
 #ifndef SLAB_BYTES
 #define SLAB_BYTES (256ull * 1024ull * 1024ull)
@@ -725,7 +730,7 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
     vkGetDeviceQueue(c->device, c->family, 0, &c->queue);
 
     VkDescriptorPoolSize dps[2] = {
-        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MAX_SETS * 12 },
+        { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, MAX_SETS * 13 },
         { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, 256 * 3 },
     };
     VkDescriptorPoolCreateInfo dpci = {

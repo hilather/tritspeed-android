@@ -77,6 +77,19 @@ compile_shaders() {
     "$GLSLC" --target-env=vulkan1.2 -O -DTS_BITCOS_1P=1 \
       "$ROOT/vulkan_m1/shaders/$base.comp" \
       -o "$ROOT/vulkan_m1/shaders/spv/${base}_bc.spv"
+    "$GLSLC" --target-env=vulkan1.2 -O -DTS_SCALE_CB8=1 \
+      "$ROOT/vulkan_m1/shaders/$base.comp" \
+      -o "$ROOT/vulkan_m1/shaders/spv/${base}_cb8.spv"
+    "$GLSLC" --target-env=vulkan1.2 -O -DTS_BITCOS_1P=1 -DTS_SCALE_CB8=1 \
+      "$ROOT/vulkan_m1/shaders/$base.comp" \
+      -o "$ROOT/vulkan_m1/shaders/spv/${base}_bc_cb8.spv"
+  done
+  for base in \
+    moe_ptq_gate_up_idot_v2_mb moe_ptq_down_idot_v2_mb \
+    moe_ptq_gate_up_idot_v2_mb_sc moe_ptq_down_idot_v2_mb_sc; do
+    "$glslc_idot" --target-env=vulkan1.2 -O -DTS_SCALE_CB8=1 \
+      "$ROOT/vulkan_m1/shaders/$base.comp" \
+      -o "$ROOT/vulkan_m1/shaders/spv/${base}_cb8.spv"
   done
 }
 

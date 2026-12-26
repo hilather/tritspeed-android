@@ -22,11 +22,17 @@ layout(set = 0, binding = 6) writeonly buffer OutBuf { uint16_t YS[]; };
 layout(set = 0, binding = 7) readonly buffer WBuf2 { uint W2[]; };
 layout(set = 0, binding = 8) readonly buffer WBuf3 { uint W3[]; };
 layout(set = 0, binding = 9) readonly buffer ScBuf { float SC[]; };
+#ifdef TS_SCALE_CB8
+layout(set = 0, binding = 10) readonly buffer CbBuf { float CB[]; };
+#endif
 
 layout(push_constant) uniform PC {
     uint n_tiles;
     uint n;      // d_model
     uint k;      // d_ff
+#ifdef TS_SCALE_CB8
+    uint cb_layer;
+#endif
 } pc;
 
 shared int   sx[8][32];
@@ -98,10 +104,25 @@ uint load_w(uint buf_id, uint idx) {
     precise float c7 = d * ssc[7][(SB)]; precise float n7 = (A7) + (float(s7) * c7); (A7) = n7; s7 = 0; \
 }
 
-#define EVAL_PLANE_4(B_IDX, A0, A1, A2, A3) { \
+#ifdef TS_SCALE_CB8
+uint ts_cb8_row_words(uint nb) {
+    return nb * 6u + (nb >> 1u) + ((nb + 3u) >> 2u);
+}
+#define IDOT_PLANE_HDR(RP, BLK_I, CB_BASE) \
+    uint rp_ = (RP); \
+    uint b_ = rp_ + (BLK_I) * 6u; \
+    uint w6 = (load_w(buf_id, rp_ + nb * 6u + ((BLK_I) >> 1u)) >> (((BLK_I) & 1u) << 4u)) & 0xFFFFu; \
+    uint scw_ = load_w(buf_id, rp_ + nb * 6u + (nb >> 1u) + ((BLK_I) >> 2u)); \
+    float d = CB[(CB_BASE) + ((scw_ >> (((BLK_I) & 3u) << 3u)) & 0xFFu)];
+#else
+#define IDOT_PLANE_HDR(B_IDX, _BLK, _CB) \
     uint b_ = (B_IDX); \
     uint w6 = load_w(buf_id, b_ + 6u); \
-    float d = unpackHalf2x16(w6 >> 16u).x; \
+    float d = unpackHalf2x16(w6 >> 16u).x;
+#endif
+
+#define EVAL_PLANE_4(B_IDX, BLK_I, CB_BASE, A0, A1, A2, A3) { \
+    IDOT_PLANE_HDR(B_IDX, BLK_I, CB_BASE) \
     uint w0 = load_w(buf_id, b_ + 0u), w1 = load_w(buf_id, b_ + 1u); \
     uint w2 = load_w(buf_id, b_ + 2u), w3 = load_w(buf_id, b_ + 3u); \
     uint pe0 = w0 & 0x00FF00FFu, po0 = (w0 >> 8u) & 0x00FF00FFu; \
@@ -153,10 +174,8 @@ uint load_w(uint buf_id, uint idx) {
     } \
 }
 
-#define EVAL_PLANE_8(B_IDX, A0, A1, A2, A3, A4, A5, A6, A7) { \
-    uint b_ = (B_IDX); \
-    uint w6 = load_w(buf_id, b_ + 6u); \
-    float d = unpackHalf2x16(w6 >> 16u).x; \
+#define EVAL_PLANE_8(B_IDX, BLK_I, CB_BASE, A0, A1, A2, A3, A4, A5, A6, A7) { \
+    IDOT_PLANE_HDR(B_IDX, BLK_I, CB_BASE) \
     uint w0 = load_w(buf_id, b_ + 0u), w1 = load_w(buf_id, b_ + 1u); \
     uint w2 = load_w(buf_id, b_ + 2u), w3 = load_w(buf_id, b_ + 3u); \
     uint pe0 = w0 & 0x00FF00FFu, po0 = (w0 >> 8u) & 0x00FF00FFu; \
@@ -226,9 +245,16 @@ void main() {
     uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
     uint planes = ((info >> 30u) & 1u) + 1u;
     uint nb = pc.k >> 7u;
+#ifdef TS_SCALE_CB8
+    uint p_rw = ts_cb8_row_words(nb);
+    uint base = (info & 0x1fffffffu) + 2u * pc.k * ts_cb8_row_words(pc.n >> 7u) * planes;
+    uint row_words = p_rw * planes;
+    uint cb_p0 = pc.cb_layer << 9u;
+#else
     uint bw = 7u * planes;
     uint base = (info & 0x1fffffffu) + 2u * pc.k * (pc.n >> 7u) * bw;
     uint row_words = nb * bw;
+#endif
     uint rw = base + min(col, pc.n - 1u) * row_words;
 
     uint x_stride4 = pc.k >> 2u;
@@ -264,10 +290,16 @@ void main() {
             barrier();
 
             if (col_valid) {
+#ifdef TS_SCALE_CB8
+                for (uint p = 0u; p < planes; ++p) {
+                    EVAL_PLANE_4(rw + p * p_rw, blk, cb_p0 + (p << 8u), a0, a1, a2, a3)
+                }
+#else
                 uint bo = blk * bw;
                 for (uint p = 0u; p < planes; ++p) {
-                    EVAL_PLANE_4(rw + bo + 7u * p, a0, a1, a2, a3)
+                    EVAL_PLANE_4(rw + bo + 7u * p, blk, 0u, a0, a1, a2, a3)
                 }
+#endif
             }
             barrier();
         }
@@ -300,10 +332,16 @@ void main() {
             barrier();
 
             if (col_valid) {
+#ifdef TS_SCALE_CB8
+                for (uint p = 0u; p < planes; ++p) {
+                    EVAL_PLANE_8(rw + p * p_rw, blk, cb_p0 + (p << 8u), a0, a1, a2, a3, a4, a5, a6, a7)
+                }
+#else
                 uint bo = blk * bw;
                 for (uint p = 0u; p < planes; ++p) {
-                    EVAL_PLANE_8(rw + bo + 7u * p, a0, a1, a2, a3, a4, a5, a6, a7)
+                    EVAL_PLANE_8(rw + bo + 7u * p, blk, 0u, a0, a1, a2, a3, a4, a5, a6, a7)
                 }
+#endif
             }
             barrier();
         }
