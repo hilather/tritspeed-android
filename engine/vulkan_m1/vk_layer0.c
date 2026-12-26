@@ -164,6 +164,8 @@ typedef struct {
     VkFence fence;
     VkSemaphore coexec_cpu_sem;
     VkSemaphore coexec_gpu_sem;
+    PFN_vkSignalSemaphore fn_signal_sem;
+    PFN_vkGetSemaphoreCounterValue fn_get_sem_val;
     uint64_t coexec_seq;
     int has_timeline;
     VkQueryPool qpool;
@@ -1045,19 +1047,27 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
     VkFenceCreateInfo fci = { .sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     CHECK(vkCreateFence(c->device, &fci, NULL, &c->fence));
     if (f12.timelineSemaphore) {
-        VkSemaphoreTypeCreateInfo tsci = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
-            .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
-            .initialValue = 0,
-        };
-        VkSemaphoreCreateInfo sci = {
-            .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
-            .pNext = &tsci,
-        };
-        if (vkCreateSemaphore(c->device, &sci, NULL, &c->coexec_cpu_sem) == VK_SUCCESS &&
-            vkCreateSemaphore(c->device, &sci, NULL, &c->coexec_gpu_sem) == VK_SUCCESS) {
-            c->has_timeline = 1;
-            c->coexec_seq = 0;
+        c->fn_signal_sem = (PFN_vkSignalSemaphore)vkGetDeviceProcAddr(c->device, "vkSignalSemaphore");
+        if (!c->fn_signal_sem)
+            c->fn_signal_sem = (PFN_vkSignalSemaphore)vkGetDeviceProcAddr(c->device, "vkSignalSemaphoreKHR");
+        c->fn_get_sem_val = (PFN_vkGetSemaphoreCounterValue)vkGetDeviceProcAddr(c->device, "vkGetSemaphoreCounterValue");
+        if (!c->fn_get_sem_val)
+            c->fn_get_sem_val = (PFN_vkGetSemaphoreCounterValue)vkGetDeviceProcAddr(c->device, "vkGetSemaphoreCounterValueKHR");
+        if (c->fn_signal_sem) {
+            VkSemaphoreTypeCreateInfo tsci = {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_TYPE_CREATE_INFO,
+                .semaphoreType = VK_SEMAPHORE_TYPE_TIMELINE,
+                .initialValue = 0,
+            };
+            VkSemaphoreCreateInfo sci = {
+                .sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO,
+                .pNext = &tsci,
+            };
+            if (vkCreateSemaphore(c->device, &sci, NULL, &c->coexec_cpu_sem) == VK_SUCCESS &&
+                vkCreateSemaphore(c->device, &sci, NULL, &c->coexec_gpu_sem) == VK_SUCCESS) {
+                c->has_timeline = 1;
+                c->coexec_seq = 0;
+            }
         }
     }
     VkQueryPoolCreateInfo qpci = {
@@ -1386,10 +1396,11 @@ int tf_vk_l0_submit_coexec_async(void *opaque, uint64_t *out_seq) {
 
 int tf_vk_l0_signal_coexec(void *opaque, uint64_t seq, int *out_gpu_was_idle) {
     VkCtx *c = (VkCtx *)opaque;
-    if (!c || !c->has_timeline) return -1;
+    if (!c || !c->has_timeline || !c->fn_signal_sem) return -1;
     if (out_gpu_was_idle) {
         uint64_t gval = 0;
-        if (vkGetSemaphoreCounterValue(c->device, c->coexec_gpu_sem, &gval) == VK_SUCCESS) {
+        if (c->fn_get_sem_val &&
+            c->fn_get_sem_val(c->device, c->coexec_gpu_sem, &gval) == VK_SUCCESS) {
             *out_gpu_was_idle = (gval >= seq) ? 1 : 0;
         } else {
             *out_gpu_was_idle = 0;
@@ -1400,7 +1411,7 @@ int tf_vk_l0_signal_coexec(void *opaque, uint64_t seq, int *out_gpu_was_idle) {
         .semaphore = c->coexec_cpu_sem,
         .value = seq,
     };
-    VkResult sr = vkSignalSemaphore(c->device, &ssi);
+    VkResult sr = c->fn_signal_sem(c->device, &ssi);
     if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 coexec vkSignalSemaphore=%d\n", (int) sr); return -1; }
     return 0;
 }

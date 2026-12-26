@@ -5113,6 +5113,7 @@ pub const VkQwen4Engine = struct {
     mtp_rejected: u64 = 0,
 
     b_h: VkBuf,
+    b_mixed: VkBuf,
     b_picks: VkBuf,
     b_rlog: VkBuf,
     b_ple_emb: VkBuf,
@@ -7185,6 +7186,7 @@ pub const VkQwen4Engine = struct {
             .mtp = mtp_sets,
             .ck = ck,
             .b_h = b_h,
+            .b_mixed = b_mixed,
             .b_picks = b_picks,
             .b_rlog = b_rlog,
             .b_ple_emb = b_ple_emb,
@@ -7436,12 +7438,12 @@ pub const VkQwen4Engine = struct {
                         }
                         break :blk_mm 16;
                     };
-                    const pmode: u32 = blk_pm: {
+                    const pmode: u32 = blk_hpm: {
                         if (std.c.getenv("TF_VK_HMX_INT8_PASS_MODE")) |pv| {
                             const sv = std.mem.span(pv);
-                            if (std.mem.eql(u8, sv, "interleaved") or std.mem.eql(u8, sv, "1")) break :blk_pm 1;
+                            if (std.mem.eql(u8, sv, "interleaved") or std.mem.eql(u8, sv, "1")) break :blk_hpm 1;
                         }
-                        break :blk_pm 0;
+                        break :blk_hpm 0;
                     };
                     const batch_on: bool = blk_bo: {
                         if (std.c.getenv("TF_VK_HMX_INT8_BATCH")) |bv| {
@@ -11477,7 +11479,7 @@ pub const VkQwen4Engine = struct {
                         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
                     }
                     if (gp_any) c.tf_vk_l0_ts(eng.vk, 2);
-                    step_timing.gpu_exp_cnt += sp.n_hit;
+                    step_timing.gpu_exp_cnt += @intCast(sp.n_hit);
                 } else if (allow_hit_aux and sp.n_miss > 0 and sp.n_hit > 0) {
                     if (!aux_submitted) {
                         if (c.tf_vk_l0_begin_aux(eng.vk) != 0) return error.VkBeginFailed;
@@ -11499,7 +11501,8 @@ pub const VkQwen4Engine = struct {
                     if (st_on) step_timing.demand_ns += st_d1 - st_d0;
 
                     const um_miss = eng.ec.b_union.asU32();
-                    const raw_cpu: usize = if (eng.cpu_int8_k >= sp.n_miss) sp.n_miss else eng.cpu_int8_k;
+                    const cpu_k_us: usize = @as(usize, eng.cpu_int8_k);
+                    const raw_cpu: usize = if (cpu_k_us >= sp.n_miss) sp.n_miss else cpu_k_us;
                     const n_cpu: usize = @min(@as(usize, 16), raw_cpu);
                     const n_gpu_m: usize = sp.n_miss - n_cpu;
                     // Cost-balance: sort misses by ascending (planes * M) so CPU takes cheapest experts first.
@@ -11611,7 +11614,8 @@ pub const VkQwen4Engine = struct {
                             n_uniq += 1;
                         }
                     }
-                    const raw_cpu: usize = if (eng.cpu_int8_k == 0 or eng.cpu_int8_k >= n_uniq) n_uniq else eng.cpu_int8_k;
+                    const cpu_k_us: usize = @as(usize, eng.cpu_int8_k);
+                    const raw_cpu: usize = if (cpu_k_us == 0 or cpu_k_us >= n_uniq) n_uniq else cpu_k_us;
                     const n_cpu: usize = @min(@as(usize, 16), raw_cpu);
                     const n_gpu: usize = n_uniq - n_cpu;
                     // Cost-balance: sort experts by ascending (planes * M) so CPU finishes inside GPU + shared window.
@@ -11702,7 +11706,8 @@ pub const VkQwen4Engine = struct {
                 if (st_on) step_timing.demand_ns += st_d1 - st_d0;
 
                 const um = eng.ec.b_union.asU32();
-                const raw_cpu: usize = if (eng.cpu_int8_k == 0 or eng.cpu_int8_k >= n_uniq) n_uniq else eng.cpu_int8_k;
+                const cpu_k_us: usize = @as(usize, eng.cpu_int8_k);
+                const raw_cpu: usize = if (cpu_k_us == 0 or cpu_k_us >= n_uniq) n_uniq else cpu_k_us;
                 const n_cpu: usize = @min(@as(usize, 16), raw_cpu);
                 const n_gpu: usize = n_uniq - n_cpu;
                 if (eng.cpu_pack_cache) |*cpc| cpc.beginLayer();
@@ -11771,7 +11776,10 @@ pub const VkQwen4Engine = struct {
                         eng.b_ts_moe_ys.asU16().ptr,
                         &cprof,
                     );
-                    if (rc_cpu != 0) return error.VkSubmitFailed;
+                    if (rc_cpu != 0) {
+                        _ = c.tf_vk_l0_wait(eng.vk);
+                        return error.VkSubmitFailed;
+                    }
                 }
                 const t_sync0: u64 = nowNs();
                 if (c.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
@@ -11782,8 +11790,8 @@ pub const VkQwen4Engine = struct {
                 step_timing.cpu_sum_ns += cprof.sum_ns;
                 step_timing.cpu_scale_ns += cprof.scale_ns;
                 step_timing.cpu_wall_ns += cprof.cpu_wall_ns;
-                step_timing.cpu_exp_cnt += n_cpu;
-                step_timing.gpu_exp_cnt += n_gpu;
+                step_timing.cpu_exp_cnt += @intCast(n_cpu);
+                step_timing.gpu_exp_cnt += @intCast(n_gpu);
                 step_timing.cpu_coexec_layers += 1;
 
                 if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
@@ -12053,7 +12061,11 @@ pub const VkQwen4Engine = struct {
                         eng.b_ts_moe_ys.asU16().ptr,
                         &cprof,
                     );
-                    if (rc_cpu != 0) return error.VkSubmitFailed;
+                    if (rc_cpu != 0) {
+                        _ = c.tf_vk_l0_signal_coexec(eng.vk, coexec_seq, null);
+                        _ = c.tf_vk_l0_wait(eng.vk);
+                        return error.VkSubmitFailed;
+                    }
                 }
                 var gpu_was_idle: c_int = 0;
                 if (c.tf_vk_l0_signal_coexec(eng.vk, coexec_seq, &gpu_was_idle) != 0) return error.VkSubmitFailed;
@@ -12071,8 +12083,8 @@ pub const VkQwen4Engine = struct {
                 step_timing.cpu_sum_ns += cprof.sum_ns;
                 step_timing.cpu_scale_ns += cprof.scale_ns;
                 step_timing.cpu_wall_ns += cprof.cpu_wall_ns;
-                step_timing.cpu_exp_cnt += coexec_n_cpu;
-                step_timing.gpu_exp_cnt += coexec_n_gpu;
+                step_timing.cpu_exp_cnt += @intCast(coexec_n_cpu);
+                step_timing.gpu_exp_cnt += @intCast(coexec_n_gpu);
                 step_timing.cpu_coexec_layers += 1;
                 if (gpu_was_idle != 0) step_timing.cpu_gpu_idle_layers += 1;
             } else if (do_pf_l and eng.async_pf and eng.ec.n_bg > 0) {
@@ -14191,7 +14203,7 @@ pub const VkQwen4Engine = struct {
                             if (eng.ts_signs_mid.len > 0) eng.ts_signs_mid.ptr else null,
                             eng.hmx_int8_grain,
                             eng.hmx_int8_pass_mode,
-                            @intFromBool(eng.hmx_int8_merge64),
+                            @as(c_int, @intFromBool(eng.hmx_int8_merge64)),
                             ck.b_moe_ys_mb.asU16().ptr,
                             &hmx_i8_prof,
                         );
@@ -14281,7 +14293,7 @@ pub const VkQwen4Engine = struct {
                                 if (eng.ts_signs_mid.len > 0) eng.ts_signs_mid.ptr else null,
                                 eng.hmx_int8_grain,
                                 eng.hmx_int8_pass_mode,
-                                @intFromBool(eng.hmx_int8_merge64),
+                                @as(c_int, @intFromBool(eng.hmx_int8_merge64)),
                                 ck.b_moe_ys_mb.asU16().ptr,
                                 &hmx_i8_prof,
                             );
