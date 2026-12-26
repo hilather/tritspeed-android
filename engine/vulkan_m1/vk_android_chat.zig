@@ -140,12 +140,16 @@ fn loadSig(exp_bits: u8, pin_pct: u32) u64 {
         .heat_file = getenvSlice("TF_VK_HEAT_FILE"),
         .lora_path = getenvSlice("TF_VK_LORA"),
         .lora_bf16 = getenvSlice("TF_VK_LORA_BF16"),
+        .kv8 = getenvSlice("TF_VK_KV8"),
     });
 }
 var live_stats: perf.LiveStats = .{};
-/// Largest window the app may ask for (TF_VK_MAX_CTX). KV cache: 11 attention layers x 2 KV heads x 256 x 2 (K, V) x f16.
+/// Largest window the app may ask for (TF_VK_MAX_CTX).
+/// BF16 KV cache: 11 attention layers x 2 KV heads x 256 x 2 (K, V) x 2 B = 22,528 B/tok.
+/// KV8  KV cache: 11 attention layers x 2 KV heads x 272 B x 2 (K, V)     = 11,968 B/tok (-46.875%).
 const MAX_CTX_LIMIT: u32 = 32768;
 const KV_BYTES_PER_TOKEN: u32 = 11 * 2 * 256 * 2 * 2;
+const KV8_BYTES_PER_TOKEN: u32 = 11 * 2 * @as(u32, @intCast(engine_mod.KV8_HEAD_BYTES)) * 2;
 var prompt_total: u32 = 0;
 var prompt_prefill_npu: u32 = 0;
 
@@ -308,7 +312,8 @@ export fn tf_vk_caps(model: ?[*:0]const u8, out: ?[*]u8, cap: usize) c_int {
     _ = model;
     const dst = out orelse return -1;
     var buf: [384]u8 = undefined;
-    const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"state_save\":true,\"read_pace\":true,\"state_status\":true,\"one_plane_pack\":true,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, KV_BYTES_PER_TOKEN }) catch return -1;
+    const kv_bpt: u32 = if (engine_mod.envKv8()) KV8_BYTES_PER_TOKEN else KV_BYTES_PER_TOKEN;
+    const s = std.fmt.bufPrint(&buf, "{{\"vision\":false,\"state_save\":true,\"read_pace\":true,\"state_status\":true,\"one_plane_pack\":true,\"image_max_pixels\":1003520,\"image_multiple\":32,\"max_ctx_limit\":{d},\"kv_bytes_per_token\":{d},\"vision_weight_bytes\":893142496}}", .{ MAX_CTX_LIMIT, kv_bpt }) catch return -1;
     if (s.len + 1 > cap) return -1;
     @memcpy(dst[0..s.len], s);
     dst[s.len] = 0;
@@ -612,6 +617,95 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         }
     }
 
+    // Optional long-context teacher-forced tail logit dump for KV8 vs BF16 KL evaluation on any prompt (4K / 16K+):
+    // Set TF_VK_EVAL_TAIL_LOGITS=<out.bf16> and optionally TF_VK_EVAL_TAIL_N=<K> (default 64).
+    // Prefills ids[0 .. eval_start] via the production chunked prefill path, then steps ids[eval_start .. ids.len]
+    // with want_logits=true and writes raw [eval_n, VOCAB] BF16 logits to <out.bf16>.
+    if (std.c.getenv("TF_VK_EVAL_TAIL_LOGITS")) |ep_eval| {
+        const eval_path = std.mem.span(ep_eval);
+        if (eval_path.len > 0 and ids.len >= 4) {
+            const req_tail: usize = blk_tn: {
+                if (std.c.getenv("TF_VK_EVAL_TAIL_N")) |ep_n| {
+                    if (std.fmt.parseInt(usize, std.mem.span(ep_n), 10)) |v| {
+                        break :blk_tn @max(@as(usize, 2), @min(v, 512));
+                    } else |_| {}
+                }
+                break :blk_tn 64;
+            };
+            const max_tail = ids.len - 2;
+            var tail_n = @min(req_tail, max_tail);
+            if (eng.has_mtp and (ids.len - tail_n) % 2 != 0) {
+                if (tail_n + 1 <= max_tail) {
+                    tail_n += 1;
+                } else if (tail_n > 2) {
+                    tail_n -= 1;
+                }
+            }
+            const eval_start = ids.len - tail_n;
+            eng.reset();
+            const chunk_max_ev: usize = eng.prefillChunkTokens();
+            var ev_i: usize = 0;
+            if (chunk_max_ev > 0 and eval_start > 0) {
+                const body_ev = if (eng.has_mtp) 2 * (eval_start / 2) else eval_start;
+                while (ev_i < body_ev) {
+                    if (stopped.load(.acquire)) return;
+                    const n = @min(chunk_max_ev, body_ev - ev_i);
+                    try eng.prefillChunk(ids[ev_i .. ev_i + n], ids[ev_i + n]);
+                    ev_i += n;
+                }
+            }
+            while (ev_i < eval_start) {
+                if (stopped.load(.acquire)) return;
+                if (eng.has_mtp) {
+                    if (ev_i + 1 < eval_start) {
+                        _ = try eng.stepPair(ids[ev_i], ids[ev_i + 1], true, false);
+                        ev_i += 2;
+                    } else {
+                        _ = try eng.stepPair(ids[ev_i], ids[ev_i], false, false);
+                        ev_i += 1;
+                    }
+                } else {
+                    _ = try eng.step(ids[ev_i], false);
+                    ev_i += 1;
+                }
+            }
+            const fd = std.c.open(eval_path.ptr, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true }, @as(std.c.mode_t, 0o644));
+            if (fd < 0) return error.TeacherOutOpenFailed;
+            defer _ = std.c.close(fd);
+            var dumped: usize = 0;
+            var i: usize = eval_start;
+            while (i < ids.len) {
+                if (stopped.load(.acquire)) return;
+                var n_emit: usize = 1;
+                if (eng.has_mtp) {
+                    if (i + 1 < ids.len) {
+                        _ = try eng.stepPair(ids[i], ids[i + 1], true, true);
+                        n_emit = 2;
+                    } else {
+                        _ = try eng.stepPair(ids[i], ids[i], false, true);
+                        n_emit = 1;
+                    }
+                } else {
+                    _ = try eng.step(ids[i], true);
+                    n_emit = 1;
+                }
+                const bytes = std.mem.sliceAsBytes(eng.b_logits.asU16()[0 .. n_emit * eng.VOCAB]);
+                var off: usize = 0;
+                while (off < bytes.len) {
+                    const nw = std.c.write(fd, bytes[off..].ptr, bytes.len - off);
+                    if (nw <= 0) return error.TeacherOutWriteFailed;
+                    off += @intCast(nw);
+                }
+                i += n_emit;
+                dumped += n_emit;
+            }
+            std.debug.print("VK_EVAL_TAIL_DONE prompt_tokens={d} prefill={d} eval={d} vocab={d} kv8={d} path={s}\n", .{
+                ids.len, eval_start, dumped, eng.VOCAB, @intFromBool(eng.kv8), eval_path,
+            });
+            return;
+        }
+    }
+
     // Prefill new prompt tokens (2 per pass when MTP is active; skipping lm_head until final token!).
     var next_tok: u32 = 0;
     var last_stream_idx: u32 = 0;
@@ -705,6 +799,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         chunked_tokens,
         eng.ec.loads - loads_pre,
     });
+    engine_mod.VkQwen4Engine.resetStepTiming();
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
@@ -1145,6 +1240,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     if (generated.items.len > 0 or prefill_toks > 0) {
         eng.saveHeatFile(a);
     }
+    eng.flushStepTiming();
     var digest: [32]u8 = undefined;
     sha.final(&digest);
     if (std.c.getenv("TF_VK_PRINT_IDS")) |ep| {

@@ -1051,6 +1051,7 @@ pub const LoadSigInput = struct {
     heat_file: ?[]const u8 = null,
     lora_path: ?[]const u8 = null,
     lora_bf16: ?[]const u8 = null,
+    kv8: ?[]const u8 = null,
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -1112,6 +1113,12 @@ pub fn computeLoadSig(in: LoadSigInput) u64 {
         h.update(lp);
         if (truthyEnv(in.lora_bf16)) h.update(&[_]u8{0xfd});
         h.update(&[_]u8{0xff});
+    }
+
+    if (nonEmpty(in.kv8)) |kv| {
+        if (std.mem.eql(u8, kv, "1") or std.mem.eql(u8, kv, "true")) {
+            h.update(&[_]u8{ 0xfc, 1, 0xff });
+        }
     }
 
     return h.final();
@@ -1182,6 +1189,14 @@ test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
     const l_b = computeLoadSig(.{ .lora_path = "/m/lora_b.safetensors" });
     try std.testing.expectEqual(l_a, l_a0);
     try std.testing.expect(l_a != base and l_b != base and l_a != l_b and l_a1 != l_a);
+
+    // kv8=null/""/"0" matches base; kv8="1" and kv8="true" match each other and differ from base
+    try std.testing.expectEqual(base, computeLoadSig(.{ .kv8 = "" }));
+    try std.testing.expectEqual(base, computeLoadSig(.{ .kv8 = "0" }));
+    const k1 = computeLoadSig(.{ .kv8 = "1" });
+    const kt = computeLoadSig(.{ .kv8 = "true" });
+    try std.testing.expectEqual(k1, kt);
+    try std.testing.expect(k1 != base);
 }
 
 test "resolveTopK normalizes defaults and redundant norm_k" {

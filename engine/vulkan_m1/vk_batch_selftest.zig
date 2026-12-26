@@ -330,13 +330,13 @@ const GdnHarness = struct {
 
     fn init(all_pipes: []const TfVkSpv, keys: u32, values: u32, x_stride: u32, max_tot_tok: u32, want_dyn: bool) ?GdnHarness {
         if (all_pipes.len <= VK_PIPE_GDN_RECUR_M2_DYN) return null;
-        var subset: [128]TfVkSpv = @splat(.{ .words = null, .byte_len = 0, .binding_count = 0, .pc_bytes = 0 });
+        var subset: [160]TfVkSpv = @splat(.{ .words = null, .byte_len = 0, .binding_count = 0, .pc_bytes = 0 });
         subset[VK_PIPE_GDN_RECUR_M2] = all_pipes[VK_PIPE_GDN_RECUR_M2];
         subset[VK_PIPE_GDN_RECUR_MB] = all_pipes[VK_PIPE_GDN_RECUR_MB];
         if (want_dyn) {
             subset[VK_PIPE_GDN_RECUR_M2_DYN] = all_pipes[VK_PIPE_GDN_RECUR_M2_DYN];
         }
-        const vk = c.tf_vk_l0_open_ephemeral(&subset, @intCast(all_pipes.len)) orelse return null;
+        const vk = c.tf_vk_l0_open_ephemeral(&subset, @intCast(@min(all_pipes.len, subset.len))) orelse return null;
 
         const ch: u32 = keys * 256 + values * 128;
         const out_stride: u32 = values * 128;
