@@ -982,11 +982,15 @@ pub fn pickEvictVictimLfuFast(
 pub const MAX_CHAIN_LAYERS: u32 = 40;
 
 /// Adaptive speculative chain-depth controller (`TF_VK_ADAPTIVE_CHAIN=1`, `TF_VK_ONE_SUBMIT=1`).
-/// Avoids wasting 60-70% of command-buffer recording on zero-grid indirect dispatches during cold miss
+/// Avoids wasting command-buffer recording on zero-grid indirect dispatches during cold miss
 /// storms while ramping chain depth exponentially up to `max_depth` (up to 40 layers/submit) when warm.
+/// When paired with `TF_VK_ONE_SUBMIT=1`, initialized with `min_depth=4` and `allow_cooldown=false`
+/// so mid-step chaining never regresses below the fixed `chain_max=4` baseline.
 pub const AdaptiveChainController = struct {
     enabled: bool = false,
+    min_depth: u32 = 1,
     max_depth: u32 = 4,
+    allow_cooldown: bool = true,
     cur_depth: u32 = 1,
     miss_streak: u32 = 0,
     cooldown: u32 = 0,
@@ -994,16 +998,24 @@ pub const AdaptiveChainController = struct {
     total_executed: u64 = 0,
 
     pub fn init(enabled: bool, max_depth: u32) AdaptiveChainController {
+        return initWithFloor(enabled, 1, max_depth, true);
+    }
+
+    pub fn initWithFloor(enabled: bool, min_depth: u32, max_depth: u32, allow_cooldown: bool) AdaptiveChainController {
         const md = @min(MAX_CHAIN_LAYERS, max_depth);
+        const floor = if (md > 0) @max(@as(u32, 1), @min(md, min_depth)) else 0;
         return .{
             .enabled = enabled,
+            .min_depth = floor,
             .max_depth = md,
-            .cur_depth = if (md > 0) 1 else 0,
+            .allow_cooldown = allow_cooldown,
+            .cur_depth = floor,
         };
     }
 
     pub fn reset(self: *AdaptiveChainController) void {
-        self.cur_depth = if (self.max_depth > 0) 1 else 0;
+        const floor = if (self.max_depth > 0) @max(@as(u32, 1), @min(self.max_depth, self.min_depth)) else 0;
+        self.cur_depth = floor;
         self.miss_streak = 0;
         self.cooldown = 0;
     }
@@ -1011,37 +1023,180 @@ pub const AdaptiveChainController = struct {
     pub fn nextDepth(self: *AdaptiveChainController, layer_had_miss: bool, pf_cap: u32) u32 {
         const cap = @min(self.max_depth, pf_cap);
         if (!self.enabled or cap == 0) return cap;
-        if (self.cooldown > 0) {
-            self.cooldown -= 1;
-            // Re-probe 1 chained layer early if the current layer was a clean all-hit.
-            if (!layer_had_miss and self.cooldown == 0) return 1;
-            return 0;
+        if (self.allow_cooldown) {
+            if (self.cooldown > 0) {
+                self.cooldown -= 1;
+                // Re-probe 1 chained layer early if the current layer was a clean all-hit.
+                if (!layer_had_miss and self.cooldown == 0) return @min(@max(@as(u32, 1), self.min_depth), cap);
+                return 0;
+            }
+            if (layer_had_miss and self.miss_streak >= 2) {
+                return 0;
+            }
         }
-        if (layer_had_miss and self.miss_streak >= 2) {
-            return 0;
-        }
-        return @min(self.cur_depth, cap);
+        return @min(@max(self.cur_depth, @min(self.min_depth, cap)), cap);
     }
 
     pub fn observe(self: *AdaptiveChainController, recorded: u32, executed: u32) void {
         self.total_recorded += recorded;
         self.total_executed += executed;
         if (!self.enabled or recorded == 0) return;
+        const floor = if (self.max_depth > 0) @max(@as(u32, 1), @min(self.max_depth, self.min_depth)) else 0;
         if (executed >= recorded) {
             self.miss_streak = 0;
             self.cooldown = 0;
-            const next_d = if (self.cur_depth == 0) 1 else self.cur_depth * 2;
-            self.cur_depth = @min(self.max_depth, next_d);
+            const next_d = if (self.cur_depth == 0) floor else self.cur_depth * 2;
+            self.cur_depth = @min(self.max_depth, @max(floor, next_d));
         } else if (executed == 0) {
             self.miss_streak +|= 1;
-            self.cur_depth = 1;
-            if (self.miss_streak >= 2) {
+            self.cur_depth = floor;
+            if (self.allow_cooldown and self.miss_streak >= 2) {
                 self.cooldown = @min(@as(u32, 4), self.miss_streak - 1);
             }
         } else {
             self.miss_streak = 0;
             self.cooldown = 0;
-            self.cur_depth = @max(@as(u32, 1), @min(self.max_depth, executed + 1));
+            self.cur_depth = @max(floor, @min(self.max_depth, executed + 1));
+        }
+    }
+};
+
+/// Mutually-exclusive outcome / fallback reason for each Submit #1 `TF_VK_ONE_SUBMIT=1` decode step.
+pub const OneSubmitReason = enum {
+    disabled,
+    hit,
+    gate_no_ts_or_ovl,
+    gate_body_mixed,
+    gate_heretic_col,
+    gate_prof_or_check,
+    gate_no_logits_or_dry,
+    depth_cap,
+    rec_depth_cap,
+    rec_heretic,
+    rec_lora,
+    rec_layer_set,
+    miss_l0,
+    miss_mid,
+};
+
+pub const OneSubmitPlanInput = struct {
+    one_submit: bool,
+    ts_on: bool,
+    hit_overlap: bool,
+    has_heretic_moe_col: bool,
+    q4_mode: bool,
+    body_on: bool,
+    body_all_ts: bool,
+    gp0: bool,
+    lora_gp0: bool,
+    ts_check_left: u32,
+    s_chain_plan: i32,
+    s_route_topk_m2: i32,
+    want_logits: bool,
+    dry_n0: u32,
+    dry_n1: u32,
+    n_layers: u32,
+    chain_layers_max: u32,
+    chain_slots_alloc: u32,
+};
+
+pub const OneSubmitPlan = struct {
+    depth: u32 = 0,
+    skip_reason: OneSubmitReason = .disabled,
+};
+
+/// Computes Submit #1 chain depth for `TF_VK_ONE_SUBMIT=1`.
+/// Deliberately bypasses `AdaptiveChainController` throttling so warm 0-miss steps engage the full
+/// 40-layer single-submit chain immediately on the very first resident step (even right after a
+/// cold-miss storm), while classifying every pre-submit guard skip for `VK_HOST_GAP` telemetry.
+pub fn planOneSubmitDepth(in: OneSubmitPlanInput) OneSubmitPlan {
+    if (!in.one_submit) return .{ .depth = 0, .skip_reason = .disabled };
+    if (!in.ts_on or !in.hit_overlap or !in.q4_mode or in.s_chain_plan < 0 or in.s_route_topk_m2 < 0) {
+        return .{ .depth = 0, .skip_reason = .gate_no_ts_or_ovl };
+    }
+    if (in.body_on and !in.body_all_ts) {
+        return .{ .depth = 0, .skip_reason = .gate_body_mixed };
+    }
+    if (in.has_heretic_moe_col) {
+        return .{ .depth = 0, .skip_reason = .gate_heretic_col };
+    }
+    if (in.gp0 or in.lora_gp0 or in.ts_check_left > 0) {
+        return .{ .depth = 0, .skip_reason = .gate_prof_or_check };
+    }
+    if (!in.want_logits or in.dry_n0 > 0 or in.dry_n1 > 0) {
+        return .{ .depth = 0, .skip_reason = .gate_no_logits_or_dry };
+    }
+    const cap: u32 = @min(in.n_layers, @min(in.chain_layers_max, in.chain_slots_alloc));
+    if (cap == 0) return .{ .depth = 0, .skip_reason = .depth_cap };
+    return .{ .depth = cap, .skip_reason = .hit };
+}
+
+/// Per-reason fallback counters for `TF_VK_ONE_SUBMIT=1`, printed on `VK_HOST_GAP`.
+pub const OneSubmitStats = struct {
+    hits: u64 = 0,
+    tries: u64 = 0,
+    rec_sum: u64 = 0,
+    exec_sum: u64 = 0,
+    fb_gate: u64 = 0,
+    fb_depth: u64 = 0,
+    fb_heretic: u64 = 0,
+    fb_lora: u64 = 0,
+    fb_set: u64 = 0,
+    fb_miss0: u64 = 0,
+    fb_miss_mid: u64 = 0,
+
+    pub fn reset(self: *OneSubmitStats) void {
+        self.* = .{};
+    }
+
+    pub fn recordSkip(self: *OneSubmitStats, reason: OneSubmitReason) void {
+        switch (reason) {
+            .disabled, .hit => {},
+            .gate_heretic_col => self.fb_heretic += 1,
+            .depth_cap => self.fb_depth += 1,
+            else => self.fb_gate += 1,
+        }
+    }
+
+    pub fn recordTry(
+        self: *OneSubmitStats,
+        n_layers: u32,
+        os_chained: u32,
+        os_exec: u32,
+        rec_stop: OneSubmitReason,
+    ) OneSubmitReason {
+        self.tries += 1;
+        self.rec_sum += os_chained;
+        self.exec_sum += os_exec;
+        if (os_exec == n_layers) {
+            self.hits += 1;
+            return .hit;
+        }
+        if (os_exec < os_chained) {
+            if (os_exec == 0) {
+                self.fb_miss0 += 1;
+                return .miss_l0;
+            }
+            self.fb_miss_mid += 1;
+            return .miss_mid;
+        }
+        switch (rec_stop) {
+            .rec_heretic => {
+                self.fb_heretic += 1;
+                return .rec_heretic;
+            },
+            .rec_lora => {
+                self.fb_lora += 1;
+                return .rec_lora;
+            },
+            .rec_layer_set => {
+                self.fb_set += 1;
+                return .rec_layer_set;
+            },
+            else => {
+                self.fb_depth += 1;
+                return .rec_depth_cap;
+            },
         }
     }
 };
@@ -1736,4 +1891,124 @@ test "chooseWaveSplit dispatches bg-ready hits immediately and halves multi-miss
     const s_bg = chooseWaveSplit(3, &je_bg, 4, 3);
     try std.testing.expectEqual(@as(usize, 2), s_bg.w1_n);
     try std.testing.expectEqual(@as(usize, 0), s_bg.w1_jobs);
+}
+
+test "planOneSubmitDepth engages 40-layer 1-submit immediately after cold-miss storm with adaptive_chain=true" {
+    var picks0: [40][8]u32 = undefined;
+    var picks1: [40][8]u32 = undefined;
+    for (0..40) |L| {
+        for (0..8) |i| {
+            picks0[L][i] = @intCast((L * 5 + i) % 256);
+            picks1[L][i] = @intCast((L * 5 + i + 3) % 256);
+        }
+    }
+
+    // Reproduces the S26 PR 75 failure mode: TF_VK_HOST_GAP_ALL=1 + TF_VK_ONE_SUBMIT=1
+    // (adaptive_chain=true, chain_max=40, chain_slots=40) after a cold step with misses!
+    var ctrl = AdaptiveChainController.initWithFloor(true, 4, MAX_CHAIN_LAYERS, false);
+    var stats: OneSubmitStats = .{};
+
+    // Step 0: cold misses across 10 layers (drives miss_streak on ctrl if not floored).
+    ctrl.observe(4, 0);
+    ctrl.observe(4, 0);
+    ctrl.observe(4, 0);
+    // Mid-step controller must NEVER drop below floor=4 or enter cooldown=0!
+    try std.testing.expectEqual(@as(u32, 4), ctrl.nextDepth(true, 40));
+
+    // Step 1: all 40 layers now resident (warm sinkguard / warm twinplane).
+    const plan_ok = planOneSubmitDepth(.{
+        .one_submit = true,
+        .ts_on = true,
+        .hit_overlap = true,
+        .has_heretic_moe_col = false,
+        .q4_mode = true,
+        .body_on = false,
+        .body_all_ts = false,
+        .gp0 = false,
+        .lora_gp0 = false,
+        .ts_check_left = 0,
+        .s_chain_plan = 1,
+        .s_route_topk_m2 = 2,
+        .want_logits = true,
+        .dry_n0 = 0,
+        .dry_n1 = 0,
+        .n_layers = 40,
+        .chain_layers_max = 40,
+        .chain_slots_alloc = 40,
+    });
+    // MUST request full 40 layers (not throttled to 1 or 0 by AdaptiveChainController)!
+    try std.testing.expectEqual(@as(u32, 40), plan_ok.depth);
+    try std.testing.expectEqual(OneSubmitReason.hit, plan_ok.skip_reason);
+
+    var k2s_warm: [40 * 256]i32 = @splat(1);
+    const res = simulateOneSubmitStep(40, 8, &picks0, &picks1, &k2s_warm, true, plan_ok.depth);
+    try std.testing.expect(res.one_submit_hit);
+    try std.testing.expectEqual(@as(u32, 1), res.submits);
+    try std.testing.expectEqual(@as(u32, 40), res.layers_chained);
+    const out_reason = stats.recordTry(40, plan_ok.depth, res.layers_chained, .hit);
+    try std.testing.expectEqual(OneSubmitReason.hit, out_reason);
+    try std.testing.expectEqual(@as(u64, 1), stats.hits);
+    try std.testing.expectEqual(@as(u64, 1), stats.tries);
+    try std.testing.expectEqual(@as(u64, 0), stats.fb_depth);
+}
+
+test "OneSubmitStats classifies every pre-submit, recording, and planner-miss fallback reason" {
+    var st: OneSubmitStats = .{};
+    const base_in = OneSubmitPlanInput{
+        .one_submit = true,
+        .ts_on = true,
+        .hit_overlap = true,
+        .has_heretic_moe_col = false,
+        .q4_mode = true,
+        .body_on = false,
+        .body_all_ts = false,
+        .gp0 = false,
+        .lora_gp0 = false,
+        .ts_check_left = 0,
+        .s_chain_plan = 1,
+        .s_route_topk_m2 = 2,
+        .want_logits = true,
+        .dry_n0 = 0,
+        .dry_n1 = 0,
+        .n_layers = 40,
+        .chain_layers_max = 40,
+        .chain_slots_alloc = 40,
+    };
+
+    var p_dry = base_in;
+    p_dry.dry_n0 = 4;
+    const r_dry = planOneSubmitDepth(p_dry);
+    try std.testing.expectEqual(@as(u32, 0), r_dry.depth);
+    try std.testing.expectEqual(OneSubmitReason.gate_no_logits_or_dry, r_dry.skip_reason);
+    st.recordSkip(r_dry.skip_reason);
+
+    var p_her = base_in;
+    p_her.has_heretic_moe_col = true;
+    const r_her = planOneSubmitDepth(p_her);
+    try std.testing.expectEqual(OneSubmitReason.gate_heretic_col, r_her.skip_reason);
+    st.recordSkip(r_her.skip_reason);
+
+    var p_cap0 = base_in;
+    p_cap0.chain_layers_max = 0;
+    const r_cap0 = planOneSubmitDepth(p_cap0);
+    try std.testing.expectEqual(OneSubmitReason.depth_cap, r_cap0.skip_reason);
+    st.recordSkip(r_cap0.skip_reason);
+
+    try std.testing.expectEqual(OneSubmitReason.hit, st.recordTry(40, 40, 40, .hit));
+    try std.testing.expectEqual(OneSubmitReason.miss_l0, st.recordTry(40, 40, 0, .hit));
+    try std.testing.expectEqual(OneSubmitReason.miss_mid, st.recordTry(40, 40, 12, .hit));
+    try std.testing.expectEqual(OneSubmitReason.rec_depth_cap, st.recordTry(40, 4, 4, .rec_depth_cap));
+    try std.testing.expectEqual(OneSubmitReason.rec_lora, st.recordTry(40, 5, 5, .rec_lora));
+    try std.testing.expectEqual(OneSubmitReason.rec_layer_set, st.recordTry(40, 3, 3, .rec_layer_set));
+    try std.testing.expectEqual(OneSubmitReason.rec_heretic, st.recordTry(40, 8, 8, .rec_heretic));
+
+    try std.testing.expectEqual(@as(u64, 1), st.hits);
+    try std.testing.expectEqual(@as(u64, 7), st.tries);
+    try std.testing.expectEqual(@as(u64, 1), st.fb_gate);
+    try std.testing.expectEqual(@as(u64, 2), st.fb_depth);
+    try std.testing.expectEqual(@as(u64, 2), st.fb_heretic);
+    try std.testing.expectEqual(@as(u64, 1), st.fb_lora);
+    try std.testing.expectEqual(@as(u64, 1), st.fb_set);
+    try std.testing.expectEqual(@as(u64, 1), st.fb_miss0);
+    try std.testing.expectEqual(@as(u64, 1), st.fb_miss_mid);
 }

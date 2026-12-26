@@ -209,6 +209,9 @@ const c = struct {
         gpu_wait_oh_ns: u64 = 0,
         gpu_submits_timed: u64 = 0,
         aux2_submits: u64 = 0,
+        gpu_aux_busy_ns: u64 = 0,
+        gpu_aux2_busy_ns: u64 = 0,
+        gpu_main_busy_ns: u64 = 0,
     };
     pub extern "c" fn tf_vk_l0_host_timing_enabled(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_host_timing_reset(ctx: *anyopaque) void;
@@ -5070,7 +5073,7 @@ pub const VkQwen4Engine = struct {
     heretic_hit_overlap: bool = false,
     shared_overlap: bool = false,
     wave_overlap: bool = false,
-    wave_min_miss: usize = 3,
+    wave_min_miss: usize = 6,
     pin_big_core: bool = false,
     main_pinned: bool = false,
     smart_sync: bool = false,
@@ -5084,8 +5087,7 @@ pub const VkQwen4Engine = struct {
     hg_chain_post_ns: u64 = 0,
     hg_chain_rec: u64 = 0,
     hg_chain_exec: u64 = 0,
-    hg_one_submit_hits: u64 = 0,
-    hg_one_submit_tries: u64 = 0,
+    hg_os_stats: perf_runtime.OneSubmitStats = .{},
     hg_wave_splits: u64 = 0,
     hg_mtp_ns: u64 = 0,
     hg_post_step_ns: u64 = 0,
@@ -5646,10 +5648,10 @@ pub const VkQwen4Engine = struct {
         const wave_ovl_cfg = envHgFlag("TF_VK_WAVE_OVERLAP", read_overlap_cfg);
         const wave_min_miss_cfg: usize = blk_wmm: {
             if (std.c.getenv("TF_VK_WAVE_MIN_MISS")) |v| {
-                const parsed = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 3;
+                const parsed = std.fmt.parseInt(usize, std.mem.span(v), 10) catch 6;
                 break :blk_wmm @max(@as(usize, 2), @min(@as(usize, 16), parsed));
             }
-            break :blk_wmm 3;
+            break :blk_wmm 6;
         };
         const adaptive_chain_cfg = envHgFlag("TF_VK_ADAPTIVE_CHAIN", hg_all_cfg);
         const fast_evict_cfg = envHgFlag("TF_VK_FAST_EVICT", hg_all_cfg);
@@ -7337,7 +7339,7 @@ pub const VkQwen4Engine = struct {
             eng.shared_overlap = shared_ovl_cfg;
             eng.wave_overlap = wave_ovl_cfg;
             eng.wave_min_miss = wave_min_miss_cfg;
-            eng.chain_ctrl = perf_runtime.AdaptiveChainController.init(adaptive_chain_cfg, chain_layers_req);
+            eng.chain_ctrl = perf_runtime.AdaptiveChainController.initWithFloor(adaptive_chain_cfg, if (one_submit_cfg) 4 else 1, chain_layers_req, !one_submit_cfg);
             eng.pin_big_core = pin_big_core_cfg;
             eng.smart_sync = smart_sync_cfg;
             eng.aux_min_hit = blk_amh: {
@@ -10528,8 +10530,7 @@ pub const VkQwen4Engine = struct {
         eng.hg_chain_post_ns = 0;
         eng.hg_chain_rec = 0;
         eng.hg_chain_exec = 0;
-        eng.hg_one_submit_hits = 0;
-        eng.hg_one_submit_tries = 0;
+        eng.hg_os_stats.reset();
         eng.hg_wave_splits = 0;
         eng.hg_mtp_ns = 0;
         eng.hg_post_step_ns = 0;
@@ -10597,8 +10598,11 @@ pub const VkQwen4Engine = struct {
                 @as(f64, @floatFromInt(ht.aux2_submits)) / denom,
             },
         );
+        const os_tries_d: f64 = @floatFromInt(@max(@as(u64, 1), eng.hg_os_stats.tries));
+        const os_rec_avg: f64 = if (eng.hg_os_stats.tries > 0) @as(f64, @floatFromInt(eng.hg_os_stats.rec_sum)) / os_tries_d else 0.0;
+        const os_exec_avg: f64 = if (eng.hg_os_stats.tries > 0) @as(f64, @floatFromInt(eng.hg_os_stats.exec_sum)) / os_tries_d else 0.0;
         std.debug.print(
-            "submits_per_tok={d:.2} ms_per_tok={d:.2} gpu_busy_ms={d:.2} gpu_idle_step_ms={d:.2} gpu_idle_all_ms={d:.2} gpu_wait_oh_ms={d:.2} gpu_busy_per_tok={d:.2} gpu_idle_per_tok={d:.2} post_step_per_tok={d:.2} post_sha_per_tok={d:.2} post_dec_per_tok={d:.2} post_cb_per_tok={d:.2} flash_read_per_tok={d:.2} one_submit={d}/{d} chain_exec={d}/{d} wave_splits={d} evict_scans={d:.1} evict_slots={d:.0} set_skip={d} prime_pct={d:.1}\n",
+            "submits_per_tok={d:.2} ms_per_tok={d:.2} gpu_busy_ms={d:.2} gpu_idle_step_ms={d:.2} gpu_idle_all_ms={d:.2} gpu_wait_oh_ms={d:.2} gpu_busy_per_tok={d:.2} gpu_idle_per_tok={d:.2} post_step_per_tok={d:.2} post_sha_per_tok={d:.2} post_dec_per_tok={d:.2} post_cb_per_tok={d:.2} flash_read_per_tok={d:.2} one_submit={d}/{d} chain_exec={d}/{d} wave_splits={d} evict_scans={d:.1} evict_slots={d:.0} set_skip={d} prime_pct={d:.1} ",
             .{
                 submits_per_tok,
                 ms_per_tok,
@@ -10613,8 +10617,8 @@ pub const VkQwen4Engine = struct {
                 ms(eng.hg_post_dec_ns, tok_denom),
                 ms(eng.hg_post_cb_ns, tok_denom),
                 ms(eng.hg_ufs_io_ns, tok_denom),
-                eng.hg_one_submit_hits,
-                eng.hg_one_submit_tries,
+                eng.hg_os_stats.hits,
+                eng.hg_os_stats.tries,
                 eng.hg_chain_exec,
                 eng.hg_chain_rec,
                 eng.hg_wave_splits,
@@ -10622,6 +10626,23 @@ pub const VkQwen4Engine = struct {
                 @as(f64, @floatFromInt(ev_vis)) / denom,
                 ht.set_binds_skipped,
                 prime_pct,
+            },
+        );
+        std.debug.print(
+            "os_rec_avg={d:.1} os_exec_avg={d:.1} os_fb=gate:{d},depth:{d},heretic:{d},lora:{d},set:{d},miss0:{d},miss_mid:{d} aux_gpu_ms={d:.2} aux2_gpu_ms={d:.2} main_gpu_ms={d:.2}\n",
+            .{
+                os_rec_avg,
+                os_exec_avg,
+                eng.hg_os_stats.fb_gate,
+                eng.hg_os_stats.fb_depth,
+                eng.hg_os_stats.fb_heretic,
+                eng.hg_os_stats.fb_lora,
+                eng.hg_os_stats.fb_set,
+                eng.hg_os_stats.fb_miss0,
+                eng.hg_os_stats.fb_miss_mid,
+                ms(ht.gpu_aux_busy_ns, denom),
+                ms(ht.gpu_aux2_busy_ns, denom),
+                ms(ht.gpu_main_busy_ns, denom),
             },
         );
     }
@@ -11487,14 +11508,27 @@ pub const VkQwen4Engine = struct {
         const st_miss0 = eng.ec.misses;
         const lora_gp0 = loraGpuProfOn(eng);
         const gp0 = st_on and gpuProfOn();
-        const use_hit_ovl0 = eng.ts_on and eng.hit_overlap and !eng.hasHereticMoeCol();
-        const can_one_submit = eng.one_submit and use_hit_ovl0 and eng.q4_mode and (!eng.body_on or eng.body_all_ts) and !gp0 and !lora_gp0 and eng.ts_check_left == 0 and eng.s_chain_plan >= 0 and eng.s_route_topk_m2 >= 0 and want_logits and dry_n0 == 0 and dry_n1 == 0;
-        const one_submit_depth: u32 = blk_osd: {
-            if (!can_one_submit) break :blk_osd 0;
-            const cap: u32 = @min(@as(u32, @intCast(eng.mc.layers)), @min(eng.chain_layers_max, eng.chain_slots_alloc));
-            if (eng.adaptive_chain) break :blk_osd eng.chain_ctrl.nextDepth(false, cap);
-            break :blk_osd cap;
-        };
+        const os_plan = perf_runtime.planOneSubmitDepth(.{
+            .one_submit = eng.one_submit,
+            .ts_on = eng.ts_on,
+            .hit_overlap = eng.hit_overlap,
+            .has_heretic_moe_col = eng.hasHereticMoeCol(),
+            .q4_mode = eng.q4_mode,
+            .body_on = eng.body_on,
+            .body_all_ts = eng.body_all_ts,
+            .gp0 = gp0,
+            .lora_gp0 = lora_gp0,
+            .ts_check_left = eng.ts_check_left,
+            .s_chain_plan = eng.s_chain_plan,
+            .s_route_topk_m2 = eng.s_route_topk_m2,
+            .want_logits = want_logits,
+            .dry_n0 = dry_n0,
+            .dry_n1 = dry_n1,
+            .n_layers = @intCast(eng.mc.layers),
+            .chain_layers_max = eng.chain_layers_max,
+            .chain_slots_alloc = eng.chain_slots_alloc,
+        });
+        const one_submit_depth: u32 = os_plan.depth;
 
         var saved_ple_tail = eng.ple_tail_toks;
         var L: usize = 0;
@@ -11522,21 +11556,40 @@ pub const VkQwen4Engine = struct {
             if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
             eng.recordFrontM2(eng.layers[0], 0, false);
             var os_chained: u32 = 0;
+            var os_rec_stop: perf_runtime.OneSubmitReason = if (@as(usize, one_submit_depth) < eng.mc.layers) .rec_depth_cap else .hit;
             while (os_chained < one_submit_depth) {
                 const Lc: usize = os_chained;
                 if (Lc >= eng.mc.layers) break;
-                if (eng.hasHereticMoeColForLayer(Lc)) break;
-                if (!eng.canChainLoraShGua(Lc)) break;
+                if (eng.hasHereticMoeColForLayer(Lc)) {
+                    os_rec_stop = .rec_heretic;
+                    break;
+                }
+                if (!eng.canChainLoraShGua(Lc)) {
+                    os_rec_stop = .rec_lora;
+                    break;
+                }
                 if (Lc + 1 == eng.mc.layers) {
                     eng.recordChainFinalM2(os_chained);
                     os_chained += 1;
                     break;
                 }
-                if (eng.hasHereticAttnColForLayer(Lc + 1)) break;
+                if (eng.hasHereticAttnColForLayer(Lc + 1)) {
+                    os_rec_stop = .rec_heretic;
+                    break;
+                }
                 const lsn = eng.layers[Lc + 1];
-                if (lsn.is_linear and lsn.s_gdn_proj < 0) break;
-                if (!eng.canChainLoraInProjZ(lsn)) break;
-                if (!lsn.is_linear and (lsn.s_qsa_qkv < 0 or lsn.s_qsa_prep_m2 < 0 or lsn.s_qsa_attn_m2 < 0)) break;
+                if (lsn.is_linear and lsn.s_gdn_proj < 0) {
+                    os_rec_stop = .rec_layer_set;
+                    break;
+                }
+                if (!eng.canChainLoraInProjZ(lsn)) {
+                    os_rec_stop = .rec_lora;
+                    break;
+                }
+                if (!lsn.is_linear and (lsn.s_qsa_qkv < 0 or lsn.s_qsa_prep_m2 < 0 or lsn.s_qsa_attn_m2 < 0)) {
+                    os_rec_stop = .rec_layer_set;
+                    break;
+                }
                 eng.recordChainLayerM2(Lc, os_chained);
                 os_chained += 1;
             }
@@ -11579,11 +11632,13 @@ pub const VkQwen4Engine = struct {
             if (hg_on) {
                 eng.hg_chain_rec += os_chained;
                 eng.hg_chain_exec += os_exec;
-                eng.hg_one_submit_tries += 1;
-                if (os_exec == eng.mc.layers) eng.hg_one_submit_hits += 1;
             }
+            _ = eng.hg_os_stats.recordTry(@intCast(eng.mc.layers), os_chained, os_exec, os_rec_stop);
             L = os_exec;
         } else {
+            if (eng.one_submit) {
+                eng.hg_os_stats.recordSkip(os_plan.skip_reason);
+            }
             if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
             if (lora_gp0) {
                 c.tf_vk_l0_ts_reset(eng.vk, 10);
@@ -11907,9 +11962,9 @@ pub const VkQwen4Engine = struct {
                 const pf_cap: u32 = if (!do_pf_l)
                     eng.chain_layers_max
                 else if (pf_plan.has_shared)
-                    @min(eng.chain_layers_max, @as(u32, 1))
+                    @min(eng.chain_layers_max, if (eng.one_submit) @as(u32, 2) else @as(u32, 1))
                 else
-                    @min(eng.chain_layers_max, @as(u32, 2));
+                    @min(eng.chain_layers_max, if (eng.one_submit) @as(u32, 4) else @as(u32, 2));
                 const max_chain_here: u32 = if (eng.adaptive_chain)
                     eng.chain_ctrl.nextDepth(check_miss_n > 0, pf_cap)
                 else

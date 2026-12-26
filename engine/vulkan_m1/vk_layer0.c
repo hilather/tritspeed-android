@@ -1968,6 +1968,7 @@ static void l0_post_wait_harvest(VkCtx *c, uint64_t wait_start_ns, uint64_t wait
             if (vkGetQueryPoolResults(c->device, c->gpu_ts_pool, 2, 2, sizeof(q), q, sizeof(uint64_t),
                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
                 uint64_t d_aux = l0_gpu_ts_accum_interval(c, q[0], q[1]);
+                c->ht.gpu_aux_busy_ns += d_aux;
                 uint64_t elapsed = (wait_start_ns > c->gpu_ts_aux_submit_ns) ? (wait_start_ns - c->gpu_ts_aux_submit_ns) : 0ULL;
                 if (d_aux > elapsed) aux_spill_ns += (d_aux - elapsed);
             }
@@ -1978,6 +1979,7 @@ static void l0_post_wait_harvest(VkCtx *c, uint64_t wait_start_ns, uint64_t wait
             if (vkGetQueryPoolResults(c->device, c->gpu_ts_pool, 4, 2, sizeof(q), q, sizeof(uint64_t),
                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
                 uint64_t d_aux2 = l0_gpu_ts_accum_interval(c, q[0], q[1]);
+                c->ht.gpu_aux2_busy_ns += d_aux2;
                 uint64_t elapsed = (wait_start_ns > c->gpu_ts_aux2_submit_ns) ? (wait_start_ns - c->gpu_ts_aux2_submit_ns) : 0ULL;
                 if (d_aux2 > elapsed) aux_spill_ns += (d_aux2 - elapsed);
             }
@@ -1988,6 +1990,7 @@ static void l0_post_wait_harvest(VkCtx *c, uint64_t wait_start_ns, uint64_t wait
             if (vkGetQueryPoolResults(c->device, c->gpu_ts_pool, 0, 2, sizeof(q), q, sizeof(uint64_t),
                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
                 uint64_t d_main = l0_gpu_ts_accum_interval(c, q[0], q[1]);
+                c->ht.gpu_main_busy_ns += d_main;
                 uint64_t active_in_wait = d_main + aux_spill_ns;
                 if (wait_wall_ns > active_in_wait) {
                     c->ht.gpu_wait_oh_ns += (wait_wall_ns - active_in_wait);

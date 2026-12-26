@@ -230,7 +230,15 @@ def run_tests():
     # 7. Twinplane exact read/compute overlap: Heretic hit-overlap, shared-overlap, and 2-wave miss streaming
     test_twinplane_read_overlap()
 
-    print("PASS chain_planner_host_test (40-layer 1-submit, CPU fallback, PLE/LoRA slots, Heretic fold, GPU busy/idle ts, incremental StreamDecoder, twinplane read/compute overlap)")
+    # 8. One-submit engagement regression test (fails if one-submit does not engage on resident state
+    #    even right after a cold-miss storm with adaptive_chain=True) + all fallback-reason counters
+    test_one_submit_engages_after_cold_miss_storm()
+    test_one_submit_fallback_reasons()
+
+    # 9. Phone script multi-turn parser & TF_VK_ROUTER_OVERRIDE check
+    test_phone_script_parser()
+
+    print("PASS chain_planner_host_test (40-layer 1-submit engagement, fallback counters, CPU fallback, PLE/LoRA slots, Heretic fold, GPU busy/idle ts, incremental StreamDecoder, twinplane read/compute overlap, phone parser)")
 
 
 def test_gpu_ts_busy_idle():
@@ -568,6 +576,323 @@ def test_twinplane_read_overlap():
             sh_ovl = [list(sh_out[0]), list(sh_out[1])]
         ovl_out = combine(y_ovl, sh_ovl)
         assert ovl_out == ref_out, f"case_hits={case_hits} mismatch: {ovl_out} != {ref_out}"
+
+
+class _AdaptiveChainCtrl:
+    """Exact mirror of perf_runtime.zig:AdaptiveChainController."""
+
+    def __init__(self, enabled, max_depth, min_depth=1, allow_cooldown=True):
+        self.enabled = enabled
+        self.max_depth = min(40, max_depth)
+        self.min_depth = max(1, min(self.max_depth, min_depth)) if self.max_depth > 0 else 0
+        self.allow_cooldown = allow_cooldown
+        self.cur_depth = self.min_depth
+        self.miss_streak = 0
+        self.cooldown = 0
+
+    def next_depth(self, layer_had_miss, pf_cap):
+        cap = min(self.max_depth, pf_cap)
+        if not self.enabled or cap == 0:
+            return cap
+        if self.allow_cooldown:
+            if self.cooldown > 0:
+                self.cooldown -= 1
+                if not layer_had_miss and self.cooldown == 0:
+                    return min(max(1, self.min_depth), cap)
+                return 0
+            if layer_had_miss and self.miss_streak >= 2:
+                return 0
+        return min(max(self.cur_depth, min(self.min_depth, cap)), cap)
+
+    def observe(self, recorded, executed):
+        if not self.enabled or recorded == 0:
+            return
+        floor = max(1, min(self.max_depth, self.min_depth)) if self.max_depth > 0 else 0
+        if executed >= recorded:
+            self.miss_streak = 0
+            self.cooldown = 0
+            nxt = floor if self.cur_depth == 0 else self.cur_depth * 2
+            self.cur_depth = min(self.max_depth, max(floor, nxt))
+        elif executed == 0:
+            self.miss_streak += 1
+            self.cur_depth = floor
+            if self.allow_cooldown and self.miss_streak >= 2:
+                self.cooldown = min(4, self.miss_streak - 1)
+        else:
+            self.miss_streak = 0
+            self.cooldown = 0
+            self.cur_depth = max(floor, min(self.max_depth, executed + 1))
+
+
+def _plan_one_submit_depth(*, one_submit=True, ts_on=True, hit_overlap=True, has_heretic_moe_col=False,
+                           q4_mode=True, body_on=False, body_all_ts=False, gp0=False, lora_gp0=False,
+                           ts_check_left=0, s_chain_plan=1, s_route_topk_m2=2, want_logits=True,
+                           dry_n0=0, dry_n1=0, n_layers=40, chain_layers_max=40, chain_slots_alloc=40):
+    """Exact mirror of perf_runtime.zig:planOneSubmitDepth."""
+    if not one_submit:
+        return 0, "disabled"
+    if not ts_on or not hit_overlap or not q4_mode or s_chain_plan < 0 or s_route_topk_m2 < 0:
+        return 0, "gate_no_ts_or_ovl"
+    if body_on and not body_all_ts:
+        return 0, "gate_body_mixed"
+    if has_heretic_moe_col:
+        return 0, "gate_heretic_col"
+    if gp0 or lora_gp0 or ts_check_left > 0:
+        return 0, "gate_prof_or_check"
+    if not want_logits or dry_n0 > 0 or dry_n1 > 0:
+        return 0, "gate_no_logits_or_dry"
+    cap = min(n_layers, chain_layers_max, chain_slots_alloc)
+    if cap == 0:
+        return 0, "depth_cap"
+    return cap, "hit"
+
+
+class _OneSubmitStats:
+    """Exact mirror of perf_runtime.zig:OneSubmitStats."""
+
+    def __init__(self):
+        self.hits = 0
+        self.tries = 0
+        self.rec_sum = 0
+        self.exec_sum = 0
+        self.fb = {k: 0 for k in ("gate", "depth", "heretic", "lora", "set", "miss0", "miss_mid")}
+
+    def record_skip(self, reason):
+        if reason in ("disabled", "hit"):
+            return
+        if reason == "gate_heretic_col":
+            self.fb["heretic"] += 1
+        elif reason == "depth_cap":
+            self.fb["depth"] += 1
+        else:
+            self.fb["gate"] += 1
+
+    def record_try(self, n_layers, os_chained, os_exec, rec_stop):
+        self.tries += 1
+        self.rec_sum += os_chained
+        self.exec_sum += os_exec
+        if os_exec == n_layers:
+            self.hits += 1
+            return "hit"
+        if os_exec < os_chained:
+            if os_exec == 0:
+                self.fb["miss0"] += 1
+                return "miss_l0"
+            self.fb["miss_mid"] += 1
+            return "miss_mid"
+        if rec_stop == "rec_heretic":
+            self.fb["heretic"] += 1
+            return "rec_heretic"
+        if rec_stop == "rec_lora":
+            self.fb["lora"] += 1
+            return "rec_lora"
+        if rec_stop == "rec_layer_set":
+            self.fb["set"] += 1
+            return "rec_layer_set"
+        self.fb["depth"] += 1
+        return "rec_depth_cap"
+
+
+def _run_session_step(picks0, picks1, k2s, *, one_submit, chain_max, ctrl, stats,
+                      legacy_throttle_os=False, pf_miss_layers=frozenset(), lora_rank=32):
+    """Run one M=2 step with fake planner K2S + AdaptiveChainController + OneSubmitStats."""
+    n_layers = 40
+    ind = [0] * (40 * 160)
+    union_buf = [None] * (40 * 16)
+    submits = 1  # Submit #1 (L=0 front + optional one_submit chain)
+    L = 0
+
+    os_depth, skip_reason = _plan_one_submit_depth(
+        one_submit=one_submit, chain_layers_max=chain_max, chain_slots_alloc=max(6, chain_max)
+    )
+    if legacy_throttle_os and os_depth > 0 and ctrl.enabled:
+        os_depth = ctrl.next_depth(False, os_depth)
+        if os_depth == 0:
+            skip_reason = "depth_cap"
+
+    if os_depth > 0:
+        rec_stop = "rec_depth_cap" if os_depth < n_layers else "hit"
+        for ci in range(os_depth):
+            ts_chain_plan_m2_sim(ind, union_buf, k2s, picks0[ci], picks1[ci], ci, ci, lora_rank=lora_rank)
+        os_exec = 0
+        for ci in range(os_depth):
+            if ind[ci * 160 + 76] == 0:
+                break
+            os_exec += 1
+        ctrl.observe(os_depth, os_exec)
+        stats.record_try(n_layers, os_depth, os_exec, rec_stop)
+        L = os_exec
+    elif one_submit:
+        stats.record_skip(skip_reason)
+
+    while L < n_layers:
+        had_miss = False
+        for eid in list(picks0[L]) + list(picks1[L]):
+            if k2s[L * 256 + eid] < 0:
+                k2s[L * 256 + eid] = eid
+                had_miss = True
+        submits += 1
+        adv = 1
+        if L + 1 < n_layers:
+            do_pf = (L + 1) in pf_miss_layers
+            if not do_pf:
+                pf_cap = chain_max
+            else:
+                pf_cap = min(chain_max, 4 if one_submit else 2)
+            max_ch = ctrl.next_depth(had_miss, pf_cap) if ctrl.enabled else pf_cap
+            min_ch_l = 1 if (ctrl.enabled or one_submit) else 2
+            n_ch = 0
+            while n_ch < max_ch and (L + 1 + n_ch) < n_layers:
+                Lc = L + 1 + n_ch
+                if Lc < min_ch_l:
+                    break
+                ts_chain_plan_m2_sim(ind, union_buf, k2s, picks0[Lc], picks1[Lc], Lc, n_ch, lora_rank=lora_rank)
+                n_ch += 1
+            ch_exec = 0
+            for ci in range(n_ch):
+                if ind[ci * 160 + 76] == 0:
+                    break
+                ch_exec += 1
+            ctrl.observe(n_ch, ch_exec)
+            adv += ch_exec
+        L += adv
+    return submits
+
+
+def test_one_submit_engages_after_cold_miss_storm():
+    """Regression host test: MUST FAIL if one-submit doesn't engage on warm resident state
+    after a cold-miss storm with TF_VK_HOST_GAP_ALL=1 (adaptive_chain=True) + LoRA."""
+    picks0 = [[(L * 5 + i) % 256 for i in range(8)] for L in range(40)]
+    picks1 = [[(L * 5 + i + 3) % 256 for i in range(8)] for L in range(40)]
+    cold_miss_layers = {0, 3, 7, 11, 16, 21, 26, 31, 37}
+
+    def make_k2s(miss_layers):
+        k2s = [1] * (40 * 256)
+        for ml in miss_layers:
+            k2s[ml * 256 + picks0[ml][0]] = -1
+        return k2s
+
+    # 1. Confirm legacy buggy behavior reproduces the S26 failure (0 hits on warm step after cold misses!).
+    legacy_ctrl = _AdaptiveChainCtrl(enabled=True, max_depth=40, min_depth=1, allow_cooldown=True)
+    legacy_stats = _OneSubmitStats()
+    _run_session_step(picks0, picks1, make_k2s(cold_miss_layers), one_submit=True, chain_max=40,
+                      ctrl=legacy_ctrl, stats=legacy_stats, legacy_throttle_os=True)
+    legacy_warm_submits = _run_session_step(picks0, picks1, make_k2s(set()), one_submit=True, chain_max=40,
+                                            ctrl=legacy_ctrl, stats=legacy_stats, legacy_throttle_os=True)
+    assert legacy_stats.hits == 0, "expected legacy AdaptiveChainController throttling to reproduce 0 hits"
+    assert legacy_warm_submits > 1, "expected legacy warm step to fail 1-submit"
+
+    # 2. Fixed behavior: Submit #1 bypasses AdaptiveChainController & mid-step floor=4, no cooldown.
+    fixed_ctrl = _AdaptiveChainCtrl(enabled=True, max_depth=40, min_depth=4, allow_cooldown=False)
+    fixed_stats = _OneSubmitStats()
+    off_ctrl = _AdaptiveChainCtrl(enabled=False, max_depth=4)
+    off_stats = _OneSubmitStats()
+
+    # Cold step (9 missing layers, like S26 sinkguard Turn 1): fixed one_submit must beat off_base!
+    sub_off_cold = _run_session_step(picks0, picks1, make_k2s(cold_miss_layers), one_submit=False, chain_max=4,
+                                     ctrl=off_ctrl, stats=off_stats, pf_miss_layers=cold_miss_layers)
+    sub_fix_cold = _run_session_step(picks0, picks1, make_k2s(cold_miss_layers), one_submit=True, chain_max=40,
+                                     ctrl=fixed_ctrl, stats=fixed_stats, pf_miss_layers=cold_miss_layers)
+    assert sub_fix_cold < sub_off_cold, f"cold sinkguard regression: fixed={sub_fix_cold} >= off={sub_off_cold}"
+
+    # Warm resident step (0 misses, immediately after cold step): MUST engage 1-submit in 1 submit!
+    sub_fix_warm = _run_session_step(picks0, picks1, make_k2s(set()), one_submit=True, chain_max=40,
+                                     ctrl=fixed_ctrl, stats=fixed_stats)
+    assert sub_fix_warm == 1, f"one-submit FAILED to engage on warm resident step: submits={sub_fix_warm}"
+    assert fixed_stats.hits == 1, f"one-submit hit counter did not increment: hits={fixed_stats.hits}"
+    assert fixed_stats.fb["depth"] == 0, f"unexpected depth fallback: {fixed_stats.fb}"
+    assert fixed_stats.fb["gate"] == 0, f"unexpected gate fallback: {fixed_stats.fb}"
+
+    # Twinplane-like heavy-miss stream (15 miss layers/step): fixed one_submit must NOT regress above off_base!
+    tp_miss = {0, 1, 3, 5, 8, 10, 13, 16, 19, 22, 25, 28, 31, 35, 38}
+    tp_off = _run_session_step(picks0, picks1, make_k2s(tp_miss), one_submit=False, chain_max=4,
+                               ctrl=_AdaptiveChainCtrl(False, 4), stats=_OneSubmitStats(), pf_miss_layers=tp_miss)
+    tp_fix = _run_session_step(picks0, picks1, make_k2s(tp_miss), one_submit=True, chain_max=40,
+                               ctrl=_AdaptiveChainCtrl(True, 40, min_depth=4, allow_cooldown=False),
+                               stats=_OneSubmitStats(), pf_miss_layers=tp_miss)
+    assert tp_fix <= tp_off, f"twinplane submit regression: fixed={tp_fix} > off={tp_off}"
+
+
+def test_one_submit_fallback_reasons():
+    """Verify every pre-submit gate, recording-loop break, and planner-miss reason is classified accurately."""
+    st = _OneSubmitStats()
+    for kw, want_skip in [
+        ({"ts_on": False}, "gate_no_ts_or_ovl"),
+        ({"body_on": True, "body_all_ts": False}, "gate_body_mixed"),
+        ({"has_heretic_moe_col": True}, "gate_heretic_col"),
+        ({"ts_check_left": 1}, "gate_prof_or_check"),
+        ({"dry_n0": 3}, "gate_no_logits_or_dry"),
+        ({"chain_layers_max": 0}, "depth_cap"),
+    ]:
+        depth, reason = _plan_one_submit_depth(**kw)
+        assert depth == 0 and reason == want_skip, f"{kw}: got ({depth}, {reason})"
+        st.record_skip(reason)
+
+    assert st.record_try(40, 40, 40, "hit") == "hit"
+    assert st.record_try(40, 40, 0, "hit") == "miss_l0"
+    assert st.record_try(40, 40, 15, "hit") == "miss_mid"
+    assert st.record_try(40, 4, 4, "rec_depth_cap") == "rec_depth_cap"
+    assert st.record_try(40, 6, 6, "rec_heretic") == "rec_heretic"
+    assert st.record_try(40, 2, 2, "rec_lora") == "rec_lora"
+    assert st.record_try(40, 1, 1, "rec_layer_set") == "rec_layer_set"
+
+    assert st.hits == 1 and st.tries == 7
+    assert st.fb == {
+        "gate": 4,
+        "depth": 2,
+        "heretic": 2,
+        "lora": 1,
+        "set": 1,
+        "miss0": 1,
+        "miss_mid": 1,
+    }, st.fb
+
+
+def test_phone_script_parser():
+    """Verify phone-one-submit-ab.sh parses multi-turn VK_HOST_GAP + os_fb + aux/main GPU ms cleanly."""
+    import subprocess
+    import tempfile
+
+    script_path = os.path.join(SCRIPT_DIR, "phone-one-submit-ab.sh")
+    script_txt = open(script_path, encoding="utf-8").read()
+    assert "TF_VK_ROUTER_OVERRIDE" in script_txt
+    assert "ROUTER_OVERRIDE" in script_txt
+    assert "os_fb=" in script_txt
+    # Extract the embedded Python snippet inside parse_log()
+    start = script_txt.index("<<'PYEOF'\n") + len("<<'PYEOF'\n")
+    end = script_txt.index("\nPYEOF", start)
+    py_snippet = script_txt[start:end]
+
+    mock_log = """
+=== TURN 1 ===
+VK_ROUTER_OVERRIDE layers_replaced=40
+VK_CHAT_IDS { 1, 2, 3 }
+VK_CHAT_DONE generated=124 decode_ms=5400 (22.78 tok/s) mtp_acc=41/83 hits=41000 misses=3100 logits_sha=1122334455667788
+VK_HOST_GAP steps=83 tokens=124 begin_ms=0.02 rec_ms=0.65 end_ms=0.02 submit_ms=1.10 wait_ms=48.50 aux_ms=0.55 emb_ple_ms=2.50 plan_ms=0.02 ufs_io_ms=6.50 chain_post_ms=0.03 mtp_ms=3.40 post_step_ms=4.65 post_sha_ms=4.60 post_dec_ms=0.01 post_cb_ms=0.04 post_other_ms=0.00 submits=11.20 aux_submits=8.10 aux2_submits=0.00 submits_per_tok=12.92 ms_per_tok=43.90 gpu_busy_ms=51.10 gpu_idle_step_ms=7.80 gpu_idle_all_ms=15.00 gpu_wait_oh_ms=3.20 gpu_busy_per_tok=34.20 gpu_idle_per_tok=5.22 post_step_per_tok=3.11 post_sha_per_tok=3.08 post_dec_per_tok=0.01 post_cb_per_tok=0.03 flash_read_per_tok=4.35 one_submit=12/83 chain_exec=2450/4200 wave_splits=0 evict_scans=15.0 evict_slots=15 set_skip=0 prime_pct=100.0 os_rec_avg=40.0 os_exec_avg=14.3 os_fb=gate:0,depth:0,heretic:0,lora:0,set:0,miss0:11,miss_mid:60 aux_gpu_ms=2.45 aux2_gpu_ms=0.00 main_gpu_ms=48.65
+
+=== TURN 2 ===
+VK_CHAT_IDS { 1, 2, 3 }
+VK_CHAT_DONE generated=124 decode_ms=4500 (27.33 tok/s) mtp_acc=41/83 hits=44100 misses=0 logits_sha=1122334455667788
+VK_HOST_GAP steps=83 tokens=124 begin_ms=0.01 rec_ms=0.35 end_ms=0.01 submit_ms=0.15 wait_ms=51.00 aux_ms=0.00 emb_ple_ms=0.40 plan_ms=0.00 ufs_io_ms=0.00 chain_post_ms=0.04 mtp_ms=3.35 post_step_ms=4.62 post_sha_ms=4.59 post_dec_ms=0.01 post_cb_ms=0.02 post_other_ms=0.00 submits=2.00 aux_submits=0.00 aux2_submits=0.00 submits_per_tok=1.34 ms_per_tok=36.59 gpu_busy_ms=51.10 gpu_idle_step_ms=0.85 gpu_idle_all_ms=6.50 gpu_wait_oh_ms=0.45 gpu_busy_per_tok=34.20 gpu_idle_per_tok=0.57 post_step_per_tok=3.09 post_sha_per_tok=3.07 post_dec_per_tok=0.01 post_cb_per_tok=0.01 flash_read_per_tok=0.00 one_submit=83/83 chain_exec=3320/3320 wave_splits=0 evict_scans=0.0 evict_slots=0 set_skip=0 prime_pct=100.0 os_rec_avg=40.0 os_exec_avg=40.0 os_fb=gate:0,depth:0,heretic:0,lora:0,set:0,miss0:0,miss_mid:0 aux_gpu_ms=0.00 aux2_gpu_ms=0.00 main_gpu_ms=51.10
+"""
+    with tempfile.NamedTemporaryFile("w", suffix=".log", delete=False, encoding="utf-8") as tf:
+        tf.write(mock_log)
+        tmp_log = tf.name
+    try:
+        res = subprocess.run([sys.executable, "-I", "-B", "-c", py_snippet, tmp_log],
+                             check=True, capture_output=True, text=True)
+    finally:
+        os.unlink(tmp_log)
+    lines = [ln for ln in res.stdout.strip().splitlines() if ln]
+    assert len(lines) == 2, f"expected 2 turns, got {len(lines)}: {lines}"
+    f1 = lines[0].split("|")
+    f2 = lines[1].split("|")
+    assert f1[0] == "1" and f1[17] == "12/83" and f1[18] == "40.0" and f1[19] == "14.3"
+    assert f1[20] == "gate:0,depth:0,heretic:0,lora:0,set:0,miss0:11,miss_mid:60"
+    assert f1[21] == "2.45" and f1[22] == "0.00" and f1[23] == "48.65"
+    assert f2[0] == "2" and f2[17] == "83/83" and f2[18] == "40.0" and f2[19] == "40.0"
+    assert f2[20] == "gate:0,depth:0,heretic:0,lora:0,set:0,miss0:0,miss_mid:0"
+    assert f2[9] == "1.34" and f2[10] == "2.00" and f2[29] == "1122334455667788"
 
 
 if __name__ == "__main__":

@@ -237,6 +237,9 @@ typedef struct TfVkHostTiming {
     uint64_t gpu_wait_oh_ns;
     uint64_t gpu_submits_timed;
     uint64_t aux2_submits;
+    uint64_t gpu_aux_busy_ns;
+    uint64_t gpu_aux2_busy_ns;
+    uint64_t gpu_main_busy_ns;
 } TfVkHostTiming;
 
 int tf_vk_l0_host_timing_enabled(void *ctx);
