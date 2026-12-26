@@ -34,9 +34,10 @@ layout(push_constant) uniform PC {
     uint sc_gu_gx;    // max_gu_rank / 32 (0 when layer has no sidecars)
     uint sc_dn_gx;    // max_dn_rank / 2  (0 when layer has no sidecars)
     uint lora_rank;   // LoRA max rank (0 when TF_VK_LORA is unset)
-    uint body_flags;  // bit 0: ternary dense body on; bit 1: ternary lm_head on
-    uint lm_spec_gx;  // (n_spec + 1) / 2 for P2731 special head rows
-    uint attn_rot_gx; // attn_out_dim / 2048 (e.g. 4096 / 2048 = 2)
+    uint body_flags;   // bit 0: ternary dense body on; bit 1: ternary lm_head on
+    uint lm_spec_gx;   // (n_spec + 1) / 2 for P2731 special head rows
+    uint attn_rot_gx;  // attn_out_dim / 2048 (e.g. 4096 / 2048 = 2)
+    uint qsa_split_gy; // Split-KV Pass 1 n_splits (0 when Split-KV off or below threshold)
 } pc;
 
 void set_ind(uint base, uint idx, uint gx, uint gy, uint gz) {
@@ -136,6 +137,8 @@ void main() {
             set_ind(base, 33u, head_ts ? pc.lm_spec_gx : 0u, head_ts ? 1u : 0u, 1u);  // p2731_rows
             set_ind(base, 34u, 0u, 0u, 0u);
             set_ind(base, 35u, 0u, 0u, 0u);
+            set_ind(base, 36u, 0u, 0u, 0u);
+            set_ind(base, 37u, 0u, 0u, 0u);
         } else {
             set_ind(base,  0u, pc.D / pc.rot_in,         2u,              1u); // ts_rot_in
             set_ind(base,  1u, (pc.MI + 3u) / 4u,        n_uniq,          1u); // ts_gu_m2
@@ -174,11 +177,13 @@ void main() {
             set_ind(base, 33u, (pc.layer == 39u && head_ts) ? pc.lm_spec_gx : 0u, 1u, 1u);               // p2731_rows
             set_ind(base, 34u, body_ts ? (pc.MI / 512u) : 0u, 2u, 1u);                                   // rot_sh_act (B=512, 2 tok)
             set_ind(base, 35u, body_ts ? (pc.LR / 256u) : 0u, 2u, 1u);                                   // rot_low (B=256, 2 tok)
+            set_ind(base, 36u, (pc.layer != 39u && pc.qsa_split_gy > 0u) ? pc.NQ : 0u, pc.qsa_split_gy, 1u); // qsa_attn_split_qk
+            set_ind(base, 37u, (pc.layer != 39u && pc.qsa_split_gy > 0u) ? pc.NQ : 0u, 4u, 2u);              // qsa_attn_split_v
         }
         IND[base + 76u] = n_uniq;
     } else {
         for (uint e = 0u; e < 19u; ++e) set_ind(base, e, 0u, 0u, 0u);
-        for (uint e = 24u; e < 36u; ++e) set_ind(base, e, 0u, 0u, 0u);
+        for (uint e = 24u; e < 38u; ++e) set_ind(base, e, 0u, 0u, 0u);
         IND[base + 76u] = 0u;
     }
 }

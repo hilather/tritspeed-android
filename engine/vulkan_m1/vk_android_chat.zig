@@ -625,6 +625,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
 
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
+    const prefill_new_toks: usize = if (ids.len > prefill_start) ids.len - prefill_start else 0;
+    eng.onPrefillBegin(prefill_new_toks);
     const loads_pre = eng.ec.loads;
     var chunked_tokens: usize = 0;
     const chunk_max: usize = eng.prefillChunkTokens();
@@ -705,6 +707,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         chunked_tokens,
         eng.ec.loads - loads_pre,
     });
+    eng.onPrefillComplete(prefill_toks);
+    vk_engine.VkQwen4Engine.resetStepTiming();
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
@@ -1186,6 +1190,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             i, think_ms, first_answer_ms, prefill_ms, acc_think, acc_think + rej_think, t_acc - acc_think, (t_acc + t_rej) - (acc_think + rej_think),
         });
     } else std.debug.print("VK_THINK_SPLIT think_tokens=none generated={d}\n", .{gen_n});
+    eng.flushStepTiming();
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
