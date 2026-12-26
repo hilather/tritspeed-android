@@ -13,6 +13,7 @@ const ts_body = @import("ts_body.zig");
 const heretic = @import("heretic_edit.zig");
 const lora = @import("lora_adapter.zig");
 const batch_selftest = @import("vk_batch_selftest.zig");
+const cpu_pack_cache = @import("cpu_pack_cache.zig");
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
 
@@ -171,11 +172,17 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_compile_pipe_spec_u32(ctx: *anyopaque, pipe_id: u32, spec_u32: u32) c_int;
     pub extern "c" fn tf_vk_l0_flush_pipe_cache(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_alloc(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
+    pub extern "c" fn tf_vk_l0_alloc_cached(ctx: *anyopaque, bytes: usize, out_mapped: *?*anyopaque) i32;
     pub extern "c" fn tf_vk_l0_make_set(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, count: u32) i32;
     pub extern "c" fn tf_vk_l0_make_set_ranged(ctx: *anyopaque, pipe_id: u32, buf_ids: [*]const i32, offsets: [*]const u64, ranges: [*]const u64, count: u32) i32;
     pub extern "c" fn tf_vk_l0_begin(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_begin_aux(ctx: *anyopaque) c_int;
     pub extern "c" fn tf_vk_l0_submit_aux(ctx: *anyopaque) c_int;
+    pub extern "c" fn tf_vk_l0_has_timeline(ctx: *anyopaque) c_int;
+    pub extern "c" fn tf_vk_l0_begin_coexec(ctx: *anyopaque) c_int;
+    pub extern "c" fn tf_vk_l0_end_coexec(ctx: *anyopaque) c_int;
+    pub extern "c" fn tf_vk_l0_submit_coexec_async(ctx: *anyopaque, out_seq: *u64) c_int;
+    pub extern "c" fn tf_vk_l0_signal_coexec(ctx: *anyopaque, seq: u64, out_gpu_was_idle: ?*c_int) c_int;
     pub extern "c" fn tf_vk_l0_dispatch(ctx: *anyopaque, pipe_id: u32, set_id: i32, pc: *const anyopaque, pc_bytes: u32, gx: u32, gy: u32, gz: u32) void;
     pub extern "c" fn tf_vk_l0_dispatch_nb(ctx: *anyopaque, pipe_id: u32, set_id: i32, pc: *const anyopaque, pc_bytes: u32, gx: u32, gy: u32, gz: u32) void;
     pub extern "c" fn tf_vk_l0_dispatch_dyn(ctx: *anyopaque, pipe_id: u32, set_id: i32, dyn_offsets: [*]const u32, dyn_count: u32, pc: *const anyopaque, pc_bytes: u32, gx: u32, gy: u32, gz: u32) void;
@@ -196,6 +203,112 @@ const c = struct {
     pub extern "c" fn tf_hmx_pack_q4_from_vk(w_q4: [*]const u8, sc_bf16: [*]const u16, bi_bf16: [*]const u16, n_out: u32, k_in: u32) ?*anyopaque;
     pub extern "c" fn tf_hmx_free_weight(ptr: ?*anyopaque) void;
     pub extern "c" fn tf_hmx_gemm_q4_bf16(a_bf16: [*]const u16, a_stride: u32, b_q4: ?*const anyopaque, c_bf16: [*]u16, c_stride: u32, c_col_off: u32, m: u32, k: u32, n: u32) c_int;
+
+    pub const TsCpuInt8Prof = extern struct {
+        quant_ns: u64 = 0,
+        unpack_ns: u64 = 0,
+        sum_ns: u64 = 0,
+        scale_ns: u64 = 0,
+        cpu_wall_ns: u64 = 0,
+        experts: u64 = 0,
+    };
+    pub const TsCpuExpertJob = extern struct {
+        record: [*]const u8,
+        planes: u32,
+        slot_t0: u32,
+        slot_t1: u32,
+        packed_gu: ?[*]const u8 = null,
+        packed_dn: ?[*]const u8 = null,
+    };
+    pub const TsHmxInt8Prof = extern struct {
+        quant_ns: u64 = 0,
+        stage_ns: u64 = 0,
+        dsp_sum_ns: u64 = 0,
+        scale_ns: u64 = 0,
+        sync_ns: u64 = 0,
+        dsp_prep_in_kcyc: u64 = 0,
+        dsp_unpack_kcyc: u64 = 0,
+        dsp_hmx_kcyc: u64 = 0,
+        dsp_readout_kcyc: u64 = 0,
+        dsp_prep_mid_kcyc: u64 = 0,
+        npu_experts: u32 = 0,
+        gpu_experts: u32 = 0,
+        npu_rows: u32 = 0,
+        zero_copy_ok: u32 = 0,
+        rpc_calls: u32 = 0,
+        selftest_status: u32 = 0,
+    };
+    pub const TsHmxBatchExpert = extern struct {
+        record: [*]const u8,
+        planes: u32,
+        pairs_xy: [*]const u32,
+        m: u32,
+    };
+    pub extern "c" fn ts_int8_grain_parse(s: [*:0]const u8, out: *u32) c_int;
+    pub extern "c" fn ts_int8_grain_name(g: u32) [*:0]const u8;
+    pub extern "c" fn ts_cpu_int8_layout_parse(s: [*:0]const u8, out: *u32) c_int;
+    pub extern "c" fn ts_cpu_int8_layout_name(l: u32) [*:0]const u8;
+    pub extern "c" fn ts_cpu_int8_layout_bytes(d_model: u32, d_ff: u32, planes: u32, layout: u32) usize;
+    pub extern "c" fn ts_cpu_int8_create(n_threads: u32, d_model: u32, d_ff: u32) ?*anyopaque;
+    pub extern "c" fn ts_cpu_int8_destroy(ctx: ?*anyopaque) void;
+    pub extern "c" fn ts_cpu_int8_set_opt(ctx: ?*anyopaque, opt_enabled: c_int) void;
+    pub extern "c" fn ts_cpu_int8_get_opt(ctx: ?*const anyopaque) c_int;
+    pub extern "c" fn ts_cpu_int8_set_pin_cores(ctx: ?*anyopaque, spec: ?[*:0]const u8) c_int;
+    pub extern "c" fn ts_cpu_int8_has_i8mm() c_int;
+    pub extern "c" fn ts_cpu_int8_run_step_jobs(
+        ctx: *anyopaque,
+        x_bf16: [*]const u16,
+        vectors: u32,
+        d_model: u32,
+        d_ff: u32,
+        topk: u32,
+        rot_in_dim: u32,
+        rot_mid_dim: u32,
+        signs_in: ?[*]const i8,
+        signs_mid: ?[*]const i8,
+        grain: u32,
+        layout: u32,
+        jobs: [*]const TsCpuExpertJob,
+        n_jobs: u32,
+        ys_bf16: [*]u16,
+        prof: ?*TsCpuInt8Prof,
+    ) c_int;
+    pub extern "c" fn ts_hmx_int8_init(d_model: u32, d_ff: u32, out_zero_copy_ok: ?*c_int) c_int;
+    pub extern "c" fn ts_hmx_int8_shutdown() void;
+    pub extern "c" fn ts_hmx_int8_run_expert_grouped_bf16(
+        x_all_bf16: [*]const u16,
+        pairs_xy: [*]const u32,
+        m: u32,
+        record: [*]const u8,
+        planes: u32,
+        d_model: u32,
+        d_ff: u32,
+        rot_in_dim: u32,
+        rot_mid_dim: u32,
+        signs_in: ?[*]const i8,
+        signs_mid: ?[*]const i8,
+        grain: u32,
+        pass_mode: u32,
+        ys_all_bf16: [*]u16,
+        prof: ?*TsHmxInt8Prof,
+    ) c_int;
+    pub extern "c" fn ts_hmx_int8_run_batch_bf16(
+        x_all_bf16: [*]const u16,
+        n_tok: u32,
+        experts: [*]const TsHmxBatchExpert,
+        n_experts: u32,
+        d_model: u32,
+        d_ff: u32,
+        rot_in_dim: u32,
+        rot_mid_dim: u32,
+        signs_in: ?[*]const i8,
+        signs_mid: ?[*]const i8,
+        grain: u32,
+        pass_mode: u32,
+        merge64: c_int,
+        ys_all_bf16: [*]u16,
+        prof: ?*TsHmxInt8Prof,
+    ) c_int;
 };
 
 const spv_hc_wb_norm align(4) = @embedFile("shaders/spv/hc_wb_norm.spv").*;
@@ -554,6 +667,12 @@ const VkBuf = struct {
     fn alloc(vk: *anyopaque, bytes: usize) !VkBuf {
         var mapped: ?*anyopaque = null;
         const id = c.tf_vk_l0_alloc(vk, bytes, &mapped);
+        if (id < 0 or mapped == null) return error.VkAllocFailed;
+        return .{ .id = id, .ptr = @ptrCast(mapped.?), .len = bytes };
+    }
+    fn allocCached(vk: *anyopaque, bytes: usize) !VkBuf {
+        var mapped: ?*anyopaque = null;
+        const id = c.tf_vk_l0_alloc_cached(vk, bytes, &mapped);
         if (id < 0 or mapped == null) return error.VkAllocFailed;
         return .{ .id = id, .ptr = @ptrCast(mapped.?), .len = bytes };
     }
@@ -1998,6 +2117,17 @@ const ExpertCache = struct {
         return perf_runtime.tsSlotLocation(sl, ec.slots, ec.slots_p2, ec.p2_w0_end, ec.p2_w1_end, ec.w_stride, ec.w_stride_p1);
     }
 
+    fn tsSlotPtrAndPlanes(ec: *const ExpertCache, sl: usize) struct { ptr: [*]const u8, planes: u32 } {
+        const d = perf_runtime.decodeTsSinfo(ec.b_ts_sinfo.asU32()[sl]);
+        const wbuf = switch (d.buf_id) {
+            0 => ec.b_w0,
+            1 => ec.b_w1,
+            2 => ec.b_w2,
+            3 => ec.b_w3,
+        };
+        return .{ .ptr = wbuf.ptr + @as(usize, d.words) * 4, .planes = @as(u32, d.planes) };
+    }
+
     fn loadOneProj(ec: *ExpertCache, r: *reader_mod.Reader, m: MissProj, tid: usize) void {
         const sl = m.pslot;
         if (m.chunk_idx == 253) {
@@ -2371,10 +2501,21 @@ const ExpertCache = struct {
                 w3_slots = slots_p2 - p2_w1_end;
             }
             const w1_slots: u32 = @max(@as(u32, 1), p2_w1_end - p2_w0_end);
-            b_w0 = try VkBuf.alloc(vk, @as(usize, p2_w0_end) * w_stride);
-            b_w1 = try VkBuf.alloc(vk, @as(usize, w1_slots) * w_stride);
-            b_w2 = if (slots_p1 > 0) try VkBuf.alloc(vk, @as(usize, slots_p1) * w_stride_p1) else try VkBuf.alloc(vk, 4096);
-            b_w3 = if (w3_slots > 0) try VkBuf.alloc(vk, @as(usize, w3_slots) * w_stride) else try VkBuf.alloc(vk, 4096);
+            const want_cached_w: bool = blk_cw: {
+                if (std.c.getenv("TF_VK_CPU_INT8_EXPERTS")) |ev| {
+                    const sv = std.mem.span(ev);
+                    if (sv.len > 0 and sv[0] != '0') break :blk_cw true;
+                }
+                if (std.c.getenv("TF_VK_HMX_INT8_EXPERTS")) |ev| {
+                    const sv = std.mem.span(ev);
+                    if (sv.len > 0 and sv[0] != '0') break :blk_cw true;
+                }
+                break :blk_cw false;
+            };
+            b_w0 = if (want_cached_w) try VkBuf.allocCached(vk, @as(usize, p2_w0_end) * w_stride) else try VkBuf.alloc(vk, @as(usize, p2_w0_end) * w_stride);
+            b_w1 = if (want_cached_w) try VkBuf.allocCached(vk, @as(usize, w1_slots) * w_stride) else try VkBuf.alloc(vk, @as(usize, w1_slots) * w_stride);
+            b_w2 = if (slots_p1 > 0) (if (want_cached_w) try VkBuf.allocCached(vk, @as(usize, slots_p1) * w_stride_p1) else try VkBuf.alloc(vk, @as(usize, slots_p1) * w_stride_p1)) else try VkBuf.alloc(vk, 4096);
+            b_w3 = if (w3_slots > 0) (if (want_cached_w) try VkBuf.allocCached(vk, @as(usize, w3_slots) * w_stride) else try VkBuf.alloc(vk, @as(usize, w3_slots) * w_stride)) else try VkBuf.alloc(vk, 4096);
         }
         const slots: u32 = slots_p2 + slots_p1;
         const half_slots: u32 = p2_w0_end;
@@ -4055,8 +4196,68 @@ const StepTiming = struct {
     gp_attn: f64 = 0,
     gp_mlpmix: f64 = 0,
     gp_router: f64 = 0,
+    gp_head_mix: f64 = 0,
+    gp_head_lm: f64 = 0,
+    gp_head_dry: f64 = 0,
+    gp_head_argmax: f64 = 0,
+    gp_head_steps: u64 = 0,
     gp_steps: u64 = 0,
+    // CPU INT8 co-execution phase counters (TF_VK_CPU_INT8_EXPERTS!=0).
+    cpu_quant_ns: u64 = 0,
+    cpu_unpack_ns: u64 = 0,
+    cpu_sum_ns: u64 = 0,
+    cpu_scale_ns: u64 = 0,
+    cpu_wall_ns: u64 = 0,
+    cpu_sync_ns: u64 = 0,
+    cpu_launch_ns: u64 = 0,
+    cpu_exp_cnt: u64 = 0,
+    gpu_exp_cnt: u64 = 0,
+    cpu_coexec_layers: u64 = 0,
+    cpu_chained_layers: u64 = 0,
+    cpu_gpu_idle_layers: u64 = 0,
+    cpu_submits: u64 = 0,
+    cpu_waits: u64 = 0,
+    cpu_pack_hits: u64 = 0,
+    cpu_pack_misses: u64 = 0,
+    cpu_steps: u64 = 0,
+    reported_steps: u64 = 0,
+    reported_cpu_steps: u64 = 0,
+    fn reportCpuLine(t: *StepTiming) void {
+        const denom: u64 = if (t.cpu_steps > 0) t.cpu_steps else t.steps;
+        if (denom == 0 or (t.cpu_exp_cnt == 0 and t.cpu_coexec_layers == 0 and t.cpu_chained_layers == 0)) return;
+        const n: f64 = @floatFromInt(denom);
+        const ms = struct {
+            fn f(v: u64, k: f64) f64 {
+                return @as(f64, @floatFromInt(v)) / 1e6 / k;
+            }
+        }.f;
+        std.debug.print("VK_CPU_INT8_PROF steps={d} per_step_ms quant={d:.2} unpack={d:.2} dot={d:.2} scale={d:.2} cpu_wall={d:.2} sync_wait={d:.2} launch={d:.2} gpu_idle_layers={d}/{d} coexec={d:.1} chained={d:.1} cpu_exp={d:.1} gpu_exp={d:.1} pack_hit={d}/{d} submits={d:.1} waits={d:.1}\n", .{
+            denom,
+            ms(t.cpu_quant_ns, n),
+            ms(t.cpu_unpack_ns, n),
+            ms(t.cpu_sum_ns, n),
+            ms(t.cpu_scale_ns, n),
+            ms(t.cpu_wall_ns, n),
+            ms(t.cpu_sync_ns, n),
+            ms(t.cpu_launch_ns, n),
+            t.cpu_gpu_idle_layers,
+            t.cpu_coexec_layers,
+            @as(f64, @floatFromInt(t.cpu_coexec_layers)) / n,
+            @as(f64, @floatFromInt(t.cpu_chained_layers)) / n,
+            @as(f64, @floatFromInt(t.cpu_exp_cnt)) / n,
+            @as(f64, @floatFromInt(t.gpu_exp_cnt)) / n,
+            t.cpu_pack_hits,
+            t.cpu_pack_hits + t.cpu_pack_misses,
+            @as(f64, @floatFromInt(if (t.cpu_submits > 0) t.cpu_submits else t.submits)) / n,
+            @as(f64, @floatFromInt(if (t.cpu_waits > 0) t.cpu_waits else t.submits)) / n,
+        });
+        t.reported_cpu_steps = t.cpu_steps;
+    }
     fn report(t: *StepTiming) void {
+        if (t.steps == 0) {
+            t.reportCpuLine();
+            return;
+        }
         const n: f64 = @floatFromInt(t.steps);
         const ms = struct {
             fn f(v: u64, k: f64) f64 {
@@ -4073,12 +4274,31 @@ const StepTiming = struct {
         });
         if (t.gp_steps > 0) {
             const g: f64 = @floatFromInt(t.gp_steps);
+            const hg_tot: f64 = if (t.gp_head_steps > 0)
+                (t.gp_head_mix + t.gp_head_lm + t.gp_head_dry + t.gp_head_argmax) / @as(f64, @floatFromInt(t.gp_head_steps))
+            else
+                0.0;
+            const busy = (t.gp_moe + t.gp_front) / g + hg_tot;
             std.debug.print("VK_GPU_PROF steps={d} per_step_ms gpu_busy={d:.1} moe_up={d:.1} moe_down_combine={d:.1} front_attn_router={d:.1}\n", .{
-                t.gp_steps, (t.gp_moe + t.gp_front) / g, t.gp_up / g, (t.gp_moe - t.gp_up) / g, t.gp_front / g,
+                t.gp_steps, busy, t.gp_up / g, (t.gp_moe - t.gp_up) / g, t.gp_front / g,
             });
             std.debug.print("VK_GPU_PROF_FRONT per_step_ms pre_mix={d:.1} attention={d:.1} mlp_mix={d:.1} router_topk={d:.1}\n", .{ t.gp_pre / g, t.gp_attn / g, t.gp_mlpmix / g, t.gp_router / g });
+            if (t.gp_head_steps > 0) {
+                const hg: f64 = @floatFromInt(t.gp_head_steps);
+                const h_mix = t.gp_head_mix / hg;
+                const h_lm = t.gp_head_lm / hg;
+                const h_dry = t.gp_head_dry / hg;
+                const h_am = t.gp_head_argmax / hg;
+                const h_tot = h_mix + h_lm + h_dry + h_am;
+                const h_pct = if (busy > 0.0) (h_tot * 100.0 / busy) else 0.0;
+                std.debug.print("VK_GPU_PROF_HEAD steps={d} per_step_ms final_mix={d:.2} lm_head={d:.2} dry={d:.2} argmax={d:.2} head_total={d:.2} head_pct={d:.1}%\n", .{
+                    t.gp_head_steps, h_mix, h_lm, h_dry, h_am, h_tot, h_pct,
+                });
+            }
         }
+        t.reportCpuLine();
         if (lora_timing.steps > 0) lora_timing.report();
+        t.reported_steps = t.steps;
     }
 };
 const LoraTiming = struct {
@@ -4973,6 +5193,25 @@ pub const VkQwen4Engine = struct {
     lora_ts_base: u32 = 7,
     ts_signs_in: []i8 = &.{},
     ts_signs_mid: []i8 = &.{},
+    // CPU INT8 co-execution state (TF_VK_CPU_INT8_EXPERTS!=0; default OFF -> 0 bytes / 0 overhead).
+    cpu_int8_mode: u32 = 0,
+    cpu_int8_grain: u32 = 1,
+    cpu_int8_layout: u32 = 0,
+    cpu_int8_k: u32 = 4,
+    cpu_int8_coexec: bool = false,
+    cpu_int8_miss_only: bool = false,
+    cpu_int8_chain: bool = false,
+    cpu_int8_ctx: ?*anyopaque = null,
+    cpu_pack_cache: ?cpu_pack_cache.CpuPackCache = null,
+    // NPU HMX INT8 batched reading state (TF_VK_HMX_INT8_EXPERTS=1; default OFF -> 0 bytes / 0 overhead).
+    hmx_int8_on: bool = false,
+    hmx_int8_grain: u32 = 1,
+    hmx_int8_min_m: u32 = 16,
+    hmx_int8_pass_mode: u32 = 0,
+    hmx_int8_zc: bool = false,
+    hmx_int8_batch: bool = false,
+    hmx_int8_layer_batch: bool = false,
+    hmx_int8_merge64: bool = false,
     // Ternary dense body state (TF_VK_TERNARY_BODY=<body_ts.bin>; all off/unused when unset).
     body_on: bool = false,
     body_all_ts: bool = false,
@@ -7087,6 +7326,164 @@ pub const VkQwen4Engine = struct {
             eng.b_ts_moe_ys = ts_bufs[1];
             eng.ts_signs_in = t.signs_in;
             eng.ts_signs_mid = t.signs_mid;
+            // Optional CPU INT8 co-execution path (TF_VK_CPU_INT8_EXPERTS=1|2, default OFF).
+            const cpu_int8_mode: u32 = blk_cm: {
+                if (std.c.getenv("TF_VK_CPU_INT8_EXPERTS")) |ev| {
+                    const sv = std.mem.span(ev);
+                    if (sv.len > 0 and sv[0] != '0') break :blk_cm std.fmt.parseInt(u32, sv, 10) catch 1;
+                }
+                break :blk_cm 0;
+            };
+            if (cpu_int8_mode != 0 and !eng.ts_has_bitcos) {
+                var grain: u32 = 1; // default per_128
+                if (std.c.getenv("TF_VK_INT8_GRAIN")) |gv| {
+                    var parsed: u32 = 1;
+                    if (c.ts_int8_grain_parse(gv, &parsed) == 0) grain = parsed;
+                }
+                var layout: u32 = if (cpu_int8_mode == 2) 4 else 0; // mode=2 -> zero_skip, else direct
+                if (std.c.getenv("TF_VK_CPU_INT8_LAYOUT")) |lv| {
+                    var parsed_l: u32 = 0;
+                    if (c.ts_cpu_int8_layout_parse(lv, &parsed_l) == 0) layout = parsed_l;
+                }
+                const cpu_k: u32 = blk_ck: {
+                    if (std.c.getenv("TF_VK_CPU_INT8_K")) |kv| {
+                        break :blk_ck std.fmt.parseInt(u32, std.mem.span(kv), 10) catch 4;
+                    }
+                    break :blk_ck 4;
+                };
+                const cpu_th: u32 = blk_ct: {
+                    if (std.c.getenv("TF_VK_CPU_INT8_THREADS")) |tv| {
+                        const n = std.fmt.parseInt(u32, std.mem.span(tv), 10) catch 4;
+                        break :blk_ct @max(@as(u32, 1), @min(@as(u32, 8), n));
+                    }
+                    break :blk_ct 4;
+                };
+                var cpu_coexec: bool = false;
+                var cpu_miss_only: bool = false;
+                if (std.c.getenv("TF_VK_CPU_INT8_COEXEC")) |cv| {
+                    const sv = std.mem.span(cv);
+                    if (std.mem.eql(u8, sv, "miss")) {
+                        cpu_coexec = true;
+                        cpu_miss_only = true;
+                    } else if (sv.len > 0 and sv[0] != '0') {
+                        cpu_coexec = true;
+                    }
+                }
+                const cpu_chain: bool = blk_ch: {
+                    if (!cpu_coexec or cpu_k == 0) break :blk_ch false;
+                    if (std.c.getenv("TF_VK_CPU_INT8_CHAIN")) |cv| {
+                        const sv = std.mem.span(cv);
+                        break :blk_ch sv.len > 0 and sv[0] != '0';
+                    }
+                    break :blk_ch true;
+                };
+                const pack_mb: usize = blk_pm: {
+                    if (std.c.getenv("TF_VK_CPU_INT8_PACK_CACHE_MB")) |pv| {
+                        break :blk_pm std.fmt.parseInt(usize, std.mem.span(pv), 10) catch 256;
+                    }
+                    break :blk_pm if (layout == 1 or layout == 5) 256 else 0;
+                };
+                if (c.ts_cpu_int8_create(cpu_th, D, MI)) |cctx| {
+                    if (cpu_coexec) {
+                        if (std.c.getenv("TF_VK_CPU_INT8_OPT") == null) c.ts_cpu_int8_set_opt(cctx, 1);
+                        if (std.c.getenv("TF_VK_CPU_INT8_PIN_CORES") == null) _ = c.ts_cpu_int8_set_pin_cores(cctx, "auto");
+                    }
+                    eng.cpu_int8_mode = cpu_int8_mode;
+                    eng.cpu_int8_grain = grain;
+                    eng.cpu_int8_layout = layout;
+                    eng.cpu_int8_k = cpu_k;
+                    eng.cpu_int8_coexec = cpu_coexec;
+                    eng.cpu_int8_miss_only = cpu_miss_only;
+                    eng.cpu_int8_chain = cpu_chain;
+                    eng.cpu_int8_ctx = cctx;
+                    eng.cpu_pack_cache = cpu_pack_cache.CpuPackCache.init(a, layout, D, MI, pack_mb) catch null;
+                    std.debug.print("VK_CPU_INT8_EXPERTS mode={d} grain={s} layout={s} k={d} threads={d} opt={d} coexec={s} chain={d} timeline={d} pack_slots={d} i8mm={d} p2_bytes={d} p1_bytes={d}\n", .{
+                        cpu_int8_mode,
+                        std.mem.span(c.ts_int8_grain_name(grain)),
+                        std.mem.span(c.ts_cpu_int8_layout_name(layout)),
+                        cpu_k,
+                        cpu_th,
+                        c.ts_cpu_int8_get_opt(cctx),
+                        if (cpu_miss_only) "miss" else if (cpu_coexec) "1" else "0",
+                        @intFromBool(cpu_chain),
+                        c.tf_vk_l0_has_timeline(vk),
+                        if (eng.cpu_pack_cache) |pc| pc.slots.len else 0,
+                        c.ts_cpu_int8_has_i8mm(),
+                        c.ts_cpu_int8_layout_bytes(D, MI, 2, layout),
+                        c.ts_cpu_int8_layout_bytes(D, MI, 1, layout),
+                    });
+                }
+            }
+            // Optional NPU HMX INT8 batched reading path (TF_VK_HMX_INT8_EXPERTS=1, default OFF).
+            const want_hmx_int8: bool = blk_hi: {
+                if (std.c.getenv("TF_VK_HMX_INT8_EXPERTS")) |ev| {
+                    const sv = std.mem.span(ev);
+                    if (sv.len > 0 and sv[0] != '0') break :blk_hi true;
+                }
+                break :blk_hi false;
+            };
+            if (want_hmx_int8 and !eng.ts_has_bitcos) {
+                var zc: c_int = 0;
+                if (c.ts_hmx_int8_init(D, MI, &zc) == 0) {
+                    var grain: u32 = 1;
+                    if (std.c.getenv("TF_VK_INT8_GRAIN")) |gv| {
+                        var parsed: u32 = 1;
+                        if (c.ts_int8_grain_parse(gv, &parsed) == 0) grain = parsed;
+                    }
+                    const min_m: u32 = blk_mm: {
+                        if (std.c.getenv("TF_VK_HMX_INT8_MIN_M")) |mv| {
+                            break :blk_mm @max(@as(u32, 1), std.fmt.parseInt(u32, std.mem.span(mv), 10) catch 16);
+                        }
+                        break :blk_mm 16;
+                    };
+                    const pmode: u32 = blk_pm: {
+                        if (std.c.getenv("TF_VK_HMX_INT8_PASS_MODE")) |pv| {
+                            const sv = std.mem.span(pv);
+                            if (std.mem.eql(u8, sv, "interleaved") or std.mem.eql(u8, sv, "1")) break :blk_pm 1;
+                        }
+                        break :blk_pm 0;
+                    };
+                    const batch_on: bool = blk_bo: {
+                        if (std.c.getenv("TF_VK_HMX_INT8_BATCH")) |bv| {
+                            const sv = std.mem.span(bv);
+                            break :blk_bo sv.len > 0 and sv[0] != '0';
+                        }
+                        break :blk_bo true; // default ON when HMX INT8 is enabled
+                    };
+                    const layer_batch_on: bool = blk_lb: {
+                        if (!batch_on) break :blk_lb false;
+                        if (std.c.getenv("TF_VK_HMX_INT8_LAYER_BATCH")) |lv| {
+                            const sv = std.mem.span(lv);
+                            break :blk_lb sv.len > 0 and sv[0] != '0';
+                        }
+                        break :blk_lb true;
+                    };
+                    const merge64_on: bool = blk_m64: {
+                        if (std.c.getenv("TF_VK_HMX_INT8_MERGE64")) |mv| {
+                            const sv = std.mem.span(mv);
+                            if (sv.len > 0 and sv[0] != '0') break :blk_m64 true;
+                        }
+                        break :blk_m64 false;
+                    };
+                    eng.hmx_int8_on = true;
+                    eng.hmx_int8_grain = grain;
+                    eng.hmx_int8_min_m = min_m;
+                    eng.hmx_int8_pass_mode = pmode;
+                    eng.hmx_int8_zc = (zc != 0);
+                    eng.hmx_int8_batch = batch_on;
+                    eng.hmx_int8_layer_batch = layer_batch_on;
+                    eng.hmx_int8_merge64 = merge64_on;
+                    std.debug.print("VK_HMX_INT8_EXPERTS on grain={s} min_m={d} pass_mode={d} batch={d} layer_batch={d} merge64={d} zero_copy={d}\n", .{
+                        std.mem.span(c.ts_int8_grain_name(grain)),
+                        min_m,
+                        pmode,
+                        @intFromBool(batch_on),
+                        @intFromBool(layer_batch_on),
+                        @intFromBool(merge64_on),
+                        zc,
+                    });
+                }
+            }
             if (std.c.getenv("TF_VK_TS_CHECK") orelse std.c.getenv("TS_CHECK")) |v| eng.ts_check_left = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 3;
             eng.spec_max = 0; // staged speculative loads copy NVFP4 records; not used with ternary slots
         }
@@ -7835,7 +8232,28 @@ pub const VkQwen4Engine = struct {
         return eng;
     }
 
+    pub fn flushStepTiming(_: *VkQwen4Engine) void {
+        if (stepTimingOn() and step_timing.steps > step_timing.reported_steps) {
+            step_timing.report();
+        } else if (step_timing.cpu_steps > step_timing.reported_cpu_steps and (step_timing.cpu_exp_cnt > 0 or step_timing.cpu_coexec_layers > 0 or step_timing.cpu_chained_layers > 0)) {
+            step_timing.reportCpuLine();
+        }
+    }
+
     pub fn deinit(eng: *VkQwen4Engine) void {
+        eng.flushStepTiming();
+        if (eng.hmx_int8_on) {
+            c.ts_hmx_int8_shutdown();
+            eng.hmx_int8_on = false;
+        }
+        if (eng.cpu_pack_cache) |*cpc| {
+            cpc.deinit(eng.a);
+            eng.cpu_pack_cache = null;
+        }
+        if (eng.cpu_int8_ctx != null) {
+            c.ts_cpu_int8_destroy(eng.cpu_int8_ctx);
+            eng.cpu_int8_ctx = null;
+        }
         if (eng.hmx_prefill) {
             for (eng.layers) |ls| {
                 c.tf_hmx_free_weight(ls.hmx_qkv);
@@ -10984,16 +11402,401 @@ pub const VkQwen4Engine = struct {
             const gp = st_on and gpuProfOn();
             const lora_gp = loraGpuProfOn(eng);
             const gp_any = gp or lora_gp;
-            const ts_reset_n: u32 = if (L + 1 < eng.mc.layers) (if (lora_gp) @as(u32, 17) else 7) else 4;
-            const use_hit_overlap = eng.ts_on and eng.hit_overlap and !eng.hasHereticMoeCol();
+            const ts_reset_n: u32 = if (L + 1 < eng.mc.layers) (if (lora_gp) @as(u32, 17) else 7) else (if (gp and want_logits) @as(u32, 7) else 4);
+            const use_cpu_int8 = eng.ts_on and eng.cpu_int8_mode != 0 and eng.cpu_int8_ctx != null and !eng.hasHereticMoeColForLayer(L) and !eng.hasSidecarsForLayer(L) and !eng.ec.ts_has_bitcos;
+            const use_cpu_coexec = use_cpu_int8 and eng.cpu_int8_coexec and (c.tf_vk_l0_has_timeline(eng.vk) != 0);
+            const use_hit_overlap = eng.ts_on and eng.hit_overlap and (!use_cpu_int8 or use_cpu_coexec) and !eng.hasHereticMoeCol();
             const fuse_wb = use_hit_overlap and ((L + 1 < eng.mc.layers and !eng.layers[L + 1].has_ple) or (L + 1 == eng.mc.layers and want_logits));
             var check_hit_n: usize = 0;
             var check_miss_n: usize = 0;
             var audit_hit_snap: ExpertCache.AuditSnap = .{};
             var audit_miss_snap: ExpertCache.AuditSnap = .{};
             var st_d1: u64 = 0;
+            var coexec_pending: bool = false;
+            var coexec_jobs: [16]c.TsCpuExpertJob = undefined;
+            var coexec_n_cpu: usize = 0;
+            var coexec_n_gpu: usize = 0;
 
-            if (use_hit_overlap) {
+            if (use_cpu_coexec) {
+                const st_d0: u64 = if (st_on) nowNs() else 0;
+                var sp: ExpertCache.SplitPlan = undefined;
+                var aux_submitted = false;
+                const allow_hit_aux = (eng.cpu_int8_k > 0);
+                if (bg_still_running) {
+                    var bg_st = eng.ec.planUnionM2HitsOnly(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
+                    if (bg_st.n_rem == 0) {
+                        sp = .{ .n_hit = bg_st.n_hit, .n_miss = 0, .n_jobs = 0 };
+                    } else if (allow_hit_aux and bg_st.n_hit > 0) {
+                        if (c.tf_vk_l0_begin_aux(eng.vk) != 0) return error.VkBeginFailed;
+                        if (ls.ts_sh_gua) eng.bodyRotNb(eng.s_body_rot_mixed, eng.D, 2048, 2);
+                        eng.tsRecordUpSet(L, true, bg_st.n_hit, 2, true, true);
+                        eng.dispatchSharedGuaBody(ls, 2, .m2, false);
+                        c.tf_vk_l0_barrier(eng.vk);
+                        eng.tsRecordDownSet(L, true, bg_st.n_hit, 2, true);
+                        const sh_dn_fused = eng.dispatchShDownM2Nb(ls);
+                        if (!sh_dn_fused and eng.hasLoraShDown(L)) {
+                            c.tf_vk_l0_barrier(eng.vk);
+                            eng.dispatchLoraShDownB(ls, 2, false, false);
+                        }
+                        if (c.tf_vk_l0_submit_aux(eng.vk) != 0) return error.VkSubmitFailed;
+                        step_timing.cpu_submits += 1;
+                        aux_submitted = true;
+                        eng.ec.waitBgPrefetch(&eng.r);
+                        sp = eng.ec.planUnionM2FinishMisses(L, &bg_st);
+                    } else {
+                        eng.ec.waitBgPrefetch(&eng.r);
+                        sp = eng.ec.planUnionM2Split(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
+                    }
+                } else {
+                    sp = eng.ec.planUnionM2Split(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
+                }
+                check_hit_n = sp.n_hit;
+                check_miss_n = sp.n_miss;
+
+                // Opportunistic miss-only mode: all-hit layers stay 100% on fast GPU path (zero CPU overhead).
+                if (eng.cpu_int8_miss_only and sp.n_miss == 0) {
+                    st_d1 = if (st_on) nowNs() else 0;
+                    if (st_on) step_timing.demand_ns += st_d1 - st_d0;
+                    if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
+                    if (gp_any) {
+                        c.tf_vk_l0_ts_reset(eng.vk, ts_reset_n);
+                        c.tf_vk_l0_ts(eng.vk, 0);
+                    }
+                    if (ls.ts_sh_gua) eng.bodyRotNb(eng.s_body_rot_mixed, eng.D, 2048, 2);
+                    eng.tsRecordUpSet(L, true, sp.n_hit, 2, true, true);
+                    eng.dispatchSharedGuaBody(ls, 2, .m2, false);
+                    c.tf_vk_l0_barrier(eng.vk);
+                    if (gp_any) c.tf_vk_l0_ts(eng.vk, 1);
+                    eng.tsRecordDownSet(L, true, sp.n_hit, 2, true);
+                    const sh_dn_fused = eng.dispatchShDownM2Nb(ls);
+                    c.tf_vk_l0_barrier(eng.vk);
+                    if (!sh_dn_fused) eng.dispatchLoraShDownB(ls, 2, false, true);
+                    eng.dispatchMoeCombine(@intCast(L), 2, false);
+                    if (!fuse_wb) {
+                        const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
+                    }
+                    if (gp_any) c.tf_vk_l0_ts(eng.vk, 2);
+                    step_timing.gpu_exp_cnt += sp.n_hit;
+                } else if (allow_hit_aux and sp.n_miss > 0 and sp.n_hit > 0) {
+                    if (!aux_submitted) {
+                        if (c.tf_vk_l0_begin_aux(eng.vk) != 0) return error.VkBeginFailed;
+                        if (ls.ts_sh_gua) eng.bodyRotNb(eng.s_body_rot_mixed, eng.D, 2048, 2);
+                        eng.tsRecordUpSet(L, true, sp.n_hit, 2, true, true);
+                        eng.dispatchSharedGuaBody(ls, 2, .m2, false);
+                        c.tf_vk_l0_barrier(eng.vk);
+                        eng.tsRecordDownSet(L, true, sp.n_hit, 2, true);
+                        const sh_dn_fused = eng.dispatchShDownM2Nb(ls);
+                        if (!sh_dn_fused and eng.hasLoraShDown(L)) {
+                            c.tf_vk_l0_barrier(eng.vk);
+                            eng.dispatchLoraShDownB(ls, 2, false, false);
+                        }
+                        if (c.tf_vk_l0_submit_aux(eng.vk) != 0) return error.VkSubmitFailed;
+                        step_timing.cpu_submits += 1;
+                    }
+                    if (sp.n_jobs > 0) try eng.ec.runJobs(&eng.r, sp.n_jobs);
+                    st_d1 = if (st_on) nowNs() else 0;
+                    if (st_on) step_timing.demand_ns += st_d1 - st_d0;
+
+                    const um_miss = eng.ec.b_union.asU32();
+                    const raw_cpu: usize = if (eng.cpu_int8_k >= sp.n_miss) sp.n_miss else eng.cpu_int8_k;
+                    const n_cpu: usize = @min(@as(usize, 16), raw_cpu);
+                    const n_gpu_m: usize = sp.n_miss - n_cpu;
+                    // Cost-balance: sort misses by ascending (planes * M) so CPU takes cheapest experts first.
+                    var m_ent: [16][4]u32 = undefined;
+                    var m_cost: [16]u32 = undefined;
+                    const sinfo_all = eng.ec.b_ts_sinfo.asU32();
+                    for (0..sp.n_miss) |i| {
+                        m_ent[i] = .{ um_miss[i * 4 + 0], um_miss[i * 4 + 1], um_miss[i * 4 + 2], 0 };
+                        const pl: u32 = perf_runtime.decodeTsSinfo(sinfo_all[m_ent[i][0]]).planes;
+                        const m_cnt: u32 = @as(u32, if (m_ent[i][1] != 0xffffffff) 1 else 0) + @as(u32, if (m_ent[i][2] != 0xffffffff) 1 else 0);
+                        m_cost[i] = pl * m_cnt;
+                    }
+                    if (n_cpu > 0 and n_cpu < sp.n_miss) {
+                        var si: usize = 1;
+                        while (si < sp.n_miss) : (si += 1) {
+                            const ke = m_ent[si];
+                            const kc = m_cost[si];
+                            var sj: usize = si;
+                            while (sj > 0 and m_cost[sj - 1] > kc) : (sj -= 1) {
+                                m_ent[sj] = m_ent[sj - 1];
+                                m_cost[sj] = m_cost[sj - 1];
+                            }
+                            m_ent[sj] = ke;
+                            m_cost[sj] = kc;
+                        }
+                    }
+                    if (eng.cpu_pack_cache) |*cpc| cpc.beginLayer();
+                    var pack_ns: u64 = 0;
+                    for (0..n_cpu) |ui| {
+                        const sl: usize = m_ent[ui][0];
+                        const info = eng.ec.tsSlotPtrAndPlanes(sl);
+                        var pgu: ?[*]const u8 = null;
+                        var pdn: ?[*]const u8 = null;
+                        if (eng.cpu_pack_cache) |*cpc| {
+                            const key = eng.ec.slot_key[sl];
+                            if (key >= 0) {
+                                const res = cpc.getOrPack(key, info.ptr, info.planes, &pack_ns);
+                                pgu = res.gu;
+                                pdn = res.dn;
+                                if (res.hit) step_timing.cpu_pack_hits += 1 else step_timing.cpu_pack_misses += 1;
+                            }
+                        }
+                        coexec_jobs[ui] = .{
+                            .record = info.ptr,
+                            .planes = info.planes,
+                            .slot_t0 = m_ent[ui][1],
+                            .slot_t1 = m_ent[ui][2],
+                            .packed_gu = pgu,
+                            .packed_dn = pdn,
+                        };
+                    }
+                    step_timing.cpu_unpack_ns += pack_ns;
+                    for (0..n_gpu_m) |gi| {
+                        um_miss[gi * 4 + 0] = m_ent[n_cpu + gi][0];
+                        um_miss[gi * 4 + 1] = m_ent[n_cpu + gi][1];
+                        um_miss[gi * 4 + 2] = m_ent[n_cpu + gi][2];
+                        um_miss[gi * 4 + 3] = 0;
+                    }
+                    coexec_n_cpu = n_cpu;
+                    coexec_n_gpu = sp.n_hit + n_gpu_m;
+
+                    if (c.tf_vk_l0_begin_coexec(eng.vk) != 0) return error.VkBeginFailed;
+                    if (n_gpu_m > 0) {
+                        eng.tsRecordUpSet(L, false, n_gpu_m, 2, false, false);
+                        c.tf_vk_l0_barrier(eng.vk);
+                        eng.tsRecordDownSet(L, false, n_gpu_m, 2, false);
+                    }
+                    if (c.tf_vk_l0_end_coexec(eng.vk) != 0) return error.VkSubmitFailed;
+
+                    if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
+                    if (gp_any) {
+                        c.tf_vk_l0_ts_reset(eng.vk, ts_reset_n);
+                        c.tf_vk_l0_ts(eng.vk, 0);
+                        c.tf_vk_l0_ts(eng.vk, 1);
+                    }
+                    eng.dispatchMoeCombine(@intCast(L), 2, false);
+                    if (!fuse_wb) {
+                        const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
+                    }
+                    if (gp_any) c.tf_vk_l0_ts(eng.vk, 2);
+                    coexec_pending = true;
+                } else {
+                    if (sp.n_miss > 0) try eng.ec.runJobs(&eng.r, sp.n_jobs);
+                    st_d1 = if (st_on) nowNs() else 0;
+                    if (st_on) step_timing.demand_ns += st_d1 - st_d0;
+
+                    var all_ent: [16][4]u32 = undefined;
+                    var all_cost: [16]u32 = undefined;
+                    var n_uniq: usize = 0;
+                    const sinfo_all = eng.ec.b_ts_sinfo.asU32();
+                    if (sp.n_hit > 0) {
+                        const uh = eng.ec.b_union_hit.asU32();
+                        for (0..sp.n_hit) |i| {
+                            all_ent[n_uniq] = .{ uh[i * 4 + 0], uh[i * 4 + 1], uh[i * 4 + 2], 0 };
+                            const pl: u32 = perf_runtime.decodeTsSinfo(sinfo_all[all_ent[n_uniq][0]]).planes;
+                            const m_cnt: u32 = @as(u32, if (all_ent[n_uniq][1] != 0xffffffff) 1 else 0) + @as(u32, if (all_ent[n_uniq][2] != 0xffffffff) 1 else 0);
+                            all_cost[n_uniq] = pl * m_cnt;
+                            n_uniq += 1;
+                        }
+                    }
+                    if (sp.n_miss > 0) {
+                        const um = eng.ec.b_union.asU32();
+                        for (0..sp.n_miss) |i| {
+                            all_ent[n_uniq] = .{ um[i * 4 + 0], um[i * 4 + 1], um[i * 4 + 2], 0 };
+                            const pl: u32 = perf_runtime.decodeTsSinfo(sinfo_all[all_ent[n_uniq][0]]).planes;
+                            const m_cnt: u32 = @as(u32, if (all_ent[n_uniq][1] != 0xffffffff) 1 else 0) + @as(u32, if (all_ent[n_uniq][2] != 0xffffffff) 1 else 0);
+                            all_cost[n_uniq] = pl * m_cnt;
+                            n_uniq += 1;
+                        }
+                    }
+                    const raw_cpu: usize = if (eng.cpu_int8_k == 0 or eng.cpu_int8_k >= n_uniq) n_uniq else eng.cpu_int8_k;
+                    const n_cpu: usize = @min(@as(usize, 16), raw_cpu);
+                    const n_gpu: usize = n_uniq - n_cpu;
+                    // Cost-balance: sort experts by ascending (planes * M) so CPU finishes inside GPU + shared window.
+                    if (n_cpu > 0 and n_cpu < n_uniq) {
+                        var si: usize = 1;
+                        while (si < n_uniq) : (si += 1) {
+                            const ke = all_ent[si];
+                            const kc = all_cost[si];
+                            var sj: usize = si;
+                            while (sj > 0 and all_cost[sj - 1] > kc) : (sj -= 1) {
+                                all_ent[sj] = all_ent[sj - 1];
+                                all_cost[sj] = all_cost[sj - 1];
+                            }
+                            all_ent[sj] = ke;
+                            all_cost[sj] = kc;
+                        }
+                    }
+                    if (eng.cpu_pack_cache) |*cpc| cpc.beginLayer();
+                    var pack_ns: u64 = 0;
+                    for (0..n_cpu) |ui| {
+                        const sl: usize = all_ent[ui][0];
+                        const info = eng.ec.tsSlotPtrAndPlanes(sl);
+                        var pgu: ?[*]const u8 = null;
+                        var pdn: ?[*]const u8 = null;
+                        if (eng.cpu_pack_cache) |*cpc| {
+                            const key = eng.ec.slot_key[sl];
+                            if (key >= 0) {
+                                const res = cpc.getOrPack(key, info.ptr, info.planes, &pack_ns);
+                                pgu = res.gu;
+                                pdn = res.dn;
+                                if (res.hit) step_timing.cpu_pack_hits += 1 else step_timing.cpu_pack_misses += 1;
+                            }
+                        }
+                        coexec_jobs[ui] = .{
+                            .record = info.ptr,
+                            .planes = info.planes,
+                            .slot_t0 = all_ent[ui][1],
+                            .slot_t1 = all_ent[ui][2],
+                            .packed_gu = pgu,
+                            .packed_dn = pdn,
+                        };
+                    }
+                    step_timing.cpu_unpack_ns += pack_ns;
+                    const um_gpu = eng.ec.b_union_hit.asU32();
+                    for (0..n_gpu) |gi| {
+                        um_gpu[gi * 4 + 0] = all_ent[n_cpu + gi][0];
+                        um_gpu[gi * 4 + 1] = all_ent[n_cpu + gi][1];
+                        um_gpu[gi * 4 + 2] = all_ent[n_cpu + gi][2];
+                        um_gpu[gi * 4 + 3] = 0;
+                    }
+                    coexec_n_cpu = n_cpu;
+                    coexec_n_gpu = n_gpu;
+
+                    if (c.tf_vk_l0_begin_coexec(eng.vk) != 0) return error.VkBeginFailed;
+                    if (ls.ts_sh_gua) eng.bodyRotNb(eng.s_body_rot_mixed, eng.D, 2048, 2);
+                    if (n_gpu > 0) eng.tsRecordUpSet(L, true, n_gpu, 2, true, true);
+                    eng.dispatchSharedGuaBody(ls, 2, .m2, false);
+                    c.tf_vk_l0_barrier(eng.vk);
+                    if (n_gpu > 0) eng.tsRecordDownSet(L, true, n_gpu, 2, true);
+                    const sh_dn_fused = eng.dispatchShDownM2Nb(ls);
+                    if (!sh_dn_fused and eng.hasLoraShDown(L)) {
+                        c.tf_vk_l0_barrier(eng.vk);
+                        eng.dispatchLoraShDownB(ls, 2, false, false);
+                    }
+                    if (c.tf_vk_l0_end_coexec(eng.vk) != 0) return error.VkSubmitFailed;
+
+                    if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
+                    if (gp_any) {
+                        c.tf_vk_l0_ts_reset(eng.vk, ts_reset_n);
+                        c.tf_vk_l0_ts(eng.vk, 0);
+                        c.tf_vk_l0_ts(eng.vk, 1);
+                    }
+                    eng.dispatchMoeCombine(@intCast(L), 2, false);
+                    if (!fuse_wb) {
+                        const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+                        c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
+                    }
+                    if (gp_any) c.tf_vk_l0_ts(eng.vk, 2);
+                    coexec_pending = true;
+                }
+            } else if (use_cpu_int8) {
+                // Legacy 2-submit CPU INT8 path (kept for direct A/B against TF_VK_CPU_INT8_COEXEC=1).
+                if (bg_still_running) eng.ec.waitBgPrefetch(&eng.r);
+                const st_d0: u64 = if (st_on) nowNs() else 0;
+                const n_uniq = try eng.ec.demandUnionM2(&eng.r, L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK]);
+                check_miss_n = n_uniq;
+                st_d1 = if (st_on) nowNs() else 0;
+                if (st_on) step_timing.demand_ns += st_d1 - st_d0;
+
+                const um = eng.ec.b_union.asU32();
+                const raw_cpu: usize = if (eng.cpu_int8_k == 0 or eng.cpu_int8_k >= n_uniq) n_uniq else eng.cpu_int8_k;
+                const n_cpu: usize = @min(@as(usize, 16), raw_cpu);
+                const n_gpu: usize = n_uniq - n_cpu;
+                if (eng.cpu_pack_cache) |*cpc| cpc.beginLayer();
+                var pack_ns: u64 = 0;
+                for (0..n_cpu) |ui| {
+                    const sl: usize = um[ui * 4 + 0];
+                    const info = eng.ec.tsSlotPtrAndPlanes(sl);
+                    var pgu: ?[*]const u8 = null;
+                    var pdn: ?[*]const u8 = null;
+                    if (eng.cpu_pack_cache) |*cpc| {
+                        const key = eng.ec.slot_key[sl];
+                        if (key >= 0) {
+                            const res = cpc.getOrPack(key, info.ptr, info.planes, &pack_ns);
+                            pgu = res.gu;
+                            pdn = res.dn;
+                            if (res.hit) step_timing.cpu_pack_hits += 1 else step_timing.cpu_pack_misses += 1;
+                        }
+                    }
+                    coexec_jobs[ui] = .{
+                        .record = info.ptr,
+                        .planes = info.planes,
+                        .slot_t0 = um[ui * 4 + 1],
+                        .slot_t1 = um[ui * 4 + 2],
+                        .packed_gu = pgu,
+                        .packed_dn = pdn,
+                    };
+                }
+                step_timing.cpu_unpack_ns += pack_ns;
+                for (0..n_gpu) |gi| {
+                    const src = (n_cpu + gi) * 4;
+                    um[gi * 4 + 0] = um[src + 0];
+                    um[gi * 4 + 1] = um[src + 1];
+                    um[gi * 4 + 2] = um[src + 2];
+                    um[gi * 4 + 3] = 0;
+                }
+                if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
+                if (ls.ts_sh_gua) eng.bodyRotNb(eng.s_body_rot_mixed, eng.D, 2048, 2);
+                if (n_gpu > 0) eng.tsRecordUpSet(L, false, n_gpu, 2, true, true);
+                eng.dispatchSharedGuaBody(ls, 2, .m2, false);
+                c.tf_vk_l0_barrier(eng.vk);
+                if (n_gpu > 0) eng.tsRecordDownSet(L, false, n_gpu, 2, true);
+                const sh_dn_fused = eng.dispatchShDownM2Nb(ls);
+                if (!sh_dn_fused and eng.hasLoraShDown(L)) {
+                    c.tf_vk_l0_barrier(eng.vk);
+                    eng.dispatchLoraShDownB(ls, 2, false, false);
+                }
+                if (c.tf_vk_l0_submit_async(eng.vk) != 0) return error.VkSubmitFailed;
+                step_timing.cpu_submits += 1;
+                var cprof: c.TsCpuInt8Prof = .{};
+                if (n_cpu > 0) {
+                    const rc_cpu = c.ts_cpu_int8_run_step_jobs(
+                        eng.cpu_int8_ctx.?,
+                        eng.b_mixed.asU16().ptr,
+                        2,
+                        eng.D,
+                        eng.MI,
+                        eng.TK,
+                        eng.ts_rot_in,
+                        eng.ts_rot_mid,
+                        if (eng.ts_signs_in.len > 0) eng.ts_signs_in.ptr else null,
+                        if (eng.ts_signs_mid.len > 0) eng.ts_signs_mid.ptr else null,
+                        eng.cpu_int8_grain,
+                        eng.cpu_int8_layout,
+                        &coexec_jobs,
+                        @intCast(n_cpu),
+                        eng.b_ts_moe_ys.asU16().ptr,
+                        &cprof,
+                    );
+                    if (rc_cpu != 0) return error.VkSubmitFailed;
+                }
+                const t_sync0: u64 = nowNs();
+                if (c.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
+                step_timing.cpu_sync_ns += nowNs() - t_sync0;
+                step_timing.cpu_waits += 1;
+                step_timing.cpu_quant_ns += cprof.quant_ns;
+                step_timing.cpu_unpack_ns += cprof.unpack_ns;
+                step_timing.cpu_sum_ns += cprof.sum_ns;
+                step_timing.cpu_scale_ns += cprof.scale_ns;
+                step_timing.cpu_wall_ns += cprof.cpu_wall_ns;
+                step_timing.cpu_exp_cnt += n_cpu;
+                step_timing.gpu_exp_cnt += n_gpu;
+                step_timing.cpu_coexec_layers += 1;
+
+                if (c.tf_vk_l0_begin(eng.vk) != 0) return error.VkBeginFailed;
+                if (gp_any) {
+                    c.tf_vk_l0_ts_reset(eng.vk, ts_reset_n);
+                    c.tf_vk_l0_ts(eng.vk, 0);
+                    c.tf_vk_l0_ts(eng.vk, 1);
+                }
+                eng.dispatchMoeCombine(@intCast(L), 2, false);
+                const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+                c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
+                if (gp_any) c.tf_vk_l0_ts(eng.vk, 2);
+            } else if (use_hit_overlap) {
                 const st_d0: u64 = if (st_on) nowNs() else 0;
                 var sp: ExpertCache.SplitPlan = undefined;
                 var aux_submitted = false;
@@ -11165,7 +11968,8 @@ pub const VkQwen4Engine = struct {
                     @min(eng.chain_layers_max, @as(u32, 1))
                 else
                     @min(eng.chain_layers_max, @as(u32, 2));
-                if (use_hit_overlap and eng.q4_mode and (!eng.body_on or eng.body_all_ts) and can_chain_pf and !gp_any and eng.ts_check_left == 0 and max_chain_here > 0 and eng.s_chain_plan >= 0 and eng.s_route_topk_m2 >= 0) {
+                const allow_chain_here = use_hit_overlap and (!use_cpu_int8 or eng.cpu_int8_chain);
+                if (allow_chain_here and eng.q4_mode and (!eng.body_on or eng.body_all_ts) and can_chain_pf and !gp_any and eng.ts_check_left == 0 and max_chain_here > 0 and eng.s_chain_plan >= 0 and eng.s_route_topk_m2 >= 0) {
                     while (n_chained < max_chain_here) {
                         const Lc = L + 1 + n_chained;
                         if (Lc < 2 or Lc >= eng.mc.layers) break;
@@ -11192,7 +11996,9 @@ pub const VkQwen4Engine = struct {
                 eng.dispatchHcWbNormM2(eng.ts_final_down, eng.s_final_norm, if (fuse_wb) 1 else 0, 2);
                 eng.dispatchDenseM2(eng.ts_final_down, true, eng.s_final_down, eng.LR, eng.W, 0, 1, eng.LR);
                 eng.dispatchHcUpM2(eng.ts_final_up, eng.s_final_up, eng.s_final_up_t1);
+                if (gp and ts_reset_n >= 7) c.tf_vk_l0_ts(eng.vk, 4);
                 eng.dispatchLmHeadM2();
+                if (gp and ts_reset_n >= 7) c.tf_vk_l0_ts(eng.vk, 5);
                 if (dry_n0 > 0 or dry_n1 > 0) {
                     if (dry_n0 > 0) {
                         const pc_d0: PcDry = .{ .count = dry_n0, .vocab = eng.VOCAB };
@@ -11204,6 +12010,7 @@ pub const VkQwen4Engine = struct {
                     }
                     c.tf_vk_l0_barrier(eng.vk);
                 }
+                if (gp and ts_reset_n >= 7) c.tf_vk_l0_ts(eng.vk, 6);
                 const pc_am: PcArgmax = .{ .vocab = eng.VOCAB };
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P1, eng.s_argmax_p1_t1, &pc_am, @sizeOf(PcArgmax), 256, 1, 1);
@@ -11212,22 +12019,88 @@ pub const VkQwen4Engine = struct {
                 c.tf_vk_l0_dispatch_nb(eng.vk, c.VK_PIPE_ARGMAX_P2, eng.s_argmax_p2_t1, &pc_am, 0, 1, 1, 1);
             }
             if (gp_any) c.tf_vk_l0_ts(eng.vk, 3);
-            const st_s0: u64 = if (st_on) nowNs() else 0;
+            const st_s0: u64 = if (st_on or coexec_pending) nowNs() else 0;
             if (st_on) step_timing.record_ns += st_s0 - st_d1;
-            if (do_pf_l and eng.async_pf and eng.ec.n_bg > 0) {
+            if (coexec_pending) {
+                const t_l0: u64 = nowNs();
+                if (do_pf_l and eng.async_pf and eng.ec.n_bg > 0) {
+                    const st_p0: u64 = if (st_on) nowNs() else 0;
+                    eng.ec.launchPrefetchPlan(&eng.r, L + 1, &pf_plan, true);
+                    if (st_on) step_timing.prefetch_ns += nowNs() - st_p0;
+                }
+                var coexec_seq: u64 = 0;
+                if (c.tf_vk_l0_submit_coexec_async(eng.vk, &coexec_seq) != 0) return error.VkSubmitFailed;
+                step_timing.cpu_launch_ns += nowNs() - t_l0;
+                step_timing.cpu_submits += 1;
+
+                var cprof: c.TsCpuInt8Prof = .{};
+                if (coexec_n_cpu > 0) {
+                    const rc_cpu = c.ts_cpu_int8_run_step_jobs(
+                        eng.cpu_int8_ctx.?,
+                        eng.b_mixed.asU16().ptr,
+                        2,
+                        eng.D,
+                        eng.MI,
+                        eng.TK,
+                        eng.ts_rot_in,
+                        eng.ts_rot_mid,
+                        if (eng.ts_signs_in.len > 0) eng.ts_signs_in.ptr else null,
+                        if (eng.ts_signs_mid.len > 0) eng.ts_signs_mid.ptr else null,
+                        eng.cpu_int8_grain,
+                        eng.cpu_int8_layout,
+                        &coexec_jobs,
+                        @intCast(coexec_n_cpu),
+                        eng.b_ts_moe_ys.asU16().ptr,
+                        &cprof,
+                    );
+                    if (rc_cpu != 0) return error.VkSubmitFailed;
+                }
+                var gpu_was_idle: c_int = 0;
+                if (c.tf_vk_l0_signal_coexec(eng.vk, coexec_seq, &gpu_was_idle) != 0) return error.VkSubmitFailed;
+                if (do_pf_l and !(eng.async_pf and eng.ec.n_bg > 0)) {
+                    const st_p0: u64 = if (st_on) nowNs() else 0;
+                    eng.ec.launchPrefetchPlan(&eng.r, L + 1, &pf_plan, false);
+                    if (st_on) step_timing.prefetch_ns += nowNs() - st_p0;
+                }
+                const t_sync0: u64 = nowNs();
+                if (c.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
+                step_timing.cpu_sync_ns += nowNs() - t_sync0;
+                step_timing.cpu_waits += 1;
+                step_timing.cpu_quant_ns += cprof.quant_ns;
+                step_timing.cpu_unpack_ns += cprof.unpack_ns;
+                step_timing.cpu_sum_ns += cprof.sum_ns;
+                step_timing.cpu_scale_ns += cprof.scale_ns;
+                step_timing.cpu_wall_ns += cprof.cpu_wall_ns;
+                step_timing.cpu_exp_cnt += coexec_n_cpu;
+                step_timing.gpu_exp_cnt += coexec_n_gpu;
+                step_timing.cpu_coexec_layers += 1;
+                if (gpu_was_idle != 0) step_timing.cpu_gpu_idle_layers += 1;
+            } else if (do_pf_l and eng.async_pf and eng.ec.n_bg > 0) {
                 // Start background prefetch BEFORE submit_async so K2S[old_key]=-1 is visible to ts_chain_plan_m2!
                 const st_p0: u64 = if (st_on) nowNs() else 0;
                 eng.ec.launchPrefetchPlan(&eng.r, L + 1, &pf_plan, true);
                 if (st_on) step_timing.prefetch_ns += nowNs() - st_p0;
                 if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
+                if (use_cpu_int8) {
+                    step_timing.cpu_submits += 1;
+                    step_timing.cpu_waits += 1;
+                }
             } else if (do_pf_l) {
                 if (c.tf_vk_l0_submit_async(eng.vk) != 0) return error.VkSubmitFailed;
                 const st_p0: u64 = if (st_on) nowNs() else 0;
                 eng.ec.launchPrefetchPlan(&eng.r, L + 1, &pf_plan, false);
                 if (st_on) step_timing.prefetch_ns += nowNs() - st_p0;
                 if (c.tf_vk_l0_wait(eng.vk) != 0) return error.VkSubmitFailed;
+                if (use_cpu_int8) {
+                    step_timing.cpu_submits += 1;
+                    step_timing.cpu_waits += 1;
+                }
             } else {
                 if (c.tf_vk_l0_submit_wait(eng.vk) != 0) return error.VkSubmitFailed;
+                if (use_cpu_int8) {
+                    step_timing.cpu_submits += 1;
+                    step_timing.cpu_waits += 1;
+                }
             }
             if (st_on) {
                 step_timing.gpu_ns += nowNs() - st_s0;
@@ -11240,12 +12113,20 @@ pub const VkQwen4Engine = struct {
                     if (gp) {
                         step_timing.gp_up += tms[1];
                         step_timing.gp_moe += tms[2];
-                        step_timing.gp_front += tms[3] - tms[2];
-                        if (nq >= 7) {
-                            step_timing.gp_pre += tms[4] - tms[2];
-                            step_timing.gp_attn += tms[5] - tms[4];
-                            step_timing.gp_mlpmix += tms[6] - tms[5];
-                            step_timing.gp_router += tms[3] - tms[6];
+                        if (L + 1 < eng.mc.layers) {
+                            step_timing.gp_front += tms[3] - tms[2];
+                            if (nq >= 7) {
+                                step_timing.gp_pre += tms[4] - tms[2];
+                                step_timing.gp_attn += tms[5] - tms[4];
+                                step_timing.gp_mlpmix += tms[6] - tms[5];
+                                step_timing.gp_router += tms[3] - tms[6];
+                            }
+                        } else if (want_logits and nq >= 7) {
+                            step_timing.gp_head_mix += tms[4] - tms[2];
+                            step_timing.gp_head_lm += tms[5] - tms[4];
+                            step_timing.gp_head_dry += tms[6] - tms[5];
+                            step_timing.gp_head_argmax += tms[3] - tms[6];
+                            step_timing.gp_head_steps += 1;
                         }
                         if (L == 0) step_timing.gp_steps += 1;
                     }
@@ -11296,6 +12177,7 @@ pub const VkQwen4Engine = struct {
                         eng.ec.hits += 1;
                     }
                     advance += 1;
+                    if (use_cpu_int8) step_timing.cpu_chained_layers += 1;
                 }
             }
             L += advance;
@@ -11348,6 +12230,9 @@ pub const VkQwen4Engine = struct {
             }
         }
         if (eng.ts_check_left > 0) eng.ts_check_left -= 1;
+        if (eng.ts_on and eng.cpu_int8_mode != 0 and eng.cpu_int8_ctx != null and !eng.hasHereticMoeCol() and !eng.ec.ts_has_bitcos) {
+            step_timing.cpu_steps += 1;
+        }
         eng.pf_gate.observeStep(eng.ec.misses -| st_miss0);
         if (loraTimingOn(eng)) {
             lora_timing.path_tag = "m2";
@@ -11899,6 +12784,7 @@ pub const VkQwen4Engine = struct {
         const ple_dim: usize = eng.mc.ple_dim;
 
         const do_prof = (std.c.getenv("TF_VK_PROFILE") != null);
+        var hmx_i8_prof: c.TsHmxInt8Prof = .{};
         const t_ple0: u64 = if (do_prof) nowNs() else 0;
         var t_ple_io_ns: u64 = 0;
 
@@ -13210,7 +14096,125 @@ pub const VkQwen4Engine = struct {
                     break :blk 4;
                 };
                 const moe_tile_cap: u32 = if (eng.ts_on and ck.moe_idot_on) 8 else 4;
-                for (0..n_batches) |bi| {
+                const layer_hmx_int8 = eng.hmx_int8_on and eng.ts_on and !eng.hasSidecarsForLayer(L) and !eng.ec.ts_has_bitcos;
+                if (layer_hmx_int8 and eng.hmx_int8_layer_batch) {
+                    // Single-call-per-layer NPU INT8 batching:
+                    // Load all layer-L experts once, run M < min_m remainder on GPU async, and execute ALL M >= min_m
+                    // experts in ONE FastRPC call (gemm_ts_int8_batch) concurrently on Hexagon CDSP!
+                    const tbl0: u64 = if (do_prof) nowNs() else 0;
+                    const np_all = try eng.ec.demandChunk(&eng.r, L, order[0..n_u], &counts, ck.pin_list[total_pin..]);
+                    if (do_prof) t_b_load_ns += nowNs() - tbl0;
+                    total_pin += np_all;
+
+                    const tiles_u32 = ck.b_moe_tiles.asU32();
+                    var nb_tiles: u32 = 0;
+                    var gpu_exp_cnt: u32 = 0;
+                    var bex_layer: [256]c.TsHmxBatchExpert = undefined;
+                    var n_npu_e: usize = 0;
+                    for (order[0..n_u]) |e| {
+                        const sl = k2s[e];
+                        if (sl < 0) return error.ExpertNotResident;
+                        if (counts[e] >= eng.hmx_int8_min_m) {
+                            const info = eng.ec.tsSlotPtrAndPlanes(@intCast(sl));
+                            bex_layer[n_npu_e] = .{
+                                .record = info.ptr,
+                                .planes = info.planes,
+                                .pairs_xy = pairs_u32.ptr + @as(usize, exp_off[e]) * 2,
+                                .m = counts[e],
+                            };
+                            n_npu_e += 1;
+                        } else {
+                            gpu_exp_cnt += 1;
+                            var pos_e: u32 = exp_off[e];
+                            var rem_e: u32 = counts[e];
+                            while (rem_e > 0) {
+                                const cnt: u32 = @min(rem_e, moe_tile_cap);
+                                tiles_u32[nb_tiles * 4 + 0] = @intCast(sl);
+                                tiles_u32[nb_tiles * 4 + 1] = pos_e;
+                                tiles_u32[nb_tiles * 4 + 2] = cnt;
+                                tiles_u32[nb_tiles * 4 + 3] = 0;
+                                nb_tiles += 1;
+                                pos_e += cnt;
+                                rem_e -= cnt;
+                            }
+                        }
+                    }
+                    hmx_i8_prof.gpu_experts += gpu_exp_cnt;
+
+                    if (gpu_in_flight) {
+                        const tgw0: u64 = nowNs();
+                        if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                        const dt_w = nowNs() - tgw0;
+                        if (do_prof) t_b_gpu_wait_ns += dt_w;
+                        hmx_i8_prof.sync_ns += dt_w;
+                        gpu_in_flight = false;
+                    }
+
+                    // Submit GPU remainder experts (M < min_m) async so they overlap with the single NPU batch call!
+                    if (nb_tiles > 0) {
+                        if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                        if (ck.moe_idot_on) {
+                            const pc_gu: PcTsMbV2 = .{ .n_tiles = nb_tiles, .n = eng.MI, .k = eng.D };
+                            const pc_dn: PcTsMbV2 = .{ .n_tiles = nb_tiles, .n = eng.D, .k = eng.MI };
+                            const pr_mid: PcTsRot = .{ .len = eng.MI, .n = eng.ts_rot_mid, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_mid))) };
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_GATE_UP_IDOT_V2_MB, ck.s_moe_gus_idot_mb, &pc_gu, @sizeOf(PcTsMbV2), (eng.MI + 63) / 64, nb_tiles, 1);
+                            if (canFusePrefillRotQ8(ck, eng.ts_rot_mid)) {
+                                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_F32_Q8, ck.s_ts_rot_mid_q8_mb, &pr_mid, @sizeOf(PcTsRot), eng.MI / 128, n_tok_c * eng.TK, 1);
+                            } else {
+                                c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_F32, ck.s_ts_rot_mid_mb, &pr_mid, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, n_tok_c * eng.TK, 1);
+                                eng.dispatchPrefillTsQuant(ck.s_ts_quant_h_mb, n_tok_c * eng.TK, eng.MI, ck.moe_idot_grain);
+                            }
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_DOWN_IDOT_V2_MB, ck.s_moe_down_idot_mb, &pc_dn, @sizeOf(PcTsMbV2), (eng.D + 63) / 64, nb_tiles, 1);
+                        } else {
+                            const pc_gu: PcTsMb = .{ .n_tiles = nb_tiles, .n = eng.MI, .k = eng.D };
+                            const pc_dn: PcTsMb = .{ .n_tiles = nb_tiles, .n = eng.D, .k = eng.MI };
+                            const pr_mid: PcTsRot = .{ .len = eng.MI, .n = eng.ts_rot_mid, .inv_sqrt_n = 1.0 / @sqrt(@as(f32, @floatFromInt(eng.ts_rot_mid))) };
+                            c.tf_vk_l0_dispatch(vk, eng.tsPipeGuMb(), ck.s_moe_gus_mb, &pc_gu, @sizeOf(PcTsMb), (eng.MI + 1) / 2, nb_tiles, 1);
+                            c.tf_vk_l0_dispatch(vk, c.VK_PIPE_TS_ROT_F32, ck.s_ts_rot_mid_mb, &pr_mid, @sizeOf(PcTsRot), eng.MI / eng.ts_rot_mid, n_tok_c * eng.TK, 1);
+                            c.tf_vk_l0_dispatch(vk, eng.tsPipeDnMb(), ck.s_moe_down_mb, &pc_dn, @sizeOf(PcTsMb), (eng.D + 3) / 4, nb_tiles, 1);
+                        }
+                        if (c.tf_vk_l0_submit_async(vk) != 0) return error.VkSubmitFailed;
+                        gpu_in_flight = true;
+                    }
+
+                    if (n_npu_e > 0) {
+                        const rc_npu = c.ts_hmx_int8_run_batch_bf16(
+                            ck.b_moe_x_mb.asU16().ptr,
+                            n_tok_c,
+                            &bex_layer,
+                            @intCast(n_npu_e),
+                            eng.D,
+                            eng.MI,
+                            eng.ts_rot_in,
+                            eng.ts_rot_mid,
+                            if (eng.ts_signs_in.len > 0) eng.ts_signs_in.ptr else null,
+                            if (eng.ts_signs_mid.len > 0) eng.ts_signs_mid.ptr else null,
+                            eng.hmx_int8_grain,
+                            eng.hmx_int8_pass_mode,
+                            @intFromBool(eng.hmx_int8_merge64),
+                            ck.b_moe_ys_mb.asU16().ptr,
+                            &hmx_i8_prof,
+                        );
+                        if (rc_npu != 0) return error.HmxGemmFailed;
+                    }
+
+                    if (gpu_in_flight) {
+                        const tgw1: u64 = nowNs();
+                        if (c.tf_vk_l0_wait(vk) != 0) return error.VkSubmitFailed;
+                        const dt_w = nowNs() - tgw1;
+                        if (do_prof) t_b_gpu_wait_ns += dt_w;
+                        hmx_i8_prof.sync_ns += dt_w;
+                        gpu_in_flight = false;
+                    }
+
+                    if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
+                    eng.dispatchMoeCombine(ls.layer_idx, n_tok_c, true);
+                    const pc_wb_mb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
+                    c.tf_vk_l0_dispatch(vk, c.VK_PIPE_WRITEBACK_M2, ck.s_wb_mb, &pc_wb_mb, @sizeOf(PcWbM2), eng.D / 128, eng.S, n_tok_c);
+                    const tgw2: u64 = if (do_prof) nowNs() else 0;
+                    if (c.tf_vk_l0_submit_wait(vk) != 0) return error.VkSubmitFailed;
+                    if (do_prof) t_b_gpu_wait_ns += nowNs() - tgw2;
+                } else for (0..n_batches) |bi| {
                     const b0 = (bi * n_u) / n_batches;
                     const b1 = ((bi + 1) * n_u) / n_batches;
                     const tbl0: u64 = if (do_prof) nowNs() else 0;
@@ -13225,12 +14229,20 @@ pub const VkQwen4Engine = struct {
                     const batch_pair_off: u32 = if (b0 < b1) exp_off[order[b0]] else 0;
                     var batch_pair_cnt: u32 = 0;
                     var nb_tiles: u32 = 0;
+                    var npu_eids: [256]u32 = undefined;
+                    var n_npu_b: usize = 0;
                     for (order[b0..b1]) |e| {
                         const sl = k2s[e];
                         if (sl < 0) return error.ExpertNotResident;
+                        batch_pair_cnt += counts[e];
+                        if (layer_hmx_int8 and counts[e] >= eng.hmx_int8_min_m) {
+                            npu_eids[n_npu_b] = e;
+                            n_npu_b += 1;
+                            continue;
+                        }
+                        if (layer_hmx_int8) hmx_i8_prof.gpu_experts += 1;
                         var pos_e: u32 = exp_off[e];
                         var rem_e: u32 = counts[e];
-                        batch_pair_cnt += rem_e;
                         while (rem_e > 0) {
                             const cnt: u32 = @min(rem_e, moe_tile_cap);
                             tiles_u32[nb_tiles * 4 + 0] = @intCast(sl);
@@ -13240,6 +14252,61 @@ pub const VkQwen4Engine = struct {
                             nb_tiles += 1;
                             pos_e += cnt;
                             rem_e -= cnt;
+                        }
+                    }
+
+                    if (n_npu_b > 0) {
+                        if (eng.hmx_int8_batch) {
+                            var bex_b: [256]c.TsHmxBatchExpert = undefined;
+                            for (npu_eids[0..n_npu_b], 0..) |e, bi_e| {
+                                const sl: usize = @intCast(k2s[e]);
+                                const info = eng.ec.tsSlotPtrAndPlanes(sl);
+                                bex_b[bi_e] = .{
+                                    .record = info.ptr,
+                                    .planes = info.planes,
+                                    .pairs_xy = pairs_u32.ptr + @as(usize, exp_off[e]) * 2,
+                                    .m = counts[e],
+                                };
+                            }
+                            const rc_npu = c.ts_hmx_int8_run_batch_bf16(
+                                ck.b_moe_x_mb.asU16().ptr,
+                                n_tok_c,
+                                &bex_b,
+                                @intCast(n_npu_b),
+                                eng.D,
+                                eng.MI,
+                                eng.ts_rot_in,
+                                eng.ts_rot_mid,
+                                if (eng.ts_signs_in.len > 0) eng.ts_signs_in.ptr else null,
+                                if (eng.ts_signs_mid.len > 0) eng.ts_signs_mid.ptr else null,
+                                eng.hmx_int8_grain,
+                                eng.hmx_int8_pass_mode,
+                                @intFromBool(eng.hmx_int8_merge64),
+                                ck.b_moe_ys_mb.asU16().ptr,
+                                &hmx_i8_prof,
+                            );
+                            if (rc_npu != 0) return error.HmxGemmFailed;
+                        } else for (npu_eids[0..n_npu_b]) |e| {
+                            const sl: usize = @intCast(k2s[e]);
+                            const info = eng.ec.tsSlotPtrAndPlanes(sl);
+                            const rc_npu = c.ts_hmx_int8_run_expert_grouped_bf16(
+                                ck.b_moe_x_mb.asU16().ptr,
+                                pairs_u32.ptr + @as(usize, exp_off[e]) * 2,
+                                counts[e],
+                                info.ptr,
+                                info.planes,
+                                eng.D,
+                                eng.MI,
+                                eng.ts_rot_in,
+                                eng.ts_rot_mid,
+                                if (eng.ts_signs_in.len > 0) eng.ts_signs_in.ptr else null,
+                                if (eng.ts_signs_mid.len > 0) eng.ts_signs_mid.ptr else null,
+                                eng.hmx_int8_grain,
+                                eng.hmx_int8_pass_mode,
+                                ck.b_moe_ys_mb.asU16().ptr,
+                                &hmx_i8_prof,
+                            );
+                            if (rc_npu != 0) return error.HmxGemmFailed;
                         }
                     }
 
@@ -13710,6 +14777,42 @@ pub const VkQwen4Engine = struct {
                 t_c_routed_ns / 1_000_000,
                 (t_c_ns -| t_c_routed_ns) / 1_000_000,
                 t_mtp_ns / 1_000_000,
+            });
+        }
+        if (eng.hmx_int8_on) {
+            const avg_m_exp: f64 = if (hmx_i8_prof.npu_experts > 0)
+                @as(f64, @floatFromInt(hmx_i8_prof.npu_rows)) / @as(f64, @floatFromInt(hmx_i8_prof.npu_experts))
+            else
+                0.0;
+            const avg_m_call: f64 = if (hmx_i8_prof.rpc_calls > 0)
+                @as(f64, @floatFromInt(hmx_i8_prof.npu_rows)) / @as(f64, @floatFromInt(hmx_i8_prof.rpc_calls))
+            else
+                0.0;
+            const tot_kcyc = hmx_i8_prof.dsp_prep_in_kcyc + hmx_i8_prof.dsp_unpack_kcyc + hmx_i8_prof.dsp_hmx_kcyc + hmx_i8_prof.dsp_readout_kcyc + hmx_i8_prof.dsp_prep_mid_kcyc;
+            const pct = struct {
+                fn f(part: u64, tot: u64) f64 {
+                    return if (tot > 0) @as(f64, @floatFromInt(part)) * 100.0 / @as(f64, @floatFromInt(tot)) else 0.0;
+                }
+            }.f;
+            std.debug.print("VK_HMX_INT8_PROF tok={d} stage={d}ms rpc_wall={d}ms scatter={d}ms sync={d}ms npu_exp={d} gpu_exp={d} npu_rows={d} rpc_calls={d} avg_m={d:.1} rows_per_call={d:.1} selftest={d} zc={d} dsp_pct(prep_in={d:.1} unpack={d:.1} hmx={d:.1} readout={d:.1} prep_mid={d:.1})\n", .{
+                toks.len,
+                hmx_i8_prof.stage_ns / 1_000_000,
+                hmx_i8_prof.dsp_sum_ns / 1_000_000,
+                hmx_i8_prof.scale_ns / 1_000_000,
+                hmx_i8_prof.sync_ns / 1_000_000,
+                hmx_i8_prof.npu_experts,
+                hmx_i8_prof.gpu_experts,
+                hmx_i8_prof.npu_rows,
+                hmx_i8_prof.rpc_calls,
+                avg_m_exp,
+                avg_m_call,
+                hmx_i8_prof.selftest_status,
+                hmx_i8_prof.zero_copy_ok,
+                pct(hmx_i8_prof.dsp_prep_in_kcyc, tot_kcyc),
+                pct(hmx_i8_prof.dsp_unpack_kcyc, tot_kcyc),
+                pct(hmx_i8_prof.dsp_hmx_kcyc, tot_kcyc),
+                pct(hmx_i8_prof.dsp_readout_kcyc, tot_kcyc),
+                pct(hmx_i8_prof.dsp_prep_mid_kcyc, tot_kcyc),
             });
         }
     }

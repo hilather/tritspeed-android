@@ -267,6 +267,17 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
     "$out/vk_pipe_cache_test"
+    echo "c test tests/ts_int8_ref_test.c"
+    "$ZIG" cc -O2 -ffp-contract=off -Wall -Wextra -Werror tests/ts_int8_ref_test.c engine/vulkan_m1/ts_int8_ref.c -lm -o "$out/ts_int8_ref_test"
+    "$out/ts_int8_ref_test"
+    echo "c test tests/ts_cpu_int8_test.c"
+    "$ZIG" cc -O2 -ffp-contract=off -Wall -Wextra -Werror tests/ts_cpu_int8_test.c engine/vulkan_m1/ts_cpu_int8.c engine/vulkan_m1/ts_int8_ref.c -lm -lpthread -o "$out/ts_cpu_int8_test"
+    "$out/ts_cpu_int8_test"
+    echo "zig test engine/vulkan_m1/cpu_pack_cache.zig"
+    "$ZIG" test -lc engine/vulkan_m1/cpu_pack_cache.zig -cflags -ffp-contract=off -- engine/vulkan_m1/ts_int8_ref.c engine/vulkan_m1/ts_cpu_int8.c -lm -lpthread
+    echo "c test tests/ts_hmx_int8_test.c"
+    "$ZIG" cc -O2 -ffp-contract=off -Wall -Wextra -Werror tests/ts_hmx_int8_test.c engine/vulkan_m1/ts_hmx_int8.c engine/vulkan_m1/ts_int8_ref.c engine/vulkan_m1/vk_hmx_bridge.c -lm -lpthread -o "$out/ts_hmx_int8_test"
+    "$out/ts_hmx_int8_test"
     if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_idot_v2_mb.spv ] && [ -f /usr/lib/libvulkan.so -o -f /usr/lib/x86_64-linux-gnu/libvulkan.so.1 -o -f /usr/lib/libvulkan.so.1 ]; then
         vk_inc=""
         if [ ! -f /usr/include/vulkan/vulkan.h ]; then

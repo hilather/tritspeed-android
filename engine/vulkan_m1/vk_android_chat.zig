@@ -1178,6 +1178,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             i, think_ms, first_answer_ms, prefill_ms, acc_think, acc_think + rej_think, t_acc - acc_think, (t_acc + t_rej) - (acc_think + rej_think),
         });
     } else std.debug.print("VK_THINK_SPLIT think_tokens=none generated={d}\n", .{gen_n});
+    eng.flushStepTiming();
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
