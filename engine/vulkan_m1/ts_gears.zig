@@ -787,15 +787,15 @@ pub fn decodeBitcos1_0ToPtq1_0RowsSimd(
             out[0..16].* = q0 +% @as(V16u8, @truncate(d0));
 
             // Part 1: 8 bytes via 8-wide u8 Horner + exact pure-u16 ceil(q*256/243).
-            const u0: V8u8 = trits[80..88].*;
-            const u1: V8u8 = trits[88..96].*;
-            const u2: V8u8 = trits[96..104].*;
-            const u3: V8u8 = trits[104..112].*;
-            const u4: V8u8 = trits[112..120].*;
-            var q1: V8u8 = u0 +% u0 +% u0 +% u1;
-            q1 = q1 +% q1 +% q1 +% u2;
-            q1 = q1 +% q1 +% q1 +% u3;
-            q1 = q1 +% q1 +% q1 +% u4;
+            const tu0: V8u8 = trits[80..88].*;
+            const tu1: V8u8 = trits[88..96].*;
+            const tu2: V8u8 = trits[96..104].*;
+            const tu3: V8u8 = trits[104..112].*;
+            const tu4: V8u8 = trits[112..120].*;
+            var q1: V8u8 = tu0 +% tu0 +% tu0 +% tu1;
+            q1 = q1 +% q1 +% q1 +% tu2;
+            q1 = q1 +% q1 +% q1 +% tu3;
+            q1 = q1 +% q1 +% q1 +% tu4;
             const q1_16: V8u16 = q1;
             const x1: V8u16 = q1_16 *% c13_8 +% c242_8;
             const d1: V8u16 = (x1 +% ((x1 *% c14_8) >> sh8_8)) >> sh8_8;
