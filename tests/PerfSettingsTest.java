@@ -166,6 +166,14 @@ public final class PerfSettingsTest {
         String[] tk = EngineSetup.topkEnv(true);
         check(tk != null && "6".equals(tk[0]) && "8".equals(tk[1]), "top-6 sets TF_VK_TOPK=6 and TF_VK_TOPK_NORM_K=8");
 
+        // Cross-turn prefill snapshot reuse policy: on by default for tool turns & follow-ups, off when switch disabled or non-tool plain turn
+        check(EngineSetup.shouldUseCrossTurnReuse(true, true, 0), "tool Round 0 captures snapshot for Round 1");
+        check(EngineSetup.shouldUseCrossTurnReuse(true, true, 1), "tool Round 1 reuses snapshot");
+        check(EngineSetup.shouldUseCrossTurnReuse(true, false, 1), "explicit follow-up round reuses snapshot");
+        check(!EngineSetup.shouldUseCrossTurnReuse(true, false, 0), "plain non-tool turn keeps PR 60 path");
+        check(!EngineSetup.shouldUseCrossTurnReuse(false, true, 0), "switch off disables Round 0 snapshot");
+        check(!EngineSetup.shouldUseCrossTurnReuse(false, true, 1), "switch off disables follow-up reuse");
+
         // Deterministic cache env (never reads live MemAvailable per turn -> prevents reload ping-pong)
         String[] cAuto4k = EngineSetup.cacheEnv(0, 0);
         check(cAuto4k[0] == null && cAuto4k[1] == null && "1".equals(cAuto4k[2]), "auto 4K cacheEnv");

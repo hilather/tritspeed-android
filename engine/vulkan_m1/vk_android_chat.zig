@@ -564,13 +564,16 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
 
     // Multi-turn KV/GDN prefix reuse:
     // - When TF_VK_CROSS_TURN_REUSE=1 (opt-in exact mode): ONLY roll back to a clean prefill-only
-    //   snapshot (taken before `<think>` when thinking is on, or at the even prefill body end before
-    //   any speculative decoded answer tokens when thinking is off). Re-reading decoded tokens via
+    //   snapshot (taken right before the trailing generation prompt `<|im_start|>assistant\n...`,
+    //   covering open `<think>`, closed `<think>\n\n</think>\n\n` stubs, tool_calls re-renders, and
+    //   BPE newline merges). Re-reading the generation prompt and decoded/re-rendered tokens via
     //   prefill keeps GDN pair parity and MoE/MTP state 100% bit-exact with a fresh full read.
     // - When TF_VK_CROSS_TURN_REUSE=0 (default): keep main/PR 60's exact suffix reuse unchanged.
     var prefill_start: usize = 0;
     var snapshot_pos: usize = 0;
     var snapshot_saved: usize = 0;
+    var snapshot_load_us: u64 = 0;
+    var snapshot_save_us: u64 = 0;
     const prev_len: usize = eng.stepped_len;
     const disable_reuse = blk: {
         if (std.c.getenv("TF_VK_DISABLE_PREFIX_REUSE")) |v| break :blk std.mem.span(v).len > 0 and std.mem.span(v)[0] == '1';
@@ -580,7 +583,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     try eng.syncExactMbPrefill(want_exact_reuse);
     const cross_turn = !disable_reuse and want_exact_reuse;
     if (cross_turn) {
+        const t_snap_load0 = nowNs();
         if (try eng.tryRollbackSnapshot(ids)) |spos| {
+            snapshot_load_us = (nowNs() - t_snap_load0) / 1_000;
             prefill_start = spos;
             snapshot_pos = spos;
             if (eng.has_mtp) {
@@ -781,7 +786,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         const seg1 = try prefillSegment(eng, ids, prefill_start, snap_target, false, true, chunk_max, false, &sha);
         chunked_tokens += seg1.chunked;
         if (seg1.aborted) return;
+        const t_snap_save0 = nowNs();
         if (eng.captureSnapshot(seg1.last_stream_idx)) |sp| {
+            snapshot_save_us = (nowNs() - t_snap_save0) / 1_000;
             snapshot_saved = sp;
         } else |err| {
             writeStderrLine("VK_SNAPSHOT_WARN capture failed: {s}\n", .{@errorName(err)});
@@ -814,7 +821,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const prefill_toks: u32 = @intCast(ids.len - prefill_start);
     const prefill_ms = (t_prefilled - t_loaded) / 1_000_000;
     const prefill_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(prefill_toks)) * 1000.0 / @as(f64, @floatFromInt(prefill_ms)) else 0.0;
-    writeStderrLine("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} snapshot_pos={d} snapshot_saved={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_expert_loads={d}\n", .{
+    writeStderrLine("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} snapshot_pos={d} snapshot_saved={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_expert_loads={d} snapshot_save_us={d} snapshot_load_us={d} snapshot_bytes={d}\n", .{
         (t_loaded - t_load0) / 1_000_000,
         prefill_toks,
         prefill_start,
@@ -826,6 +833,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         chunk_max,
         chunked_tokens,
         eng.ec.loads - loads_pre,
+        snapshot_save_us,
+        snapshot_load_us,
+        eng.snapshotBytes(),
     });
 
     var generated: std.ArrayList(u32) = .empty;

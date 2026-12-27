@@ -5080,6 +5080,7 @@ pub const VkQwen4Engine = struct {
     stepped_ids: [32768]u32 = undefined,
     stepped_len: u32 = 0,
     snap_ring: turn_snapshot.SnapshotRing = .{},
+    exact_prefill_active: bool = false,
     ts_exact_mb_ready: bool = false,
     ts_exact_mb_active: bool = false,
 
@@ -7090,6 +7091,7 @@ pub const VkQwen4Engine = struct {
             .want_cache_safe_clamp = envCacheSafeClamp(),
             .want_mtp_allowed = envMtpAllowed(),
             .want_pin_pct = envPinPct(),
+            .exact_prefill_active = envCrossTurnReuse(),
         };
         eng.ec.pinned = ck_pinned;
         if (ts_info) |t| {
@@ -7119,7 +7121,7 @@ pub const VkQwen4Engine = struct {
             eng.s_ts_dn_spec_miss = ts_sets[9];
             eng.ts_has_sidecars = t.has_sidecars;
             eng.ts_has_bitcos = t.has_bitcos;
-            eng.ts_exact_mb_active = envCrossTurnReuse();
+            eng.ts_exact_mb_active = eng.exact_prefill_active;
             eng.ts_exact_mb_ready = eng.ts_exact_mb_active and (eng.ck != null and eng.ck.?.moe_mb_on);
             eng.ts_layer_has_sc = t.layer_has_sc;
             eng.ts_max_gu_rank = t.max_gu_rank;
@@ -7983,6 +7985,10 @@ pub const VkQwen4Engine = struct {
         return eng.snap_ring.count();
     }
 
+    pub fn snapshotBytes(eng: *const VkQwen4Engine) usize {
+        return eng.snap_ring.allocatedBytes();
+    }
+
     /// Required token-index alignment for bit-exact cross-turn snapshots:
     /// - `chunk_max` (e.g. 512) when a chunk-size-thresholded / non-exact prefill path is active
     ///   (HMX, INT8 coop body, INT8 IDOT MoE, FP16 coop QSA, WY chunk GDN) or
@@ -8116,6 +8122,7 @@ pub const VkQwen4Engine = struct {
         eng.gdn_pending = meta.gdn_pending;
         eng.gdn_pending_undo = meta.gdn_pending_undo;
         eng.ple_tail_toks = meta.ple_tail_toks;
+        eng.mtp_hi_misses = 0;
         eng.ec.stage_count = 0;
         return meta.pos;
     }
@@ -9961,9 +9968,11 @@ pub const VkQwen4Engine = struct {
         return eng.ts_has_sidecars and layer_idx < eng.ts_layer_has_sc.len and eng.ts_layer_has_sc[layer_idx];
     }
 
-    /// Lazily activates or deactivates the exact (CNT-invariant) batched prefill TS MoE pipelines.
+    /// Lazily activates or deactivates the exact (CNT-invariant) batched prefill TS MoE pipelines
+    /// and consistent small-tail GPU batch prefill (`exact_prefill_active`).
     /// Decode (`moe_ptq_*_m2*` and speculative `moe_ptq_*_mb*`) ALWAYS stays on the fast PR 60 kernels.
     pub fn syncExactMbPrefill(eng: *VkQwen4Engine, want_exact: bool) !void {
+        eng.exact_prefill_active = want_exact;
         if (!eng.ts_on) {
             eng.ts_exact_mb_active = false;
             return;
@@ -12662,6 +12671,11 @@ pub const VkQwen4Engine = struct {
 
             // Phase A: attention / GDN half of layer L for every unit, in order (the recurrent state, the
             // KV cache and the conv banks advance unit by unit), then snapshot what the MLP half reads.
+            // In exact cross-turn reuse mode, keep GPU batch prefill active even for short post-snapshot
+            // Phase-2 tails (n_units = 1..7, i.e. 2..14 tokens) so they use the exact same MB reduction
+            // trees (q4_gemv_sn_mb / p953_gemv_mb / hc_up_mix_*_mb / shared_gate_up_act_*_mb) as a
+            // cold chunk instead of falling back to 64-lane M2 kernels.
+            const use_gpu_batch_a = ck.gpu_batch_on and ut == 2 and (n_units >= 8 or eng.exact_prefill_active);
             if (eng.hmx_prefill and ck.hmx_on and ut == 2 and n_units >= 8) {
                 const n_tok: u32 = @intCast(n_units * 2);
                 // A1 (GPU): PLE + Attn HC mix -> b_hmx_mixed[n_tok, D]
@@ -13049,7 +13063,7 @@ pub const VkQwen4Engine = struct {
             }
                 if (do_prof) t_a5_ns += nowNs() - tp4;
                 }
-            } else if (ck.gpu_batch_on and ut == 2 and n_units >= 8) {
+            } else if (use_gpu_batch_a) {
                 // Job 1 GPU chunk-wide Phase A batching (+ optional decode-once coop s8 dense body at n_tok >= coop_min_tok).
                 // Unified across BOTH Q4 and P953 dense bodies, including Stage 9 LoRA and Heretic hooks.
                 const n_tok: u32 = @intCast(n_units * 2);
@@ -13477,7 +13491,7 @@ pub const VkQwen4Engine = struct {
 
             // Phase B: union of the chunk's routed experts for layer L, loaded once and pinned.
             const tpb0: u64 = if (do_prof) nowNs() else 0;
-            const fast_a5 = ((eng.hmx_prefill and ck.hmx_on) or ck.gpu_batch_on) and ut == 2 and n_units >= 8 and !ls.has_ple and ck.hc_mb_on and !ck.batch_fb.hc_a5;
+            const fast_a5 = ((eng.hmx_prefill and ck.hmx_on and n_units >= 8) or use_gpu_batch_a) and ut == 2 and !ls.has_ple and ck.hc_mb_on and !ck.batch_fb.hc_a5;
             var counts: [256]u16 = @splat(0);
             var order: [256]u32 = undefined;
             var n_u: usize = 0;

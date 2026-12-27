@@ -38,6 +38,7 @@ final class EngineSetup {
     static final String PREF_PIN_PCT = "expert_pin_pct";         // 0..80, default 50
     static final String PREF_TOP6 = "experts_top6";              // default false: top-8 experts
     static final String PREF_HERETIC = "heretic_edit";           // default true: use the Heretic pack when present
+    static final String PREF_CROSS_TURN_REUSE = "cross_turn_reuse"; // default true: exact snapshot reuse on tool turns & follow-ups
     static final String PREF_PACE_MODE = "pace_mode";            // "auto" | "off" | "fixed"
     static final String PREF_PACE_FIXED_TPS = "pace_fixed_tps";  // 4..30, default 8
     static final String PREF_COOL_MODE = "cool_mode";            // Item 8: one-tap Cool mode (10 tok/s + 400 ms read pace)
@@ -469,6 +470,23 @@ final class EngineSetup {
         return prefs(c).getBoolean(PREF_HERETIC, true);
     }
 
+    /** Exact cross-turn prefill snapshot reuse for tool turns & follow-ups (on by default; switchable off). */
+    static boolean crossTurnReuseEnabled(Context c) {
+        return prefs(c).getBoolean(PREF_CROSS_TURN_REUSE, true);
+    }
+
+    /**
+     * Whether this generation should opt into exact cross-turn prefill snapshot reuse
+     * ({@code TF_VK_CROSS_TURN_REUSE=1}). Enabled by default for tool-capable turns (Round 0
+     * captures the pre-generation-prompt snapshot so Round 1+ follow-ups roll back and reuse
+     * the prompt instead of re-reading from token 0) and any follow-up round ({@code depth > 0});
+     * plain non-tool turns keep the unmodified PR 60 path, and {@code prefEnabled == false}
+     * disables it completely.
+     */
+    static boolean shouldUseCrossTurnReuse(boolean prefEnabled, boolean toolsEnabled, int depth) {
+        return prefEnabled && (toolsEnabled || depth > 0);
+    }
+
     // ---------- 5a: Pace cap ----------
 
     static String paceMode(Context c) {
@@ -603,6 +621,13 @@ final class EngineSetup {
     static void apply(Context c, boolean twoBitExperts, int maxTokens, String reasoningEffort,
                       Double dryMultiplierOverride, Integer dryAllowedOverride,
                       int maxCtxOverride, int extraVisionMb) {
+        apply(c, twoBitExperts, maxTokens, reasoningEffort, dryMultiplierOverride, dryAllowedOverride,
+                maxCtxOverride, extraVisionMb, false);
+    }
+
+    static void apply(Context c, boolean twoBitExperts, int maxTokens, String reasoningEffort,
+                      Double dryMultiplierOverride, Integer dryAllowedOverride,
+                      int maxCtxOverride, int extraVisionMb, boolean crossTurnReuse) {
         EngineCaps caps = EngineBridge.caps(modelPath(c));
         ModelCatalog.ModelEntry active = activeModel(c, caps);
         File activeDir = modelDir(c);
@@ -623,6 +648,7 @@ final class EngineSetup {
         try {
             Os.setenv("TF_VK_MAX_CTX", String.valueOf(effectiveMaxCtx), true);
             Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(maxTokens), true);
+            Os.setenv("TF_VK_CROSS_TURN_REUSE", crossTurnReuse ? "1" : "0", true);
             Os.setenv("TF_VK_EXP_Q2", effectiveTwoBit ? "1" : "0", true);
             Os.setenv("TF_VK_HMX_PREFILL", npu ? "1" : "0", true);
             if (useTernaryBody) {
