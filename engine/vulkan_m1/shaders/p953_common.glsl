@@ -43,6 +43,21 @@ vec4 p953_dec4_split_fp32(uint wa, int p0, int p1, uint wb, int p2, int p3) {
     return fma(trunc(f * 0.067), vec4(2.0), f);
 }
 
+// Branchless pure-integer vector +-17 decode (0-bit identical to p953_dec5 for all 27 P953 levels).
+// Emits ZERO OpSelectionMerge branches (unlike scalar ternary) and keeps +-17 fixup on the INT pipe
+// (freeing the FP32 FMA pipe on Adreno 840): (+15)^30 = +17, (-15)^30 = -17.
+vec4 p953_dec4_i17(uint w, int p0, int p1, int p2, int p3) {
+    ivec4 v = ivec4(bitfieldExtract(int(w), p0, 5), bitfieldExtract(int(w), p1, 5),
+                    bitfieldExtract(int(w), p2, 5), bitfieldExtract(int(w), p3, 5));
+    return vec4(mix(v, v ^ 30, equal(abs(v), ivec4(15))));
+}
+
+vec4 p953_dec4_split_i17(uint wa, int p0, int p1, uint wb, int p2, int p3) {
+    ivec4 v = ivec4(bitfieldExtract(int(wa), p0, 5), bitfieldExtract(int(wa), p1, 5),
+                    bitfieldExtract(int(wb), p2, 5), bitfieldExtract(int(wb), p3, 5));
+    return vec4(mix(v, v ^ 30, equal(abs(v), ivec4(15))));
+}
+
 vec4 p953_dec4(uint w, int p0, int p1, int p2, int p3) {
     return vec4(p953_dec5(w, p0), p953_dec5(w, p1), p953_dec5(w, p2), p953_dec5(w, p3));
 }

@@ -7,10 +7,11 @@
 // Layout (4 bindings, matching p953_gemv):
 //   - Q4[N, K/32] (uvec4): 32 x signed 4-bit nibbles per chunk (4.000 bpw, 16B coalesced burst).
 //     Values in [-7..+7] stored directly; nibble 0x8 (-8) marks an escape (|w| >= 8).
-//   - META[]: packed uint32 metadata buffer:
-//       [0 .. N*sc_stride)                SC[N, sc_stride] packed fp16 scale pairs (g=256)
-//       [N*sc_stride .. N*sc_stride + N)  ROW_OFF[N] starting 4-bit escape nibble index per row
-//       [N*sc_stride + N ..)              ESC[] packed 4-bit escape codes (+2 zero sentinel words)
+//   - META[]: packed uint32 metadata buffer (header supports shortlisted pc.n <= full_n!):
+//       [0..1]                                   HDR: META[0] = row_off_base, META[1] = esc_base
+//       [2 .. 2 + full_n*sc_stride)              SC[full_n, sc_stride] packed fp16 scale pairs (g=256)
+//       [row_off_base .. esc_base)               ROW_OFF[full_n] starting 4-bit escape nibble index per row
+//       [esc_base ..)                            ESC[] packed 4-bit escape codes (+2 zero sentinel words)
 //     Escape code e in [0..15]: bit 3 = sign (1=neg), bits 0..2 = idx into {8,9,11,12,14,17}.
 // Effective bpw = 4.078 + 4 * P(|w| >= 8) (~4.46-4.84 bpw on post-FWHT Gaussian weights, zero K=256/512 padding!).
 // Exact 32-lane xor_reduce32 and 32-weight FMA order -> 0 differing bits vs p953_gemv.comp!
@@ -119,15 +120,15 @@ void main() {
 
     uint K32 = pc.k >> 5u;
     uint sc_stride = (pc.k + 511u) >> 9u;
-    uint row_off_base = pc.n * sc_stride;
-    uint esc_base = row_off_base + pc.n;
+    uint row_off_base = META[0];
+    uint esc_base = META[1];
 
     uint c0 = col0;
     uint c1 = min(col0 + 1u, pc.n - 1u);
     uint q0_base = c0 * K32;
     uint q1_base = c1 * K32;
-    uint sc0_base = c0 * sc_stride;
-    uint sc1_base = c1 * sc_stride;
+    uint sc0_base = 2u + c0 * sc_stride;
+    uint sc1_base = 2u + c1 * sc_stride;
     uint eoff0 = META[row_off_base + c0];
     uint eoff1 = META[row_off_base + c1];
 

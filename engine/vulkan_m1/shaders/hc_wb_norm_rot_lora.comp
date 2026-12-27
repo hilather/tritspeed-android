@@ -14,7 +14,7 @@ layout(set = 0, binding = 1) readonly buffer BrBuf   { uvec4 BR8[]; };
 layout(set = 0, binding = 2) readonly buffer InjBuf  { uint16_t INJ[]; };
 layout(set = 0, binding = 3) readonly buffer NwBuf   { vec4 NW4[]; };
 layout(set = 0, binding = 4) writeonly buffer OutBuf { uvec4 OUT8[]; };
-layout(set = 0, binding = 5) readonly buffer SignBuf { int8_t SIGNS[]; };
+layout(set = 0, binding = 5) readonly buffer SignBuf { uint SIGNS4[]; };
 layout(set = 0, binding = 6) writeonly buffer RotBuf { vec4 ROT4[]; };
 layout(set = 0, binding = 7) readonly buffer LoraWBuf { uvec4 LORA_W4[]; }; // B_T [rank, hidden]
 layout(set = 0, binding = 8) readonly buffer LoraHBuf { float LORA_H[]; };  // H [n_tok, rank]
@@ -66,10 +66,12 @@ void fwht2048_and_store(uint tid, uint rot4_dst,
                         float v0, float v1, float v2, float v3,
                         float v4, float v5, float v6, float v7) {
     uint i0 = tid << 3u;
-    v0 *= float(SIGNS[i0 + 0u]); v1 *= float(SIGNS[i0 + 1u]);
-    v2 *= float(SIGNS[i0 + 2u]); v3 *= float(SIGNS[i0 + 3u]);
-    v4 *= float(SIGNS[i0 + 4u]); v5 *= float(SIGNS[i0 + 5u]);
-    v6 *= float(SIGNS[i0 + 6u]); v7 *= float(SIGNS[i0 + 7u]);
+    uint sg0 = SIGNS4[(tid << 1u) + 0u];
+    uint sg1 = SIGNS4[(tid << 1u) + 1u];
+    v0 *= float(bitfieldExtract(int(sg0), 0, 8));  v1 *= float(bitfieldExtract(int(sg0), 8, 8));
+    v2 *= float(bitfieldExtract(int(sg0), 16, 8)); v3 *= float(bitfieldExtract(int(sg0), 24, 8));
+    v4 *= float(bitfieldExtract(int(sg1), 0, 8));  v5 *= float(bitfieldExtract(int(sg1), 8, 8));
+    v6 *= float(bitfieldExtract(int(sg1), 16, 8)); v7 *= float(bitfieldExtract(int(sg1), 24, 8));
     float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
     float a4 = v4 + v5, a5 = v4 - v5, a6 = v6 + v7, a7 = v6 - v7;
     float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
@@ -220,10 +222,18 @@ void main() {
 
         float local_ss = fma(c7, c7, fma(c6, c6, fma(c5, c5, fma(c4, c4, fma(c3, c3, fma(c2, c2, fma(c1, c1, c0 * c0)))))));
         float p = xor_reduce32(local_ss);
-        if (lane == 0u) warp_part[warp] = p;
-        barrier();
-        float total = ((warp_part[0] + warp_part[1]) + (warp_part[2] + warp_part[3]))
-                    + ((warp_part[4] + warp_part[5]) + (warp_part[6] + warp_part[7]));
+        float total;
+        if (gl_SubgroupSize >= 64u) {
+            p += subgroupShuffleXor(p, 32u);
+            if ((tid & 63u) == 0u) warp_part[tid >> 6u] = p;
+            barrier();
+            total = (warp_part[0] + warp_part[1]) + (warp_part[2] + warp_part[3]);
+        } else {
+            if (lane == 0u) warp_part[warp] = p;
+            barrier();
+            total = ((warp_part[0] + warp_part[1]) + (warp_part[2] + warp_part[3]))
+                  + ((warp_part[4] + warp_part[5]) + (warp_part[6] + warp_part[7]));
+        }
         float inv = 1.0 / sqrt(total / 2048.0 + pc.eps);
 
         vec4 nw0 = NW4[nw4_base + (tid << 1u)];

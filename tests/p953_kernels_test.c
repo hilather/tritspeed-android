@@ -1342,7 +1342,7 @@ int main(void) {
             PcQ8M2 pc = { N, K, 2u, ACT, 4u, YS };
             tf_vk_l0_begin(vk);
             tf_vk_l0_dispatch(vk, 3, s_old, &pc, sizeof(pc), N, 1, 1);
-            tf_vk_l0_dispatch(vk, 25, s_new, &pc, sizeof(pc), (N + 3u) / 4u, 1, 1);
+            tf_vk_l0_dispatch(vk, 25, s_new, &pc, sizeof(pc), (N + 1u) / 2u, 1, 1);
             tf_vk_l0_submit_wait(vk);
             char lbl[64];
             snprintf(lbl, sizeof(lbl), "p953_gemv_sn_m2_v2==v1 (N=%u)", N);
@@ -1398,7 +1398,7 @@ int main(void) {
             tf_vk_l0_dispatch(vk, 12, s_r256, &pr256, sizeof(pr256), K / 256u, 2, 1);
             tf_vk_l0_dispatch(vk, 6,  s_u1,   &pcu,   sizeof(pcu),   (D + 7u) / 8u, 1, 1);
             tf_vk_l0_dispatch(vk, 12, s_r128, &pr128, sizeof(pr128), D / 128u, 2, 1);
-            tf_vk_l0_dispatch(vk, 26, s_u2,   &pcu,   sizeof(pcu),   (D + 31u) / 32u, 1, 1);
+            tf_vk_l0_dispatch(vk, 26, s_u2,   &pcu,   sizeof(pcu),   (D + 7u) / 8u, 1, 1);
             tf_vk_l0_dispatch(vk, 27, s_u3,   &pcur,  sizeof(pcur),  D / 128u, 1, 1);
             tf_vk_l0_submit_wait(vk);
 
@@ -1414,6 +1414,38 @@ int main(void) {
             printf("  hc_up_p953_rot TS_X==v1 (K=%-3u)   n=%-5zu bit_diffs=%-4zu %s\n",
                    K, (size_t)2 * D, tsx_diffs, tsx_diffs == 0 ? "PASS" : "FAIL");
             if (tsx_diffs != 0) return 1;
+        }
+        /* 11c-tail. hc_up_mix_p953_m2_v2 with non-multiple-of-8 D=260 (verifies uniform barrier + tail guard) */
+        {
+            const uint32_t D = 260u, S = 4u, K = 256u;
+            void *plow, *plrot, *pw, *pnrm, *ps256, *pmix1, *pmix2;
+            int32_t blow  = tf_vk_l0_alloc(vk, (size_t)2 * K * 2, &plow);
+            int32_t blrot = tf_vk_l0_alloc(vk, (size_t)2 * K * 4, &plrot);
+            int32_t bw    = tf_vk_l0_alloc(vk, (size_t)S * D * p953_row_bytes(K), &pw);
+            int32_t bnrm  = tf_vk_l0_alloc(vk, (size_t)2 * S * D * 2, &pnrm);
+            int32_t bs256 = tf_vk_l0_alloc(vk, 256u, &ps256);
+            int32_t bmix1 = tf_vk_l0_alloc(vk, (size_t)2 * D * 2, &pmix1);
+            int32_t bmix2 = tf_vk_l0_alloc(vk, (size_t)2 * D * 2, &pmix2);
+            for (size_t i = 0; i < (size_t)2 * K; ++i) ((uint16_t *)plow)[i] = f32_to_bf16(randf(-1.2f, 1.2f));
+            for (size_t i = 0; i < (size_t)2 * S * D; ++i) ((uint16_t *)pnrm)[i] = f32_to_bf16(randf(-1.0f, 1.0f));
+            for (uint32_t i = 0; i < 256u; ++i) ((int8_t *)ps256)[i] = (xorshift32() & 1u) ? 1 : -1;
+            gen_p953_matrix(S * D, K, (uint8_t *)pw, NULL);
+            int32_t br256[3] = { blow, bs256, blrot };
+            int32_t bu1[5]   = { blrot, bw, bw, bnrm, bmix1 };
+            int32_t bu2[6]   = { blow, bw, bw, bnrm, bs256, bmix2 };
+            int32_t s_r256 = tf_vk_l0_make_set(vk, 12, br256, 3);
+            int32_t s_u1   = tf_vk_l0_make_set(vk, 6,  bu1, 5);
+            int32_t s_u2   = tf_vk_l0_make_set(vk, 26, bu2, 6);
+            PcTsRot pr256 = { K, 256u, 1.0f / 16.0f };
+            PcUpMix pcu   = { D, S, K };
+            memset(pmix1, 0xA5, (size_t)2 * D * 2);
+            memset(pmix2, 0x5A, (size_t)2 * D * 2);
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, 12, s_r256, &pr256, sizeof(pr256), 1, 2, 1);
+            tf_vk_l0_dispatch(vk, 6,  s_u1,   &pcu,   sizeof(pcu),   (D + 7u) / 8u, 1, 1);
+            tf_vk_l0_dispatch(vk, 26, s_u2,   &pcu,   sizeof(pcu),   (D + 7u) / 8u, 1, 1);
+            tf_vk_l0_submit_wait(vk);
+            check_bf16_vec("hc_up_p953_m2_v2==v1 (D=260)", (const uint16_t *)pmix2, (const uint16_t *)pmix1, (size_t)2 * D, 0);
         }
 
         /* 11d. shared_gate_up_act_p953_m2_v2 vs v1 (N=259, K=2048) */
@@ -1716,17 +1748,20 @@ int main(void) {
                 }
             }
             size_t esc_words_used = (total_esc + 7u) / 8u;
-            size_t row_off_base = (size_t)N * sc_stride;
+            size_t sc_base = 2u;
+            size_t row_off_base = sc_base + (size_t)N * sc_stride;
             size_t esc_base = row_off_base + N;
             size_t meta_words = esc_base + esc_words_used + 2u;
             int32_t bmeta = tf_vk_l0_alloc(vk, meta_words * 4u, &pmeta);
             uint32_t *mu = (uint32_t *)pmeta;
+            mu[0] = (uint32_t)row_off_base;
+            mu[1] = (uint32_t)esc_base;
             for (uint32_t r = 0; r < N; ++r) {
                 for (uint32_t si = 0; si < sc_stride; ++si) {
                     uint32_t g0 = si * 2u;
                     uint32_t lo = scales[(size_t)r * NG + g0];
                     uint32_t hi = (g0 + 1u < NG) ? scales[(size_t)r * NG + g0 + 1u] : 0u;
-                    mu[(size_t)r * sc_stride + si] = lo | (hi << 16u);
+                    mu[sc_base + (size_t)r * sc_stride + si] = lo | (hi << 16u);
                 }
             }
             memcpy(mu + row_off_base, row_offs, (size_t)N * 4u);
@@ -1761,6 +1796,30 @@ int main(void) {
                 tf_vk_l0_dispatch(vk, 35, s_m2_esc, &pc2, sizeof(pc2), (N + 3u) / 4u, 1, 1);
                 tf_vk_l0_submit_wait(vk);
                 snprintf(lbl, sizeof(lbl), "p953_gemv_esc4_m2==v1(K=%u,a=%u)", K, act);
+                check_bf16_vec(lbl, (const uint16_t *)py2, (const uint16_t *)py1, (size_t)2 * YS, 0);
+            }
+            /* Shortlist regression test (pc.n < full_n, like MTP draft_v=65536 on VOCAB=248320) */
+            {
+                const uint32_t N_SHORT = 67u;
+                memset(py1, 0xA5, (size_t)YS * 2);
+                memset(py2, 0xA5, (size_t)YS * 2);
+                PcQ8 pc1s = { N_SHORT, K, OFF, 0u, 4u };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 0,  s_m1_old, &pc1s, sizeof(pc1s), (N_SHORT + 3u) / 4u, 1, 1);
+                tf_vk_l0_dispatch(vk, 34, s_m1_esc, &pc1s, sizeof(pc1s), (N_SHORT + 3u) / 4u, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "p953_esc4 shortlist(K=%u,n=%u)", K, N_SHORT);
+                check_bf16_vec(lbl, (const uint16_t *)py2, (const uint16_t *)py1, YS, 0);
+
+                memset(py1, 0xA5, (size_t)2 * YS * 2);
+                memset(py2, 0xA5, (size_t)2 * YS * 2);
+                PcQ8M2 pc2s = { N_SHORT, K, OFF, 0u, 4u, YS };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 1,  s_m2_old, &pc2s, sizeof(pc2s), (N_SHORT + 3u) / 4u, 1, 1);
+                tf_vk_l0_dispatch(vk, 35, s_m2_esc, &pc2s, sizeof(pc2s), (N_SHORT + 3u) / 4u, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                snprintf(lbl, sizeof(lbl), "p953_esc4_m2 short (K=%u,n=%u)", K, N_SHORT);
                 check_bf16_vec(lbl, (const uint16_t *)py2, (const uint16_t *)py1, (size_t)2 * YS, 0);
             }
             free(vals); free(scales); free(row_offs); free(esc_buf);

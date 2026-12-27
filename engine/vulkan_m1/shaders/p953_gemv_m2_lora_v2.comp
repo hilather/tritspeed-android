@@ -6,7 +6,7 @@
 // Optimizations vs p953_gemv_m2_lora.comp:
 //   - 8 output rows/WG (4 sub-warps x 16 lanes x 2 rows/sub-warp -> 2x fewer WGs, 2x X reuse!)
 //   - 8 contiguous lanes in LoRA B epilogue (32B coalesced B_T loads, matching q4_gemv_m2_lora)
-//   - Pure-FP32 branchless dec4 decode + deferred W_B/SC loads
+//   - Eager parallel W_A / W_B / SC loads + immediate packed hi10 + branchless p953_dec4_i17
 // Bit-for-bit identical (0-bit diff) to p953_gemv_m2_lora.comp!
 // Dispatch: ((N + 7) / 8, 1, 1) with 64 threads/group. Requires K % 512 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -72,75 +72,76 @@ void main() {
     uint row0   = col0 + sub * 2u;
     bool v0     = (row0 < pc.n);
     bool v1     = (row0 + 1u < pc.n);
-    uint row1   = v1 ? (row0 + 1u) : row0;
+    uint r1     = v1 ? 1u : 0u;
 
     float acc0_0 = 0.0, acc0_1 = 0.0;
     float acc1_0 = 0.0, acc1_1 = 0.0;
 
     if (v0) {
-        uint K4 = pc.k >> 2u;
+        uint K4       = pc.k >> 2u;
         uint row_bytes = p953_row_bytes(pc.k);
-        uint row_u4  = row_bytes >> 4u;
-        uint row_u32 = row_bytes >> 2u;
-        uint wb_off  = pc.k >> 3u;
-        uint sc_off  = wb_off + (pc.k >> 5u);
-        uint wa0 = row0 * row_u4, wa1 = row1 * row_u4;
-        uint wb0 = row0 * row_u32 + wb_off, wb1 = row1 * row_u32 + wb_off;
-        uint sc0 = row0 * row_u32 + sc_off, sc1 = row1 * row_u32 + sc_off;
-        uint nb512 = pc.k >> 9u;
-        bool hi_sc = (lane16 >= 8u);
+        uint row_u4   = row_bytes >> 4u;
+        uint row_u32  = row_bytes >> 2u;
+        uint wb_off   = pc.k >> 3u;
+        uint sc_delta = pc.k >> 5u;
+        uint wa0      = row0 * row_u4;
+        uint wb0      = row0 * row_u32 + wb_off;
+        uint nb512    = pc.k >> 9u;
+        bool hi_sc    = (lane16 >= 8u);
 
         for (uint g5 = 0u; g5 < nb512; ++g5) {
-            uint wi = (g5 << 4u) + lane16;
-            uint xi = wi << 3u;
-            uvec4 w_a0 = W_A[wa0 + wi];
-            uvec4 w_a1 = W_A[wa1 + wi];
+            uint wi   = (g5 << 4u) + lane16;
+            uint xi   = wi << 3u;
+            uint wai  = wa0 + wi;
+            uint wbi  = wb0 + wi;
+            uint sc_i = wb0 + sc_delta + g5;
+
+            uvec4 w_a0 = W_A[wai];
+            uvec4 w_a1 = W_A[wai + r1 * row_u4];
+            uint  w_b0 = W_B[wbi];
+            uint  w_b1 = W_B[wbi + r1 * row_u32];
+            vec2 sp0   = unpackHalf2x16(W_B[sc_i]);
+            vec2 sp1   = unpackHalf2x16(W_B[sc_i + r1 * row_u32]);
+            float d0   = hi_sc ? sp0.y : sp0.x;
+            float d1   = hi_sc ? sp1.y : sp1.x;
+
+            uint h01 = p953_hi10(w_a0, w_b0) | (p953_hi10(w_a1, w_b1) << 10u);
+
             float s0a = 0.0, s0b = 0.0;
             float s1a = 0.0, s1b = 0.0;
             vec4 a, b, w;
 
             a = X4[xi + 0u]; b = X4[K4 + xi + 0u];
-            w = p953_dec4_fp32(w_a0.x, 0, 5, 10, 15); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
-            w = p953_dec4_fp32(w_a1.x, 0, 5, 10, 15); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+            w = p953_dec4_i17(w_a0.x, 0, 5, 10, 15); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+            w = p953_dec4_i17(w_a1.x, 0, 5, 10, 15); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
 
             a = X4[xi + 1u]; b = X4[K4 + xi + 1u];
-            w = p953_dec4_split_fp32(w_a0.x, 20, 25, w_a0.y, 0, 5); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
-            w = p953_dec4_split_fp32(w_a1.x, 20, 25, w_a1.y, 0, 5); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+            w = p953_dec4_split_i17(w_a0.x, 20, 25, w_a0.y, 0, 5); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+            w = p953_dec4_split_i17(w_a1.x, 20, 25, w_a1.y, 0, 5); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
 
             a = X4[xi + 2u]; b = X4[K4 + xi + 2u];
-            w = p953_dec4_fp32(w_a0.y, 10, 15, 20, 25); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
-            w = p953_dec4_fp32(w_a1.y, 10, 15, 20, 25); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+            w = p953_dec4_i17(w_a0.y, 10, 15, 20, 25); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+            w = p953_dec4_i17(w_a1.y, 10, 15, 20, 25); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
 
             a = X4[xi + 3u]; b = X4[K4 + xi + 3u];
-            w = p953_dec4_fp32(w_a0.z, 0, 5, 10, 15); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
-            w = p953_dec4_fp32(w_a1.z, 0, 5, 10, 15); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+            w = p953_dec4_i17(w_a0.z, 0, 5, 10, 15); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+            w = p953_dec4_i17(w_a1.z, 0, 5, 10, 15); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
 
             a = X4[xi + 4u]; b = X4[K4 + xi + 4u];
-            w = p953_dec4_split_fp32(w_a0.z, 20, 25, w_a0.w, 0, 5); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
-            w = p953_dec4_split_fp32(w_a1.z, 20, 25, w_a1.w, 0, 5); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
+            w = p953_dec4_split_i17(w_a0.z, 20, 25, w_a0.w, 0, 5); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+            w = p953_dec4_split_i17(w_a1.z, 20, 25, w_a1.w, 0, 5); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
 
             a = X4[xi + 5u]; b = X4[K4 + xi + 5u];
-            w = p953_dec4_fp32(w_a0.w, 10, 15, 20, 25); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
-            w = p953_dec4_fp32(w_a1.w, 10, 15, 20, 25); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
-
-            uint w_b0 = W_B[wb0 + wi];
-            uint w_b1 = W_B[wb1 + wi];
+            w = p953_dec4_i17(w_a0.w, 10, 15, 20, 25); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+            w = p953_dec4_i17(w_a1.w, 10, 15, 20, 25); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
 
             a = X4[xi + 6u]; b = X4[K4 + xi + 6u];
-            w = p953_dec4_fp32(w_b0, 0, 5, 10, 15); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
-            w = p953_dec4_fp32(w_b1, 0, 5, 10, 15); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
-
-            uint h0 = p953_hi10(w_a0, w_b0);
-            uint h1 = p953_hi10(w_a1, w_b1);
+            w = p953_dec4_i17(w_b0, 0, 5, 10, 15); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+            w = p953_dec4_i17(w_b1, 0, 5, 10, 15); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
 
             a = X4[xi + 7u]; b = X4[K4 + xi + 7u];
-            w = p953_dec4_split_fp32(w_b0, 20, 25, h0, 0, 5); s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
-            w = p953_dec4_split_fp32(w_b1, 20, 25, h1, 0, 5); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
-
-            vec2 sp0 = unpackHalf2x16(W_B[sc0 + g5]);
-            vec2 sp1 = unpackHalf2x16(W_B[sc1 + g5]);
-            float d0 = hi_sc ? sp0.y : sp0.x;
-            float d1 = hi_sc ? sp1.y : sp1.x;
+            w = p953_dec4_split_i17(w_b0, 20, 25, h01, 0, 5);   s0a = p953_dot4_fma(w, a, s0a); s0b = p953_dot4_fma(w, b, s0b);
+            w = p953_dec4_split_i17(w_b1, 20, 25, h01, 10, 15); s1a = p953_dot4_fma(w, a, s1a); s1b = p953_dot4_fma(w, b, s1b);
 
             acc0_0 = fma(s0a, d0, acc0_0); acc0_1 = fma(s0b, d0, acc0_1);
             acc1_0 = fma(s1a, d1, acc1_0); acc1_1 = fma(s1b, d1, acc1_1);
@@ -154,23 +155,23 @@ void main() {
         if (lane16 == 0u) {
             if (v0) {
                 uint16_t r0 = to_bf16(acc0_0);
-                uint16_t r1 = to_bf16(acc0_1);
+                uint16_t r1_ = to_bf16(acc0_1);
                 if (pc.act_mode == 1u) {
                     r0 = to_bf16(tf_silu(cut(bf(r0) / float(pc.streams))));
-                    r1 = to_bf16(tf_silu(cut(bf(r1) / float(pc.streams))));
+                    r1_ = to_bf16(tf_silu(cut(bf(r1_) / float(pc.streams))));
                 }
                 Y[pc.out_offset + row0] = r0;
-                Y[pc.y_stride + pc.out_offset + row0] = r1;
+                Y[pc.y_stride + pc.out_offset + row0] = r1_;
             }
             if (v1) {
                 uint16_t r0 = to_bf16(acc1_0);
-                uint16_t r1 = to_bf16(acc1_1);
+                uint16_t r1_ = to_bf16(acc1_1);
                 if (pc.act_mode == 1u) {
                     r0 = to_bf16(tf_silu(cut(bf(r0) / float(pc.streams))));
-                    r1 = to_bf16(tf_silu(cut(bf(r1) / float(pc.streams))));
+                    r1_ = to_bf16(tf_silu(cut(bf(r1_) / float(pc.streams))));
                 }
-                Y[pc.out_offset + row1] = r0;
-                Y[pc.y_stride + pc.out_offset + row1] = r1;
+                Y[pc.out_offset + row0 + 1u] = r0;
+                Y[pc.y_stride + pc.out_offset + row0 + 1u] = r1_;
             }
         }
         return;
@@ -189,10 +190,10 @@ void main() {
         uint col = col0 + tid;
         if (col < pc.n) {
             uint16_t r0 = to_bf16(sh_r0[tid]);
-            uint16_t r1 = to_bf16(sh_r1[tid]);
+            uint16_t r1_ = to_bf16(sh_r1[tid]);
             if (pc.act_mode == 1u) {
                 r0 = to_bf16(tf_silu(cut(bf(r0) / float(pc.streams))));
-                r1 = to_bf16(tf_silu(cut(bf(r1) / float(pc.streams))));
+                r1_ = to_bf16(tf_silu(cut(bf(r1_) / float(pc.streams))));
             }
             if (col >= pc.lora_y0 && col < pc.lora_y1) {
                 uint lj = col - pc.lora_y0;
@@ -213,10 +214,10 @@ void main() {
                     d1 = fma(bv, sh_h1[r], d1);
                 }
                 r0 = to_bf16(bf(r0) + d0);
-                r1 = to_bf16(bf(r1) + d1);
+                r1_ = to_bf16(bf(r1_) + d1);
             }
             Y[pc.out_offset + col] = r0;
-            Y[pc.y_stride + pc.out_offset + col] = r1;
+            Y[pc.y_stride + pc.out_offset + col] = r1_;
         }
     }
 }
