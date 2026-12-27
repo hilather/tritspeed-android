@@ -6161,6 +6161,12 @@ public final class ChatActivity extends Activity {
 
             final AgentTools.Parsed parsed = tools && !stoppedByUser && !stoppedTooHot ? AgentTools.parse(answerOnly) : null;
             if (parsed != null && !parsed.calls.isEmpty()) {
+                for (AgentTools.Call dc : parsed.calls) {
+                    if ("fetch_page".equals(dc.name) && dc.args.getOrDefault("url", "").isEmpty()) {
+                        // Model's own reply text, for working out call formats the parser still misses.
+                        android.util.Log.w("tritspeed", "TOOL_NO_URL raw=" + answerOnly.substring(0, Math.min(600, answerOnly.length())).replace('\n', '|'));
+                    }
+                }
                 // Execute tool calls OFF the UI thread!
                 final int maxDepth = webOn ? 3 : 2;
                 final java.util.List<AgentTools.Call> callsToRun = parsed.calls.size() > MAX_CALLS_PER_REPLY
@@ -6228,9 +6234,10 @@ public final class ChatActivity extends Activity {
                     }
                     String display = lines.toString();
                     if (finalPass) {
-                        try {
-                            history.put(new JSONObject().put("role", "user").put("content", TOOL_LIMIT_NUDGE));
-                        } catch (JSONException ignored) {}
+                        // Added to the last tool result, not as a user message: ChatContext.fit starts a turn at
+                        // each user message, so a user-role nudge became the only turn kept when the chat was long
+                        // and the model answered "I never saw a question" (27 Dec phone test).
+                        history = ChatContext.appendToLastTool(history, TOOL_LIMIT_NUDGE);
                         busy = false;
                         if (display.isEmpty() && thinkingText.isEmpty()) {
                             renderSteps(reply, pendingTurnSteps);
