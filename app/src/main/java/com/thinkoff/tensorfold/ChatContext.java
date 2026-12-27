@@ -199,6 +199,13 @@ final class ChatContext {
         return out;
     }
 
+    /** Estimated prompt tokens for the whole chat. */
+    static int estimateAll(JSONArray history) {
+        int total = 0;
+        for (int i = 0; i < history.length(); i++) total += estimate(history.optJSONObject(i));
+        return total;
+    }
+
     /** The chat itself when it fits; otherwise a copy with the oldest turns left out (never the last one). */
     static JSONArray fit(JSONArray history, int budget) {
         int total = 0;

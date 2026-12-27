@@ -13,6 +13,19 @@ public final class ChatContextTest {
     }
     public static void main(String[] args) throws Exception {
         try {
+            // Trimming older tool results is a no-op when only one tool result exists, and keeps the newest.
+            org.json.JSONArray h2 = new org.json.JSONArray()
+                    .put(new org.json.JSONObject().put("role", "user").put("content", "q"))
+                    .put(new org.json.JSONObject().put("role", "tool").put("content", "a".repeat(2000)))
+                    .put(new org.json.JSONObject().put("role", "tool").put("content", "b".repeat(2000)));
+            check(ChatContext.estimateAll(h2) > 1000, "estimateAll");
+            org.json.JSONArray t2 = ChatContext.trimOlderToolResults(h2, 600);
+            check(t2.getJSONObject(1).getString("content").length() <= 600, "older trimmed");
+            check(t2.getJSONObject(2).getString("content").length() == 2000, "newest kept");
+            check(ChatContext.trimOlderToolResults(t2, 600).toString().equals(t2.toString()), "second trim changes nothing");
+        } catch (org.json.JSONException e) { throw new AssertionError(e); }
+
+        try {
             // The lookup-limit note goes on the last tool result, so fitting a long chat keeps the question.
             org.json.JSONArray h = new org.json.JSONArray()
                     .put(new org.json.JSONObject().put("role", "system").put("content", "sys"))
