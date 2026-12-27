@@ -1,18 +1,25 @@
 #!/usr/bin/env python3
-"""Host unit tests for PR 74 cross-turn bit-exact prefix reuse:
-  1. findExactSnapshotPos (thinking ON & OFF, even/odd, chunk-aligned 512, edge cases).
+"""Host unit tests for cross-turn bit-exact prefix reuse (PR 74 + tool-round follow-ups):
+  1. findTrailingGenPromptPos & findExactSnapshotPos (thinking ON & OFF, closed <think>\n\n</think>\n\n
+     stubs, plain <|im_start|>assistant\n headers, BPE newline merges, even/odd, chunk-aligned 512).
   2. IEEE-754 float32 2-plane TS MoE dot-product exactness (proving old CNT==1 vs
      CNT>=2 vs m2 TWO==true diverged by 1+ ULP, while unified ts_exact_dot.glsl
      is 0-ULP bit-exact across CNT=1..4 and m2 TWO=false/true).
   3. Speculative decode + GDN pair-parity divergence under naive suffix reuse vs
      0-bit-diff bit-exactness under prefill-only snapshot rollback (thinking ON & OFF,
-     even & odd Turn-1 prompts, ON->OFF & OFF->ON switches, TFSTATE1 v2 save/reopen,
+     even & odd prompts, ON->OFF & OFF->ON switches, TFSTATE1 v2 save/reopen,
      branch rollback invalidation, chunk-aligned mode, zero Phase-1 stepPair peel-off).
-  4. chat_cli.c multi-token UTF-8 streaming (reproducing the '180 ÷ 2.25' U+FFFD bug
+  4. 3-round tool conversation (Round 0 -> web_search -> fetch_page -> final answer) across
+     thinking ON/OFF, closed think stubs, BPE newline merges, multi-chunk lengths (~700/1400/2100),
+     proving old PR 74 thinking-OFF snapshot fails reuse while pre-<|im_start|> snapshot reuses
+     every round bit-exactly, plus small-tail (n_units < 8) exact_prefill_active & mtp_hi_misses
+     rollback reset guards and bounded SnapshotRing.allocatedBytes().
+  5. chat_cli.c multi-token UTF-8 streaming (reproducing the '180 ÷ 2.25' U+FFFD bug
      that caused NO_REUSE on chat_off, and verifying safe_utf8_prefix + flush_turn_tail).
-  5. Torn stderr profile-line regression guard (reproducing NO_SNAPSHOT on chat_high)
-     plus static verification of writeStderrLine and ts_exact_dot.glsl wiring.
-  6. Document chat EngineSetup.promptBudget + ChatContext.fit Turn 1 retention & CRC check.
+  6. Torn stderr profile-line regression guard (reproducing NO_SNAPSHOT on chat_high),
+     snapshot timing/memory & decode tok/s telemetry parsing, plus static verification of
+     Zig/Java/shader wiring.
+  7. Document chat EngineSetup.promptBudget + ChatContext.fit Turn 1 retention & CRC check.
 """
 import ctypes
 import hashlib
@@ -77,19 +84,38 @@ def find_think_opener_pos(prompt_ids, think_start_id, think_end_id, im_start_id,
     return None
 
 
-def find_exact_snapshot_pos(prompt_ids, thinking_enabled, think_start_id, think_end_id, im_start_id, align_tokens):
-    """Exact mirror of turn_snapshot.zig findExactSnapshotPos."""
+def find_trailing_gen_prompt_pos(prompt_ids, think_start_id, im_start_id):
+    """Exact mirror of turn_snapshot.zig findTrailingGenPromptPos."""
     if len(prompt_ids) <= 1:
         return None
-    al = max(1, align_tokens)
-    if thinking_enabled:
-        raw = find_think_opener_pos(prompt_ids, think_start_id, think_end_id, im_start_id, False)
-        if raw is None:
-            return None
-    else:
+    floor = max(0, len(prompt_ids) - 16)
+    earliest_think = None
+    i = len(prompt_ids)
+    while i > floor:
+        i -= 1
+        tok = prompt_ids[i]
+        if im_start_id is not None and tok == im_start_id:
+            return i
+        if think_start_id is not None and tok == think_start_id:
+            earliest_think = i
+    if earliest_think is not None:
+        return max(0, earliest_think - 1)
+    return None
+
+
+def find_exact_snapshot_pos(prompt_ids, thinking_enabled, think_start_id, think_end_id, im_start_id, align_tokens):
+    """Exact mirror of turn_snapshot.zig findExactSnapshotPos."""
+    _ = thinking_enabled, think_end_id
+    if len(prompt_ids) <= 1:
+        return None
+    raw = find_trailing_gen_prompt_pos(prompt_ids, think_start_id, im_start_id)
+    if raw is None:
         raw = len(prompt_ids) - 1
+    al = max(1, align_tokens)
     target = (raw // al) * al
-    return target if target > 0 else None
+    if target == 0 or target >= len(prompt_ids):
+        return None
+    return target
 
 
 def prompt_budget(reply_tokens, window_ctx=4096):
@@ -136,11 +162,13 @@ class FakeEngine:
       - TFSTATE1 v1/v2 serialization with CRC32
     """
 
-    def __init__(self, has_mtp=True, max_chunk=512, chunk_align=False, chunk_sensitive=False):
+    def __init__(self, has_mtp=True, max_chunk=512, chunk_align=False, chunk_sensitive=False, enforce_exact_small_tail=True):
         self.has_mtp = has_mtp
         self.max_chunk = max_chunk
         self.chunk_align = chunk_align
         self.chunk_sensitive = chunk_sensitive
+        self.enforce_exact_small_tail = enforce_exact_small_tail
+        self.exact_prefill_active = False
         self.reset()
 
     def snapshot_align_tokens(self):
@@ -148,9 +176,13 @@ class FakeEngine:
             return self.max_chunk
         return 2 if self.has_mtp else 1
 
+    def allocated_bytes(self):
+        return sum(len(s["blob"]) for s in self.snapshots)
+
     def reset(self):
         self.pos = 0
         self.mtp_pos = 0
+        self.mtp_hi_misses = 0
         self.cur_bank = 0
         self.conv_bank = 0
         self.gdn_pending = False
@@ -215,6 +247,12 @@ class FakeEngine:
         assert len(toks) > 0 and (not self.has_mtp or len(toks) % 2 == 0)
         self.flush_gdn_pending()
         chunk_salt = (len(toks) * 997) if self.chunk_sensitive else 0
+        # Model vk_engine.zig use_gpu_batch_a = gpu_batch_on and ut == 2 and (n_units >= 8 or exact_prefill_active):
+        # without exact_prefill_active, short 2..14-tok Phase-2 tails fall back to 64-lane M2 kernels
+        # (q4_gemv_sn_m2 / p953_gemv_sn_m2), causing 1-ULP divergence vs a cold chunk with n_units >= 8!
+        n_units = (len(toks) // 2) if self.has_mtp else len(toks)
+        if self.has_mtp and n_units < 8 and not (self.exact_prefill_active and self.enforce_exact_small_tail):
+            chunk_salt ^= 0x13572468
         i = 0
         while i < len(toks):
             if self.has_mtp:
@@ -353,6 +391,7 @@ class FakeEngine:
         self.pos = snap["pos"]
         self.stepped_ids = self.stepped_ids[: self.pos]
         self.mtp_pos = snap["mtp_pos"]
+        self.mtp_hi_misses = 0
         self.cur_bank = snap["cur_bank"]
         self.conv_bank = snap["conv_bank"]
         self.gdn_pending = snap["gdn_pending"]
@@ -409,6 +448,8 @@ class FakeEngine:
         cur_stream = last_stream
         step = 0
         while i < len(gen_tokens):
+            if gen_tokens[i] >= 65536:
+                self.mtp_hi_misses += 2
             reject = reject_mask[step % len(reject_mask)] if reject_mask else False
             step += 1
             if self.has_mtp and not reject and i + 1 < len(gen_tokens):
@@ -443,6 +484,7 @@ class FakeEngine:
         snapshot_pos = 0
         snapshot_saved = 0
         prev_len = len(self.stepped_ids)
+        self.exact_prefill_active = cross_turn
 
         if not disable_reuse and cross_turn:
             # Bit-exact cross-turn reuse: ONLY roll back to clean prefill-only snapshots.
@@ -498,7 +540,17 @@ class FakeEngine:
             for i in range(len(st)):
                 st[i] = (st[i] ^ self.gdn_undo[i % len(self.gdn_undo)]) & 0xFF
         h = zlib.crc32(bytes(st) + bytes(self.gdn_conv) + bytes(self.ple_tail) + bytes(self.b_h))
-        h = zlib.crc32(struct.pack("<4I", self.pos, self.mtp_pos, self.ple_tail_toks[0], self.ple_tail_toks[1]), h)
+        h = zlib.crc32(
+            struct.pack(
+                "<5I",
+                self.pos,
+                self.mtp_pos,
+                self.ple_tail_toks[0],
+                self.ple_tail_toks[1],
+                1 if self.mtp_hi_misses >= 6 else 0,
+            ),
+            h,
+        )
         for p in range(self.pos):
             tok, kv = self.kv_cache[p]
             h = zlib.crc32(struct.pack("<I", tok) + kv, h)
@@ -764,11 +816,122 @@ def parse_turn_err_text(txt, turn_idx_1based):
         "snapshot_pos": grab(prof, r"snapshot_pos=(\d+)"),
         "snapshot_saved": grab(prof, r"snapshot_saved=(\d+)"),
         "prefill_ms": grab(prof, r"prefill_ms=(\d+)"),
+        "prefill_tps": grab(prof, r"prefill_tps=([0-9.]+)"),
+        "snapshot_save_us": grab(prof, r"snapshot_save_us=(\d+)"),
+        "snapshot_load_us": grab(prof, r"snapshot_load_us=(\d+)"),
+        "snapshot_bytes": grab(prof, r"snapshot_bytes=(\d+)"),
         "generated": grab(done, r"generated=(\d+)"),
+        "decode_tps": grab(done, r"\(([0-9.]+)\s+tok/s\)"),
         "logits_sha": grab(done, r"logits_sha=([0-9a-f]+)"),
         "top1_sha": top1_sha,
         "snaps_loaded": snaps_loaded,
     }
+
+
+def test_three_round_tool_conversation():
+    """Host simulation of a 3-round tool conversation (Round 0 -> web_search -> fetch_page -> answer)
+    across thinking ON/OFF, closed <think>\n\n</think>\n\n stubs, plain <|im_start|>assistant\n headers,
+    BPE newline merges, and multi-chunk lengths (~700 / ~1400 / ~2100 tokens).
+
+    Verifies:
+      1. Old PR 74 thinking-OFF snapshot (len - 1) FAILS reuse (prefix_reused == 0) on tool follow-ups
+         because the re-rendered assistant tool_calls message omits <think>\n\n</think>\n\n.
+      2. New pre-<|im_start|> snapshot reuses every tool round bit-exactly (0-bit diff vs cold exact run)
+         for both even and odd prefix lengths, across all 5 template modes, plus TFSTATE1 v2 reopen.
+      3. Small Phase-2 tails (n_units < 8, e.g. 6-token closed-think tail) DIVERGE without
+         exact_prefill_active and match 0-bit-diff with exact_prefill_active=True.
+      4. High-vocab decode tokens (mtp_hi_misses >= 6) on Round 0 do NOT leak into Round 1 after rollback.
+      5. SnapshotRing.allocatedBytes() grows lazily and stays bounded at MAX_SNAPSHOTS slots.
+    """
+    IM_START, IM_END, THINK, END_THINK = 151644, 151645, 151667, 151668
+    TOOL_CALL, END_TOOL_CALL, TOOL_RESP, END_TOOL_RESP = 151657, 151658, 151665, 151666
+    ASST, USER, NL, NL2 = 77091, 872, 198, 271
+
+    modes = (
+        ("think_on", True, [IM_START, ASST, NL, THINK], [IM_START, ASST, NL]),
+        ("think_on_nl", True, [IM_START, ASST, NL, THINK, NL], [IM_START, ASST, NL]),
+        ("think_off_stub", False, [IM_START, ASST, NL, THINK, NL2, END_THINK, NL2], [IM_START, ASST, NL]),
+        ("think_off_plain", False, [IM_START, ASST, NL], [IM_START, ASST, NL]),
+        # BPE merges "\n" after "assistant" with a leading "\n" of the re-rendered assistant body into NL2.
+        ("think_on_bpe_nl2", True, [IM_START, ASST, NL, THINK, NL], [IM_START, ASST, NL2]),
+    )
+
+    # Multi-chunk lengths matching S26 web lookup measurements (Round 0 ~700, Round 1 ~1400, Round 2 ~2100).
+    for pad in (0, 1):
+        sys_user = [100 + (i % 900) for i in range(690 + pad)] + [IM_END, NL]
+        call1_body = [TOOL_CALL, 2001, 2002, 2003, END_TOOL_CALL, IM_END, NL]
+        tool1_msg = [IM_START, USER, NL, TOOL_RESP] + [3000 + (i % 500) for i in range(690)] + [END_TOOL_RESP, IM_END, NL]
+        call2_body = [TOOL_CALL, 2101, 2102, 2103, 2104, END_TOOL_CALL, IM_END, NL]
+        tool2_msg = [IM_START, USER, NL, TOOL_RESP] + [4000 + (i % 500) for i in range(695)] + [END_TOOL_RESP, IM_END, NL]
+
+        # Generated tokens include thinking + high-vocab (>65535) tokens to trigger mtp_hi_misses >= 6.
+        r0_gen = [70001, 70002, 70003, 70004, END_THINK, NL, TOOL_CALL, 2001, 2002, END_TOOL_CALL]
+        r1_gen = [70101, 70102, 70103, 70104, END_THINK, NL, TOOL_CALL, 2101, 2102, END_TOOL_CALL]
+
+        for mode_name, thinking_on, gen_tail, re_asst_hdr in modes:
+            r0_prompt = sys_user + gen_tail
+            r1_prompt = sys_user + re_asst_hdr + call1_body + tool1_msg + gen_tail
+            r2_prompt = sys_user + re_asst_hdr + call1_body + tool1_msg + re_asst_hdr + call2_body + tool2_msg + gen_tail
+
+            # Cold exact references for Round 1 and Round 2 (exact_prefill_active=True, disable_reuse=True)
+            ref = FakeEngine(has_mtp=True, max_chunk=512)
+            _, _, _, ref_r1 = ref.run_turn(r1_prompt, thinking_on, True, THINK, END_THINK, IM_START, [], disable_reuse=True)
+            _, _, _, ref_r2 = ref.run_turn(r2_prompt, thinking_on, True, THINK, END_THINK, IM_START, [], disable_reuse=True)
+
+            # Reuse run across all 3 rounds
+            eng = FakeEngine(has_mtp=True, max_chunk=512)
+            assert eng.allocated_bytes() == 0
+
+            reused0, spos0, saved0, _ = eng.run_turn(r0_prompt, thinking_on, True, THINK, END_THINK, IM_START, r0_gen)
+            exp_s0 = len(sys_user) & ~1
+            assert reused0 == 0 and spos0 == 0 and saved0 == exp_s0, f"{mode_name} pad={pad} R0: {saved0} vs {exp_s0}"
+            assert eng.phase1_step_pairs == 0
+            assert eng.mtp_hi_misses >= 6, "Round 0 should have accumulated high-vocab MTP misses"
+            slot_bytes = eng.allocated_bytes()
+            assert slot_bytes > 0 and len(eng.snapshots) == 1
+            v2_mid = eng.serialize_state()
+
+            reused1, spos1, saved1, dig_r1 = eng.run_turn(r1_prompt, thinking_on, True, THINK, END_THINK, IM_START, r1_gen)
+            exp_s1 = (len(r1_prompt) - len(gen_tail)) & ~1
+            assert reused1 == exp_s0 and spos1 == exp_s0, f"{mode_name} pad={pad} R1 reuse={reused1} vs {exp_s0}"
+            assert saved1 == exp_s1 and eng.phase1_step_pairs == 0
+            assert dig_r1 == ref_r1, f"{mode_name} pad={pad} R1 digest mismatch!"
+            assert eng.allocated_bytes() == 2 * slot_bytes
+
+            reused2, spos2, saved2, dig_r2 = eng.run_turn(r2_prompt, thinking_on, True, THINK, END_THINK, IM_START, [999])
+            exp_s2 = (len(r2_prompt) - len(gen_tail)) & ~1
+            assert reused2 == exp_s1 and spos2 == exp_s1, f"{mode_name} pad={pad} R2 reuse={reused2} vs {exp_s1}"
+            assert saved2 == exp_s2 and eng.phase1_step_pairs == 0
+            assert dig_r2 == ref_r2, f"{mode_name} pad={pad} R2 digest mismatch!"
+            assert eng.allocated_bytes() == MAX_SNAPSHOTS * slot_bytes
+
+            # Reopen TFSTATE1 v2 saved after Round 0 -> Round 1 must still reuse bit-exactly
+            ro = FakeEngine(has_mtp=True, max_chunk=512)
+            ro.deserialize_state(v2_mid)
+            ro_r1, ro_sp1, _, ro_dig1 = ro.run_turn(r1_prompt, thinking_on, True, THINK, END_THINK, IM_START, [])
+            assert ro_r1 == exp_s0 and ro_sp1 == exp_s0 and ro_dig1 == ref_r1
+
+            # Regression proof 1: Old PR 74 thinking-OFF snapshot (len - 1) FAILS reuse on tool follow-ups!
+            if mode_name == "think_off_stub":
+                old_snap_pos = (len(r0_prompt) - 1) & ~1
+                lcp_r0_r1 = longest_common_prefix(r0_prompt, r1_prompt)
+                assert old_snap_pos > lcp_r0_r1, (
+                    f"Old PR 74 thinking-OFF snap ({old_snap_pos}) should overshoot LCP ({lcp_r0_r1}) on tool follow-up"
+                )
+                assert exp_s0 <= lcp_r0_r1
+
+            # Regression proof 2: Small Phase-2 tail (< 16 toks -> n_units < 8) DIVERGES without exact_prefill_active!
+            if mode_name == "think_off_stub":
+                # r0_prompt tail after exp_s0 is 7 or 8 tokens -> body=6 -> n_units=3 (< 8).
+                # Cold r0_prompt runs 696 tokens in 1 chunk (n_units=348 >= 8), so buggy small-tail fallback diverges!
+                cold_r0_ref = FakeEngine(has_mtp=True, max_chunk=512, enforce_exact_small_tail=True)
+                _, _, _, dig_r0_cold = cold_r0_ref.run_turn(r0_prompt, False, True, THINK, END_THINK, IM_START, [], disable_reuse=True)
+                buggy_tail = FakeEngine(has_mtp=True, max_chunk=512, enforce_exact_small_tail=False)
+                _, _, _, dig_r0_buggy = buggy_tail.run_turn(r0_prompt, False, True, THINK, END_THINK, IM_START, [])
+                fixed_tail = FakeEngine(has_mtp=True, max_chunk=512, enforce_exact_small_tail=True)
+                _, _, _, dig_r0_fixed = fixed_tail.run_turn(r0_prompt, False, True, THINK, END_THINK, IM_START, [])
+                assert dig_r0_buggy != dig_r0_cold, "Small Phase-2 tail without exact_prefill_active should diverge!"
+                assert dig_r0_fixed == dig_r0_cold, "Small Phase-2 tail with exact_prefill_active must match cold 0-bit-diff!"
 
 
 def test_torn_stderr_regression_and_static_guards():
@@ -788,13 +951,15 @@ def test_torn_stderr_regression_and_static_guards():
 
     clean_err = (
         "VK_STATE_LOADED pos=110 snaps=1\n"
-        "VK_CHAT_PROFILE prefill_tokens=67 prefix_reused=66 snapshot_pos=66 snapshot_saved=132 prefill_ms=4321\n"
-        "VK_CHAT_DONE generated=74 logits_sha=abcdef0123456789\n"
+        "VK_CHAT_PROFILE prefill_tokens=67 prefix_reused=66 snapshot_pos=66 snapshot_saved=132 prefill_ms=4321 prefill_tps=15.51 snapshot_save_us=4120 snapshot_load_us=3890 snapshot_bytes=142213120\n"
+        "VK_CHAT_DONE generated=74 decode_ms=2950 (24.75 tok/s) mtp_acc=20/40 hits=100 misses=5 logits_sha=abcdef0123456789\n"
         "VK_CHAT_IDS { 10 20 30 }\n"
     )
     clean = parse_turn_err_text(clean_err, 1)
     assert clean["prefill_tokens"] == "67" and clean["prefix_reused"] == "66"
     assert clean["snapshot_pos"] == "66" and clean["snapshot_saved"] == "132"
+    assert clean["snapshot_save_us"] == "4120" and clean["snapshot_load_us"] == "3890"
+    assert clean["snapshot_bytes"] == "142213120" and clean["decode_tps"] == "24.75"
     assert clean["snaps_loaded"] == "1" and clean["logits_sha"] == "abcdef0123456789"
 
     # Static guards against repo files (Round 2: exact math strictly scoped to lazy MB_EXACT prefill)
@@ -830,12 +995,20 @@ def test_torn_stderr_regression_and_static_guards():
         "VK_PIPE_TS_GATE_UP_MB_EXACT",
         "VK_PIPE_TS_DOWN_MB_SC_BC_EXACT",
         "pub fn syncExactMbPrefill(",
+        "exact_prefill_active: bool",
+        "use_gpu_batch_a = ck.gpu_batch_on and ut == 2 and (n_units >= 8 or eng.exact_prefill_active)",
+        "pub fn snapshotBytes(",
+        "eng.mtp_hi_misses = 0;",
         "fn tsPipeGuMbPrefill(",
         "fn tsPipeDnMbPrefill(",
         "fn tsPipeGuMbScPrefill(",
         "fn tsPipeDnMbScPrefill(",
     ):
         assert sym in vk_eng, f"vk_engine.zig missing {sym}"
+
+    snap_zig = open(os.path.join(REPO_ROOT, "engine", "vulkan_m1", "turn_snapshot.zig"), encoding="utf-8").read()
+    for sym in ("pub fn findTrailingGenPromptPos(", "pub fn allocatedBytes("):
+        assert sym in snap_zig, f"turn_snapshot.zig missing {sym}"
 
     chat_zig = open(os.path.join(REPO_ROOT, "engine", "vulkan_m1", "vk_android_chat.zig"), encoding="utf-8").read()
     assert "fn writeStderrLine(" in chat_zig
@@ -844,6 +1017,21 @@ def test_torn_stderr_regression_and_static_guards():
     assert 'writeStderrLine("VK_STATE_LOADED' in chat_zig
     assert "findExactSnapshotPos" in chat_zig
     assert "syncExactMbPrefill(" in chat_zig
+    assert "snapshot_save_us=" in chat_zig and "snapshot_load_us=" in chat_zig and "snapshot_bytes=" in chat_zig
+
+    eng_setup = open(
+        os.path.join(REPO_ROOT, "app", "src", "main", "java", "com", "thinkoff", "tensorfold", "EngineSetup.java"),
+        encoding="utf-8",
+    ).read()
+    for sym in ("PREF_CROSS_TURN_REUSE", "shouldUseCrossTurnReuse", "TF_VK_CROSS_TURN_REUSE"):
+        assert sym in eng_setup, f"EngineSetup.java missing {sym}"
+
+    chat_act = open(
+        os.path.join(REPO_ROOT, "app", "src", "main", "java", "com", "thinkoff", "tensorfold", "ChatActivity.java"),
+        encoding="utf-8",
+    ).read()
+    for sym in ("PREF_CROSS_TURN_REUSE", "shouldUseCrossTurnReuse"):
+        assert sym in chat_act, f"ChatActivity.java missing {sym}"
 
     build_sh = open(os.path.join(REPO_ROOT, "engine", "vulkan_m1", "build_android_lib.sh"), encoding="utf-8").read()
     assert "safe_utf8_prefix" in build_sh and "flush_turn_tail" in build_sh and "fflush(stderr)" in build_sh
@@ -864,19 +1052,21 @@ def run_tests():
     assert find_think_opener_pos([THINK, NL], THINK, END_THINK, IM_START, True) is None
     assert find_think_opener_pos([10, THINK, NL], THINK, END_THINK, IM_START, True) is None
 
-    # find_exact_snapshot_pos: thinking OFF captures at align_down(len - 1, align_tokens)
-    off_even = [10, 20, 30, 40, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2]  # len=11 -> raw=10
-    off_odd = [10, 20, 30, 40, 50, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2]  # len=12 -> raw=11
-    assert find_exact_snapshot_pos(off_even, False, THINK, END_THINK, IM_START, 2) == 10
-    assert find_exact_snapshot_pos(off_odd, False, THINK, END_THINK, IM_START, 2) == 10
-    assert find_exact_snapshot_pos(off_odd, False, THINK, END_THINK, IM_START, 1) == 11
+    # find_exact_snapshot_pos: chat-templated prompts stop before trailing <|im_start|> regardless of thinking ON/OFF
+    off_even = [10, 20, 30, 40, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2]  # im_start at 4
+    off_odd = [10, 20, 30, 40, 50, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2]  # im_start at 5
+    assert find_exact_snapshot_pos(off_even, False, THINK, END_THINK, IM_START, 2) == 4
+    assert find_exact_snapshot_pos(off_odd, False, THINK, END_THINK, IM_START, 2) == 4
+    assert find_exact_snapshot_pos(off_odd, False, THINK, END_THINK, IM_START, 1) == 5
+    assert find_exact_snapshot_pos([IM_START, ASST, NL, THINK], True, THINK, END_THINK, IM_START, 2) is None
+    assert find_exact_snapshot_pos([IM_START, ASST, NL], False, THINK, END_THINK, IM_START, 1) is None
     assert find_exact_snapshot_pos([10, 20], False, THINK, END_THINK, IM_START, 2) is None
-    # Chunk-aligned (align_tokens=512): 1851-tok doc_off -> 1536, 1848-tok doc_high -> 1536, 69-tok chat -> None
+    # Raw prompts without <|im_start|>: target len - 1 (or think_pos - 1 if trailing <think>)
     big_doc_off = [100] * 1851
     assert find_exact_snapshot_pos(big_doc_off, False, THINK, END_THINK, IM_START, 2) == 1850
     assert find_exact_snapshot_pos(big_doc_off, False, THINK, END_THINK, IM_START, 512) == 1536
     big_doc_high = [100] * 1848 + [THINK, NL]
-    assert find_exact_snapshot_pos(big_doc_high, True, THINK, END_THINK, IM_START, 2) == 1848
+    assert find_exact_snapshot_pos(big_doc_high, True, THINK, END_THINK, IM_START, 2) == 1846
     assert find_exact_snapshot_pos(big_doc_high, True, THINK, END_THINK, IM_START, 512) == 1536
     assert find_exact_snapshot_pos([100] * 69, False, THINK, END_THINK, IM_START, 512) is None
 
@@ -885,7 +1075,9 @@ def run_tests():
 
     # 3. Effort HIGH (thinking ON): 3 turns, EVEN & ODD prefixes, bit-exact vs fresh full read + reopen + branch rollback
     for prefix_len in (12, 13, 20, 21):
-        base_prefix = [100 + i for i in range(prefix_len - 3)] + [IM_START, ASST, NL]
+        im_idx = prefix_len - 3
+        exp_snap = im_idx & ~1
+        base_prefix = [100 + i for i in range(im_idx)] + [IM_START, ASST, NL]
         t1_prompt = base_prefix + [THINK, NL]
         t1_gen = [500, 501, 502, END_THINK, NL, 600, 601, 602]
         t2_prompt = base_prefix + [600, 601, 602, IM_END, NL, IM_START, USER, NL, 700, 701, IM_END, NL, IM_START, ASST, NL, THINK, NL]
@@ -896,12 +1088,12 @@ def run_tests():
         )
 
         ref = FakeEngine(has_mtp=True)
-        _, _, _, ref_t2_logits = ref.run_turn(t2_prompt, True, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
-        _, _, _, ref_t3_logits = ref.run_turn(t3_prompt, True, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
+        _, _, _, ref_t2_logits = ref.run_turn(t2_prompt, True, True, THINK, END_THINK, IM_START, [], disable_reuse=True)
+        _, _, _, ref_t3_logits = ref.run_turn(t3_prompt, True, True, THINK, END_THINK, IM_START, [], disable_reuse=True)
 
         eng = FakeEngine(has_mtp=True)
         reused1, spos1, saved1, _ = eng.run_turn(t1_prompt, True, True, THINK, END_THINK, IM_START, t1_gen)
-        assert reused1 == 0 and spos1 == 0 and saved1 == (prefix_len & ~1)
+        assert reused1 == 0 and spos1 == 0 and saved1 == exp_snap
         assert eng.phase1_step_pairs == 0, "Phase 1 must never peel tokens into stepPair"
         assert len(eng.snapshots) == 1
         saved_v2 = eng.serialize_state()
@@ -909,7 +1101,7 @@ def run_tests():
         assert struct.unpack("<I", saved_v2[84:88])[0] == 1
 
         reused2, spos2, saved2, on_t2_logits = eng.run_turn(t2_prompt, True, True, THINK, END_THINK, IM_START, t2_gen)
-        assert reused2 > 0 and reused2 == (prefix_len & ~1) and spos2 == reused2
+        assert reused2 > 0 and reused2 == exp_snap and spos2 == reused2
         assert saved2 > spos2 and len(eng.snapshots) == 2
         assert on_t2_logits == ref_t2_logits, f"T2 mismatch for len={prefix_len}"
 
@@ -923,17 +1115,17 @@ def run_tests():
         reopened.deserialize_state(saved_v2)
         assert len(reopened.snapshots) == 1
         reused_ro, spos_ro, _, ro_t2_logits = reopened.run_turn(t2_prompt, True, True, THINK, END_THINK, IM_START, [])
-        assert reused_ro == (prefix_len & ~1) and spos_ro == reused_ro
+        assert reused_ro == exp_snap and spos_ro == reused_ro
         assert ro_t2_logits == ref_t2_logits
 
         # Thinking ON (Turn 1) -> Thinking OFF (Turn 2): rolls back to Turn 1 snapshot AND captures new OFF snapshot
         sw = FakeEngine(has_mtp=True)
         sw.run_turn(t1_prompt, True, True, THINK, END_THINK, IM_START, t1_gen)
         t2_off = t2_prompt[:-2] + [THINK, NL2, END_THINK, NL2]
-        _, _, _, ref_sw_logits = ref.run_turn(t2_off, False, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
+        _, _, _, ref_sw_logits = ref.run_turn(t2_off, False, True, THINK, END_THINK, IM_START, [], disable_reuse=True)
         sw_reused, sw_spos, sw_saved, sw_logits = sw.run_turn(t2_off, False, True, THINK, END_THINK, IM_START, [810, 811])
-        assert sw_reused == (prefix_len & ~1) and sw_spos == sw_reused
-        assert sw_saved == ((len(t2_off) - 1) & ~1)
+        assert sw_reused == exp_snap and sw_spos == sw_reused
+        assert sw_saved == ((len(t2_off) - 7) & ~1)
         assert sw_logits == ref_sw_logits
 
         # Branch rollback: rolling back to Turn 1's snapshot after Turn 2 invalidates Turn 2's snapshot
@@ -942,9 +1134,9 @@ def run_tests():
         eng2.run_turn(t2_prompt, True, True, THINK, END_THINK, IM_START, t2_gen)
         assert len(eng2.snapshots) == 2
         t2_alt = base_prefix + [600, 601, 602, IM_END, NL, IM_START, USER, NL, 777, 778, IM_END, NL, IM_START, ASST, NL, THINK, NL]
-        _, _, _, ref_alt_logits = ref.run_turn(t2_alt, True, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
+        _, _, _, ref_alt_logits = ref.run_turn(t2_alt, True, True, THINK, END_THINK, IM_START, [], disable_reuse=True)
         reused_alt, spos_alt, _, on_alt_logits = eng2.run_turn(t2_alt, True, True, THINK, END_THINK, IM_START, [])
-        assert reused_alt == (prefix_len & ~1) and spos_alt == reused_alt
+        assert reused_alt == exp_snap and spos_alt == reused_alt
         assert on_alt_logits == ref_alt_logits
 
     # 4. Thinking OFF: prove legacy suffix reuse over speculative decode DIVERGES,
@@ -959,8 +1151,8 @@ def run_tests():
         t3_off = t2_off + a2_off + [IM_END, NL, IM_START, USER, NL, 900, 901, IM_END, NL, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2]
 
         ref = FakeEngine(has_mtp=True)
-        _, _, _, ref_off_t2 = ref.run_turn(t2_off, False, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
-        _, _, _, ref_off_t3 = ref.run_turn(t3_off, False, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
+        _, _, _, ref_off_t2 = ref.run_turn(t2_off, False, True, THINK, END_THINK, IM_START, [], disable_reuse=True)
+        _, _, _, ref_off_t3 = ref.run_turn(t3_off, False, True, THINK, END_THINK, IM_START, [], disable_reuse=True)
 
         # (a) Legacy suffix reuse (cross_turn=False) reuses decoded tokens -> DIVERGES from fresh!
         legacy = FakeEngine(has_mtp=True)
@@ -972,14 +1164,14 @@ def run_tests():
         # (b) Exact cross-turn mode (cross_turn=True) captures prefill-only snapshot -> 0-bit-diff!
         off_eng = FakeEngine(has_mtp=True)
         r1, sp1, sv1, _ = off_eng.run_turn(t1_off, False, True, THINK, END_THINK, IM_START, a1_off, reject_mask=(True, False))
-        expected_s1 = (len(t1_off) - 1) & ~1
+        expected_s1 = (len(t1_off) - 7) & ~1
         assert r1 == 0 and sp1 == 0 and sv1 == expected_s1 and len(off_eng.snapshots) == 1
         assert off_eng.phase1_step_pairs == 0
         v2_raw = off_eng.serialize_state()
         assert struct.unpack("<I", v2_raw[8:12])[0] == STATE_VERSION_SNAP and struct.unpack("<I", v2_raw[84:88])[0] == 1
 
         r2, sp2, sv2, l2 = off_eng.run_turn(t2_off, False, True, THINK, END_THINK, IM_START, a2_off, reject_mask=(False, True))
-        assert r2 == expected_s1 and sp2 == expected_s1 and sv2 == ((len(t2_off) - 1) & ~1)
+        assert r2 == expected_s1 and sp2 == expected_s1 and sv2 == ((len(t2_off) - 7) & ~1)
         assert l2 == ref_off_t2, f"Thinking OFF exact T2 mismatch for base_len={base_len}"
 
         r3, sp3, sv3, l3 = off_eng.run_turn(t3_off, False, True, THINK, END_THINK, IM_START, [])
@@ -996,12 +1188,12 @@ def run_tests():
     #    prove even-only snapshots diverge under chunk_sensitive kernels, while chunk-aligned
     #    snapshots match fresh full read bit-for-bit and reject unaligned snapshots!
     chunk_sz = 16
-    doc_t1 = [200 + i for i in range(41)] + [IM_START, ASST, NL, THINK, NL]  # len=46, think at 44
+    doc_t1 = [200 + i for i in range(41)] + [IM_START, ASST, NL, THINK, NL]  # len=46, im_start at 41
     doc_a1 = [610, 611, 612]
     doc_t2 = doc_t1[:-2] + doc_a1 + [IM_END, NL, IM_START, USER, NL, 720, 721, IM_END, NL, IM_START, ASST, NL, THINK, NL]
 
     ref_cs = FakeEngine(has_mtp=True, max_chunk=chunk_sz, chunk_sensitive=True)
-    _, _, _, ref_cs_t2 = ref_cs.run_turn(doc_t2, True, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
+    _, _, _, ref_cs_t2 = ref_cs.run_turn(doc_t2, True, True, THINK, END_THINK, IM_START, [], disable_reuse=True)
 
     cs_eng = FakeEngine(has_mtp=True, max_chunk=chunk_sz, chunk_sensitive=True)
     _, _, cs_sv1, _ = cs_eng.run_turn(doc_t1, True, True, THINK, END_THINK, IM_START, doc_a1)
@@ -1009,31 +1201,34 @@ def run_tests():
     cs_r2, cs_sp2, _, cs_l2 = cs_eng.run_turn(doc_t2, True, True, THINK, END_THINK, IM_START, [])
     assert cs_r2 == 32 and cs_sp2 == 32 and cs_l2 == ref_cs_t2
 
-    # Explicit alignment rejection: snapshot captured at pos=44 (align=2) must NOT be accepted when align=16
+    # Explicit alignment rejection: snapshot captured at pos=40 (align=2) must NOT be accepted when align=16
     even_eng = FakeEngine(has_mtp=True, max_chunk=chunk_sz, chunk_align=False, chunk_sensitive=False)
     _, _, ev_sv1, _ = even_eng.run_turn(doc_t1, True, True, THINK, END_THINK, IM_START, doc_a1)
-    assert ev_sv1 == 44
+    assert ev_sv1 == 40
     raw_even = even_eng.serialize_state()
     strict_eng = FakeEngine(has_mtp=True, max_chunk=chunk_sz, chunk_align=True)
     strict_eng.deserialize_state(raw_even)
-    assert strict_eng.try_rollback(doc_t2) is None, "Unaligned pos=44 snapshot must be rejected when align=16"
+    assert strict_eng.try_rollback(doc_t2) is None, "Unaligned pos=40 snapshot must be rejected when align=16"
 
     # 6. No-chunk fallback (max_chunk=0, all tokens run through M2 pairs): still bit-exact!
-    t1_nc = [100 + i for i in range(9)] + [IM_START, ASST, NL, THINK, NL]  # len=14, snap at 12
+    t1_nc = [100 + i for i in range(9)] + [IM_START, ASST, NL, THINK, NL]  # len=14, im_start at 9 -> snap at 8
     t2_nc = t1_nc[:-2] + [600, 601, 602, IM_END, NL, IM_START, USER, NL, 700, 701, IM_END, NL, IM_START, ASST, NL, THINK, NL]
     ref_nc = FakeEngine(has_mtp=True, max_chunk=0)
-    _, _, _, ref_nc_t2 = ref_nc.run_turn(t2_nc, True, False, THINK, END_THINK, IM_START, [], disable_reuse=True)
+    _, _, _, ref_nc_t2 = ref_nc.run_turn(t2_nc, True, True, THINK, END_THINK, IM_START, [], disable_reuse=True)
     eng_nc = FakeEngine(has_mtp=True, max_chunk=0)
     _, _, sv_nc, _ = eng_nc.run_turn(t1_nc, True, True, THINK, END_THINK, IM_START, [500, END_THINK, NL, 600, 601, 602])
-    assert sv_nc == 12
+    assert sv_nc == 8
     r_nc, sp_nc, _, l_nc = eng_nc.run_turn(t2_nc, True, True, THINK, END_THINK, IM_START, [])
-    assert r_nc == 12 and sp_nc == 12 and l_nc == ref_nc_t2
+    assert r_nc == 8 and sp_nc == 8 and l_nc == ref_nc_t2
 
-    # 7. chat_cli.c multi-token UTF-8 streaming test & torn-stderr / static guards
+    # 7. 3-round tool conversation (ON/OFF, closed stubs, BPE newline merge, small-tail & mtp_hi_misses guards)
+    test_three_round_tool_conversation()
+
+    # 8. chat_cli.c multi-token UTF-8 streaming test & torn-stderr / static guards
     test_chat_cli_utf8_streaming()
     test_torn_stderr_regression_and_static_guards()
 
-    # 7. Document chat promptBudget & Turn 1 retention on Turn 2
+    # 9. Document chat promptBudget & Turn 1 retention on Turn 2
     assert prompt_budget(128, 4096) == 4096 - 256 - 64
     assert prompt_budget(512, 4096) == 4096 - 512 - 64
     assert prompt_budget(768, 4096) == 4096 - 768 - 64
@@ -1062,9 +1257,10 @@ def run_tests():
 
     print(
         "PASS turn_snapshot_host_test "
-        "(findExactSnapshotPos ON/OFF/chunk, IEEE-754 FP32 TS MoE 0-ULP exactness, "
+        "(findTrailingGenPromptPos/findExactSnapshotPos ON/OFF/stub/BPE/chunk, "
+        "IEEE-754 FP32 TS MoE 0-ULP exactness, 3-round tool conversation ON/OFF/small-tail/mtp_hi_misses, "
         "speculative-decode divergence vs prefill-only snapshot bit-exactness ON/OFF/even/odd/reopen, "
-        "chunk-aligned guard, chat_cli UTF-8 streaming, torn-stderr guard, doc promptBudget, CRC)"
+        "chunk-aligned guard, chat_cli UTF-8 streaming, torn-stderr & telemetry guards, doc promptBudget, CRC)"
     )
 
 

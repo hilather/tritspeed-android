@@ -125,6 +125,13 @@ pub const SnapshotRing = struct {
         return n;
     }
 
+    /// Total heap bytes currently allocated across all snapshot slot buffers.
+    pub fn allocatedBytes(self: *const SnapshotRing) usize {
+        var total: usize = 0;
+        for (self.slots) |s| total += s.buf.len;
+        return total;
+    }
+
     /// Selects the slot to write a new snapshot at `pos`:
     /// 1. Reuse an existing slot at the exact same `pos` (overwrite in place).
     /// 2. Use an empty (invalid) slot.
@@ -310,15 +317,54 @@ pub fn findThinkOpenerPos(
     return null;
 }
 
+/// Finds the start of the trailing chat generation prompt (the last `<|im_start|>` within
+/// the trailing 16 tokens), or if no `<|im_start|>` appears there, one token before the
+/// earliest trailing `<think>` token (covering both open `<think>[\n]` when thinking is ON
+/// and closed `<think>\n\n</think>\n\n` stubs when thinking is OFF).
+///
+/// Stopping at the trailing `<|im_start|>` keeps the snapshot strictly before the entire
+/// generation prompt (`<|im_start|>assistant\n` plus any `<think>` / `</think>` prefix), so:
+/// - Tool follow-ups (where the re-rendered `assistant` message with `tool_calls` omits both
+///   thinking and any closed `<think>\n\n</think>\n\n` stub) ALWAYS have `LCP >= snap_pos`
+///   with thinking ON and OFF.
+/// - Re-rendered replies whose first character BPE-merges with the `\n` after `assistant`
+///   (e.g. `\n\n`, `\n-`, `\n#`) still have `LCP >= snap_pos`.
+/// - Mode switches (thinking ON <-> OFF) between turns still reuse the snapshot cleanly.
+pub fn findTrailingGenPromptPos(
+    prompt_ids: []const u32,
+    think_start_id: ?u32,
+    im_start_id: ?u32,
+) ?usize {
+    if (prompt_ids.len <= 1) return null;
+    const floor = prompt_ids.len -| 16;
+    var earliest_think: ?usize = null;
+    var i: usize = prompt_ids.len;
+    while (i > floor) {
+        i -= 1;
+        const tok = prompt_ids[i];
+        if (im_start_id) |ims| {
+            if (tok == ims) return i;
+        }
+        if (think_start_id) |ts| {
+            if (tok == ts) earliest_think = i;
+        }
+    }
+    if (earliest_think) |tp| {
+        return tp -| 1;
+    }
+    return null;
+}
+
 /// Computes the bit-exact snapshot capture boundary for a turn's prompt `prompt_ids`.
 ///
-/// - When `thinking_enabled` is true, scans for the trailing open `<think>` opener via
-///   `findThinkOpenerPos` (so Turn N+1's `preserve_thinking=false` LCP stays at or above the
-///   snapshot). Falls back to `prompt_ids.len - 1` if no open `<think>` opener exists.
-/// - When `thinking_enabled` is false, targets `prompt_ids.len - 1` (the exact prefill body end,
-///   strictly before the final logits step and before any speculative decoded answer tokens, which
-///   cannot be reused bit-exactly against a fresh full read because decode `stepPair` breaks GDN
-///   pair parity and mixes single/paired steps).
+/// - For chat-templated prompts, targets the start of the trailing generation prompt via
+///   `findTrailingGenPromptPos` (right before `<|im_start|>assistant\n...`, covering both open
+///   `<think>[\n]` with thinking ON, closed `<think>\n\n</think>\n\n` stubs with thinking OFF,
+///   plain `<|im_start|>assistant\n` headers, and any BPE `\n` merges when the next round
+///   re-renders the assistant message with `tool_calls` or stripped thinking).
+/// - For raw non-chat prompts without a trailing `<|im_start|>` or `<think>`, targets
+///   `prompt_ids.len - 1` (the exact prefill body end, strictly before the final logits step
+///   and before any speculative decoded answer tokens).
 /// - Rounds down to a multiple of `align_tokens` (`>= 1`; 2 for M=2 GDN pair parity under exact
 ///   prefill kernels, or `chunk_max` e.g. 512 when chunk-aligned snapshots are required).
 /// - Always returns `0 < target < prompt_ids.len` when non-null (or `null` if aligned target == 0).
@@ -330,15 +376,10 @@ pub fn findExactSnapshotPos(
     im_start_id: ?u32,
     align_tokens: usize,
 ) ?usize {
+    _ = thinking_enabled;
+    _ = think_end_id;
     if (prompt_ids.len <= 1) return null;
-    const raw_cap: usize = blk: {
-        if (thinking_enabled) {
-            if (findThinkOpenerPos(prompt_ids, think_start_id, think_end_id, im_start_id, false)) |tp| {
-                break :blk tp;
-            }
-        }
-        break :blk prompt_ids.len - 1;
-    };
+    const raw_cap: usize = findTrailingGenPromptPos(prompt_ids, think_start_id, im_start_id) orelse (prompt_ids.len - 1);
     const step_align: usize = @max(@as(usize, 1), align_tokens);
     const aligned: usize = (raw_cap / step_align) * step_align;
     if (aligned == 0 or aligned >= prompt_ids.len) return null;
@@ -397,29 +438,46 @@ test "findThinkOpenerPos matches open <think> opener only and aligns pair parity
     try std.testing.expectEqual(@as(?usize, 1), findThinkOpenerPos(&p_short1, THINK, END_THINK, IM_START, false));
 }
 
-test "findExactSnapshotPos handles thinking on/off, pair parity, and chunk alignment" {
+test "findExactSnapshotPos handles thinking on/off, closed think stubs, tool prompts, pair parity, and chunk alignment" {
     const IM_START: u32 = 151644;
     const THINK: u32 = 151667;
     const END_THINK: u32 = 151668;
 
-    // Thinking HIGH with <think> as last token (Qwen4 template): aligns down to even
-    const p_high_even = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK }; // len=7, think at 6
-    try std.testing.expectEqual(@as(?usize, 6), findExactSnapshotPos(&p_high_even, true, THINK, END_THINK, IM_START, 2));
-    const p_high_odd = [_]u32{ 10, 20, 30, 40, IM_START, 77091, 198, THINK }; // len=8, think at 7 -> 6
-    try std.testing.expectEqual(@as(?usize, 6), findExactSnapshotPos(&p_high_odd, true, THINK, END_THINK, IM_START, 2));
-    try std.testing.expectEqual(@as(?usize, 7), findExactSnapshotPos(&p_high_odd, true, THINK, END_THINK, IM_START, 1));
+    // Thinking HIGH with <think> as last token (Qwen4 template): stops before <|im_start|> (index 3 -> 2, index 4 -> 4)
+    const p_high_odd_ims = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK }; // len=7, im_start at 3
+    try std.testing.expectEqual(@as(?usize, 2), findExactSnapshotPos(&p_high_odd_ims, true, THINK, END_THINK, IM_START, 2));
+    try std.testing.expectEqual(@as(?usize, 3), findExactSnapshotPos(&p_high_odd_ims, true, THINK, END_THINK, IM_START, 1));
+    const p_high_even_ims = [_]u32{ 10, 20, 30, 40, IM_START, 77091, 198, THINK }; // len=8, im_start at 4
+    try std.testing.expectEqual(@as(?usize, 4), findExactSnapshotPos(&p_high_even_ims, true, THINK, END_THINK, IM_START, 2));
+    try std.testing.expectEqual(@as(?usize, 4), findExactSnapshotPos(&p_high_even_ims, true, THINK, END_THINK, IM_START, 1));
 
-    // Thinking OFF: snapshots at exact prefill body end (before final logits step and decoded tokens)
-    const p_off_odd = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK, 271, END_THINK, 271, 42 }; // len=11 -> raw_cap=10 -> 10
-    try std.testing.expectEqual(@as(?usize, 10), findExactSnapshotPos(&p_off_odd, false, THINK, END_THINK, IM_START, 2));
-    const p_off_even = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK, 271, END_THINK, 271 }; // len=10 -> raw_cap=9 -> 8
-    try std.testing.expectEqual(@as(?usize, 8), findExactSnapshotPos(&p_off_even, false, THINK, END_THINK, IM_START, 2));
+    // Thinking OFF with closed empty think block <think>\n\n</think>\n\n: MUST stop before <|im_start|>,
+    // NOT inside/after the closed think stub, so tool follow-ups (which re-render assistant tool_calls
+    // without <think>\n\n</think>\n\n) still have LCP >= snapshot_pos!
+    const p_off_stub_odd = [_]u32{ 10, 20, 30, IM_START, 77091, 198, THINK, 271, END_THINK, 271 }; // im_start at 3
+    try std.testing.expectEqual(@as(?usize, 2), findExactSnapshotPos(&p_off_stub_odd, false, THINK, END_THINK, IM_START, 2));
+    const p_off_stub_even = [_]u32{ 10, 20, 30, 40, IM_START, 77091, 198, THINK, 271, END_THINK, 271 }; // im_start at 4
+    try std.testing.expectEqual(@as(?usize, 4), findExactSnapshotPos(&p_off_stub_even, false, THINK, END_THINK, IM_START, 2));
 
-    // Chunk-aligned mode (align_tokens = 4): snaps to last full chunk boundary
-    try std.testing.expectEqual(@as(?usize, 8), findExactSnapshotPos(&p_off_odd, false, THINK, END_THINK, IM_START, 4));
-    try std.testing.expectEqual(@as(?usize, 4), findExactSnapshotPos(&p_high_odd, true, THINK, END_THINK, IM_START, 4));
+    // Thinking OFF with plain <|im_start|>assistant\n (no think stub): stops before <|im_start|>
+    const p_off_plain = [_]u32{ 10, 20, 30, 40, IM_START, 77091, 198 }; // im_start at 4
+    try std.testing.expectEqual(@as(?usize, 4), findExactSnapshotPos(&p_off_plain, false, THINK, END_THINK, IM_START, 2));
+
+    // Raw prompt without <|im_start|> or <think>: targets prefill body end (len - 1)
+    const p_raw = [_]u32{ 10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110 }; // len=11 -> raw_cap=10
+    try std.testing.expectEqual(@as(?usize, 10), findExactSnapshotPos(&p_raw, false, THINK, END_THINK, IM_START, 2));
+    try std.testing.expectEqual(@as(?usize, 8), findExactSnapshotPos(&p_raw, false, THINK, END_THINK, IM_START, 4));
+
+    // Leading <|im_start|> at index 0 with no prior messages -> null (never falls back past <|im_start|>)
+    const p_zero_ims = [_]u32{ IM_START, 77091, 198, THINK };
+    try std.testing.expectEqual(@as(?usize, null), findExactSnapshotPos(&p_zero_ims, true, THINK, END_THINK, IM_START, 2));
+    try std.testing.expectEqual(@as(?usize, null), findExactSnapshotPos(&p_zero_ims, false, THINK, END_THINK, IM_START, 1));
+
+    // Chunk-aligned mode (align_tokens = 4): snaps to last full chunk boundary <= im_start
+    try std.testing.expectEqual(@as(?usize, 4), findExactSnapshotPos(&p_high_even_ims, true, THINK, END_THINK, IM_START, 4));
+    try std.testing.expectEqual(@as(?usize, 4), findExactSnapshotPos(&p_off_stub_even, false, THINK, END_THINK, IM_START, 4));
     // Prompt shorter than chunk_align -> null (falls back to clean full read)
-    try std.testing.expectEqual(@as(?usize, null), findExactSnapshotPos(&p_high_odd, true, THINK, END_THINK, IM_START, 16));
+    try std.testing.expectEqual(@as(?usize, null), findExactSnapshotPos(&p_high_even_ims, true, THINK, END_THINK, IM_START, 16));
 }
 
 test "SnapshotRing captures, evicts oldest past MAX_SNAPSHOTS=2, rolls back fake GDN/MTP state, and invalidates newer branches" {
@@ -899,14 +957,15 @@ test "multi-turn exact cross-turn reuse matches fresh read bit-for-bit across th
 
         var eng: FakeEng = .{};
         defer eng.ring.deinit(a);
+        const expected_s1 = (prefix_len - 3) & ~@as(usize, 1);
         const r1 = try eng.runTurn(a, t1_ids, &t1_gen, true, true, false);
         try std.testing.expectEqual(@as(usize, 0), r1.prefix_reused);
-        try std.testing.expectEqual(prefix_len & ~@as(usize, 1), r1.snapshot_saved);
+        try std.testing.expectEqual(expected_s1, r1.snapshot_saved);
         try std.testing.expect(!r1.snap_gdn_pending); // Phase 1 ended cleanly on prefillChunk (no stepPair peel-off!)
 
         const r2 = try eng.runTurn(a, t2_ids, &t2_gen, true, true, false);
         try std.testing.expect(r2.prefix_reused > 0);
-        try std.testing.expectEqual(prefix_len & ~@as(usize, 1), r2.prefix_reused);
+        try std.testing.expectEqual(expected_s1, r2.prefix_reused);
         try std.testing.expectEqual(r2.prefix_reused, r2.snapshot_pos);
         try std.testing.expect(r2.snapshot_saved > r2.snapshot_pos);
         try std.testing.expect(!r2.snap_gdn_pending);
@@ -919,7 +978,7 @@ test "multi-turn exact cross-turn reuse matches fresh read bit-for-bit across th
         try std.testing.expectEqual(ref_t3.digest, r3.digest);
 
         // Switching thinking ON (Turn 1) -> thinking OFF (Turn 2) rolls back to Turn 1's snapshot
-        // and captures Turn 2's clean prefill-end snapshot, staying 100% bit-exact.
+        // and captures Turn 2's clean pre-generation-prompt snapshot, staying 100% bit-exact.
         var sw: FakeEng = .{};
         defer sw.ring.deinit(a);
         _ = try sw.runTurn(a, t1_ids, &t1_gen, true, true, false);
@@ -932,7 +991,7 @@ test "multi-turn exact cross-turn reuse matches fresh read bit-for-bit across th
         }
         const sw_r2 = try sw.runTurn(a, t2_off_buf[0..n2_off], &.{ 810, 811 }, false, true, false);
         const ref_sw = try ref.runTurn(a, t2_off_buf[0..n2_off], &.{}, false, false, true);
-        try std.testing.expectEqual(prefix_len & ~@as(usize, 1), sw_r2.prefix_reused);
+        try std.testing.expectEqual(expected_s1, sw_r2.prefix_reused);
         try std.testing.expectEqual(sw_r2.prefix_reused, sw_r2.snapshot_pos);
         try std.testing.expect(sw_r2.snapshot_saved > sw_r2.snapshot_pos);
         try std.testing.expectEqual(ref_sw.digest, sw_r2.digest);
@@ -940,10 +999,10 @@ test "multi-turn exact cross-turn reuse matches fresh read bit-for-bit across th
 
     // 2) Thinking OFF with speculative decode rejects:
     //    - Naive suffix reuse (cross_turn=false) reuses decoded tokens and DIVERGES from fresh read!
-    //    - Exact snapshot reuse (cross_turn=true) rolls back to the even prefill-end snapshot and
-    //      re-reads the decoded answer tokens, matching fresh read BIT-EXACTLY for both even and odd Turn 1!
+    //    - Exact snapshot reuse (cross_turn=true) rolls back to the pre-<|im_start|> snapshot and
+    //      re-reads the generation prompt + decoded answer tokens, matching fresh read BIT-EXACTLY!
     {
-        const t1_odd = [_]u32{ 10, 20, 30, 40, 50, 60, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2 }; // len=13 (odd)
+        const t1_odd = [_]u32{ 10, 20, 30, 40, 50, 60, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2 }; // len=13, im_start at 6
         const a1_off = [_]u32{ 600, 601, 602, 603 };
         const t2_off = t1_odd ++ a1_off ++ [_]u32{ IM_END, NL, IM_START, USER, NL, 700, 701, IM_END, NL, IM_START, ASST, NL, THINK, NL2, END_THINK, NL2 };
         const a2_off = [_]u32{ 800, 801, 802 };
@@ -962,24 +1021,120 @@ test "multi-turn exact cross-turn reuse matches fresh read bit-for-bit across th
         try std.testing.expectEqual(t1_odd.len + a1_off.len, leg_t2.prefix_reused);
         try std.testing.expect(leg_t2.digest != ref_t2.digest);
 
-        // Exact cross_turn=true rolls back to prefill-end even snapshot (12 on T1, 32 on T2) and matches 100%!
+        // Exact cross_turn=true rolls back to pre-<|im_start|> even snapshot (6 on T1, 26 on T2) and matches 100%!
         var eng: FakeEng = .{};
         defer eng.ring.deinit(a);
         const r1 = try eng.runTurn(a, &t1_odd, &a1_off, false, true, false);
         try std.testing.expectEqual(@as(usize, 0), r1.prefix_reused);
-        try std.testing.expectEqual(@as(usize, 12), r1.snapshot_saved);
+        try std.testing.expectEqual(@as(usize, 6), r1.snapshot_saved);
         try std.testing.expect(!r1.snap_gdn_pending);
 
         const r2 = try eng.runTurn(a, &t2_off, &a2_off, false, true, false);
-        try std.testing.expectEqual(@as(usize, 12), r2.prefix_reused);
-        try std.testing.expectEqual(@as(usize, 12), r2.snapshot_pos);
-        try std.testing.expectEqual(2 * ((t2_off.len - 1) / 2), r2.snapshot_saved);
+        try std.testing.expectEqual(@as(usize, 6), r2.prefix_reused);
+        try std.testing.expectEqual(@as(usize, 6), r2.snapshot_pos);
+        try std.testing.expectEqual((t2_off.len - 7) & ~@as(usize, 1), r2.snapshot_saved);
         try std.testing.expectEqual(ref_t2.digest, r2.digest);
 
         const r3 = try eng.runTurn(a, &t3_off, &.{}, false, true, false);
         try std.testing.expectEqual(r2.snapshot_saved, r3.prefix_reused);
         try std.testing.expectEqual(r3.prefix_reused, r3.snapshot_pos);
         try std.testing.expectEqual(ref_t3.digest, r3.digest);
+    }
+
+    // 4) 3-round tool conversation (Round 0 -> web_search -> fetch_page -> final answer),
+    //    covering thinking ON, thinking OFF with closed <think>\n\n</think>\n\n stub,
+    //    thinking OFF with plain <|im_start|>assistant\n, AND BPE newline merge (NL -> NL2).
+    //    Structured tool_calls omit thinking and any closed empty think stub on re-render.
+    {
+        const TOOL_CALL: u32 = 151657;
+        const TOOL_CALL_END: u32 = 151658;
+        const TOOL_RESP: u32 = 151665;
+        const TOOL_RESP_END: u32 = 151666;
+
+        const GenMode = enum { think_on, think_off_stub, think_off_plain, think_on_bpe_nl2 };
+        for ([_]GenMode{ .think_on, .think_off_stub, .think_off_plain, .think_on_bpe_nl2 }) |gm| {
+            const is_think = (gm == .think_on or gm == .think_on_bpe_nl2);
+            const gen_tail: []const u32 = switch (gm) {
+                .think_on, .think_on_bpe_nl2 => &.{ IM_START, ASST, NL, THINK, NL },
+                .think_off_stub => &.{ IM_START, ASST, NL, THINK, NL2, END_THINK, NL2 },
+                .think_off_plain => &.{ IM_START, ASST, NL },
+            };
+            const asst_sep: u32 = if (gm == .think_on_bpe_nl2) NL2 else NL;
+
+            for ([_]usize{ 14, 15 }) |sys_user_len| {
+                var r0_buf: [64]u32 = undefined;
+                var r1_buf: [128]u32 = undefined;
+                var r2_buf: [192]u32 = undefined;
+
+                // Round 0: system + user + generation prompt
+                var n0: usize = 0;
+                r0_buf[n0] = IM_START;
+                n0 += 1;
+                for (1..sys_user_len - 2) |k| {
+                    r0_buf[n0] = @intCast(300 + k);
+                    n0 += 1;
+                }
+                r0_buf[n0] = IM_END;
+                n0 += 1;
+                r0_buf[n0] = NL;
+                n0 += 1;
+                const r0_base_len = n0; // exact start of Round 0's trailing <|im_start|>
+                @memcpy(r0_buf[n0..][0..gen_tail.len], gen_tail);
+                n0 += gen_tail.len;
+                const r0_ids = r0_buf[0..n0];
+                // Model generates thinking (if ON) + raw tool call text (different tokens from re-rendered JSON tool_calls)
+                const r0_gen = [_]u32{ 501, 502, END_THINK, NL, 901, 902, 903 };
+
+                // Round 1 (tool follow-up 1): Round 0 base + re-rendered assistant(tool_calls) + tool_response + gen_tail
+                @memcpy(r1_buf[0..r0_base_len], r0_buf[0..r0_base_len]);
+                var n1: usize = r0_base_len;
+                for ([_]u32{ IM_START, ASST, asst_sep, TOOL_CALL, 1101, 1102, TOOL_CALL_END, IM_END, NL, IM_START, USER, NL, TOOL_RESP, 1201, 1202, 1203, 1204, TOOL_RESP_END, IM_END, NL }) |tok| {
+                    r1_buf[n1] = tok;
+                    n1 += 1;
+                }
+                const r1_base_len = n1; // exact start of Round 1's trailing <|im_start|>
+                @memcpy(r1_buf[n1..][0..gen_tail.len], gen_tail);
+                n1 += gen_tail.len;
+                const r1_ids = r1_buf[0..n1];
+                const r1_gen = [_]u32{ 511, 512, 513, END_THINK, NL, 911, 912 };
+
+                // Round 2 (tool follow-up 2 / final answer): append-only extension of Round 1
+                @memcpy(r2_buf[0..r1_base_len], r1_buf[0..r1_base_len]);
+                var n2: usize = r1_base_len;
+                for ([_]u32{ IM_START, ASST, asst_sep, TOOL_CALL, 1301, 1302, 1303, TOOL_CALL_END, IM_END, NL, IM_START, USER, NL, TOOL_RESP, 1401, 1402, 1403, 1404, 1405, TOOL_RESP_END, IM_END, NL }) |tok| {
+                    r2_buf[n2] = tok;
+                    n2 += 1;
+                }
+                @memcpy(r2_buf[n2..][0..gen_tail.len], gen_tail);
+                n2 += gen_tail.len;
+                const r2_ids = r2_buf[0..n2];
+
+                var ref: FakeEng = .{};
+                defer ref.ring.deinit(a);
+                const ref_r1 = try ref.runTurn(a, r1_ids, &.{}, is_think, false, true);
+                const ref_r2 = try ref.runTurn(a, r2_ids, &.{}, is_think, false, true);
+
+                var eng: FakeEng = .{};
+                defer eng.ring.deinit(a);
+                const t0 = try eng.runTurn(a, r0_ids, &r0_gen, is_think, true, false);
+                try std.testing.expectEqual(@as(usize, 0), t0.prefix_reused);
+                try std.testing.expectEqual(r0_base_len & ~@as(usize, 1), t0.snapshot_saved);
+                try std.testing.expect(!t0.snap_gdn_pending);
+
+                const t1 = try eng.runTurn(a, r1_ids, &r1_gen, is_think, true, false);
+                try std.testing.expectEqual(t0.snapshot_saved, t1.prefix_reused);
+                try std.testing.expectEqual(t1.prefix_reused, t1.snapshot_pos);
+                try std.testing.expectEqual(r1_base_len & ~@as(usize, 1), t1.snapshot_saved);
+                try std.testing.expect(!t1.snap_gdn_pending);
+                try std.testing.expectEqual(ref_r1.digest, t1.digest);
+
+                const t2 = try eng.runTurn(a, r2_ids, &.{}, is_think, true, false);
+                try std.testing.expectEqual(t1.snapshot_saved, t2.prefix_reused);
+                try std.testing.expectEqual(t2.prefix_reused, t2.snapshot_pos);
+                try std.testing.expectEqual(@as(u32, MAX_SNAPSHOTS), eng.ring.count());
+                try std.testing.expectEqual(ref_r2.digest, t2.digest);
+            }
+        }
     }
 
     // 3) Chunk-aligned mode (align_tokens = chunk_max = 16): snaps at multiples of 16 and stays bit-exact.
@@ -1026,8 +1181,11 @@ test "SnapDiskHeader round-trip and orderedValid" {
 
     const b1 = [_]u8{ 1, 2, 3, 4 };
     const b2 = [_]u8{ 5, 6, 7, 8 };
+    try std.testing.expectEqual(@as(usize, 0), ring.allocatedBytes());
     _ = try ring.capture(a, .{ .pos = 12, .mtp_pos = 11, .cur_bank = 1, .conv_bank = 1, .gdn_pending = true, .gdn_pending_undo = 1, .ple_tail_toks = .{ 9, 10 }, .has_mtp = true }, &.{&b1});
+    try std.testing.expectEqual(@as(usize, 4), ring.allocatedBytes());
     _ = try ring.capture(a, .{ .pos = 28, .mtp_pos = 27, .has_mtp = true }, &.{&b2});
+    try std.testing.expectEqual(@as(usize, 8), ring.allocatedBytes());
 
     var order: [MAX_SNAPSHOTS]usize = undefined;
     const n = ring.orderedValid(&order);

@@ -985,8 +985,12 @@ public final class ChatActivity extends Activity {
     }
 
     private void applyEngineEnv(boolean fastMode, int replyTokens, int extraVisionMb) {
+        applyEngineEnv(fastMode, replyTokens, extraVisionMb, false);
+    }
+
+    private void applyEngineEnv(boolean fastMode, int replyTokens, int extraVisionMb, boolean crossTurnReuse) {
         EngineSetup.apply(this, fastMode, replyTokens, reasoningEffort, null, null,
-                activeWindow(), extraVisionMb);
+                activeWindow(), extraVisionMb, crossTurnReuse);
     }
 
     private String effortChipLabel(String eff) {
@@ -1036,6 +1040,10 @@ public final class ChatActivity extends Activity {
         }
         if (getIntent() != null && getIntent().hasExtra("heretic")) {
             EngineSetup.prefs(this).edit().putBoolean(EngineSetup.PREF_HERETIC, getIntent().getBooleanExtra("heretic", true)).apply();
+        }
+        if (getIntent() != null && getIntent().hasExtra("cross_turn_reuse")) {
+            EngineSetup.prefs(this).edit().putBoolean(EngineSetup.PREF_CROSS_TURN_REUSE,
+                    getIntent().getBooleanExtra("cross_turn_reuse", true)).apply();
         }
         reasoningEffort = EngineSetup.defaultReasoningEffort(this);
         applyEngineEnv(fastModeOn());
@@ -5342,7 +5350,9 @@ public final class ChatActivity extends Activity {
                     final String stateModelPack = stateModelPackFingerprint();
                     final String stateEngineBuild = stateEngineBuildFingerprint();
                     EngineBridge.generate(modelPath, formatted, stateChatId, () -> {
-                        applyEngineEnv(fastModeOn(), replyTokens, extraVisionMb);
+                        final boolean crossTurnReuse = EngineSetup.shouldUseCrossTurnReuse(
+                                EngineSetup.crossTurnReuseEnabled(ChatActivity.this), tools, depth);
+                        applyEngineEnv(fastModeOn(), replyTokens, extraVisionMb, crossTurnReuse);
                         // Reload saved state for the active model if displaced (e.g. ConnectServer or model switch).
                         if (canStateSave && stateChatId != null
                                 && !stateChatId.equals(EngineBridge.activeStateChatId())
