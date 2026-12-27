@@ -24,6 +24,16 @@ float p953_dec5(uint w, int pos) {
     return float((v == 15) ? 17 : ((v == -15) ? -17 : v));
 }
 
+// Pure-INT branchless scalar +-17 decode (0-bit identical to p953_dec5 for all 27 P953 levels in [-15, 15]).
+// For |v| <= 14: (v * 2185 + 32768) >> 16 == 0 -> v. For +-15: +-1 -> v +- 2 == +-17.
+// 3 scalar INT ops (mad.s24 + ashr + shl/add), ZERO OpSelectionMerge branches, ZERO FP32 pipe contention,
+// and 1 live decode VGPR (allowing Adreno 840 to interleave INT decode with FP32 FMA at max wave occupancy).
+float p953_dec5_imad(uint w, int pos) {
+    int v = bitfieldExtract(int(w), pos, 5);
+    v += ((v * 2185 + 32768) >> 16) << 1;
+    return float(v);
+}
+
 // Pure-FP32 branchless +-17 decode (0-bit identical to p953_dec5 for all 27 P953 levels in [-15, 15]).
 // For |f| <= 14: |f * 0.067| <= 0.938 < 1 -> trunc == 0 -> f. For +-15: +-1.005 -> trunc == +-1 -> +-17.
 float p953_dec5_fp32(uint w, int pos) {
