@@ -114,6 +114,8 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_ts(ctx: *anyopaque, idx: u32) void;
     pub extern "c" fn tf_vk_l0_ts_read(ctx: *anyopaque, count: u32, out_ms: [*]f64) c_int;
     pub extern "c" fn tf_vk_thermal_status() c_int;
+    pub extern "c" fn tf_vk_cpu_keepalive_start(mask: u64) c_int;
+    pub extern "c" fn tf_vk_cpu_keepalive_stop() void;
     pub extern "c" fn tf_hmx_init() c_int;
     pub extern "c" fn tf_hmx_ready() c_int;
     pub extern "c" fn tf_hmx_shutdown() void;
@@ -6023,6 +6025,25 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         }
         eng.ec.perm_pinned_count = pinned_n;
         std.debug.print("[vk_pin] pinned {d}/{d} slots ({d}% cap) from {s}\n", .{ pinned_n, eng.ec.slots, pin_pct, heat_path });
+    }
+
+    /// TF_VK_CPU_KEEPALIVE=<hex mask> (e.g. 8 = cpu3): one busy thread pinned to that mask from decode start to
+    /// turn end, holding the CPU clock up while the decode thread waits on the GPU. No computed value changes.
+    /// Returns true when the thread started; pass the result to decodeKeepaliveStop.
+    pub fn decodeKeepaliveStart() bool {
+        const ev = std.c.getenv("TF_VK_CPU_KEEPALIVE") orelse return false;
+        var sv = std.mem.span(ev);
+        if (sv.len > 2 and sv[0] == '0' and (sv[1] == 'x' or sv[1] == 'X')) sv = sv[2..];
+        const mask = std.fmt.parseInt(u64, sv, 16) catch 0;
+        if (mask == 0) return false;
+        return c.tf_vk_cpu_keepalive_start(mask) == 0;
+    }
+
+    /// Idempotent: the chat loop calls it at turn end and again from a defer, so error and cancel paths
+    /// also stop the helper thread.
+    pub fn decodeKeepaliveStop(on: *bool) void {
+        if (on.*) c.tf_vk_cpu_keepalive_stop();
+        on.* = false;
     }
 
     pub fn printCacheAuditSummary(eng: *const VkQwen4Engine) void {

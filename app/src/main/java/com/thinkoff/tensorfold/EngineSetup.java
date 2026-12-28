@@ -40,6 +40,7 @@ final class EngineSetup {
     static final String PREF_HERETIC = "heretic_edit";           // default true: use the Heretic pack when present
     static final String PREF_PACE_MODE = "pace_mode";            // "auto" | "off" | "fixed"
     static final String PREF_PACE_FIXED_TPS = "pace_fixed_tps";  // 4..30, default 8
+    static final String PREF_CLOCK_HOLD = "decode_clock_hold"; // default false: busy core keeps the CPU clock up
     static final String PREF_COOL_MODE = "cool_mode";            // Item 8: one-tap Cool mode (10 tok/s + 400 ms read pace)
     static final int COOL_FIXED_TPS = 10;
     static final int COOL_READ_PACE_MS = 400;
@@ -303,6 +304,19 @@ final class EngineSetup {
                 : null;
         String reserveVal = extraReserveMb > 0 ? String.valueOf(Math.min(4096, extraReserveMb)) : null;
         return new String[] { cacheVal, reserveVal, "1" };
+    }
+
+    /** Faster replies: a helper thread keeps one CPU core busy during replies so the clock stays up. Off by default. */
+    static boolean clockHold(Context c) {
+        return prefs(c).getBoolean(PREF_CLOCK_HOLD, false);
+    }
+
+    /** CPU mask for the reply-time clock keepalive: cpu3 (0x8). */
+    static final String CLOCK_HOLD_CPU_MASK = "8";
+
+    /** Engine value for TF_VK_CPU_KEEPALIVE: the CPU mask when on, or null to leave it unset. */
+    static String clockHoldEnv(boolean on) {
+        return on ? CLOCK_HOLD_CPU_MASK : null;
     }
 
     static boolean pinEnabled(Context c) {
@@ -712,6 +726,10 @@ final class EngineSetup {
             } else {
                 Os.unsetenv("TF_VK_PIN_PCT");
             }
+
+            String ka = clockHoldEnv(clockHold(c));
+            if (ka != null) Os.setenv("TF_VK_CPU_KEEPALIVE", ka, true);
+            else Os.unsetenv("TF_VK_CPU_KEEPALIVE");
 
             String eff = normalizeEffort(reasoningEffort);
             Os.setenv("TF_VK_REASONING_EFFORT", eff, true);

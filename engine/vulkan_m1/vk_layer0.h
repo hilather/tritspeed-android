@@ -126,3 +126,6 @@ int tf_vk_l0_ts_read(void *ctx, uint32_t count, double *out_ms);
 int tf_vk_thermal_status(void);
 void tf_vk_install_sigusr1_noop(void);
 uint32_t tf_vk_sigusr1_count(void);
+/* Opt-in decode clock keepalive (TF_VK_CPU_KEEPALIVE): busy helper thread pinned to `mask`. */
+int tf_vk_cpu_keepalive_start(uint64_t mask);
+void tf_vk_cpu_keepalive_stop(void);

@@ -22,6 +22,7 @@ public final class PerfSettingsTest {
         testLiveHeatAndReplyFooterPersistence();
         testCacheAndPinMath();
         testTwoBitIgnoredForTernaryPacks();
+        testClockHoldWiring();
         testMemoryCardReadout();
         System.out.println("PerfSettingsTest ok");
     }
@@ -39,6 +40,26 @@ public final class PerfSettingsTest {
         String lowCard = EngineSetup.formatMemoryCard(6144, 11059, 4096, 0);
         check(lowCard.contains("6.0 GB free") && lowCard.contains("6.8 GB free") && lowCard.contains("close other apps"),
                 "low card should show clear deficit advice: " + lowCard);
+    }
+
+    /** The app sets the same variable the engine reads, and the switch is saved under its pref (off by default). */
+    private static void testClockHoldWiring() throws Exception {
+        String setup = readSource("app/src/main/java/com/thinkoff/tensorfold/EngineSetup.java");
+        check(setup.contains("Os.setenv(\"TF_VK_CPU_KEEPALIVE\"") && setup.contains("Os.unsetenv(\"TF_VK_CPU_KEEPALIVE\")"),
+                "EngineSetup.apply must set TF_VK_CPU_KEEPALIVE when on and unset it when off");
+        check(setup.contains("getBoolean(PREF_CLOCK_HOLD, false)"), "clock hold must default to off");
+        String sheet = readSource("app/src/main/java/com/thinkoff/tensorfold/SettingsSheet.java");
+        check(sheet.contains("Faster replies (keeps one CPU core busy)"), "Settings must show the Faster replies switch");
+        check(sheet.contains(".putBoolean(EngineSetup.PREF_CLOCK_HOLD, clockSw.isChecked())"), "Settings must save the switch");
+        String engine = readSource("engine/vulkan_m1/vk_engine.zig");
+        check(engine.contains("getenv(\"TF_VK_CPU_KEEPALIVE\")"), "engine must read TF_VK_CPU_KEEPALIVE");
+        String chat = readSource("engine/vulkan_m1/vk_android_chat.zig");
+        check(chat.contains("defer engine_mod.VkQwen4Engine.decodeKeepaliveStop("),
+                "chat loop must stop the keepalive from a defer (error and cancel paths)");
+    }
+
+    private static String readSource(String path) throws java.io.IOException {
+        return new String(java.nio.file.Files.readAllBytes(java.nio.file.Paths.get(path)), java.nio.charset.StandardCharsets.UTF_8);
     }
 
     private static void testTwoBitIgnoredForTernaryPacks() throws Exception {
@@ -191,6 +212,11 @@ public final class PerfSettingsTest {
         check(EngineSetup.topkEnv(false) == null, "top-8 sets no engine variables");
         String[] tk = EngineSetup.topkEnv(true);
         check(tk != null && "6".equals(tk[0]) && "8".equals(tk[1]), "top-6 sets TF_VK_TOPK=6 and TF_VK_TOPK_NORM_K=8");
+
+        // Faster replies (CPU clock keepalive): off leaves TF_VK_CPU_KEEPALIVE unset; on pins one busy thread to cpu3
+        check(EngineSetup.clockHoldEnv(false) == null, "clock hold off sets no engine variable");
+        check("8".equals(EngineSetup.clockHoldEnv(true)), "clock hold on sets TF_VK_CPU_KEEPALIVE=8 (cpu3)");
+        check("decode_clock_hold".equals(EngineSetup.PREF_CLOCK_HOLD), "clock hold pref key is stable");
 
         // Deterministic cache env (never reads live MemAvailable per turn -> prevents reload ping-pong)
         String[] cAuto4k = EngineSetup.cacheEnv(0, 0);

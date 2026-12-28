@@ -9,6 +9,8 @@
 #include <time.h>
 #include <sched.h>
 #include <pthread.h>
+#include <unistd.h>
+#include <sys/syscall.h>
 
 static uint64_t l0_now_ns(void) {
     struct timespec ts;
@@ -1041,4 +1043,68 @@ void tf_vk_install_sigusr1_noop(void) {
 
 uint32_t tf_vk_sigusr1_count(void) {
     return (uint32_t)g_sigusr1_cnt;
+}
+
+/* TF_VK_CPU_KEEPALIVE=<hex mask>: one helper thread pinned to `mask` spins for the decode span, so the cluster it
+ * sits on keeps a high clock while the decode thread sleeps in fence waits (on the S26 the governor otherwise drops
+ * the decode thread to ~0.9 GHz). Started at decode start, stopped (joined) at turn end, error or cancel. It only
+ * burns cycles; no computed value changes. */
+static pthread_t g_ka_thread;
+static volatile int g_ka_run = 0;
+static int g_ka_started = 0;
+static uint64_t g_ka_mask = 0;
+static volatile uint64_t g_ka_iters = 0;
+static uint64_t g_ka_t0 = 0;
+
+static inline void l0_relax(void) {
+#if defined(__aarch64__)
+    __asm__ __volatile__("yield" ::: "memory");
+#else
+    __asm__ __volatile__("" ::: "memory");
+#endif
+}
+
+static void *l0_keepalive_main(void *arg) {
+    (void)arg;
+#if defined(__linux__) && defined(SYS_sched_setaffinity)
+    unsigned long want[16];
+    memset(want, 0, sizeof(want));
+    want[0] = (unsigned long)g_ka_mask;
+    if (syscall(SYS_sched_setaffinity, 0, sizeof(want), want) != 0) {
+        fprintf(stderr, "VK_CPU_KEEPALIVE affinity failed mask=0x%llx\n", (unsigned long long)g_ka_mask);
+    }
+#endif
+    uint64_t it = 0;
+    while (__atomic_load_n(&g_ka_run, __ATOMIC_RELAXED)) {
+        for (int k = 0; k < 256; ++k) l0_relax();
+        ++it;
+    }
+    g_ka_iters = it;
+    return NULL;
+}
+
+int tf_vk_cpu_keepalive_start(uint64_t mask) {
+    if (g_ka_started || mask == 0) return -1;
+    g_ka_mask = mask;
+    g_ka_iters = 0;
+    __atomic_store_n(&g_ka_run, 1, __ATOMIC_RELEASE);
+    if (pthread_create(&g_ka_thread, NULL, l0_keepalive_main, NULL) != 0) {
+        __atomic_store_n(&g_ka_run, 0, __ATOMIC_RELEASE);
+        fprintf(stderr, "VK_CPU_KEEPALIVE pthread_create failed\n");
+        return -2;
+    }
+    g_ka_started = 1;
+    g_ka_t0 = l0_now_ns();
+    fprintf(stderr, "VK_CPU_KEEPALIVE start mask=0x%llx\n", (unsigned long long)mask);
+    return 0;
+}
+
+void tf_vk_cpu_keepalive_stop(void) {
+    if (!g_ka_started) return;
+    __atomic_store_n(&g_ka_run, 0, __ATOMIC_RELEASE);
+    pthread_join(g_ka_thread, NULL);
+    g_ka_started = 0;
+    const uint64_t span = l0_now_ns() - g_ka_t0;
+    fprintf(stderr, "VK_CPU_KEEPALIVE stop iters=%llu span_ms=%.1f\n", (unsigned long long)g_ka_iters,
+            (double)span / 1e6);
 }

@@ -703,6 +703,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         chunked_tokens,
         eng.ec.loads - loads_pre,
     });
+    // Opt-in decode clock keepalive (TF_VK_CPU_KEEPALIVE); stopped below at turn end, and by the defer on error.
+    var keepalive_on = engine_mod.VkQwen4Engine.decodeKeepaliveStart();
+    defer engine_mod.VkQwen4Engine.decodeKeepaliveStop(&keepalive_on);
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
@@ -1140,6 +1143,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
         }
     }
+    engine_mod.VkQwen4Engine.decodeKeepaliveStop(&keepalive_on);
     if (generated.items.len > 0 or prefill_toks > 0) {
         eng.saveHeatFile(a);
     }
