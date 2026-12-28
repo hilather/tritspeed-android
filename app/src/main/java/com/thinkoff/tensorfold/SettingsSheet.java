@@ -335,7 +335,7 @@ final class SettingsSheet {
                 activity, EngineSetup.clockHold(activity), false);
         perfCard.addView(switchRow(
                 "Faster replies (keeps one CPU core busy)",
-                "About 20% faster replies; the phone runs warmer and uses more battery while answering (off by default)",
+                "About 20% faster replies; runs warmer and uses more battery while answering. No effect in Cool mode (off by default)",
                 clockSw));
         perfCard.addView(innerDivider());
 

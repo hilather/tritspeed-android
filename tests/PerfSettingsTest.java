@@ -54,8 +54,10 @@ public final class PerfSettingsTest {
         String engine = readSource("engine/vulkan_m1/vk_engine.zig");
         check(engine.contains("getenv(\"TF_VK_CPU_KEEPALIVE\")"), "engine must read TF_VK_CPU_KEEPALIVE");
         String chat = readSource("engine/vulkan_m1/vk_android_chat.zig");
-        check(chat.contains("defer engine_mod.VkQwen4Engine.decodeKeepaliveStop("),
+        check(chat.contains("defer keepalive.end();"),
                 "chat loop must stop the keepalive from a defer (error and cancel paths)");
+        check(!chat.contains("perf.monotonicNowNs, perf.posixSleepNs"),
+                "every decode pacer sleep must go through the keepalive so heat/pace sleeps stop the helper");
     }
 
     private static String readSource(String path) throws java.io.IOException {
@@ -214,8 +216,10 @@ public final class PerfSettingsTest {
         check(tk != null && "6".equals(tk[0]) && "8".equals(tk[1]), "top-6 sets TF_VK_TOPK=6 and TF_VK_TOPK_NORM_K=8");
 
         // Faster replies (CPU clock keepalive): off leaves TF_VK_CPU_KEEPALIVE unset; on pins one busy thread to cpu3
-        check(EngineSetup.clockHoldEnv(false) == null, "clock hold off sets no engine variable");
-        check("8".equals(EngineSetup.clockHoldEnv(true)), "clock hold on sets TF_VK_CPU_KEEPALIVE=8 (cpu3)");
+        check(EngineSetup.clockHoldEnv(false, false) == null, "clock hold off sets no engine variable");
+        check("8".equals(EngineSetup.clockHoldEnv(true, false)), "clock hold on sets TF_VK_CPU_KEEPALIVE=8 (cpu3)");
+        check(EngineSetup.clockHoldEnv(true, true) == null, "Cool mode leaves TF_VK_CPU_KEEPALIVE unset");
+        check(EngineSetup.clockHoldEnv(false, true) == null, "clock hold off in Cool mode sets no engine variable");
         check("decode_clock_hold".equals(EngineSetup.PREF_CLOCK_HOLD), "clock hold pref key is stable");
 
         // Deterministic cache env (never reads live MemAvailable per turn -> prevents reload ping-pong)

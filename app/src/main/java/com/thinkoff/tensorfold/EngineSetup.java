@@ -311,12 +311,15 @@ final class EngineSetup {
         return prefs(c).getBoolean(PREF_CLOCK_HOLD, false);
     }
 
-    /** CPU mask for the reply-time clock keepalive: cpu3 (0x8). */
+    /**
+     * CPU mask for the reply-time clock keepalive: cpu3 (0x8). Measured on the Galaxy S26; harmless on other phones,
+     * where it is still just one spinning thread.
+     */
     static final String CLOCK_HOLD_CPU_MASK = "8";
 
-    /** Engine value for TF_VK_CPU_KEEPALIVE: the CPU mask when on, or null to leave it unset. */
-    static String clockHoldEnv(boolean on) {
-        return on ? CLOCK_HOLD_CPU_MASK : null;
+    /** Engine value for TF_VK_CPU_KEEPALIVE: the CPU mask when on and Cool mode is off, or null to leave it unset. */
+    static String clockHoldEnv(boolean on, boolean coolMode) {
+        return on && !coolMode ? CLOCK_HOLD_CPU_MASK : null;
     }
 
     static boolean pinEnabled(Context c) {
@@ -727,7 +730,7 @@ final class EngineSetup {
                 Os.unsetenv("TF_VK_PIN_PCT");
             }
 
-            String ka = clockHoldEnv(clockHold(c));
+            String ka = clockHoldEnv(clockHold(c), coolMode(c));
             if (ka != null) Os.setenv("TF_VK_CPU_KEEPALIVE", ka, true);
             else Os.unsetenv("TF_VK_CPU_KEEPALIVE");
 
