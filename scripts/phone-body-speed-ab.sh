@@ -2,7 +2,7 @@
 # Cooled, interleaved phone A/B benchmark for P953 ternary body decode speed vs 4-bit body.
 #
 # Modes (MODE=core|ablation|all, default core; ABLATION=1 is an alias for MODE=all):
-#   core     : 6 core arms ({p953_new, p953_old, q4_4bit} x {lora_off, lora_on})
+#   core     : 8 core arms ({p953_fused, p953_new, p953_old, q4_4bit} x {lora_off, lora_on})
 #   ablation : per-item ablation arms isolating each P953 body optimization on top of p953_old/p953_new
 #              (gemv_4r, gemv_8r, sn_1r, sn_2r, fuse_hc_up, fuse_mlp_rot, sh_v2, rot2048_v2,
 #               lora_ovl, 4r+1r combo, 4r+2r combo, sn64_mb=0)
@@ -214,6 +214,9 @@ build_arm_env() {
     env_str="$env_str TF_VK_KERNEL_PROF=$kprof"
   fi
   case "$arm" in
+    p953_fused_lora_off)
+      env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=0 TF_VK_P953_FUSE_V2=1"
+      ;;
     p953_new_lora_off)
       env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=0"
       ;;
@@ -222,6 +225,9 @@ build_arm_env() {
       ;;
     q4_4bit_lora_off)
       env_str="$env_str TF_VK_P953_LEGACY=0"
+      ;;
+    p953_fused_lora_on)
+      env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=0 TF_VK_P953_FUSE_V2=1 TF_VK_LORA='$LORA_PATH'"
       ;;
     p953_new_lora_on)
       env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=0 TF_VK_LORA='$LORA_PATH'"
@@ -347,9 +353,11 @@ PY
 }
 
 CORE_ARMS=(
+  p953_fused_lora_off
   p953_new_lora_off
   p953_old_lora_off
   q4_4bit_lora_off
+  p953_fused_lora_on
   p953_new_lora_on
   p953_old_lora_on
   q4_4bit_lora_on
@@ -392,7 +400,7 @@ esac
 # doesn't incur 30-50 CPU-s of cold shader compilation heat.
 echo ""
 echo "=== Warming Vulkan pipeline cache (${PIPE_CACHE_DIR}) ==="
-for warm_arm in p953_new_lora_on p953_old_lora_on q4_4bit_lora_on; do
+for warm_arm in p953_fused_lora_on p953_new_lora_on p953_old_lora_on q4_4bit_lora_on; do
   warm_env="$(build_arm_env "$warm_arm" "$PHONE_BIN_DIR/heat_warm_${warm_arm}.bin" 0)"
   warm_env="${warm_env/TF_VK_CHAT_MAX_TOKENS=$MAX_TOKENS/TF_VK_CHAT_MAX_TOKENS=2}"
   warm_env="${warm_env/TF_VK_TURN_DELAY_S=$TURN_DELAY_S/TF_VK_TURN_DELAY_S=0}"
@@ -515,6 +523,16 @@ for arm in arms_order:
                 break
         elif line.startswith("VK_KPROF_SUMMARY "):
             break
+
+print("\n=== MTP Draft Diagnostics (Turn 2, from rep1 logs) ===")
+for arm in arms_order:
+    lp = os.path.join(out_dir, f"rep1_{arm}.log")
+    if not os.path.isfile(lp):
+        continue
+    txt = open(lp, encoding="utf-8", errors="replace").read()
+    diags = re.findall(r"VK_MTP_DIAG [^\n]+", txt)
+    if diags:
+        print(f"  [{arm:22s}] {diags[-1]}")
 
 # Gate evaluation:
 # 1. Bit-exactness: EVERY p953_* arm matches p953_old on BOTH logits_sha and top1_sha.

@@ -1,0 +1,164 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+
+// Fused M=2 MoE mid-rotation (B=128 WHT on H -> HR) + down-proj sidecar projection (Z_dn)!
+// Eliminates standalone ts_rot_f32 dispatch + GPU pipeline barrier + DRAM read of HR in ts_sc_proj_m2(dn)!
+//   - Phase 1: 4 waves (256 threads) rotate all 4 x 128 blocks of MI=512 for tok0 (has0) and tok1 (has1)
+//     using exact ts_rot_body.glsl B=128 WHT, writing global HR (for ts_down_m2_sc) AND 4 KB SLM sh_hr0/sh_hr1.
+//   - Phase 2: 8 half-warps (32 lanes each) project all dn_rank sidecar ranks directly from SLM sh_hr0/sh_hr1
+//     with exact moe_sc_proj_m2.comp (mode=1) reduction order -> 0-bit diff on BOTH HR and Z!
+// Dispatch: (1, n_uniq, 1) with 256 threads/group. Requires k == 512 and rot_mid == 128.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer HBuf      { float H[]; };
+layout(set = 0, binding = 1) readonly buffer SignBuf   { int8_t SIGNS_MID[]; };
+layout(set = 0, binding = 2) writeonly buffer HrBuf    { float HR[]; };
+layout(set = 0, binding = 3) readonly buffer WBuf0     { uint W0[]; };
+layout(set = 0, binding = 4) readonly buffer WBuf1     { uint W1[]; };
+layout(set = 0, binding = 5) readonly buffer WBuf2     { uint W2[]; };
+layout(set = 0, binding = 6) readonly buffer WBuf3     { uint W3[]; };
+layout(set = 0, binding = 7) readonly buffer UnionBuf  { uvec4 UNION[]; };
+layout(set = 0, binding = 8) readonly buffer SInfoBuf  { uint SINFO[]; };
+layout(set = 0, binding = 9) readonly buffer ScInfoBuf { uvec2 SCINFO[]; };
+layout(set = 0, binding = 10) writeonly buffer ZBuf    { float Z[]; };
+
+layout(push_constant) uniform PC {
+    uint n_uniq;
+    uint topk;
+    uint k;            // d_ff (512)
+    uint other_dim;    // d_model (2048)
+    float inv_sqrt_128;// 1.0 / sqrt(128.0)
+    uint _pad;
+} pc;
+
+#define TS_LOAD_W(BUF, IDX) ((BUF == 0u) ? W0[IDX] : (BUF == 1u) ? W1[IDX] : (BUF == 2u) ? W2[IDX] : W3[IDX])
+
+shared float sh_hr0[512];
+shared float sh_hr1[512];
+
+// Exact ts_rot_body.glsl (pc.n == 128u) across 4 x 64-lane blocks (512 elements).
+// Must be called in workgroup-uniform control flow (all 256 threads participate).
+void wht128_512_tok(uint tid, uint row_off, bool is_tok1) {
+    uint blk   = tid >> 6u; // 0..3
+    uint lt    = tid & 63u; // 0..63
+    uint b_off = blk * 128u;
+    float v0 = H[row_off + b_off + lt]       * float(SIGNS_MID[lt]);
+    float v1 = H[row_off + b_off + lt + 64u] * float(SIGNS_MID[lt + 64u]);
+
+    for (uint h = 1u; h <= 16u; h <<= 1u) {
+        float sgn = ((lt & h) == 0u) ? 1.0 : -1.0;
+        float p0 = subgroupShuffleXor(v0, h);
+        float p1 = subgroupShuffleXor(v1, h);
+        v0 = fma(sgn, v0, p0);
+        v1 = fma(sgn, v1, p1);
+    }
+
+    if (gl_SubgroupSize >= 64u) {
+        float sgn = ((lt & 32u) == 0u) ? 1.0 : -1.0;
+        float p0 = subgroupShuffleXor(v0, 32u);
+        float p1 = subgroupShuffleXor(v1, 32u);
+        v0 = fma(sgn, v0, p0);
+        v1 = fma(sgn, v1, p1);
+    } else {
+        if (is_tok1) {
+            sh_hr1[b_off + lt]       = v0;
+            sh_hr1[b_off + lt + 64u] = v1;
+        } else {
+            sh_hr0[b_off + lt]       = v0;
+            sh_hr0[b_off + lt + 64u] = v1;
+        }
+        barrier();
+        float sgn = ((lt & 32u) == 0u) ? 1.0 : -1.0;
+        uint partner = lt ^ 32u;
+        float p0 = is_tok1 ? sh_hr1[b_off + partner]       : sh_hr0[b_off + partner];
+        float p1 = is_tok1 ? sh_hr1[b_off + partner + 64u] : sh_hr0[b_off + partner + 64u];
+        v0 = fma(sgn, v0, p0);
+        v1 = fma(sgn, v1, p1);
+        // Prevent WAR race before overwriting sh_hr*[b_off + lt] below.
+        barrier();
+    }
+
+    float a = (v0 + v1) * pc.inv_sqrt_128;
+    float b = (v0 - v1) * pc.inv_sqrt_128;
+    HR[row_off + b_off + lt]       = a;
+    HR[row_off + b_off + lt + 64u] = b;
+    if (is_tok1) {
+        sh_hr1[b_off + lt]       = a;
+        sh_hr1[b_off + lt + 64u] = b;
+    } else {
+        sh_hr0[b_off + lt]       = a;
+        sh_hr0[b_off + lt + 64u] = b;
+    }
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..255
+    uint u = gl_WorkGroupID.y;
+    if (u >= pc.n_uniq) return;
+
+    uvec4 ent = UNION[u];
+    bool has0 = ent.y != 0xffffffffu;
+    bool has1 = ent.z != 0xffffffffu;
+    if (!has0 && !has1) return;
+    bool two = has0 && has1;
+
+    uint r0 = ent.y;
+    uint r1 = pc.topk + ent.z;
+
+    // Phase 1: B=128 WHT for active tokens -> global HR + SLM sh_hr0/sh_hr1.
+    if (has0) wht128_512_tok(t, r0 * pc.k, false);
+    if (has1) wht128_512_tok(t, r1 * pc.k, true);
+
+    uint info = SINFO[ent.x];
+    uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
+    uint sc_base = (info & 0x1fffffffu) + SCINFO[ent.x].x;
+    uint ranks = SCINFO[ent.x].y;
+    uint gu_rank = ranks & 0xffffu;
+    uint dn_rank = ranks >> 16u;
+    if (dn_rank == 0u) return;
+
+    barrier();
+
+    // Phase 2: Exact moe_sc_proj_m2 (mode=1) reading from SLM sh_hr0/sh_hr1.
+    uint hw   = t >> 5u; // 0..7 (8 half-warps)
+    uint lane = t & 31u; // 0..31
+    uint gu_words = (gu_rank > 0u) ? (2u * pc.k * (gu_rank >> 5u) + pc.other_dim * (gu_rank >> 5u) + (gu_rank >> 1u)) : 0u;
+    uint b_words  = pc.other_dim * (dn_rank >> 3u);
+    uint row_w    = pc.k >> 3u; // 64
+    uint da_base  = sc_base + gu_words + b_words;
+    uint ad_base  = da_base + dn_rank * row_w;
+
+    for (uint r = hw; r < dn_rank; r += 8u) {
+        uint da_row = da_base + r * row_w;
+        float acc0 = 0.0;
+        float acc1 = 0.0;
+        for (uint kw = lane; kw < row_w; kw += 32u) {
+            uint w = TS_LOAD_W(buf_id, da_row + kw);
+            vec4 a0 = vec4(float(w & 15u), float((w >> 4u) & 15u), float((w >> 8u) & 15u), float((w >> 12u) & 15u)) - vec4(8.0);
+            vec4 a1 = vec4(float((w >> 16u) & 15u), float((w >> 20u) & 15u), float((w >> 24u) & 15u), float((w >> 28u) & 15u)) - vec4(8.0);
+            uint x0_off = kw << 3u;
+            if (has0) {
+                vec4 x0a = vec4(sh_hr0[x0_off + 0u], sh_hr0[x0_off + 1u], sh_hr0[x0_off + 2u], sh_hr0[x0_off + 3u]);
+                vec4 x0b = vec4(sh_hr0[x0_off + 4u], sh_hr0[x0_off + 5u], sh_hr0[x0_off + 6u], sh_hr0[x0_off + 7u]);
+                acc0 += dot(a0, x0a) + dot(a1, x0b);
+                if (two) {
+                    vec4 x1a = vec4(sh_hr1[x0_off + 0u], sh_hr1[x0_off + 1u], sh_hr1[x0_off + 2u], sh_hr1[x0_off + 3u]);
+                    vec4 x1b = vec4(sh_hr1[x0_off + 4u], sh_hr1[x0_off + 5u], sh_hr1[x0_off + 6u], sh_hr1[x0_off + 7u]);
+                    acc1 += dot(a0, x1a) + dot(a1, x1b);
+                }
+            } else {
+                vec4 x1a = vec4(sh_hr1[x0_off + 0u], sh_hr1[x0_off + 1u], sh_hr1[x0_off + 2u], sh_hr1[x0_off + 3u]);
+                vec4 x1b = vec4(sh_hr1[x0_off + 4u], sh_hr1[x0_off + 5u], sh_hr1[x0_off + 6u], sh_hr1[x0_off + 7u]);
+                acc0 += dot(a0, x1a) + dot(a1, x1b);
+            }
+        }
+        acc0 = xor_reduce32(acc0);
+        if (two) acc1 = xor_reduce32(acc1);
+        if (lane == 0u) {
+            float ad_val = uintBitsToFloat(TS_LOAD_W(buf_id, ad_base + r));
+            if (has0) Z[(u * 2u + 0u) * 32u + r] = acc0 * ad_val;
+            if (has1) Z[(u * 2u + 1u) * 32u + r] = (two ? acc1 : acc0) * ad_val;
+        }
+    }
+}

@@ -1,0 +1,119 @@
+#version 450
+#include "common.glsl"
+
+// Dual M=2 top-k softmax route + shared gate (current layer + next-layer prefetch in 1 dispatch!).
+// 100% bit-identical to running two route_topk_mb.comp dispatches (gy=0 -> cur, gy=1 -> prefetch).
+// Eliminates 1 standalone route_topk_mb dispatch per layer (39/40 layers).
+// Dispatch: (2, 2, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer LogBuf     { float LOGS[]; };
+layout(set = 0, binding = 1) writeonly buffer PickBuf   { uint PICKS[]; };
+layout(set = 0, binding = 2) writeonly buffer WtBuf     { float WTS[]; };
+layout(set = 0, binding = 3) readonly buffer PfLogBuf   { float PF_LOGS[]; };
+layout(set = 0, binding = 4) writeonly buffer PfPickBuf { uint PF_PICKS[]; };
+layout(set = 0, binding = 5) writeonly buffer PfWtBuf   { float PF_WTS[]; };
+
+layout(push_constant) uniform PC {
+    uint experts;     // 256
+    uint topk;        // 8
+    uint log_stride;  // RLOG_STRIDE_B / 4
+    uint pick_stride; // PICKS_STRIDE_B / 4
+    uint norm_k;      // denominator width for cur (pf always uses 0 => topk)
+    uint keep_cur[8];
+    uint keep_pf[8];
+} pc;
+
+shared float sh_v[64];
+shared uint  sh_i[64];
+
+bool kept_mask(uint e, bool is_pf) {
+    uint w = is_pf ? pc.keep_pf[e >> 5u] : pc.keep_cur[e >> 5u];
+    return ((w >> (e & 31u)) & 1u) != 0u;
+}
+
+void main() {
+    uint tok   = gl_WorkGroupID.x; // 0..1
+    bool is_pf = (gl_WorkGroupID.y != 0u);
+    uint tid   = gl_LocalInvocationID.x; // 0..63
+    uint lb    = tok * pc.log_stride;
+    uint pb    = tok * pc.pick_stride;
+    bool fast_sg64 = (gl_SubgroupSize >= 64u);
+
+    uint idx0 = tid;
+    uint idx1 = tid + 64u;
+    uint idx2 = tid + 128u;
+    uint idx3 = tid + 192u;
+    float v0 = (idx0 < pc.experts && kept_mask(idx0, is_pf)) ? (is_pf ? PF_LOGS[lb + idx0] : LOGS[lb + idx0]) : -3.402823466e38;
+    float v1 = (idx1 < pc.experts && kept_mask(idx1, is_pf)) ? (is_pf ? PF_LOGS[lb + idx1] : LOGS[lb + idx1]) : -3.402823466e38;
+    float v2 = (idx2 < pc.experts && kept_mask(idx2, is_pf)) ? (is_pf ? PF_LOGS[lb + idx2] : LOGS[lb + idx2]) : -3.402823466e38;
+    float v3 = (idx3 < pc.experts && kept_mask(idx3, is_pf)) ? (is_pf ? PF_LOGS[lb + idx3] : LOGS[lb + idx3]) : -3.402823466e38;
+
+    uint req_nk = is_pf ? 0u : pc.norm_k;
+    uint nk = req_nk > pc.topk ? min(req_nk, pc.experts) : pc.topk;
+    float ex[16];
+    float top_v = 0.0;
+    float total = 0.0;
+    for (uint t = 0u; t < nk; ++t) {
+        float bv = v0;
+        uint bi = idx0;
+        if (v1 > bv || (v1 == bv && idx1 < bi)) { bv = v1; bi = idx1; }
+        if (v2 > bv || (v2 == bv && idx2 < bi)) { bv = v2; bi = idx2; }
+        if (v3 > bv || (v3 == bv && idx3 < bi)) { bv = v3; bi = idx3; }
+
+        if (fast_sg64) {
+            for (uint mask = 32u; mask > 0u; mask >>= 1u) {
+                float ov = subgroupShuffleXor(bv, mask);
+                uint oi = subgroupShuffleXor(bi, mask);
+                if (ov > bv || (ov == bv && oi < bi)) {
+                    bv = ov;
+                    bi = oi;
+                }
+            }
+        } else {
+            sh_v[tid] = bv;
+            sh_i[tid] = bi;
+            barrier();
+            for (uint s = 32u; s > 0u; s >>= 1u) {
+                if (tid < s) {
+                    float ov = sh_v[tid + s];
+                    uint oi = sh_i[tid + s];
+                    if (ov > sh_v[tid] || (ov == sh_v[tid] && oi < sh_i[tid])) {
+                        sh_v[tid] = ov;
+                        sh_i[tid] = oi;
+                    }
+                }
+                barrier();
+            }
+            bv = sh_v[0];
+            bi = sh_i[0];
+            barrier();
+        }
+
+        if (bi == idx0) v0 = -3.402823466e38;
+        else if (bi == idx1) v1 = -3.402823466e38;
+        else if (bi == idx2) v2 = -3.402823466e38;
+        else if (bi == idx3) v3 = -3.402823466e38;
+
+        if (tid == 0u) {
+            if (t == 0u) top_v = bv;
+            float ev = exp(bv - top_v);
+            total += ev;
+            if (t < pc.topk) {
+                if (is_pf) PF_PICKS[pb + t] = bi; else PICKS[pb + t] = bi;
+                ex[t] = ev;
+            }
+        }
+    }
+    if (tid == 0u) {
+        if (is_pf) {
+            for (uint t = 0u; t < pc.topk; ++t) PF_WTS[pb + t] = cut(ex[t] / total);
+            PF_PICKS[pb + pc.topk] = pc.experts;
+            PF_WTS[pb + pc.topk] = cut(tf_sigmoid(cut(PF_LOGS[lb + pc.experts])));
+        } else {
+            for (uint t = 0u; t < pc.topk; ++t) WTS[pb + t] = cut(ex[t] / total);
+            PICKS[pb + pc.topk] = pc.experts;
+            WTS[pb + pc.topk] = cut(tf_sigmoid(cut(LOGS[lb + pc.experts])));
+        }
+    }
+}

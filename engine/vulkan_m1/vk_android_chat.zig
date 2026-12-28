@@ -729,6 +729,12 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     var n_tok_ns: usize = 0;
     const acc0 = eng.mtp_accepted;
     const rej0 = eng.mtp_rejected;
+    const sl_rej0 = eng.mtp_shortlist_rej;
+    const iv_rej0 = eng.mtp_in_vocab_rej;
+    const sl_dr0 = eng.mtp_shortlist_drafts;
+    const fv_dr0 = eng.mtp_full_vocab_drafts;
+    const mc_hit0 = eng.mtp_chain_hits_cnt;
+    const mc_call0 = eng.mtp_chain_calls_cnt;
     // Thinking split: where </think> lands, and draft acceptance before / after it (VK_THINK_SPLIT).
     const think_end_id = tokenizer.specialTokenId("</think>");
     var think_at: ?usize = null;
@@ -1179,6 +1185,16 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         @as(f64, @floatFromInt(dec_disp)) / dec_tok_denom,
         @as(f64, @floatFromInt(dec_bar)) / dec_tok_denom,
         @as(f64, @floatFromInt(dec_sub)) / dec_tok_denom,
+    });
+    std.debug.print("VK_MTP_DIAG shortlist_rej={d} in_vocab_rej={d} shortlist_drafts={d} full_vocab_drafts={d} chain_hits={d}/{d} hi_misses={d} vocab_cfg={d}\n", .{
+        eng.mtp_shortlist_rej -| sl_rej0,
+        eng.mtp_in_vocab_rej -| iv_rej0,
+        eng.mtp_shortlist_drafts -| sl_dr0,
+        eng.mtp_full_vocab_drafts -| fv_dr0,
+        eng.mtp_chain_hits_cnt -| mc_hit0,
+        eng.mtp_chain_calls_cnt -| mc_call0,
+        eng.mtp_hi_misses,
+        eng.mtp_vocab_cfg,
     });
     eng.kprofDump("decode", if (gen_n > 1) gen_n - 1 else gen_n);
     const dec_ms = if (t_last > t_first) (t_last - t_first) / 1_000_000 else 0;

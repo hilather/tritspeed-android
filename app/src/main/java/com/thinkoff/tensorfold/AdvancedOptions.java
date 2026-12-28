@@ -682,6 +682,7 @@ final class AdvancedOptions {
         internal.put("TF_VK_P953_SN_V2", "Per-item A/B switch for P953 small-N hc_down GEMV (0=v1 1r, 1=v2 1r 256-WG, 2=v2 2r 128-WG)");
         internal.put("TF_VK_P953_FUSE_HC_UP", "Per-item A/B switch for 256-WG DRAM-hidden fused B=256 FWHT in hc_up_mix_p953_m2_v2");
         internal.put("TF_VK_P953_FUSE_MLP_ROT", "Per-item A/B switch for overlapped B=128 + B=2048 + LoRA A MLP pre-rotation behind router_logits");
+        internal.put("TF_VK_P953_FUSE_V2", "Opt-in bit-exact dispatch/barrier fusion bundle for P953 ternary body (hc_up_rot, moe_rot_sc_dn, combine_wbnorm, sh_down_rot512, dual_router, sn_inj)");
         internal.put("TF_VK_P953_SH_V2", "Per-item A/B switch for v2 shared_expert gate/up and 8r sh_down kernels");
         internal.put("TF_VK_P953_ROT2048_V2", "Per-item A/B switch for fused 256-thread B=2048 FWHT rotation kernel");
         internal.put("TF_VK_P953_LORA_OVL", "Per-item A/B switch for overlapping LoRA A with heavy P953 dense GEMVs");
