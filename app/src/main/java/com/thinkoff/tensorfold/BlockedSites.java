@@ -77,12 +77,6 @@ final class BlockedSites {
         if (blockedAt.remove(k) != null && prefs != null) prefs.edit().remove(k).apply();
     }
 
-    /** Blocked within the last {@code withinMs}: a repeat request in the same question, so skip the network. */
-    synchronized boolean isRecentlyBlocked(String host, long nowMs, long withinMs) {
-        Long t = blockedAt.get(key(host));
-        return t != null && nowMs >= t && nowMs - t <= withinMs;
-    }
-
     synchronized boolean isBlocked(String host, long nowMs) {
         String k = key(host);
         Long t = blockedAt.get(k);

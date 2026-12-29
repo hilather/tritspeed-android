@@ -580,10 +580,6 @@ public final class WebToolsTest {
         check(b.isBlocked("yelp.ca", t0 + 1) && b.isBlocked("WWW.YELP.CA", t0 + 1), "www. and case are one site");
         check(!b.isBlocked("yelp.com", t0 + 1), "other domains are not blocked");
         check(!b.isBlocked("www.yelp.ca", t0 + BlockedSites.TTL_MS + 1), "entries expire");
-        b.record("yelp.ca", t0);
-        check(b.isRecentlyBlocked("yelp.ca", t0 + 60_000, WebTools.RECENT_BLOCK_MS)
-                && !b.isRecentlyBlocked("yelp.ca", t0 + WebTools.RECENT_BLOCK_MS + 1, WebTools.RECENT_BLOCK_MS),
-                "a refusal moments ago skips the network; an older one is tried again");
         b.record("www.tripadvisor.ca", t0);
         b.clear("tripadvisor.ca");
         check(!b.isBlocked("www.tripadvisor.ca", t0 + 1), "a later success clears the site");
@@ -628,10 +624,25 @@ public final class WebToolsTest {
                         WebSecurity.normalizeUrl("https://pizza.example/e"), WebSecurity.normalizeUrl("https://more.example/g"))),
                 "fallbacks skip the blocked page, known-blocked sites, a second page per site and read pages: " + fb);
 
-        AgentTools.Result sb = WebTools.siteBlocksResult(Arrays.asList("yelp.ca", "tripadvisor.ca"),
-                Collections.emptyList());
+        AgentTools.Result sb = WebTools.noReadablePageResult(Arrays.asList("yelp.ca", "tripadvisor.ca"),
+                Collections.emptyList(), Collections.emptyList());
         check(sb.forModel.equals("No readable page: yelp.ca, tripadvisor.ca block automated reading; answer from the search snippets."),
                 "all-blocked model text is one short line: " + sb.forModel);
         check(sb.shown.contains("Site blocks automated reading: yelp.ca, tripadvisor.ca"), "chat names the sites: " + sb.shown);
+        AgentTools.Result se = WebTools.noReadablePageResult(Collections.emptyList(), Collections.singletonList("x.example"),
+                Collections.emptyList());
+        check(se.forModel.equals("No readable page: x.example is empty; answer from the search snippets.")
+                && !se.shown.contains("blocks"), "an empty page is not called a block: " + se.forModel + " / " + se.shown);
+
+        // Page refusal kinds: only a login wall or bot check counts as the site refusing readers.
+        check(WebSecurity.REFUSAL_EMPTY.equals(WebSecurity.pageRefusalKind("<html></html>", "")), "empty page kind");
+        check(!WebSecurity.isSiteRefusal(WebSecurity.pageRefusalKind("<html></html>", "")), "empty page is not a site refusal");
+        check(WebSecurity.REFUSAL_LOGIN.equals(WebSecurity.pageRefusalKind("<input type='password'>", "Sign in")), "login kind");
+        check(WebSecurity.isSiteRefusal(WebSecurity.REFUSAL_LOGIN), "login wall is a site refusal");
+        check(WebSecurity.REFUSAL_BOT_CHECK.equals(WebSecurity.pageRefusalKind("<p>x</p>",
+                "Just a moment... checking your browser before accessing the site.")), "bot check kind");
+        check(WebSecurity.REFUSAL_CAPTIVE.equals(WebSecurity.pageRefusalKind("<p>x</p>", "Sign in to Wi-Fi to continue")),
+                "captive portal kind");
+        check(!WebSecurity.isSiteRefusal(WebSecurity.REFUSAL_CAPTIVE), "captive portal is the network, not the site");
     }
 }

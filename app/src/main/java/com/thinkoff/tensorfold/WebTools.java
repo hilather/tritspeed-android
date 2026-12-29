@@ -319,12 +319,12 @@ final class WebTools {
                     // Fetch up to maxTotalChars so if only 1 of 2 pages succeeds it gets the full budget;
                     // formatSearchResult divides the total budget cleanly across all fetched pages.
                     WebSecurity.StrippedPage page = fetchPageContent(norm, maxTotalChars);
-                    if (page == null) {
-                        blockedSites.record(host, nowMs); // login wall
-                    } else if (page.text != null && !page.text.trim().isEmpty()) {
+                    if (page != null && page.text != null && !page.text.trim().isEmpty()) {
                         autoFetched.put(norm, page);
                         blockedSites.clear(host);
                     }
+                } catch (PageRefusedException pr) {
+                    if (WebSecurity.isSiteRefusal(pr.kind)) blockedSites.record(host, nowMs);
                 } catch (HttpStatusException he) {
                     if (BlockedSites.isBlockStatus(he.code)) blockedSites.record(host, nowMs);
                 } catch (Exception ignored) {
@@ -477,9 +477,8 @@ final class WebTools {
         String host = WebSecurity.hostOf(normUrl);
         if (ct.contains("html") || ct.contains("xhtml")) {
             page = WebSecurity.stripHtml(bodyStr, maxChars);
-            if (WebSecurity.isCaptiveOrLoginPage(bodyStr, page.text)) {
-                return null;
-            }
+            String refusal = WebSecurity.pageRefusalKind(bodyStr, page.text);
+            if (refusal != null) throw new PageRefusedException(refusal);
             return page;
         }
         boolean cut = bodyStr.length() > maxChars;
@@ -520,18 +519,12 @@ final class WebTools {
         tryUrls.addAll(fallbackUrls(guard.allSources(), normUrl, h -> blockedSites.isBlocked(h, nowMs), MAX_BLOCK_FALLBACKS));
         List<AgentTools.Step> steps = new ArrayList<>();
         List<String> blockedHosts = new ArrayList<>();
+        List<String> emptyHosts = new ArrayList<>();
         for (int i = 0; i < tryUrls.size(); i++) {
             if (cancelled) return AgentTools.Result.refused("fetch stopped");
             String url = tryUrls.get(i);
             String h = WebSecurity.hostOf(url);
-            if (i > 0 && blockedHosts.contains(BlockedSites.key(h))) continue;
-            if (blockedSites.isRecentlyBlocked(h, nowMs, RECENT_BLOCK_MS)) {
-                // Refused moments ago (the model asked again for the same site): don't fetch it again.
-                blockedHosts.add(BlockedSites.key(h));
-                steps.add(new AgentTools.Step("Site blocks automated reading: " + h, "refused earlier in this question"));
-                continue;
-            }
-            if (i > 0 && status != null) status.update("🌐 " + host + " blocks reading; trying " + h + "…");
+            if (i > 0 && status != null) status.update("🌐 " + host + " could not be read; trying " + h + "…");
             String why;
             try {
                 WebSecurity.StrippedPage page = fetchPageContent(url, maxChars);
@@ -548,9 +541,20 @@ final class WebTools {
                     if (!blockedHosts.isEmpty()) {
                         shown = "🌐 Site blocks automated reading: " + String.join(", ", blockedHosts) + "\n" + shown;
                     }
+                    if (!emptyHosts.isEmpty()) {
+                        shown = "🌐 Empty page: " + String.join(", ", emptyHosts) + "\n" + shown;
+                    }
                     return new AgentTools.Result(wrapped, shown, true, steps);
                 }
-                why = "login wall or empty page";
+                why = WebSecurity.REFUSAL_EMPTY;
+            } catch (PageRefusedException pr) {
+                if (WebSecurity.REFUSAL_CAPTIVE.equals(pr.kind)) {
+                    // The phone's network wants a sign-in: no other page will open either.
+                    steps.add(new AgentTools.Step("Unavailable: " + h, "Captive portal: sign in to the Wi-Fi network."));
+                    return new AgentTools.Result("Page unavailable (captive portal on this network).",
+                            "🌐 Unavailable: " + h + " (Wi-Fi sign-in page)", true, steps);
+                }
+                why = pr.kind;
             } catch (SecurityException se) {
                 if (i == 0) return AgentTools.Result.refused(se.getMessage());
                 continue;
@@ -566,15 +570,18 @@ final class WebTools {
                 if (i == 0) return readFailedResult(host, e);
                 continue;
             }
+            if (WebSecurity.REFUSAL_EMPTY.equals(why)) {
+                // An empty page is not a refusal: try the next result, but don't remember the site as blocking.
+                emptyHosts.add(BlockedSites.key(h));
+                steps.add(new AgentTools.Step("Empty page: " + h, why));
+                continue;
+            }
             blockedSites.record(h, nowMs);
             blockedHosts.add(BlockedSites.key(h));
             steps.add(new AgentTools.Step("Site blocks automated reading: " + h, why));
         }
-        return siteBlocksResult(blockedHosts, steps);
+        return noReadablePageResult(blockedHosts, emptyHosts, steps);
     }
-
-    /** A site refused within this window is not fetched again (same question, the model asking twice). */
-    static final long RECENT_BLOCK_MS = 10L * 60 * 1000;
 
     /** At most this many other search results are tried, by the app, after the requested page blocks reading. */
     static final int MAX_BLOCK_FALLBACKS = 3;
@@ -599,13 +606,19 @@ final class WebTools {
     }
 
     /**
-     * Every page tried blocks automated readers. The model gets one short line that ends the lookups;
-     * the chat shows which sites refused.
+     * No page tried could be read. The model gets one short line that ends the lookups; the chat shows which sites
+     * refused and which pages were empty.
      */
-    static AgentTools.Result siteBlocksResult(List<String> hosts, List<AgentTools.Step> steps) {
-        String list = String.join(", ", hosts);
-        return new AgentTools.Result("No readable page: " + list + " block automated reading; answer from the search snippets.",
-                "🌐 Site blocks automated reading: " + list, true, steps);
+    static AgentTools.Result noReadablePageResult(List<String> blocked, List<String> empty, List<AgentTools.Step> steps) {
+        List<String> parts = new ArrayList<>();
+        if (!blocked.isEmpty()) parts.add(String.join(", ", blocked) + " block automated reading");
+        if (!empty.isEmpty()) parts.add(String.join(", ", empty) + (empty.size() == 1 ? " is" : " are") + " empty");
+        String what = String.join("; ", parts);
+        List<String> shown = new ArrayList<>();
+        if (!blocked.isEmpty()) shown.add("🌐 Site blocks automated reading: " + String.join(", ", blocked));
+        if (!empty.isEmpty()) shown.add("🌐 Empty page: " + String.join(", ", empty));
+        return new AgentTools.Result("No readable page: " + what + "; answer from the search snippets.",
+                String.join("\n", shown), true, steps);
     }
 
     private static AgentTools.Result readFailedResult(String host, Exception e) {
@@ -873,6 +886,16 @@ final class WebTools {
     }
 
     // ---------- Hardened HTTP client (pinned DNS, strict HTTPS, redirect re-validation, gzip-bomb safe) ----------
+
+    /** A fetched page with nothing to read; {@link #kind} is one of the WebSecurity.REFUSAL_* values. */
+    static final class PageRefusedException extends IOException {
+        final String kind;
+
+        PageRefusedException(String kind) {
+            super(kind);
+            this.kind = kind;
+        }
+    }
 
     /** A non-2xx HTTP answer; the message stays "HTTP <code>" as before. */
     static final class HttpStatusException extends IOException {
