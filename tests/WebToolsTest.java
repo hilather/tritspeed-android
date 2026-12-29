@@ -596,18 +596,38 @@ public final class WebToolsTest {
                 new WebTools.SearchHit("Local blog", "https://eatrankit.com/blog/best-pizza", "8 spots."));
         AgentTools.Result r = WebTools.formatSearchResult("best pizza", "DuckDuckGo", hits, null, 1200, g,
                 h -> bs.isBlocked(h, t0 + 1));
-        int blog = r.forModel.indexOf("eatrankit.com"), yelp = r.forModel.indexOf("yelp.ca");
-        check(blog >= 0 && yelp > blog, "blocked site is listed after readable ones: " + r.forModel);
-        check(r.forModel.contains("yelp.ca" + WebTools.BLOCKED_MARK), "blocked site is marked: " + r.forModel);
-        check(!r.forModel.contains("eatrankit.com" + WebTools.BLOCKED_MARK), "readable site is not marked");
-        check(g.isUrlAllowedForFetch("https://www.yelp.ca/search?find_desc=Pizza"), "a marked result stays fetchable");
+        check(r.forModel.contains("eatrankit.com") && !r.forModel.contains("yelp.ca"),
+                "known-blocked results are left out of what the model reads: " + r.forModel);
+        check(!g.isUrlAllowedForFetch("https://www.yelp.ca/search?find_desc=Pizza"), "a dropped result is not registered");
+        AgentTools.Result allBlocked = WebTools.formatSearchResult("best pizza", "DuckDuckGo",
+                Collections.singletonList(hits.get(0)), null, 1200, new WebSecurity.TurnGuard(), h -> true);
+        check(allBlocked.forModel.contains("yelp.ca"), "if every result is blocked the snippets are still shown");
         AgentTools.Result plain = WebTools.formatSearchResult("best pizza", "DuckDuckGo", hits, null, 1200,
                 new WebSecurity.TurnGuard());
-        check(!plain.forModel.contains(WebTools.BLOCKED_MARK), "no marks without a blocked list");
+        check(plain.forModel.contains("yelp.ca") && plain.forModel.contains("eatrankit.com"), "nothing dropped without a list");
 
-        AgentTools.Result sb = WebTools.siteBlocksResult("www.yelp.ca", "HTTP 403");
-        check(sb.forModel.contains("blocks automated reading (HTTP 403)") && sb.forModel.contains("another result"),
-                "model is told to pick another result: " + sb.forModel);
-        check(sb.shown.contains("Site blocks automated reading: www.yelp.ca"), "chat shows the plain message: " + sb.shown);
+        // Fallback order for a blocked fetch: unread results in order, one per site, skipping known-blocked sites.
+        WebSecurity.TurnGuard g2 = new WebSecurity.TurnGuard();
+        g2.startTurn("best pizza");
+        g2.registerSearchResult("https://www.yelp.ca/a", "Yelp");
+        g2.registerSearchResult("https://www.tripadvisor.ca/b", "TA");
+        g2.registerSearchResult("https://eatrankit.com/c", "Blog");
+        g2.registerSearchResult("https://eatrankit.com/d", "Blog 2");
+        g2.registerSearchResult("https://pizza.example/e", "Pizza");
+        g2.registerSearchResult("https://read.example/f", "Read");
+        g2.registerFetchedPage("https://read.example/f", "Read");
+        g2.registerSearchResult("https://more.example/g", "More");
+        g2.registerSearchResult("https://extra.example/h", "Extra");
+        List<String> fb = WebTools.fallbackUrls(g2.allSources(), WebSecurity.normalizeUrl("https://www.yelp.ca/a"),
+                h -> BlockedSites.key(h).equals("tripadvisor.ca"), WebTools.MAX_BLOCK_FALLBACKS);
+        check(fb.equals(Arrays.asList(WebSecurity.normalizeUrl("https://eatrankit.com/c"),
+                        WebSecurity.normalizeUrl("https://pizza.example/e"), WebSecurity.normalizeUrl("https://more.example/g"))),
+                "fallbacks skip the blocked page, known-blocked sites, a second page per site and read pages: " + fb);
+
+        AgentTools.Result sb = WebTools.siteBlocksResult(Arrays.asList("yelp.ca", "tripadvisor.ca"),
+                Collections.emptyList());
+        check(sb.forModel.equals("No readable page: yelp.ca, tripadvisor.ca block automated reading."),
+                "all-blocked model text is one short line: " + sb.forModel);
+        check(sb.shown.contains("Site blocks automated reading: yelp.ca, tripadvisor.ca"), "chat names the sites: " + sb.shown);
     }
 }
