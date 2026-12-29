@@ -45,8 +45,13 @@ public final class PerfSettingsTest {
     /** The app sets the same variable the engine reads, and the switch is saved under its pref (off by default). */
     private static void testClockHoldWiring() throws Exception {
         String setup = readSource("app/src/main/java/com/thinkoff/tensorfold/EngineSetup.java");
-        check(setup.contains("Os.setenv(\"TF_VK_CPU_KEEPALIVE\"") && setup.contains("Os.unsetenv(\"TF_VK_CPU_KEEPALIVE\")"),
-                "EngineSetup.apply must set TF_VK_CPU_KEEPALIVE when on and unset it when off");
+        for (String v : new String[] {"TF_VK_CPU_KEEPALIVE", "TF_VK_CPU_KEEPALIVE_DUTY", "TF_VK_CPU_KEEPALIVE_PERIOD_US"}) {
+            check(setup.contains("Os.setenv(\"" + v + "\"") && setup.contains("Os.unsetenv(\"" + v + "\")"),
+                    "EngineSetup.apply must set " + v + " when on and unset it when off");
+        }
+        String layer0 = readSource("engine/vulkan_m1/vk_layer0.c");
+        check(layer0.contains("getenv(\"TF_VK_CPU_KEEPALIVE_DUTY\")") && layer0.contains("getenv(\"TF_VK_CPU_KEEPALIVE_PERIOD_US\")"),
+                "engine must read the keepalive duty and period");
         check(setup.contains("getBoolean(PREF_CLOCK_HOLD, false)"), "clock hold must default to off");
         String sheet = readSource("app/src/main/java/com/thinkoff/tensorfold/SettingsSheet.java");
         check(sheet.contains("Faster replies (keeps one CPU core busy)"), "Settings must show the Faster replies switch");
@@ -217,7 +222,9 @@ public final class PerfSettingsTest {
 
         // Faster replies (CPU clock keepalive): off leaves TF_VK_CPU_KEEPALIVE unset; on pins one busy thread to cpu3
         check(EngineSetup.clockHoldEnv(false, false) == null, "clock hold off sets no engine variable");
-        check("8".equals(EngineSetup.clockHoldEnv(true, false)), "clock hold on sets TF_VK_CPU_KEEPALIVE=8 (cpu3)");
+        String[] ka = EngineSetup.clockHoldEnv(true, false);
+        check(ka != null && ka.length == 3 && "8".equals(ka[0]) && "90".equals(ka[1]) && "20000".equals(ka[2]),
+                "clock hold on sets TF_VK_CPU_KEEPALIVE=8 (cpu3), _DUTY=90, _PERIOD_US=20000");
         check(EngineSetup.clockHoldEnv(true, true) == null, "Cool mode leaves TF_VK_CPU_KEEPALIVE unset");
         check(EngineSetup.clockHoldEnv(false, true) == null, "clock hold off in Cool mode sets no engine variable");
         check("decode_clock_hold".equals(EngineSetup.PREF_CLOCK_HOLD), "clock hold pref key is stable");

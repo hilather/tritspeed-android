@@ -1048,13 +1048,23 @@ uint32_t tf_vk_sigusr1_count(void) {
 /* TF_VK_CPU_KEEPALIVE=<hex mask>: one helper thread pinned to `mask` spins for the decode span, so the cluster it
  * sits on keeps a high clock while the decode thread sleeps in fence waits (on the S26 the governor otherwise drops
  * the decode thread to ~0.9 GHz). Started at decode start, stopped (joined) at turn end, error or cancel. It only
- * burns cycles; no computed value changes. */
+ * burns cycles; no computed value changes.
+ * Duty (TF_VK_CPU_KEEPALIVE_DUTY, percent 1..100, default 100) over a period (TF_VK_CPU_KEEPALIVE_PERIOD_US,
+ * 100..100000, default 2000): spin duty% of each period and sleep the rest. */
 static pthread_t g_ka_thread;
 static volatile int g_ka_run = 0;
 static int g_ka_started = 0;
 static uint64_t g_ka_mask = 0;
+static uint32_t g_ka_duty = 100;
+static uint64_t g_ka_period_ns = 2000000ull;
 static volatile uint64_t g_ka_iters = 0;
+static volatile uint64_t g_ka_spin_ns = 0;
 static uint64_t g_ka_t0 = 0;
+
+static void l0_sleep_ns(uint64_t ns) {
+    struct timespec ts = { .tv_sec = (time_t)(ns / 1000000000ull), .tv_nsec = (long)(ns % 1000000000ull) };
+    nanosleep(&ts, NULL);
+}
 
 static inline void l0_relax(void) {
 #if defined(__aarch64__)
@@ -1074,19 +1084,40 @@ static void *l0_keepalive_main(void *arg) {
         fprintf(stderr, "VK_CPU_KEEPALIVE affinity failed mask=0x%llx\n", (unsigned long long)g_ka_mask);
     }
 #endif
-    uint64_t it = 0;
-    while (__atomic_load_n(&g_ka_run, __ATOMIC_RELAXED)) {
-        for (int k = 0; k < 256; ++k) l0_relax();
+    uint64_t it = 0, spin_ns = 0;
+    const uint64_t on_ns = g_ka_period_ns * g_ka_duty / 100ull;
+    const uint64_t off_ns = g_ka_period_ns - on_ns;
+    while (__atomic_load_n(&g_ka_run, __ATOMIC_ACQUIRE)) {
+        const uint64_t t0 = l0_now_ns();
+        uint64_t t = t0;
+        while (t - t0 < on_ns && __atomic_load_n(&g_ka_run, __ATOMIC_RELAXED)) {
+            for (int k = 0; k < 256; ++k) l0_relax();
+            t = l0_now_ns();
+        }
+        spin_ns += t - t0;
         ++it;
+        if (off_ns > 0) l0_sleep_ns(off_ns);
     }
     g_ka_iters = it;
+    g_ka_spin_ns = spin_ns;
     return NULL;
 }
 
 int tf_vk_cpu_keepalive_start(uint64_t mask) {
     if (g_ka_started || mask == 0) return -1;
     g_ka_mask = mask;
+    const char *d = getenv("TF_VK_CPU_KEEPALIVE_DUTY");
+    int duty = (d && d[0]) ? atoi(d) : 100;
+    if (duty < 1) duty = 1;
+    if (duty > 100) duty = 100;
+    g_ka_duty = (uint32_t)duty;
+    const char *pe = getenv("TF_VK_CPU_KEEPALIVE_PERIOD_US");
+    long per_us = (pe && pe[0]) ? atol(pe) : 2000;
+    if (per_us < 100) per_us = 100;
+    if (per_us > 100000) per_us = 100000;
+    g_ka_period_ns = (uint64_t)per_us * 1000ull;
     g_ka_iters = 0;
+    g_ka_spin_ns = 0;
     __atomic_store_n(&g_ka_run, 1, __ATOMIC_RELEASE);
     if (pthread_create(&g_ka_thread, NULL, l0_keepalive_main, NULL) != 0) {
         __atomic_store_n(&g_ka_run, 0, __ATOMIC_RELEASE);
@@ -1095,7 +1126,8 @@ int tf_vk_cpu_keepalive_start(uint64_t mask) {
     }
     g_ka_started = 1;
     g_ka_t0 = l0_now_ns();
-    fprintf(stderr, "VK_CPU_KEEPALIVE start mask=0x%llx\n", (unsigned long long)mask);
+    fprintf(stderr, "VK_CPU_KEEPALIVE start mask=0x%llx duty=%u period_us=%ld\n", (unsigned long long)mask,
+            g_ka_duty, per_us);
     return 0;
 }
 
@@ -1105,6 +1137,7 @@ void tf_vk_cpu_keepalive_stop(void) {
     pthread_join(g_ka_thread, NULL);
     g_ka_started = 0;
     const uint64_t span = l0_now_ns() - g_ka_t0;
-    fprintf(stderr, "VK_CPU_KEEPALIVE stop iters=%llu span_ms=%.1f\n", (unsigned long long)g_ka_iters,
-            (double)span / 1e6);
+    fprintf(stderr, "VK_CPU_KEEPALIVE stop iters=%llu spin_ms=%.1f span_ms=%.1f busy_pct=%.1f\n",
+            (unsigned long long)g_ka_iters, (double)g_ka_spin_ns / 1e6, (double)span / 1e6,
+            span ? 100.0 * (double)g_ka_spin_ns / (double)span : 0.0);
 }

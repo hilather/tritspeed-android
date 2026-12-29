@@ -317,9 +317,16 @@ final class EngineSetup {
      */
     static final String CLOCK_HOLD_CPU_MASK = "8";
 
-    /** Engine value for TF_VK_CPU_KEEPALIVE: the CPU mask when on and Cool mode is off, or null to leave it unset. */
-    static String clockHoldEnv(boolean on, boolean coolMode) {
-        return on && !coolMode ? CLOCK_HOLD_CPU_MASK : null;
+    /** Spin 90% of each 20 ms period: holds the clock as well as 100% on the S26 with about 10% less CPU. */
+    static final String CLOCK_HOLD_DUTY_PCT = "90";
+    static final String CLOCK_HOLD_PERIOD_US = "20000";
+
+    /**
+     * Engine values {TF_VK_CPU_KEEPALIVE, TF_VK_CPU_KEEPALIVE_DUTY, TF_VK_CPU_KEEPALIVE_PERIOD_US} when on and Cool
+     * mode is off, or null to leave all three unset.
+     */
+    static String[] clockHoldEnv(boolean on, boolean coolMode) {
+        return on && !coolMode ? new String[] {CLOCK_HOLD_CPU_MASK, CLOCK_HOLD_DUTY_PCT, CLOCK_HOLD_PERIOD_US} : null;
     }
 
     static boolean pinEnabled(Context c) {
@@ -730,9 +737,16 @@ final class EngineSetup {
                 Os.unsetenv("TF_VK_PIN_PCT");
             }
 
-            String ka = clockHoldEnv(clockHold(c), coolMode(c));
-            if (ka != null) Os.setenv("TF_VK_CPU_KEEPALIVE", ka, true);
-            else Os.unsetenv("TF_VK_CPU_KEEPALIVE");
+            String[] ka = clockHoldEnv(clockHold(c), coolMode(c));
+            if (ka != null) {
+                Os.setenv("TF_VK_CPU_KEEPALIVE", ka[0], true);
+                Os.setenv("TF_VK_CPU_KEEPALIVE_DUTY", ka[1], true);
+                Os.setenv("TF_VK_CPU_KEEPALIVE_PERIOD_US", ka[2], true);
+            } else {
+                Os.unsetenv("TF_VK_CPU_KEEPALIVE");
+                Os.unsetenv("TF_VK_CPU_KEEPALIVE_DUTY");
+                Os.unsetenv("TF_VK_CPU_KEEPALIVE_PERIOD_US");
+            }
 
             String eff = normalizeEffort(reasoningEffort);
             Os.setenv("TF_VK_REASONING_EFFORT", eff, true);
