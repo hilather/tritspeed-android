@@ -196,6 +196,7 @@ SRC="app/src/main/java/com/thinkoff/tensorfold"
     "$SRC/ThinkParser.java" \
     "$SRC/WebSecurity.java" \
     "$SRC/WebTools.java" \
+    "$SRC/BlockedSites.java" \
     "$SRC/AgentTools.java" \
     "$SRC/MemoryCleaner.java" \
     tests/SpeechTextTest.java \

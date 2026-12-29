@@ -42,6 +42,7 @@ public final class WebToolsTest {
         testAutoFetchFoldingAndSteps();
         testOfflineAndWifiOnlyDecisions();
         testPrefixStabilityAcrossPreparations();
+        testBlockedSites();
         System.out.println("WebToolsTest ok");
     }
 
@@ -563,5 +564,50 @@ public final class WebToolsTest {
         char[] a = new char[n];
         Arrays.fill(a, ch);
         return new String(a);
+    }
+
+    // Sites that refuse automated reads are learned, marked and listed last, and forgotten on success or expiry.
+    private static void testBlockedSites() {
+        check(BlockedSites.isBlockStatus(403) && BlockedSites.isBlockStatus(401) && BlockedSites.isBlockStatus(451),
+                "401/403/451 are block statuses");
+        check(!BlockedSites.isBlockStatus(404) && !BlockedSites.isBlockStatus(429) && !BlockedSites.isBlockStatus(503),
+                "404/429/503 are not blocks");
+        check(new WebTools.HttpStatusException(403).getMessage().equals("HTTP 403"), "message stays HTTP <code>");
+
+        BlockedSites b = new BlockedSites();
+        long t0 = 1_000_000L;
+        b.record("www.yelp.ca", t0);
+        check(b.isBlocked("yelp.ca", t0 + 1) && b.isBlocked("WWW.YELP.CA", t0 + 1), "www. and case are one site");
+        check(!b.isBlocked("yelp.com", t0 + 1), "other domains are not blocked");
+        check(!b.isBlocked("www.yelp.ca", t0 + BlockedSites.TTL_MS + 1), "entries expire");
+        b.record("www.tripadvisor.ca", t0);
+        b.clear("tripadvisor.ca");
+        check(!b.isBlocked("www.tripadvisor.ca", t0 + 1), "a later success clears the site");
+        for (int i = 0; i < BlockedSites.MAX_ENTRIES + 5; i++) b.record("s" + i + ".example", t0 + i);
+        check(!b.isBlocked("s0.example", t0 + 1000) && b.isBlocked("s" + (BlockedSites.MAX_ENTRIES + 4) + ".example", t0 + 1000),
+                "oldest entries are dropped past the cap");
+
+        BlockedSites bs = new BlockedSites();
+        bs.record("www.yelp.ca", t0);
+        WebSecurity.TurnGuard g = new WebSecurity.TurnGuard();
+        g.startTurn("best pizza");
+        List<WebTools.SearchHit> hits = Arrays.asList(
+                new WebTools.SearchHit("Yelp pizza", "https://www.yelp.ca/search?find_desc=Pizza", "Top 10 pizza."),
+                new WebTools.SearchHit("Local blog", "https://eatrankit.com/blog/best-pizza", "8 spots."));
+        AgentTools.Result r = WebTools.formatSearchResult("best pizza", "DuckDuckGo", hits, null, 1200, g,
+                h -> bs.isBlocked(h, t0 + 1));
+        int blog = r.forModel.indexOf("eatrankit.com"), yelp = r.forModel.indexOf("yelp.ca");
+        check(blog >= 0 && yelp > blog, "blocked site is listed after readable ones: " + r.forModel);
+        check(r.forModel.contains("yelp.ca" + WebTools.BLOCKED_MARK), "blocked site is marked: " + r.forModel);
+        check(!r.forModel.contains("eatrankit.com" + WebTools.BLOCKED_MARK), "readable site is not marked");
+        check(g.isUrlAllowedForFetch("https://www.yelp.ca/search?find_desc=Pizza"), "a marked result stays fetchable");
+        AgentTools.Result plain = WebTools.formatSearchResult("best pizza", "DuckDuckGo", hits, null, 1200,
+                new WebSecurity.TurnGuard());
+        check(!plain.forModel.contains(WebTools.BLOCKED_MARK), "no marks without a blocked list");
+
+        AgentTools.Result sb = WebTools.siteBlocksResult("www.yelp.ca", "HTTP 403");
+        check(sb.forModel.contains("blocks automated reading (HTTP 403)") && sb.forModel.contains("another result"),
+                "model is told to pick another result: " + sb.forModel);
+        check(sb.shown.contains("Site blocks automated reading: www.yelp.ca"), "chat shows the plain message: " + sb.shown);
     }
 }
