@@ -580,6 +580,10 @@ public final class WebToolsTest {
         check(b.isBlocked("yelp.ca", t0 + 1) && b.isBlocked("WWW.YELP.CA", t0 + 1), "www. and case are one site");
         check(!b.isBlocked("yelp.com", t0 + 1), "other domains are not blocked");
         check(!b.isBlocked("www.yelp.ca", t0 + BlockedSites.TTL_MS + 1), "entries expire");
+        b.record("yelp.ca", t0);
+        check(b.isRecentlyBlocked("yelp.ca", t0 + 60_000, WebTools.RECENT_BLOCK_MS)
+                && !b.isRecentlyBlocked("yelp.ca", t0 + WebTools.RECENT_BLOCK_MS + 1, WebTools.RECENT_BLOCK_MS),
+                "a refusal moments ago skips the network; an older one is tried again");
         b.record("www.tripadvisor.ca", t0);
         b.clear("tripadvisor.ca");
         check(!b.isBlocked("www.tripadvisor.ca", t0 + 1), "a later success clears the site");
@@ -626,7 +630,7 @@ public final class WebToolsTest {
 
         AgentTools.Result sb = WebTools.siteBlocksResult(Arrays.asList("yelp.ca", "tripadvisor.ca"),
                 Collections.emptyList());
-        check(sb.forModel.equals("No readable page: yelp.ca, tripadvisor.ca block automated reading."),
+        check(sb.forModel.equals("No readable page: yelp.ca, tripadvisor.ca block automated reading; answer from the search snippets."),
                 "all-blocked model text is one short line: " + sb.forModel);
         check(sb.shown.contains("Site blocks automated reading: yelp.ca, tripadvisor.ca"), "chat names the sites: " + sb.shown);
     }

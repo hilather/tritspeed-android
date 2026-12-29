@@ -525,6 +525,12 @@ final class WebTools {
             String url = tryUrls.get(i);
             String h = WebSecurity.hostOf(url);
             if (i > 0 && blockedHosts.contains(BlockedSites.key(h))) continue;
+            if (blockedSites.isRecentlyBlocked(h, nowMs, RECENT_BLOCK_MS)) {
+                // Refused moments ago (the model asked again for the same site): don't fetch it again.
+                blockedHosts.add(BlockedSites.key(h));
+                steps.add(new AgentTools.Step("Site blocks automated reading: " + h, "refused earlier in this question"));
+                continue;
+            }
             if (i > 0 && status != null) status.update("🌐 " + host + " blocks reading; trying " + h + "…");
             String why;
             try {
@@ -567,6 +573,9 @@ final class WebTools {
         return siteBlocksResult(blockedHosts, steps);
     }
 
+    /** A site refused within this window is not fetched again (same question, the model asking twice). */
+    static final long RECENT_BLOCK_MS = 10L * 60 * 1000;
+
     /** At most this many other search results are tried, by the app, after the requested page blocks reading. */
     static final int MAX_BLOCK_FALLBACKS = 3;
 
@@ -590,12 +599,12 @@ final class WebTools {
     }
 
     /**
-     * Every page tried blocks automated readers. The model gets one short line (no retry advice to spend tokens on);
+     * Every page tried blocks automated readers. The model gets one short line that ends the lookups;
      * the chat shows which sites refused.
      */
     static AgentTools.Result siteBlocksResult(List<String> hosts, List<AgentTools.Step> steps) {
         String list = String.join(", ", hosts);
-        return new AgentTools.Result("No readable page: " + list + " block automated reading.",
+        return new AgentTools.Result("No readable page: " + list + " block automated reading; answer from the search snippets.",
                 "🌐 Site blocks automated reading: " + list, true, steps);
     }
 
