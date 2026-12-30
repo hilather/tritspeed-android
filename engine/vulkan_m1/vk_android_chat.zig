@@ -149,6 +149,36 @@ var prompt_prefill_npu: u32 = 0;
 
 const Callback = *const fn (?*anyopaque, [*]const u8, usize) callconv(.c) void;
 
+extern "c" fn tf_vk_adpf_begin(extra_tids: ?[*]const i32, extra_count: usize) ?*anyopaque;
+extern "c" fn tf_vk_adpf_report_prefill_chunk(
+    sess: ?*anyopaque,
+    chunk_start_ns: i64,
+    chunk_wall_ns: i64,
+    tokens_in_chunk: u32,
+) u64;
+extern "c" fn tf_vk_adpf_report_step(
+    sess: ?*anyopaque,
+    step_start_ns: i64,
+    step_wall_ns: i64,
+    cpu_ns: i64,
+    gpu_ns: i64,
+    tokens_emitted: u32,
+    pace_tps: f32,
+) void;
+extern "c" fn tf_vk_adpf_step_sleep_ns(sess: ?*anyopaque) u64;
+extern "c" fn tf_vk_adpf_set_temp_c(temp_c: f32) void;
+extern "c" fn tf_vk_adpf_end(sess: ?*anyopaque) void;
+
+fn sleepStopResponsive(total_ns: u64) void {
+    const max_slice_ns: u64 = 50 * 1_000_000;
+    var rem: u64 = total_ns;
+    while (rem > 0 and !stopped.load(.acquire)) {
+        const slice = @min(rem, max_slice_ns);
+        perf.posixSleepNs({}, slice);
+        rem -= slice;
+    }
+}
+
 fn nowNs() u64 {
     var ts: std.c.timespec = undefined;
     _ = std.c.clock_gettime(std.c.CLOCK.MONOTONIC, &ts);
@@ -185,6 +215,11 @@ export fn tf_vk_chat_stop() void {
 var read_pace_ms = std.atomic.Value(u32).init(0);
 export fn tf_vk_chat_set_read_pace(ms: u32) void {
     read_pace_ms.store(@min(ms, 10_000), .release);
+}
+
+/// Feeds live skin/battery temperature (C) from the Android app into the native thermal pacer.
+export fn tf_vk_chat_set_temp_c(temp_c: f32) void {
+    tf_vk_adpf_set_temp_c(temp_c);
 }
 
 /// Remembered documents. The fingerprint of the engine settings the current state was made with (model folder,
@@ -423,8 +458,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const prompt_cap: usize = @as(usize, want_max_ctx) -| 256;
     if (ids.len == 0 or ids.len > prompt_cap) return error.PromptTooLong;
 
-    // TF_VK_PACE_TPS: decode pace cap for command-line runs (the app sets it with tf_vk_chat_set_pace).
+    // TF_VK_PACE_TPS / TF_VK_READ_PACE_MS: decode and read-chunk pace caps for CLI runs
+    // (the app sets them live via tf_vk_chat_set_pace / tf_vk_chat_set_read_pace).
     if (std.c.getenv("TF_VK_PACE_TPS")) |v| perf.setGlobalPace(std.fmt.parseFloat(f32, std.mem.span(v)) catch 0);
+    if (std.c.getenv("TF_VK_READ_PACE_MS")) |v| {
+        const ms = std.fmt.parseInt(u32, std.mem.span(v), 10) catch 0;
+        read_pace_ms.store(@min(ms, 10_000), .release);
+    }
     const max_tokens_req: usize = if (std.c.getenv("TF_VK_CHAT_MAX_TOKENS")) |v|
         try std.fmt.parseInt(usize, std.mem.span(v), 10)
     else if (std.c.getenv("TF_CPU_CHAT_MAX_TOKENS")) |v|
@@ -621,6 +661,16 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         break :blk false;
     };
 
+    // ADPF performance hint session (decode thread + ExpertCache I/O workers), optional CPU pinning,
+    // and optional thermal/step pacing. Started before prefill so long reads also get power-efficiency
+    // and thermal pacing without polluting the decode step EMA. Zero overhead (NULL) when unset.
+    var adpf_wtids: [16]i32 = undefined;
+    const adpf_n_wtids = eng.collectWorkerTids(&adpf_wtids);
+    const adpf_sess = tf_vk_adpf_begin(if (adpf_n_wtids > 0) &adpf_wtids else null, adpf_n_wtids);
+    defer tf_vk_adpf_end(adpf_sess);
+    if (adpf_sess != null) eng.setGpuTiming(true);
+    defer if (adpf_sess != null) eng.setGpuTiming(false);
+
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
     const loads_pre = eng.ec.loads;
@@ -634,14 +684,18 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         while (ck_i < body_end) {
             if (stopped.load(.acquire)) return;
             const n = @min(chunk_max, body_end - ck_i);
+            const t_ck0: u64 = if (adpf_sess != null) nowNs() else 0;
             try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
             ck_i += n;
-            const pace = read_pace_ms.load(.acquire);
-            if (pace > 0 and ck_i < body_end) {
-                var waited: u32 = 0;
-                while (waited < pace and !stopped.load(.acquire)) : (waited += 50) {
-                    perf.posixSleepNs({}, @as(u64, @min(50, pace - waited)) * 1_000_000);
-                }
+            const adpf_pause_ns: u64 = if (adpf_sess != null) blk_ck: {
+                const t_ck1 = nowNs();
+                const ck_wall: u64 = if (t_ck1 > t_ck0) t_ck1 - t_ck0 else 1;
+                break :blk_ck tf_vk_adpf_report_prefill_chunk(adpf_sess, @intCast(t_ck0), @intCast(ck_wall), @intCast(n));
+            } else 0;
+            const explicit_pace_ns: u64 = @as(u64, read_pace_ms.load(.acquire)) * 1_000_000;
+            const chunk_pause_ns: u64 = @max(explicit_pace_ns, adpf_pause_ns);
+            if (chunk_pause_ns > 0 and ck_i < body_end) {
+                sleepStopResponsive(chunk_pause_ns);
             }
             // Prompt progress for the app's "Reading the file: X of N tokens" line, once per chunk.
             publishPromptProgress(ck_i);
@@ -769,6 +823,52 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
 
     publishStats(0, 0, 0, prefill_toks, prefill_ms, 0, 0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..0], eng.ec.perm_pinned_count, eng.ec.slots);
 
+    if (adpf_sess != null) _ = eng.takeGpuTiming();
+
+    const minute_stats_on: bool = blk_ms: {
+        if (std.c.getenv("TF_VK_MINUTE_STATS")) |v| {
+            const s = std.mem.span(v);
+            if (s.len > 0 and s[0] != '0') break :blk_ms true;
+        }
+        break :blk_ms false;
+    };
+    var min_last_ns: u64 = if (minute_stats_on) nowNs() else 0;
+    var min_last_toks: usize = 0;
+    var min_idx: u32 = 0;
+    const maybeLogMinute = struct {
+        fn call(now: u64, total_toks: usize, last_ns: *u64, last_toks: *usize, idx: *u32) void {
+            if (now >= last_ns.* and (now - last_ns.*) >= 60_000_000_000) {
+                idx.* += 1;
+                const dt_s = @as(f64, @floatFromInt(now - last_ns.*)) / 1e9;
+                const d_toks = total_toks -| last_toks.*;
+                const tps = if (dt_s > 0.0) @as(f64, @floatFromInt(d_toks)) / dt_s else 0.0;
+                std.debug.print("VK_MIN_STAT min={d} tok={d} delta_tok={d} tps={d:.2} thermal={d}\n", .{
+                    idx.*, total_toks, d_toks, tps, engine_mod.VkQwen4Engine.thermalStatus(),
+                });
+                last_ns.* = now;
+                last_toks.* = total_toks;
+            }
+        }
+    }.call;
+
+    const reportAdpfStep = struct {
+        fn call(sess: *anyopaque, e: *engine_mod.VkQwen4Engine, t0: u64, emitted: u32) void {
+            const t1 = nowNs();
+            const gt = e.takeGpuTiming();
+            const wall_ns: u64 = if (t1 > t0) t1 - t0 else 1;
+            const cpu_ns: u64 = if (wall_ns > gt.wait_ns) wall_ns - gt.wait_ns else 1;
+            tf_vk_adpf_report_step(
+                sess,
+                @intCast(t0),
+                @intCast(wall_ns),
+                @intCast(cpu_ns),
+                @intCast(gt.active_ns),
+                emitted,
+                perf.getGlobalPace(),
+            );
+        }
+    }.call;
+
     if (eng.has_mtp) {
         const spec_m_cfg: u32 = blk_sm: {
             if (!eng.ts_on or !eng.q4_mode or !eng.q4_lm) break :blk_sm 2;
@@ -883,12 +983,22 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 const rem_ctx: u32 = @intCast(eng.MAX_CTX - eng.pos - 1);
                 const rem_tok: u32 = @intCast(max_tokens - generated.items.len);
                 const use_d: u32 = @min(n_drafts, @min(spec_m_cfg - 1, @min(rem_ctx, rem_tok)));
+                const t_adpf0: u64 = if (adpf_sess != null) blk_t0: {
+                    _ = eng.takeGpuTiming();
+                    break :blk_t0 nowNs();
+                } else 0;
                 if (use_d == 0) {
                     const pr = try eng.stepPair(next_tok, next_tok, false, true);
                     if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
                     next_tok = pr.id0;
                     n_drafts = 0;
                     eng.mtpSaveLastStreams(0);
+                    if (adpf_sess) |sess| reportAdpfStep(sess, eng, t_adpf0, 1);
+                    if (minute_stats_on) maybeLogMinute(nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
+                    if (adpf_sess != null and generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
+                        const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
+                        if (ss_ns > 0) sleepStopResponsive(ss_ns);
+                    }
                     continue;
                 }
 
@@ -1005,8 +1115,14 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     n_drafts = 0;
                 }
                 spec_mtp_ns += nowNs() - t_mt0;
+                if (adpf_sess) |sess| reportAdpfStep(sess, eng, t_adpf0, k);
+                if (minute_stats_on) maybeLogMinute(nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
 
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
+                    if (adpf_sess != null) {
+                        const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
+                        if (ss_ns > 0) sleepStopResponsive(ss_ns);
+                    }
                     pacer.paceAfterEmit(k, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
                 }
                 t_last = nowNs();
@@ -1045,6 +1161,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             if (generated.items.len >= max_tokens) break;
             if (eng.pos + 2 >= eng.MAX_CTX) break;
 
+            const t_adpf0: u64 = if (adpf_sess != null) blk_t1: {
+                _ = eng.takeGpuTiming();
+                break :blk_t1 nowNs();
+            } else 0;
             const can_spec = has_draft and !isEos(draft_tok, eos_im_end, eos_eot) and (generated.items.len + 1 < max_tokens);
             const pr = if (can_spec)
                 try eng.stepPair(next_tok, draft_tok, null, true)
@@ -1085,7 +1205,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     has_draft = false;
                     has_d2 = false;
                 }
+                if (adpf_sess) |sess| reportAdpfStep(sess, eng, t_adpf0, 2);
+                if (minute_stats_on) maybeLogMinute(nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
+                    if (adpf_sess != null) {
+                        const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
+                        if (ss_ns > 0) sleepStopResponsive(ss_ns);
+                    }
                     pacer.paceAfterEmit(2, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
                 }
                 t_last = nowNs();
@@ -1106,7 +1232,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     has_draft = false;
                     has_d2 = false;
                 }
+                if (adpf_sess) |sess| reportAdpfStep(sess, eng, t_adpf0, 1);
+                if (minute_stats_on) maybeLogMinute(nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
+                    if (adpf_sess != null) {
+                        const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
+                        if (ss_ns > 0) sleepStopResponsive(ss_ns);
+                    }
                     pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
                 }
                 t_last = nowNs();
@@ -1136,8 +1268,18 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             if (eng.pos + 1 >= eng.MAX_CTX) break;
             pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
             if (stopped.load(.acquire)) break;
+            const t_adpf0: u64 = if (adpf_sess != null) blk_t2: {
+                _ = eng.takeGpuTiming();
+                break :blk_t2 nowNs();
+            } else 0;
             next_tok = try eng.step(next_tok, true);
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+            if (adpf_sess) |sess| reportAdpfStep(sess, eng, t_adpf0, 1);
+            if (minute_stats_on) maybeLogMinute(nowNs(), generated.items.len, &min_last_ns, &min_last_toks, &min_idx);
+            if (adpf_sess != null and !stopped.load(.acquire) and !isEos(next_tok, eos_im_end, eos_eot)) {
+                const ss_ns = tf_vk_adpf_step_sleep_ns(adpf_sess);
+                if (ss_ns > 0) sleepStopResponsive(ss_ns);
+            }
         }
     }
     if (generated.items.len > 0 or prefill_toks > 0) {
@@ -1176,6 +1318,25 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             i, think_ms, first_answer_ms, prefill_ms, acc_think, acc_think + rej_think, t_acc - acc_think, (t_acc + t_rej) - (acc_think + rej_think),
         });
     } else std.debug.print("VK_THINK_SPLIT think_tokens=none generated={d}\n", .{gen_n});
+    if (n_tok_ns >= 2) {
+        const t_end_tok = tok_ns[n_tok_ns - 1];
+        const win_ns: u64 = 30_000_000_000;
+        var tail_i: usize = n_tok_ns - 1;
+        while (tail_i > 0 and (t_end_tok -| tok_ns[tail_i - 1]) <= win_ns) {
+            tail_i -= 1;
+        }
+        if (tail_i == n_tok_ns - 1 and tail_i > 0) tail_i -= 1;
+        const tail_toks: usize = (n_tok_ns - 1) - tail_i;
+        const tail_dt_ns: u64 = t_end_tok -| tok_ns[tail_i];
+        const tail_tps: f64 = if (tail_toks > 0 and tail_dt_ns > 0)
+            @as(f64, @floatFromInt(tail_toks)) * 1e9 / @as(f64, @floatFromInt(tail_dt_ns))
+        else
+            0.0;
+        const total_wall_ms: u64 = (t_end_tok -| t_loaded) / 1_000_000;
+        std.debug.print("VK_CHAT_TAIL30 tail30_tps={d:.2} tail30_tokens={d} tail30_ms={d} wall_ms={d}\n", .{
+            tail_tps, tail_toks, tail_dt_ns / 1_000_000, total_wall_ms,
+        });
+    }
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });

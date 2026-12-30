@@ -362,6 +362,33 @@ final class SettingsSheet {
         perfCard.addView(paceFixedRow);
         perfCard.addView(innerDivider());
 
+        // Sustained clock pacing (ADPF / closed-loop thermal preset; opt-in, default off)
+        final String[] sustainedValues = {
+                EngineSetup.SUSTAINED_OFF,
+                EngineSetup.SUSTAINED_ADPF,
+                EngineSetup.SUSTAINED_ADPF_EFF,
+                EngineSetup.SUSTAINED_THERMAL,
+                EngineSetup.SUSTAINED_COOL
+        };
+        final String[] sustainedNames = {
+                "Off (default)",
+                "ADPF adaptive",
+                "ADPF power-efficient",
+                "Thermal target (40 °C)",
+                "Cool sustained (160 ms)"
+        };
+        final int[] sustainedIdx = {0};
+        String curSustained = EngineSetup.sustainedPace(activity);
+        for (int i = 0; i < sustainedValues.length; i++) if (sustainedValues[i].equals(curSustained)) sustainedIdx[0] = i;
+        final TextView sustainedValView = rowSub(sustainedNames[sustainedIdx[0]]);
+        sustainedValView.setTextColor(PhosphorTheme.INDIGO_LIGHT);
+        perfCard.addView(pickerRow("Sustained clock pacing (ADPF)", sustainedValView, () ->
+                PhosphorTheme.showOptionSheet(activity, "Sustained clock pacing", sustainedNames, null, sustainedIdx[0], which -> {
+                    sustainedIdx[0] = which;
+                    sustainedValView.setText(sustainedNames[which]);
+                })));
+        perfCard.addView(innerDivider());
+
         // Drafting (Built-in / Off, or Build draft head)
         final String[] draftValues = {EngineSetup.DRAFTER_BUILTIN, EngineSetup.DRAFTER_NONE};
         final String[] draftNames = {"Built-in draft head (default)", "Off"};
@@ -1096,6 +1123,7 @@ final class SettingsSheet {
                     .putBoolean(EngineSetup.PREF_COOL_MODE, coolSw.isChecked())
                     .putString(EngineSetup.PREF_PACE_MODE, chosenPace)
                     .putInt(EngineSetup.PREF_PACE_FIXED_TPS, chosenFixedTps)
+                    .putString(EngineSetup.PREF_SUSTAINED_PACE, sustainedValues[sustainedIdx[0]])
                     .putInt(EngineSetup.PREF_CACHE_MB, cacheMb)
                     .putBoolean(EngineSetup.PREF_PIN_ENABLED, pinSw.isChecked())
                     .putInt(EngineSetup.PREF_PIN_PCT, pinPct)

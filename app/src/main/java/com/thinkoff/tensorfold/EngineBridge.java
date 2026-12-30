@@ -188,6 +188,17 @@ final class EngineBridge {
         } catch (UnsatisfiedLinkError ignored) {}
     }
 
+    /**
+     * Feeds live skin or battery temperature (Celsius) into the native thermal pacer.
+     * Pass {@code Float.NaN} to clear. Resolved via dlsym; no-op on older engines.
+     */
+    static void setTempC(float tempC) {
+        if (!loaded) return;
+        try {
+            setTempCNative(tempC);
+        } catch (UnsatisfiedLinkError ignored) {}
+    }
+
     /** Reads the live per-reply engine stats snapshot (safe to poll every 1 s during generation). */
     static PerfStats.Snapshot readStats() {
         if (!loaded) return PerfStats.Snapshot.EMPTY;
@@ -296,6 +307,7 @@ final class EngineBridge {
     private static native void resetNative();
     private static native void setPaceNative(float tps);
     private static native void setReadPaceNative(int msBetweenChunks);
+    private static native void setTempCNative(float tempC);
     private static native long[] statsNative();
     private static native byte[] capsNative(String model);
     private static native long countTokensNative(String model, byte[] messages);

@@ -21,6 +21,7 @@ public final class PerfSettingsTest {
         testCoolModeAndReadPace();
         testLiveHeatAndReplyFooterPersistence();
         testCacheAndPinMath();
+        testSustainedPaceSetting();
         testTwoBitIgnoredForTernaryPacks();
         testMemoryCardReadout();
         System.out.println("PerfSettingsTest ok");
@@ -39,6 +40,20 @@ public final class PerfSettingsTest {
         String lowCard = EngineSetup.formatMemoryCard(6144, 11059, 4096, 0);
         check(lowCard.contains("6.0 GB free") && lowCard.contains("6.8 GB free") && lowCard.contains("close other apps"),
                 "low card should show clear deficit advice: " + lowCard);
+    }
+
+    private static void testSustainedPaceSetting() {
+        check(EngineSetup.SUSTAINED_OFF.equals(EngineSetup.normalizeSustainedPace(null)), "null -> off");
+        check(EngineSetup.SUSTAINED_OFF.equals(EngineSetup.normalizeSustainedPace("")), "empty -> off");
+        check(EngineSetup.SUSTAINED_OFF.equals(EngineSetup.normalizeSustainedPace("bogus")), "unknown -> off");
+        check(EngineSetup.SUSTAINED_ADPF.equals(EngineSetup.normalizeSustainedPace("ADPF")), "ADPF normalized");
+        check(EngineSetup.SUSTAINED_ADPF_EFF.equals(EngineSetup.normalizeSustainedPace("adpf_eff")), "adpf_eff normalized");
+        check(EngineSetup.SUSTAINED_THERMAL.equals(EngineSetup.normalizeSustainedPace("thermal")), "thermal normalized");
+        check(EngineSetup.SUSTAINED_COOL.equals(EngineSetup.normalizeSustainedPace("cool")), "cool normalized");
+        check(EngineSetup.sustainedPaceEnv("off") == null, "off unsets TF_VK_SUSTAINED_PACE");
+        check(EngineSetup.sustainedPaceEnv(null) == null, "null unsets TF_VK_SUSTAINED_PACE");
+        check("thermal".equals(EngineSetup.sustainedPaceEnv("thermal")), "thermal passes env");
+        check("adpf_eff".equals(EngineSetup.sustainedPaceEnv("ADPF_EFF")), "adpf_eff passes env");
     }
 
     private static void testTwoBitIgnoredForTernaryPacks() throws Exception {

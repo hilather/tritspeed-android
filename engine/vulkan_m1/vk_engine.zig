@@ -113,7 +113,11 @@ const c = struct {
     pub extern "c" fn tf_vk_l0_ts_reset(ctx: *anyopaque, count: u32) void;
     pub extern "c" fn tf_vk_l0_ts(ctx: *anyopaque, idx: u32) void;
     pub extern "c" fn tf_vk_l0_ts_read(ctx: *anyopaque, count: u32, out_ms: [*]f64) c_int;
+    pub extern "c" fn tf_vk_l0_set_gpu_timing(ctx: *anyopaque, enabled: c_int) void;
+    pub extern "c" fn tf_vk_l0_take_gpu_timing(ctx: *anyopaque, out_active_ns: *u64, out_wait_ns: *u64) void;
     pub extern "c" fn tf_vk_thermal_status() c_int;
+    pub extern "c" fn tf_vk_adpf_current_tid() i32;
+    pub extern "c" fn tf_vk_adpf_pin_io_worker() void;
     pub extern "c" fn tf_hmx_init() c_int;
     pub extern "c" fn tf_hmx_ready() c_int;
     pub extern "c" fn tf_hmx_shutdown() void;
@@ -953,6 +957,8 @@ const ExpertCache = struct {
     heat_sig: u64 = 0,
     heat_sig_valid: bool = false,
     workers: [max_bg_workers]?std.Thread = @splat(null),
+    worker_tids: [max_bg_workers]std.atomic.Value(i32) = @splat(std.atomic.Value(i32).init(0)),
+    workers_ready: std.atomic.Value(u32) = std.atomic.Value(u32).init(0),
     // Non-blocking background prefetch state: slots stay unpublished (slot_key=-1, key_to_slot=-1)
     // until all background pread jobs finish, so GPU / chaining can never observe partial writes.
     bg_active: bool = false,
@@ -1099,8 +1105,16 @@ const ExpertCache = struct {
         ec.stage_w = try a.alloc(u8, max_stage_slots * ec.maxStride());
         ec.stage_s = try a.alloc(u8, max_stage_slots * ec.s_stride);
         ec.n_bg = total_th - 1;
+        ec.workers_ready.store(0, .release);
         for (0..ec.n_bg) |i| {
+            ec.worker_tids[i].store(0, .release);
             ec.workers[i] = try std.Thread.spawn(.{}, workerMain, .{ ec, i + 1 });
+        }
+        // Wait briefly for worker threads to publish their Linux TIDs for ADPF session registration.
+        var wait_it: usize = 0;
+        while (ec.workers_ready.load(.acquire) < ec.n_bg and wait_it < 5000) : (wait_it += 1) {
+            std.atomic.spinLoopHint();
+            if ((wait_it & 63) == 63) _ = std.c.sched_yield();
         }
     }
 
@@ -1646,6 +1660,11 @@ const ExpertCache = struct {
     }
 
     fn workerMain(ec: *ExpertCache, tid: usize) void {
+        if (tid >= 1 and tid <= max_bg_workers) {
+            ec.worker_tids[tid - 1].store(c.tf_vk_adpf_current_tid(), .release);
+        }
+        c.tf_vk_adpf_pin_io_worker();
+        _ = ec.workers_ready.fetchAdd(1, .acq_rel);
         var last_gen: u32 = 0;
         while (true) {
             var cur = ec.gen.load(.acquire);
@@ -5896,6 +5915,34 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
         eng.dispatchMoeCombine(ls.layer_idx, 2, false);
         const pc_wb: PcWbM2 = .{ .hidden = eng.D, .streams = eng.S, .round_hf = 1, .inj_stride = INJ_STRIDE_B / 2 };
         c.tf_vk_l0_dispatch(eng.vk, c.VK_PIPE_WRITEBACK_M2, eng.s_wb_m2, &pc_wb, @sizeOf(PcWbM2), eng.D / 128, eng.S, 2);
+    }
+
+    pub fn collectWorkerTids(eng: *const VkQwen4Engine, out: []i32) usize {
+        var n: usize = 0;
+        for (0..eng.ec.n_bg) |i| {
+            if (n >= out.len) break;
+            const tid = eng.ec.worker_tids[i].load(.acquire);
+            if (tid > 0) {
+                out[n] = tid;
+                n += 1;
+            }
+        }
+        return n;
+    }
+
+    pub fn setGpuTiming(eng: *VkQwen4Engine, enabled: bool) void {
+        c.tf_vk_l0_set_gpu_timing(eng.vk, if (enabled) 1 else 0);
+    }
+
+    pub fn takeGpuTiming(eng: *VkQwen4Engine) struct { active_ns: u64, wait_ns: u64 } {
+        var active_ns: u64 = 0;
+        var wait_ns: u64 = 0;
+        c.tf_vk_l0_take_gpu_timing(eng.vk, &active_ns, &wait_ns);
+        return .{ .active_ns = active_ns, .wait_ns = wait_ns };
+    }
+
+    pub fn thermalStatus() c_int {
+        return c.tf_vk_thermal_status();
     }
 
     pub fn initHeatAndPin(eng: *VkQwen4Engine, a: std.mem.Allocator, dir: []const u8) void {
