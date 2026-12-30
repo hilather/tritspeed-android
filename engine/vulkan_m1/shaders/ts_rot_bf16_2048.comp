@@ -19,7 +19,8 @@ layout(push_constant) uniform PC {
     float inv_sqrt_n;// 1.0 / sqrt(2048.0)
 } pc;
 
-shared float buf[2048];
+shared float buf[2048 + 64]; // +64 padding eliminates 8-way write & 4-way read SLM bank conflicts!
+#define SWIZ(idx) ((idx) + ((idx) >> 5u))
 
 void main() {
     uint tid   = gl_LocalInvocationID.x;
@@ -75,33 +76,33 @@ void main() {
         float p6 = subgroupShuffleXor(v6, 32u); v6 = lo ? (v6 + p6) : (p6 - v6);
         float p7 = subgroupShuffleXor(v7, 32u); v7 = lo ? (v7 + p7) : (p7 - v7);
     } else {
-        buf[i0 + 0u] = v0; buf[i0 + 1u] = v1; buf[i0 + 2u] = v2; buf[i0 + 3u] = v3;
-        buf[i0 + 4u] = v4; buf[i0 + 5u] = v5; buf[i0 + 6u] = v6; buf[i0 + 7u] = v7;
+        buf[SWIZ(i0 + 0u)] = v0; buf[SWIZ(i0 + 1u)] = v1; buf[SWIZ(i0 + 2u)] = v2; buf[SWIZ(i0 + 3u)] = v3;
+        buf[SWIZ(i0 + 4u)] = v4; buf[SWIZ(i0 + 5u)] = v5; buf[SWIZ(i0 + 6u)] = v6; buf[SWIZ(i0 + 7u)] = v7;
         barrier();
         uint po = cbase + ((t ^ 32u) << 3u);
         bool lo = ((t & 32u) == 0u);
-        float p0 = buf[po + 0u]; v0 = lo ? (v0 + p0) : (p0 - v0);
-        float p1 = buf[po + 1u]; v1 = lo ? (v1 + p1) : (p1 - v1);
-        float p2 = buf[po + 2u]; v2 = lo ? (v2 + p2) : (p2 - v2);
-        float p3 = buf[po + 3u]; v3 = lo ? (v3 + p3) : (p3 - v3);
-        float p4 = buf[po + 4u]; v4 = lo ? (v4 + p4) : (p4 - v4);
-        float p5 = buf[po + 5u]; v5 = lo ? (v5 + p5) : (p5 - v5);
-        float p6 = buf[po + 6u]; v6 = lo ? (v6 + p6) : (p6 - v6);
-        float p7 = buf[po + 7u]; v7 = lo ? (v7 + p7) : (p7 - v7);
+        float p0 = buf[SWIZ(po + 0u)]; v0 = lo ? (v0 + p0) : (p0 - v0);
+        float p1 = buf[SWIZ(po + 1u)]; v1 = lo ? (v1 + p1) : (p1 - v1);
+        float p2 = buf[SWIZ(po + 2u)]; v2 = lo ? (v2 + p2) : (p2 - v2);
+        float p3 = buf[SWIZ(po + 3u)]; v3 = lo ? (v3 + p3) : (p3 - v3);
+        float p4 = buf[SWIZ(po + 4u)]; v4 = lo ? (v4 + p4) : (p4 - v4);
+        float p5 = buf[SWIZ(po + 5u)]; v5 = lo ? (v5 + p5) : (p5 - v5);
+        float p6 = buf[SWIZ(po + 6u)]; v6 = lo ? (v6 + p6) : (p6 - v6);
+        float p7 = buf[SWIZ(po + 7u)]; v7 = lo ? (v7 + p7) : (p7 - v7);
         barrier();
     }
 
-    buf[i0 + 0u] = v0; buf[i0 + 1u] = v1; buf[i0 + 2u] = v2; buf[i0 + 3u] = v3;
-    buf[i0 + 4u] = v4; buf[i0 + 5u] = v5; buf[i0 + 6u] = v6; buf[i0 + 7u] = v7;
+    buf[SWIZ(i0 + 0u)] = v0; buf[SWIZ(i0 + 1u)] = v1; buf[SWIZ(i0 + 2u)] = v2; buf[SWIZ(i0 + 3u)] = v3;
+    buf[SWIZ(i0 + 4u)] = v4; buf[SWIZ(i0 + 5u)] = v5; buf[SWIZ(i0 + 6u)] = v6; buf[SWIZ(i0 + 7u)] = v7;
     barrier();
 
-    // Stages h = 512 and h = 1024 with 100% active threads & coalesced 16B vec4 stores.
+    // Stages h = 512 and h = 1024 with 100% active threads, 0 bank conflicts & coalesced 16B vec4 stores.
     uint g = tid & 127u;
     uint j = g << 2u;
-    vec4 x0 = vec4(buf[j + 0u],    buf[j + 1u],    buf[j + 2u],    buf[j + 3u]);
-    vec4 x1 = vec4(buf[j + 512u],  buf[j + 513u],  buf[j + 514u],  buf[j + 515u]);
-    vec4 x2 = vec4(buf[j + 1024u], buf[j + 1025u], buf[j + 1026u], buf[j + 1027u]);
-    vec4 x3 = vec4(buf[j + 1536u], buf[j + 1537u], buf[j + 1538u], buf[j + 1539u]);
+    vec4 x0 = vec4(buf[SWIZ(j + 0u)],    buf[SWIZ(j + 1u)],    buf[SWIZ(j + 2u)],    buf[SWIZ(j + 3u)]);
+    vec4 x1 = vec4(buf[SWIZ(j + 512u)],  buf[SWIZ(j + 513u)],  buf[SWIZ(j + 514u)],  buf[SWIZ(j + 515u)]);
+    vec4 x2 = vec4(buf[SWIZ(j + 1024u)], buf[SWIZ(j + 1025u)], buf[SWIZ(j + 1026u)], buf[SWIZ(j + 1027u)]);
+    vec4 x3 = vec4(buf[SWIZ(j + 1536u)], buf[SWIZ(j + 1537u)], buf[SWIZ(j + 1538u)], buf[SWIZ(j + 1539u)]);
     vec4 q0 = x0 + x1, q1 = x0 - x1;
     vec4 q2 = x2 + x3, q3 = x2 - x3;
     uint ob4 = base >> 2u;

@@ -1,0 +1,128 @@
+#version 450
+#include "common.glsl"
+
+// Dual M=2 router_logits (current layer + next-layer prefetch router in 1 dispatch!).
+// Reads X8 (b_mixed[2][2048]) ONCE per layer and writes BOTH LOGS and PF_LOGS with exact
+// router_logits_m2.comp FMA order and xor_reduce32 -> 0-bit diff on BOTH outputs!
+// Eliminates 1 standalone router_logits_m2 dispatch per layer (39/40 layers).
+// Dispatch: ((experts + 2) / 2, 1, 1) = (129, 1, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf      { uvec4 X8[]; };       // [2 * K/8] packed 8x bf16
+layout(set = 0, binding = 1) readonly buffer RwBuf     { uvec4 RW8[]; };      // [256 * K/8] cur router
+layout(set = 0, binding = 2) readonly buffer GwBuf     { uvec4 GW8[]; };      // [K/8] cur shared gate
+layout(set = 0, binding = 3) writeonly buffer LogBuf   { float LOGS[]; };     // [2 * out_stride]
+layout(set = 0, binding = 4) readonly buffer PfRwBuf   { uvec4 PF_RW8[]; };   // [256 * K/8] next router
+layout(set = 0, binding = 5) readonly buffer PfGwBuf   { uvec4 PF_GW8[]; };   // [K/8] next shared gate
+layout(set = 0, binding = 6) writeonly buffer PfLogBuf { float PF_LOGS[]; };  // [2 * out_stride]
+
+layout(push_constant) uniform PC {
+    uint k;          // 2048
+    uint experts;    // 256
+    uint out_stride; // floats between tok0 and tok1 (RLOG_STRIDE_B / 4)
+} pc;
+
+void main() {
+    uint warp = gl_LocalInvocationID.x >> 5u; // 0..1
+    uint lane = gl_LocalInvocationID.x & 31u; // 0..31
+    uint col  = gl_WorkGroupID.x * 2u + warp;
+    if (col > pc.experts) return;
+
+    uint k8 = pc.k >> 3u;
+    float acc0 = 0.0, acc1 = 0.0;
+    float pacc0 = 0.0, pacc1 = 0.0;
+    if (col < pc.experts) {
+        uint base = col * k8;
+        for (uint i = lane; i < k8; i += 32u) {
+            uvec4 xv0 = X8[i];
+            uvec4 xv1 = X8[k8 + i];
+            float a0 = uintBitsToFloat((xv0.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv0.x & 0xffff0000u);
+            float a2 = uintBitsToFloat((xv0.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv0.y & 0xffff0000u);
+            float a4 = uintBitsToFloat((xv0.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv0.z & 0xffff0000u);
+            float a6 = uintBitsToFloat((xv0.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv0.w & 0xffff0000u);
+            float b0 = uintBitsToFloat((xv1.x & 0xffffu) << 16u), b1 = uintBitsToFloat(xv1.x & 0xffff0000u);
+            float b2 = uintBitsToFloat((xv1.y & 0xffffu) << 16u), b3 = uintBitsToFloat(xv1.y & 0xffff0000u);
+            float b4 = uintBitsToFloat((xv1.z & 0xffffu) << 16u), b5 = uintBitsToFloat(xv1.z & 0xffff0000u);
+            float b6 = uintBitsToFloat((xv1.w & 0xffffu) << 16u), b7 = uintBitsToFloat(xv1.w & 0xffff0000u);
+
+            uvec4 wv = RW8[base + i];
+            float w0 = uintBitsToFloat((wv.x & 0xffffu) << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+            float w2 = uintBitsToFloat((wv.y & 0xffffu) << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+            float w4 = uintBitsToFloat((wv.z & 0xffffu) << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
+            float w6 = uintBitsToFloat((wv.w & 0xffffu) << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
+            acc0 = fma(a0, w0, acc0); acc0 = fma(a1, w1, acc0);
+            acc0 = fma(a2, w2, acc0); acc0 = fma(a3, w3, acc0);
+            acc0 = fma(a4, w4, acc0); acc0 = fma(a5, w5, acc0);
+            acc0 = fma(a6, w6, acc0); acc0 = fma(a7, w7, acc0);
+            acc1 = fma(b0, w0, acc1); acc1 = fma(b1, w1, acc1);
+            acc1 = fma(b2, w2, acc1); acc1 = fma(b3, w3, acc1);
+            acc1 = fma(b4, w4, acc1); acc1 = fma(b5, w5, acc1);
+            acc1 = fma(b6, w6, acc1); acc1 = fma(b7, w7, acc1);
+
+            uvec4 pv = PF_RW8[base + i];
+            float p0 = uintBitsToFloat((pv.x & 0xffffu) << 16u), p1 = uintBitsToFloat(pv.x & 0xffff0000u);
+            float p2 = uintBitsToFloat((pv.y & 0xffffu) << 16u), p3 = uintBitsToFloat(pv.y & 0xffff0000u);
+            float p4 = uintBitsToFloat((pv.z & 0xffffu) << 16u), p5 = uintBitsToFloat(pv.z & 0xffff0000u);
+            float p6 = uintBitsToFloat((pv.w & 0xffffu) << 16u), p7 = uintBitsToFloat(pv.w & 0xffff0000u);
+            pacc0 = fma(a0, p0, pacc0); pacc0 = fma(a1, p1, pacc0);
+            pacc0 = fma(a2, p2, pacc0); pacc0 = fma(a3, p3, pacc0);
+            pacc0 = fma(a4, p4, pacc0); pacc0 = fma(a5, p5, pacc0);
+            pacc0 = fma(a6, p6, pacc0); pacc0 = fma(a7, p7, pacc0);
+            pacc1 = fma(b0, p0, pacc1); pacc1 = fma(b1, p1, pacc1);
+            pacc1 = fma(b2, p2, pacc1); pacc1 = fma(b3, p3, pacc1);
+            pacc1 = fma(b4, p4, pacc1); pacc1 = fma(b5, p5, pacc1);
+            pacc1 = fma(b6, p6, pacc1); pacc1 = fma(b7, p7, pacc1);
+        }
+    } else {
+        for (uint i = lane; i < k8; i += 32u) {
+            uvec4 xv0 = X8[i];
+            uvec4 xv1 = X8[k8 + i];
+            float a0 = uintBitsToFloat((xv0.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv0.x & 0xffff0000u);
+            float a2 = uintBitsToFloat((xv0.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv0.y & 0xffff0000u);
+            float a4 = uintBitsToFloat((xv0.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv0.z & 0xffff0000u);
+            float a6 = uintBitsToFloat((xv0.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv0.w & 0xffff0000u);
+            float b0 = uintBitsToFloat((xv1.x & 0xffffu) << 16u), b1 = uintBitsToFloat(xv1.x & 0xffff0000u);
+            float b2 = uintBitsToFloat((xv1.y & 0xffffu) << 16u), b3 = uintBitsToFloat(xv1.y & 0xffff0000u);
+            float b4 = uintBitsToFloat((xv1.z & 0xffffu) << 16u), b5 = uintBitsToFloat(xv1.z & 0xffff0000u);
+            float b6 = uintBitsToFloat((xv1.w & 0xffffu) << 16u), b7 = uintBitsToFloat(xv1.w & 0xffff0000u);
+
+            uvec4 wv = GW8[i];
+            float w0 = uintBitsToFloat((wv.x & 0xffffu) << 16u), w1 = uintBitsToFloat(wv.x & 0xffff0000u);
+            float w2 = uintBitsToFloat((wv.y & 0xffffu) << 16u), w3 = uintBitsToFloat(wv.y & 0xffff0000u);
+            float w4 = uintBitsToFloat((wv.z & 0xffffu) << 16u), w5 = uintBitsToFloat(wv.z & 0xffff0000u);
+            float w6 = uintBitsToFloat((wv.w & 0xffffu) << 16u), w7 = uintBitsToFloat(wv.w & 0xffff0000u);
+            acc0 = fma(a0, w0, acc0); acc0 = fma(a1, w1, acc0);
+            acc0 = fma(a2, w2, acc0); acc0 = fma(a3, w3, acc0);
+            acc0 = fma(a4, w4, acc0); acc0 = fma(a5, w5, acc0);
+            acc0 = fma(a6, w6, acc0); acc0 = fma(a7, w7, acc0);
+            acc1 = fma(b0, w0, acc1); acc1 = fma(b1, w1, acc1);
+            acc1 = fma(b2, w2, acc1); acc1 = fma(b3, w3, acc1);
+            acc1 = fma(b4, w4, acc1); acc1 = fma(b5, w5, acc1);
+            acc1 = fma(b6, w6, acc1); acc1 = fma(b7, w7, acc1);
+
+            uvec4 pv = PF_GW8[i];
+            float p0 = uintBitsToFloat((pv.x & 0xffffu) << 16u), p1 = uintBitsToFloat(pv.x & 0xffff0000u);
+            float p2 = uintBitsToFloat((pv.y & 0xffffu) << 16u), p3 = uintBitsToFloat(pv.y & 0xffff0000u);
+            float p4 = uintBitsToFloat((pv.z & 0xffffu) << 16u), p5 = uintBitsToFloat(pv.z & 0xffff0000u);
+            float p6 = uintBitsToFloat((pv.w & 0xffffu) << 16u), p7 = uintBitsToFloat(pv.w & 0xffff0000u);
+            pacc0 = fma(a0, p0, pacc0); pacc0 = fma(a1, p1, pacc0);
+            pacc0 = fma(a2, p2, pacc0); pacc0 = fma(a3, p3, pacc0);
+            pacc0 = fma(a4, p4, pacc0); pacc0 = fma(a5, p5, pacc0);
+            pacc0 = fma(a6, p6, pacc0); pacc0 = fma(a7, p7, pacc0);
+            pacc1 = fma(b0, p0, pacc1); pacc1 = fma(b1, p1, pacc1);
+            pacc1 = fma(b2, p2, pacc1); pacc1 = fma(b3, p3, pacc1);
+            pacc1 = fma(b4, p4, pacc1); pacc1 = fma(b5, p5, pacc1);
+            pacc1 = fma(b6, p6, pacc1); pacc1 = fma(b7, p7, pacc1);
+        }
+    }
+    float sum0  = xor_reduce32(acc0);
+    float sum1  = xor_reduce32(acc1);
+    float psum0 = xor_reduce32(pacc0);
+    float psum1 = xor_reduce32(pacc1);
+    if (lane == 0u) {
+        LOGS[col] = sum0;
+        LOGS[pc.out_stride + col] = sum1;
+        PF_LOGS[col] = psum0;
+        PF_LOGS[pc.out_stride + col] = psum1;
+    }
+}
