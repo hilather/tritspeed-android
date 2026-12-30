@@ -1,13 +1,15 @@
 #version 450
 #include "common.glsl"
 
-// Batch-2 (M=2) GDN Part 2 with lazy 2-bank rollback (halves DRAM state writes on accepted steps: -60 MB/step!).
+// Batch-2 (M=2) GDN Part 2 with single-bank STATE + deferred draft-token replay in UNDO (-60 MiB VRAM).
+// Token 0 is always accepted, so S1 is written in place into STATE; token 1's rank-1 step is saved in UNDO
+// and replayed onto STATE on the next call only if the draft token was accepted (bit-identical FMA order).
 // Dispatch: (values, 1, 1) = (32, 1, 1) with 128 threads/group (64 waves on Adreno 840; 2 MB state hits on-chip L2).
 layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };       // [2 * x_stride]
 layout(set = 0, binding = 1) readonly buffer FrontBuf { float FRONT[]; }; // [2 * ch]
-layout(set = 0, binding = 2) buffer StateBuf { float STATE[]; };          // [2 * values * 128 * 128]
+layout(set = 0, binding = 2) buffer StateBuf { float STATE[]; };          // [values * 128 * 128]
 layout(set = 0, binding = 3) readonly buffer AlogBuf { float ALOG[]; };   // [values]
 layout(set = 0, binding = 4) readonly buffer DtBuf { float DT[]; };       // [values]
 layout(set = 0, binding = 5) readonly buffer NormBuf { float NORM[]; };   // [128]
@@ -20,9 +22,9 @@ layout(push_constant) uniform PC {
     uint gate_sigmoid;  // 1 = sigmoid, 0 = silu
     uint norm_mid_bf16; // 1 = true
     float eps;
-    uint cur_bank;      // 0 or 1
+    uint cur_bank;      // unused (single-bank STATE); kept for push-constant layout compatibility
     uint x_stride;      // element stride between token 0 and token 1 in X
-    uint has_pending;   // 1 if previous step was rejected and UNDO holds S_prev -> S_0
+    uint has_pending;   // 1 if previous step accepted a draft token and UNDO holds S_prev -> S_0
 } pc;
 
 shared float sh_q0[128];
@@ -68,9 +70,7 @@ void main() {
     float beta1 = cut(tf_sigmoid(bf(X[pc.x_stride + ch + pc.values * 128u + head])));
     float vd1 = cut(FRONT[ch + 2u * pc.keys * 128u + head * 128u + d]);
 
-    uint bank_elems = pc.values * 128u * 128u;
-    uint cur_base = pc.cur_bank * bank_elems + head * 128u * 128u;
-    uint alt_base = (1u - pc.cur_bank) * bank_elems + head * 128u * 128u;
+    uint cur_base = head * 128u * 128u;
 
     float dot_k0_k1 = 0.0;
     float p0_raw = 0.0;
@@ -114,6 +114,11 @@ void main() {
             float st1_2 = fma(r2, decay0, sh_k0[j + 2u] * correction0);
             float st1_3 = fma(r3, decay0, sh_k0[j + 3u] * correction0);
 
+            STATE[cur_base + o0] = st1_0;
+            STATE[cur_base + o1] = st1_1;
+            STATE[cur_base + o2] = st1_2;
+            STATE[cur_base + o3] = st1_3;
+
             y0 = fma(st1_0, sh_q0[j + 0u], y0);
             y0 = fma(st1_1, sh_q0[j + 1u], y0);
             y0 = fma(st1_2, sh_q0[j + 2u], y0);
@@ -123,11 +128,6 @@ void main() {
             float st2_1 = fma(st1_1, decay1, sh_k1[j + 1u] * correction1);
             float st2_2 = fma(st1_2, decay1, sh_k1[j + 2u] * correction1);
             float st2_3 = fma(st1_3, decay1, sh_k1[j + 3u] * correction1);
-
-            STATE[alt_base + o0] = st2_0;
-            STATE[alt_base + o1] = st2_1;
-            STATE[alt_base + o2] = st2_2;
-            STATE[alt_base + o3] = st2_3;
 
             y1 = fma(st2_0, sh_q1[j + 0u], y1);
             y1 = fma(st2_1, sh_q1[j + 1u], y1);
@@ -153,16 +153,16 @@ void main() {
         for (uint j = 0u; j < 128u; ++j) {
             uint off = j * 128u + d;
             float s1 = fma(STATE[cur_base + off], decay0, sh_k0[j] * correction0);
+            STATE[cur_base + off] = s1;
             y0 = fma(s1, sh_q0[j], y0);
             float s2 = fma(s1, decay1, sh_k1[j] * correction1);
-            STATE[alt_base + off] = s2;
             y1 = fma(s2, sh_q1[j], y1);
         }
     }
 
-    if (d == 0u) UNDO[undo_base] = decay0;
-    UNDO[undo_base + 1u + d] = sh_k0[d];
-    UNDO[undo_base + 129u + d] = correction0;
+    if (d == 0u) UNDO[undo_base] = decay1;
+    UNDO[undo_base + 1u + d] = sh_k1[d];
+    UNDO[undo_base + 129u + d] = correction1;
 
     float yf0 = bf(to_bf16(y0));
     float yf1 = bf(to_bf16(y1));
