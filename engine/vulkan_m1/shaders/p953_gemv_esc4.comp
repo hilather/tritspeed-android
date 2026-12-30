@@ -1,0 +1,228 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Sub-4.94 bpw BITCOS-style 4-bit + sparse 4-bit escape M=1 P953 GEMV (0-bit exact vs p953_gemv!).
+// Layout (4 bindings, matching p953_gemv):
+//   - Q4[N, K/32] (uvec4): 32 x signed 4-bit nibbles per chunk (4.000 bpw, 16B coalesced burst).
+//     Values in [-7..+7] stored directly; nibble 0x8 (-8) marks an escape (|w| >= 8).
+//   - META[]: packed uint32 metadata buffer:
+//       [0 .. N*sc_stride)                SC[N, sc_stride] packed fp16 scale pairs (g=256)
+//       [N*sc_stride .. N*sc_stride + N)  ROW_OFF[N] starting 4-bit escape nibble index per row
+//       [N*sc_stride + N ..)              ESC[] packed 4-bit escape codes (+2 zero sentinel words)
+//     Escape code e in [0..15]: bit 3 = sign (1=neg), bits 0..2 = idx into {8,9,11,12,14,17}.
+// Effective bpw = 4.078 + 4 * P(|w| >= 8) (~4.46-4.84 bpw on post-FWHT Gaussian weights, zero K=256/512 padding!).
+// Exact 32-lane xor_reduce32 and 32-weight FMA order -> 0 differing bits vs p953_gemv.comp!
+// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group. Requires K % 256 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf    { vec4 X4[]; };
+layout(set = 0, binding = 1) readonly buffer Q4Buf   { uvec4 Q4[]; };
+layout(set = 0, binding = 2) readonly buffer MetaBuf { uint META[]; };
+layout(set = 0, binding = 3) writeonly buffer YBuf   { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+} pc;
+
+// Packed 5-bit magnitude table: {8, 9, 11, 12, 14, 17} -> 0 Function arrays, 100% ALU!
+const uint ESC_MAG_LUT = 8u | (9u << 5u) | (11u << 10u) | (12u << 15u) | (14u << 20u) | (17u << 25u);
+
+uint esc_mask8(uint w) {
+    return w & ~((w << 1u) | (w << 2u) | (w << 3u)) & 0x88888888u;
+}
+
+// 5-step XOR tree prefix scan across 32 lanes (100% sg32 and sg64 safe, zero barriers!).
+void esc_scan32(uint c_own, uint lane, out uint pre, out uint tot32) {
+    uint p1 = subgroupShuffleXor(c_own, 1u);
+    uint s2 = c_own + p1;
+    pre = ((lane & 1u) != 0u) ? p1 : 0u;
+    uint p2 = subgroupShuffleXor(s2, 2u);
+    uint s4 = s2 + p2;
+    if ((lane & 2u) != 0u) pre += p2;
+    uint p4 = subgroupShuffleXor(s4, 4u);
+    uint s8 = s4 + p4;
+    if ((lane & 4u) != 0u) pre += p4;
+    uint p8 = subgroupShuffleXor(s8, 8u);
+    uint s16 = s8 + p8;
+    if ((lane & 8u) != 0u) pre += p8;
+    uint p16 = subgroupShuffleXor(s16, 16u);
+    tot32 = s16 + p16;
+    if ((lane & 16u) != 0u) pre += p16;
+}
+
+float dec_esc4(uint e) {
+    float m = float((ESC_MAG_LUT >> ((e & 7u) * 5u)) & 31u);
+    return ((e & 8u) != 0u) ? -m : m;
+}
+
+vec4 dec4_word_esc(uint w, int p0, int p1, int p2, int p3, inout uint ebits) {
+    int i0 = bitfieldExtract(int(w), p0, 4);
+    float f0 = float(i0);
+    if (i0 == -8) { f0 = dec_esc4(ebits & 15u); ebits >>= 4u; }
+    int i1 = bitfieldExtract(int(w), p1, 4);
+    float f1 = float(i1);
+    if (i1 == -8) { f1 = dec_esc4(ebits & 15u); ebits >>= 4u; }
+    int i2 = bitfieldExtract(int(w), p2, 4);
+    float f2 = float(i2);
+    if (i2 == -8) { f2 = dec_esc4(ebits & 15u); ebits >>= 4u; }
+    int i3 = bitfieldExtract(int(w), p3, 4);
+    float f3 = float(i3);
+    if (i3 == -8) { f3 = dec_esc4(ebits & 15u); ebits >>= 4u; }
+    return vec4(f0, f1, f2, f3);
+}
+
+uint load_ebits(uint esc_base, inout uint my_esc, uint cnt) {
+    uint ew = esc_base + (my_esc >> 3u);
+    uint esh = (my_esc & 7u) << 2u;
+    uint ebits = META[ew] >> esh;
+    if (esh != 0u && ((my_esc & 7u) + cnt) > 8u) {
+        ebits |= META[ew + 1u] << (32u - esh);
+    }
+    my_esc += cnt;
+    return ebits;
+}
+
+void dot8_esc_m1(uint w, uint mw, uint esc_base, inout uint my_esc, vec4 x0, vec4 x1, inout float s) {
+    if (mw == 0u) {
+        vec4 w0 = vec4(bitfieldExtract(int(w), 0, 4), bitfieldExtract(int(w), 4, 4),
+                       bitfieldExtract(int(w), 8, 4), bitfieldExtract(int(w), 12, 4));
+        vec4 w1 = vec4(bitfieldExtract(int(w), 16, 4), bitfieldExtract(int(w), 20, 4),
+                       bitfieldExtract(int(w), 24, 4), bitfieldExtract(int(w), 28, 4));
+        s = p953_dot4_fma(w0, x0, s);
+        s = p953_dot4_fma(w1, x1, s);
+    } else {
+        uint ebits = load_ebits(esc_base, my_esc, uint(bitCount(mw)));
+        vec4 w0 = dec4_word_esc(w, 0, 4, 8, 12, ebits);
+        vec4 w1 = dec4_word_esc(w, 16, 20, 24, 28, ebits);
+        s = p953_dot4_fma(w0, x0, s);
+        s = p953_dot4_fma(w1, x1, s);
+    }
+}
+
+uint16_t finish_y(float v) {
+    uint16_t r = to_bf16(v);
+    if (pc.act_mode == 1u) r = to_bf16(tf_silu(cut(bf(r) / float(pc.streams))));
+    return r;
+}
+
+void main() {
+    uint hw   = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint col0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+    if (col0 >= pc.n) return;
+
+    uint K32 = pc.k >> 5u;
+    uint sc_stride = (pc.k + 511u) >> 9u;
+    uint row_off_base = pc.n * sc_stride;
+    uint esc_base = row_off_base + pc.n;
+
+    uint c0 = col0;
+    uint c1 = min(col0 + 1u, pc.n - 1u);
+    uint q0_base = c0 * K32;
+    uint q1_base = c1 * K32;
+    uint sc0_base = c0 * sc_stride;
+    uint sc1_base = c1 * sc_stride;
+    uint eoff0 = META[row_off_base + c0];
+    uint eoff1 = META[row_off_base + c1];
+
+    uint G10 = pc.k >> 10u;
+    uint lgrp = lane >> 3u;
+    uint lgrp_w = lgrp >> 1u;
+    bool lgrp_hi = (lgrp & 1u) != 0u;
+
+    float t0 = 0.0, t1 = 0.0;
+
+    for (uint g10 = 0u; g10 < G10; ++g10) {
+        uint wi = (g10 << 5u) + lane;
+        uint xi = wi << 3u;
+        uint sci = (g10 << 1u) + lgrp_w;
+
+        uvec4 q0 = Q4[q0_base + wi];
+        uvec4 q1 = Q4[q1_base + wi];
+        uint m0x = esc_mask8(q0.x), m0y = esc_mask8(q0.y), m0z = esc_mask8(q0.z), m0w = esc_mask8(q0.w);
+        uint m1x = esc_mask8(q1.x), m1y = esc_mask8(q1.y), m1z = esc_mask8(q1.z), m1w = esc_mask8(q1.w);
+        uint c0_own = uint(bitCount(m0x) + bitCount(m0y) + bitCount(m0z) + bitCount(m0w));
+        uint c1_own = uint(bitCount(m1x) + bitCount(m1y) + bitCount(m1z) + bitCount(m1w));
+        uint pre0, tot0, pre1, tot1;
+        esc_scan32(c0_own, lane, pre0, tot0);
+        esc_scan32(c1_own, lane, pre1, tot1);
+        uint my_e0 = eoff0 + pre0;
+        uint my_e1 = eoff1 + pre1;
+        eoff0 += tot0;
+        eoff1 += tot1;
+
+        float a0 = 0.0, a1 = 0.0;
+        vec4 x0, x1;
+        x0 = X4[xi + 0u]; x1 = X4[xi + 1u];
+        dot8_esc_m1(q0.x, m0x, esc_base, my_e0, x0, x1, a0);
+        dot8_esc_m1(q1.x, m1x, esc_base, my_e1, x0, x1, a1);
+        x0 = X4[xi + 2u]; x1 = X4[xi + 3u];
+        dot8_esc_m1(q0.y, m0y, esc_base, my_e0, x0, x1, a0);
+        dot8_esc_m1(q1.y, m1y, esc_base, my_e1, x0, x1, a1);
+        x0 = X4[xi + 4u]; x1 = X4[xi + 5u];
+        dot8_esc_m1(q0.z, m0z, esc_base, my_e0, x0, x1, a0);
+        dot8_esc_m1(q1.z, m1z, esc_base, my_e1, x0, x1, a1);
+        x0 = X4[xi + 6u]; x1 = X4[xi + 7u];
+        dot8_esc_m1(q0.w, m0w, esc_base, my_e0, x0, x1, a0);
+        dot8_esc_m1(q1.w, m1w, esc_base, my_e1, x0, x1, a1);
+
+        vec2 s0p = unpackHalf2x16(META[sc0_base + sci]);
+        vec2 s1p = unpackHalf2x16(META[sc1_base + sci]);
+        t0 = fma(a0, lgrp_hi ? s0p.y : s0p.x, t0);
+        t1 = fma(a1, lgrp_hi ? s1p.y : s1p.x, t1);
+    }
+
+    uint tail = (pc.k & 1023u) >> 5u;
+    if (tail != 0u) {
+        bool in_tail = (lane < tail);
+        uint wi = (G10 << 5u) + lane;
+        uvec4 q0 = in_tail ? Q4[q0_base + wi] : uvec4(0u);
+        uvec4 q1 = in_tail ? Q4[q1_base + wi] : uvec4(0u);
+        uint m0x = esc_mask8(q0.x), m0y = esc_mask8(q0.y), m0z = esc_mask8(q0.z), m0w = esc_mask8(q0.w);
+        uint m1x = esc_mask8(q1.x), m1y = esc_mask8(q1.y), m1z = esc_mask8(q1.z), m1w = esc_mask8(q1.w);
+        uint c0_own = uint(bitCount(m0x) + bitCount(m0y) + bitCount(m0z) + bitCount(m0w));
+        uint c1_own = uint(bitCount(m1x) + bitCount(m1y) + bitCount(m1z) + bitCount(m1w));
+        uint pre0, tot0, pre1, tot1;
+        esc_scan32(c0_own, lane, pre0, tot0);
+        esc_scan32(c1_own, lane, pre1, tot1);
+        if (in_tail) {
+            uint xi = wi << 3u;
+            uint sci = (G10 << 1u) + lgrp_w;
+            uint my_e0 = eoff0 + pre0;
+            uint my_e1 = eoff1 + pre1;
+            float a0 = 0.0, a1 = 0.0;
+            vec4 x0, x1;
+            x0 = X4[xi + 0u]; x1 = X4[xi + 1u];
+            dot8_esc_m1(q0.x, m0x, esc_base, my_e0, x0, x1, a0);
+            dot8_esc_m1(q1.x, m1x, esc_base, my_e1, x0, x1, a1);
+            x0 = X4[xi + 2u]; x1 = X4[xi + 3u];
+            dot8_esc_m1(q0.y, m0y, esc_base, my_e0, x0, x1, a0);
+            dot8_esc_m1(q1.y, m1y, esc_base, my_e1, x0, x1, a1);
+            x0 = X4[xi + 4u]; x1 = X4[xi + 5u];
+            dot8_esc_m1(q0.z, m0z, esc_base, my_e0, x0, x1, a0);
+            dot8_esc_m1(q1.z, m1z, esc_base, my_e1, x0, x1, a1);
+            x0 = X4[xi + 6u]; x1 = X4[xi + 7u];
+            dot8_esc_m1(q0.w, m0w, esc_base, my_e0, x0, x1, a0);
+            dot8_esc_m1(q1.w, m1w, esc_base, my_e1, x0, x1, a1);
+
+            vec2 s0p = unpackHalf2x16(META[sc0_base + sci]);
+            vec2 s1p = unpackHalf2x16(META[sc1_base + sci]);
+            t0 = fma(a0, lgrp_hi ? s0p.y : s0p.x, t0);
+            t1 = fma(a1, lgrp_hi ? s1p.y : s1p.x, t1);
+        }
+    }
+
+    t0 = xor_reduce32(t0);
+    t1 = xor_reduce32(t1);
+
+    if (lane == 0u) {
+        Y[pc.out_offset + col0] = finish_y(t0);
+        if (col0 + 1u < pc.n) Y[pc.out_offset + col0 + 1u] = finish_y(t1);
+    }
+}

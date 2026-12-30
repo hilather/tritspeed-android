@@ -632,6 +632,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
 
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
+    eng.kprofReset();
     const loads_pre = eng.ec.loads;
     var chunked_tokens: usize = 0;
     const chunk_max: usize = eng.prefillChunkTokens();
@@ -712,6 +713,9 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         chunked_tokens,
         eng.ec.loads - loads_pre,
     });
+    eng.kprofDump("prefill", prefill_toks);
+    eng.kprofReset();
+    const dec_cnt0 = eng.getVkCounts();
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
@@ -1154,10 +1158,29 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     }
     var digest: [32]u8 = undefined;
     sha.final(&digest);
+    var top1_sha = std.crypto.hash.sha2.Sha256.init(.{});
+    top1_sha.update(std.mem.sliceAsBytes(generated.items));
+    var top1_digest: [32]u8 = undefined;
+    top1_sha.final(&top1_digest);
     if (std.c.getenv("TF_VK_PRINT_IDS")) |ep| {
         if (std.mem.span(ep).len > 0 and std.mem.span(ep)[0] == '1') std.debug.print("VK_CHAT_IDS {any}\n", .{generated.items});
     }
     const gen_n = generated.items.len;
+    const dec_cnt1 = eng.getVkCounts();
+    const dec_disp = dec_cnt1.dispatches -| dec_cnt0.dispatches;
+    const dec_bar = dec_cnt1.barriers -| dec_cnt0.barriers;
+    const dec_sub = dec_cnt1.submits -| dec_cnt0.submits;
+    const dec_tok_denom: f64 = if (gen_n > 1) @floatFromInt(gen_n - 1) else if (gen_n == 1) 1.0 else 1.0;
+    std.debug.print("VK_DECODE_COUNTS tokens={d} dispatches={d} barriers={d} submits={d} disp_per_tok={d:.1} bar_per_tok={d:.1} sub_per_tok={d:.2}\n", .{
+        gen_n,
+        dec_disp,
+        dec_bar,
+        dec_sub,
+        @as(f64, @floatFromInt(dec_disp)) / dec_tok_denom,
+        @as(f64, @floatFromInt(dec_bar)) / dec_tok_denom,
+        @as(f64, @floatFromInt(dec_sub)) / dec_tok_denom,
+    });
+    eng.kprofDump("decode", if (gen_n > 1) gen_n - 1 else gen_n);
     const dec_ms = if (t_last > t_first) (t_last - t_first) / 1_000_000 else 0;
     const dec_tps: f64 = if (gen_n > 1 and dec_ms > 0) @as(f64, @floatFromInt(gen_n - 1)) * 1000.0 / @as(f64, @floatFromInt(dec_ms)) else 0.0;
     const t_acc = eng.mtp_accepted - acc0;
@@ -1185,8 +1208,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             i, think_ms, first_answer_ms, prefill_ms, acc_think, acc_think + rej_think, t_acc - acc_think, (t_acc + t_rej) - (acc_think + rej_think),
         });
     } else std.debug.print("VK_THINK_SPLIT think_tokens=none generated={d}\n", .{gen_n});
-    std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
-        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
+    std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x} top1_sha={x}\n", .{
+        gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8], top1_digest[0..8],
     });
     eng.printCacheAuditSummary();
 }

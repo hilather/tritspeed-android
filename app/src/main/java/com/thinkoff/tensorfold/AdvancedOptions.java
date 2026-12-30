@@ -676,6 +676,18 @@ final class AdvancedOptions {
         internal.put("TF_VK_GPU_INT8_V2", "Legacy alias for TF_VK_PREFILL_MOE_IDOT");
         internal.put("TF_VK_APP_LOAD_SIG", "App-managed OPEN-time advanced settings reload signature");
         internal.put("TF_VK_APP_STATE_SIG", "App-managed CHANGES_ANSWERS signature for saved readings");
+        internal.put("TF_VK_KERNEL_PROF", "Per-kernel GPU timestamp profiler for CLI benchmarks");
+        internal.put("TF_VK_P953_LEGACY", "A/B switch forcing legacy P953 decode kernels and scheduling");
+        internal.put("TF_VK_P953_GEMV_V2", "Per-item A/B switch for P953 dense GEMV (0=v1 4r, 1=v2 4r low-VGPR, 2=v2 8r)");
+        internal.put("TF_VK_P953_SN_V2", "Per-item A/B switch for P953 small-N hc_down GEMV (0=v1 1r, 1=v2 1r 256-WG, 2=v2 4r)");
+        internal.put("TF_VK_P953_FUSE_HC_UP", "Per-item A/B switch for fused B=256 FWHT in hc_up_mix_p953_m2_v2");
+        internal.put("TF_VK_P953_FUSE_MLP_ROT", "Per-item A/B switch for fused MLP hc_up + B=128 expert rotation + router overlap");
+        internal.put("TF_VK_P953_SH_V2", "Per-item A/B switch for v2 shared_expert gate/up and 8r sh_down kernels");
+        internal.put("TF_VK_P953_ROT2048_V2", "Per-item A/B switch for fused 256-thread B=2048 FWHT rotation kernel");
+        internal.put("TF_VK_P953_LORA_OVL", "Per-item A/B switch for overlapping LoRA A with heavy P953 dense GEMVs");
+        internal.put("TF_VK_P953_ESC4", "Opt-in bit-exact 4-bit + sparse escape P953 dense repack (<4.94 bpw)");
+        internal.put("TF_VK_P953_DEEP_CHAIN", "Opt-in deeper zero-miss multi-layer GPU chaining (up to 38 slots, default 12)");
+        internal.put("TF_VK_P953_SN64_MB", "Per-item A/B switch for PR 82 exact 64-lane batched small-N P953 prefill (0=raw, 2=r2)");
         INTERNAL_ONLY = Collections.unmodifiableMap(internal);
     }
 

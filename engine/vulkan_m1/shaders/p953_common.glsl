@@ -24,6 +24,25 @@ float p953_dec5(uint w, int pos) {
     return float((v == 15) ? 17 : ((v == -15) ? -17 : v));
 }
 
+// Pure-FP32 branchless +-17 decode (0-bit identical to p953_dec5 for all 27 P953 levels in [-15, 15]).
+// For |f| <= 14: |f * 0.067| <= 0.938 < 1 -> trunc == 0 -> f. For +-15: +-1.005 -> trunc == +-1 -> +-17.
+float p953_dec5_fp32(uint w, int pos) {
+    float f = float(bitfieldExtract(int(w), pos, 5));
+    return fma(trunc(f * 0.067), 2.0, f);
+}
+
+vec4 p953_dec4_fp32(uint w, int p0, int p1, int p2, int p3) {
+    vec4 f = vec4(bitfieldExtract(int(w), p0, 5), bitfieldExtract(int(w), p1, 5),
+                  bitfieldExtract(int(w), p2, 5), bitfieldExtract(int(w), p3, 5));
+    return fma(trunc(f * 0.067), vec4(2.0), f);
+}
+
+vec4 p953_dec4_split_fp32(uint wa, int p0, int p1, uint wb, int p2, int p3) {
+    vec4 f = vec4(bitfieldExtract(int(wa), p0, 5), bitfieldExtract(int(wa), p1, 5),
+                  bitfieldExtract(int(wb), p2, 5), bitfieldExtract(int(wb), p3, 5));
+    return fma(trunc(f * 0.067), vec4(2.0), f);
+}
+
 vec4 p953_dec4(uint w, int p0, int p1, int p2, int p3) {
     return vec4(p953_dec5(w, p0), p953_dec5(w, p1), p953_dec5(w, p2), p953_dec5(w, p3));
 }
