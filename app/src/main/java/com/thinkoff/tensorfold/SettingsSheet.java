@@ -413,15 +413,30 @@ final class SettingsSheet {
         final int safeMaxCache = Math.max(EngineSetup.MIN_CACHE_MB,
                 EngineSetup.safeMaxCacheMb(memInfo[1], memInfo[0], 0, curNpuEff, curKvExtra));
         final int curCachePref = EngineSetup.cacheMbForModel(activity, activeModel);
+        final int curCacheUserOv = EngineSetup.userCacheMbOverride(activity, activeModel);
         final int manifestRecCache = activeModel != null ? activeModel.recommendedCacheMb : 0;
         final int effectiveAutoCache = Math.min(autoCacheVal, safeMaxCache);
+        final EngineSetup.ResidentSet residentSet = EngineSetup.resolveResidentSet(
+                activeModel, EngineSetup.resolveModelPack(activeModel, EngineSetup.modelDir(activity), null));
+        final String cacheSubExtra;
+        if (residentSet.isDeclared()) {
+            String slotsNote = residentSet.declaredSlots > 0 ? (" · " + residentSet.declaredSlots + " slots") : "";
+            int resMb = residentSet.declaredMb > 0 ? residentSet.declaredMb : manifestRecCache;
+            cacheSubExtra = " · resident " + resMb + " MB" + slotsNote
+                    + (curCacheUserOv < 0 ? " (default)" : "");
+        } else if (manifestRecCache > 0) {
+            cacheSubExtra = " · manifest rec. " + manifestRecCache + " MB";
+        } else {
+            cacheSubExtra = "";
+        }
 
+        final boolean[] cacheTouched = {false};
         final PhosphorTheme.PhosphorSwitch cacheAutoSw = new PhosphorTheme.PhosphorSwitch(
                 activity, curCachePref == 0, false);
         memCard.addView(switchRow(
                 "Auto model memory (" + host.activeModelShortName() + ")",
                 "Auto " + effectiveAutoCache + " MB"
-                        + (manifestRecCache > 0 ? (" · manifest rec. " + manifestRecCache + " MB") : "")
+                        + cacheSubExtra
                         + " · safe max " + safeMaxCache + " MB",
                 cacheAutoSw));
 
@@ -438,13 +453,16 @@ final class SettingsSheet {
         final SeekBar cacheSeek = styledSeek(sliderSteps,
                 Math.min(sliderSteps, Math.max(0, (initSliderVal - EngineSetup.MIN_CACHE_MB) / 64)));
         cacheSeek.setOnSeekBarChangeListener(new SimpleSeekListener(p -> {
+            cacheTouched[0] = true;
             int mb = Math.min(safeMaxCache, EngineSetup.MIN_CACHE_MB + p * 64);
             cacheSliderLbl.setText("Manual cache: " + mb + " MB (256–" + safeMaxCache + " MB)");
         }));
         cacheManualBox.addView(cacheSeek);
         memCard.addView(cacheManualBox);
-        cacheAutoSw.setOnToggleListener(isAuto ->
-                cacheManualBox.setVisibility(isAuto ? View.GONE : View.VISIBLE));
+        cacheAutoSw.setOnToggleListener(isAuto -> {
+            cacheTouched[0] = true;
+            cacheManualBox.setVisibility(isAuto ? View.GONE : View.VISIBLE);
+        });
         memCard.addView(innerDivider());
 
         // Pin experts
@@ -1395,7 +1413,7 @@ final class SettingsSheet {
                     .putString(WebTools.PREF_SEARXNG_URL, searxVal)
                     .apply();
 
-            if (activeModel != null) {
+            if (activeModel != null && cacheTouched[0]) {
                 EngineSetup.setCacheMbForModel(activity, activeModel.id, cacheMb);
             }
             AdvancedOptions.saveAll(prefs, advDraftValues, extraFlagsEntered);

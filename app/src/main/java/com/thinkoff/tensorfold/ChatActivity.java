@@ -1521,6 +1521,10 @@ public final class ChatActivity extends Activity {
         final String promptText = (promptRaw != null && !promptRaw.trim().isEmpty())
                 ? promptRaw
                 : "Explain in two concise sentences why Helsinki is the capital of Finland.";
+        final String prompt2Raw = intent.getStringExtra("tf_prompt2");
+        final String prompt2Text = (prompt2Raw != null && !prompt2Raw.trim().isEmpty())
+                ? prompt2Raw
+                : null;
         final int maxTok = Math.max(1, Math.min(256, intent.getIntExtra("tf_max_tokens", 32)));
         final boolean wantLogitsSha = intent.getBooleanExtra("tf_logits_sha", true);
 
@@ -1545,10 +1549,16 @@ public final class ChatActivity extends Activity {
         setStatus("Engine test (" + modelId + ")…", MAGENTA, true);
 
         final String messagesJson;
+        final String messagesJson2;
         try {
             messagesJson = new JSONArray()
                     .put(new JSONObject().put("role", "user").put("content", promptText))
                     .toString();
+            messagesJson2 = prompt2Text != null
+                    ? new JSONArray()
+                            .put(new JSONObject().put("role", "user").put("content", prompt2Text))
+                            .toString()
+                    : null;
         } catch (JSONException e) {
             busy = false;
             updateActionButton();
@@ -1556,26 +1566,35 @@ public final class ChatActivity extends Activity {
             return true;
         }
 
+        final int totalTurns = messagesJson2 != null ? 2 : 1;
         worker.execute(() -> {
             String error = null;
             final StringBuilder out = new StringBuilder();
             String prevSha = Os.getenv("TF_VK_LOGITS_SHA");
             String prevNoReuse = Os.getenv("TF_VK_DISABLE_PREFIX_REUSE");
+            Runnable applyTurnEnv = () -> {
+                EngineSetup.apply(this, false, maxTok, EngineSetup.EFFORT_OFF,
+                        0.0, EngineSetup.DEFAULT_DRY_ALLOWED, ContextWindow.DEFAULT_WINDOW, 0);
+                if (wantLogitsSha) {
+                    try {
+                        Os.setenv("TF_VK_LOGITS_SHA", "1", true);
+                        Os.setenv("TF_VK_DISABLE_PREFIX_REUSE", "1", true);
+                    } catch (Exception ignored) {}
+                }
+            };
             try {
                 EngineBridge.unloadEngine();
-                EngineBridge.generate(modelPath, messagesJson, () -> {
-                    EngineSetup.apply(this, false, maxTok, EngineSetup.EFFORT_OFF,
-                            0.0, EngineSetup.DEFAULT_DRY_ALLOWED, ContextWindow.DEFAULT_WINDOW, 0);
-                    if (wantLogitsSha) {
-                        try {
-                            Os.setenv("TF_VK_LOGITS_SHA", "1", true);
-                            Os.setenv("TF_VK_DISABLE_PREFIX_REUSE", "1", true);
-                        } catch (Exception ignored) {}
-                    }
-                }, delta -> {
+                EngineBridge.generate(modelPath, messagesJson, applyTurnEnv, delta -> {
                     out.setLength(0);
                     out.append(new String(delta, StandardCharsets.UTF_8));
                 });
+                if (messagesJson2 != null) {
+                    // Warm turn 2: re-applies deterministic env WITHOUT unloading the engine.
+                    EngineBridge.generate(modelPath, messagesJson2, applyTurnEnv, delta -> {
+                        out.setLength(0);
+                        out.append(new String(delta, StandardCharsets.UTF_8));
+                    });
+                }
             } catch (Throwable t) {
                 error = t.getMessage() == null ? t.getClass().getSimpleName() : t.getMessage();
             } finally {
@@ -1589,6 +1608,7 @@ public final class ChatActivity extends Activity {
                 final int outLen = out.length();
                 android.util.Log.i("tritspeed", "TF_ENGINE_TEST_DONE model=" + modelId
                         + " ok=" + (finalErr == null ? 1 : 0)
+                        + " turns=" + totalTurns
                         + " chars=" + outLen
                         + (finalErr != null ? (" err=" + finalErr.replace('\n', ' ')) : ""));
                 onUi(() -> {

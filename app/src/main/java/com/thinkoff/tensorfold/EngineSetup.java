@@ -64,6 +64,9 @@ final class EngineSetup {
     static final int MIN_CACHE_MB = 256;
     static final int MAX_CACHE_MB = 5458;
     static final int MAX_CACHE_12GB_NPU_MB = 3584;
+    static final int BASE_CLAMP_RESERVE_MB = 1536;
+    static final int RESIDENT_MIN_MARGIN_MB = 1024;
+    static final int RESIDENT_MIN_MARGIN_Q8_MB = 2048;
     static final String TWINPLANE_PACK_NAME = "experts_ts.bin";
     static final String TERNARY_BODY_PACK_NAME = "body_ts.bin";
     static final String LORA_ADAPTER_NAME = "lora_adapter.safetensors";
@@ -271,21 +274,353 @@ final class EngineSetup {
         return Math.max(MIN_CACHE_MB, Math.min(MAX_CACHE_MB, manifestRecommendedMb));
     }
 
-    static int cacheMbForModel(Context c, ModelCatalog.ModelEntry entry) {
+    /**
+     * Returns the user's explicit per-model cache override from SharedPreferences:
+     *  - {@code -1} when the user has not saved an override (use model card / manifest default)
+     *  - {@code 0} when the user explicitly selected Auto
+     *  - {@code MIN_CACHE_MB..MAX_CACHE_MB} when the user explicitly chose a manual size.
+     */
+    static int userCacheMbOverride(Context c, ModelCatalog.ModelEntry entry) {
         SharedPreferences p = prefs(c);
         if (entry != null) {
             String key = PREF_CACHE_MB_PREFIX + entry.id;
             if (p.contains(key)) {
-                return resolveModelCacheMb(p.getInt(key, -1), entry.recommendedCacheMb);
+                int v = p.getInt(key, -1);
+                if (v == 0) return 0;
+                if (v > 0) return Math.max(MIN_CACHE_MB, Math.min(MAX_CACHE_MB, v));
+                return -1;
             }
             if (ModelCatalog.ID_TWINPLANE.equals(entry.id) && p.contains(PREF_CACHE_MB)) {
                 int legacy = p.getInt(PREF_CACHE_MB, 0);
-                if (legacy > 0) return resolveModelCacheMb(legacy, entry.recommendedCacheMb);
+                if (legacy > 0) return Math.max(MIN_CACHE_MB, Math.min(MAX_CACHE_MB, legacy));
             }
-            return resolveModelCacheMb(-1, entry.recommendedCacheMb);
+            return -1;
         }
-        int v = p.getInt(PREF_CACHE_MB, 0);
-        return v <= 0 ? 0 : Math.max(MIN_CACHE_MB, Math.min(MAX_CACHE_MB, v));
+        if (p.contains(PREF_CACHE_MB)) {
+            int v = p.getInt(PREF_CACHE_MB, 0);
+            return v <= 0 ? 0 : Math.max(MIN_CACHE_MB, Math.min(MAX_CACHE_MB, v));
+        }
+        return -1;
+    }
+
+    static int cacheMbForModel(Context c, ModelCatalog.ModelEntry entry) {
+        int userOv = userCacheMbOverride(c, entry);
+        int manifestRec = entry != null ? entry.recommendedCacheMb : 0;
+        return resolveModelCacheMb(userOv, manifestRec);
+    }
+
+    /**
+     * Resolved resident expert set declaration for a model, combining its card/manifest
+     * ({@code residentExpertSlots}, {@code residentExpertBytes}, {@code recommendedCacheMb})
+     * with the on-disk pack header ({@code TFVTSPK1 kept_entries}) and optional companion
+     * {@code <pack_stem>.json}. Deterministic and independent of live {@code /proc/meminfo}.
+     */
+    static final class ResidentSet {
+        static final ResidentSet NONE = new ResidentSet(0, 0L, 0, "none");
+
+        final int declaredSlots;
+        final long declaredBytes;
+        final int declaredMb;
+        final String source;
+
+        ResidentSet(int declaredSlots, long declaredBytes, int declaredMb, String source) {
+            this.declaredSlots = Math.max(0, declaredSlots);
+            this.declaredBytes = Math.max(0L, declaredBytes);
+            this.declaredMb = Math.max(0, declaredMb);
+            this.source = source == null ? "none" : source;
+        }
+
+        boolean isDeclared() {
+            return declaredSlots > 0 || declaredBytes > 0L || declaredMb > 0;
+        }
+    }
+
+    private static int bytesToCeilMb(long bytes) {
+        if (bytes <= 0L) return 0;
+        long mib = 1024L * 1024L;
+        long mb = (bytes + mib - 1L) / mib;
+        if (mb < MIN_CACHE_MB) return MIN_CACHE_MB;
+        return (int) Math.min(MAX_CACHE_MB, mb);
+    }
+
+    /**
+     * Resolves a model's declared resident expert set from its card/manifest and (when present)
+     * its pack header ({@code TFVTSPK1 kept_entries}) or companion {@code <pack_stem>.json}.
+     * Streaming models without a resident declaration (e.g. Twinplane) always return {@link ResidentSet#NONE}.
+     */
+    static ResidentSet resolveResidentSet(ModelCatalog.ModelEntry entry, File packFile) {
+        if (entry == null) return ResidentSet.NONE;
+        boolean explicitDecl = entry.residentExpertSlots > 0 || entry.residentExpertBytes > 0L;
+        boolean legacyOnePlaneDecl = !explicitDecl
+                && entry.packKind == ModelCatalog.PackKind.ONEPLANE
+                && entry.recommendedCacheMb > 0;
+        if (!explicitDecl && !legacyOnePlaneDecl) {
+            return ResidentSet.NONE;
+        }
+
+        int slots = entry.residentExpertSlots;
+        long bytes = entry.residentExpertBytes;
+        String source = explicitDecl ? "manifest" : "oneplane_manifest";
+
+        PackVerifier.ExpertPackInfo hdr = packFile != null ? PackVerifier.inspectExpertPackHeader(packFile) : null;
+        if (hdr != null && hdr.ok && hdr.keptEntries > 0) {
+            // Pack header's kept_entries is authoritative for the actual .bin file on disk.
+            if (slots == 0 || entry.packKind == ModelCatalog.PackKind.ONEPLANE || hdr.hasAbsent()) {
+                slots = hdr.keptEntries;
+                source = "pack_header";
+            }
+        }
+        PackVerifier.ExpertPackMeta meta = packFile != null ? PackVerifier.readExpertPackMetaJson(packFile) : null;
+        if (meta != null && meta.ok) {
+            boolean hdrHasKept = hdr != null && hdr.ok && hdr.keptEntries > 0;
+            if (!hdrHasKept && meta.keptTotal > 0
+                    && (slots == 0 || entry.packKind == ModelCatalog.PackKind.ONEPLANE)) {
+                slots = meta.keptTotal;
+                source = "pack_json";
+            }
+            if (bytes == 0L && meta.residentBytes > 0L) {
+                bytes = meta.residentBytes;
+                if ("manifest".equals(source) || "oneplane_manifest".equals(source)) {
+                    source = "pack_json";
+                }
+            }
+        }
+        if (bytes == 0L && hdr != null && hdr.ok && hdr.dataBytes > 0L && entry.recommendedCacheMb <= 0) {
+            bytes = hdr.dataBytes;
+        }
+
+        int declaredMb;
+        if (bytes > 0L) {
+            declaredMb = bytesToCeilMb(bytes);
+        } else if (entry.recommendedCacheMb > 0) {
+            declaredMb = Math.max(MIN_CACHE_MB, Math.min(MAX_CACHE_MB, entry.recommendedCacheMb));
+        } else {
+            declaredMb = 0;
+        }
+        if (slots <= 0 && bytes <= 0L && declaredMb <= 0) {
+            return ResidentSet.NONE;
+        }
+        return new ResidentSet(slots, bytes, declaredMb, source);
+    }
+
+    /**
+     * Deterministic per-turn cache env plan passed to the engine. Never reads {@code /proc/meminfo}
+     * so follow-up turns pass identical env vars and never trigger engine reload ping-pong.
+     */
+    static final class CacheEnvPlan {
+        final String modelId;
+        final String cacheMb;        // TF_VK_CACHE_MB (null = Auto)
+        final String reserveMb;      // TF_VK_CACHE_RESERVE_MB (null = 0)
+        final String safeClamp;      // TF_VK_CACHE_SAFE_CLAMP ("1")
+        final String residentSlots;  // TF_VK_CACHE_RESIDENT_SLOTS (null unless declared & not user-overridden)
+        final String residentMb;     // TF_VK_CACHE_RESIDENT_MB (null unless declared & not user-overridden)
+        final int declaredSlots;
+        final int declaredMb;
+        final boolean userOverridden;
+
+        CacheEnvPlan(String modelId, String cacheMb, String reserveMb, String safeClamp,
+                     String residentSlots, String residentMb,
+                     int declaredSlots, int declaredMb, boolean userOverridden) {
+            this.modelId = (modelId == null || modelId.isEmpty()) ? "unknown" : modelId;
+            this.cacheMb = cacheMb;
+            this.reserveMb = reserveMb;
+            this.safeClamp = safeClamp;
+            this.residentSlots = residentSlots;
+            this.residentMb = residentMb;
+            this.declaredSlots = Math.max(0, declaredSlots);
+            this.declaredMb = Math.max(0, declaredMb);
+            this.userOverridden = userOverridden;
+        }
+
+        int requestMbOrZero() {
+            if (cacheMb == null || cacheMb.isEmpty()) return 0;
+            try { return Integer.parseInt(cacheMb); } catch (NumberFormatException e) { return 0; }
+        }
+
+        int activeResidentSlots() {
+            if (residentSlots == null || residentSlots.isEmpty()) return 0;
+            try { return Integer.parseInt(residentSlots); } catch (NumberFormatException e) { return 0; }
+        }
+
+        int activeResidentMb() {
+            if (residentMb == null || residentMb.isEmpty()) return 0;
+            try { return Integer.parseInt(residentMb); } catch (NumberFormatException e) { return 0; }
+        }
+    }
+
+    /**
+     * Builds the deterministic per-turn cache env plan for a model:
+     *  - {@code userOverrideMb == 0}: user explicitly selected Auto (unsets cache MB & resident set).
+     *  - {@code userOverrideMb > 0}: user explicitly selected manual cache MB (overrides resident set).
+     *  - {@code userOverrideMb < 0}: model default; declared resident set wins over clamp when memory allows.
+     */
+    static CacheEnvPlan buildCacheEnvPlan(ModelCatalog.ModelEntry entry, File packFile,
+                                          int userOverrideMb, int extraReserveMb) {
+        String modelId = (entry != null && entry.id != null && !entry.id.isEmpty()) ? entry.id : "unknown";
+        String reserveVal = extraReserveMb > 0 ? String.valueOf(Math.min(4096, extraReserveMb)) : null;
+
+        if (userOverrideMb == 0) {
+            return new CacheEnvPlan(modelId, null, reserveVal, "1", null, null, 0, 0, true);
+        }
+        if (userOverrideMb > 0) {
+            int clamped = Math.max(MIN_CACHE_MB, Math.min(MAX_CACHE_MB, userOverrideMb));
+            return new CacheEnvPlan(modelId, String.valueOf(clamped), reserveVal, "1", null, null, 0, 0, true);
+        }
+
+        ResidentSet rs = resolveResidentSet(entry, packFile);
+        if (rs.isDeclared()) {
+            String reqVal = rs.declaredMb >= MIN_CACHE_MB ? String.valueOf(Math.min(MAX_CACHE_MB, rs.declaredMb)) : null;
+            String slotsVal = rs.declaredSlots > 0 ? String.valueOf(rs.declaredSlots) : null;
+            return new CacheEnvPlan(modelId, reqVal, reserveVal, "1", slotsVal, reqVal,
+                    rs.declaredSlots, rs.declaredMb, false);
+        }
+
+        int rec = entry != null ? resolveModelCacheMb(-1, entry.recommendedCacheMb) : 0;
+        String[] base = cacheEnv(rec, extraReserveMb);
+        return new CacheEnvPlan(modelId, base[0], base[1], base[2], null, null, 0, 0, false);
+    }
+
+    /** Pure-Java mirror of {@code perf_runtime.zig}'s {@code decideCacheMb} and {@code TF_CACHE} startup line. */
+    static final class CacheDecision {
+        final String modelId;
+        final int declaredSlots;
+        final int grantedSlots;
+        final int mb;
+        final String reason;
+
+        CacheDecision(String modelId, int declaredSlots, int grantedSlots, int mb, String reason) {
+            this.modelId = (modelId == null || modelId.isEmpty()) ? "unknown" : modelId;
+            this.declaredSlots = Math.max(0, declaredSlots);
+            this.grantedSlots = Math.max(0, grantedSlots);
+            this.mb = Math.max(0, mb);
+            this.reason = reason == null ? "auto" : reason;
+        }
+
+        String formatLogLine() {
+            return "TF_CACHE model=" + modelId
+                    + " declared_slots=" + declaredSlots
+                    + " granted_slots=" + grantedSlots
+                    + " mb=" + mb
+                    + " reason=" + reason;
+        }
+    }
+
+    static CacheDecision decideCache(CacheEnvPlan plan, boolean safeClamp, boolean q4Mode,
+                                     boolean npuOn, int extraReserveMb, long totalMb, long availMb) {
+        return decideCache(plan, safeClamp, q4Mode, npuOn, extraReserveMb, totalMb, availMb, 0, 0);
+    }
+
+    /**
+     * Pure-Java mirror of {@code engine/vulkan_m1/perf_runtime.zig#decideCacheMb} for JVM tests and Settings UI.
+     * {@code exactPackMb} (optional, 0 if unknown) models the engine's exact pack residency MiB from {@code openTsPack};
+     * {@code packSlotBytes} (optional, 0 if unknown) estimates {@code grantedSlots} when clamped.
+     */
+    static CacheDecision decideCache(CacheEnvPlan plan, boolean safeClamp, boolean q4Mode,
+                                     boolean npuOn, int extraReserveMb, long totalMb, long availMb,
+                                     int exactPackMb, int packSlotBytes) {
+        String modelId = plan != null ? plan.modelId : "unknown";
+        int reqMb = plan != null ? plan.requestMbOrZero() : 0;
+        boolean hasReq = reqMb >= MIN_CACHE_MB;
+        int resSlots = plan != null ? plan.activeResidentSlots() : 0;
+        int resMb = plan != null ? plan.activeResidentMb() : 0;
+        int targetResidentMb = resMb;
+        if ((resSlots > 0 || resMb > 0) && exactPackMb >= MIN_CACHE_MB) {
+            if (resSlots > 0) {
+                targetResidentMb = exactPackMb;
+            }
+        }
+        boolean hasResident = (resSlots > 0 || resMb > 0) && (targetResidentMb > 0 || hasReq);
+        int extraRes = Math.max(0, extraReserveMb);
+
+        if (!safeClamp) {
+            if (hasReq) {
+                int granted = Math.min(5500, reqMb);
+                return new CacheDecision(modelId, resSlots,
+                        estimateSlots(granted, resSlots, targetResidentMb, packSlotBytes, false),
+                        granted, "safe_clamp_off");
+            }
+            if (hasResident && targetResidentMb > 0) {
+                int granted = Math.max(MIN_CACHE_MB, Math.min(5500, targetResidentMb));
+                return new CacheDecision(modelId, resSlots,
+                        estimateSlots(granted, resSlots, targetResidentMb, packSlotBytes, true),
+                        granted, "safe_clamp_off");
+            }
+        }
+
+        if (availMb <= 0L) {
+            int granted = hasReq ? Math.min(reqMb, 2048) : 1280;
+            return new CacheDecision(modelId, resSlots,
+                    estimateSlots(granted, resSlots, targetResidentMb, packSlotBytes, false),
+                    granted, "meminfo_unavailable");
+        }
+
+        boolean is8gb = totalMb > 0L && totalMb < 9500L;
+        boolean hasExplicit = hasReq || hasResident;
+        int cap;
+        if (hasExplicit) {
+            cap = (npuOn && totalMb > 0L && totalMb < 13500L) ? MAX_CACHE_12GB_NPU_MB : MAX_CACHE_MB;
+        } else if (is8gb) {
+            cap = q4Mode ? 1280 : 512;
+        } else if (totalMb >= 13500L) {
+            cap = MAX_CACHE_MB;
+        } else if (npuOn) {
+            cap = MAX_CACHE_12GB_NPU_MB;
+        } else {
+            cap = q4Mode ? MAX_CACHE_MB : 2560;
+        }
+        long hmxRes = npuOn ? 900L : 0L;
+        long baseRes;
+        if (hasReq) baseRes = BASE_CLAMP_RESERVE_MB;
+        else if (is8gb) baseRes = q4Mode ? 1600L : 2500L;
+        else baseRes = q4Mode ? 1500L : 2500L;
+        long reserve = baseRes + hmxRes + extraRes;
+        int floor = hasReq ? MIN_CACHE_MB : (is8gb ? 384 : 512);
+        int safeMax = availMb <= reserve + floor ? floor : (int) Math.min(cap, availMb - reserve);
+
+        if (hasResident) {
+            int targetRaw = targetResidentMb > 0 ? targetResidentMb : reqMb;
+            if (targetRaw > 0) {
+                int targetMb = Math.max(MIN_CACHE_MB, targetRaw);
+                long minMargin = (q4Mode ? RESIDENT_MIN_MARGIN_MB : RESIDENT_MIN_MARGIN_Q8_MB) + hmxRes + extraRes;
+                if (!is8gb && targetMb <= cap && availMb >= minMargin && availMb - minMargin >= targetMb) {
+                    return new CacheDecision(modelId, resSlots,
+                            estimateSlots(targetMb, resSlots, targetMb, packSlotBytes, true),
+                            targetMb, "resident_fit");
+                }
+                int fallbackReq = hasReq ? reqMb : targetMb;
+                int granted = Math.max(floor, Math.min(fallbackReq, safeMax));
+                return new CacheDecision(modelId, resSlots,
+                        estimateSlots(granted, resSlots, targetMb, packSlotBytes, false),
+                        granted, "resident_no_fit_clamped");
+            }
+        }
+
+        if (hasReq) {
+            int granted = Math.max(floor, Math.min(reqMb, safeMax));
+            String reason = granted < reqMb ? "user_override_clamped" : "user_override";
+            return new CacheDecision(modelId, resSlots,
+                    estimateSlots(granted, resSlots, targetResidentMb, packSlotBytes, false),
+                    granted, reason);
+        }
+
+        return new CacheDecision(modelId, resSlots,
+                estimateSlots(safeMax, resSlots, targetResidentMb, packSlotBytes, false),
+                safeMax, "auto");
+    }
+
+    private static int estimateSlots(int grantedMb, int declaredSlots, int targetMb,
+                                     int packSlotBytes, boolean fullResidentHit) {
+        if (fullResidentHit && declaredSlots > 0) return declaredSlots;
+        if (packSlotBytes > 0) {
+            long est = ((long) grantedMb * 1024L * 1024L) / packSlotBytes;
+            if (declaredSlots > 0) return (int) Math.min(declaredSlots, est);
+            return (int) Math.min(Integer.MAX_VALUE, est);
+        }
+        if (declaredSlots > 0 && targetMb > 0) {
+            if (grantedMb >= targetMb) return declaredSlots;
+            return (int) (((long) declaredSlots * grantedMb) / targetMb);
+        }
+        return 0;
     }
 
     static void setCacheMbForModel(Context c, String modelId, int cacheMb) {
@@ -1135,12 +1470,17 @@ final class EngineSetup {
             if (effectiveTwoBit && packOn(c)) baselineSet(baselineTouched, "TF_VK_Q2_PACK", "1");
             else baselineUnset(baselineTouched, "TF_VK_Q2_PACK");
 
-            String[] cEnv = cacheEnv(cacheMbForModel(c, active), extraReserveMb);
-            if (cEnv[0] != null) baselineSet(baselineTouched, "TF_VK_CACHE_MB", cEnv[0]);
+            CacheEnvPlan cachePlan = buildCacheEnvPlan(active, packFile, userCacheMbOverride(c, active), extraReserveMb);
+            baselineSet(baselineTouched, "TF_VK_MODEL_ID", cachePlan.modelId);
+            if (cachePlan.cacheMb != null) baselineSet(baselineTouched, "TF_VK_CACHE_MB", cachePlan.cacheMb);
             else baselineUnset(baselineTouched, "TF_VK_CACHE_MB");
-            if (cEnv[1] != null) baselineSet(baselineTouched, "TF_VK_CACHE_RESERVE_MB", cEnv[1]);
+            if (cachePlan.reserveMb != null) baselineSet(baselineTouched, "TF_VK_CACHE_RESERVE_MB", cachePlan.reserveMb);
             else baselineUnset(baselineTouched, "TF_VK_CACHE_RESERVE_MB");
-            baselineSet(baselineTouched, "TF_VK_CACHE_SAFE_CLAMP", cEnv[2]);
+            baselineSet(baselineTouched, "TF_VK_CACHE_SAFE_CLAMP", cachePlan.safeClamp);
+            if (cachePlan.residentSlots != null) baselineSet(baselineTouched, "TF_VK_CACHE_RESIDENT_SLOTS", cachePlan.residentSlots);
+            else baselineUnset(baselineTouched, "TF_VK_CACHE_RESIDENT_SLOTS");
+            if (cachePlan.residentMb != null) baselineSet(baselineTouched, "TF_VK_CACHE_RESIDENT_MB", cachePlan.residentMb);
+            else baselineUnset(baselineTouched, "TF_VK_CACHE_RESIDENT_MB");
 
             // 5e: Persistent expert heat file & pinning
             String mDir = modelPath(c);

@@ -273,7 +273,7 @@ Experimental engine switches grouped into Prompt reading, Answering speed, Memor
 - **Draft step-3 confidence gate**: Minimum draft confidence required before speculating a third draft token (0.0–1.0). Exact. Default: 0.0. Measured: Not measured on the phone yet.
 
 <!-- adv: adv_cache_safe_clamp -->
-- **Safe cache clamp**: Clamps the expert cache against live free memory to prevent low-memory kills. Exact. Default: On (1, app). Measured: Shipping.
+- **Safe cache clamp**: Clamps the expert cache against live free memory at engine open to prevent low-memory kills. When a model declares a resident expert set and free memory covers it plus a minimal safety margin (1,024 MB + KV/vision reserves), the full declared set wins over the clamp unless overridden in Settings. Exact. Default: On (1, app). Measured: Shipping.
 
 <!-- adv: adv_cache_reserve_mb -->
 - **Cache reserve (MB)**: Extra memory in megabytes reserved outside the expert cache for KV window and vision buffers. Exact. Default: From window and vision needs. Measured: Not measured on the phone yet.

@@ -64,6 +64,9 @@ final class ModelCatalog {
     static final String BODY_SINKGUARD = "body_ts.bin";
     static final String LORA_SINKGUARD = "lora_sg.safetensors";
     static final String ROUTER_SINKGUARD = "router_sg.safetensors";
+    /** Declared kept-expert resident sets for built-in full-residency phone packs (overridden by pack header when present). */
+    static final int RESIDENT_SLOTS_SINKGUARD = 7051;
+    static final int RESIDENT_SLOTS_ONEPLANE = 7503;
 
     private static final int MAX_URL_LEN = 512;
     private static final int MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
@@ -109,6 +112,10 @@ final class ModelCatalog {
         final boolean hereticEdit;
         final String hereticFile;
         final int recommendedCacheMb;
+        /** Declared resident expert slot count (0 = streaming / undeclared). */
+        final int residentExpertSlots;
+        /** Declared resident expert cache size in bytes (0 = derive from pack or recommendedCacheMb). */
+        final long residentExpertBytes;
         final long minFreeBytes;
         final long totalBytes;
         final String repo;
@@ -168,6 +175,19 @@ final class ModelCatalog {
                    String revision, String requiresCap, String licenseName,
                    List<ModelDownloader.ManifestFile> files,
                    List<ModelDownloader.ManifestCopy> copies) {
+            this(id, name, shortName, description, folder, packKind, packFile, bodyFile, loraFile, routerFile,
+                    hereticEdit, hereticFile, recommendedCacheMb, 0, 0L, minFreeBytes, totalBytes, repo,
+                    revision, requiresCap, licenseName, files, copies);
+        }
+
+        ModelEntry(String id, String name, String shortName, String description, String folder,
+                   PackKind packKind, String packFile, String bodyFile, String loraFile, String routerFile,
+                   boolean hereticEdit, String hereticFile,
+                   int recommendedCacheMb, int residentExpertSlots, long residentExpertBytes,
+                   long minFreeBytes, long totalBytes, String repo,
+                   String revision, String requiresCap, String licenseName,
+                   List<ModelDownloader.ManifestFile> files,
+                   List<ModelDownloader.ManifestCopy> copies) {
             this.id = id;
             this.name = name;
             this.shortName = (shortName == null || shortName.trim().isEmpty()) ? name : shortName.trim();
@@ -182,6 +202,8 @@ final class ModelCatalog {
             this.hereticEdit = packKind != PackKind.ONEPLANE && hereticEdit;
             this.hereticFile = !this.hereticEdit ? "" : (hereticFile == null ? "" : hereticFile.trim());
             this.recommendedCacheMb = Math.max(0, recommendedCacheMb);
+            this.residentExpertSlots = Math.max(0, residentExpertSlots);
+            this.residentExpertBytes = Math.max(0L, residentExpertBytes);
             this.totalBytes = Math.max(0L, totalBytes);
             this.minFreeBytes = minFreeBytes > 0L ? minFreeBytes : (this.totalBytes > 0L ? this.totalBytes + ONE_GIB : 0L);
             this.repo = repo == null ? "" : repo.trim();
@@ -259,8 +281,14 @@ final class ModelCatalog {
                 FOLDER_ONEPLANE,
                 PackKind.ONEPLANE,
                 PACK_ONEPLANE,
+                "",
+                "",
+                "",
                 false,  // Heretic edit unset for one-plane phone pack
+                "",
                 5000,   // 5,000 MB holds all 7,503 experts; 5,300 MB was killed for low memory on a 12 GB phone
+                RESIDENT_SLOTS_ONEPLANE,
+                0L,
                 7L * ONE_GIB,
                 Math.round(5.2 * ONE_GIB),
                 "",
@@ -282,7 +310,10 @@ final class ModelCatalog {
                 LORA_SINKGUARD,
                 ROUTER_SINKGUARD,
                 false,  // Heretic edit off: Sinkguard carries its own adapter and router
-                5000,   // all experts resident, as on the One-Plane pack
+                "",
+                5000,   // all 7,051 kept experts resident, as on the One-Plane pack
+                RESIDENT_SLOTS_SINKGUARD,
+                0L,
                 7L * ONE_GIB,
                 Math.round(6.8 * ONE_GIB),
                 "",
@@ -350,6 +381,14 @@ final class ModelCatalog {
             if (recCacheMb < 0 || recCacheMb > EngineSetup.MAX_CACHE_MB) {
                 throw new IOException("Invalid recommendedCacheMb for " + id + ": " + recCacheMb);
             }
+            int resSlots = mo.optInt("residentExpertSlots", 0);
+            if (resSlots < 0 || resSlots > 65536) {
+                throw new IOException("Invalid residentExpertSlots for " + id + ": " + resSlots);
+            }
+            long resBytes = mo.optLong("residentExpertBytes", 0L);
+            if (resBytes < 0L || resBytes > 16L * ONE_GIB) {
+                throw new IOException("Invalid residentExpertBytes for " + id + ": " + resBytes);
+            }
 
             String repo = mo.optString("repo", "").trim();
             if (!repo.isEmpty()) ModelDownloader.validateRepo(repo);
@@ -404,7 +443,7 @@ final class ModelCatalog {
 
             out.add(new ModelEntry(id, name, shortName, description, folder, packKind, packFile,
                     bodyFile, loraFile, routerFile, hereticEdit, hereticFile,
-                    recCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
+                    recCacheMb, resSlots, resBytes, minFreeBytes, totalBytes, repo, revision, requiresCap,
                     licenseName, files, copies));
         }
         return Collections.unmodifiableList(out);
