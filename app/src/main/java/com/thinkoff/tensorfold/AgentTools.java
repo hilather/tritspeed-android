@@ -108,7 +108,11 @@ final class AgentTools {
     private static final Pattern BLOCK = Pattern.compile(
             "(?:<tool_call>\\s*)?<?function=([A-Za-z_]+)>(.*?)</function>(?:\\s*</tool(?:_call)?>)?", Pattern.DOTALL);
     private static final Pattern CALL_START = Pattern.compile("<tool_call>|<?function=[A-Za-z_]+>");
-    private static final Pattern PARAM = Pattern.compile("<parameter=([A-Za-z_]+)>\\s*(.*?)\\s*</parameter>", Pattern.DOTALL);
+    // Also takes <parameter name="url"> and a missing </parameter> before the next tag; names are lower-cased, since
+    // the model sometimes writes URL for url (26 Dec: three fetch_page calls refused as "URL is empty" in one turn).
+    private static final Pattern PARAM = Pattern.compile(
+            "<parameter(?:=|\\s+name=)\"?([A-Za-z_]+)\"?\\s*>\\s*(.*?)\\s*(?:</parameter>|(?=<parameter[=\\s])|$)", Pattern.DOTALL);
+    private static final Pattern BARE_URL = Pattern.compile("https?://[^\\s<>\"'`]+");
 
     /**
      * Only the calls that end the reply run: a call followed by more prose is an example the model is explaining, and
@@ -122,7 +126,8 @@ final class AgentTools {
             if (quotedExample(reply, m.start())) continue;
             Map<String, String> args = new LinkedHashMap<>();
             Matcher p = PARAM.matcher(m.group(2));
-            while (p.find()) args.put(p.group(1), p.group(2).trim());
+            while (p.find()) args.putIfAbsent(p.group(1).toLowerCase(java.util.Locale.ROOT), p.group(2).trim());
+            fillMissingArgs(m.group(1), m.group(2), args);
             spans.add(new int[]{m.start(), m.end()});
             found.add(new Call(m.group(1), args));
         }
@@ -138,6 +143,23 @@ final class AgentTools {
         List<Call> calls = new ArrayList<>(found.subList(first, found.size()));
         String text = first < spans.size() ? reply.substring(0, spans.get(first)[0]) : reply;
         return new Parsed(text.replace("<tool_call>", "").replace("</tool_call>", "").trim(), calls);
+    }
+
+    /** Common other names for a tool's one argument, and a bare URL in the call, fill a missing url or query. */
+    static void fillMissingArgs(String tool, String body, Map<String, String> args) {
+        if ("fetch_page".equals(tool) && args.getOrDefault("url", "").isEmpty()) {
+            for (String alt : new String[]{"link", "href", "page", "uri", "address", "source"}) {
+                String v = args.get(alt);
+                if (v != null && !v.isEmpty()) { args.put("url", v); return; }
+            }
+            Matcher u = BARE_URL.matcher(body);
+            if (u.find()) args.put("url", u.group().replaceAll("[).,;\\]]+$", ""));
+        } else if ("web_search".equals(tool) && args.getOrDefault("query", "").isEmpty()) {
+            for (String alt : new String[]{"q", "search", "search_query", "text", "terms"}) {
+                String v = args.get(alt);
+                if (v != null && !v.isEmpty()) { args.put("query", v); return; }
+            }
+        }
     }
 
     private static final Pattern EXAMPLE_LEAD = Pattern.compile(
@@ -321,7 +343,12 @@ final class AgentTools {
                 if (policy.decision == WebSecurity.Decision.REFUSE) {
                     boolean shouldAnswer = "search_notes".equals(c.name) || "search_library".equals(c.name)
                             || "fetch_page".equals(c.name) || "web_search".equals(c.name);
-                    return new Result(policy.reason + ".", "⚠️ Blocked: " + policy.reason, shouldAnswer);
+                    String forModel = policy.reason + ".";
+                    if ("fetch_page".equals(c.name) && c.args.getOrDefault("url", "").trim().isEmpty()) {
+                        forModel = "URL is empty: write the call as <parameter=url>https://...</parameter>"
+                                + " with one URL from the search results, or answer from the results you have.";
+                    }
+                    return new Result(forModel, "⚠️ Blocked: " + policy.reason, shouldAnswer);
                 }
                 if (policy.decision == WebSecurity.Decision.NEEDS_SEARCH_CONFIRM) {
                     String q = arg(c, "query");

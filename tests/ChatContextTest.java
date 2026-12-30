@@ -12,6 +12,22 @@ public final class ChatContextTest {
         return new JSONObject().put("role", role).put("content", text);
     }
     public static void main(String[] args) throws Exception {
+        try {
+            // The lookup-limit note goes on the last tool result, so fitting a long chat keeps the question.
+            org.json.JSONArray h = new org.json.JSONArray()
+                    .put(new org.json.JSONObject().put("role", "system").put("content", "sys"))
+                    .put(new org.json.JSONObject().put("role", "user").put("content", "best pizza?"))
+                    .put(new org.json.JSONObject().put("role", "assistant").put("content", ""))
+                    .put(new org.json.JSONObject().put("role", "tool").put("content", "x".repeat(3000)));
+            org.json.JSONArray n = ChatContext.appendToLastTool(h, "Answer now.");
+            check(n.length() == 4 && n.getJSONObject(3).getString("content").endsWith("[App] Answer now."), "note on tool");
+            check(h.getJSONObject(3).getString("content").length() == 3000, "original changed");
+            org.json.JSONArray f = ChatContext.fit(n, 200);
+            boolean hasQ = false;
+            for (int k = 0; k < f.length(); k++) hasQ |= "best pizza?".equals(f.getJSONObject(k).optString("content"));
+            check(hasQ, "question dropped by fit");
+        } catch (org.json.JSONException e) { throw new AssertionError(e); }
+
         JSONArray h = new JSONArray().put(m("system", "Be brief."));
         for (int i = 0; i < 20; i++) {
             h.put(m("user", "question " + i + " " + "x".repeat(300)));

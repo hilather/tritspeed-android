@@ -5775,6 +5775,10 @@ public final class ChatActivity extends Activity {
      * (enforcing taint rules and user confirmations), trims older tool outputs to 600 chars, and starts a
      * follow-up turn up to depth < 3 (when web lookups are on) or depth < 2.
      */
+    static final String TOOL_LIMIT_NUDGE = "That is the last lookup for this question. Answer now from what you already have, "
+            + "without calling any tool, and say plainly if the lookups did not give you enough.";
+    static final String TOOL_LIMIT_NOTE = "⚠️ The lookups ended without an answer. Ask again, or turn web lookups off for this question.";
+
     private void generate(final AssistantBubble reply, final int depth, final boolean tools) {
         generate(reply, depth, tools, 0);
     }
@@ -6157,6 +6161,12 @@ public final class ChatActivity extends Activity {
 
             final AgentTools.Parsed parsed = tools && !stoppedByUser && !stoppedTooHot ? AgentTools.parse(answerOnly) : null;
             if (parsed != null && !parsed.calls.isEmpty()) {
+                for (AgentTools.Call dc : parsed.calls) {
+                    if ("fetch_page".equals(dc.name) && dc.args.getOrDefault("url", "").isEmpty()) {
+                        // Model's own reply text, for working out call formats the parser still misses.
+                        android.util.Log.w("tritspeed", "TOOL_NO_URL raw=" + answerOnly.substring(0, Math.min(600, answerOnly.length())).replace('\n', '|'));
+                    }
+                }
                 // Execute tool calls OFF the UI thread!
                 final int maxDepth = webOn ? 3 : 2;
                 final java.util.List<AgentTools.Call> callsToRun = parsed.calls.size() > MAX_CALLS_PER_REPLY
@@ -6185,6 +6195,9 @@ public final class ChatActivity extends Activity {
                     anyAnswer |= r.answer;
                 }
                 final boolean doFollowUp = anyAnswer && (depth < maxDepth) && !stoppedByUser && !destroyed && epoch == turn;
+                // At the lookup limit, one more pass asks for the answer from what is already there, so a turn whose
+                // calls kept failing ends in a reply rather than an empty bubble that looks stuck.
+                final boolean finalPass = anyAnswer && depth == maxDepth && !stoppedByUser && !destroyed && epoch == turn;
                 onUi(() -> {
                     uiHandler.removeCallbacks(elapsedTicker);
                     reply.spinner.setVisibility(View.GONE);
@@ -6220,6 +6233,25 @@ public final class ChatActivity extends Activity {
                         if (!dupOffline) pendingTurnSteps.add(st);
                     }
                     String display = lines.toString();
+                    if (finalPass) {
+                        // Added to the last tool result, not as a user message: ChatContext.fit starts a turn at
+                        // each user message, so a user-role nudge became the only turn kept when the chat was long
+                        // and the model answered "I never saw a question" (27 Dec phone test).
+                        history = ChatContext.appendToLastTool(history, TOOL_LIMIT_NUDGE);
+                        busy = false;
+                        if (display.isEmpty() && thinkingText.isEmpty()) {
+                            renderSteps(reply, pendingTurnSteps);
+                            reply.spinner.setVisibility(View.VISIBLE);
+                            reply.showPlainBody();
+                            reply.body.setTextColor(TEXT_MUTED);
+                            reply.body.setTypeface(null, Typeface.ITALIC);
+                            reply.body.setText("Writing the answer…");
+                            failedTurns = 0;
+                            generate(reply, depth + 1, true);
+                            return;
+                        }
+                    }
+                    if (display.isEmpty() && !doFollowUp && !finalPass) display = TOOL_LIMIT_NOTE;
                     boolean reuseBubbleForFollowUp = doFollowUp && display.isEmpty() && thinkingText.isEmpty();
                     if (reuseBubbleForFollowUp) {
                         renderSteps(reply, pendingTurnSteps);
@@ -6264,7 +6296,7 @@ public final class ChatActivity extends Activity {
                         bubbles.put(b);
                     } catch (JSONException ignored) {}
                     failedTurns = 0;
-                    if (doFollowUp) {
+                    if (doFollowUp || finalPass) {
                         busy = false;
                         generate(addAssistantBubble(), depth + 1, true);
                         return;
