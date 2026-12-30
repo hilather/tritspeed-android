@@ -348,6 +348,103 @@ pub fn decodeTsSinfo(info: u32) TsSinfoDecoded {
     return .{ .words = words, .buf_id = buf_id, .planes = planes };
 }
 
+pub const TsVarPoolPlan = struct {
+    locs: []TsSlotLoc,
+    key_to_fixed_slot: []i32,
+    w0_bytes: usize,
+    w1_bytes: usize,
+    w3_bytes: usize,
+    total_one_bytes: usize,
+    n_one: u32,
+
+    pub fn deinit(self: *TsVarPoolPlan, a: std.mem.Allocator) void {
+        a.free(self.locs);
+        a.free(self.key_to_fixed_slot);
+    }
+};
+
+/// Plans a packed, variable-length full-residency pool for one-plane BITCOS experts across W0/W1/W3
+/// (buf_ids 0, 1, 3) when all 1-plane records + `aux_bytes` (2-plane W2 pool + per-slot metadata)
+/// fit inside `total_budget_bytes` and each SSBO stays <= `max_ssbo_bytes` (<= 2040 MiB so 29-bit
+/// word offsets in `ts_sinfo` never overflow).
+///
+/// `one_plane_rec_aligned[k]` is the 4096-byte aligned record length for 1-plane expert `k`, or `0`
+/// for absent / 2-plane experts. Returns `null` if the records do not fit (caller falls back to
+/// fixed-stride LRU eviction).
+pub fn planVariableOnePlanePool(
+    a: std.mem.Allocator,
+    total_budget_bytes: usize,
+    max_ssbo_bytes: usize,
+    aux_bytes: usize,
+    one_plane_rec_aligned: []const u32,
+) !?TsVarPoolPlan {
+    var total_one: usize = 0;
+    var n_one: usize = 0;
+    for (one_plane_rec_aligned) |sz| {
+        if (sz == 0) continue;
+        if ((sz & 4095) != 0) return null;
+        total_one += sz;
+        n_one += 1;
+    }
+    if (n_one == 0) return null;
+    if (aux_bytes >= total_budget_bytes) return null;
+    if (total_one > total_budget_bytes - aux_bytes) return null;
+    const cap_ssbo: usize = @min(max_ssbo_bytes, (@as(usize, 0x1fff_ffff) * 4) & ~@as(usize, 4095));
+    if (total_one > cap_ssbo * 3) return null;
+
+    // Balance across 3 SSBOs (W0=0, W1=1, W3=3) using greedy fill into the currently least-full SSBO,
+    // guaranteeing every offset is 4096-byte aligned and each SSBO stays tightly balanced <= cap_ssbo.
+    const locs = try a.alloc(TsSlotLoc, n_one);
+    errdefer a.free(locs);
+    const key_to_fixed_slot = try a.alloc(i32, one_plane_rec_aligned.len);
+    errdefer a.free(key_to_fixed_slot);
+    @memset(key_to_fixed_slot, -1);
+
+    const buf_ids = [3]u2{ 0, 1, 3 };
+    var curs = [3]usize{ 0, 0, 0 };
+    var sl: usize = 0;
+    for (one_plane_rec_aligned, 0..) |sz_u32, key| {
+        if (sz_u32 == 0) continue;
+        const sz: usize = sz_u32;
+        var pick: usize = 0;
+        if (curs[1] < curs[pick]) pick = 1;
+        if (curs[2] < curs[pick]) pick = 2;
+        if (curs[pick] + sz > cap_ssbo) {
+            a.free(locs);
+            a.free(key_to_fixed_slot);
+            return null;
+        }
+        const byte_off = curs[pick];
+        curs[pick] += sz;
+        locs[sl] = .{
+            .buf_id = buf_ids[pick],
+            .local_sl = sl,
+            .stride = sz,
+            .words = @intCast(byte_off / 4),
+        };
+        key_to_fixed_slot[key] = @intCast(sl);
+        sl += 1;
+    }
+    std.debug.assert(sl == n_one);
+    const w0_bytes = @max(@as(usize, 4096), curs[0]);
+    const w1_bytes = @max(@as(usize, 4096), curs[1]);
+    const w3_bytes = @max(@as(usize, 4096), curs[2]);
+    if (w0_bytes + w1_bytes + w3_bytes > total_budget_bytes - aux_bytes) {
+        a.free(locs);
+        a.free(key_to_fixed_slot);
+        return null;
+    }
+    return .{
+        .locs = locs,
+        .key_to_fixed_slot = key_to_fixed_slot,
+        .w0_bytes = w0_bytes,
+        .w1_bytes = w1_bytes,
+        .w3_bytes = w3_bytes,
+        .total_one_bytes = total_one,
+        .n_one = @intCast(n_one),
+    };
+}
+
 test "mostly-one-plane packs get slots for every expert when they fit" {
     try std.testing.expect(mostlyOnePlane(7450, 53));
     try std.testing.expect(!mostlyOnePlane(7503, 0));
@@ -635,6 +732,74 @@ test "ts_sinfo encodes all 4 SSBOs cleanly for both twinplane and mostly-one-pla
     try std.testing.expectEqual(TsSinfoDecoded{ .words = 0, .buf_id = 2, .planes = 1 }, decodeTsSinfo(encodeTsSinfo(tp_w2, false)));
 }
 
+test "variable-length BITCOS full-residency pool packs Sinkguard under 5000 MiB with zero overlap" {
+    const a = std.testing.allocator;
+    const total_keys: usize = 41 * 256;
+    const mb: usize = 1024 * 1024;
+    const max_ssbo: usize = 2040 * mb;
+
+    const sizes = try a.alloc(u32, total_keys);
+    defer a.free(sizes);
+    @memset(sizes, 0);
+
+    // Simulate 7,180 variable-length BITCOS 1p+45k experts (668..720 KB, avg ~694 KB aligned) + 97 2p sinks.
+    var prng = std.Random.DefaultPrng.init(0xB17C05);
+    const rnd = prng.random();
+    var placed: usize = 0;
+    for (0..total_keys) |k| {
+        if (placed < 7180 and (k % 10) < 7) {
+            const pages: u32 = 167 + rnd.uintLessThan(u32, 14); // 668 KB .. 720 KB
+            sizes[k] = pages * 4096;
+            placed += 1;
+        }
+    }
+    const aux_bytes: usize = 97 * 1376256 + (placed + 97) * (256 + 12 + 8);
+    var plan = (try planVariableOnePlanePool(a, 5000 * mb, max_ssbo, aux_bytes, sizes)).?;
+    defer plan.deinit(a);
+
+    try std.testing.expectEqual(@as(u32, @intCast(placed)), plan.n_one);
+    try std.testing.expect(plan.w0_bytes <= max_ssbo and plan.w1_bytes <= max_ssbo and plan.w3_bytes <= max_ssbo);
+    try std.testing.expect(plan.w0_bytes + plan.w1_bytes + plan.w3_bytes + aux_bytes <= 5000 * mb);
+
+    // Check every key's slot is valid, 4096-byte aligned, non-overlapping, and round-trips through sinfo.
+    var seen_bytes = [4]usize{ 0, 0, 0, 0 };
+    for (sizes, 0..) |sz, k| {
+        const sl = plan.key_to_fixed_slot[k];
+        if (sz == 0) {
+            try std.testing.expectEqual(@as(i32, -1), sl);
+        } else {
+            try std.testing.expect(sl >= 0);
+            const loc = plan.locs[@intCast(sl)];
+            try std.testing.expect(loc.buf_id == 0 or loc.buf_id == 1 or loc.buf_id == 3);
+            try std.testing.expectEqual(@as(usize, sz), loc.stride);
+            const byte_off: usize = @as(usize, loc.words) * 4;
+            try std.testing.expectEqual(@as(usize, 0), byte_off & 4095);
+            try std.testing.expectEqual(seen_bytes[loc.buf_id], byte_off);
+            seen_bytes[loc.buf_id] += sz;
+            const dec = decodeTsSinfo(encodeTsSinfo(loc, false));
+            try std.testing.expectEqual(loc.buf_id, dec.buf_id);
+            try std.testing.expectEqual(loc.words, dec.words);
+            try std.testing.expectEqual(@as(u8, 1), dec.planes);
+        }
+    }
+    try std.testing.expectEqual(plan.w0_bytes, seen_bytes[0]);
+    try std.testing.expectEqual(plan.w1_bytes, seen_bytes[1]);
+    try std.testing.expectEqual(plan.w3_bytes, seen_bytes[3]);
+
+    // Too-small budget must return null so caller falls back to LRU.
+    const small = try planVariableOnePlanePool(a, 2500 * mb, max_ssbo, aux_bytes, sizes);
+    try std.testing.expect(small == null);
+
+    // Tiny 1-expert pack must respect the 4096-byte minimum per empty SSBO in budget checks.
+    const tiny = [_]u32{ 65536, 0, 0, 0 };
+    try std.testing.expect((try planVariableOnePlanePool(a, 65536 + 4096, max_ssbo, 0, &tiny)) == null);
+    var tiny_ok = (try planVariableOnePlanePool(a, 65536 + 8192, max_ssbo, 0, &tiny)).?;
+    defer tiny_ok.deinit(a);
+    try std.testing.expectEqual(@as(usize, 65536), tiny_ok.w0_bytes);
+    try std.testing.expectEqual(@as(usize, 4096), tiny_ok.w1_bytes);
+    try std.testing.expectEqual(@as(usize, 4096), tiny_ok.w3_bytes);
+}
+
 /// Shared eviction victim selector used by both ExpertCache and host unit tests.
 /// Never returns a slot marked `pinned[i]` or `perm_pinned[i]` or listed in `prot`.
 pub fn pickEvictVictimLfuRange(
@@ -884,6 +1049,9 @@ pub const LoadSigInput = struct {
     q2_pack: ?[]const u8 = null,
     pin_pct: u32 = 0,
     heat_file: ?[]const u8 = null,
+    lora_path: ?[]const u8 = null,
+    lora_bf16: ?[]const u8 = null,
+    app_load_sig: ?[]const u8 = null,
 };
 
 fn nonEmpty(v: ?[]const u8) ?[]const u8 {
@@ -939,6 +1107,19 @@ pub fn computeLoadSig(in: LoadSigInput) u64 {
         h.update(&[_]u8{0});
     }
     h.update(&[_]u8{0xff});
+
+    if (nonEmpty(in.lora_path)) |lp| {
+        h.update(&[_]u8{0xfe});
+        h.update(lp);
+        if (truthyEnv(in.lora_bf16)) h.update(&[_]u8{0xfd});
+        h.update(&[_]u8{0xff});
+    }
+
+    if (nonEmpty(in.app_load_sig)) |asig| {
+        h.update(&[_]u8{0xfc});
+        h.update(asig);
+        h.update(&[_]u8{0xff});
+    }
 
     return h.final();
 }
@@ -999,6 +1180,21 @@ test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
     // Q2 pack only affects 2-bit mode; heat_file only affects pin_pct > 0
     try std.testing.expect(computeLoadSig(.{ .exp_bits = 2, .q2_pack = "1" }) != computeLoadSig(.{ .exp_bits = 2, .q2_pack = "0" }));
     try std.testing.expect(computeLoadSig(.{ .pin_pct = 20, .heat_file = "/a" }) != computeLoadSig(.{ .pin_pct = 20, .heat_file = "/b" }));
+
+    // Empty lora_path equals unset; active lora_path changes signature; lora_bf16 only matters with active lora_path
+    try std.testing.expectEqual(base, computeLoadSig(.{ .lora_path = "", .lora_bf16 = "1" }));
+    const l_a = computeLoadSig(.{ .lora_path = "/m/lora_a.safetensors" });
+    const l_a0 = computeLoadSig(.{ .lora_path = "/m/lora_a.safetensors", .lora_bf16 = "0" });
+    const l_a1 = computeLoadSig(.{ .lora_path = "/m/lora_a.safetensors", .lora_bf16 = "1" });
+    const l_b = computeLoadSig(.{ .lora_path = "/m/lora_b.safetensors" });
+    try std.testing.expectEqual(l_a, l_a0);
+    try std.testing.expect(l_a != base and l_b != base and l_a != l_b and l_a1 != l_a);
+
+    // Empty app_load_sig equals unset; non-empty app_load_sig triggers reload cleanly
+    try std.testing.expectEqual(base, computeLoadSig(.{ .app_load_sig = "" }));
+    const a1 = computeLoadSig(.{ .app_load_sig = "deadbeef01234567" });
+    const a2 = computeLoadSig(.{ .app_load_sig = "cafebabe89abcdef" });
+    try std.testing.expect(a1 != base and a2 != base and a1 != a2);
 }
 
 test "resolveTopK normalizes defaults and redundant norm_k" {
@@ -1048,4 +1244,45 @@ test "PrefetchGate pauses after idle_steps_req zero-miss steps and wakes on firs
     try std.testing.expect(!g.shouldPrefetch(2));
     g.reset();
     try std.testing.expect(g.shouldPrefetch(2));
+}
+
+test "sinkguard champion (6998 1p+sidecar + 53 2p) fits completely inside 5000 MB cache" {
+    const mb: usize = 1024 * 1024;
+    const w_one: u32 = 737_280; // 688,128 planes + 45,248 sidecar, rounded up to 4096
+    const w_two: u32 = 1_376_256; // two-plane sink, no sidecar
+    const s_stride: usize = 256;
+    const sc_extra: usize = 8; // uvec2 SCINFO per slot
+    const per_one: usize = @as(usize, w_one) + s_stride + 12 + sc_extra;
+    const per_two: usize = @as(usize, w_two) + s_stride + 12 + sc_extra;
+    const n_one: u32 = 6998; // 6870 L0..39 1p+sc + 128 L40 1p
+    const n_two: u32 = 53;
+
+    try std.testing.expect(mostlyOnePlane(n_one, n_two));
+    const max_per_ssbo: u32 = @intCast((@as(usize, 2040) * mb) / w_one);
+    const max_aux: u32 = @intCast((@as(usize, 2040) * mb) / w_two);
+    const split = splitMostlyOnePlane(5000 * mb, per_one, per_two, n_one, n_two);
+    const slots_p2: u32 = @min(split.main, max_per_ssbo * 3);
+    const slots_p1: u32 = @min(split.aux, max_aux);
+
+    // Every single kept expert (6998 one-plane + 53 two-plane) must get its own resident slot!
+    try std.testing.expect(slots_p2 >= n_one);
+    try std.testing.expect(slots_p1 >= n_two);
+
+    const slots: u32 = slots_p2 + slots_p1;
+    const s0: u32 = (slots_p2 + 2) / 3;
+    const s1: u32 = (slots_p2 - s0 + 1) / 2;
+    const p2_w0_end: u32 = s0;
+    const p2_w1_end: u32 = s0 + s1;
+
+    // Verify worst-case slot in every SSBO fits in 29-bit word offset and encodes/decodes cleanly.
+    for ([_]usize{ 0, p2_w0_end - 1, p2_w0_end, p2_w1_end - 1, p2_w1_end, slots_p2 - 1, slots_p2, slots - 1 }) |sl| {
+        const loc = tsSlotLocation(sl, slots, slots_p2, p2_w0_end, p2_w1_end, w_one, w_two);
+        try std.testing.expect(loc.words <= 0x1fff_ffff);
+        const is_two = sl >= slots_p2;
+        const enc = encodeTsSinfo(loc, is_two);
+        const dec = decodeTsSinfo(enc);
+        try std.testing.expectEqual(loc.words, dec.words);
+        try std.testing.expectEqual(loc.buf_id, dec.buf_id);
+        try std.testing.expectEqual(@as(u8, if (is_two) 2 else 1), dec.planes);
+    }
 }

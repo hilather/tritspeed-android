@@ -1,0 +1,5 @@
+#version 450
+#define USE_PAIRS
+#define WRITE_F32_OUT
+#include "common.glsl"
+#include "ts_rot_q8_body.glsl"

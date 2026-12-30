@@ -38,18 +38,31 @@ void main() {
     uint buf_id = (((info >> 29u) & 1u) << 1u) | ((info >> 31u) & 1u);
     uint planes = ((info >> 30u) & 1u) + 1u;
     uint nb = pc.k >> 7u;
-    uint base = (info & 0x1fffffffu) + 2u * pc.k * (pc.n >> 7u) * 7u * planes;
+    uint rec_base = info & 0x1fffffffu;
     uint lane = t & 31u;
     uint c0 = (gl_WorkGroupID.x * 2u + (t >> 5u)) * 4u;
     if (c0 >= pc.n) return;
     uvec4 cs = min(uvec4(c0, c0 + 1u, c0 + 2u, c0 + 3u), uvec4(pc.n - 1u));
     uint xb4 = has1 ? (r1 * pc.k) >> 2u : 0u;
     uint xa4 = has0 ? (r0 * pc.k) >> 2u : xb4;
-    LaneMap m = lane_map(lane);
-    uint row_words = nb * 7u * planes;
     vec4 ra, rb;
     bool two = has0 && has1;
+#ifdef TS_BITCOS_1P
+    if (planes == 1u) {
+        uint base = rec_base + TS_LOAD_W(buf_id, rec_base);
+        rows4_dot_bc(base, pc.n, cs, nb, buf_id, two, lane, xa4, xb4, ra, rb);
+    } else {
+        uint base = rec_base + 2u * pc.k * (pc.n >> 7u) * 7u * planes;
+        LaneMap m = lane_map(lane);
+        uint row_words = nb * 7u * planes;
+        rows4_dot(uvec4(base) + cs * row_words, nb, planes, buf_id, two, m, lane, xa4, xb4, ra, rb);
+    }
+#else
+    uint base = rec_base + 2u * pc.k * (pc.n >> 7u) * 7u * planes;
+    LaneMap m = lane_map(lane);
+    uint row_words = nb * 7u * planes;
     rows4_dot(uvec4(base) + cs * row_words, nb, planes, buf_id, two, m, lane, xa4, xb4, ra, rb);
+#endif
     ra.x = xor_reduce32(ra.x); ra.y = xor_reduce32(ra.y);
     ra.z = xor_reduce32(ra.z); ra.w = xor_reduce32(ra.w);
     if (two) {
