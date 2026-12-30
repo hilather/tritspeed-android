@@ -373,7 +373,7 @@ for arm in "${KPROF_ARMS[@]}"; do
   run_one "kprof" "$arm" "$KPROF_MODE" "kprof"
 done
 
-"$PY" - "$RESULTS_TSV" "$OUT_DIR" <<'PY'
+EXPECT_ARMS="${ARMS[*]}" EXPECT_REPS="$REPS" "$PY" - "$RESULTS_TSV" "$OUT_DIR" <<'PY'
 import csv, os, re, statistics, sys
 
 tsv_path, out_dir = sys.argv[1], sys.argv[2]
@@ -492,5 +492,32 @@ print(
     f"gap_off={gap_off:+.2f}% (limit>=-2.00%) "
     f"gap_on={gap_on:+.2f}% (limit>=-2.00%)"
 )
-sys.exit(0 if gate_ok else 1)
+# Completeness: every arm the run was asked for needs EXPECT_REPS good reps (tok/s > 0, no ERROR sha).
+expect_arms = os.environ.get("EXPECT_ARMS", "").split()
+expect_reps = int(os.environ.get("EXPECT_REPS", "0") or 0)
+incomplete = []
+for arm in expect_arms:
+    good = sum(1 for r in by_arm.get(arm, [])
+               if float(r["t2_tps"]) > 0 and r["logits_sha"] != "ERROR" and r["top1_sha"] != "ERROR")
+    if good < expect_reps:
+        incomplete.append(f"{arm} {good}/{expect_reps}")
+for arm in arms_order:
+    if expect_arms and arm not in expect_arms:
+        incomplete.append(f"{arm} unexpected")
+if not expect_arms and not rows:
+    incomplete.append("no rows")
+
+# Exit status: a completed run whose only miss is the speed gate exits 0 (the verdict is in the GATE line),
+# so job trackers record it as finished. A missing or errored arm exits 3, a bit-exactness break exits 2.
+# GATE_EXIT=strict restores the old behaviour (exit 1 on any GATE=FAIL), and also exits 1 when incomplete.
+if os.environ.get("GATE_EXIT", "") == "strict":
+    sys.exit(0 if (gate_ok and not incomplete) else 1)
+if incomplete:
+    print("GATE_EXIT=3 (incomplete: " + ", ".join(incomplete) + ")")
+    sys.exit(3)
+if not all_p953_exact:
+    print("GATE_EXIT=2 (bit-exactness break)")
+    sys.exit(2)
+print(f"GATE_EXIT=0 (run completed; verdict {'PASS' if gate_ok else 'FAIL'} above)")
+sys.exit(0)
 PY
