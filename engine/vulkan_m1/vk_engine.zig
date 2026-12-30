@@ -8,6 +8,17 @@ const ngram = @import("hybrid_ngram");
 const ple_decode = @import("ple_decode.zig");
 const ts_pack = @import("ts_pack.zig");
 const heretic = @import("heretic_edit.zig");
+const q4_prepack = @import("q4_prepack.zig");
+
+/// Set only while VkQwen4Engine.open loads the dense body (TF_VK_Q4_PREPACK); null otherwise.
+var g_prepack: ?*q4_prepack.Q4Prepack = null;
+
+/// A pre-packed tensor in a load that is not 4-bit is refused: the file only holds 4-bit codes.
+fn refusePrepackQ8(name: []const u8, n: u32, k: u32) !void {
+    if (g_prepack) |pp| {
+        if (try pp.has(name, n, k)) return error.PrepackNeedsQ4;
+    }
+}
 pub const dry = @import("dry.zig");
 pub const perf_runtime = @import("perf_runtime.zig");
 
@@ -289,6 +300,7 @@ const VkBuf = struct {
 const Q8Mat = struct { n: u32, k: u32, w: VkBuf, s: VkBuf, b: VkBuf };
 
 fn loadQ8Chunked(vk: *anyopaque, r: *reader_mod.Reader, name: []const u8, n: u32, k: u32, scratch: []u8) !Q8Mat {
+    try refusePrepackQ8(name, n, k);
     const elems: usize = @as(usize, n) * @as(usize, k);
     const groups = elems / 64;
     const wb = try VkBuf.alloc(vk, elems);
@@ -322,6 +334,13 @@ fn loadQ4Chunked(vk: *anyopaque, r: *reader_mod.Reader, name: []const u8, n: u32
     const wb = try VkBuf.alloc(vk, elems / 2);
     const sb = try VkBuf.alloc(vk, groups * 2);
     const bb = try VkBuf.alloc(vk, groups * 2);
+    if (g_prepack) |pp| {
+        if (try pp.has(name, n, k)) {
+            try pp.readRows(name, n, k, 0, n, wb.ptr[0 .. elems / 2], sb.asU16()[0..groups], bb.asU16()[0..groups]);
+            pp.markUsed();
+            return .{ .n = n, .k = k, .w = wb, .s = sb, .b = bb };
+        }
+    }
     const row_bytes: usize = @as(usize, k) * 2;
     const max_rows = @max(@as(usize, 1), scratch.len / row_bytes);
     const gpr = k / 64;
@@ -388,6 +407,32 @@ fn loadDenseHcUp(vk: *anyopaque, r: *reader_mod.Reader, name: []const u8, s_cnt:
     const row_q4: usize = k / 2;
     const sc_all = sb.asU16();
     const bi_all = bb.asU16();
+    if (g_prepack) |pp| {
+        if (try pp.has(name, n, k)) {
+            // Read source rows in chunks, then place each at its stream-interleaved row (as below).
+            const per_row: usize = row_q4 + 4 * gpr;
+            const take_max = @max(@as(usize, 1), scratch.len / per_row);
+            var row0: usize = 0;
+            while (row0 < n) {
+                const take = @min(take_max, n - row0);
+                const w_tmp = scratch[0 .. take * row_q4];
+                const sm = std.mem.bytesAsSlice(u16, @as([]align(2) u8, @alignCast(scratch[take_max * row_q4 ..][0 .. take * gpr * 4])));
+                const sc_tmp = sm[0 .. take * gpr];
+                const bi_tmp = sm[take * gpr ..][0 .. take * gpr];
+                try pp.readRows(name, n, k, row0, take, w_tmp, sc_tmp, bi_tmp);
+                for (0..take) |ri| {
+                    const src_row = row0 + ri;
+                    const dst_row = (src_row % d_hid) * s_cnt + src_row / d_hid;
+                    @memcpy(wb.ptr[dst_row * row_q4 ..][0..row_q4], w_tmp[ri * row_q4 ..][0..row_q4]);
+                    @memcpy(sc_all[dst_row * gpr ..][0..gpr], sc_tmp[ri * gpr ..][0..gpr]);
+                    @memcpy(bi_all[dst_row * gpr ..][0..gpr], bi_tmp[ri * gpr ..][0..gpr]);
+                }
+                row0 += take;
+            }
+            pp.markUsed();
+            return .{ .n = n, .k = k, .w = wb, .s = sb, .b = bb };
+        }
+    }
     var row: usize = 0;
     while (row < n) {
         const take = @min(max_rows, n - row);
@@ -449,6 +494,17 @@ fn loadDenseConcat(vk: *anyopaque, r: *reader_mod.Reader, names: []const []const
     const gpr = k / 64;
     var row_base: usize = 0;
     for (names, ns) |name, n| {
+        if (g_prepack) |pp| {
+            if (!use_q4) {
+                try refusePrepackQ8(name, n, k);
+            } else if (try pp.has(name, n, k)) {
+                const ng: usize = @as(usize, n) * gpr;
+                try pp.readRows(name, n, k, 0, n, wb.ptr[row_base * (k / 2) ..][0 .. @as(usize, n) * (k / 2)], sb.asU16()[row_base * gpr ..][0..ng], bb.asU16()[row_base * gpr ..][0..ng]);
+                pp.markUsed();
+                row_base += n;
+                continue;
+            }
+        }
         var row: usize = 0;
         while (row < n) {
             const take = @min(max_rows, n - row);
@@ -3980,6 +4036,21 @@ pub const VkQwen4Engine = struct {
             }
             break :blk q4_mode;
         };
+        // TF_VK_Q4_PREPACK: codes, scales and mins for some 4-bit matrices, copied instead of quantized at load.
+        var prepack_store: q4_prepack.Q4Prepack = undefined;
+        if (std.c.getenv("TF_VK_Q4_PREPACK")) |ep| {
+            const path = std.mem.span(ep);
+            if (path.len > 0) {
+                if (!q4_mode) return error.PrepackNeedsQ4;
+                prepack_store = try q4_prepack.Q4Prepack.open(a, path);
+                g_prepack = &prepack_store;
+            }
+        }
+        defer if (g_prepack) |pp| {
+            std.debug.print("VK_Q4_PREPACK tensors_used={d} of {d}\n", .{ pp.n_used, pp.n_q4 });
+            pp.deinit();
+            g_prepack = null;
+        };
         const p_gemv: u32 = if (q4_mode) c.VK_PIPE_Q4_GEMV else c.VK_PIPE_Q8_GEMV;
         const p_gemv_sn: u32 = if (q4_mode) c.VK_PIPE_Q4_GEMV_SN else c.VK_PIPE_Q8_GEMV_SN;
         const p_gemv_m2: u32 = if (q4_mode) c.VK_PIPE_Q4_GEMV_M2 else c.VK_PIPE_Q8_GEMV_M2;
@@ -5212,6 +5283,7 @@ pub const VkQwen4Engine = struct {
                 }
             }
         }
+        if (g_prepack) |pp| try pp.checkAllUsed();
         std.debug.print("VK_ENGINE_READY layers={d} cache_slots={d} (p2={d} p1={d}) cache_mb={d} rss_mb={d} swap_mb={d} max_ctx={d} mtp={d} q4={d} exp_bits={d} topk={d} topk_norm_k={d} pf={d} pf_auto={d} overlap={d} chunks={d} evict={s} prefill_chunk={d} hmx_prefill={d}\n", .{ eng.mc.layers, eng.ec.slots, if (eng.ec.aux_two) eng.ec.slots - eng.ec.slots_p2 else eng.ec.slots_p2, if (eng.ec.aux_two) eng.ec.slots_p2 else eng.ec.slots - eng.ec.slots_p2, cache_mb, rss_mb, swap_mb, MAX_CTX, @intFromBool(want_mtp), @intFromBool(q4_mode), exp_bits, eng.TK, if (eng.TOPK_NORM_K > eng.TK) eng.TOPK_NORM_K else eng.TK, eng.pf_max, @intFromBool(eng.pf_gate.enabled), @intFromBool(eng.hit_overlap), eng.ec.io_chunks, if (eng.ec.evict_lfu) "lfu" else "lru", if (eng.ck) |k| k.max_tok else 0, @intFromBool(eng.hmx_prefill) });
         return eng;
     }
