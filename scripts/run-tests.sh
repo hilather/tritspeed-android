@@ -248,10 +248,19 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         engine/vulkan_m1/think_template.zig \
         engine/vulkan_m1/ts_gears.zig \
         engine/vulkan_m1/ts_pack.zig \
+        engine/vulkan_m1/ts_sidecar.zig \
         engine/zig/src/families/flashnext/ngram_geometry.zig; do
         echo "zig test $tf"
         "$ZIG" test -lc "$tf"
     done
+    if command -v python3 >/dev/null 2>&1 && python3 -c "import numpy" >/dev/null 2>&1; then
+        echo "cross-language sidecar pack test (build_sinkguard_pack.py -> ts_sidecar.zig)"
+        sc_dir="$out/ts_sidecar_selftest"
+        rm -rf "$sc_dir"
+        python3 scripts/build_sinkguard_pack.py --self-test "$sc_dir"
+        TS_SIDECAR_TEST_DIR="$sc_dir" "$ZIG" test -lc engine/vulkan_m1/ts_sidecar.zig
+        rm -rf "$sc_dir"
+    fi
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
     "$out/vk_pipe_cache_test"
