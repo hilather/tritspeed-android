@@ -255,6 +255,9 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
     "$out/vk_pipe_cache_test"
+    echo "c test tests/vk_dispatch_fusion_test.c"
+    "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_dispatch_fusion_test.c -lm -o "$out/vk_dispatch_fusion_test"
+    "$out/vk_dispatch_fusion_test"
 else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2
     exit 1

@@ -30,6 +30,7 @@ layout(push_constant) uniform PC {
     uint qsa_qkv_gx;  // (QSA_PW + 7) / 8
     uint rot_in;      // 128
     uint rot_mid;     // 128
+    uint flags;       // bit0: fuse_rot (#11), bit1: fuse_moe (#13)
 } pc;
 
 void set_ind(uint base, uint idx, uint gx, uint gy, uint gz) {
@@ -114,12 +115,16 @@ void main() {
             set_ind(base, 11u, 256u,                     1u,              1u); // argmax_p1
             set_ind(base, 12u, 1u,                       1u,              1u); // argmax_p2
             for (uint e = 13u; e < 19u; ++e) set_ind(base, e, 0u, 0u, 0u);
+            set_ind(base, 24u, 0u, 0u, 0u);
+            set_ind(base, 25u, 0u, 0u, 0u);
         } else {
-            set_ind(base,  0u, pc.D / pc.rot_in,         2u,              1u); // ts_rot_in
-            set_ind(base,  1u, (pc.MI + 3u) / 4u,        n_uniq,          1u); // ts_gu_m2
+            bool f_rot = (pc.flags & 1u) != 0u;
+            bool f_moe = (pc.flags & 2u) != 0u;
+            set_ind(base,  0u, f_rot ? 0u : (pc.D / pc.rot_in), f_rot ? 0u : 2u, f_rot ? 0u : 1u); // ts_rot_in
+            set_ind(base,  1u, f_moe ? 0u : ((pc.MI + 3u) / 4u), f_moe ? 0u : n_uniq, f_moe ? 0u : 1u); // ts_gu_m2
             set_ind(base,  2u, (pc.MI + 7u) / 8u,        1u,              1u); // sh_gua_m2
-            set_ind(base,  3u, pc.MI / pc.rot_mid,       2u * pc.topk,    1u); // ts_rot_mid
-            set_ind(base,  4u, (pc.D + 7u) / 8u,         n_uniq,          1u); // ts_dn_m2
+            set_ind(base,  3u, f_moe ? 0u : (pc.MI / pc.rot_mid), f_moe ? 0u : (2u * pc.topk), f_moe ? 0u : 1u); // ts_rot_mid
+            set_ind(base,  4u, f_moe ? 0u : ((pc.D + 7u) / 8u), f_moe ? 0u : n_uniq, f_moe ? 0u : 1u); // ts_dn_m2
             set_ind(base,  5u, (pc.D + 7u) / 8u,         1u,              1u); // sh_down_m2 / wout_m2
             set_ind(base,  6u, pc.D / 128u,              2u,              1u); // combine_m2
             set_ind(base,  7u, pc.S,                     2u,              1u); // hc_wb_norm_m2
@@ -139,10 +144,14 @@ void main() {
             }
             set_ind(base, 17u, (pc.NE + 2u) / 2u,        1u,              1u); // router_logits_m2
             set_ind(base, 18u, 2u,                       1u,              1u); // route_topk_m2
+            set_ind(base, 24u, f_rot ? (pc.D / 128u) : 0u, f_rot ? 1u : 0u, f_rot ? 1u : 0u); // hc_up_mix_q4_rot_m2 (#11)
+            set_ind(base, 25u, f_moe ? 1u : 0u, f_moe ? n_uniq : 0u, f_moe ? 1u : 0u);        // moe_ptq_fused_m2 (#13)
         }
         IND[base + 76u] = n_uniq;
     } else {
         for (uint e = 0u; e < 19u; ++e) set_ind(base, e, 0u, 0u, 0u);
+        set_ind(base, 24u, 0u, 0u, 0u);
+        set_ind(base, 25u, 0u, 0u, 0u);
         IND[base + 76u] = 0u;
     }
 }

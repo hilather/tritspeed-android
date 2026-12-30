@@ -624,7 +624,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
     const loads_pre = eng.ec.loads;
+    eng.kprofReset();
+    const cnt_pre0 = eng.getVkCounts();
     var chunked_tokens: usize = 0;
+    var prefill_chunks: u64 = 0;
     const chunk_max: usize = eng.prefillChunkTokens();
     var ck_i: usize = prefill_start;
     if (chunk_max > 0 and ids.len > prefill_start) {
@@ -635,6 +638,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             if (stopped.load(.acquire)) return;
             const n = @min(chunk_max, body_end - ck_i);
             try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
+            prefill_chunks += 1;
             ck_i += n;
             const pace = read_pace_ms.load(.acquire);
             if (pace > 0 and ck_i < body_end) {
@@ -689,10 +693,12 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
     }
     const t_prefilled = nowNs();
+    const cnt_pre1 = eng.getVkCounts();
     const prefill_toks: u32 = @intCast(ids.len - prefill_start);
     const prefill_ms = (t_prefilled - t_loaded) / 1_000_000;
     const prefill_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(prefill_toks)) * 1000.0 / @as(f64, @floatFromInt(prefill_ms)) else 0.0;
-    std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_expert_loads={d}\n", .{
+    const pre_units: u64 = if (prefill_chunks > 0) prefill_chunks else 1;
+    std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_chunks={d} prefill_expert_loads={d} prefill_submits={d} prefill_dispatches={d} prefill_barriers={d}\n", .{
         (t_loaded - t_load0) / 1_000_000,
         prefill_toks,
         prefill_start,
@@ -701,8 +707,15 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         @intFromBool(eng.has_mtp),
         chunk_max,
         chunked_tokens,
+        prefill_chunks,
         eng.ec.loads - loads_pre,
+        cnt_pre1.submits -| cnt_pre0.submits,
+        cnt_pre1.dispatches -| cnt_pre0.dispatches,
+        cnt_pre1.barriers -| cnt_pre0.barriers,
     });
+    eng.kprofDump("prefill", pre_units);
+    const cnt_dec0 = eng.getVkCounts();
+    var decode_steps: u64 = 0;
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
@@ -885,6 +898,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 const use_d: u32 = @min(n_drafts, @min(spec_m_cfg - 1, @min(rem_ctx, rem_tok)));
                 if (use_d == 0) {
                     const pr = try eng.stepPair(next_tok, next_tok, false, true);
+                    decode_steps += 1;
                     if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
                     next_tok = pr.id0;
                     n_drafts = 0;
@@ -898,6 +912,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 const max_acc: u32 = @min(n_tok, rem_tok + 1);
                 const t_st0 = nowNs();
                 const sr = try eng.stepSpecM(toks_in, n_tok, max_acc, eos_im_end orelse std.math.maxInt(u32), eos_eot orelse std.math.maxInt(u32));
+                decode_steps += 1;
                 spec_step_ns += nowNs() - t_st0;
                 const k: u32 = sr.accepted; // 1..n_tok
                 spec_steps += 1;
@@ -1050,6 +1065,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 try eng.stepPair(next_tok, draft_tok, null, true)
             else
                 try eng.stepPair(next_tok, next_tok, false, true);
+            decode_steps += 1;
 
             const logits_all = eng.b_logits.asU16();
             if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
@@ -1137,6 +1153,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
             if (stopped.load(.acquire)) break;
             next_tok = try eng.step(next_tok, true);
+            decode_steps += 1;
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
         }
     }
@@ -1179,5 +1196,19 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
+    const cnt_dec1 = eng.getVkCounts();
+    const dec_submits = cnt_dec1.submits -| cnt_dec0.submits;
+    const dec_disp = cnt_dec1.dispatches -| cnt_dec0.dispatches;
+    const dec_bar = cnt_dec1.barriers -| cnt_dec0.barriers;
+    const dec_denom: f64 = @floatFromInt(@max(@as(u64, 1), decode_steps));
+    std.debug.print("VK_DECODE_COUNTS steps={d} ms_per_step={d:.2} submits={d} submits_per_step={d:.2} disp_per_step={d:.1} bar_per_step={d:.1}\n", .{
+        decode_steps,
+        @as(f64, @floatFromInt(dec_ms)) / dec_denom,
+        dec_submits,
+        @as(f64, @floatFromInt(dec_submits)) / dec_denom,
+        @as(f64, @floatFromInt(dec_disp)) / dec_denom,
+        @as(f64, @floatFromInt(dec_bar)) / dec_denom,
+    });
     eng.printCacheAuditSummary();
+    eng.kprofDump("decode", @max(@as(u64, 1), decode_steps));
 }
