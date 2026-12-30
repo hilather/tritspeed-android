@@ -383,6 +383,8 @@ fn fillValidP953Matrix(a: std.mem.Allocator, rng: std.Random, n: u32, k: u32, ds
     }
 }
 
+const BenchTimes = struct { gpu_us: f64, wall_us: f64 };
+
 fn runBenchGy(
     vk: *anyopaque,
     pipe: u32,
@@ -393,7 +395,7 @@ fn runBenchGy(
     gy: u32,
     warmup: usize,
     iters: usize,
-) !struct { gpu_us: f64, wall_us: f64 } {
+) !BenchTimes {
     if (c.tf_vk_l0_begin(vk) != 0) return error.VkBeginFailed;
     for (0..warmup) |i| {
         c.tf_vk_l0_dispatch(vk, pipe, sets[i % sets.len], pc_ptr, pc_bytes, gx, gy, 1);
@@ -438,7 +440,7 @@ fn runBench(
     gx: u32,
     warmup: usize,
     iters: usize,
-) !struct { gpu_us: f64, wall_us: f64 } {
+) !BenchTimes {
     return runBenchGy(vk, pipe, sets, pc_ptr, pc_bytes, gx, 1, warmup, iters);
 }
 
@@ -625,11 +627,6 @@ pub fn main() !void {
     std.debug.print(
         \\=== P953 5-bit v2 vs v1 vs Base-3 gguf_block256 vs Q4 Microbenchmark (N={d}, K={d}, {d} iters) ===
         \\Weights: q4={d} B ({d:.4} bpw), p953_5b={d} B ({d:.4} bpw, {d:.3}x q4), gguf_b256={d} B ({d:.4} bpw, {d:.3}x q4)
-        \\CPU Checks (vs fp64 ref) + Bit-Exactness (v2 vs v1):
-        \\  p953_5b v1 M=1: diffs={d}/{d} max_ulp={d} | M=2: diffs={d}/{d} max_ulp={d}
-        \\  p953_5b v2 vs v1 (0-bit exact): M=1 diffs={d}/{d} | M=2 diffs={d}/{d}
-        \\  p953_5b_m2 fast(2r): diffs={d}/{d} max_ulp={d} | stream(4r): diffs={d}/{d} max_ulp={d}
-        \\  gguf_b256  M=1: diffs={d}/{d} max_ulp={d} | M=2: diffs={d}/{d} max_ulp={d}
         \\
     , .{
         N, K, ITERS,
@@ -638,6 +635,16 @@ pub fn main() !void {
         @as(f64, @floatFromInt(p953_bytes)) / @as(f64, @floatFromInt(q4_total_bytes)),
         gguf_bytes, @as(f64, @floatFromInt(gguf_bytes * 8)) / @as(f64, @floatFromInt(N * K)),
         @as(f64, @floatFromInt(gguf_bytes)) / @as(f64, @floatFromInt(q4_total_bytes)),
+    });
+    // Zig 0.17 allows at most 32 arguments per format call, so the checks print separately.
+    std.debug.print(
+        \\CPU Checks (vs fp64 ref) + Bit-Exactness (v2 vs v1):
+        \\  p953_5b v1 M=1: diffs={d}/{d} max_ulp={d} | M=2: diffs={d}/{d} max_ulp={d}
+        \\  p953_5b v2 vs v1 (0-bit exact): M=1 diffs={d}/{d} | M=2 diffs={d}/{d}
+        \\  p953_5b_m2 fast(2r): diffs={d}/{d} max_ulp={d} | stream(4r): diffs={d}/{d} max_ulp={d}
+        \\  gguf_b256  M=1: diffs={d}/{d} max_ulp={d} | M=2: diffs={d}/{d} max_ulp={d}
+        \\
+    , .{
         chk_p1.diffs, N, chk_p1.max_ulp, chk_p2.diffs, 2 * N, chk_p2.max_ulp,
         chk_p1_v2.diffs, N, chk_p2_v2.diffs, 2 * N,
         chk_p2f.diffs, 2 * N, chk_p2f.max_ulp, chk_p2s.diffs, 2 * N, chk_p2s.max_ulp,
