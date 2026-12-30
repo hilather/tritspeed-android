@@ -815,6 +815,13 @@ final class ModelCatalog {
         File pack = new File(dir, entry.packFile);
         if (pack.isFile() && pack.length() > 0L) return true;
         if (entry.packKind == PackKind.TWINPLANE) {
+            // The shard fallback only covers a folder that holds no other built-in model's pack:
+            // after Twinplane is deleted from a folder that still holds Sinkguard, the shared shards
+            // stay behind for Sinkguard and must not make Twinplane look installed.
+            for (ModelEntry o : folderSharers(entry)) {
+                File op = new File(dir, o.packFile);
+                if (op.isFile() && op.length() > 0L) return false;
+            }
             File idx = new File(dir, "model.safetensors.index.json");
             File last = new File(dir, "model-00011-of-00011.safetensors");
             return idx.isFile() && idx.length() > 0L && last.isFile() && last.length() > 0L;
@@ -1013,7 +1020,7 @@ final class ModelCatalog {
             if (canonExt.equals(canonDir) || !canonExt.equals(canonDir.getParentFile())) {
                 return 0L;
             }
-            List<ModelEntry> sharers = folderSharers(entry);
+            List<ModelEntry> sharers = installedSharers(canonDir, entry);
             if (!sharers.isEmpty()) {
                 // The folder also holds another built-in model: remove only this model's own files.
                 long freed = 0L;
@@ -1046,7 +1053,7 @@ final class ModelCatalog {
             if (canonExt.equals(canonDir) || !canonExt.equals(canonDir.getParentFile())) {
                 return 0L;
             }
-            List<ModelEntry> sharers = folderSharers(entry);
+            List<ModelEntry> sharers = installedSharers(canonDir, entry);
             if (!sharers.isEmpty()) {
                 long sum = 0L;
                 for (String rel : ownFiles(entry, sharers)) {
@@ -1059,6 +1066,18 @@ final class ModelCatalog {
         } catch (IOException e) {
             return 0L;
         }
+    }
+
+    /**
+     * Other built-in models in {@code entry}'s folder that are actually installed in {@code dir}.
+     * Only these keep shared files alive on delete; when none is installed the whole folder goes.
+     */
+    static List<ModelEntry> installedSharers(File dir, ModelEntry entry) {
+        List<ModelEntry> out = new ArrayList<>();
+        for (ModelEntry o : folderSharers(entry)) {
+            if (isInstalledDir(dir, o)) out.add(o);
+        }
+        return out;
     }
 
     /** Other built-in models stored in the same folder as {@code entry}. */

@@ -207,6 +207,55 @@ public final class ModelCatalogTest {
         } finally {
             deleteRecursively(ext);
         }
+
+        // Twinplane with base shards, with Sinkguard installed: the shards stay for Sinkguard, but
+        // Twinplane must no longer count as installed after its delete.
+        ext = Files.createTempDirectory("sgcat2").toFile();
+        try {
+            File dir = writeTwinplaneWithShards(ext, twin);
+            File sgPack = new File(dir, "experts_sg.bin");
+            TernaryBodyPackTest.writeValidExpertPackFile(sgPack);
+            TernaryBodyPackTest.writeValidLoraFile(new File(dir, "lora_sg.safetensors"));
+            TernaryBodyPackTest.writeValidRouterFile(new File(dir, "router_sg.safetensors"));
+            check(ModelCatalog.isInstalled(ext, twin) && ModelCatalog.isInstalled(ext, sg), "both installed (with shards)");
+            ModelCatalog.deleteModelFiles(ext, twin);
+            check(new File(dir, "model-00011-of-00011.safetensors").isFile() && sgPack.isFile(),
+                    "shards and sinkguard pack survive a twinplane delete while sinkguard is installed");
+            check(ModelCatalog.isInstalled(ext, sg), "sinkguard still installed after twinplane delete (with shards)");
+            check(!ModelCatalog.isInstalled(ext, twin), "twinplane not installed after its delete, even with shards left");
+            check(ModelCatalog.deleteModelFiles(ext, twin) == 0L, "a second twinplane delete frees nothing");
+        } finally {
+            deleteRecursively(ext);
+        }
+
+        // Twinplane alone (Sinkguard never installed): delete removes the whole folder, shards included.
+        ext = Files.createTempDirectory("sgcat3").toFile();
+        try {
+            File dir = writeTwinplaneWithShards(ext, twin);
+            check(ModelCatalog.isInstalled(ext, twin) && !ModelCatalog.isInstalled(ext, sg), "twinplane alone installed");
+            long expected = ModelCatalog.deletableBytes(ext, twin);
+            long freed = ModelCatalog.deleteModelFiles(ext, twin);
+            check(expected > 0L && freed == expected, "twinplane-alone delete frees what deletableBytes reported");
+            check(!dir.exists(), "twinplane-alone delete removes the whole folder, shards included");
+            check(!ModelCatalog.isInstalled(ext, twin), "twinplane not installed after delete");
+        } finally {
+            deleteRecursively(ext);
+        }
+    }
+
+    /** Writes a Twinplane install with base files and shards (index + last shard) into {@code ext}. */
+    private static File writeTwinplaneWithShards(File ext, ModelCatalog.ModelEntry twin) throws Exception {
+        File dir = new File(ext, twin.folder);
+        check(dir.mkdirs(), "mkdir model folder");
+        Files.write(new File(dir, "config.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(dir, "tokenizer.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(dir, "model.safetensors.index.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(dir, "model-00011-of-00011.safetensors").toPath(), new byte[4096]);
+        TernaryBodyPackTest.writeValidExpertPackFile(new File(dir, "experts_ts.bin"));
+        TernaryBodyPackTest.writeValidBodyFile(new File(dir, "body_ts.bin"));
+        TernaryBodyPackTest.writeValidLoraFile(new File(dir, "lora_tw_r1.safetensors"));
+        TernaryBodyPackTest.writeValidHereticFile(new File(dir, "heretic_experts.tshe"));
+        return dir;
     }
 
     private static void testManifestParsingAndValidation() throws Exception {
