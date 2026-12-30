@@ -1,0 +1,104 @@
+#version 450
+#include "common.glsl"
+
+// Fused shared expert Q8 gate + up + LoRA B_gate/B_up + SwiGLU (for TF_VK_Q4=0 fallback).
+// Dispatch: ((N + 7) / 8, n_tok, 1) with 64 threads/group.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint LORA_BF16 = 0u;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };
+layout(set = 0, binding = 1) readonly buffer WgBuf { uint8_t WG[]; };
+layout(set = 0, binding = 2) readonly buffer SgBuf { uint16_t SG[]; };
+layout(set = 0, binding = 3) readonly buffer BgBuf { uint16_t BG[]; };
+layout(set = 0, binding = 4) readonly buffer WuBuf { uint8_t WU[]; };
+layout(set = 0, binding = 5) readonly buffer SuBuf { uint16_t SU[]; };
+layout(set = 0, binding = 6) readonly buffer BuBuf { uint16_t BU[]; };
+layout(set = 0, binding = 7) writeonly buffer YBuf { uint16_t Y[]; };
+layout(set = 0, binding = 8) readonly buffer LoraWBuf { uint LORA_W[]; };
+layout(set = 0, binding = 9) readonly buffer LoraHBuf { float LORA_H[]; };
+
+layout(push_constant) uniform PC {
+    uint n;       // 512
+    uint k;       // 2048
+    uint n_tok;   // >= 1
+    uint ranks;   // packed: low 16 bits = rank_gate, high 16 bits = rank_up
+    uint bg_off;  // float offset of B_gate [n, rank_g] (0xFFFFFFFFu if absent)
+    uint bu_off;  // float offset of B_up   [n, rank_u] (0xFFFFFFFFu if absent)
+    uint hg_off;  // float offset of H_gate [n_tok, rank_g]
+    uint hu_off;  // float offset of H_up   [n_tok, rank_u]
+} pc;
+
+float load_lw(uint idx) {
+    if (LORA_BF16 != 0u) {
+        uint w = LORA_W[idx >> 1u];
+        return uintBitsToFloat(((idx & 1u) == 0u) ? ((w & 0xffffu) << 16u) : (w & 0xffff0000u));
+    }
+    return uintBitsToFloat(LORA_W[idx]);
+}
+
+void main() {
+    uint tok = gl_WorkGroupID.y;
+    if (tok >= pc.n_tok) return;
+    uint warp = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint col0 = (gl_WorkGroupID.x * 2u + warp) * 4u;
+    if (col0 >= pc.n) return;
+    uint K = pc.k;
+    uint G = K >> 6u;
+    uint x_base = tok * K;
+
+    float tg[4] = float[4](0.0, 0.0, 0.0, 0.0);
+    float tu[4] = float[4](0.0, 0.0, 0.0, 0.0);
+
+    for (uint g = 0u; g < G; ++g) {
+        uint k0 = (g << 6u) + lane;
+        uint k1 = k0 + 32u;
+        float a0 = bf(X[x_base + k0]);
+        float a1 = bf(X[x_base + k1]);
+        for (uint j = 0u; j < 4u; ++j) {
+            uint c = min(col0 + j, pc.n - 1u);
+            uint gi = c * G + g;
+            float scg = bf(SG[gi]), big = bf(BG[gi]);
+            tg[j] = fma(a1, fma(float(uint(WG[c * K + k1])), scg, big), fma(a0, fma(float(uint(WG[c * K + k0])), scg, big), tg[j]));
+            float scu = bf(SU[gi]), biu = bf(BU[gi]);
+            tu[j] = fma(a1, fma(float(uint(WU[c * K + k1])), scu, biu), fma(a0, fma(float(uint(WU[c * K + k0])), scu, biu), tu[j]));
+        }
+    }
+    uint rank_g = pc.ranks & 0xffffu;
+    uint rank_u = pc.ranks >> 16u;
+    if (pc.bg_off != 0xffffffffu) {
+        uint hbase = pc.hg_off + tok * rank_g;
+        for (uint r = lane; r < rank_g; r += 32u) {
+            float hv = LORA_H[hbase + r];
+            for (uint j = 0u; j < 4u; ++j) {
+                uint c = min(col0 + j, pc.n - 1u);
+                tg[j] = fma(load_lw(pc.bg_off + c * rank_g + r), hv, tg[j]);
+            }
+        }
+    }
+    if (pc.bu_off != 0xffffffffu) {
+        uint hbase = pc.hu_off + tok * rank_u;
+        for (uint r = lane; r < rank_u; r += 32u) {
+            float hv = LORA_H[hbase + r];
+            for (uint j = 0u; j < 4u; ++j) {
+                uint c = min(col0 + j, pc.n - 1u);
+                tu[j] = fma(load_lw(pc.bu_off + c * rank_u + r), hv, tu[j]);
+            }
+        }
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        tg[j] = xor_reduce32(tg[j]);
+        tu[j] = xor_reduce32(tu[j]);
+    }
+    if (lane == 0u) {
+        uint y_base = tok * pc.n;
+        for (uint j = 0u; j < 4u; ++j) {
+            if (col0 + j < pc.n) {
+                float gv = bf(to_bf16(tg[j]));
+                float uv = bf(to_bf16(tu[j]));
+                Y[y_base + col0 + j] = to_bf16(cut(tf_silu(gv)) * uv);
+            }
+        }
+    }
+}

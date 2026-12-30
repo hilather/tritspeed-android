@@ -76,7 +76,43 @@ enum {
     VK_PIPE_HERETIC_COL_SCALE = 70,
     VK_PIPE_GDN_RECUR_CHUNK16 = 71,
     VK_PIPE_GDN_RECUR_CHUNK32 = 72,
-    VK_PIPE_COUNT = 73
+    VK_PIPE_TS_SC_PROJ_M2 = 73,
+    VK_PIPE_TS_GATE_UP_M2_SC = 74,
+    VK_PIPE_TS_DOWN_M2_SC = 75,
+    VK_PIPE_TS_SC_PROJ_MB = 76,
+    VK_PIPE_TS_GATE_UP_MB_SC = 77,
+    VK_PIPE_TS_DOWN_MB_SC = 78,
+    VK_PIPE_TS_QUANT_I8 = 79,
+    VK_PIPE_TS_ROT_BF16_Q8 = 80,
+    VK_PIPE_TS_ROT_F32_Q8 = 81,
+    VK_PIPE_TS_ROT_F32_PAIRS_Q8 = 82,
+    VK_PIPE_TS_GATE_UP_IDOT_V2_MB = 83,
+    VK_PIPE_TS_DOWN_IDOT_V2_MB = 84,
+    VK_PIPE_TS_GATE_UP_IDOT_V2_MB_SC = 85,
+    VK_PIPE_TS_DOWN_IDOT_V2_MB_SC = 86,
+    VK_PIPE_QSA_ATTN_CHUNK_MB = 87,
+    VK_PIPE_Q4_QUANT_BF16_I8 = 88,
+    VK_PIPE_Q4_DECODE_S8 = 89,
+    VK_PIPE_Q4_COOP_S8_GEMM = 90,
+    VK_PIPE_TS_ROT_F32_PAIRS = 91,
+    VK_PIPE_TS_ROT_F32_PAIRS_F32_Q8 = 92,
+    VK_PIPE_TS_QUANT_I8_PAIRS = 93,
+    VK_PIPE_QSA_ATTN_CHUNK_MB_SG64 = 94,
+    VK_PIPE_Q4_GEMV_SN64_MB = 95,
+    VK_PIPE_QSA_PACK_Q_F16 = 96,
+    VK_PIPE_QSA_PACK_KV_F16 = 97,
+    VK_PIPE_QSA_ATTN_COOP_F16 = 98,
+    VK_PIPE_LORA_A = 99,
+    VK_PIPE_LORA_B_ADD = 100,
+    VK_PIPE_SHARED_GUA_Q4_LORA = 101,
+    VK_PIPE_SHARED_GUA_LORA = 102,
+    VK_PIPE_GDN_RECUR_M2_DYN = 103,
+    VK_PIPE_LORA_A_PAIR = 104,
+    VK_PIPE_SHARED_GUA_Q4_M2_LORA = 105,
+    VK_PIPE_Q4_GEMV_M2_LORA = 106,
+    VK_PIPE_HC_WB_NORM_M2_LORA = 107,
+    VK_PIPE_GDN_RECUR_M2_LORA = 108,
+    VK_PIPE_COUNT = 109
 };
 
 typedef struct TfVkSpv {
@@ -87,7 +123,23 @@ typedef struct TfVkSpv {
 } TfVkSpv;
 
 void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count);
+/* Open an ephemeral Vulkan context for self-tests / probes: skips NULL-word pipe slots,
+ * skips persistent pipeline cache I/O, and uses smaller 16 MB slabs. */
+void *tf_vk_l0_open_ephemeral(const TfVkSpv *pipes, uint32_t pipe_count);
 void tf_vk_l0_close(void *ctx);
+int tf_vk_l0_has_idot4x8(void *ctx);
+int tf_vk_l0_has_coop_s8_body(void *ctx);
+int tf_vk_l0_has_sg64(void *ctx);
+int tf_vk_l0_has_coop_f16_attn(void *ctx);
+int tf_vk_l0_has_dyn_ssbo(void *ctx);
+uint64_t tf_vk_l0_min_ssbo_align(void *ctx);
+/* Compile a lazy compute pipeline without specialization constants. Returns 0 on success. */
+int tf_vk_l0_compile_pipe(void *ctx, uint32_t pipe_id);
+/* Compile (or recompile) a lazy compute pipeline with specialization constant_id=0 set to spec_u32. */
+int tf_vk_l0_compile_pipe_spec_u32(void *ctx, uint32_t pipe_id, uint32_t spec_u32);
+/* Persist any newly compiled (lazy) pipelines into TF_VK_PIPELINE_CACHE_DIR and emit VK_PIPE_LAZY_TIMING.
+ * Returns 1 if an updated cache file was written, 0 otherwise. */
+int tf_vk_l0_flush_pipe_cache(void *ctx);
 
 /* Allocate a persistently mapped HOST_VISIBLE|HOST_COHERENT storage buffer. Returns handle >= 0 or -1. */
 int32_t tf_vk_l0_alloc(void *ctx, size_t bytes, void **out_mapped);
@@ -106,6 +158,14 @@ void tf_vk_l0_dispatch(void *ctx, uint32_t pipe_id, int32_t set_id,
 void tf_vk_l0_dispatch_nb(void *ctx, uint32_t pipe_id, int32_t set_id,
                           const void *pc, uint32_t pc_bytes,
                           uint32_t gx, uint32_t gy, uint32_t gz);
+void tf_vk_l0_dispatch_dyn(void *ctx, uint32_t pipe_id, int32_t set_id,
+                           const uint32_t *dyn_offsets, uint32_t dyn_count,
+                           const void *pc, uint32_t pc_bytes,
+                           uint32_t gx, uint32_t gy, uint32_t gz);
+void tf_vk_l0_dispatch_dyn_nb(void *ctx, uint32_t pipe_id, int32_t set_id,
+                              const uint32_t *dyn_offsets, uint32_t dyn_count,
+                              const void *pc, uint32_t pc_bytes,
+                              uint32_t gx, uint32_t gy, uint32_t gz);
 void tf_vk_l0_dispatch_ind_nb(void *ctx, uint32_t pipe_id, int32_t set_id,
                               const void *pc, uint32_t pc_bytes,
                               int32_t ind_buf_id, uint64_t ind_off);

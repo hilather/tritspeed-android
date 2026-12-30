@@ -1,0 +1,177 @@
+#version 450
+#include "common.glsl"
+
+// Specialized M=2 fused shared expert Q4 group-64 gate + up + LoRA B_gate/B_up + SwiGLU.
+// Matches shared_gate_up_act_q4_m2.comp throughput (8 outputs/WG, 2 outputs/16-lane sub-warp,
+// shared X8 loads across 2 rows, zero cnt branches) + caches LoRA H in shared memory.
+// 100% bit-for-bit identical (0-bit diff) to shared_gate_up_act_q4_lora.comp for n_tok == 2!
+// Dispatch: ((N + 7) / 8, 1, 1) with 64 threads/group (4 subgroups of 16, 2 outputs/sub).
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint LORA_BF16 = 0u;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uvec4 X8[]; };
+layout(set = 0, binding = 1) readonly buffer WgBuf { uint WG8[]; };
+layout(set = 0, binding = 2) readonly buffer SgBuf { uint16_t SG[]; };
+layout(set = 0, binding = 3) readonly buffer BgBuf { uint16_t BG[]; };
+layout(set = 0, binding = 4) readonly buffer WuBuf { uint WU8[]; };
+layout(set = 0, binding = 5) readonly buffer SuBuf { uint16_t SU[]; };
+layout(set = 0, binding = 6) readonly buffer BuBuf { uint16_t BU[]; };
+layout(set = 0, binding = 7) writeonly buffer YBuf { uint16_t Y[]; };
+layout(set = 0, binding = 8) readonly buffer LoraWBuf { uint LORA_W[]; };
+layout(set = 0, binding = 9) readonly buffer LoraHBuf { float LORA_H[]; };
+
+layout(push_constant) uniform PC {
+    uint n;       // MI = 512
+    uint k;       // D = 2048
+    uint n_tok;   // 2
+    uint ranks;   // packed: low 16 bits = rank_gate, high 16 bits = rank_up
+    uint bg_off;  // element offset of B_gate [n, rank_g] in LORA_W (0xFFFFFFFFu if absent)
+    uint bu_off;  // element offset of B_up   [n, rank_u] in LORA_W (0xFFFFFFFFu if absent)
+    uint hg_off;  // float offset of H_gate [2, rank_g] in LORA_H
+    uint hu_off;  // float offset of H_up   [2, rank_u] in LORA_H
+} pc;
+
+shared float sh_hg0[64];
+shared float sh_hg1[64];
+shared float sh_hu0[64];
+shared float sh_hu1[64];
+
+float load_lw(uint idx) {
+    if (LORA_BF16 != 0u) {
+        uint w = LORA_W[idx >> 1u];
+        return uintBitsToFloat(((idx & 1u) == 0u) ? ((w & 0xffffu) << 16u) : (w & 0xffff0000u));
+    }
+    return uintBitsToFloat(LORA_W[idx]);
+}
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void dot8_q4_m2(uint w8, float sc, float bi, float asum, float bsum,
+                float a0, float a1, float a2, float a3, float a4, float a5, float a6, float a7,
+                float b0, float b1, float b2, float b3, float b4, float b5, float b6, float b7,
+                inout float t, inout float u) {
+    float f0 = float(w8 & 15u);
+    float f1 = float((w8 >> 4u) & 15u);
+    float f2 = float((w8 >> 8u) & 15u);
+    float f3 = float((w8 >> 12u) & 15u);
+    float f4 = float((w8 >> 16u) & 15u);
+    float f5 = float((w8 >> 20u) & 15u);
+    float f6 = float((w8 >> 24u) & 15u);
+    float f7 = float(w8 >> 28u);
+    float s0 = fma(f7, a7, fma(f6, a6, fma(f5, a5, fma(f4, a4, fma(f3, a3, fma(f2, a2, fma(f1, a1, f0 * a0)))))));
+    float s1 = fma(f7, b7, fma(f6, b6, fma(f5, b5, fma(f4, b4, fma(f3, b3, fma(f2, b2, fma(f1, b1, f0 * b0)))))));
+    t += fma(s0, sc, bi * asum);
+    u += fma(s1, sc, bi * bsum);
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint rank_g = pc.ranks & 0xffffu;
+    uint rank_u = pc.ranks >> 16u;
+    if (pc.bg_off != 0xffffffffu && tid < rank_g) {
+        sh_hg0[tid] = LORA_H[pc.hg_off + tid];
+        sh_hg1[tid] = LORA_H[pc.hg_off + rank_g + tid];
+    }
+    if (pc.bu_off != 0xffffffffu && tid < rank_u) {
+        sh_hu0[tid] = LORA_H[pc.hu_off + tid];
+        sh_hu1[tid] = LORA_H[pc.hu_off + rank_u + tid];
+    }
+    barrier();
+
+    uint sub = tid >> 4u;  // 0..3
+    uint lane = tid & 15u; // 0..15
+    uint col0 = (gl_WorkGroupID.x * 4u + sub) * 2u;
+    if (col0 >= pc.n) return;
+    uint K8 = pc.k >> 3u;
+    uint G = pc.k >> 6u;
+    uint G2 = pc.k >> 7u;
+    uint half_g = lane >> 3u;
+
+    uint c0 = col0;
+    uint c1 = min(col0 + 1u, pc.n - 1u);
+
+    float tg0_0 = 0.0, tu0_0 = 0.0, tg1_0 = 0.0, tu1_0 = 0.0;
+    float tg0_1 = 0.0, tu0_1 = 0.0, tg1_1 = 0.0, tu1_1 = 0.0;
+
+    for (uint g2 = 0u; g2 < G2; ++g2) {
+        uint x_idx = (g2 << 4u) + lane;
+        uvec4 xv = X8[x_idx];
+        float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u); float a1 = uintBitsToFloat(xv.x & 0xffff0000u);
+        float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u); float a3 = uintBitsToFloat(xv.y & 0xffff0000u);
+        float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u); float a5 = uintBitsToFloat(xv.z & 0xffff0000u);
+        float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u); float a7 = uintBitsToFloat(xv.w & 0xffff0000u);
+        float asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
+
+        uvec4 yv = X8[K8 + x_idx];
+        float b0 = uintBitsToFloat((yv.x & 0xffffu) << 16u); float b1 = uintBitsToFloat(yv.x & 0xffff0000u);
+        float b2 = uintBitsToFloat((yv.y & 0xffffu) << 16u); float b3 = uintBitsToFloat(yv.y & 0xffff0000u);
+        float b4 = uintBitsToFloat((yv.z & 0xffffu) << 16u); float b5 = uintBitsToFloat(yv.z & 0xffff0000u);
+        float b6 = uintBitsToFloat((yv.w & 0xffffu) << 16u); float b7 = uintBitsToFloat(yv.w & 0xffff0000u);
+        float bsum = ((b0 + b1) + (b2 + b3)) + ((b4 + b5) + (b6 + b7));
+
+        uint w_off = (g2 << 4u) + lane;
+        uint g = (g2 << 1u) + half_g;
+
+        uint gi0 = c0 * G + g; uint woff0 = c0 * K8 + w_off;
+        uint wg0 = WG8[woff0]; float scg0 = bf(SG[gi0]), big0 = bf(BG[gi0]);
+        uint wu0 = WU8[woff0]; float scu0 = bf(SU[gi0]), biu0 = bf(BU[gi0]);
+        uint gi1 = c1 * G + g; uint woff1 = c1 * K8 + w_off;
+        uint wg1 = WG8[woff1]; float scg1 = bf(SG[gi1]), big1 = bf(BG[gi1]);
+        uint wu1 = WU8[woff1]; float scu1 = bf(SU[gi1]), biu1 = bf(BU[gi1]);
+
+        dot8_q4_m2(wg0, scg0, big0, asum, bsum, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, tg0_0, tg0_1);
+        dot8_q4_m2(wu0, scu0, biu0, asum, bsum, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, tu0_0, tu0_1);
+        dot8_q4_m2(wg1, scg1, big1, asum, bsum, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, tg1_0, tg1_1);
+        dot8_q4_m2(wu1, scu1, biu1, asum, bsum, a0, a1, a2, a3, a4, a5, a6, a7, b0, b1, b2, b3, b4, b5, b6, b7, tu1_0, tu1_1);
+    }
+
+    if (pc.bg_off != 0xffffffffu) {
+        uint brow0 = pc.bg_off + c0 * rank_g;
+        uint brow1 = pc.bg_off + c1 * rank_g;
+        for (uint r = lane; r < rank_g; r += 16u) {
+            float hg0 = sh_hg0[r];
+            float hg1 = sh_hg1[r];
+            float bv0 = load_lw(brow0 + r);
+            float bv1 = load_lw(brow1 + r);
+            tg0_0 = fma(bv0, hg0, tg0_0);
+            tg0_1 = fma(bv0, hg1, tg0_1);
+            tg1_0 = fma(bv1, hg0, tg1_0);
+            tg1_1 = fma(bv1, hg1, tg1_1);
+        }
+    }
+    if (pc.bu_off != 0xffffffffu) {
+        uint brow0 = pc.bu_off + c0 * rank_u;
+        uint brow1 = pc.bu_off + c1 * rank_u;
+        for (uint r = lane; r < rank_u; r += 16u) {
+            float hu0 = sh_hu0[r];
+            float hu1 = sh_hu1[r];
+            float bv0 = load_lw(brow0 + r);
+            float bv1 = load_lw(brow1 + r);
+            tu0_0 = fma(bv0, hu0, tu0_0);
+            tu0_1 = fma(bv0, hu1, tu0_1);
+            tu1_0 = fma(bv1, hu0, tu1_0);
+            tu1_1 = fma(bv1, hu1, tu1_1);
+        }
+    }
+
+    tg0_0 = xor_reduce16(tg0_0); tu0_0 = xor_reduce16(tu0_0);
+    tg0_1 = xor_reduce16(tg0_1); tu0_1 = xor_reduce16(tu0_1);
+    tg1_0 = xor_reduce16(tg1_0); tu1_0 = xor_reduce16(tu1_0);
+    tg1_1 = xor_reduce16(tg1_1); tu1_1 = xor_reduce16(tu1_1);
+
+    if (lane == 0u) {
+        Y[c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg0_0)))) * bf(to_bf16(tu0_0)));
+        Y[pc.n + c0] = to_bf16(cut(tf_silu(bf(to_bf16(tg0_1)))) * bf(to_bf16(tu0_1)));
+        if (col0 + 1u < pc.n) {
+            Y[c1] = to_bf16(cut(tf_silu(bf(to_bf16(tg1_0)))) * bf(to_bf16(tu1_0)));
+            Y[pc.n + c1] = to_bf16(cut(tf_silu(bf(to_bf16(tg1_1)))) * bf(to_bf16(tu1_1)));
+        }
+    }
+}

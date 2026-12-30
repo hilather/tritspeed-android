@@ -1,0 +1,189 @@
+#version 450
+#include "common.glsl"
+#include "gdn_recur_pair.glsl"
+
+// Batch-2 (M=2) GDN Part 2 with fused in_proj_z LoRA B epilogue!
+// Eliminates standalone lora_b_add dispatch + barrier + b_gdn_in RMW for all 30 DeltaNet layers.
+// Loads sh_lh0/sh_lh1 before the existing barrier (0 extra barriers, 0 WAR hazards) and reads B_T with
+// 100% coalesced 512B bursts across 128 threads/WG.
+// 100% bit-for-bit identical (0-bit diff) to lora_b_add(in_proj_z) followed by gdn_recur_m2.comp!
+// Dispatch: (values, 1, 1) = (32, 1, 1) with 128 threads/group.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint LORA_BF16 = 0u;
+
+layout(set = 0, binding = 0) readonly buffer XBuf { uint16_t X[]; };       // [2 * x_stride]
+layout(set = 0, binding = 1) readonly buffer FrontBuf { float FRONT[]; }; // [2 * ch]
+layout(set = 0, binding = 2) buffer StateBuf { float STATE[]; };          // [2 * values * 128 * 128]
+layout(set = 0, binding = 3) readonly buffer AlogBuf { float ALOG[]; };   // [values]
+layout(set = 0, binding = 4) readonly buffer DtBuf { float DT[]; };       // [values]
+layout(set = 0, binding = 5) readonly buffer NormBuf { float NORM[]; };   // [128]
+layout(set = 0, binding = 6) writeonly buffer OutBuf { uint16_t OUT[]; }; // [2 * values * 128]
+layout(set = 0, binding = 7) buffer UndoBuf { float UNDO[]; };            // [values * 260]
+layout(set = 0, binding = 8) readonly buffer LoraWBuf { uint LORA_W[]; }; // B_T [rank, values*128]
+layout(set = 0, binding = 9) readonly buffer LoraHBuf { float LORA_H[]; }; // H [2, rank]
+
+layout(push_constant) uniform PC {
+    uint keys;          // 16
+    uint values;        // 32
+    uint gate_sigmoid;  // 1 = sigmoid, 0 = silu
+    uint norm_mid_bf16; // 1 = true
+    float eps;
+    uint cur_bank;      // 0 or 1
+    uint x_stride;      // element stride between token 0 and token 1 in X
+    uint has_pending;   // 1 if previous step was rejected and UNDO holds S_prev -> S_0
+    uint lora_rank;     // LoRA rank (<= 64)
+    uint lora_b_off;    // element offset of B_T [rank, values*128] (0xFFFFFFFFu = no LoRA)
+    uint lora_h_off;    // float offset of H [2, rank]
+} pc;
+
+shared float sh_q0[128];
+shared float sh_k0[128];
+shared float sh_q1[128];
+shared float sh_k1[128];
+shared float sh_pk[128];
+shared float sh_ys0[4];
+shared float sh_ys1[4];
+shared float sh_lh0[64];
+shared float sh_lh1[64];
+
+float load_lw(uint idx) {
+    if (LORA_BF16 != 0u) {
+        uint w = LORA_W[idx >> 1u];
+        return uintBitsToFloat(((idx & 1u) == 0u) ? ((w & 0xffffu) << 16u) : (w & 0xffff0000u));
+    }
+    return uintBitsToFloat(LORA_W[idx]);
+}
+
+void main() {
+    uint d = gl_LocalInvocationID.x; // 0..127
+    uint head = gl_WorkGroupID.x;    // 0..31
+    uint ch = pc.keys * 256u + pc.values * 128u;
+    uint kh = head / (pc.values / pc.keys);
+    uint undo_base = head * 260u;
+
+    sh_q0[d] = FRONT[kh * 128u + d];
+    sh_k0[d] = FRONT[pc.keys * 128u + kh * 128u + d];
+    sh_q1[d] = FRONT[ch + kh * 128u + d];
+    sh_k1[d] = FRONT[ch + pc.keys * 128u + kh * 128u + d];
+    float p_decay = 1.0;
+    float p_corr = 0.0;
+    if (pc.has_pending != 0u) {
+        p_decay = UNDO[undo_base];
+        sh_pk[d] = UNDO[undo_base + 1u + d];
+        p_corr = UNDO[undo_base + 129u + d];
+    }
+    if (pc.lora_b_off != 0xffffffffu && d < pc.lora_rank) {
+        sh_lh0[d] = LORA_H[pc.lora_h_off + d];
+        sh_lh1[d] = LORA_H[pc.lora_h_off + pc.lora_rank + d];
+    }
+    barrier();
+
+    float alog = exp(ALOG[head]);
+    float dt = DT[head];
+
+    GDN_RECUR_PAIR_SCALARS(
+        ch + pc.values * 129u + head,
+        ch + pc.values * 128u + head,
+        2u * pc.keys * 128u + head * 128u + d,
+        pc.x_stride + ch + pc.values * 129u + head,
+        pc.x_stride + ch + pc.values * 128u + head,
+        ch + 2u * pc.keys * 128u + head * 128u + d
+    )
+
+    uint bank_elems = pc.values * 128u * 128u;
+    uint cur_base = pc.cur_bank * bank_elems + head * 128u * 128u;
+    uint alt_base = (1u - pc.cur_bank) * bank_elems + head * 128u * 128u;
+
+    float dot_k0_k1 = 0.0;
+    float p0_raw = 0.0;
+    float p1_s0 = 0.0;
+    float y0 = 0.0;
+    float y1 = 0.0;
+    float correction0, correction1;
+
+    if (pc.has_pending == 0u) {
+        GDN_RECUR_PAIR_PASS1_PASS2(cur_base, alt_base)
+    } else {
+        for (uint j = 0u; j < 128u; ++j) {
+            uint off = j * 128u + d;
+            float s0 = fma(STATE[cur_base + off], p_decay, sh_pk[j] * p_corr);
+            STATE[cur_base + off] = s0;
+            float k0j = sh_k0[j];
+            float k1j = sh_k1[j];
+            dot_k0_k1 = fma(k0j, k1j, dot_k0_k1);
+            p0_raw = fma(s0, k0j, p0_raw);
+            p1_s0 = fma(s0, k1j, p1_s0);
+        }
+        float predicted0 = p0_raw * decay0;
+        correction0 = (vd0 - predicted0) * beta0;
+        float predicted1 = fma(p1_s0 * decay0, decay1, (dot_k0_k1 * correction0) * decay1);
+        correction1 = (vd1 - predicted1) * beta1;
+
+        for (uint j = 0u; j < 128u; ++j) {
+            uint off = j * 128u + d;
+            float s1 = fma(STATE[cur_base + off], decay0, sh_k0[j] * correction0);
+            y0 = fma(s1, sh_q0[j], y0);
+            float s2 = fma(s1, decay1, sh_k1[j] * correction1);
+            STATE[alt_base + off] = s2;
+            y1 = fma(s2, sh_q1[j], y1);
+        }
+    }
+
+    if (d == 0u) UNDO[undo_base] = decay0;
+    UNDO[undo_base + 1u + d] = sh_k0[d];
+    UNDO[undo_base + 129u + d] = correction0;
+
+    float yf0 = bf(to_bf16(y0));
+    float yf1 = bf(to_bf16(y1));
+    uint lane = d & 31u;
+    uint warp = d >> 5u;
+    float s0 = xor_reduce32(yf0 * yf0);
+    float s1 = xor_reduce32(yf1 * yf1);
+    if (lane == 0u) {
+        sh_ys0[warp] = s0;
+        sh_ys1[warp] = s1;
+    }
+    barrier();
+    float ss0 = (sh_ys0[0] + sh_ys0[1]) + (sh_ys0[2] + sh_ys0[3]);
+    float ss1 = (sh_ys1[0] + sh_ys1[1]) + (sh_ys1[2] + sh_ys1[3]);
+    float inv0 = 1.0 / sqrt(ss0 / 128.0 + pc.eps);
+    float inv1 = 1.0 / sqrt(ss1 / 128.0 + pc.eps);
+    float norm_d = NORM[d];
+    float w0 = cut(yf0 * inv0) * norm_d;
+    float w1 = cut(yf1 * inv1) * norm_d;
+    if (pc.norm_mid_bf16 != 0u) {
+        w0 = cut(w0);
+        w1 = cut(w1);
+    }
+
+    uint out_stride = pc.values * 128u;
+    uint z_j = head * 128u + d;
+    float z0 = bf(X[ch + z_j]);
+    float z1 = bf(X[pc.x_stride + ch + z_j]);
+    if (pc.lora_b_off != 0xffffffffu) {
+        float d0 = 0.0;
+        float d1 = 0.0;
+        uint r4 = pc.lora_rank & ~3u;
+        for (uint r = 0u; r < r4; r += 4u) {
+            float b0 = load_lw(pc.lora_b_off + (r + 0u) * out_stride + z_j);
+            float b1 = load_lw(pc.lora_b_off + (r + 1u) * out_stride + z_j);
+            float b2 = load_lw(pc.lora_b_off + (r + 2u) * out_stride + z_j);
+            float b3 = load_lw(pc.lora_b_off + (r + 3u) * out_stride + z_j);
+            d0 = fma(b3, sh_lh0[r + 3u], fma(b2, sh_lh0[r + 2u], fma(b1, sh_lh0[r + 1u], fma(b0, sh_lh0[r + 0u], d0))));
+            d1 = fma(b3, sh_lh1[r + 3u], fma(b2, sh_lh1[r + 2u], fma(b1, sh_lh1[r + 1u], fma(b0, sh_lh1[r + 0u], d1))));
+        }
+        for (uint r = r4; r < pc.lora_rank; ++r) {
+            float bv = load_lw(pc.lora_b_off + r * out_stride + z_j);
+            d0 = fma(bv, sh_lh0[r], d0);
+            d1 = fma(bv, sh_lh1[r], d1);
+        }
+        z0 = bf(to_bf16(z0 + d0));
+        z1 = bf(to_bf16(z1 + d1));
+    }
+
+    float g0 = pc.gate_sigmoid != 0u ? tf_sigmoid(z0) : tf_silu(z0);
+    float g1 = pc.gate_sigmoid != 0u ? tf_sigmoid(z1) : tf_silu(z1);
+    OUT[z_j] = to_bf16(w0 * g0);
+    OUT[out_stride + z_j] = to_bf16(w1 * g1);
+}
