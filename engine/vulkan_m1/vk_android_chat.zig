@@ -438,6 +438,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const want_exp_bits: u8 = engine_mod.envExpBits();
     const want_hmx: bool = engine_mod.envHmxPrefill();
     const want_chunk: u32 = engine_mod.envPrefillChunk();
+    const want_layer_major: u32 = engine_mod.envPrefillLayerMajor();
     const want_cache_mb: ?usize = engine_mod.envCacheMb();
     const want_cache_reserve_mb: usize = engine_mod.envCacheReserveMb();
     const want_cache_safe_clamp: bool = engine_mod.envCacheSafeClamp();
@@ -462,6 +463,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 existing.ec.exp_bits == want_exp_bits and
                 existing.want_hmx_prefill == want_hmx and
                 existing.want_prefill_chunk == want_chunk and
+                existing.want_prefill_layer_major == want_layer_major and
                 existing.want_cache_mb == want_cache_mb and
                 existing.want_cache_reserve_mb >= want_cache_reserve_mb and
                 existing.want_cache_safe_clamp == want_cache_safe_clamp and
@@ -621,11 +623,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         break :blk false;
     };
 
-    // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
-    // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
+    // Layer-major chunks (TF_VK_PREFILL_CHUNK / TF_VK_PREFILL_LAYER_MAJOR) cover every prompt token except the
+    // final step, which still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
     const loads_pre = eng.ec.loads;
     var chunked_tokens: usize = 0;
-    const chunk_max: usize = eng.prefillChunkTokens();
+    const sub_chunk_max: usize = eng.prefillChunkTokens();
+    const lm_max: usize = eng.prefillLayerMajorTokens();
+    const chunk_max: usize = if (lm_max > 0) lm_max else sub_chunk_max;
     var ck_i: usize = prefill_start;
     if (chunk_max > 0 and ids.len > prefill_start) {
         const n_new = ids.len - prefill_start;
@@ -634,7 +638,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         while (ck_i < body_end) {
             if (stopped.load(.acquire)) return;
             const n = @min(chunk_max, body_end - ck_i);
-            try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
+            if (lm_max > 0 and n > sub_chunk_max) {
+                try eng.prefillLayerMajor(ids[ck_i .. ck_i + n], ids[ck_i + n]);
+            } else {
+                try eng.prefillChunk(ids[ck_i .. ck_i + n], ids[ck_i + n]);
+            }
             ck_i += n;
             const pace = read_pace_ms.load(.acquire);
             if (pace > 0 and ck_i < body_end) {
@@ -692,14 +700,15 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     const prefill_toks: u32 = @intCast(ids.len - prefill_start);
     const prefill_ms = (t_prefilled - t_loaded) / 1_000_000;
     const prefill_tps: f64 = if (prefill_ms > 0) @as(f64, @floatFromInt(prefill_toks)) * 1000.0 / @as(f64, @floatFromInt(prefill_ms)) else 0.0;
-    std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} chunked_tokens={d} prefill_expert_loads={d}\n", .{
+    std.debug.print("VK_CHAT_PROFILE load_ms={d} prefill_tokens={d} prefix_reused={d} prefill_ms={d} prefill_tps={d:.2} mtp={d} prefill_chunk={d} prefill_lm={d} chunked_tokens={d} prefill_expert_loads={d}\n", .{
         (t_loaded - t_load0) / 1_000_000,
         prefill_toks,
         prefill_start,
         prefill_ms,
         prefill_tps,
         @intFromBool(eng.has_mtp),
-        chunk_max,
+        sub_chunk_max,
+        lm_max,
         chunked_tokens,
         eng.ec.loads - loads_pre,
     });

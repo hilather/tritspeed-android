@@ -585,7 +585,7 @@ fail:
     return NULL;
 }
 
-int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
+static int32_t l0_alloc_impl(void *opaque, size_t bytes, void **out_mapped, int dedicated) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c || c->buf_count >= MAX_BUFS || bytes == 0) return -1;
     VkBuf b = {0};
@@ -615,7 +615,7 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
         }
     }
     if (idx == UINT32_MAX) { drop_buf(c, &b); return -1; }
-    if (mr.size < SLAB_BYTES) {
+    if (!dedicated && mr.size < SLAB_BYTES) {
         VkDeviceSize align = mr.alignment < 256 ? 256 : mr.alignment;
         int32_t sidx = -1;
         for (uint32_t s = 0; s < c->slab_count; ++s) {
@@ -663,6 +663,14 @@ int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
     c->bufs[id] = b;
     if (out_mapped) *out_mapped = b.mapped;
     return id;
+}
+
+int32_t tf_vk_l0_alloc(void *opaque, size_t bytes, void **out_mapped) {
+    return l0_alloc_impl(opaque, bytes, out_mapped, 0);
+}
+
+int32_t tf_vk_l0_alloc_dedicated(void *opaque, size_t bytes, void **out_mapped) {
+    return l0_alloc_impl(opaque, bytes, out_mapped, 1);
 }
 
 int32_t tf_vk_l0_make_set_ranged(void *opaque, uint32_t pipe_id, const int32_t *buf_ids,

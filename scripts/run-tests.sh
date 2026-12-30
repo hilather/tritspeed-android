@@ -243,6 +243,7 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     for tf in \
         engine/vulkan_m1/dry.zig \
         engine/vulkan_m1/heretic_edit.zig \
+        engine/vulkan_m1/layer_major.zig \
         engine/vulkan_m1/perf_runtime.zig \
         engine/vulkan_m1/ple_decode.zig \
         engine/vulkan_m1/think_template.zig \
@@ -255,6 +256,9 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
     "$out/vk_pipe_cache_test"
+    echo "c test tests/prefill_layer_major_test.c"
+    "$ZIG" cc -O2 -Wall -Wextra -Werror tests/prefill_layer_major_test.c -lm -o "$out/prefill_layer_major_test"
+    "$out/prefill_layer_major_test"
 else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2
     exit 1
