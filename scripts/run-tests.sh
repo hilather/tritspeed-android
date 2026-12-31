@@ -267,6 +267,19 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     echo "c test tests/vk_pipe_cache_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_pipe_cache_test.c -o "$out/vk_pipe_cache_test"
     "$out/vk_pipe_cache_test"
+    echo "c test tests/pf_queue_test.c"
+    "$ZIG" cc -O2 -Wall -Wextra -Werror -pthread tests/pf_queue_test.c engine/vulkan_m1/pf_queue.c -o "$out/pf_queue_test"
+    "$out/pf_queue_test"
+    echo "zig test engine/vulkan_m1/vk_engine.zig (pf queue)"
+    zig_src=engine/zig/src
+    "$ZIG" test -lc -I engine/vulkan_m1 engine/vulkan_m1/pf_queue.c --test-filter "pf queue" \
+        --dep qwen4 --dep hybrid_ngram -Mroot=engine/vulkan_m1/vk_engine.zig \
+        --dep core --dep hybrid_ngram --dep sys -Mqwen4=engine/zig/qwen4_family.zig \
+        -Mhybrid_ngram="$zig_src/families/flashnext/ngram_geometry.zig" \
+        --dep bf16_round --dep sys --dep profile --dep save_guard --dep checkpoint_config -Mcore="$zig_src/core/root.zig" \
+        -Mbf16_round="$zig_src/core/bf16_round.zig" -Msys="$zig_src/platform/sys.zig" \
+        -Mprofile="$zig_src/core/profile.zig" -Msave_guard="$zig_src/core/save_guard.zig" \
+        -Mcheckpoint_config="$zig_src/core/checkpoint_config.zig"
     if [ -f engine/vulkan_m1/shaders/spv/moe_ptq_gate_up_idot_v2_mb.spv ] && [ -f /usr/lib/libvulkan.so -o -f /usr/lib/x86_64-linux-gnu/libvulkan.so.1 -o -f /usr/lib/libvulkan.so.1 ]; then
         vk_inc=""
         if [ ! -f /usr/include/vulkan/vulkan.h ]; then

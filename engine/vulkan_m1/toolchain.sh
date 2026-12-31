@@ -99,6 +99,7 @@ build_harness() {
   compile_shaders
   write_libc 35 "$VK_OUT_DIR/libc35.txt"
   "$TOOL/bin/aarch64-linux-android35-clang" -O3 -c "$ROOT/vulkan_m1/vk_layer0.c" -o "$VK_OUT_DIR/vk_layer0.o"
+  "$TOOL/bin/aarch64-linux-android35-clang" -O3 -c "$ROOT/vulkan_m1/pf_queue.c" -o "$VK_OUT_DIR/pf_queue.o"
   "$ZIG" build-exe -O ReleaseFast \
     -target aarch64-linux-android \
     -mcpu baseline \
@@ -108,6 +109,7 @@ build_harness() {
     -L "$SYSROOT/usr/lib/aarch64-linux-android/35" \
     -lc -lvulkan \
     "$VK_OUT_DIR/vk_layer0.o" \
+    "$VK_OUT_DIR/pf_queue.o" \
     --dep qwen4 --dep hybrid_ngram \
     -Mroot="$ROOT/vulkan_m1/$1" \
     --dep core --dep hybrid_ngram --dep sys \
