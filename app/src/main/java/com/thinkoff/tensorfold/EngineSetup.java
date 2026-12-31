@@ -1190,13 +1190,13 @@ final class EngineSetup {
 
             String[] ka = clockHoldEnv(clockHold(c), coolMode(c));
             if (ka != null) {
-                Os.setenv("TF_VK_CPU_KEEPALIVE", ka[0], true);
-                Os.setenv("TF_VK_CPU_KEEPALIVE_DUTY", ka[1], true);
-                Os.setenv("TF_VK_CPU_KEEPALIVE_PERIOD_US", ka[2], true);
+                baselineSet(baselineTouched, "TF_VK_CPU_KEEPALIVE", ka[0]);
+                baselineSet(baselineTouched, "TF_VK_CPU_KEEPALIVE_DUTY", ka[1]);
+                baselineSet(baselineTouched, "TF_VK_CPU_KEEPALIVE_PERIOD_US", ka[2]);
             } else {
-                Os.unsetenv("TF_VK_CPU_KEEPALIVE");
-                Os.unsetenv("TF_VK_CPU_KEEPALIVE_DUTY");
-                Os.unsetenv("TF_VK_CPU_KEEPALIVE_PERIOD_US");
+                baselineUnset(baselineTouched, "TF_VK_CPU_KEEPALIVE");
+                baselineUnset(baselineTouched, "TF_VK_CPU_KEEPALIVE_DUTY");
+                baselineUnset(baselineTouched, "TF_VK_CPU_KEEPALIVE_PERIOD_US");
             }
 
             String eff = normalizeEffort(reasoningEffort);

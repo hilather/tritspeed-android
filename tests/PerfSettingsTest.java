@@ -46,7 +46,8 @@ public final class PerfSettingsTest {
     private static void testClockHoldWiring() throws Exception {
         String setup = readSource("app/src/main/java/com/thinkoff/tensorfold/EngineSetup.java");
         for (String v : new String[] {"TF_VK_CPU_KEEPALIVE", "TF_VK_CPU_KEEPALIVE_DUTY", "TF_VK_CPU_KEEPALIVE_PERIOD_US"}) {
-            check(setup.contains("Os.setenv(\"" + v + "\"") && setup.contains("Os.unsetenv(\"" + v + "\")"),
+            check((setup.contains("Os.setenv(\"" + v + "\"") || setup.contains("baselineSet(baselineTouched, \"" + v + "\""))
+                    && (setup.contains("Os.unsetenv(\"" + v + "\")") || setup.contains("baselineUnset(baselineTouched, \"" + v + "\")")),
                     "EngineSetup.apply must set " + v + " when on and unset it when off");
         }
         String layer0 = readSource("engine/vulkan_m1/vk_layer0.c");
