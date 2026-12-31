@@ -1370,6 +1370,25 @@ int tf_vk_l0_tl_begin_batch(void *opaque, uint32_t batch_idx,
         c->kprof_count = 0;
         vkCmdResetQueryPool(c->cur_cmd, c->kprof_pool, 0, c->kprof_cap * 2);
     }
+    /* This barrier carries both dependencies of a timeline sub-batch. Do not drop or narrow it.
+     *
+     * 1. Earlier sub-batches of the queue (B after A of one layer, A of layer k+1 after B of layer k). The first
+     *    scope of a barrier outside a render pass is every command earlier in submission order (spec,
+     *    vkCmdPipelineBarrier), and submission order runs across the VkSubmitInfos of a vkQueueSubmit ("Implicit
+     *    Synchronization Guarantees", submission order). COMPUTE/SHADER_WRITE as source therefore waits for all
+     *    earlier sub-batches and makes their writes visible. No semaphore between them is needed.
+     *
+     * 2. Host writes made after vkQueueSubmit (indirect grids, union lists, miss experts, PLE rows). "Host Write
+     *    Ordering Guarantees" does not cover them, and vkSignalSemaphore only orders them:
+     *      host write -> vkSignalSemaphore (its first scope is everything that happened before the call)
+     *      -> semaphore wait, limited to pWaitDstStageMask (tl_submit: DRAW_INDIRECT | COMPUTE)
+     *      -> this barrier, chained through COMPUTE, a stage of both the wait mask and srcStageMask. (HOST is not
+     *         allowed in pWaitDstStageMask. The VkSubmitInfo note on layout transitions describes the same chain.)
+     *    HOST_WRITE in srcAccessMask then performs the host-to-device memory domain operation, and dstAccessMask
+     *    makes the data visible to the indirect-command and shader reads (Memory Model appendix, "Availability,
+     *    Visibility, and Domain Operations"). HOST_COHERENT memory replaces only vkFlushMappedMemoryRanges.
+     *
+     * tests/vk_timeline_sync_test.c checks both. */
     VkMemoryBarrier mb = {
         .sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
         .srcAccessMask = VK_ACCESS_HOST_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT,
@@ -1426,6 +1445,7 @@ int tf_vk_l0_tl_submit(void *opaque, uint32_t batch_count, uint64_t *out_base_cp
         sig_vals[i] = base_gpu + c->tl_sig_delta[i];
         if (do_wait && wait_vals[i] > max_cpu) max_cpu = wait_vals[i];
         if (do_sig && sig_vals[i] > max_gpu) max_gpu = sig_vals[i];
+        /* Must share a stage with the source of the opening barrier in tf_vk_l0_tl_begin_batch. */
         wait_stages[i] = VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
 
         tsis[i].sType = VK_STRUCTURE_TYPE_TIMELINE_SEMAPHORE_SUBMIT_INFO;

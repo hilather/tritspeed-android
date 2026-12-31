@@ -6784,6 +6784,8 @@ const PcTsMb = extern struct { n_tiles: u32, n: u32, k: u32, _pad: u32 = 0 };
     /// Pre-records all layers of each window (default 40 = 1 vkQueueSubmit per step) as 2 sub-batches/layer:
     ///   - Sub-batch A (waits cpu_sem = 2k+1): Hits + Shared Expert (overlaps immediately with CPU UFS miss I/O).
     ///   - Sub-batch B (waits cpu_sem = 2k+2, signals gpu_sem): Misses + Combine + Next Front / Final.
+    /// The barrier that opens each sub-batch orders B after A and publishes the host writes made after the submit
+    /// (see tf_vk_l0_tl_begin_batch).
     /// Composes bit-identically with #11 (TF_VK_FUSE_ROT) and #13 (TF_VK_FUSE_MOE).
     fn stepPairTimeline(
         eng: *VkQwen4Engine,

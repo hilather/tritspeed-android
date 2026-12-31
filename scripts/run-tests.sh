@@ -258,6 +258,20 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
     echo "c test tests/vk_dispatch_fusion_test.c"
     "$ZIG" cc -O2 -Wall -Wextra -Werror tests/vk_dispatch_fusion_test.c -lm -o "$out/vk_dispatch_fusion_test"
     "$out/vk_dispatch_fusion_test"
+    # Needs glslc, the Vulkan headers and loader, a device and the Khronos validation layer (lavapipe will do).
+    echo "c test tests/vk_timeline_sync_test.c"
+    if command -v glslc >/dev/null 2>&1 &&
+        printf '#include <vulkan/vulkan.h>\nint main(void) { uint32_t v; return vkEnumerateInstanceVersion(&v) != 0; }\n' |
+            cc -x c - -lvulkan -o "$out/vk_probe" 2>/dev/null; then
+        glslc --target-env=vulkan1.2 -O -mfmt=c tests/vk_timeline_sync_test.comp -o "$out/vk_timeline_sync_test.spv.inc"
+        cc -std=gnu11 -O2 -Wall -Wextra -Werror -I"$out" tests/vk_timeline_sync_test.c -lvulkan -ldl -lpthread \
+            -o "$out/vk_timeline_sync_test"
+        rc=0
+        "$out/vk_timeline_sync_test" || rc=$?
+        [ "$rc" -eq 0 ] || [ "$rc" -eq 77 ] || exit "$rc"
+    else
+        echo "WARNING: glslc or Vulkan SDK not found; skipped tests/vk_timeline_sync_test.c." >&2
+    fi
 else
     echo "WARNING: zig not found; skipped engine host tests (set ZIG to Zig 0.17.0)." >&2
     exit 1
