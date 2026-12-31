@@ -1,0 +1,168 @@
+#version 450
+#include "common.glsl"
+
+// Stage 1 of two-stage output head (TF_VK_HEAD_SHORTLIST): 1-plane PTQ1 proxy GEMV (28 B/128w).
+// Reuses the Adreno-840 SWAR ptq1 decode (lane_map + lane_trits_swar from ts_m2_common.glsl / p2731_rows.comp).
+// 2 half-waves x 32 lanes x 4 rows/half-wave = 8 rows/WG, decoding X4 once across 4 rows and up to 2 tokens.
+// Also initializes Y[t * y_stride + row] = -1e20 (BF16 0xE1AD, strictly finite) in-flight so no clear pass is needed.
+// Dispatch: ((n + 7) / 8, 1, 1) with 64 threads/group. Requires K % 128 == 0, n_tok in {1, 2}.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf     { vec4 X4[]; };      // [(tok_off + n_tok) * (K/4)] rotated FP32
+layout(set = 0, binding = 1) readonly buffer WBuf     { uint W[]; };       // [V * (K/128) * 7] PTQ1 blocks
+layout(set = 0, binding = 2) writeonly buffer ProxBuf { float PROXY[]; };  // [(tok_off + n_tok) * proxy_stride] FP32
+layout(set = 0, binding = 3) writeonly buffer YBuf    { uint16_t Y[]; };   // [(tok_off + n_tok) * y_stride] BF16
+
+layout(push_constant) uniform PC {
+    uint n;            // active vocab rows (VOCAB or draft_v)
+    uint k;            // hidden dim D (multiple of 128)
+    uint proxy_stride; // stride between tokens in PROXY[] (elements)
+    uint y_stride;     // stride between tokens in Y[] (elements)
+    uint n_tok;        // 1 or 2 tokens processed together (weight reuse at M=2)
+    uint tok_off;      // starting token index (0 or 2 for n_tok=3..4)
+} pc;
+
+// -1e20 rounded to BF16 (0xE1AD -> -9.991248e19f): far below any real logit, strictly finite
+// so argmax_p1's nonfinite detector never fires and (bv - sv) margin never overflows FP32.
+const uint16_t SHORTLIST_MASK_BF16 = uint16_t(0xE1ADu);
+
+struct LaneMap { uint word; uint emask; uint mpk; };
+
+LaneMap lane_map(uint L) {
+    LaneMap m;
+    const uint pow3[5] = uint[5](1u, 3u, 9u, 27u, 81u);
+    uint byte0, n0, n2;
+    if (L < 20u) {
+        byte0 = 4u * (L & 3u);
+        n0 = L >> 2u;
+        n2 = n0;
+    } else if (L < 30u) {
+        uint j = L - 20u;
+        byte0 = 16u + 4u * (j & 1u);
+        n0 = j >> 1u;
+        n2 = n0;
+    } else {
+        uint j = L - 30u;
+        byte0 = 24u;
+        n0 = 2u * j;
+        n2 = n0 + 1u;
+    }
+    m.word = byte0 >> 2u;
+    if (L < 30u) {
+        m.emask = 0x00FF00FFu;
+        m.mpk = pow3[n0];
+    } else {
+        m.emask = 0x000000FFu;
+        m.mpk = pow3[n0] | (pow3[n2] << 16u);
+    }
+    return m;
+}
+
+vec4 lane_trits_swar(uint wv, LaneMap m) {
+    uint pe = ((wv & m.emask) * m.mpk) & 0x00FF00FFu;
+    uint po = (((wv >> 8u) & m.emask) * m.mpk) & 0x00FF00FFu;
+    uint e = (pe + (pe << 1u)) >> 8u;
+    uint o = (po + (po << 1u)) >> 8u;
+    return vec4(float(e & 3u), float(o & 3u), float(e >> 16u), float(o >> 16u));
+}
+
+void main() {
+    uint hw = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint col0 = (gl_WorkGroupID.x * 2u + hw) * 4u;
+    if (col0 >= pc.n) return;
+
+    LaneMap m = lane_map(lane);
+    uint K4 = pc.k >> 2u;
+    uint nb = pc.k >> 7u;
+    uint row_words = nb * 7u;
+    bool two = (pc.n_tok >= 2u);
+
+    uint c0 = col0;
+    uint c1 = min(col0 + 1u, pc.n - 1u);
+    uint c2 = min(col0 + 2u, pc.n - 1u);
+    uint c3 = min(col0 + 3u, pc.n - 1u);
+
+    uint r0 = c0 * row_words;
+    uint r1 = c1 * row_words;
+    uint r2 = c2 * row_words;
+    uint r3 = c3 * row_words;
+
+    uint xa_base = pc.tok_off * K4;
+    uint xb_base = (pc.tok_off + 1u) * K4;
+
+    vec4 ra = vec4(0.0);
+    vec4 rb = vec4(0.0);
+
+    for (uint blk = 0u; blk < nb; ++blk) {
+        uint xi = (blk << 5u) + lane;
+        vec4 xa = X4[xa_base + xi];
+        float sa = (xa.x + xa.y) + (xa.z + xa.w);
+        vec4 xb = two ? X4[xb_base + xi] : vec4(0.0);
+        float sb = two ? ((xb.x + xb.y) + (xb.z + xb.w)) : 0.0;
+        uint bo = blk * 7u;
+
+        {
+            uint b = r0 + bo;
+            float d = unpackHalf2x16(W[b + 6u] >> 16u).x;
+            vec4 t = lane_trits_swar(W[b + m.word], m);
+            ra.x = fma(dot(t, xa) - sa, d, ra.x);
+            if (two) rb.x = fma(dot(t, xb) - sb, d, rb.x);
+        }
+        {
+            uint b = r1 + bo;
+            float d = unpackHalf2x16(W[b + 6u] >> 16u).x;
+            vec4 t = lane_trits_swar(W[b + m.word], m);
+            ra.y = fma(dot(t, xa) - sa, d, ra.y);
+            if (two) rb.y = fma(dot(t, xb) - sb, d, rb.y);
+        }
+        {
+            uint b = r2 + bo;
+            float d = unpackHalf2x16(W[b + 6u] >> 16u).x;
+            vec4 t = lane_trits_swar(W[b + m.word], m);
+            ra.z = fma(dot(t, xa) - sa, d, ra.z);
+            if (two) rb.z = fma(dot(t, xb) - sb, d, rb.z);
+        }
+        {
+            uint b = r3 + bo;
+            float d = unpackHalf2x16(W[b + 6u] >> 16u).x;
+            vec4 t = lane_trits_swar(W[b + m.word], m);
+            ra.w = fma(dot(t, xa) - sa, d, ra.w);
+            if (two) rb.w = fma(dot(t, xb) - sb, d, rb.w);
+        }
+    }
+
+    ra.x = xor_reduce32(ra.x);
+    ra.y = xor_reduce32(ra.y);
+    ra.z = xor_reduce32(ra.z);
+    ra.w = xor_reduce32(ra.w);
+    if (two) {
+        rb.x = xor_reduce32(rb.x);
+        rb.y = xor_reduce32(rb.y);
+        rb.z = xor_reduce32(rb.z);
+        rb.w = xor_reduce32(rb.w);
+    }
+
+    if (lane == 0u) {
+        uint pa0 = pc.tok_off * pc.proxy_stride + col0;
+        uint ya0 = pc.tok_off * pc.y_stride + col0;
+        float va[4] = float[4](ra.x, ra.y, ra.z, ra.w);
+        for (uint j = 0u; j < 4u; ++j) {
+            if (col0 + j < pc.n) {
+                PROXY[pa0 + j] = va[j];
+                Y[ya0 + j] = SHORTLIST_MASK_BF16;
+            }
+        }
+        if (two) {
+            uint pb0 = (pc.tok_off + 1u) * pc.proxy_stride + col0;
+            uint yb0 = (pc.tok_off + 1u) * pc.y_stride + col0;
+            float vb[4] = float[4](rb.x, rb.y, rb.z, rb.w);
+            for (uint j = 0u; j < 4u; ++j) {
+                if (col0 + j < pc.n) {
+                    PROXY[pb0 + j] = vb[j];
+                    Y[yb0 + j] = SHORTLIST_MASK_BF16;
+                }
+            }
+        }
+    }
+}

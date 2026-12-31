@@ -1,0 +1,139 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Stage 3 (P953 head) of two-stage output head (TF_VK_HEAD_SHORTLIST):
+// Exact rescore of shortlisted rows over the existing 5-bit packed P953 lm_head weights.
+// Uses the exact accum32_2r_m1 + xor_reduce32 arithmetic of p953_gemv.comp so every rescored
+// regular row is 0-ULP bit-identical to the full P953 lm_head!
+// Special P2731 rows are rescored right after by p2731_rows.comp, guaranteeing all 276 special rows
+// always remain in the shortlist with exact 4-plane P2731 logits.
+//
+// 2 half-waves x 32 lanes x 2 rows/half-wave = 4 rows/WG.
+// Dispatch: ((n_ids + 3) / 4, n_tok, 1) with 64 threads/group. Requires K % 256 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf   { vec4 X4[]; };      // [(tok_off + n_tok) * (K/4)] rotated FP32
+layout(set = 0, binding = 1) readonly buffer WABuf  { uvec4 W_A[]; };    // aliased to W (16B/elem)
+layout(set = 0, binding = 2) readonly buffer WBBuf  { uint W_B[]; };     // aliased to W (4B/elem)
+layout(set = 0, binding = 3) readonly buffer IdxBuf { uint IDS[]; };     // [n_tok * id_stride] or [n_ids]
+layout(set = 0, binding = 4) writeonly buffer YBuf  { uint16_t Y[]; };   // [(tok_off + n_tok) * y_stride]
+
+layout(push_constant) uniform PC {
+    uint n_ids;
+    uint k;
+    uint id_stride;
+    uint y_stride;
+    uint max_row;
+    uint tok_off;
+} pc;
+
+void accum32_2r_m1(uvec4 w0a, uint w0b, float d0,
+                   uvec4 w1a, uint w1b, float d1,
+                   uint xi, inout float t0, inout float t1) {
+    float a0 = 0.0, a1 = 0.0;
+    vec4 x;
+
+    x = X4[xi + 0u];
+    a0 = p953_dot4_fma(p953_dec4(w0a.x, 0, 5, 10, 15), x, a0);
+    a1 = p953_dot4_fma(p953_dec4(w1a.x, 0, 5, 10, 15), x, a1);
+
+    x = X4[xi + 1u];
+    a0 = p953_dot4_fma(p953_dec4_split(w0a.x, 20, 25, w0a.y, 0, 5), x, a0);
+    a1 = p953_dot4_fma(p953_dec4_split(w1a.x, 20, 25, w1a.y, 0, 5), x, a1);
+
+    x = X4[xi + 2u];
+    a0 = p953_dot4_fma(p953_dec4(w0a.y, 10, 15, 20, 25), x, a0);
+    a1 = p953_dot4_fma(p953_dec4(w1a.y, 10, 15, 20, 25), x, a1);
+
+    x = X4[xi + 3u];
+    a0 = p953_dot4_fma(p953_dec4(w0a.z, 0, 5, 10, 15), x, a0);
+    a1 = p953_dot4_fma(p953_dec4(w1a.z, 0, 5, 10, 15), x, a1);
+
+    x = X4[xi + 4u];
+    a0 = p953_dot4_fma(p953_dec4_split(w0a.z, 20, 25, w0a.w, 0, 5), x, a0);
+    a1 = p953_dot4_fma(p953_dec4_split(w1a.z, 20, 25, w1a.w, 0, 5), x, a1);
+
+    x = X4[xi + 5u];
+    a0 = p953_dot4_fma(p953_dec4(w0a.w, 10, 15, 20, 25), x, a0);
+    a1 = p953_dot4_fma(p953_dec4(w1a.w, 10, 15, 20, 25), x, a1);
+
+    x = X4[xi + 6u];
+    a0 = p953_dot4_fma(p953_dec4(w0b, 0, 5, 10, 15), x, a0);
+    a1 = p953_dot4_fma(p953_dec4(w1b, 0, 5, 10, 15), x, a1);
+
+    uint h0 = p953_hi10(w0a, w0b), h1 = p953_hi10(w1a, w1b);
+    x = X4[xi + 7u];
+    a0 = p953_dot4_fma(p953_dec4_split(w0b, 20, 25, h0, 0, 5), x, a0);
+    a1 = p953_dot4_fma(p953_dec4_split(w1b, 20, 25, h1, 0, 5), x, a1);
+
+    t0 = fma(a0, d0, t0);
+    t1 = fma(a1, d1, t1);
+}
+
+void main() {
+    uint hw   = gl_LocalInvocationID.x >> 5u;
+    uint lane = gl_LocalInvocationID.x & 31u;
+    uint col0 = (gl_WorkGroupID.x * 2u + hw) * 2u;
+    if (col0 >= pc.n_ids) return;
+
+    uint tok = pc.tok_off + gl_WorkGroupID.y;
+    uint ibase = (pc.id_stride != 0u) ? (tok * pc.id_stride) : 0u;
+
+    uint raw0 = IDS[ibase + col0];
+    uint raw1 = (col0 + 1u < pc.n_ids) ? IDS[ibase + col0 + 1u] : pc.max_row;
+    bool v0 = raw0 < pc.max_row;
+    bool v1 = raw1 < pc.max_row;
+    if (!v0 && !v1) return;
+
+    uint c0 = v0 ? raw0 : 0u;
+    uint c1 = v1 ? raw1 : 0u;
+
+    uint K4 = pc.k >> 2u;
+    uint xbase = tok * K4;
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint row_u4  = row_bytes >> 4u;
+    uint row_u32 = row_bytes >> 2u;
+    uint wb_off  = pc.k >> 3u;
+    uint sc_off  = wb_off + (pc.k >> 5u);
+    uint G10 = pc.k >> 10u;
+    uint lgrp = lane >> 3u;
+    uint lgrp_w = lgrp >> 1u;
+    bool lgrp_hi = (lgrp & 1u) != 0u;
+
+    uint wa0 = c0 * row_u4,  wa1 = c1 * row_u4;
+    uint wb0 = c0 * row_u32 + wb_off, wb1 = c1 * row_u32 + wb_off;
+    uint sc0 = c0 * row_u32 + sc_off, sc1 = c1 * row_u32 + sc_off;
+
+    float t0 = 0.0, t1 = 0.0;
+
+    for (uint g10 = 0u; g10 < G10; ++g10) {
+        uint wi = (g10 << 5u) + lane;
+        uint sci = (g10 << 1u) + lgrp_w;
+        vec2 s0p = unpackHalf2x16(W_B[sc0 + sci]);
+        vec2 s1p = unpackHalf2x16(W_B[sc1 + sci]);
+        accum32_2r_m1(W_A[wa0 + wi], W_B[wb0 + wi], lgrp_hi ? s0p.y : s0p.x,
+                      W_A[wa1 + wi], W_B[wb1 + wi], lgrp_hi ? s1p.y : s1p.x,
+                      xbase + (wi << 3u), t0, t1);
+    }
+
+    uint tail = (pc.k & 1023u) >> 5u;
+    if (tail != 0u && lane < tail) {
+        uint wi = (G10 << 5u) + lane;
+        uint sci = (G10 << 1u) + lgrp_w;
+        vec2 s0p = unpackHalf2x16(W_B[sc0 + sci]);
+        vec2 s1p = unpackHalf2x16(W_B[sc1 + sci]);
+        accum32_2r_m1(W_A[wa0 + wi], W_B[wb0 + wi], lgrp_hi ? s0p.y : s0p.x,
+                      W_A[wa1 + wi], W_B[wb1 + wi], lgrp_hi ? s1p.y : s1p.x,
+                      xbase + (wi << 3u), t0, t1);
+    }
+
+    t0 = xor_reduce32(t0);
+    t1 = xor_reduce32(t1);
+
+    if (lane == 0u) {
+        uint ybase = tok * pc.y_stride;
+        if (v0) Y[ybase + raw0] = to_bf16(t0);
+        if (v1) Y[ybase + raw1] = to_bf16(t1);
+    }
+}
