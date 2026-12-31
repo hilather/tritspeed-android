@@ -156,6 +156,11 @@ const c = struct {
     pub const VK_PIPE_HC_WB_NORM_ROT_LORA: u32 = 136;
     pub const VK_PIPE_P953_GEMV_M2_LORA: u32 = 137;
     pub const VK_PIPE_SHARED_GUA_P953_M2_LORA: u32 = 138;
+    pub const VK_PIPE_LM_PROXY_PTQ1: u32 = 139;
+    pub const VK_PIPE_LM_SHORTLIST_HIST: u32 = 140;
+    pub const VK_PIPE_LM_SHORTLIST_SCAN: u32 = 141;
+    pub const VK_PIPE_LM_RESCORE_Q4: u32 = 142;
+    pub const VK_PIPE_LM_RESCORE_P953: u32 = 143;
 
     pub const TfVkSpv = batch_selftest.TfVkSpv;
 

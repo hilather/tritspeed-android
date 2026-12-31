@@ -231,6 +231,12 @@ done
 "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.NotesMemoryTest tests/notes-golden.json
 sh scripts/test-voice-text.sh
 
+echo "=== Engine host tests (Python) ==="
+if command -v python3 >/dev/null 2>&1; then
+    echo "python test tests/test_vk_pipe_ids.py"
+    python3 -I -B tests/test_vk_pipe_ids.py
+fi
+
 echo "=== Engine host tests (Zig) ==="
 if [ -z "${ZIG:-}" ]; then
     if [ -x "$HOME/.local/share/mise/installs/zig/0.17.0/zig" ]; then
