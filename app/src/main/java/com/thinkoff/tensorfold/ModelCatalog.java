@@ -51,10 +51,16 @@ final class ModelCatalog {
 
     static final String ID_TWINPLANE = "qwen4-twinplane";
     static final String ID_ONEPLANE = "qwen4-oneplane";
+    static final String ID_SINKGUARD = "qwen4-sinkguard";
     static final String FOLDER_TWINPLANE = "Qwen4-35B-A3B-Heretic-NVFP4";
     static final String FOLDER_ONEPLANE = "Qwen4-35B-A3B-OnePlane";
     static final String PACK_TWINPLANE = "experts_ts.bin";
     static final String PACK_ONEPLANE = "experts_oneplane.bin";
+    /** Sinkguard lives in the Twinplane folder and shares its base model files; only these four files are its own. */
+    static final String PACK_SINKGUARD = "experts_sg.bin";
+    static final String BODY_SINKGUARD = "body_ts.bin";
+    static final String LORA_SINKGUARD = "lora_sg.safetensors";
+    static final String ROUTER_SINKGUARD = "router_sg.safetensors";
 
     private static final int MAX_URL_LEN = 512;
     private static final int MAX_MANIFEST_BYTES = 2 * 1024 * 1024;
@@ -95,6 +101,8 @@ final class ModelCatalog {
         final String packFile;
         final String bodyFile;
         final String loraFile;
+        /** Router replacement file in the model folder for this model only; empty = legacy router_override.safetensors. */
+        final String routerFile;
         final boolean hereticEdit;
         final int recommendedCacheMb;
         final long minFreeBytes;
@@ -133,6 +141,17 @@ final class ModelCatalog {
                    String revision, String requiresCap, String licenseName,
                    List<ModelDownloader.ManifestFile> files,
                    List<ModelDownloader.ManifestCopy> copies) {
+            this(id, name, shortName, description, folder, packKind, packFile, bodyFile, loraFile, "", hereticEdit,
+                    recommendedCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
+                    licenseName, files, copies);
+        }
+
+        ModelEntry(String id, String name, String shortName, String description, String folder,
+                   PackKind packKind, String packFile, String bodyFile, String loraFile, String routerFile,
+                   boolean hereticEdit, int recommendedCacheMb, long minFreeBytes, long totalBytes, String repo,
+                   String revision, String requiresCap, String licenseName,
+                   List<ModelDownloader.ManifestFile> files,
+                   List<ModelDownloader.ManifestCopy> copies) {
             this.id = id;
             this.name = name;
             this.shortName = (shortName == null || shortName.trim().isEmpty()) ? name : shortName.trim();
@@ -142,6 +161,7 @@ final class ModelCatalog {
             this.packFile = packFile;
             this.bodyFile = bodyFile == null ? "" : bodyFile.trim();
             this.loraFile = loraFile == null ? "" : loraFile.trim();
+            this.routerFile = routerFile == null ? "" : routerFile.trim();
             // Enforce one-plane invariants regardless of manifest claims: always gated and Heretic off.
             this.hereticEdit = packKind != PackKind.ONEPLANE && hereticEdit;
             this.recommendedCacheMb = Math.max(0, recommendedCacheMb);
@@ -229,7 +249,29 @@ final class ModelCatalog {
                 Collections.emptyList(),
                 Collections.emptyList());
 
-        return Collections.unmodifiableList(Arrays.asList(twinplane, oneplane));
+        ModelEntry sinkguard = new ModelEntry(
+                ID_SINKGUARD,
+                "Qwen4 Sinkguard",
+                "Sinkguard",
+                "Fast phone build (~5.2 GB expert pack, all experts resident). Shares the Twinplane folder's base files and adds its own adapter, body and router.",
+                FOLDER_TWINPLANE,
+                PackKind.ONEPLANE,
+                PACK_SINKGUARD,
+                BODY_SINKGUARD,
+                LORA_SINKGUARD,
+                ROUTER_SINKGUARD,
+                false,  // Heretic edit off: Sinkguard carries its own adapter and router
+                5000,   // all experts resident, as on the One-Plane pack
+                7L * ONE_GIB,
+                Math.round(6.8 * ONE_GIB),
+                "",
+                "",
+                EngineCaps.FLAG_ONE_PLANE_PACK,
+                "Apache License 2.0",
+                Collections.emptyList(),
+                Collections.emptyList());
+
+        return Collections.unmodifiableList(Arrays.asList(twinplane, sinkguard, oneplane));
     }
 
     /** Parses a multi-model JSON manifest (schema 1) into validated {@link ModelEntry} cards. */
@@ -274,6 +316,8 @@ final class ModelCatalog {
             if (!bodyFile.isEmpty()) ModelDownloader.validateRelativePath(bodyFile);
             String loraFile = mo.optString("loraFile", "").trim();
             if (!loraFile.isEmpty()) ModelDownloader.validateRelativePath(loraFile);
+            String routerFile = mo.optString("routerFile", "").trim();
+            if (!routerFile.isEmpty()) ModelDownloader.validateRelativePath(routerFile);
 
             boolean hereticEdit = packKind == PackKind.ONEPLANE
                     ? false
@@ -336,7 +380,7 @@ final class ModelCatalog {
             }
 
             out.add(new ModelEntry(id, name, shortName, description, folder, packKind, packFile, bodyFile, loraFile,
-                    hereticEdit, recCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
+                    routerFile, hereticEdit, recCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
                     licenseName, files, copies));
         }
         return Collections.unmodifiableList(out);
@@ -945,12 +989,52 @@ final class ModelCatalog {
             if (canonExt.equals(canonDir) || !canonExt.equals(canonDir.getParentFile())) {
                 return 0L;
             }
+            List<ModelEntry> sharers = folderSharers(entry);
+            if (!sharers.isEmpty()) {
+                // The folder also holds another built-in model: remove only this model's own files.
+                long freed = 0L;
+                for (String rel : ownFiles(entry, sharers)) {
+                    File f = new File(canonDir, rel);
+                    if (f.isFile()) {
+                        long len = f.length();
+                        if (f.delete()) freed += len;
+                    }
+                }
+                return freed;
+            }
             long bytes = installedSizeBytes(canonDir);
             deleteRecursively(canonDir);
             return bytes;
         } catch (IOException e) {
             return 0L;
         }
+    }
+
+    /** Other built-in models stored in the same folder as {@code entry}. */
+    static List<ModelEntry> folderSharers(ModelEntry entry) {
+        List<ModelEntry> out = new ArrayList<>();
+        if (entry == null) return out;
+        for (ModelEntry e : defaultEntries()) {
+            if (!e.id.equals(entry.id) && e.folder.equals(entry.folder)) out.add(e);
+        }
+        return out;
+    }
+
+    /** The files that belong to {@code entry} alone: its pack, body, adapter and router, unless another model names them. */
+    static List<String> ownFiles(ModelEntry entry, List<ModelEntry> sharers) {
+        List<String> out = new ArrayList<>();
+        for (String rel : new String[]{entry.packFile, entry.bodyFile, entry.loraFile, entry.routerFile}) {
+            if (rel == null || rel.isEmpty() || out.contains(rel)) continue;
+            boolean shared = false;
+            for (ModelEntry o : sharers) {
+                if (rel.equals(o.packFile) || rel.equals(o.bodyFile) || rel.equals(o.loraFile) || rel.equals(o.routerFile)) {
+                    shared = true;
+                    break;
+                }
+            }
+            if (!shared) out.add(rel);
+        }
+        return out;
     }
 
     private static boolean hasNonEmptyInEither(File primary, File fallback, String relPath) {

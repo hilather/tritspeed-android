@@ -536,9 +536,18 @@ final class EngineSetup {
 
     /** The model folder's router replacement, or null when the folder has none. */
     static File routerOverrideFile(Context c) {
-        File d = modelDir(c);
-        if (d == null) return null;
-        File f = new File(d, ROUTER_OVERRIDE_FILE);
+        return resolveRouterOverride(activeModel(c, EngineBridge.caps(modelPath(c))), modelDir(c));
+    }
+
+    /**
+     * A model that names its own {@code routerFile} uses only that file; any other model uses the
+     * folder's legacy {@link #ROUTER_OVERRIDE_FILE}. Two models sharing a folder never pick up each other's router.
+     */
+    static File resolveRouterOverride(ModelCatalog.ModelEntry entry, File dir) {
+        if (dir == null) return null;
+        String name = (entry != null && entry.routerFile != null && !entry.routerFile.isEmpty())
+                ? entry.routerFile : ROUTER_OVERRIDE_FILE;
+        File f = new File(dir, name);
         return f.isFile() ? f : null;
     }
 
@@ -769,7 +778,7 @@ final class EngineSetup {
                 baselineSet(baselineTouched, "TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0");
                 baselineSet(baselineTouched, "TF_VK_PREFILL_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0");
             }
-            File routerOverride = usePack ? routerOverrideFile(c) : null;
+            File routerOverride = usePack ? resolveRouterOverride(active, activeDir) : null;
             if (routerOverride != null) baselineSet(baselineTouched, "TF_VK_ROUTER_OVERRIDE", routerOverride.getAbsolutePath());
             else baselineUnset(baselineTouched, "TF_VK_ROUTER_OVERRIDE");
 
