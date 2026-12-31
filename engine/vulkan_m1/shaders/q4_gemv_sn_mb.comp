@@ -2,9 +2,10 @@
 #include "common.glsl"
 
 // Batched multi-token (BM <= 4) Q4 (group=64, bf16 scales & biases) GEMM tuned for Adreno 840.
-// Zero-spill B1 layout: uvec2 W16 (8B/lane = 256B coalesced bursts), 32 lanes x 2 rows/half-wave (4 rows/WG),
-// streaming 1 token at a time across both rows (single X8 load shared across 2 rows, <= 28 peak regs!).
-// Uses exact same 16-element FMA association order as q4_gemv_m2.comp for bit-exact M=2/M=3/M=4 outputs.
+// B1 layout: uvec2 W16 (8B/lane = 256B coalesced bursts), 32 lanes x 2 rows/half-wave (4 rows/WG).
+// Unpacks Q4 nibbles ONCE per weight word across all 4 tokens (4x fewer shift/mask/uint->float ops)
+// with a branchless cnt==4 fast path, preserving the exact 16-element FMA association order of
+// q4_gemv_m2.comp for bit-exact outputs.
 // Dispatch: ((N + 3) / 4, (n_tok + 3) / 4, 1) with 64 threads/group. Requires K % 512 == 0.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -25,36 +26,30 @@ layout(push_constant) uniform PC {
     uint tok_off;
 } pc;
 
-void dot8_2r_lo(uvec4 xv, uint wa, uint wb, out float sa, out float sb, out float asum) {
+void dot8_2r_lo_u(uvec4 xv, vec4 wal, vec4 wah, vec4 wbl, vec4 wbh,
+                  out float sa, out float sb, out float asum) {
     float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv.x & 0xffff0000u);
     float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv.y & 0xffff0000u);
     float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv.z & 0xffff0000u);
     float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv.w & 0xffff0000u);
     asum = ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-    sa = fma(float(wa >> 28u), a7, fma(float((wa >> 24u) & 15u), a6,
-         fma(float((wa >> 20u) & 15u), a5, fma(float((wa >> 16u) & 15u), a4,
-         fma(float((wa >> 12u) & 15u), a3, fma(float((wa >> 8u) & 15u), a2,
-         fma(float((wa >> 4u) & 15u), a1, float(wa & 15u) * a0)))))));
-    sb = fma(float(wb >> 28u), a7, fma(float((wb >> 24u) & 15u), a6,
-         fma(float((wb >> 20u) & 15u), a5, fma(float((wb >> 16u) & 15u), a4,
-         fma(float((wb >> 12u) & 15u), a3, fma(float((wb >> 8u) & 15u), a2,
-         fma(float((wb >> 4u) & 15u), a1, float(wb & 15u) * a0)))))));
+    sa = fma(wah.w, a7, fma(wah.z, a6, fma(wah.y, a5, fma(wah.x, a4,
+         fma(wal.w, a3, fma(wal.z, a2, fma(wal.y, a1, wal.x * a0)))))));
+    sb = fma(wbh.w, a7, fma(wbh.z, a6, fma(wbh.y, a5, fma(wbh.x, a4,
+         fma(wbl.w, a3, fma(wbl.z, a2, fma(wbl.y, a1, wbl.x * a0)))))));
 }
 
-void dot8_2r_hi(uvec4 xv, uint wa, uint wb, inout float sa, inout float sb, inout float asum) {
+void dot8_2r_hi_u(uvec4 xv, vec4 wal, vec4 wah, vec4 wbl, vec4 wbh,
+                  inout float sa, inout float sb, inout float asum) {
     float a0 = uintBitsToFloat((xv.x & 0xffffu) << 16u), a1 = uintBitsToFloat(xv.x & 0xffff0000u);
     float a2 = uintBitsToFloat((xv.y & 0xffffu) << 16u), a3 = uintBitsToFloat(xv.y & 0xffff0000u);
     float a4 = uintBitsToFloat((xv.z & 0xffffu) << 16u), a5 = uintBitsToFloat(xv.z & 0xffff0000u);
     float a6 = uintBitsToFloat((xv.w & 0xffffu) << 16u), a7 = uintBitsToFloat(xv.w & 0xffff0000u);
     asum += ((a0 + a1) + (a2 + a3)) + ((a4 + a5) + (a6 + a7));
-    sa = fma(float(wa >> 28u), a7, fma(float((wa >> 24u) & 15u), a6,
-         fma(float((wa >> 20u) & 15u), a5, fma(float((wa >> 16u) & 15u), a4,
-         fma(float((wa >> 12u) & 15u), a3, fma(float((wa >> 8u) & 15u), a2,
-         fma(float((wa >> 4u) & 15u), a1, fma(float(wa & 15u), a0, sa))))))));
-    sb = fma(float(wb >> 28u), a7, fma(float((wb >> 24u) & 15u), a6,
-         fma(float((wb >> 20u) & 15u), a5, fma(float((wb >> 16u) & 15u), a4,
-         fma(float((wb >> 12u) & 15u), a3, fma(float((wb >> 8u) & 15u), a2,
-         fma(float((wb >> 4u) & 15u), a1, fma(float(wb & 15u), a0, sb))))))));
+    sa = fma(wah.w, a7, fma(wah.z, a6, fma(wah.y, a5, fma(wah.x, a4,
+         fma(wal.w, a3, fma(wal.z, a2, fma(wal.y, a1, fma(wal.x, a0, sa))))))));
+    sb = fma(wbh.w, a7, fma(wbh.z, a6, fma(wbh.y, a5, fma(wbh.x, a4,
+         fma(wbl.w, a3, fma(wbl.z, a2, fma(wbl.y, a1, fma(wbl.x, a0, sb))))))));
 }
 
 void main() {
@@ -82,45 +77,90 @@ void main() {
     float a0 = 0.0, a1 = 0.0, a2 = 0.0, a3 = 0.0;
     float b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0;
 
-    for (uint g8 = 0u; g8 < G8; ++g8) {
-        uint wi = (g8 << 5u) + lane;
-        uint xi = wi << 1u;
-        uint g = (g8 << 3u) + qg;
-        uint gi0 = c0 * G + g;
-        uint gi1 = c1 * G + g;
+    if (cnt == 4u) {
+        for (uint g8 = 0u; g8 < G8; ++g8) {
+            uint wi = (g8 << 5u) + lane;
+            uint xi = wi << 1u;
+            uint g = (g8 << 3u) + qg;
+            uint gi0 = c0 * G + g;
+            uint gi1 = c1 * G + g;
 
-        uvec2 w0 = W16[c0 * K16 + wi];
-        float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
-        uvec2 w1 = W16[c1 * K16 + wi];
-        float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
+            uvec2 w0 = W16[c0 * K16 + wi];
+            float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
+            uvec2 w1 = W16[c1 * K16 + wi];
+            float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
 
-        {
-            float sa, sb, as;
-            dot8_2r_lo(X8[xb0 + xi],      w0.x, w1.x, sa, sb, as);
-            dot8_2r_hi(X8[xb0 + xi + 1u], w0.y, w1.y, sa, sb, as);
-            a0 += fma(sa, sc0, bi0 * as);
-            b0 += fma(sb, sc1, bi1 * as);
+            // Unpack low 8 nibbles of w0 and w1 ONCE for all 4 tokens.
+            vec4 w0l = vec4(float(w0.x & 15u), float((w0.x >> 4u) & 15u), float((w0.x >> 8u) & 15u), float((w0.x >> 12u) & 15u));
+            vec4 w0h = vec4(float((w0.x >> 16u) & 15u), float((w0.x >> 20u) & 15u), float((w0.x >> 24u) & 15u), float(w0.x >> 28u));
+            vec4 w1l = vec4(float(w1.x & 15u), float((w1.x >> 4u) & 15u), float((w1.x >> 8u) & 15u), float((w1.x >> 12u) & 15u));
+            vec4 w1h = vec4(float((w1.x >> 16u) & 15u), float((w1.x >> 20u) & 15u), float((w1.x >> 24u) & 15u), float(w1.x >> 28u));
+
+            float sa0, sb0, as0;
+            float sa1, sb1, as1;
+            float sa2, sb2, as2;
+            float sa3, sb3, as3;
+            dot8_2r_lo_u(X8[xb0 + xi], w0l, w0h, w1l, w1h, sa0, sb0, as0);
+            dot8_2r_lo_u(X8[xb1 + xi], w0l, w0h, w1l, w1h, sa1, sb1, as1);
+            dot8_2r_lo_u(X8[xb2 + xi], w0l, w0h, w1l, w1h, sa2, sb2, as2);
+            dot8_2r_lo_u(X8[xb3 + xi], w0l, w0h, w1l, w1h, sa3, sb3, as3);
+
+            // Unpack high 8 nibbles of w0 and w1 ONCE for all 4 tokens.
+            w0l = vec4(float(w0.y & 15u), float((w0.y >> 4u) & 15u), float((w0.y >> 8u) & 15u), float((w0.y >> 12u) & 15u));
+            w0h = vec4(float((w0.y >> 16u) & 15u), float((w0.y >> 20u) & 15u), float((w0.y >> 24u) & 15u), float(w0.y >> 28u));
+            w1l = vec4(float(w1.y & 15u), float((w1.y >> 4u) & 15u), float((w1.y >> 8u) & 15u), float((w1.y >> 12u) & 15u));
+            w1h = vec4(float((w1.y >> 16u) & 15u), float((w1.y >> 20u) & 15u), float((w1.y >> 24u) & 15u), float(w1.y >> 28u));
+
+            dot8_2r_hi_u(X8[xb0 + xi + 1u], w0l, w0h, w1l, w1h, sa0, sb0, as0);
+            dot8_2r_hi_u(X8[xb1 + xi + 1u], w0l, w0h, w1l, w1h, sa1, sb1, as1);
+            dot8_2r_hi_u(X8[xb2 + xi + 1u], w0l, w0h, w1l, w1h, sa2, sb2, as2);
+            dot8_2r_hi_u(X8[xb3 + xi + 1u], w0l, w0h, w1l, w1h, sa3, sb3, as3);
+
+            a0 += fma(sa0, sc0, bi0 * as0); b0 += fma(sb0, sc1, bi1 * as0);
+            a1 += fma(sa1, sc0, bi0 * as1); b1 += fma(sb1, sc1, bi1 * as1);
+            a2 += fma(sa2, sc0, bi0 * as2); b2 += fma(sb2, sc1, bi1 * as2);
+            a3 += fma(sa3, sc0, bi0 * as3); b3 += fma(sb3, sc1, bi1 * as3);
         }
-        if (cnt >= 2u) {
-            float sa, sb, as;
-            dot8_2r_lo(X8[xb1 + xi],      w0.x, w1.x, sa, sb, as);
-            dot8_2r_hi(X8[xb1 + xi + 1u], w0.y, w1.y, sa, sb, as);
-            a1 += fma(sa, sc0, bi0 * as);
-            b1 += fma(sb, sc1, bi1 * as);
-        }
-        if (cnt >= 3u) {
-            float sa, sb, as;
-            dot8_2r_lo(X8[xb2 + xi],      w0.x, w1.x, sa, sb, as);
-            dot8_2r_hi(X8[xb2 + xi + 1u], w0.y, w1.y, sa, sb, as);
-            a2 += fma(sa, sc0, bi0 * as);
-            b2 += fma(sb, sc1, bi1 * as);
-        }
-        if (cnt >= 4u) {
-            float sa, sb, as;
-            dot8_2r_lo(X8[xb3 + xi],      w0.x, w1.x, sa, sb, as);
-            dot8_2r_hi(X8[xb3 + xi + 1u], w0.y, w1.y, sa, sb, as);
-            a3 += fma(sa, sc0, bi0 * as);
-            b3 += fma(sb, sc1, bi1 * as);
+    } else {
+        for (uint g8 = 0u; g8 < G8; ++g8) {
+            uint wi = (g8 << 5u) + lane;
+            uint xi = wi << 1u;
+            uint g = (g8 << 3u) + qg;
+            uint gi0 = c0 * G + g;
+            uint gi1 = c1 * G + g;
+
+            uvec2 w0 = W16[c0 * K16 + wi];
+            float sc0 = bf(SC[gi0]), bi0 = bf(BI[gi0]);
+            uvec2 w1 = W16[c1 * K16 + wi];
+            float sc1 = bf(SC[gi1]), bi1 = bf(BI[gi1]);
+
+            vec4 w0l = vec4(float(w0.x & 15u), float((w0.x >> 4u) & 15u), float((w0.x >> 8u) & 15u), float((w0.x >> 12u) & 15u));
+            vec4 w0h = vec4(float((w0.x >> 16u) & 15u), float((w0.x >> 20u) & 15u), float((w0.x >> 24u) & 15u), float(w0.x >> 28u));
+            vec4 w1l = vec4(float(w1.x & 15u), float((w1.x >> 4u) & 15u), float((w1.x >> 8u) & 15u), float((w1.x >> 12u) & 15u));
+            vec4 w1h = vec4(float((w1.x >> 16u) & 15u), float((w1.x >> 20u) & 15u), float((w1.x >> 24u) & 15u), float(w1.x >> 28u));
+
+            float sa0, sb0, as0;
+            float sa1 = 0.0, sb1 = 0.0, as1 = 0.0;
+            float sa2 = 0.0, sb2 = 0.0, as2 = 0.0;
+            dot8_2r_lo_u(X8[xb0 + xi], w0l, w0h, w1l, w1h, sa0, sb0, as0);
+            if (cnt >= 2u) dot8_2r_lo_u(X8[xb1 + xi], w0l, w0h, w1l, w1h, sa1, sb1, as1);
+            if (cnt >= 3u) dot8_2r_lo_u(X8[xb2 + xi], w0l, w0h, w1l, w1h, sa2, sb2, as2);
+
+            w0l = vec4(float(w0.y & 15u), float((w0.y >> 4u) & 15u), float((w0.y >> 8u) & 15u), float((w0.y >> 12u) & 15u));
+            w0h = vec4(float((w0.y >> 16u) & 15u), float((w0.y >> 20u) & 15u), float((w0.y >> 24u) & 15u), float(w0.y >> 28u));
+            w1l = vec4(float(w1.y & 15u), float((w1.y >> 4u) & 15u), float((w1.y >> 8u) & 15u), float((w1.y >> 12u) & 15u));
+            w1h = vec4(float((w1.y >> 16u) & 15u), float((w1.y >> 20u) & 15u), float((w1.y >> 24u) & 15u), float(w1.y >> 28u));
+
+            dot8_2r_hi_u(X8[xb0 + xi + 1u], w0l, w0h, w1l, w1h, sa0, sb0, as0);
+            a0 += fma(sa0, sc0, bi0 * as0); b0 += fma(sb0, sc1, bi1 * as0);
+            if (cnt >= 2u) {
+                dot8_2r_hi_u(X8[xb1 + xi + 1u], w0l, w0h, w1l, w1h, sa1, sb1, as1);
+                a1 += fma(sa1, sc0, bi0 * as1); b1 += fma(sb1, sc1, bi1 * as1);
+            }
+            if (cnt >= 3u) {
+                dot8_2r_hi_u(X8[xb2 + xi + 1u], w0l, w0h, w1l, w1h, sa2, sb2, as2);
+                a2 += fma(sa2, sc0, bi0 * as2); b2 += fma(sb2, sc1, bi1 * as2);
+            }
         }
     }
 

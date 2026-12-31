@@ -178,6 +178,27 @@ final class ChatContext {
         return null;
     }
 
+    /** A copy of the chat with {@code note} added to the newest tool message (unchanged when there is none). */
+    static JSONArray appendToLastTool(JSONArray history, String note) {
+        JSONArray out = new JSONArray();
+        int last = -1;
+        for (int i = history.length() - 1; i >= 0; i--) {
+            JSONObject m = history.optJSONObject(i);
+            if (m != null && "tool".equals(m.optString("role"))) { last = i; break; }
+        }
+        for (int i = 0; i < history.length(); i++) {
+            JSONObject m = history.optJSONObject(i);
+            if (i == last) {
+                try {
+                    m = new JSONObject(m.toString());
+                    m.put("content", m.optString("content", "") + "\n\n[App] " + note);
+                } catch (org.json.JSONException ignored) {}
+            }
+            out.put(m);
+        }
+        return out;
+    }
+
     /** The chat itself when it fits; otherwise a copy with the oldest turns left out (never the last one). */
     static JSONArray fit(JSONArray history, int budget) {
         int total = 0;

@@ -5,8 +5,10 @@ import java.io.FileInputStream;
 import java.io.InputStream;
 import java.security.MessageDigest;
 import java.util.ArrayList;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Locale;
+import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 /**
@@ -157,6 +159,168 @@ final class ModelCheck {
             verified++;
         }
         return new Report(out, true, false, verified);
+    }
+
+    static final class LocalFileCheck {
+        final String path;
+        final boolean present;
+        final long sizeBytes;
+        final boolean headerOk;
+        final String headerNote;
+        final String sha256;
+
+        LocalFileCheck(String path, boolean present, long sizeBytes,
+                       boolean headerOk, String headerNote, String sha256) {
+            this.path = path;
+            this.present = present;
+            this.sizeBytes = sizeBytes;
+            this.headerOk = headerOk;
+            this.headerNote = headerNote == null ? "" : headerNote;
+            this.sha256 = sha256 == null ? "" : sha256;
+        }
+    }
+
+    static final class LocalPackReport {
+        final String modelName;
+        final List<LocalFileCheck> files;
+        final boolean stopped;
+        final int hashedCount;
+
+        LocalPackReport(String modelName, List<LocalFileCheck> files, boolean stopped, int hashedCount) {
+            this.modelName = modelName == null ? "" : modelName;
+            this.files = files;
+            this.stopped = stopped;
+            this.hashedCount = hashedCount;
+        }
+
+        int headerFailures() {
+            int n = 0;
+            for (LocalFileCheck f : files) if (f.present && !f.headerOk) n++;
+            return n;
+        }
+
+        String summary() {
+            StringBuilder sb = new StringBuilder();
+            sb.append(modelName.isEmpty() ? "Model files" : modelName).append(" verification");
+            if (stopped) sb.append(" (stopped early: ").append(hashedCount).append(" hashed)");
+            sb.append("\n");
+            int bad = headerFailures();
+            if (bad > 0) {
+                sb.append(bad).append(" file(s) failed header/shape validation.\n");
+            }
+            for (LocalFileCheck f : files) {
+                sb.append("\n").append(f.path).append(": ");
+                if (!f.present) {
+                    sb.append("not found");
+                    continue;
+                }
+                sb.append(ModelDownloader.formatBytes(f.sizeBytes));
+                if (!f.headerNote.isEmpty()) {
+                    sb.append(f.headerOk ? " · " : " · REFUSED: ").append(f.headerNote);
+                }
+                if (!f.sha256.isEmpty()) {
+                    sb.append("\n  sha256: ").append(f.sha256);
+                }
+            }
+            return sb.toString();
+        }
+    }
+
+    /**
+     * On-demand full verification for a locally installed model (built-in card without a remote
+     * manifest): runs fast {@link PackVerifier} header checks and computes SHA-256 hashes in 1 MB
+     * chunks so it can be stopped cleanly between chunks. Never called automatically on app open.
+     */
+    static LocalPackReport verifyAndHashModelFiles(File dir, ModelCatalog.ModelEntry entry,
+                                                   AtomicBoolean stop, Progress progress) throws Exception {
+        Set<String> names = new LinkedHashSet<>();
+        names.add("config.json");
+        names.add("tokenizer.json");
+        if (entry != null) {
+            if (entry.packFile != null && !entry.packFile.isEmpty()) names.add(entry.packFile);
+            if (entry.bodyFile != null && !entry.bodyFile.isEmpty()) names.add(entry.bodyFile);
+            if (entry.loraFile != null && !entry.loraFile.isEmpty()) names.add(entry.loraFile);
+            if (entry.routerFile != null && !entry.routerFile.isEmpty()) names.add(entry.routerFile);
+            if (entry.hereticEdit) {
+                String hf = (entry.hereticFile != null && !entry.hereticFile.isEmpty())
+                        ? entry.hereticFile : EngineSetup.HERETIC_EXPERTS_PACK_NAME;
+                if (dir != null && !new File(dir, hf).isFile()
+                        && EngineSetup.HERETIC_EXPERTS_PACK_NAME.equals(hf)
+                        && new File(dir, EngineSetup.HERETIC_EXPERTS_ALT_NAME).isFile()) {
+                    hf = EngineSetup.HERETIC_EXPERTS_ALT_NAME;
+                }
+                names.add(hf);
+            }
+        }
+        List<String> list = new ArrayList<>(names);
+        long totalBytes = 0L;
+        for (String rel : list) {
+            File f = dir != null ? new File(dir, rel) : null;
+            if (f != null && f.isFile() && f.canRead()) totalBytes += f.length();
+        }
+
+        PackVerifier.ModelGeometry geom = PackVerifier.ModelGeometry.fromModelDir(dir);
+        List<LocalFileCheck> results = new ArrayList<>(list.size());
+        byte[] buf = new byte[1024 * 1024];
+        long done = 0L;
+        int hashed = 0;
+        boolean stopped = false;
+
+        for (int i = 0; i < list.size(); i++) {
+            String rel = list.get(i);
+            File f = dir != null ? new File(dir, rel) : null;
+            if (f == null || !f.isFile()) {
+                results.add(new LocalFileCheck(rel, false, 0L, true, "", ""));
+                continue;
+            }
+            if (!f.canRead()) {
+                results.add(new LocalFileCheck(rel, true, f.length(), false, "unreadable", ""));
+                continue;
+            }
+            PackVerifier.Result hdr = verifyHeaderForEntryFile(f, rel, entry, geom);
+            boolean hdrOk = hdr == null || hdr.ok;
+            String hdrNote = hdr == null ? "" : (hdr.ok ? hdr.summary : hdr.error);
+            if (stop != null && stop.get()) {
+                stopped = true;
+                results.add(new LocalFileCheck(rel, true, f.length(), hdrOk, hdrNote, ""));
+                continue;
+            }
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            boolean cut = false;
+            try (InputStream in = new FileInputStream(f)) {
+                int n;
+                while ((n = in.read(buf)) != -1) {
+                    md.update(buf, 0, n);
+                    done += n;
+                    if (progress != null) progress.update(done, totalBytes, i + 1, list.size(), rel);
+                    if (stop != null && stop.get()) {
+                        cut = true;
+                        break;
+                    }
+                }
+            }
+            if (cut) {
+                stopped = true;
+                results.add(new LocalFileCheck(rel, true, f.length(), hdrOk, hdrNote, ""));
+            } else {
+                String digest = hex(md.digest());
+                results.add(new LocalFileCheck(rel, true, f.length(), hdrOk, hdrNote, digest));
+                hashed++;
+            }
+        }
+        return new LocalPackReport(entry != null ? entry.name : "", results, stopped, hashed);
+    }
+
+    private static PackVerifier.Result verifyHeaderForEntryFile(File f, String rel,
+                                                                ModelCatalog.ModelEntry entry,
+                                                                PackVerifier.ModelGeometry geom) {
+        if (entry == null) return null;
+        if (rel.equals(entry.packFile)) return PackVerifier.verifyExpertPackHeader(f);
+        if (rel.equals(entry.bodyFile)) return PackVerifier.verifyTernaryBody(f);
+        if (rel.equals(entry.loraFile)) return PackVerifier.verifyLora(f, geom);
+        if (rel.equals(entry.routerFile)) return PackVerifier.verifyRouterOverride(f, geom);
+        if (rel.endsWith(".tshe")) return PackVerifier.verifyHereticEdit(f);
+        return null;
     }
 
     static String hex(byte[] d) {

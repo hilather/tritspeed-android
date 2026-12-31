@@ -27,15 +27,64 @@ pub const Header = struct {
     rot_mid_off: u64,
     source_sig: [32]u8,
     /// Bit 0 (has_absent_flag): some experts are dropped (pruned) and stored as absent index entries.
+    /// Bit 1 (has_sidecars_flag): some experts carry packed per-expert sidecars inside their records.
+    /// Bit 2 (has_bitcos_flag): one-plane experts use variable-length BITCOS (`Gear.bitcos1_0`) matrices.
     flags: u32 = 0,
     /// Present experts when `flags` has has_absent_flag; 0 otherwise.
     kept_entries: u32 = 0,
+
+    pub fn hasSidecars(h: *const Header) bool {
+        return (h.flags & has_sidecars_flag) != 0;
+    }
+
+    pub fn hasBitcos(h: *const Header) bool {
+        return (h.flags & has_bitcos_flag) != 0;
+    }
 };
 
 /// Header flag: the pack holds absent (dropped) experts.
 pub const has_absent_flag: u32 = 1;
+/// Header flag: index bytes 18..24 carry (gu_rank: u8, dn_rank: u8, sidecar_off: u32) for packed sidecars.
+pub const has_sidecars_flag: u32 = 2;
+/// Header flag: one-plane experts use variable-length BITCOS (`Gear.bitcos1_0`) records.
+pub const has_bitcos_flag: u32 = 4;
+pub const known_flags: u32 = has_absent_flag | has_sidecars_flag | has_bitcos_flag;
 /// Gear byte of an absent entry (both gears), with offset and byte counts 0.
 pub const absent_gear_byte: u8 = 0xFF;
+
+pub fn isValidGuRank(r: u8) bool {
+    return r == 0 or r == 32 or r == 64 or r == 128;
+}
+
+pub fn isValidDnRank(r: u8) bool {
+    return r == 0 or r == 8 or r == 16 or r == 32;
+}
+
+/// Exact packed byte size of an expert's sidecar section (U, V, a, B, A, ad).
+/// Returns 0 when both ranks are 0, or null on invalid ranks or overflow.
+pub fn sidecarBytes(d_model: u32, d_ff: u32, gu_rank: u8, dn_rank: u8) ?u64 {
+    if (!isValidGuRank(gu_rank) or !isValidDnRank(dn_rank)) return null;
+    if (gu_rank == 0 and dn_rank == 0) return 0;
+    var total: u64 = 0;
+    if (gu_rank > 0) {
+        const rg_bytes: u64 = @as(u64, gu_rank) / 8;
+        const u_bytes = std.math.mul(u64, 2 * @as(u64, d_ff), rg_bytes) catch return null;
+        const v_bytes = std.math.mul(u64, @as(u64, d_model), rg_bytes) catch return null;
+        const a_bytes: u64 = @as(u64, gu_rank) * 2;
+        total = std.math.add(u64, total, u_bytes) catch return null;
+        total = std.math.add(u64, total, v_bytes) catch return null;
+        total = std.math.add(u64, total, a_bytes) catch return null;
+    }
+    if (dn_rank > 0) {
+        const b_bytes = std.math.mul(u64, @as(u64, d_model), @as(u64, dn_rank) / 2) catch return null;
+        const a_bytes = std.math.mul(u64, @as(u64, dn_rank), @as(u64, d_ff) / 2) catch return null;
+        const ad_bytes: u64 = @as(u64, dn_rank) * 4;
+        total = std.math.add(u64, total, b_bytes) catch return null;
+        total = std.math.add(u64, total, a_bytes) catch return null;
+        total = std.math.add(u64, total, ad_bytes) catch return null;
+    }
+    return total;
+}
 
 pub const Entry = struct {
     off: u64,
@@ -45,10 +94,31 @@ pub const Entry = struct {
     down_gear: gears.Gear,
     /// A dropped expert: no record, never routed to (the engine masks it out of the router's top-k).
     absent: bool = false,
+    /// Gate/up ±1 sidecar rank (0, 32, 64, 128).
+    gu_rank: u8 = 0,
+    /// Down symmetric-INT4 sidecar rank (0, 8, 16, 32).
+    dn_rank: u8 = 0,
+    /// Byte offset of sidecar within the expert's record (4-byte aligned, >= gate_up_bytes + down_bytes), or 0.
+    sidecar_off: u32 = 0,
+    /// Exact byte length of sidecar payload, or 0 when gu_rank == 0 and dn_rank == 0.
+    sidecar_bytes: u32 = 0,
+
+    pub fn hasSidecar(e: Entry) bool {
+        return e.gu_rank != 0 or e.dn_rank != 0;
+    }
 
     pub fn recordBytes(e: Entry) usize {
-        return @as(usize, e.gate_up_bytes) + e.down_bytes;
+        if (e.absent) return 0;
+        if (e.hasSidecar()) return @as(usize, e.sidecar_off) + @as(usize, e.sidecar_bytes);
+        return @as(usize, e.gate_up_bytes) + @as(usize, e.down_bytes);
     }
+};
+
+pub const IndexSummary = struct {
+    total: usize,
+    kept: usize,
+    with_sidecar: usize,
+    with_bitcos: usize = 0,
 };
 
 pub const Error = error{ BadMagic, BadVersion, BadHeader, BadIndex, ShortRead, OpenFailed };
@@ -87,7 +157,7 @@ pub fn parseHeader(b: []const u8, file_bytes: u64) Error!Header {
         .flags = rd32(b, 220),
         .kept_entries = rd32(b, 224),
     };
-    if (h.flags & ~has_absent_flag != 0) return error.BadHeader;
+    if (h.flags & ~known_flags != 0) return error.BadHeader;
     if ((h.flags & has_absent_flag == 0) != (h.kept_entries == 0)) return error.BadHeader;
     for (0..9) |i| h.codebooks.lm9[i] = rdf32(b, 64 + 4 * i);
     for (0..16) |i| h.codebooks.lm16[i] = rdf32(b, 100 + 4 * i);
@@ -132,20 +202,93 @@ pub fn parseEntry(h: *const Header, index: []const u8, i: usize) Error!Entry {
     }
     const gu_g = std.enums.fromInt(gears.Gear, index[at + 16]) orelse return error.BadIndex;
     const dn_g = std.enums.fromInt(gears.Gear, index[at + 17]) orelse return error.BadIndex;
-    const e: Entry = .{
+    if ((gu_g == .bitcos1_0 or dn_g == .bitcos1_0) and (h.flags & has_bitcos_flag == 0)) return error.BadIndex;
+    var e: Entry = .{
         .off = rd64(index, at),
         .gate_up_bytes = rd32(index, at + 8),
         .down_bytes = rd32(index, at + 12),
         .gate_up_gear = gu_g,
         .down_gear = dn_g,
     };
-    for (index[at + 18 .. at + 24]) |z| if (z != 0) return error.BadIndex;
-    const want_gu = std.math.mul(u64, @as(u64, gu_g.rowBytes(h.d_model)), 2 * @as(u64, h.d_ff)) catch return error.BadIndex;
-    const want_dn = std.math.mul(u64, @as(u64, dn_g.rowBytes(h.d_ff)), h.d_model) catch return error.BadIndex;
-    if (e.gate_up_bytes != want_gu or e.down_bytes != want_dn) return error.BadIndex;
+    if (gu_g == .bitcos1_0) {
+        if (e.gate_up_bytes % 4 != 0) return error.BadIndex;
+        const min_gu = gears.minBitcosBytes(2 * @as(u64, h.d_ff), h.d_model) orelse return error.BadIndex;
+        const max_gu = gears.maxBitcosBytes(2 * @as(u64, h.d_ff), h.d_model) orelse return error.BadIndex;
+        if (e.gate_up_bytes < min_gu or e.gate_up_bytes > max_gu) return error.BadIndex;
+    } else {
+        const want_gu = std.math.mul(u64, @as(u64, gu_g.rowBytes(h.d_model)), 2 * @as(u64, h.d_ff)) catch return error.BadIndex;
+        if (e.gate_up_bytes != want_gu) return error.BadIndex;
+    }
+    if (dn_g == .bitcos1_0) {
+        if (e.down_bytes % 4 != 0) return error.BadIndex;
+        const min_dn = gears.minBitcosBytes(h.d_model, h.d_ff) orelse return error.BadIndex;
+        const max_dn = gears.maxBitcosBytes(h.d_model, h.d_ff) orelse return error.BadIndex;
+        if (e.down_bytes < min_dn or e.down_bytes > max_dn) return error.BadIndex;
+    } else {
+        const want_dn = std.math.mul(u64, @as(u64, dn_g.rowBytes(h.d_ff)), h.d_model) catch return error.BadIndex;
+        if (e.down_bytes != want_dn) return error.BadIndex;
+    }
+    if (h.flags & has_sidecars_flag == 0) {
+        for (index[at + 18 .. at + 24]) |z| if (z != 0) return error.BadIndex;
+    } else {
+        const gu_rank = index[at + 18];
+        const dn_rank = index[at + 19];
+        const sc_off = rd32(index, at + 20);
+        if (!isValidGuRank(gu_rank) or !isValidDnRank(dn_rank)) return error.BadIndex;
+        if (gu_rank == 0 and dn_rank == 0) {
+            if (sc_off != 0) return error.BadIndex;
+        } else {
+            const base_bytes = @as(u64, e.gate_up_bytes) + @as(u64, e.down_bytes);
+            if (sc_off % 4 != 0 or sc_off < base_bytes) return error.BadIndex;
+            const sc_b = sidecarBytes(h.d_model, h.d_ff, gu_rank, dn_rank) orelse return error.BadIndex;
+            if (sc_b == 0 or sc_b > std.math.maxInt(u32)) return error.BadIndex;
+            const end_rel = std.math.add(u64, sc_off, sc_b) catch return error.BadIndex;
+            if (end_rel > std.math.maxInt(u32)) return error.BadIndex;
+            e.gu_rank = gu_rank;
+            e.dn_rank = dn_rank;
+            e.sidecar_off = sc_off;
+            e.sidecar_bytes = @intCast(sc_b);
+        }
+    }
     if (e.off % h.alignment != 0 or e.off < h.data_off or !inRange(e.off, e.recordBytes(), h.file_bytes))
         return error.BadIndex;
     return e;
+}
+
+/// Validate every entry in `index` against `h`: checks absent count and enforces that `has_sidecars_flag`
+/// requires at least one entry carrying a sidecar and `has_bitcos_flag` requires at least one BITCOS entry.
+pub fn validateIndex(h: *const Header, index: []const u8) Error!IndexSummary {
+    const total = std.math.mul(usize, @as(usize, h.n_layers), @as(usize, h.n_experts)) catch return error.BadIndex;
+    if (index.len < total * index_entry_bytes) return error.BadIndex;
+    var kept: usize = 0;
+    var with_sidecar: usize = 0;
+    var with_bitcos: usize = 0;
+    for (0..total) |i| {
+        const e = try parseEntry(h, index, i);
+        if (!e.absent) {
+            kept += 1;
+            if (e.hasSidecar()) with_sidecar += 1;
+            if (e.gate_up_gear == .bitcos1_0 or e.down_gear == .bitcos1_0) with_bitcos += 1;
+        }
+    }
+    if ((h.flags & has_absent_flag) != 0 and kept != h.kept_entries) return error.BadIndex;
+    if ((h.flags & has_sidecars_flag) != 0 and with_sidecar == 0) return error.BadIndex;
+    if ((h.flags & has_bitcos_flag) != 0 and with_bitcos == 0) return error.BadIndex;
+    return .{ .total = total, .kept = kept, .with_sidecar = with_sidecar, .with_bitcos = with_bitcos };
+}
+
+/// Validate one expert's raw record bytes (including full BITCOS matrix integrity when applicable).
+/// Safe to call in ReleaseFast builds before `decodeRecord`.
+pub fn validateRecord(h: *const Header, e: Entry, rec: []const u8) bool {
+    if (e.absent) return true;
+    if (rec.len < e.recordBytes()) return false;
+    if (e.gate_up_gear == .bitcos1_0) {
+        if (!gears.validateBitcos1_0Matrix(rec[0..e.gate_up_bytes], 2 * @as(usize, h.d_ff), h.d_model)) return false;
+    }
+    if (e.down_gear == .bitcos1_0) {
+        if (!gears.validateBitcos1_0Matrix(rec[e.gate_up_bytes..][0..e.down_bytes], h.d_model, h.d_ff)) return false;
+    }
+    return true;
 }
 
 /// Decode one expert's record: gate_up into `gate_up` (2*d_ff rows of d_model), down into `down` (d_model rows of
@@ -153,8 +296,16 @@ pub fn parseEntry(h: *const Header, index: []const u8, i: usize) Error!Entry {
 pub fn decodeRecord(h: *const Header, e: Entry, rec: []const u8, gate_up: []f32, down: []f32) void {
     std.debug.assert(rec.len >= e.recordBytes());
     std.debug.assert(gate_up.len == 2 * @as(usize, h.d_ff) * h.d_model and down.len == @as(usize, h.d_model) * h.d_ff);
-    gears.decodeRow(e.gate_up_gear, rec[0..e.gate_up_bytes], &h.codebooks, gate_up);
-    gears.decodeRow(e.down_gear, rec[e.gate_up_bytes..][0..e.down_bytes], &h.codebooks, down);
+    if (e.gate_up_gear == .bitcos1_0) {
+        gears.decodeBitcos1_0Matrix(rec[0..e.gate_up_bytes], 2 * @as(usize, h.d_ff), h.d_model, gate_up);
+    } else {
+        gears.decodeRow(e.gate_up_gear, rec[0..e.gate_up_bytes], &h.codebooks, gate_up);
+    }
+    if (e.down_gear == .bitcos1_0) {
+        gears.decodeBitcos1_0Matrix(rec[e.gate_up_bytes..][0..e.down_bytes], h.d_model, h.d_ff, down);
+    } else {
+        gears.decodeRow(e.down_gear, rec[e.gate_up_bytes..][0..e.down_bytes], &h.codebooks, down);
+    }
 }
 
 // ---------------------------------------------------------------- tests
@@ -239,8 +390,224 @@ test "absent (pruned) entries need the header flag and a clean all-zero entry" {
     idx[17] = absent_gear_byte;
     std.mem.writeInt(u32, idx[8..12], 4096, .little); // absent but with bytes
     try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
-    std.mem.writeInt(u32, b[220..224], 2, .little); // unknown flag bit
+    std.mem.writeInt(u32, b[220..224], 8, .little); // unknown flag bit
     try std.testing.expectError(error.BadHeader, parseHeader(&b, 1 << 22));
+}
+
+test "bitcos flag, variable-length bounds, and bit-exact record round-trip vs ptq1_0" {
+    const a = std.testing.allocator;
+    var b: [header_bytes]u8 = undefined;
+    synthHeader(&b, 1 << 22);
+    const plain = try parseHeader(&b, 1 << 22);
+    try std.testing.expect(!plain.hasBitcos());
+
+    const min_gu: u32 = @intCast(gears.minBitcosBytes(2 * 256, 512).?);
+    const max_gu: u32 = @intCast(gears.maxBitcosBytes(2 * 256, 512).?);
+    const min_dn: u32 = @intCast(gears.minBitcosBytes(512, 256).?);
+    const max_dn: u32 = @intCast(gears.maxBitcosBytes(512, 256).?);
+
+    var idx: [8 * index_entry_bytes]u8 = @splat(0);
+    const gu_ptq: u32 = @intCast(gears.Gear.ptq2_0.rowBytes(512) * 2 * 256);
+    const dn_ptq: u32 = @intCast(gears.Gear.ptq2_0.rowBytes(256) * 512);
+    for (0..8) |i| {
+        const at = i * index_entry_bytes;
+        std.mem.writeInt(u64, idx[at..][0..8], 8192 + @as(u64, i) * 262144, .little);
+        if (i == 0) {
+            std.mem.writeInt(u32, idx[at + 8 ..][0..4], min_gu + 64, .little);
+            std.mem.writeInt(u32, idx[at + 12 ..][0..4], min_dn + 32, .little);
+            idx[at + 16] = @intFromEnum(gears.Gear.bitcos1_0);
+            idx[at + 17] = @intFromEnum(gears.Gear.bitcos1_0);
+        } else {
+            std.mem.writeInt(u32, idx[at + 8 ..][0..4], gu_ptq, .little);
+            std.mem.writeInt(u32, idx[at + 12 ..][0..4], dn_ptq, .little);
+            idx[at + 16] = @intFromEnum(gears.Gear.ptq2_0);
+            idx[at + 17] = @intFromEnum(gears.Gear.ptq2_0);
+        }
+    }
+
+    // Without has_bitcos_flag, bitcos1_0 entry must be refused.
+    try std.testing.expectError(error.BadIndex, parseEntry(&plain, &idx, 0));
+
+    // With has_bitcos_flag set, variable-length entry parses and validates.
+    std.mem.writeInt(u32, b[220..224], has_bitcos_flag, .little);
+    const h = try parseHeader(&b, 1 << 22);
+    try std.testing.expect(h.hasBitcos());
+    const e0 = try parseEntry(&h, &idx, 0);
+    try std.testing.expectEqual(gears.Gear.bitcos1_0, e0.gate_up_gear);
+    try std.testing.expectEqual(@as(usize, min_gu + 64 + min_dn + 32), e0.recordBytes());
+    const sum = try validateIndex(&h, &idx);
+    try std.testing.expectEqual(@as(usize, 1), sum.with_bitcos);
+
+    // Unaligned or out-of-range sizes refused.
+    std.mem.writeInt(u32, idx[8..12], min_gu + 2, .little);
+    try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+    std.mem.writeInt(u32, idx[8..12], min_gu - 4, .little);
+    try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+    std.mem.writeInt(u32, idx[8..12], max_gu + 4, .little);
+    try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+    std.mem.writeInt(u32, idx[8..12], min_gu + 64, .little);
+    std.mem.writeInt(u32, idx[12..16], max_dn + 4, .little);
+    try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+
+    // has_bitcos_flag with 0 bitcos entries must be refused by validateIndex.
+    std.mem.writeInt(u32, idx[8..12], gu_ptq, .little);
+    std.mem.writeInt(u32, idx[12..16], dn_ptq, .little);
+    idx[16] = @intFromEnum(gears.Gear.ptq2_0);
+    idx[17] = @intFromEnum(gears.Gear.ptq2_0);
+    try std.testing.expectError(error.BadIndex, validateIndex(&h, &idx));
+
+    // Full decodeRecord bit-exact parity: ptq1_0 vs transcoded bitcos1_0.
+    const gu_ptq1_bytes = gears.Gear.ptq1_0.rowBytes(h.d_model) * 2 * h.d_ff;
+    const dn_ptq1_bytes = gears.Gear.ptq1_0.rowBytes(h.d_ff) * h.d_model;
+    const ptq_rec = try a.alloc(u8, gu_ptq1_bytes + dn_ptq1_bytes);
+    defer a.free(ptq_rec);
+    var prng = std.Random.DefaultPrng.init(0x51C0DE);
+    prng.random().bytes(ptq_rec);
+    // Avoid NaN fp16 scales so exact bit equality holds cleanly.
+    var off_s: usize = 26;
+    while (off_s < ptq_rec.len) : (off_s += 28) {
+        ptq_rec[off_s + 1] &= 0x3F;
+    }
+    const bc_gu = try gears.encodeBitcos1_0FromPtq1(a, ptq_rec[0..gu_ptq1_bytes], 2 * h.d_ff, h.d_model);
+    defer a.free(bc_gu);
+    const bc_dn = try gears.encodeBitcos1_0FromPtq1(a, ptq_rec[gu_ptq1_bytes..][0..dn_ptq1_bytes], h.d_model, h.d_ff);
+    defer a.free(bc_dn);
+    const bc_rec = try a.alloc(u8, bc_gu.len + bc_dn.len);
+    defer a.free(bc_rec);
+    @memcpy(bc_rec[0..bc_gu.len], bc_gu);
+    @memcpy(bc_rec[bc_gu.len..], bc_dn);
+
+    const ent_ptq: Entry = .{
+        .off = 8192,
+        .gate_up_bytes = @intCast(gu_ptq1_bytes),
+        .down_bytes = @intCast(dn_ptq1_bytes),
+        .gate_up_gear = .ptq1_0,
+        .down_gear = .ptq1_0,
+    };
+    const ent_bc: Entry = .{
+        .off = 8192,
+        .gate_up_bytes = @intCast(bc_gu.len),
+        .down_bytes = @intCast(bc_dn.len),
+        .gate_up_gear = .bitcos1_0,
+        .down_gear = .bitcos1_0,
+    };
+    const gu_a = try a.alloc(f32, 2 * @as(usize, h.d_ff) * h.d_model);
+    defer a.free(gu_a);
+    const dn_a = try a.alloc(f32, @as(usize, h.d_model) * h.d_ff);
+    defer a.free(dn_a);
+    const gu_b = try a.alloc(f32, 2 * @as(usize, h.d_ff) * h.d_model);
+    defer a.free(gu_b);
+    const dn_b = try a.alloc(f32, @as(usize, h.d_model) * h.d_ff);
+    defer a.free(dn_b);
+    try std.testing.expect(validateRecord(&h, ent_bc, bc_rec));
+    decodeRecord(&h, ent_ptq, ptq_rec, gu_a, dn_a);
+    decodeRecord(&h, ent_bc, bc_rec, gu_b, dn_b);
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(gu_a), std.mem.sliceAsBytes(gu_b));
+    try std.testing.expectEqualSlices(u8, std.mem.sliceAsBytes(dn_a), std.mem.sliceAsBytes(dn_b));
+    // Corrupting BITCOS header word must fail validateRecord.
+    bc_rec[0] ^= 1;
+    try std.testing.expect(!validateRecord(&h, ent_bc, bc_rec));
+}
+
+test "sidecar flag, ranks, bounds, and non-empty sidecar check" {
+    // Champion dimensions sanity: rg=64, rd=16 -> 45,248 bytes
+    try std.testing.expectEqual(@as(?u64, 45248), sidecarBytes(2048, 512, 64, 16));
+    try std.testing.expectEqual(@as(?u64, 0), sidecarBytes(2048, 512, 0, 0));
+    try std.testing.expectEqual(@as(?u64, null), sidecarBytes(2048, 512, 48, 16));
+    try std.testing.expectEqual(@as(?u64, null), sidecarBytes(2048, 512, 64, 12));
+
+    var b: [header_bytes]u8 = undefined;
+    synthHeader(&b, 1 << 22);
+    const gu: u32 = @intCast(gears.Gear.ptq1_0.rowBytes(512) * 2 * 256);
+    const dn: u32 = @intCast(gears.Gear.ptq1_0.rowBytes(256) * 512);
+    const base_rec: u32 = gu + dn;
+
+    var idx: [8 * index_entry_bytes]u8 = @splat(0);
+    for (0..8) |i| {
+        const at = i * index_entry_bytes;
+        std.mem.writeInt(u64, idx[at..][0..8], 8192 + @as(u64, i) * 262144, .little);
+        std.mem.writeInt(u32, idx[at + 8 ..][0..4], gu, .little);
+        std.mem.writeInt(u32, idx[at + 12 ..][0..4], dn, .little);
+        idx[at + 16] = @intFromEnum(gears.Gear.ptq1_0);
+        idx[at + 17] = @intFromEnum(gears.Gear.ptq1_0);
+    }
+
+    // Without HAS_SIDECARS, non-zero rank/off bytes 18..24 must be refused
+    const plain = try parseHeader(&b, 1 << 22);
+    idx[18] = 64;
+    idx[19] = 16;
+    std.mem.writeInt(u32, idx[20..24], base_rec, .little);
+    try std.testing.expectError(error.BadIndex, parseEntry(&plain, &idx, 0));
+
+    // With HAS_SIDECARS set, valid ranks parse and recordBytes covers planes + sidecar
+    std.mem.writeInt(u32, b[220..224], has_sidecars_flag, .little);
+    const h = try parseHeader(&b, 1 << 22);
+    try std.testing.expect(h.hasSidecars());
+    const e0 = try parseEntry(&h, &idx, 0);
+    try std.testing.expect(e0.hasSidecar());
+    try std.testing.expectEqual(@as(u8, 64), e0.gu_rank);
+    try std.testing.expectEqual(@as(u8, 16), e0.dn_rank);
+    try std.testing.expectEqual(base_rec, e0.sidecar_off);
+    try std.testing.expectEqual(@as(u32, @intCast(sidecarBytes(512, 256, 64, 16).?)), e0.sidecar_bytes);
+    try std.testing.expectEqual(@as(usize, base_rec) + e0.sidecar_bytes, e0.recordBytes());
+
+    // validateIndex succeeds when >= 1 entry has a sidecar
+    const sum = try validateIndex(&h, &idx);
+    try std.testing.expectEqual(@as(usize, 8), sum.kept);
+    try std.testing.expectEqual(@as(usize, 1), sum.with_sidecar);
+
+    // Every invalid rank is refused
+    for ([_]u8{ 1, 16, 48, 96, 255 }) |bad_gu| {
+        idx[18] = bad_gu;
+        try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+    }
+    idx[18] = 64;
+    for ([_]u8{ 1, 4, 12, 24, 64, 255 }) |bad_dn| {
+        idx[19] = bad_dn;
+        try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+    }
+    idx[19] = 16;
+
+    // Unaligned sidecar_off or overlapping planes refused
+    std.mem.writeInt(u32, idx[20..24], base_rec + 2, .little);
+    try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+    std.mem.writeInt(u32, idx[20..24], base_rec - 4, .little);
+    try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+
+    // Zero ranks with non-zero sidecar_off refused
+    idx[18] = 0;
+    idx[19] = 0;
+    std.mem.writeInt(u32, idx[20..24], base_rec, .little);
+    try std.testing.expectError(error.BadIndex, parseEntry(&h, &idx, 0));
+
+    // HAS_SIDECARS set with 0 sidecar entries must be refused by validateIndex
+    std.mem.writeInt(u32, idx[20..24], 0, .little);
+    try std.testing.expectError(error.BadIndex, validateIndex(&h, &idx));
+}
+
+test "optional validate real pack header and index (TS_PACK_REAL)" {
+    const path_c = std.c.getenv("TS_PACK_REAL") orelse return error.SkipZigTest;
+    const fd = std.c.open(path_c, .{ .ACCMODE = .RDONLY });
+    try std.testing.expect(fd >= 0);
+    defer _ = std.c.close(fd);
+    const fsz = std.c.lseek(fd, 0, std.c.SEEK.END);
+    try std.testing.expect(fsz > header_bytes);
+    var hb: [header_bytes]u8 = undefined;
+    try std.testing.expectEqual(@as(isize, header_bytes), std.c.pread(fd, &hb, header_bytes, 0));
+    const h = try parseHeader(&hb, @intCast(fsz));
+    const a = std.testing.allocator;
+    const idx = try a.alloc(u8, @intCast(h.index_bytes));
+    defer a.free(idx);
+    var got: usize = 0;
+    while (got < idx.len) {
+        const n = std.c.pread(fd, idx[got..].ptr, idx.len - got, @intCast(h.index_off + got));
+        try std.testing.expect(n > 0);
+        got += @intCast(n);
+    }
+    const sum = try validateIndex(&h, idx);
+    std.debug.print("ts_pack real: layers={d} kept={d}/{d} with_sidecar={d} flags={d}\n", .{
+        h.n_layers, sum.kept, sum.total, sum.with_sidecar, h.flags,
+    });
 }
 
 test "wrapping offsets and sizes are refused" {

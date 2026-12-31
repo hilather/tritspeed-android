@@ -1,0 +1,39 @@
+#version 450
+#extension GL_EXT_shader_16bit_storage : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#include "common.glsl"
+
+// Pass 1 of CoopMat f16 chunk attention: pack & pre-scale Q for ONE KV head (kvh) into [n_q_rows_pad, 256] FP16 RowMajor.
+// Row mapping: row = loc_tok * g_size + g_idx, where head = kvh * g_size + g_idx.
+// Pre-multiplies Q by scale = 1/sqrt(256) = 0.0625 so Q@K^T produces final logits directly in FP16 with zero overflow.
+// Dispatch: (n_q_rows_pad, 1, 1) with 256 threads/WG (1 thread per head_dim d=0..255).
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer QBuf { uint16_t Q[]; };       // [max_tok * NQ * 256] BF16
+layout(set = 0, binding = 1) writeonly buffer QPackBuf { float16_t QP[]; };// [n_q_rows_pad * 256] FP16 RowMajor
+
+layout(push_constant) uniform PC {
+    uint nq;       // 16
+    uint kvh;      // 0..nkv-1
+    uint g_size;   // NQ / NKV = 8
+    uint g_shift;  // log2(g_size) = 3
+    uint g_mask;   // g_size - 1 = 7
+    uint n_tok;    // tokens in chunk
+    uint tok_off;  // starting token offset in Q
+    float scale;   // 1 / sqrt(256) = 0.0625
+} pc;
+
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint d = gl_LocalInvocationID.x; // 0..255
+    uint loc_tok = row >> pc.g_shift;
+    uint dst = row * 256u + d;
+    if (loc_tok >= pc.n_tok) {
+        QP[dst] = float16_t(0.0);
+        return;
+    }
+    uint g_idx = row & pc.g_mask;
+    uint head = pc.kvh * pc.g_size + g_idx;
+    uint src = ((pc.tok_off + loc_tok) * pc.nq + head) * 256u + d;
+    QP[dst] = float16_t(bf(Q[src]) * pc.scale);
+}

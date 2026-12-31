@@ -1,0 +1,212 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Batch-2 (M=2) Dense P953 (5-bit packed, g=256 fp16 scale) GEMV with fused LoRA B epilogue!
+// 4 sub-warps x 16 lanes = 4 output rows/WG (100% active lanes for K=512 sh_down, zero redundant
+// per-WG FWHT barriers, 1-vec4 streamed X for minimal VGPR pressure & full wave occupancy).
+// Paired with 2-WG overlapped ts_rot_bf16(B=512) during tsRecordDownSet (0 extra GPU barriers!),
+// eliminates BOTH the 512x redundant FWHT barriers AND all 40 unfused sh_down lora_b_add dispatches!
+// Bit-for-bit identical (0-bit diff) to p953_gemv_rot512_m2 + lora_b_add!
+// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group. Requires K % 512 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(constant_id = 0) const uint LORA_BF16 = 0u;
+
+layout(set = 0, binding = 0) readonly buffer XBuf     { vec4 X4[]; };      // [2 * (K/4)] pre-rotated F32
+layout(set = 0, binding = 1) readonly buffer WABuf    { uvec4 W_A[]; };    // aliased to W (16B/elem)
+layout(set = 0, binding = 2) readonly buffer WBBuf    { uint W_B[]; };     // aliased to W (4B/elem)
+layout(set = 0, binding = 3) writeonly buffer YBuf    { uint16_t Y[]; };   // [2 * y_stride]
+layout(set = 0, binding = 4) readonly buffer LoraWBuf { uint LORA_W[]; };  // B_T [rank, lora_out]
+layout(set = 0, binding = 5) readonly buffer LoraHBuf { float LORA_H[]; }; // H [2, rank]
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+    uint y_stride;
+    uint rank;
+    uint b_off;    // element offset of B_T [rank, lora_y1 - lora_y0] (0xFFFFFFFFu = no LoRA)
+    uint h_off;    // float offset of H [2, rank]
+    uint lora_y0;  // inclusive start row for LoRA slice
+    uint lora_y1;  // exclusive end row for LoRA slice
+} pc;
+
+shared float sh_h0[64];
+shared float sh_h1[64];
+shared float sh_r0[4];
+shared float sh_r1[4];
+
+float load_lw(uint idx) {
+    if (LORA_BF16 != 0u) {
+        uint w = LORA_W[idx >> 1u];
+        return uintBitsToFloat(((idx & 1u) == 0u) ? ((w & 0xffffu) << 16u) : (w & 0xffff0000u));
+    }
+    return uintBitsToFloat(LORA_W[idx]);
+}
+
+float dec5_i17(uint w, int pos) {
+    int v = bitfieldExtract(int(w), pos, 5);
+    return float((v == 15) ? 17 : ((v == -15) ? -17 : v));
+}
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    bool has_lora = (pc.b_off != 0xffffffffu);
+    if (has_lora) {
+        if (tid < pc.rank) {
+            sh_h0[tid] = LORA_H[pc.h_off + tid];
+            sh_h1[tid] = LORA_H[pc.h_off + pc.rank + tid];
+        }
+        barrier();
+    }
+
+    uint sub    = tid >> 4u; // 0..3
+    uint lane16 = tid & 15u; // 0..15
+    uint col0   = gl_WorkGroupID.x * 4u;
+    uint row    = col0 + sub;
+    bool valid  = (row < pc.n);
+
+    float acc0 = 0.0, acc1 = 0.0;
+    if (valid) {
+        uint K4 = pc.k >> 2u;
+        uint row_bytes = p953_row_bytes(pc.k);
+        uint wa0 = row * (row_bytes >> 4u);
+        uint wb0 = row * (row_bytes >> 2u) + (pc.k >> 3u);
+        uint sc0 = wb0 + (pc.k >> 5u);
+        uint nb512 = pc.k >> 9u;
+        bool hi_sc = (lane16 >= 8u);
+
+        for (uint g5 = 0u; g5 < nb512; ++g5) {
+            uint wi = (g5 << 4u) + lane16;
+            uint xi = wi << 3u;
+            uvec4 wa = W_A[wa0 + wi];
+            uint  wb = W_B[wb0 + wi];
+            vec2 sp = unpackHalf2x16(W_B[sc0 + g5]);
+            float d = hi_sc ? sp.y : sp.x;
+            float s0 = 0.0, s1 = 0.0;
+            float f;
+
+            vec4 a = X4[xi + 0u], b = X4[K4 + xi + 0u];
+            f = dec5_i17(wa.x, 0);  s0 = fma(f, a.x, s0); s1 = fma(f, b.x, s1);
+            f = dec5_i17(wa.x, 5);  s0 = fma(f, a.y, s0); s1 = fma(f, b.y, s1);
+            f = dec5_i17(wa.x, 10); s0 = fma(f, a.z, s0); s1 = fma(f, b.z, s1);
+            f = dec5_i17(wa.x, 15); s0 = fma(f, a.w, s0); s1 = fma(f, b.w, s1);
+
+            a = X4[xi + 1u]; b = X4[K4 + xi + 1u];
+            f = dec5_i17(wa.x, 20); s0 = fma(f, a.x, s0); s1 = fma(f, b.x, s1);
+            f = dec5_i17(wa.x, 25); s0 = fma(f, a.y, s0); s1 = fma(f, b.y, s1);
+            f = dec5_i17(wa.y, 0);  s0 = fma(f, a.z, s0); s1 = fma(f, b.z, s1);
+            f = dec5_i17(wa.y, 5);  s0 = fma(f, a.w, s0); s1 = fma(f, b.w, s1);
+
+            a = X4[xi + 2u]; b = X4[K4 + xi + 2u];
+            f = dec5_i17(wa.y, 10); s0 = fma(f, a.x, s0); s1 = fma(f, b.x, s1);
+            f = dec5_i17(wa.y, 15); s0 = fma(f, a.y, s0); s1 = fma(f, b.y, s1);
+            f = dec5_i17(wa.y, 20); s0 = fma(f, a.z, s0); s1 = fma(f, b.z, s1);
+            f = dec5_i17(wa.y, 25); s0 = fma(f, a.w, s0); s1 = fma(f, b.w, s1);
+
+            a = X4[xi + 3u]; b = X4[K4 + xi + 3u];
+            f = dec5_i17(wa.z, 0);  s0 = fma(f, a.x, s0); s1 = fma(f, b.x, s1);
+            f = dec5_i17(wa.z, 5);  s0 = fma(f, a.y, s0); s1 = fma(f, b.y, s1);
+            f = dec5_i17(wa.z, 10); s0 = fma(f, a.z, s0); s1 = fma(f, b.z, s1);
+            f = dec5_i17(wa.z, 15); s0 = fma(f, a.w, s0); s1 = fma(f, b.w, s1);
+
+            a = X4[xi + 4u]; b = X4[K4 + xi + 4u];
+            f = dec5_i17(wa.z, 20); s0 = fma(f, a.x, s0); s1 = fma(f, b.x, s1);
+            f = dec5_i17(wa.z, 25); s0 = fma(f, a.y, s0); s1 = fma(f, b.y, s1);
+            f = dec5_i17(wa.w, 0);  s0 = fma(f, a.z, s0); s1 = fma(f, b.z, s1);
+            f = dec5_i17(wa.w, 5);  s0 = fma(f, a.w, s0); s1 = fma(f, b.w, s1);
+
+            a = X4[xi + 5u]; b = X4[K4 + xi + 5u];
+            f = dec5_i17(wa.w, 10); s0 = fma(f, a.x, s0); s1 = fma(f, b.x, s1);
+            f = dec5_i17(wa.w, 15); s0 = fma(f, a.y, s0); s1 = fma(f, b.y, s1);
+            f = dec5_i17(wa.w, 20); s0 = fma(f, a.z, s0); s1 = fma(f, b.z, s1);
+            f = dec5_i17(wa.w, 25); s0 = fma(f, a.w, s0); s1 = fma(f, b.w, s1);
+
+            a = X4[xi + 6u]; b = X4[K4 + xi + 6u];
+            f = dec5_i17(wb, 0);    s0 = fma(f, a.x, s0); s1 = fma(f, b.x, s1);
+            f = dec5_i17(wb, 5);    s0 = fma(f, a.y, s0); s1 = fma(f, b.y, s1);
+            f = dec5_i17(wb, 10);   s0 = fma(f, a.z, s0); s1 = fma(f, b.z, s1);
+            f = dec5_i17(wb, 15);   s0 = fma(f, a.w, s0); s1 = fma(f, b.w, s1);
+
+            uint hi10 = p953_hi10(wa, wb);
+            a = X4[xi + 7u]; b = X4[K4 + xi + 7u];
+            f = dec5_i17(wb, 20);   s0 = fma(f, a.x, s0); s1 = fma(f, b.x, s1);
+            f = dec5_i17(wb, 25);   s0 = fma(f, a.y, s0); s1 = fma(f, b.y, s1);
+            f = dec5_i17(hi10, 0);  s0 = fma(f, a.z, s0); s1 = fma(f, b.z, s1);
+            f = dec5_i17(hi10, 5);  s0 = fma(f, a.w, s0); s1 = fma(f, b.w, s1);
+
+            acc0 = fma(s0, d, acc0);
+            acc1 = fma(s1, d, acc1);
+        }
+    }
+
+    acc0 = xor_reduce16(acc0);
+    acc1 = xor_reduce16(acc1);
+
+    if (!has_lora) {
+        if (valid && lane16 == 0u) {
+            uint16_t r0 = to_bf16(acc0);
+            uint16_t r1 = to_bf16(acc1);
+            if (pc.act_mode == 1u) {
+                r0 = to_bf16(tf_silu(cut(bf(r0) / float(pc.streams))));
+                r1 = to_bf16(tf_silu(cut(bf(r1) / float(pc.streams))));
+            }
+            Y[pc.out_offset + row] = r0;
+            Y[pc.y_stride + pc.out_offset + row] = r1;
+        }
+        return;
+    }
+
+    if (lane16 == 0u) {
+        sh_r0[sub] = acc0;
+        sh_r1[sub] = acc1;
+    }
+    barrier();
+
+    // 4 contiguous lanes load coalesced B_T[r, col0..col0+3] (bit-exact with q4_gemv_m2_lora / lora_b_add)
+    if (tid < 4u) {
+        uint col = col0 + tid;
+        if (col < pc.n) {
+            uint16_t r0 = to_bf16(sh_r0[tid]);
+            uint16_t r1 = to_bf16(sh_r1[tid]);
+            if (pc.act_mode == 1u) {
+                r0 = to_bf16(tf_silu(cut(bf(r0) / float(pc.streams))));
+                r1 = to_bf16(tf_silu(cut(bf(r1) / float(pc.streams))));
+            }
+            if (col >= pc.lora_y0 && col < pc.lora_y1) {
+                uint lj = col - pc.lora_y0;
+                uint lout = pc.lora_y1 - pc.lora_y0;
+                float d0 = 0.0, d1 = 0.0;
+                uint r4 = pc.rank & ~3u;
+                for (uint r = 0u; r < r4; r += 4u) {
+                    float b0 = load_lw(pc.b_off + (r + 0u) * lout + lj);
+                    float b1 = load_lw(pc.b_off + (r + 1u) * lout + lj);
+                    float b2 = load_lw(pc.b_off + (r + 2u) * lout + lj);
+                    float b3 = load_lw(pc.b_off + (r + 3u) * lout + lj);
+                    d0 = fma(b3, sh_h0[r + 3u], fma(b2, sh_h0[r + 2u], fma(b1, sh_h0[r + 1u], fma(b0, sh_h0[r + 0u], d0))));
+                    d1 = fma(b3, sh_h1[r + 3u], fma(b2, sh_h1[r + 2u], fma(b1, sh_h1[r + 1u], fma(b0, sh_h1[r + 0u], d1))));
+                }
+                for (uint r = r4; r < pc.rank; ++r) {
+                    float bv = load_lw(pc.b_off + r * lout + lj);
+                    d0 = fma(bv, sh_h0[r], d0);
+                    d1 = fma(bv, sh_h1[r], d1);
+                }
+                r0 = to_bf16(bf(r0) + d0);
+                r1 = to_bf16(bf(r1) + d1);
+            }
+            Y[pc.out_offset + col] = r0;
+            Y[pc.y_stride + pc.out_offset + col] = r1;
+        }
+    }
+}

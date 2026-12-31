@@ -2,7 +2,7 @@
 #extension GL_KHR_shader_subgroup_shuffle : require
 #include "common.glsl"
 
-// QSA single-token decode attention (exact binary-tree order) + sigmoid output gate.
+// QSA single-token decode attention (exact binary-tree order + NoContraction) + sigmoid output gate.
 // 64 threads/group (1 full Adreno 840 wave), 4 dims/thread: ZERO shared memory and ZERO barriers in KV loop!
 // Dispatch: (NQ, 1, 1) = (16, 1, 1) with 64 threads/group. Requires hd == 256.
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
@@ -37,13 +37,18 @@ void main() {
     float q3 = bf(Q[qb + d3]);
 
     float m = -3.402823466e38;
-    float l = 0.0;
-    vec4 acc = vec4(0.0);
+    precise float l = 0.0;
+    precise vec4 acc = vec4(0.0);
 
     for (uint pos = 0u; pos < pc.ntok; ++pos) {
         uint kv_base = (pos * pc.nkv + kvh) * pc.hd;
-        float v = (q0 * bf(KC[kv_base + d0]) + q2 * bf(KC[kv_base + d2]))
-                + (q1 * bf(KC[kv_base + d1]) + q3 * bf(KC[kv_base + d3]));
+        precise float pk0 = q0 * bf(KC[kv_base + d0]);
+        precise float pk2 = q2 * bf(KC[kv_base + d2]);
+        precise float pk1 = q1 * bf(KC[kv_base + d1]);
+        precise float pk3 = q3 * bf(KC[kv_base + d3]);
+        precise float s02 = pk0 + pk2;
+        precise float s13 = pk1 + pk3;
+        precise float v = s02 + s13;
         if (sg64) {
             v += subgroupShuffleXor(v, 32u);
         } else {
@@ -58,15 +63,21 @@ void main() {
         v += subgroupShuffleXor(v, 2u);
         v += subgroupShuffleXor(v, 1u);
 
-        float score = v * pc.scale;
-        float m_new = max(m, score);
-        float alpha = exp(m - m_new);
-        float p = exp(score - m_new);
+        precise float score = v * pc.scale;
+        precise float alpha, p;
+        if (score > m) {
+            alpha = exp(m - score);
+            p = 1.0;
+            m = score;
+        } else {
+            alpha = 1.0;
+            p = exp(score - m);
+        }
         vec4 vv = vec4(bf(VC[kv_base + d0]), bf(VC[kv_base + d1]),
                        bf(VC[kv_base + d2]), bf(VC[kv_base + d3]));
-        acc = fma(acc, vec4(alpha), p * vv);
+        precise vec4 pv = p * vv;
+        acc = fma(acc, vec4(alpha), pv);
         l = fma(l, alpha, p);
-        m = m_new;
     }
 
     uint gb = head * 2u * pc.hd + pc.hd;
