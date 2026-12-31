@@ -7,6 +7,7 @@ zig-out/
 engine/vulkan_m1/shaders/spv/
 engine/vulkan_m1/hmx/gen/
 **/libhmx_prefill_skel*.so
+**/libhvx_lut_bench_skel*.so
 app/src/main/jniLibs/
 
 # Local config, credentials, and signing keys

@@ -36,6 +36,7 @@ public final class ModelCatalogTest {
 
     public static void main(String[] args) throws Exception {
         testDefaultsAndCapsGating();
+        testSinkguardSharedFolder();
         testManifestParsingAndValidation();
         testOnePlaneForcedCapsAndHereticOff();
         testFolderValidationAndSafeDelete();
@@ -80,32 +81,181 @@ public final class ModelCatalogTest {
 
     private static void testDefaultsAndCapsGating() {
         List<ModelCatalog.ModelEntry> defaults = ModelCatalog.defaultEntries();
-        check(defaults.size() == 2, "expected 2 default models");
+        check(defaults.size() == 3, "expected 3 default models (twinplane, sinkguard, oneplane)");
+        int sinkguardCount = 0;
+        for (ModelCatalog.ModelEntry e : defaults) {
+            if (ModelCatalog.ID_SINKGUARD.equals(e.id)) sinkguardCount++;
+        }
+        check(sinkguardCount == 1, "expected exactly 1 sinkguard card, found " + sinkguardCount);
         ModelCatalog.ModelEntry twin = ModelCatalog.findById(defaults, ModelCatalog.ID_TWINPLANE);
+        ModelCatalog.ModelEntry sink = ModelCatalog.findById(defaults, ModelCatalog.ID_SINKGUARD);
         ModelCatalog.ModelEntry one = ModelCatalog.findById(defaults, ModelCatalog.ID_ONEPLANE);
-        check(twin != null && one != null, "both default models present");
+        check(twin != null && sink != null && one != null, "all 3 default models present");
 
         // No download hosts or files baked into defaults
         check(twin.repo.isEmpty() && twin.files.isEmpty(), "twinplane default must not bake download host/files");
+        check(sink.repo.isEmpty() && sink.files.isEmpty(), "sinkguard default must not bake download host/files");
         check(one.repo.isEmpty() && one.files.isEmpty(), "oneplane default must not bake download host/files");
 
         // Per-model engine settings defaults matching engine contract
         check(twin.hereticEdit && twin.recommendedCacheMb == 0, "twinplane: Heretic on, default auto cache");
-        check(!one.hereticEdit && one.recommendedCacheMb == 5000, "oneplane: Heretic off, ~5000 MB cache");
-        check(!twin.folder.equals(one.folder), "distinct folders per model");
+        check(ModelCatalog.BODY_DEFAULT.equals(twin.bodyFile), "twinplane declares body_ts.bin");
+        check(ModelCatalog.LORA_TWINPLANE.equals(twin.loraFile), "twinplane declares lora_tw_r1.safetensors");
+        check(twin.routerFile.isEmpty(), "twinplane keeps the legacy router name");
+        check(ModelCatalog.HERETIC_TWINPLANE.equals(twin.hereticFile), "twinplane declares heretic_experts.tshe");
 
-        // Caps gating: one-plane hidden by default, shown when engine advertises one_plane_pack or dropped_experts
+        check(sink.packKind == ModelCatalog.PackKind.ONEPLANE, "sinkguard packKind is ONEPLANE");
+        check(sink.folder.equals(twin.folder), "sinkguard shares the twinplane folder");
+        check(ModelCatalog.PACK_SINKGUARD.equals(sink.packFile), "sinkguard packFile");
+        check(ModelCatalog.BODY_SINKGUARD.equals(sink.bodyFile), "sinkguard declares body_ts.bin");
+        check(ModelCatalog.LORA_SINKGUARD.equals(sink.loraFile), "sinkguard declares lora_sg.safetensors");
+        check(ModelCatalog.ROUTER_SINKGUARD.equals(sink.routerFile), "sinkguard declares router_sg.safetensors");
+        check(!sink.hereticEdit && sink.hereticFile.isEmpty() && sink.recommendedCacheMb == 5000,
+                "sinkguard: Heretic off, 5000 MB cache");
+
+        check(!one.hereticEdit && one.recommendedCacheMb == 5000, "oneplane: Heretic off, ~5000 MB cache");
+        check(one.bodyFile.isEmpty() && one.loraFile.isEmpty() && one.routerFile.isEmpty(),
+                "oneplane stays unchanged (no body/lora/router)");
+        check(!twin.folder.equals(one.folder), "twinplane and oneplane use distinct folders");
+
+        // Caps gating: sinkguard & one-plane hidden by default, shown when engine advertises one_plane_pack or dropped_experts
         List<ModelCatalog.ModelEntry> visDefault = ModelCatalog.visibleEntries(defaults, EngineCaps.DEFAULT);
         check(visDefault.size() == 1 && ModelCatalog.ID_TWINPLANE.equals(visDefault.get(0).id),
-                "one-plane card must be hidden behind caps flag by default");
+                "pruned-pack cards must be hidden behind caps flag by default");
 
         EngineCaps withOnePlane = EngineCaps.parse("{\"one_plane_pack\":true}");
-        check(withOnePlane.onePlanePack && ModelCatalog.visibleEntries(defaults, withOnePlane).size() == 2,
-                "one_plane_pack=true shows both models");
+        check(withOnePlane.onePlanePack && ModelCatalog.visibleEntries(defaults, withOnePlane).size() == 3,
+                "one_plane_pack=true shows all three models");
 
         EngineCaps withDropped = EngineCaps.parse("{\"dropped_experts\":true}");
-        check(withDropped.onePlanePack && ModelCatalog.visibleEntries(defaults, withDropped).size() == 2,
-                "dropped_experts=true also enables one-plane card");
+        check(withDropped.onePlanePack && ModelCatalog.visibleEntries(defaults, withDropped).size() == 3,
+                "dropped_experts=true also enables sinkguard and one-plane cards");
+    }
+
+    private static void testSinkguardSharedFolder() throws Exception {
+        List<ModelCatalog.ModelEntry> defaults = ModelCatalog.defaultEntries();
+        ModelCatalog.ModelEntry twin = ModelCatalog.findById(defaults, ModelCatalog.ID_TWINPLANE);
+        ModelCatalog.ModelEntry sg = ModelCatalog.findById(defaults, ModelCatalog.ID_SINKGUARD);
+        check(sg != null, "sinkguard default present");
+        check("Qwen4 Sinkguard".equals(sg.name) && "Sinkguard".equals(sg.shortName), "sinkguard names");
+        check(sg.folder.equals(twin.folder), "sinkguard shares the twinplane folder");
+        check("experts_sg.bin".equals(sg.packFile) && "body_ts.bin".equals(sg.bodyFile)
+                && "lora_sg.safetensors".equals(sg.loraFile) && "router_sg.safetensors".equals(sg.routerFile),
+                "sinkguard files");
+        check(sg.packKind == ModelCatalog.PackKind.ONEPLANE && !sg.hereticEdit && sg.recommendedCacheMb == 5000,
+                "sinkguard: one-plane kind, Heretic off, 5000 MB cache");
+        check(twin.routerFile.isEmpty(), "twinplane keeps the legacy router name");
+        check(ModelCatalog.visibleEntries(defaults, EngineCaps.DEFAULT).size() == 1, "sinkguard hidden without caps");
+
+        File ext = Files.createTempDirectory("sgcat").toFile();
+        try {
+            File dir = new File(ext, twin.folder);
+            check(dir.mkdirs(), "mkdir model folder");
+            Files.write(new File(dir, "config.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
+            Files.write(new File(dir, "tokenizer.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
+            File twinPack = new File(dir, "experts_ts.bin");
+            File sgPack = new File(dir, "experts_sg.bin");
+            File body = new File(dir, "body_ts.bin");
+            File twinLora = new File(dir, "lora_tw_r1.safetensors");
+            File sgLora = new File(dir, "lora_sg.safetensors");
+            File sgRouter = new File(dir, "router_sg.safetensors");
+            File twinHeretic = new File(dir, "heretic_experts.tshe");
+
+            TernaryBodyPackTest.writeValidExpertPackFile(twinPack);
+            TernaryBodyPackTest.writeValidExpertPackFile(sgPack);
+            TernaryBodyPackTest.writeValidBodyFile(body);
+            TernaryBodyPackTest.writeValidLoraFile(twinLora);
+            TernaryBodyPackTest.writeValidLoraFile(sgLora);
+            TernaryBodyPackTest.writeValidRouterFile(sgRouter);
+            TernaryBodyPackTest.writeValidHereticFile(twinHeretic);
+
+            check(ModelCatalog.isInstalled(ext, twin) && ModelCatalog.isInstalled(ext, sg), "both installed in one folder");
+            File r = EngineSetup.resolveRouterOverride(sg, dir);
+            check(r != null && "router_sg.safetensors".equals(r.getName()), "sinkguard uses its own verified router");
+            check(EngineSetup.resolveRouterOverride(twin, dir) == null, "twinplane never picks up the sinkguard router");
+
+            // Deleting Sinkguard removes only Sinkguard's own files (experts_sg, lora_sg, router_sg);
+            // shared body_ts.bin and Twinplane's own files all survive.
+            long expectedSgBytes = sgPack.length() + sgLora.length() + sgRouter.length();
+            check(ModelCatalog.deletableBytes(ext, sg) == expectedSgBytes,
+                    "deletableBytes matches sinkguard own files (excluding shared body_ts.bin)");
+            long freed = ModelCatalog.deleteModelFiles(ext, sg);
+            check(freed == expectedSgBytes, "deleting sinkguard frees only its three own files");
+            check(dir.isDirectory() && twinPack.isFile() && body.isFile() && twinLora.isFile()
+                    && new File(dir, "config.json").isFile() && twinHeretic.isFile(),
+                    "twinplane files and shared body_ts.bin survive a sinkguard delete");
+            check(!sgPack.exists() && !sgLora.exists() && !sgRouter.exists(),
+                    "sinkguard own files removed");
+            check(ModelCatalog.isInstalled(ext, twin) && !ModelCatalog.isInstalled(ext, sg), "twinplane still installed");
+
+            // Re-install Sinkguard and delete Twinplane: only Twinplane's own files (experts_ts, lora_tw_r1,
+            // heretic_experts) are removed; shared body_ts.bin and Sinkguard's files survive.
+            TernaryBodyPackTest.writeValidExpertPackFile(sgPack);
+            TernaryBodyPackTest.writeValidLoraFile(sgLora);
+            TernaryBodyPackTest.writeValidRouterFile(sgRouter);
+            long expectedTwinBytes = twinPack.length() + twinLora.length() + twinHeretic.length();
+            check(ModelCatalog.deletableBytes(ext, twin) == expectedTwinBytes,
+                    "deletableBytes matches twinplane own files (excluding shared body_ts.bin)");
+            long freedTwin = ModelCatalog.deleteModelFiles(ext, twin);
+            check(freedTwin == expectedTwinBytes, "deleting twinplane frees only its three own files");
+            check(dir.isDirectory() && sgPack.isFile() && body.isFile() && sgLora.isFile() && sgRouter.isFile()
+                    && new File(dir, "config.json").isFile(),
+                    "sinkguard files and shared body_ts.bin survive a twinplane delete");
+            check(!twinPack.exists() && !twinLora.exists() && !twinHeretic.exists(),
+                    "twinplane own files removed");
+            check(ModelCatalog.isInstalled(ext, sg) && !ModelCatalog.isInstalled(ext, twin), "sinkguard still installed");
+        } finally {
+            deleteRecursively(ext);
+        }
+
+        // Twinplane with base shards, with Sinkguard installed: the shards stay for Sinkguard, but
+        // Twinplane must no longer count as installed after its delete.
+        ext = Files.createTempDirectory("sgcat2").toFile();
+        try {
+            File dir = writeTwinplaneWithShards(ext, twin);
+            File sgPack = new File(dir, "experts_sg.bin");
+            TernaryBodyPackTest.writeValidExpertPackFile(sgPack);
+            TernaryBodyPackTest.writeValidLoraFile(new File(dir, "lora_sg.safetensors"));
+            TernaryBodyPackTest.writeValidRouterFile(new File(dir, "router_sg.safetensors"));
+            check(ModelCatalog.isInstalled(ext, twin) && ModelCatalog.isInstalled(ext, sg), "both installed (with shards)");
+            ModelCatalog.deleteModelFiles(ext, twin);
+            check(new File(dir, "model-00011-of-00011.safetensors").isFile() && sgPack.isFile(),
+                    "shards and sinkguard pack survive a twinplane delete while sinkguard is installed");
+            check(ModelCatalog.isInstalled(ext, sg), "sinkguard still installed after twinplane delete (with shards)");
+            check(!ModelCatalog.isInstalled(ext, twin), "twinplane not installed after its delete, even with shards left");
+            check(ModelCatalog.deleteModelFiles(ext, twin) == 0L, "a second twinplane delete frees nothing");
+        } finally {
+            deleteRecursively(ext);
+        }
+
+        // Twinplane alone (Sinkguard never installed): delete removes the whole folder, shards included.
+        ext = Files.createTempDirectory("sgcat3").toFile();
+        try {
+            File dir = writeTwinplaneWithShards(ext, twin);
+            check(ModelCatalog.isInstalled(ext, twin) && !ModelCatalog.isInstalled(ext, sg), "twinplane alone installed");
+            long expected = ModelCatalog.deletableBytes(ext, twin);
+            long freed = ModelCatalog.deleteModelFiles(ext, twin);
+            check(expected > 0L && freed == expected, "twinplane-alone delete frees what deletableBytes reported");
+            check(!dir.exists(), "twinplane-alone delete removes the whole folder, shards included");
+            check(!ModelCatalog.isInstalled(ext, twin), "twinplane not installed after delete");
+        } finally {
+            deleteRecursively(ext);
+        }
+    }
+
+    /** Writes a Twinplane install with base files and shards (index + last shard) into {@code ext}. */
+    private static File writeTwinplaneWithShards(File ext, ModelCatalog.ModelEntry twin) throws Exception {
+        File dir = new File(ext, twin.folder);
+        check(dir.mkdirs(), "mkdir model folder");
+        Files.write(new File(dir, "config.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(dir, "tokenizer.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(dir, "model.safetensors.index.json").toPath(), "{}".getBytes(StandardCharsets.UTF_8));
+        Files.write(new File(dir, "model-00011-of-00011.safetensors").toPath(), new byte[4096]);
+        TernaryBodyPackTest.writeValidExpertPackFile(new File(dir, "experts_ts.bin"));
+        TernaryBodyPackTest.writeValidBodyFile(new File(dir, "body_ts.bin"));
+        TernaryBodyPackTest.writeValidLoraFile(new File(dir, "lora_tw_r1.safetensors"));
+        TernaryBodyPackTest.writeValidHereticFile(new File(dir, "heretic_experts.tshe"));
+        return dir;
     }
 
     private static void testManifestParsingAndValidation() throws Exception {
@@ -399,6 +549,61 @@ public final class ModelCatalogTest {
                     "one-plane must not fall back to twinplane pack");
             check(fakeTwinFallback.equals(EngineSetup.resolveModelPack(twin, new File(ext, "empty"), fakeTwinFallback)),
                     "twinplane still allows legacy fallback");
+
+            // Ternary body pack gating: strictly model-folder only, header-verified, and gated by catalog bodyFile
+            File bodyFile = new File(oneDir, EngineSetup.TERNARY_BODY_PACK_NAME);
+            TernaryBodyPackTest.writeValidBodyFile(bodyFile);
+            check(bodyFile.equals(EngineSetup.resolveTernaryBodyPack(twin, oneDir)),
+                    "twinplane built-in entry declares body_ts.bin and resolves valid body");
+            check(EngineSetup.resolveTernaryBodyPack(one, oneDir) == null,
+                    "one-plane must not pick up body_ts.bin without catalog bodyFile");
+            ModelCatalog.ModelEntry ternaryBodyModel = new ModelCatalog.ModelEntry(
+                    "qwen4-ternary-body", "Qwen4 Ternary Body", "Ternary", "",
+                    "Qwen4-Ternary", ModelCatalog.PackKind.TWINPLANE, ModelCatalog.PACK_TWINPLANE,
+                    EngineSetup.TERNARY_BODY_PACK_NAME, true, 0, 0L, 0L, "", "", "",
+                    "Apache-2.0", null, null);
+            check(bodyFile.equals(EngineSetup.resolveTernaryBodyPack(ternaryBodyModel, oneDir)),
+                    "catalog entry with bodyFile resolves body_ts.bin in model dir");
+            check(EngineSetup.resolveTernaryBodyPack(ternaryBodyModel, new File(ext, "empty")) == null,
+                    "catalog entry with bodyFile returns null when absent from model dir");
+
+            // Attention adapter: manifest loraFile resolves exact verified file; undeclared entry auto-detects standard names
+            File loraFile = new File(oneDir, "sinkguard_attn_lora.safetensors");
+            TernaryBodyPackTest.writeValidLoraFile(loraFile);
+            ModelCatalog.ModelEntry loraModel = new ModelCatalog.ModelEntry(
+                    "qwen4-lora", "Qwen4 LoRA", "LoRA", "",
+                    "Qwen4-LoRA", ModelCatalog.PackKind.TWINPLANE, ModelCatalog.PACK_TWINPLANE,
+                    EngineSetup.TERNARY_BODY_PACK_NAME, "sinkguard_attn_lora.safetensors",
+                    true, 0, 0L, 0L, "", "", "", "Apache-2.0", null, null);
+            check(loraFile.equals(EngineSetup.resolveLoraAdapter(loraModel, oneDir)),
+                    "catalog entry with loraFile resolves exact adapter file");
+            check(EngineSetup.resolveLoraAdapter(loraModel, new File(ext, "empty")) == null,
+                    "catalog entry with loraFile returns null when file missing");
+            check(EngineSetup.resolveLoraAdapter(twin, oneDir) == null,
+                    "custom-named adapter not auto-picked when twinplane declares lora_tw_r1.safetensors");
+            File stdLora = new File(oneDir, EngineSetup.LORA_ADAPTER_NAME);
+            TernaryBodyPackTest.writeValidLoraFile(stdLora);
+            check(stdLora.equals(EngineSetup.resolveLoraAdapter(one, oneDir)),
+                    "entry without loraFile auto-detects verified lora_adapter.safetensors when present");
+            check(loraFile.equals(EngineSetup.resolveLoraAdapter(loraModel, oneDir)),
+                    "manifest loraFile takes precedence over standard adapter name");
+            // Catalog JSON parsing of loraFile (valid & traversal rejected)
+            String loraJson = "{\"schema\":1,\"models\":[{\"id\":\"sg-lora\",\"name\":\"SG\",\"folder\":\"SG\","
+                    + "\"packKind\":\"twinplane\",\"packFile\":\"experts_ts.bin\","
+                    + "\"bodyFile\":\"body_ts.bin\",\"loraFile\":\"sinkguard_attn_lora.safetensors\"}]}";
+            List<ModelCatalog.ModelEntry> parsedLora = ModelCatalog.parseCatalogJson(loraJson);
+            check(parsedLora.size() == 1 && "sinkguard_attn_lora.safetensors".equals(parsedLora.get(0).loraFile),
+                    "parseCatalogJson must parse loraFile");
+            boolean badLoraRejected = false;
+            try {
+                ModelCatalog.parseCatalogJson("{\"schema\":1,\"models\":[{\"id\":\"bad\",\"name\":\"Bad\",\"folder\":\"Bad\","
+                        + "\"packKind\":\"twinplane\",\"packFile\":\"experts_ts.bin\",\"loraFile\":\"../evil.safetensors\"}]}");
+            } catch (Exception expected) {
+                badLoraRejected = true;
+            }
+            check(badLoraRejected, "parseCatalogJson must reject traversal in loraFile");
+            stdLora.delete();
+            loraFile.delete();
 
             // Per-model cache resolution (manifest default vs user override)
             check(EngineSetup.resolveModelCacheMb(-1, 5300) == 5300, "one-plane uses manifest 5300 MB");
