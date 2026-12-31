@@ -626,6 +626,8 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     // Layer-major chunks (TF_VK_PREFILL_CHUNK) cover every prompt token except the final step, which
     // still goes through stepPair/step below for its logits; the chunk leaves the same state behind.
     const loads_pre = eng.ec.loads;
+    eng.refreshMissDiagFromEnv();
+    eng.resetMissDiagPhase();
     var chunked_tokens: usize = 0;
     const chunk_max: usize = eng.prefillChunkTokens();
     var ck_i: usize = prefill_start;
@@ -705,6 +707,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         chunked_tokens,
         eng.ec.loads - loads_pre,
     });
+    const prefill_miss_diag = eng.finishMissDiagPhase("prefill");
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
@@ -1181,5 +1184,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     std.debug.print("VK_CHAT_DONE generated={d} decode_ms={d} ({d:.2} tok/s) mtp_acc={d}/{d} hits={d} misses={d} logits_sha={x}\n", .{
         gen_n, dec_ms, dec_tps, t_acc, t_acc + t_rej, reply_hits, reply_misses, digest[0..8],
     });
+    const decode_miss_diag = eng.finishMissDiagPhase("decode");
+    eng.printMissDiagSummary(prefill_miss_diag, decode_miss_diag);
     eng.printCacheAuditSummary();
 }

@@ -231,6 +231,12 @@ done
 "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.NotesMemoryTest tests/notes-golden.json
 sh scripts/test-voice-text.sh
 
+echo "=== Engine host tests (Python) ==="
+if command -v python3 >/dev/null 2>&1; then
+    echo "python test tests/test_miss_diag.py"
+    python3 -I -B tests/test_miss_diag.py
+fi
+
 echo "=== Engine host tests (Zig) ==="
 if [ -z "${ZIG:-}" ]; then
     if [ -x "$HOME/.local/share/mise/installs/zig/0.17.0/zig" ]; then
@@ -244,6 +250,7 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         engine/vulkan_m1/dry.zig \
         engine/vulkan_m1/heretic_edit.zig \
         engine/vulkan_m1/lora_adapter.zig \
+        engine/vulkan_m1/miss_diag.zig \
         engine/vulkan_m1/perf_runtime.zig \
         engine/vulkan_m1/ple_decode.zig \
         engine/vulkan_m1/think_template.zig \
