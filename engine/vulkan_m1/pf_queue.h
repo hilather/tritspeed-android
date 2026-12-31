@@ -93,7 +93,8 @@ int      pfq_enqueue_slot(PfQueue *q, uint32_t slot, uint32_t key, uint8_t is_pr
  *   - increments `pf_late`
  *   - moves any unstarted chunks of `slot` from PF_D1/PF_D2 to PFQ_PRIO_DEMAND
  *   - marks the slot as demanded-while-in-flight (for `wait_on_pf_ns` accounting)
- * Returns 1 if `slot` was in flight for `key` and promoted, 0 otherwise.
+ * Returns 1 if `slot` was in flight for `key` and promoted, 0 otherwise. A prefetch that already failed is
+ * released and returns 0, so the caller treats `key` as a miss and issues its own demand read.
  */
 int      pfq_promote_late_slot(PfQueue *q, uint32_t slot, uint32_t key);
 
@@ -120,16 +121,26 @@ uint32_t pfq_drain_ready(PfQueue *q, PfqReadyItem *out_items, uint32_t max_out);
  */
 int      pfq_cancel_slot(PfQueue *q, uint32_t slot);
 
+/*
+ * Make `slot` idle so a demand read can take it: cancels an undemanded prefetch, then waits for the chunks of the
+ * cancelled read that already run on workers (never for queued ones). A cancelled key is no longer visible through
+ * pfq_key_inflight_slot while such a chunk runs, so a caller that must use one fixed slot needs this before enqueue.
+ * The calling thread helps with PFQ_PRIO_DEMAND jobs meanwhile.
+ * Returns 0 once idle; -1 without waiting if a demand read owns the slot, or if the queue is stopped.
+ */
+int      pfq_reclaim_slot(PfQueue *q, uint32_t slot, PfqExecFn exec_fn, void *ctx);
+
 /* Cancel all in-flight prefetch slots whose `target_layer < min_useful_layer`. Returns count cancelled. */
 uint32_t pfq_cancel_stale_layers(PfQueue *q, uint16_t min_useful_layer);
 
-/* Cancel all in-flight prefetch slots and wait until all active worker I/O finishes (used at shutdown/chunk). */
+/* Cancel every busy slot, including demand slots abandoned by a failed step, and wait until all active worker I/O
+ * finishes (used at shutdown/chunk). */
 void     pfq_cancel_and_drain_all(PfQueue *q, PfqExecFn exec_fn, void *ctx);
 
 /*
  * Run a synchronous PLE job batch at `PFQ_PRIO_DEMAND` priority (preempting queued prefetches,
  * never stalling behind unrelated in-flight prefetch slots!).
- * Returns 0 on success, -1 on I/O error.
+ * Returns 0 on success, -1 on I/O error, or -1 with nothing queued if the batch does not fit in the ring.
  */
 int      pfq_run_ple_batch(PfQueue *q, const PfqJob *jobs, uint32_t n_jobs,
                            PfqExecFn exec_fn, void *ctx);
@@ -138,7 +149,8 @@ int      pfq_run_ple_batch(PfQueue *q, const PfqJob *jobs, uint32_t n_jobs,
  * Returns 1 and fills `*out_job` if a job was popped; returns 0 when stopped. */
 int      pfq_worker_pop(PfQueue *q, PfqJob *out_job);
 
-/* Called by a worker thread (or main thread) immediately after `exec_fn` finishes a popped job. */
+/* Called by a worker thread (or main thread) immediately after `exec_fn` finishes a popped job.
+ * `io_err` must be the result of this job alone: it decides only the job's own slot (or PLE batch). */
 void     pfq_job_complete(PfQueue *q, const PfqJob *job, int io_err);
 
 /* Exact prefetch used/wasted bookkeeping (matching tritspeed_direct_io.h): */

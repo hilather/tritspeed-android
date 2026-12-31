@@ -7,17 +7,23 @@
  *   5. Eviction safety under multi-threaded stress: eviction NEVER lands on an in-flight slot.
  *   6. Exact pf_used / pf_wasted / pf_late / pf_cancelled accounting.
  *   7. PLE demand-priority batch executes concurrently with active background prefetches.
+ *   8. A failed prefetch affects only its own slot; its key can be demanded again.
+ *   9. Demand slots abandoned by a failed step never block the drain or their key.
+ *  10. A PLE batch that does not fit queues nothing.
+ *  11. A fixed slot is reclaimed from a cancelled, still-running prefetch before demand reuses it.
  */
 #define _POSIX_C_SOURCE 200809L
 #include "../engine/vulkan_m1/pf_queue.h"
 
 #include <pthread.h>
+#include <sched.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* Always-active check macro: never compiled out under -DNDEBUG (e.g. `zig cc -O2`). */
 #define CHECK(cond) do { \
@@ -374,7 +380,11 @@ static void test_eviction_never_hits_inflight_and_accounting(void) {
     uint32_t expected_ple_jobs = 0;
 
     for (uint32_t step = 0; step < N_STEPS; ++step) {
-        /* 1. Drain completed prefetches & publish */
+        /* 1. Drain completed prefetches & publish. Now and then let all of them finish first, so that unread
+         * prefetches get published (and later wasted) however the host schedules the workers. */
+        if ((step % 16u) == 0u) {
+            while (pfq_ready_count(q) < pfq_active_pf_slots(q)) sched_yield();
+        }
         PfqReadyItem ri[24];
         uint32_t nr = pfq_drain_ready(q, ri, 24);
         for (uint32_t i = 0; i < nr; ++i) {
@@ -535,12 +545,206 @@ static void test_eviction_never_hits_inflight_and_accounting(void) {
            expected_ple_jobs);
 }
 
+/* ---------- Test 8: Failed prefetch is contained in its own slot ---------- */
+
+static void ok_exec(void *vctx, const PfqJob *job, uint32_t tid) {
+    (void)tid;
+    pfq_job_complete((PfQueue *)vctx, job, 0);
+}
+
+static void demand_one(PfQueue *q, uint32_t slot, uint32_t key) {
+    PfqJob j2[2] = {0};
+    uint8_t ok = 0;
+    CHECK(pfq_enqueue_slot(q, slot, key, 0, PFQ_PRIO_DEMAND, pfq_next_batch_id(q), 0, j2, 2) == 0);
+    CHECK(pfq_wait_slots(q, &slot, 1, ok_exec, q, &ok) == 0 && ok == 1);
+}
+
+static void test_failed_prefetch_is_contained(void) {
+    PfQueue *q = pfq_create(8, 512, 3, 8);
+    CHECK(q != NULL);
+    PfqJob j2[2] = {0};
+    PfqJob job;
+    CHECK(pfq_enqueue_slot(q, 1, 11, 1, PFQ_PRIO_PF_D1, pfq_next_batch_id(q), 1, j2, 2) == 0);
+    CHECK(pfq_worker_pop(q, &job) == 1);
+    pfq_job_complete(q, &job, 1);
+    CHECK(pfq_worker_pop(q, &job) == 1);
+    pfq_job_complete(q, &job, 0);
+
+    /* An unrelated demand read succeeds while the failed prefetch is not drained yet. */
+    demand_one(q, 2, 22);
+
+    /* Demand for the failed key gets a miss, not the failure, and can reuse the slot at once. */
+    CHECK(pfq_key_inflight_slot(q, 11) == 1);
+    CHECK(pfq_promote_late_slot(q, 1, 11) == 0);
+    CHECK(pfq_key_inflight_slot(q, 11) == -1);
+    CHECK(pfq_slot_is_inflight(q, 1) == 0);
+    CHECK(pfq_ready_count(q) == 0);
+    CHECK(pfq_active_pf_slots(q) == 0 && pfq_active_pf_batches(q) == 0);
+    demand_one(q, 1, 11);
+    pfq_destroy(q);
+    printf("[PASS] test_failed_prefetch_is_contained\n");
+}
+
+/* ---------- Test 9: Demand slots abandoned by a failed step ---------- */
+
+static void test_drain_reclaims_abandoned_demand(void) {
+    PfQueue *q = pfq_create(8, 512, 3, 8);
+    CHECK(q != NULL);
+    PfqJob j2[2] = {0};
+    PfqJob job;
+    /* Slot 0: demand read finished but never claimed. Slot 1: demand still queued. Slot 2: demanded prefetch. */
+    CHECK(pfq_enqueue_slot(q, 0, 10, 0, PFQ_PRIO_DEMAND, pfq_next_batch_id(q), 0, j2, 1) == 0);
+    CHECK(pfq_worker_pop(q, &job) == 1);
+    pfq_job_complete(q, &job, 0);
+    CHECK(pfq_enqueue_slot(q, 1, 11, 0, PFQ_PRIO_DEMAND, pfq_next_batch_id(q), 0, j2, 2) == 0);
+    CHECK(pfq_enqueue_slot(q, 2, 12, 1, PFQ_PRIO_PF_D1, pfq_next_batch_id(q), 0, j2, 2) == 0);
+    CHECK(pfq_promote_late_slot(q, 2, 12) == 1);
+
+    pfq_cancel_and_drain_all(q, ok_exec, q);
+    CHECK(pfq_inflight_count(q) == 0);
+    CHECK(pfq_active_pf_slots(q) == 0 && pfq_active_pf_batches(q) == 0);
+    for (uint32_t s = 0; s < 3; ++s) demand_one(q, s, 10 + s);
+    pfq_destroy(q);
+    printf("[PASS] test_drain_reclaims_abandoned_demand\n");
+}
+
+/* ---------- Test 10: PLE batch that does not fit ---------- */
+
+static void test_oversized_ple_batch_queues_nothing(void) {
+    PfQueue *q = pfq_create(8, 512, 3, 8);
+    CHECK(q != NULL);
+    static PfqJob big[600];
+    CHECK(pfq_run_ple_batch(q, big, 600, ok_exec, q) == -1);
+    demand_one(q, 0, 10); /* The demand ring still has room. */
+    CHECK(pfq_run_ple_batch(q, big, 32, ok_exec, q) == 0);
+    pfq_stop(q);
+    PfqJob job;
+    CHECK(pfq_worker_pop(q, &job) == 0); /* Nothing left behind. */
+    CHECK(pfq_run_ple_batch(q, big, 1, NULL, NULL) == -1); /* Unread rows are never reported as read. */
+    pfq_destroy(q);
+    printf("[PASS] test_oversized_ple_batch_queues_nothing\n");
+}
+
+/* ---------- Test 11: Fixed slot reclaimed from a cancelled running prefetch ---------- */
+
+typedef struct LateFinish {
+    PfQueue *q;
+    PfqJob   job;
+    _Atomic int done;
+} LateFinish;
+
+static void *late_finish_thread(void *varg) {
+    LateFinish *lf = (LateFinish *)varg;
+    sleep_ms(20);
+    atomic_store_explicit(&lf->done, 1, memory_order_release);
+    pfq_job_complete(lf->q, &lf->job, 0);
+    return NULL;
+}
+
+static void test_reclaim_fixed_slot(void) {
+    PfQueue *q = pfq_create(8, 512, 3, 8);
+    CHECK(q != NULL);
+    PfqJob j2[2] = {0};
+    CHECK(pfq_reclaim_slot(q, 5, NULL, NULL) == 0); /* Idle: nothing to do. */
+
+    /* Cancelled while one chunk runs: the key is invisible, the slot busy, and reclaim waits for that chunk only. */
+    LateFinish lf;
+    memset(&lf, 0, sizeof(lf));
+    lf.q = q;
+    CHECK(pfq_enqueue_slot(q, 5, 50, 1, PFQ_PRIO_PF_D2, pfq_next_batch_id(q), 3, j2, 2) == 0);
+    CHECK(pfq_worker_pop(q, &lf.job) == 1);
+    CHECK(pfq_cancel_stale_layers(q, 40) == 1);
+    CHECK(pfq_key_inflight_slot(q, 50) == -1);
+    CHECK(pfq_enqueue_slot(q, 5, 50, 0, PFQ_PRIO_DEMAND, pfq_next_batch_id(q), 3, j2, 2) == -1);
+    pthread_t th;
+    CHECK(pthread_create(&th, NULL, late_finish_thread, &lf) == 0);
+    CHECK(pfq_reclaim_slot(q, 5, ok_exec, q) == 0);
+    CHECK(atomic_load_explicit(&lf.done, memory_order_acquire) == 1);
+    demand_one(q, 5, 50);
+    CHECK(pthread_join(th, NULL) == 0);
+
+    /* A queued prefetch of another key is cancelled without any wait. */
+    CHECK(pfq_enqueue_slot(q, 6, 60, 1, PFQ_PRIO_PF_D1, pfq_next_batch_id(q), 3, j2, 2) == 0);
+    CHECK(pfq_reclaim_slot(q, 6, NULL, NULL) == 0);
+    CHECK(pfq_key_inflight_slot(q, 60) == -1);
+
+    /* A slot owned by demand is refused, never waited for: only pfq_wait_slots releases it. */
+    uint32_t s7 = 7;
+    CHECK(pfq_enqueue_slot(q, s7, 70, 0, PFQ_PRIO_DEMAND, pfq_next_batch_id(q), 3, j2, 2) == 0);
+    CHECK(pfq_reclaim_slot(q, s7, ok_exec, q) == -1);
+    CHECK(pfq_wait_slots(q, &s7, 1, ok_exec, q, NULL) == 0);
+    pfq_destroy(q);
+    printf("[PASS] test_reclaim_fixed_slot\n");
+}
+
+static void slow_stress_exec(void *vctx, const PfqJob *job, uint32_t tid) {
+    struct timespec ts = {0, 50000l};
+    nanosleep(&ts, NULL);
+    stress_exec(vctx, job, tid);
+}
+
+/* Every key has one fixed slot, so demand keeps landing on slots whose prefetch was just cancelled. */
+static void test_fixed_slot_stress(void) {
+    enum { KEYS = 16, STEPS = 1000 };
+    PfQueue *q = pfq_create(KEYS, KEYS, 3, 8);
+    CHECK(q != NULL);
+    StressCtx sctx;
+    memset(&sctx, 0, sizeof(sctx));
+    sctx.q = q;
+    pthread_t th[3];
+    WorkerArg args[3];
+    for (int i = 0; i < 3; ++i) {
+        args[i] = (WorkerArg){.q = q, .fn = slow_stress_exec, .ctx = &sctx, .tid = (uint32_t)(i + 1)};
+        CHECK(pthread_create(&th[i], NULL, worker_thread, &args[i]) == 0);
+    }
+    PfqJob j2[2] = {0};
+    uint32_t n_busy = 0;
+    for (uint32_t step = 0; step < STEPS; ++step) {
+        PfqReadyItem ri[KEYS];
+        (void)pfq_drain_ready(q, ri, KEYS);
+        for (uint32_t p = 0; p < 4; ++p) {
+            uint32_t k = (step * 5u + p) % KEYS;
+            if (pfq_slot_is_inflight(q, k)) continue;
+            CHECK(pfq_enqueue_slot(q, k, k, 1, PFQ_PRIO_PF_D1, pfq_next_batch_id(q), 0, j2, 2) == 0);
+        }
+        if (step % 4u) {
+            struct timespec ts = {0, 20000l}; /* Let workers start some chunks first. */
+            nanosleep(&ts, NULL);
+            (void)pfq_cancel_stale_layers(q, 1);
+        }
+        uint32_t ws[4];
+        for (uint32_t p = 0; p < 4; ++p) {
+            uint32_t k = (step * 5u + p) % KEYS;
+            ws[p] = k;
+            int32_t isl = pfq_key_inflight_slot(q, k);
+            if (isl >= 0 && pfq_promote_late_slot(q, (uint32_t)isl, k)) continue;
+            if (pfq_slot_is_inflight(q, k)) n_busy += 1u;
+            CHECK(pfq_reclaim_slot(q, k, slow_stress_exec, &sctx) == 0);
+            CHECK(atomic_load_explicit(&sctx.slot_busy_chk[k], memory_order_acquire) == 0);
+            CHECK(pfq_enqueue_slot(q, k, k, 0, PFQ_PRIO_DEMAND, pfq_next_batch_id(q), 0, j2, 2) == 0);
+        }
+        CHECK(pfq_wait_slots(q, ws, 4, slow_stress_exec, &sctx, NULL) == 0);
+    }
+    pfq_cancel_and_drain_all(q, slow_stress_exec, &sctx);
+    CHECK(pfq_inflight_count(q) == 0 && pfq_active_pf_slots(q) == 0 && pfq_active_pf_batches(q) == 0);
+    pfq_stop(q);
+    for (int i = 0; i < 3; ++i) CHECK(pthread_join(th[i], NULL) == 0);
+    pfq_destroy(q);
+    printf("[PASS] test_fixed_slot_stress (%u demands met a busy cancelled slot)\n", n_busy);
+}
+
 int main(void) {
+    alarm(120); /* A lost wakeup or deadlock must fail, not hang. */
     test_per_slot_wait();
     test_priority_ordering();
     test_late_prefetch_promotion();
     test_cancel_and_reuse();
     test_eviction_never_hits_inflight_and_accounting();
+    test_failed_prefetch_is_contained();
+    test_drain_reclaims_abandoned_demand();
+    test_oversized_ple_batch_queues_nothing();
+    test_reclaim_fixed_slot();
+    test_fixed_slot_stress();
     printf("\nALL pf_queue HOST UNIT TESTS PASSED!\n");
     return 0;
 }

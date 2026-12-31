@@ -252,6 +252,7 @@ const c = struct {
     pub extern "c" fn pfq_wait_slots(q: *anyopaque, slots: [*]const u32, n_slots: u32, exec_fn: ?PfqExecFn, ctx: ?*anyopaque, out_ok: ?[*]u8) c_int;
     pub extern "c" fn pfq_drain_ready(q: *anyopaque, out_items: [*]PfqReadyItem, max_out: u32) u32;
     pub extern "c" fn pfq_cancel_slot(q: *anyopaque, slot: u32) c_int;
+    pub extern "c" fn pfq_reclaim_slot(q: *anyopaque, slot: u32, exec_fn: ?PfqExecFn, ctx: ?*anyopaque) c_int;
     pub extern "c" fn pfq_cancel_stale_layers(q: *anyopaque, min_useful_layer: u16) u32;
     pub extern "c" fn pfq_cancel_and_drain_all(q: *anyopaque, exec_fn: ?PfqExecFn, ctx: ?*anyopaque) void;
     pub extern "c" fn pfq_run_ple_batch(q: *anyopaque, jobs: [*]const PfqJob, n_jobs: u32, exec_fn: ?PfqExecFn, ctx: ?*anyopaque) c_int;
@@ -2086,7 +2087,9 @@ const ExpertCache = struct {
         return perf_runtime.tsSlotLocation(sl, ec.slots, ec.slots_p2, ec.p2_w0_end, ec.p2_w1_end, ec.w_stride, ec.w_stride_p1);
     }
 
-    fn loadOneProj(ec: *ExpertCache, r: *reader_mod.Reader, m: MissProj, tid: usize) void {
+    /// Reads one expert chunk. Returns false on a failed read; the caller decides what the failure belongs to.
+    fn loadOneProj(ec: *ExpertCache, r: *reader_mod.Reader, m: MissProj, tid: usize) bool {
+        _ = r;
         const sl = m.pslot;
         if (m.chunk_idx == 253) {
             defer if (ec.audit_on and ec.pfq == null and !m.is_stage and sl < ec.slot_pending.len) {
@@ -2096,8 +2099,7 @@ const ExpertCache = struct {
             const tot: usize = (e.recBytes() + 4095) & ~@as(usize, 4095);
             if (tot == 0) {
                 std.debug.print("FATAL: ternary pack has no record for layer={d} eid={d}\n", .{ m.layer, m.eid });
-                ec.io_err.store(1, .release);
-                return;
+                return false;
             }
             // Even 4 KB-aligned split across n_chunks (proj_idx = ci | (n_chunks << 4)).
             const ci: usize = m.proj_idx & 0x0F;
@@ -2107,7 +2109,7 @@ const ExpertCache = struct {
             const p1 = (tot_pages * (ci + 1)) / nc;
             const part_off: usize = p0 << 12;
             const part_len: usize = (p1 - p0) << 12;
-            if (part_len == 0) return;
+            if (part_len == 0) return true;
 
             const loc = ec.slotLocation(sl);
             const wbuf = switch (loc.buf_id) {
@@ -2143,8 +2145,7 @@ const ExpertCache = struct {
             }
             if (!ok) {
                 std.debug.print("FATAL: ternary pack read failed layer={d} eid={d}\n", .{ m.layer, m.eid });
-                ec.io_err.store(1, .release);
-                return;
+                return false;
             }
             if (ci == 0 and !m.is_stage) {
                 ec.b_ts_sinfo.asU32()[sl] = perf_runtime.encodeTsSinfo(loc, e.two);
@@ -2154,7 +2155,7 @@ const ExpertCache = struct {
                     sci[sl * 2 + 1] = @as(u32, e.gu_rank) | (@as(u32, e.dn_rank) << 16);
                 }
             }
-            return;
+            return true;
         }
         if (m.chunk_idx == 254) {
             const pbuf = ec.pack_scratch[tid].?;
@@ -2166,8 +2167,7 @@ const ExpertCache = struct {
             if (!ok) ok = preadAll(ec.q2_pack_buf_fd, pbuf, off);
             if (!ok) {
                 std.debug.print("FATAL: packed q2 expert pread failed layer={d} eid={d}\n", .{ m.layer, m.eid });
-                ec.io_err.store(1, .release);
-                return;
+                return false;
             }
             const wdst: []u8 = if (m.is_stage)
                 ec.stage_w[sl * ec.w_stride ..][0..ec.w_stride]
@@ -2193,7 +2193,7 @@ const ExpertCache = struct {
                 ec.b_gs_up.asF32()[sl] = g1;
                 ec.b_gs_down.asF32()[sl] = g2;
             }
-            return;
+            return true;
         }
         const w_off: u32 = switch (m.proj_idx) {
             0 => 0,
@@ -2253,11 +2253,10 @@ const ExpertCache = struct {
                 }
                 if (ok_s and ok_g) {
                     gs_ptr.* = loc.gs_val;
-                    return;
+                    return true;
                 }
                 std.debug.print("FATAL: expert scale pread failed layer={d} eid={d} proj={d} ok=({},{})\n", .{ m.layer, m.eid, m.proj_idx, ok_s, ok_g });
-                ec.io_err.store(1, .release);
-                return;
+                return false;
             }
             const c_len = w_len / ec.io_chunks;
             const c_off = c_len * @as(usize, m.chunk_idx);
@@ -2280,10 +2279,9 @@ const ExpertCache = struct {
                         ok_w = true;
                     }
                 }
-                if (ok_w) return;
+                if (ok_w) return true;
                 std.debug.print("FATAL: expert q{d} weight pread failed layer={d} eid={d} proj={d} chunk={d}\n", .{ ec.exp_bits, m.layer, m.eid, m.proj_idx, m.chunk_idx });
-                ec.io_err.store(1, .release);
-                return;
+                return false;
             }
             const w_file_off = loc.w_off + c_off;
             var ok_w = false;
@@ -2291,26 +2289,30 @@ const ExpertCache = struct {
                 ok_w = preadAligned(ec.dir_fds[loc.file_idx], w_slice, w_file_off, ec.worker_scratch[tid].?);
             }
             if (!ok_w) ok_w = preadAll(bfd, w_slice, w_file_off);
-            if (ok_w) return;
+            if (ok_w) return true;
             std.debug.print("FATAL: expert weight pread failed layer={d} eid={d} proj={d} chunk={d}\n", .{ m.layer, m.eid, m.proj_idx, m.chunk_idx });
-            ec.io_err.store(1, .release);
-            return;
+            return false;
         }
         std.debug.print("FATAL: missing expert shard index layer={d} eid={d} proj={d}\n", .{ m.layer, m.eid, m.proj_idx });
-        ec.io_err.store(1, .release);
-        _ = r;
+        return false;
+    }
+
+    /// Legacy batch paths: one shared `io_err` per batch, cleared by the batch owner before it starts.
+    /// The queue never touches it (each PfQueue job reports its own result).
+    fn runBatchProj(ec: *ExpertCache, r: *reader_mod.Reader, m: MissProj, tid: usize) void {
+        if (!ec.loadOneProj(r, m, tid)) ec.io_err.store(1, .release);
+    }
+
+    fn runBatchPle(ec: *ExpertCache, r: *reader_mod.Reader, j: PleJob) void {
+        if (!ec.loadOnePle(r, j)) ec.io_err.store(1, .release);
     }
 
     fn execPfqJobCb(ctx: ?*anyopaque, job: *const c.PfqJob, tid: u32) callconv(.c) void {
         const ec: *ExpertCache = @ptrCast(@alignCast(ctx.?));
         const r = ec.r_ptr.?;
-        if (job.kind == c.PFQ_JOB_PLE) {
-            if (job.is_stage == 2) {
-                ec.loadOneProj(r, ec.miss_jobs[job.pslot], tid);
-            } else {
-                ec.loadOnePle(r, ec.ple_jobs[job.pslot]);
-            }
-        } else {
+        const ok = if (job.kind == c.PFQ_JOB_PLE)
+            (if (job.is_stage == 2) ec.loadOneProj(r, ec.miss_jobs[job.pslot], tid) else ec.loadOnePle(r, ec.ple_jobs[job.pslot]))
+        else blk: {
             const mp: MissProj = .{
                 .layer = job.layer,
                 .eid = job.eid,
@@ -2319,10 +2321,9 @@ const ExpertCache = struct {
                 .chunk_idx = job.chunk_idx,
                 .is_stage = (job.is_stage != 0),
             };
-            ec.loadOneProj(r, mp, tid);
-        }
-        const io_err: c_int = if (ec.io_err.load(.acquire) != 0) 1 else 0;
-        if (ec.pfq) |q| c.pfq_job_complete(q, job, io_err);
+            break :blk ec.loadOneProj(r, mp, tid);
+        };
+        if (ec.pfq) |q| c.pfq_job_complete(q, job, @intFromBool(!ok));
     }
 
     fn workerMain(ec: *ExpertCache, tid: usize) void {
@@ -2360,9 +2361,9 @@ const ExpertCache = struct {
                 if (idx >= nj) break;
                 if (ec.job_state.cmpxchgWeak(s, s + 1, .acq_rel, .acquire) == null) {
                     if (ec.ple_mode.load(.acquire) != 0) {
-                        ec.loadOnePle(r, ec.ple_jobs[idx]);
+                        ec.runBatchPle(r, ec.ple_jobs[idx]);
                     } else {
-                        ec.loadOneProj(r, ec.miss_jobs[idx], tid);
+                        ec.runBatchProj(r, ec.miss_jobs[idx], tid);
                     }
                     _ = ec.done_cnt.fetchAdd(1, .release);
                 }
@@ -2899,14 +2900,72 @@ const ExpertCache = struct {
         }
     }
 
+    /// Evicts a victim for demand miss `key` and enqueues its read. A key with a fixed slot (or an exhausted pool)
+    /// can land on a slot whose cancelled prefetch is still finishing a chunk; that slot is reclaimed first.
+    fn enqueueDemandSlot(ec: *ExpertCache, q: *anyopaque, key: usize, prot: []const i32, ts_chunks: u8, bid: u32) !i32 {
+        const pslot = ec.evictVictimForKey(key, prot);
+        const psu: usize = @intCast(pslot);
+        if (c.pfq_reclaim_slot(q, @intCast(psu), &execPfqJobCb, ec) != 0) return error.ExpertReadFailed;
+        if (ec.slot_key[psu] >= 0) {
+            ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
+            ec.markEvictPf(psu);
+            ec.slot_key[psu] = -1;
+        }
+        try ec.enqueueDemandRead(q, key, psu, ts_chunks, bid);
+        ec.misses += 1;
+        return pslot;
+    }
+
+    fn enqueueDemandRead(ec: *ExpertCache, q: *anyopaque, key: usize, psu: usize, ts_chunks: u8, bid: u32) !void {
+        var jobs_buf: [16]c.PfqJob = undefined;
+        const layer = key >> 8;
+        const nj = ec.buildPfqJobsForExpert(layer, @intCast(key & 0xff), psu, ts_chunks, &jobs_buf);
+        if (c.pfq_enqueue_slot(q, @intCast(psu), @intCast(key), 0, c.PFQ_PRIO_DEMAND, bid, @intCast(layer), &jobs_buf, @intCast(nj)) != 0) {
+            return error.ExpertReadFailed;
+        }
+        ec.loads += 1;
+    }
+
+    /// Waits for `slots` and publishes them. A late prefetch (`is_late`) that fails is only a failed guess: its key is
+    /// read once more as a demand into the same slot. A failed demand read returns ExpertReadFailed, and the caller
+    /// drains the queue.
+    fn waitDemandSlots(ec: *ExpertCache, q: *anyopaque, slots: []const u32, keys: []const usize, is_late: []const bool) !void {
+        if (slots.len == 0) return;
+        var ok_arr: [16]u8 = @splat(0);
+        if (c.pfq_wait_slots(q, slots.ptr, @intCast(slots.len), &execPfqJobCb, ec, &ok_arr) != 0) {
+            for (is_late, 0..) |late, i| {
+                if (ok_arr[i] == 0 and !late) return error.ExpertReadFailed;
+            }
+            var retry: [16]u32 = undefined;
+            var n_retry: usize = 0;
+            const bid = c.pfq_next_batch_id(q);
+            for (slots, keys, 0..) |sl, key, i| {
+                if (ok_arr[i] != 0) continue;
+                try ec.enqueueDemandRead(q, key, sl, 2, bid);
+                retry[n_retry] = sl;
+                n_retry += 1;
+            }
+            if (c.pfq_wait_slots(q, &retry, @intCast(n_retry), &execPfqJobCb, ec, null) != 0) return error.ExpertReadFailed;
+        }
+        const smap = ec.b_slot_map.asU32();
+        for (slots, keys) |sl, key| {
+            ec.slot_key[sl] = @intCast(key);
+            ec.key_to_slot[key] = @intCast(sl);
+            ec.touchLru(@intCast(sl));
+            smap[key & 0xff] = sl;
+        }
+    }
+
     fn demand8(ec: *ExpertCache, r: *reader_mod.Reader, layer: usize, picks: []const u32) !void {
         if (ec.pfq) |q| {
             ec.drainReadyPrefetches();
             ec.ageHeat(layer);
+            // A demand slot nobody waits for would stay busy forever and block its key.
+            errdefer c.pfq_cancel_and_drain_all(q, &execPfqJobCb, ec);
             var protected: [16]i32 = @splat(-1);
             var wait_slots: [16]u32 = undefined;
             var wait_keys: [16]usize = undefined;
-            var wait_eids: [16]u32 = undefined;
+            var wait_is_late: [16]bool = @splat(false);
             var n_wait: usize = 0;
             const smap = ec.b_slot_map.asU32();
             for (picks, 0..) |eid, i| {
@@ -2924,52 +2983,23 @@ const ExpertCache = struct {
                         protected[i] = isl;
                         wait_slots[n_wait] = @intCast(isl);
                         wait_keys[n_wait] = key;
-                        wait_eids[n_wait] = eid;
+                        wait_is_late[n_wait] = true;
                         n_wait += 1;
                         ec.hits += 1;
                     }
                 }
             }
-            var jobs_buf: [16]c.PfqJob = undefined;
             var bid: u32 = 0;
             for (picks, 0..) |eid, i| {
                 if (protected[i] >= 0) continue;
                 const key: usize = layer * 256 + eid;
-                const pslot = ec.evictVictimForKey(key, protected[0..picks.len]);
-                const psu: usize = @intCast(pslot);
-                if (ec.slot_key[psu] >= 0) {
-                    ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
-                    ec.markEvictPf(psu);
-                    ec.slot_key[psu] = -1;
-                }
-                protected[i] = pslot;
                 if (bid == 0) bid = c.pfq_next_batch_id(q);
-                const nj = ec.buildPfqJobsForExpert(layer, eid, psu, 2, &jobs_buf);
-                if (c.pfq_enqueue_slot(q, @intCast(psu), @intCast(key), 0, c.PFQ_PRIO_DEMAND, bid, @intCast(layer), &jobs_buf, @intCast(nj)) != 0) {
-                    return error.ExpertReadFailed;
-                }
-                ec.misses += 1;
-                ec.loads += 1;
-                wait_slots[n_wait] = @intCast(psu);
+                protected[i] = try ec.enqueueDemandSlot(q, key, protected[0..picks.len], 2, bid);
+                wait_slots[n_wait] = @intCast(protected[i]);
                 wait_keys[n_wait] = key;
-                wait_eids[n_wait] = eid;
                 n_wait += 1;
             }
-            if (n_wait > 0) {
-                var ok_arr: [16]u8 = @splat(0);
-                if (c.pfq_wait_slots(q, &wait_slots, @intCast(n_wait), &execPfqJobCb, ec, &ok_arr) != 0) {
-                    return error.ExpertReadFailed;
-                }
-                for (0..n_wait) |wi| {
-                    if (ok_arr[wi] == 0) return error.ExpertReadFailed;
-                    const psu: usize = wait_slots[wi];
-                    const key = wait_keys[wi];
-                    ec.slot_key[psu] = @intCast(key);
-                    ec.key_to_slot[key] = @intCast(psu);
-                    ec.touchLru(@intCast(psu));
-                    smap[wait_eids[wi]] = @intCast(psu);
-                }
-            }
+            try ec.waitDemandSlots(q, wait_slots[0..n_wait], wait_keys[0..n_wait], wait_is_late[0..n_wait]);
             for (picks) |eid| {
                 const key: usize = layer * 256 + eid;
                 ec.bumpHeat(layer, key);
@@ -3585,7 +3615,7 @@ const ExpertCache = struct {
             const idx: u32 = @truncate(s);
             if (sg != g or idx >= nj32) break;
             if (ec.job_state.cmpxchgWeak(s, s + 1, .acq_rel, .acquire) == null) {
-                ec.loadOneProj(r, ec.miss_jobs[idx], 0);
+                ec.runBatchProj(r, ec.miss_jobs[idx], 0);
                 _ = ec.done_cnt.fetchAdd(1, .release);
             }
         }
@@ -3766,13 +3796,13 @@ const ExpertCache = struct {
         n_wait: usize = 0,
         wait_slots: [16]u32 = undefined,
         wait_keys: [16]usize = undefined,
-        wait_eids: [16]u32 = undefined,
         wait_s0: [16]u32 = @splat(0xffffffff),
         wait_s1: [16]u32 = @splat(0xffffffff),
         wait_is_late: [16]bool = @splat(false),
     };
 
-    /// Per-slot-wait M2 demand planner for `TF_VK_PF_QUEUE=1` (Spec §4.2):
+    /// Per-slot-wait M2 demand planner for `TF_VK_PF_QUEUE=1` (Spec §4.2). On success the caller must run
+    /// finishDemandM2Queue; on any error in between it must drain the queue, or the demand slots stay busy:
     ///   - Already-resident hits go to `b_union_hit` (for Hit-First Async Overlap!).
     ///   - In-flight prefetch hits are promoted to `PFQ_PRIO_DEMAND` (`pf_late++`) and added to `wait_slots`.
     ///   - True misses evict non-inflight victims and enqueue at `PFQ_PRIO_DEMAND` ahead of all prefetches.
@@ -3837,7 +3867,6 @@ const ExpertCache = struct {
         const u_miss = ec.b_union.asU32();
         const ts_chunks: u8 = if (n_true_miss == 1) 4 else 2;
         const bid = if (n_true_miss > 0) c.pfq_next_batch_id(q) else 0;
-        var jobs_buf: [16]c.PfqJob = undefined;
 
         for (uniq_eids[0..n_uniq], 0..) |eid, i| {
             const key: usize = layer * 256 + eid;
@@ -3859,25 +3888,12 @@ const ExpertCache = struct {
                 }
             } else {
                 if (!is_late[i]) {
-                    pslot = ec.evictVictimForKey(key, protected[0..n_uniq]);
-                    const psu: usize = @intCast(pslot);
-                    if (ec.slot_key[psu] >= 0) {
-                        ec.key_to_slot[@intCast(ec.slot_key[psu])] = -1;
-                        ec.markEvictPf(psu);
-                        ec.slot_key[psu] = -1;
-                    }
+                    pslot = try ec.enqueueDemandSlot(q, key, protected[0..n_uniq], ts_chunks, bid);
                     protected[i] = pslot;
-                    const nj = ec.buildPfqJobsForExpert(layer, eid, psu, ts_chunks, &jobs_buf);
-                    if (c.pfq_enqueue_slot(q, @intCast(psu), @intCast(key), 0, c.PFQ_PRIO_DEMAND, bid, @intCast(layer), &jobs_buf, @intCast(nj)) != 0) {
-                        return error.ExpertReadFailed;
-                    }
-                    ec.misses += 1;
-                    ec.loads += 1;
                 }
                 const wi = st.n_wait;
                 st.wait_slots[wi] = @intCast(pslot);
                 st.wait_keys[wi] = key;
-                st.wait_eids[wi] = eid;
                 st.wait_s0[wi] = uniq_s0[i];
                 st.wait_s1[wi] = uniq_s1[i];
                 st.wait_is_late[wi] = is_late[i];
@@ -3900,22 +3916,8 @@ const ExpertCache = struct {
 
     /// Wait ONLY on `st.wait_slots` (per-slot wait!) and publish completed slots into `key_to_slot` & `b_slot_map`.
     fn finishDemandM2Queue(ec: *ExpertCache, st: *const QueueSplitState) !void {
-        if (st.n_wait == 0) return;
-        const q = ec.pfq.?;
-        var ok_arr: [16]u8 = @splat(0);
-        if (c.pfq_wait_slots(q, &st.wait_slots, @intCast(st.n_wait), &execPfqJobCb, ec, &ok_arr) != 0) {
-            return error.ExpertReadFailed;
-        }
-        const smap = ec.b_slot_map.asU32();
-        for (0..st.n_wait) |wi| {
-            if (ok_arr[wi] == 0) return error.ExpertReadFailed;
-            const psu: usize = st.wait_slots[wi];
-            const key = st.wait_keys[wi];
-            ec.slot_key[psu] = @intCast(key);
-            ec.key_to_slot[key] = @intCast(psu);
-            ec.touchLru(@intCast(psu));
-            smap[st.wait_eids[wi]] = @intCast(psu);
-        }
+        const n = st.n_wait;
+        try ec.waitDemandSlots(ec.pfq.?, st.wait_slots[0..n], st.wait_keys[0..n], st.wait_is_late[0..n]);
     }
 
     /// Plan & launch a multi-batch priority prefetch into `PfQueue` within optional `budget_rem` bytes.
@@ -4188,11 +4190,10 @@ const ExpertCache = struct {
         if (ec.pfq) |q| {
             if (n_jobs == 0) return;
             c.pfq_cancel_and_drain_all(q, &execPfqJobCb, ec);
-            ec.io_err.store(0, .release);
             if (ec.n_bg == 0 or n_jobs == 1) {
-                for (0..n_jobs) |i| ec.loadOneProj(r, ec.miss_jobs[i], 0);
-                if (ec.io_err.load(.acquire) != 0) return error.ExpertReadFailed;
-                return;
+                var ok = true;
+                for (ec.miss_jobs[0..n_jobs]) |m| ok = ec.loadOneProj(r, m, 0) and ok;
+                return if (ok) {} else error.ExpertReadFailed;
             }
             var raw_jobs: [256]c.PfqJob = undefined;
             const nj = @min(n_jobs, raw_jobs.len);
@@ -4207,14 +4208,13 @@ const ExpertCache = struct {
             if (c.pfq_run_ple_batch(q, &raw_jobs, @intCast(nj), &execPfqJobCb, ec) != 0) {
                 return error.ExpertReadFailed;
             }
-            if (ec.io_err.load(.acquire) != 0) return error.ExpertReadFailed;
             return;
         }
         if (ec.bg_active) ec.waitBgPrefetch(r);
         if (n_jobs == 0) return;
         ec.io_err.store(0, .release);
         if (ec.n_bg == 0 or n_jobs == 1) {
-            for (0..n_jobs) |i| ec.loadOneProj(r, ec.miss_jobs[i], 0);
+            for (0..n_jobs) |i| ec.runBatchProj(r, ec.miss_jobs[i], 0);
             if (ec.io_err.load(.acquire) != 0) return error.ExpertReadFailed;
             return;
         }
@@ -4233,7 +4233,7 @@ const ExpertCache = struct {
             const idx: u32 = @truncate(s);
             if (sg != g or idx >= nj32) break;
             if (ec.job_state.cmpxchgWeak(s, s + 1, .acq_rel, .acquire) == null) {
-                ec.loadOneProj(r, ec.miss_jobs[idx], 0);
+                ec.runBatchProj(r, ec.miss_jobs[idx], 0);
                 _ = ec.done_cnt.fetchAdd(1, .release);
             }
         }
@@ -4248,16 +4248,14 @@ const ExpertCache = struct {
         return (@as(u64, pid) *% 0x9e3779b97f4a7c15) >> (64 - 14);
     }
 
-    fn loadOnePle(ec: *ExpertCache, r: *reader_mod.Reader, j: PleJob) void {
+    fn loadOnePle(ec: *ExpertCache, r: *reader_mod.Reader, j: PleJob) bool {
         const dst = j.dst[0..j.head_w];
-        lookupPleRow(r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", j.pid, dst, j.info) catch {
-            ec.io_err.store(1, .release);
-            return;
-        };
+        lookupPleRow(r, "model.language_model.layers.1.ple.ple_embedding.ngram_embedding", j.pid, dst, j.info) catch return false;
         if (j.cache_idx < PLE_CACHE_SIZE and ec.ple_cache_vals.len >= PLE_CACHE_SIZE * 128 and j.head_w <= 128) {
             @memcpy(ec.ple_cache_vals[j.cache_idx * 128 ..][0..j.head_w], dst);
             ec.ple_cache_keys[j.cache_idx] = j.pid;
         }
+        return true;
     }
 
     /// Cached + 8-thread parallel Layer-1 PLE lookup for a token pair (32 rows).
@@ -4319,7 +4317,7 @@ const ExpertCache = struct {
         if (ec.bg_active) ec.waitBgPrefetch(r);
         ec.io_err.store(0, .release);
         if (ec.n_bg == 0 or n_miss == 1) {
-            for (0..n_miss) |i| ec.loadOnePle(r, ec.ple_jobs[i]);
+            for (0..n_miss) |i| ec.runBatchPle(r, ec.ple_jobs[i]);
             if (ec.io_err.load(.acquire) != 0) return error.ExpertReadFailed;
             return;
         }
@@ -4339,7 +4337,7 @@ const ExpertCache = struct {
             const idx: u32 = @truncate(s);
             if (sg != g or idx >= nj32) break;
             if (ec.job_state.cmpxchgWeak(s, s + 1, .acq_rel, .acquire) == null) {
-                ec.loadOnePle(r, ec.ple_jobs[idx]);
+                ec.runBatchPle(r, ec.ple_jobs[idx]);
                 _ = ec.done_cnt.fetchAdd(1, .release);
             }
         }
@@ -11916,6 +11914,8 @@ pub const VkQwen4Engine = struct {
                 // Spec §4.2 per-slot wait & multi-batch queue path: waits ONLY on layer L's needed slots!
                 if (L > 0) _ = c.pfq_cancel_stale_layers(pfq_ptr, @intCast(L));
                 const st_d0: u64 = if (st_on) nowNs() else 0;
+                // Any error before the wait below must not leave this layer's demand slots busy.
+                errdefer c.pfq_cancel_and_drain_all(pfq_ptr, &ExpertCache.execPfqJobCb, &eng.ec);
                 const qst = try eng.ec.planDemandM2Queue(L, picks_u32[0..eng.TK], picks1_u32[0..eng.TK], use_hit_overlap);
                 check_hit_n = qst.n_hit;
                 check_miss_n = qst.n_miss_union;
@@ -15387,3 +15387,225 @@ pub const VkQwen4Engine = struct {
         return tok;
     }
 };
+
+/// Host fixture for the TF_VK_PF_QUEUE paths: an ExpertCache over plain memory and a temporary pack file, one
+/// two-page record per expert, every expert in a fixed slot, no worker threads. Tests pop queue jobs themselves, so
+/// each interleaving is exact.
+const PfqFixture = struct {
+    const a = std.testing.allocator;
+    const n_exp = 32;
+    const rec = 8192;
+    const bad_off: u64 = 1 << 40;
+
+    ec: *ExpertCache,
+    mem: []align(4096) u8,
+    reader: reader_mod.Reader = undefined,
+
+    fn page(comptime T: type, n: usize) ![]align(4096) T {
+        const m = try a.alignedAlloc(T, .fromByteUnits(4096), n);
+        @memset(m, 0);
+        return m;
+    }
+
+    fn init(fx: *PfqFixture) !void {
+        var path = "/tmp/tf_pfq_test_XXXXXX".*;
+        const fd = mkstemp(&path);
+        try std.testing.expect(fd >= 0);
+        _ = std.c.unlink(&path);
+        var buf: [rec]u8 = undefined;
+        for (0..n_exp) |e| {
+            @memset(&buf, @intCast(e + 1));
+            try std.testing.expectEqual(@as(isize, rec), std.c.pwrite(fd, &buf, rec, @intCast(e * rec)));
+        }
+        // Layout: weights, then 4 KB for each small table.
+        fx.mem = try page(u8, n_exp * rec + 8 * 4096);
+        const small = struct {
+            fn f(m: []align(4096) u8, i: usize) VkBuf {
+                return .{ .id = -1, .ptr = m.ptr + n_exp * rec + i * 4096, .len = 4096 };
+            }
+        }.f;
+        const keys = 41 * 256;
+        const ec = try a.create(ExpertCache);
+        fx.ec = ec;
+        ec.* = .{
+            .slots = n_exp,
+            .half_slots = n_exp,
+            .slots_p2 = n_exp,
+            .w_stride = rec,
+            .s_stride = 0,
+            .gate_w = 0,
+            .up_w = 0,
+            .down_w = 0,
+            .gate_s = 0,
+            .up_s = 0,
+            .down_s = 0,
+            .b_w0 = .{ .id = -1, .ptr = fx.mem.ptr, .len = n_exp * rec },
+            .b_w1 = empty_vk_buf,
+            .b_s = empty_vk_buf,
+            .b_gs_gate = empty_vk_buf,
+            .b_gs_up = empty_vk_buf,
+            .b_gs_down = empty_vk_buf,
+            .b_slot_map = small(fx.mem, 0),
+            .b_union = small(fx.mem, 1),
+            .b_union_hit = small(fx.mem, 2),
+            .b_ts_sinfo = small(fx.mem, 3),
+            .key_to_slot = try a.alloc(i32, keys),
+            .slot_key = try a.alloc(i32, n_exp),
+            .lru_prev = try a.alloc(i32, n_exp),
+            .lru_next = try a.alloc(i32, n_exp),
+            .lru_head = 0,
+            .lru_tail = n_exp - 1,
+            .ts_on = true,
+            .ts_fd = fd,
+            .ts_dir_fd = fd,
+            .ts_ents = try a.alloc(TsEnt, keys),
+            .ts_fixed_slot = try a.alloc(i32, keys),
+            .ts_var_locs = try a.alloc(perf_runtime.TsSlotLoc, n_exp),
+            .n_bg = 0,
+            .pf_queue_on = true,
+        };
+        ec.r_ptr = &fx.reader;
+        @memset(ec.key_to_slot, -1);
+        @memset(ec.slot_key, -1);
+        @memset(ec.ts_fixed_slot, -1);
+        @memset(ec.ts_ents, .{ .off = 0, .gu = 0, .dn = 0, .two = false, .absent = true });
+        for (0..n_exp) |e| {
+            ec.lru_prev[e] = @as(i32, @intCast(e)) - 1;
+            ec.lru_next[e] = if (e + 1 == n_exp) -1 else @intCast(e + 1);
+            ec.ts_fixed_slot[e] = @intCast(e);
+            ec.ts_var_locs[e] = .{ .buf_id = 0, .local_sl = e, .words = @intCast(e * rec / 4), .stride = rec };
+            ec.ts_ents[e] = .{ .off = e * rec, .gu = rec / 2, .dn = rec / 2, .two = false };
+        }
+        try std.testing.expectEqual(@as(usize, rec), ec.ts_ents[0].recBytes());
+        for (0..2) |t| ec.pack_scratch[t] = try page(u8, rec);
+        ec.pfq = c.pfq_create(n_exp, keys, 3, 16);
+        try std.testing.expect(ec.pfq != null);
+    }
+
+    fn deinit(fx: *PfqFixture) void {
+        const ec = fx.ec;
+        a.free(ec.key_to_slot);
+        ec.deinit(a);
+        a.destroy(ec);
+        a.free(fx.mem);
+    }
+
+    fn setOk(fx: *PfqFixture, eid: usize, ok: bool) void {
+        fx.ec.ts_ents[eid].off = if (ok) eid * rec else bad_off;
+    }
+
+    fn prefetch(fx: *PfqFixture, eid: u32) !void {
+        const res = fx.ec.planAndLaunchPrefetchQueue(0, &.{eid}, &.{}, 8, false, false, c.PFQ_PRIO_PF_D1, null);
+        try std.testing.expectEqual(@as(usize, 1), res.n_enq);
+    }
+
+    fn pop(fx: *PfqFixture) !c.PfqJob {
+        var job: c.PfqJob = .{};
+        try std.testing.expectEqual(@as(c_int, 1), c.pfq_worker_pop(fx.ec.pfq.?, &job));
+        return job;
+    }
+
+    fn runOne(fx: *PfqFixture) !void {
+        const job = try fx.pop();
+        ExpertCache.execPfqJobCb(fx.ec, &job, 1);
+    }
+
+    /// Demands `eids` through demand8 or through the M2 plan/finish pair the decode step uses.
+    fn demand(fx: *PfqFixture, m2: bool, eids: []const u32) !void {
+        if (!m2) return fx.ec.demand8(&fx.reader, 0, eids);
+        errdefer c.pfq_cancel_and_drain_all(fx.ec.pfq.?, &ExpertCache.execPfqJobCb, fx.ec);
+        const st = try fx.ec.planDemandM2Queue(0, eids, eids, true);
+        try fx.ec.finishDemandM2Queue(&st);
+    }
+
+    fn expectResident(fx: *PfqFixture, eid: usize) !void {
+        const ec = fx.ec;
+        try std.testing.expectEqual(@as(i32, @intCast(eid)), ec.key_to_slot[eid]);
+        try std.testing.expectEqual(@as(i32, @intCast(eid)), ec.slot_key[eid]);
+        try std.testing.expectEqual(@as(u32, @intCast(eid)), ec.b_slot_map.asU32()[eid]);
+        try std.testing.expect(std.mem.allEqual(u8, fx.mem[eid * rec ..][0..rec], @intCast(eid + 1)));
+    }
+
+    extern "c" fn mkstemp(template: [*:0]u8) c_int;
+};
+
+test "pf queue: a failed prefetch does not fail later demand reads and its key stays retryable" {
+    for ([_]bool{ false, true }) |m2| {
+        var fx: PfqFixture = undefined;
+        try fx.init();
+        defer fx.deinit();
+        fx.setOk(3, false);
+        try fx.prefetch(3);
+        try fx.runOne();
+        try fx.runOne();
+        try fx.demand(m2, &.{ 4, 5 });
+        try fx.expectResident(4);
+        try fx.expectResident(5);
+        try std.testing.expectEqual(@as(i32, -1), fx.ec.key_to_slot[3]);
+        fx.setOk(3, true);
+        try fx.demand(m2, &.{ 3, 4 });
+        try fx.expectResident(3);
+        try fx.expectResident(4);
+    }
+}
+
+test "pf queue: demand rereads a prefetch that fails while demand waits for it" {
+    for ([_]bool{ false, true }) |m2| {
+        var fx: PfqFixture = undefined;
+        try fx.init();
+        defer fx.deinit();
+        fx.setOk(6, false);
+        try fx.prefetch(6);
+        try fx.runOne(); // Chunk 0 fails, chunk 1 is still queued.
+        fx.setOk(6, true);
+        try fx.demand(m2, &.{ 6, 7 });
+        try fx.expectResident(6);
+        try fx.expectResident(7);
+    }
+}
+
+test "pf queue: a failed demand read returns ExpertReadFailed and leaves nothing busy" {
+    for ([_]bool{ false, true }) |m2| {
+        var fx: PfqFixture = undefined;
+        try fx.init();
+        defer fx.deinit();
+        fx.setOk(8, false);
+        try std.testing.expectError(error.ExpertReadFailed, fx.demand(m2, &.{ 8, 9 }));
+        try std.testing.expectEqual(@as(i32, -1), fx.ec.key_to_slot[8]);
+        // A prefetch that demand joined and whose reread fails too is a demand failure.
+        try fx.prefetch(8);
+        try std.testing.expectError(error.ExpertReadFailed, fx.demand(m2, &.{8}));
+        try std.testing.expectEqual(@as(u32, 0), c.pfq_inflight_count(fx.ec.pfq.?));
+        fx.setOk(8, true);
+        try fx.demand(m2, &.{ 8, 9 });
+        try fx.expectResident(8);
+        try fx.expectResident(9);
+    }
+}
+
+test "pf queue: demand for a fixed slot waits for its cancelled prefetch chunk" {
+    for ([_]bool{ false, true }) |m2| {
+        var fx: PfqFixture = undefined;
+        try fx.init();
+        defer fx.deinit();
+        const q = fx.ec.pfq.?;
+        try fx.prefetch(10);
+        const running = try fx.pop();
+        try std.testing.expectEqual(@as(u32, 1), c.pfq_cancel_stale_layers(q, 1));
+        try std.testing.expectEqual(@as(i32, -1), c.pfq_key_inflight_slot(q, 10));
+        try std.testing.expect(c.pfq_slot_is_inflight(q, 10) != 0);
+        // A prefetch must skip the busy slot.
+        const again = fx.ec.planAndLaunchPrefetchQueue(0, &.{10}, &.{}, 8, false, false, c.PFQ_PRIO_PF_D1, null);
+        try std.testing.expectEqual(@as(usize, 0), again.n_enq);
+        const worker = try std.Thread.spawn(.{}, struct {
+            fn f(ec: *ExpertCache, job: c.PfqJob) void {
+                var ts: std.c.timespec = .{ .sec = 0, .nsec = 20_000_000 };
+                _ = std.c.nanosleep(&ts, null);
+                ExpertCache.execPfqJobCb(ec, &job, 1);
+            }
+        }.f, .{ fx.ec, running });
+        defer worker.join();
+        try fx.demand(m2, &.{ 9, 10, 11 });
+        for (9..12) |e| try fx.expectResident(e);
+    }
+}

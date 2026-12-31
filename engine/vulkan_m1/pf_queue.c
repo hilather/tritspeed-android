@@ -185,7 +185,8 @@ static uint32_t ring_extract_slot_jobs(PfqRing *r, uint32_t slot, uint32_t gen, 
     return ext;
 }
 
-static void finalize_cancelled_slot_locked(PfQueue *q, uint32_t slot) {
+/* Return `slot` to IDLE without publishing it (cancelled, failed or abandoned). */
+static void release_slot_locked(PfQueue *q, uint32_t slot) {
     PfqSlotState *st = &q->slots[slot];
     ready_remove_slot_locked(q, slot);
     if (st->is_prefetch) {
@@ -392,6 +393,12 @@ int pfq_promote_late_slot(PfQueue *q, uint32_t slot, uint32_t key) {
         pthread_mutex_unlock(&q->mu);
         return 0;
     }
+    if (st->state == PFQ_SLOT_FAILED) {
+        /* The speculative read already failed: drop it so the caller issues its own demand read. */
+        release_slot_locked(q, slot);
+        pthread_mutex_unlock(&q->mu);
+        return 0;
+    }
     if (st->is_prefetch && !st->demanded) {
         st->demanded = 1u;
         if (st->state == PFQ_SLOT_INFLIGHT) {
@@ -433,7 +440,7 @@ static int pop_job_locked(PfQueue *q, int demand_only, PfqJob *out_job) {
                 /* Skip unstarted chunk of cancelled slot without touching flash! */
                 st->chunks_done += 1u;
                 if (st->chunks_done >= st->chunks_total) {
-                    finalize_cancelled_slot_locked(q, out_job->pslot);
+                    release_slot_locked(q, out_job->pslot);
                 }
                 continue;
             }
@@ -465,6 +472,10 @@ void pfq_job_complete(PfQueue *q, const PfqJob *job, int io_err) {
     uint64_t t_done = pfq_now_ns();
     pthread_mutex_lock(&q->mu);
     if (job->kind == PFQ_JOB_PLE) {
+        if (job->batch_id != q->ple_batch_id) {
+            pthread_mutex_unlock(&q->mu);
+            return;
+        }
         if (io_err) q->ple_err = 1;
         q->ple_done += 1u;
         if (q->ple_done >= q->ple_total) {
@@ -489,7 +500,7 @@ void pfq_job_complete(PfQueue *q, const PfqJob *job, int io_err) {
     if (st->chunks_done >= st->chunks_total) {
         st->done_ns = t_done;
         if (st->cancelled) {
-            finalize_cancelled_slot_locked(q, sl);
+            release_slot_locked(q, sl);
         } else {
             st->state = st->io_err ? PFQ_SLOT_FAILED : PFQ_SLOT_READY;
             if (st->is_prefetch && !st->demanded) {
@@ -641,22 +652,21 @@ uint32_t pfq_drain_ready(PfQueue *q, PfqReadyItem *out_items, uint32_t max_out) 
     return n;
 }
 
-static int cancel_slot_locked(PfQueue *q, uint32_t slot) {
-    if (slot >= q->num_slots) return 0;
+/* Cancel a busy slot whoever owns it. The slot turns IDLE here, or when its last running chunk completes. */
+static void discard_slot_locked(PfQueue *q, uint32_t slot) {
     PfqSlotState *st = &q->slots[slot];
-    if (!st->is_prefetch || st->cancelled || st->demanded) return 0;
-    if (st->state != PFQ_SLOT_INFLIGHT && st->state != PFQ_SLOT_READY && st->state != PFQ_SLOT_FAILED) return 0;
+    if (st->state == PFQ_SLOT_IDLE || st->cancelled) return;
 
     st->cancelled = 1u;
-    q->stats.pf_cancelled += 1u;
+    if (st->is_prefetch) q->stats.pf_cancelled += 1u;
     if (st->key >= 0 && (uint32_t)st->key < q->num_keys && q->key_to_inflight[st->key] == (int32_t)slot) {
         q->key_to_inflight[st->key] = -1;
     }
 
     if (st->state == PFQ_SLOT_READY || st->state == PFQ_SLOT_FAILED) {
         /* Already completed, not yet published: release immediately (drain_ready will skip IDLE) */
-        finalize_cancelled_slot_locked(q, slot);
-        return 1;
+        release_slot_locked(q, slot);
+        return;
     }
 
     /* Pull any unstarted chunks straight out of all rings so slot can release immediately if 0 started! */
@@ -666,8 +676,15 @@ static int cancel_slot_locked(PfQueue *q, uint32_t slot) {
     }
     st->chunks_done += (uint16_t)removed;
     if (st->chunks_done >= st->chunks_total) {
-        finalize_cancelled_slot_locked(q, slot);
+        release_slot_locked(q, slot);
     }
+}
+
+static int cancel_slot_locked(PfQueue *q, uint32_t slot) {
+    if (slot >= q->num_slots) return 0;
+    const PfqSlotState *st = &q->slots[slot];
+    if (st->state == PFQ_SLOT_IDLE || !st->is_prefetch || st->cancelled || st->demanded) return 0;
+    discard_slot_locked(q, slot);
     return 1;
 }
 
@@ -675,6 +692,41 @@ int pfq_cancel_slot(PfQueue *q, uint32_t slot) {
     if (!q) return 0;
     pthread_mutex_lock(&q->mu);
     int rc = cancel_slot_locked(q, slot);
+    pthread_mutex_unlock(&q->mu);
+    return rc;
+}
+
+int pfq_reclaim_slot(PfQueue *q, uint32_t slot, PfqExecFn exec_fn, void *ctx) {
+    if (!q || slot >= q->num_slots) return -1;
+    if (!pfq_slot_is_inflight(q, slot)) return 0;
+    uint64_t t0 = pfq_now_ns();
+    int rc = 0;
+    pthread_mutex_lock(&q->mu);
+    PfqSlotState *st = &q->slots[slot];
+    (void)cancel_slot_locked(q, slot);
+    if (st->state != PFQ_SLOT_IDLE && !st->cancelled) {
+        /* Owned by a demand read that only pfq_wait_slots can release: waiting here would never return. */
+        pthread_mutex_unlock(&q->mu);
+        return -1;
+    }
+    /* A cancelled slot has no queued chunks left, only chunks already running on workers. */
+    while (st->state != PFQ_SLOT_IDLE) {
+        PfqJob job;
+        if (exec_fn && pop_job_locked(q, 1, &job)) {
+            pthread_mutex_unlock(&q->mu);
+            exec_fn(ctx, &job, 0u);
+            pthread_mutex_lock(&q->mu);
+            continue;
+        }
+        if (q->stopped) {
+            rc = -1;
+            break;
+        }
+        pthread_cond_wait(&q->cv_done, &q->mu);
+    }
+    uint64_t waited = pfq_now_ns() - t0;
+    q->stats.demand_wait_ns += waited;
+    q->stats.wait_on_pf_ns += waited;
     pthread_mutex_unlock(&q->mu);
     return rc;
 }
@@ -698,12 +750,8 @@ uint32_t pfq_cancel_stale_layers(PfQueue *q, uint16_t min_useful_layer) {
 void pfq_cancel_and_drain_all(PfQueue *q, PfqExecFn exec_fn, void *ctx) {
     if (!q) return;
     pthread_mutex_lock(&q->mu);
-    for (uint32_t sl = 0u; sl < q->num_slots; ++sl) {
-        PfqSlotState *st = &q->slots[sl];
-        if (st->state != PFQ_SLOT_IDLE && st->is_prefetch) {
-            (void)cancel_slot_locked(q, sl);
-        }
-    }
+    /* Demand slots still held here were abandoned by a failed step; nobody else will ever claim them. */
+    for (uint32_t sl = 0u; sl < q->num_slots; ++sl) discard_slot_locked(q, sl);
     while (atomic_load_explicit(&q->inflight_cnt, memory_order_acquire) > 0u) {
         PfqJob job;
         if (exec_fn && pop_job_locked(q, 0, &job)) {
@@ -727,6 +775,10 @@ int pfq_run_ple_batch(PfQueue *q, const PfqJob *jobs, uint32_t n_jobs,
                       PfqExecFn exec_fn, void *ctx) {
     if (!q || !jobs || n_jobs == 0u) return 0;
     pthread_mutex_lock(&q->mu);
+    if (n_jobs > PFQ_RING_CAP - q->rings[PFQ_PRIO_DEMAND].count) {
+        pthread_mutex_unlock(&q->mu);
+        return -1;
+    }
     uint32_t bid = q->next_batch_id++;
     if (q->next_batch_id == 0u) q->next_batch_id = 1u;
     q->ple_batch_id = bid;
@@ -739,10 +791,7 @@ int pfq_run_ple_batch(PfQueue *q, const PfqJob *jobs, uint32_t n_jobs,
         j.kind = PFQ_JOB_PLE;
         j.prio = PFQ_PRIO_DEMAND;
         j.batch_id = bid;
-        if (ring_push(&q->rings[PFQ_PRIO_DEMAND], &j) != 0) {
-            pthread_mutex_unlock(&q->mu);
-            return -1;
-        }
+        (void)ring_push(&q->rings[PFQ_PRIO_DEMAND], &j);
     }
     pthread_cond_broadcast(&q->cv_work);
 
@@ -757,7 +806,7 @@ int pfq_run_ple_batch(PfQueue *q, const PfqJob *jobs, uint32_t n_jobs,
         if (q->stopped) break;
         pthread_cond_wait(&q->cv_done, &q->mu);
     }
-    int err = q->ple_err;
+    int err = q->ple_err || q->ple_done < q->ple_total;
     pthread_mutex_unlock(&q->mu);
     return err ? -1 : 0;
 }
