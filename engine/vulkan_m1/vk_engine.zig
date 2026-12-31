@@ -159,6 +159,7 @@ const c = struct {
 
     pub const TfVkSpv = batch_selftest.TfVkSpv;
 
+    pub extern "c" fn tf_vk_l0_reset_env_cache() void;
     pub extern "c" fn tf_vk_l0_open(pipes: [*]const TfVkSpv, pipe_count: u32) ?*anyopaque;
     pub extern "c" fn tf_vk_l0_close(ctx: *anyopaque) void;
     pub extern "c" fn tf_vk_l0_has_idot4x8(ctx: *anyopaque) c_int;
@@ -4190,8 +4191,9 @@ fn traceRoute(pos: u32, layer: usize, logits: []const u8) void {
 }
 const PICKS_STRIDE_B: usize = 256;
 
-/// Units (token pairs) per GPU submit in chunked prefill's per-unit MoE stage. TF_VK_CK_SUBMIT_UNITS overrides.
-var ck_submit_units: usize = 64;
+/// Units (token pairs) per GPU submit in chunked prefill's per-unit MoE stage. Set from TF_VK_CK_SUBMIT_UNITS
+/// (or the default) at the start of every chunk.
+var ck_submit_units: usize = perf_runtime.DEFAULT_CK_SUBMIT_UNITS;
 
 /// TF_VK_PREFILL_CHUNK=N: prefill N prompt tokens per layer pass (layer-major), so each layer's routed
 /// experts are read once per chunk instead of once per token pair. 0 or unset = off (token-major path).
@@ -5047,7 +5049,8 @@ pub const VkQwen4Engine = struct {
     }
 
     pub fn open(a: std.mem.Allocator, io: std.Io, dir: []const u8, max_ctx_in: u32) !*VkQwen4Engine {
-        // Re-read cached diagnostic env switches on every engine reopen so toggles take effect without app restart.
+        // Re-read cached env switches on every engine reopen so toggles take effect without app restart.
+        c.tf_vk_l0_reset_env_cache();
         step_timing_on = -1;
         gpu_prof_on = -1;
         profile_on = -1;
@@ -11891,7 +11894,7 @@ pub const VkQwen4Engine = struct {
     pub fn prefillChunk(eng: *VkQwen4Engine, toks: []const u32, mtp_next: u32) !void {
         eng.syncSpecToM2();
         eng.flushGdnPending();
-        if (std.c.getenv("TF_VK_CK_SUBMIT_UNITS")) |v| ck_submit_units = @max(@as(usize, 1), std.fmt.parseInt(usize, std.mem.span(v), 10) catch 64);
+        ck_submit_units = perf_runtime.resolveCkSubmitUnits(if (std.c.getenv("TF_VK_CK_SUBMIT_UNITS")) |v| std.mem.span(v) else null);
         const ck: *ChunkPrefill = if (eng.ck) |*k| k else return error.PrefillChunkOff;
         if (toks.len == 0) return;
         const ut: usize = ck.unit_tok;

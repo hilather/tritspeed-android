@@ -21,6 +21,8 @@ import java.util.regex.Pattern;
  *  1. Scans {@code engine/vulkan_m1/*.zig} (and {@code *.c}) for {@code getenv("TF_VK_...")} /
  *     {@code getenvSlice("TF_VK_...")} and fails if any variable is neither in {@link AdvancedOptions#ROWS}
  *     nor in {@link AdvancedOptions#INTERNAL_ONLY} (with a non-empty reason).
+ *     Also fails if the engine keeps a {@code TF_VK_*} value in a process global that an engine reopen does not
+ *     reset, or that keeps its old value once the variable is unset.
  *  2. Fails if any registry row has no help entry in {@code app/src/main/res/raw/help.md}.
  *  3. Verifies defaults, validation, Extra engine flags allowlist, OPEN-time load sig hashing,
  *     CHANGES_ANSWERS saved-reading hash folding, and Finding 1 adapter resolution.
@@ -35,6 +37,7 @@ public final class AdvancedOptionsCoverageTest {
         File helpFile = new File(args.length > 1 ? args[1] : "app/src/main/res/raw/help.md");
 
         testEngineEnvCoverage(engineDir);
+        testEngineEnvNotStale(engineDir);
         testHelpEntriesCoverage(helpFile);
         testRegistryInvariants();
         testValidationAndExtraFlags();
@@ -83,6 +86,110 @@ public final class AdvancedOptionsCoverageTest {
             check(e.getValue() != null && !e.getValue().trim().isEmpty(),
                     "INTERNAL_ONLY entry missing reason: " + e.getKey());
         }
+    }
+
+    /**
+     * The app sets and unsets {@code TF_VK_*} variables while the process lives, so a global that holds one must
+     * follow it. Two patterns do not:
+     *  1. read once ({@code if (g < 0) g = getenv(..)}), unless {@code VkQwen4Engine.open} (Zig) or
+     *     {@code tf_vk_l0_reset_env_cache} (C) resets the global; a function-local C static cannot be reset at all;
+     *  2. {@code if (getenv(..)) |v| g = ..;} (or a setter) with no else, which keeps the last value after an unset.
+     */
+    private static void testEngineEnvNotStale(File engineDir) throws Exception {
+        String zigReset = null;
+        String cReset = null;
+        Map<String, String> sources = new LinkedHashMap<>();
+        for (File f : engineDir.listFiles((d, name) -> name.endsWith(".zig") || name.endsWith(".c"))) {
+            String src = new String(Files.readAllBytes(f.toPath()), StandardCharsets.UTF_8);
+            sources.put(f.getName(), src);
+            if (f.getName().equals("vk_engine.zig")) {
+                int open = src.indexOf("!*VkQwen4Engine {");
+                check(open >= 0, "VkQwen4Engine.open not found in vk_engine.zig");
+                zigReset = src.substring(open, src.indexOf("tf_vk_l0_open(", open));
+            }
+            if (f.getName().equals("vk_layer0.c")) {
+                int reset = src.indexOf("void tf_vk_l0_reset_env_cache(void) {");
+                check(reset >= 0, "tf_vk_l0_reset_env_cache not found in vk_layer0.c");
+                cReset = src.substring(reset, src.indexOf("\n}", reset));
+            }
+        }
+        check(zigReset != null && cReset != null, "vk_engine.zig or vk_layer0.c missing");
+        check(zigReset.contains("c.tf_vk_l0_reset_env_cache();"), "VkQwen4Engine.open must call tf_vk_l0_reset_env_cache");
+
+        List<String> stale = new ArrayList<>();
+        int cached = 0;
+        for (Map.Entry<String, String> e : sources.entrySet()) {
+            boolean zig = e.getKey().endsWith(".zig");
+            cached += findStaleEnv(e.getKey(), e.getValue(), zig ? zigReset : cReset, stale);
+        }
+        check(stale.isEmpty(), "Engine globals that do not follow their TF_VK_* variable: " + stale);
+        check(cached >= 6, "expected the scan to see the 6 known cached globals, saw " + cached);
+
+        // The scan must catch each pattern, or the checks above mean nothing.
+        String[] bad = {
+                "a.c", "static int f(void) {\n    static int v = -1;\n    if (v < 0) v = atoi(getenv(\"TF_VK_X\"));\n}\n",
+                "b.c", "static int g = -1;\nstatic int f(void) {\n    if (g < 0) g = atoi(getenv(\"TF_VK_X\"));\n}\n",
+                "c.zig", "var g: i8 = -1;\nfn f() bool {\n    if (g < 0) g = if (std.c.getenv(\"TF_VK_X\") != null) 1 else 0;\n}\n",
+                "d.zig", "var g: usize = 64;\nfn f() void {\n    if (std.c.getenv(\"TF_VK_X\")) |v| g = parse(v);\n}\n",
+                "e.zig", "fn f() void {\n    if (std.c.getenv(\"TF_VK_X\")) |v| perf.setGlobalPace(parse(v));\n}\n",
+        };
+        for (int i = 0; i < bad.length; i += 2) {
+            List<String> hits = new ArrayList<>();
+            findStaleEnv(bad[i], bad[i + 1], "", hits);
+            check(hits.size() == 1, "stale-env scan should flag sample " + bad[i] + " once: " + hits);
+        }
+    }
+
+    /** Adds stale globals in {@code src} to {@code stale}; returns how many read-once globals it saw. */
+    private static int findStaleEnv(String name, String src, String resetBody, List<String> stale) {
+        boolean zig = name.endsWith(".zig");
+        Set<String> globals = new HashSet<>();
+        Matcher g = Pattern.compile(zig
+                ? "(?m)^(?:pub |export |threadlocal )*var (\\w+)"
+                : "(?m)^static (?!const\\b)[\\w \\t*]*?(\\w+)(?:\\[[^\\]]*\\])?\\s*(?:=[^;(]*)?;").matcher(src);
+        while (g.find()) globals.add(g.group(1));
+
+        if (zig) {
+            Matcher keep = Pattern.compile("(?m)if \\([^\\n]*getenv(?:Slice)?\\(\"(TF_VK_\\w+)\"\\)\\) \\|\\w+\\| "
+                    + "(?:\\{\\s*)?(?:(\\w+) = |([\\w.]*\\bset[A-Z]\\w*)\\()").matcher(src);
+            while (keep.find()) {
+                String var = keep.group(2);
+                if (keep.group(3) != null || (globals.contains(var) && !assigns(resetBody, var))) {
+                    stale.add(name + ": " + keep.group(1) + " keeps its last value when unset");
+                }
+            }
+        }
+
+        int cached = 0;
+        Matcher fn = Pattern.compile(zig
+                ? "(?ms)^( *)(?:pub |export |inline )*fn (\\w+)\\(.*?^\\1\\}"
+                : "(?ms)^()(?:[a-z]\\w*[ *]+)+(\\w+)\\([^;{]*\\) \\{.*?^\\}").matcher(src);
+        while (fn.find()) {
+            String body = fn.group();
+            if (!body.contains("getenv(\"TF_VK_")) continue;
+            if (!zig && Pattern.compile("(?m)^\\s+static (?!const\\b)").matcher(body).find()) {
+                stale.add(name + ": " + fn.group(2) + " caches in a local static");
+                continue;
+            }
+            Matcher once = Pattern.compile("if \\((?:!(\\w+)|(\\w+) (?:<|==) -?\\d+)\\)").matcher(body);
+            Set<String> seen = new HashSet<>();
+            while (once.find()) {
+                String var = once.group(1) != null ? once.group(1) : once.group(2);
+                if (!globals.contains(var) || !seen.add(var)) continue;
+                // Only a guard right in front of the getenv is a read-once guard for it.
+                String guarded = body.substring(once.end(), Math.min(body.length(), once.end() + 300));
+                if (!guarded.contains("getenv(\"TF_VK_") || !assigns(guarded, var)) continue;
+                cached++;
+                if (!assigns(resetBody, var)) {
+                    stale.add(name + ": " + fn.group(2) + " reads the environment into " + var + " once per process");
+                }
+            }
+        }
+        return cached;
+    }
+
+    private static boolean assigns(String body, String var) {
+        return Pattern.compile("\\b" + var + " = ").matcher(body).find();
     }
 
     private static void testHelpEntriesCoverage(File helpFile) throws Exception {
