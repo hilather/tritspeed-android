@@ -3,11 +3,16 @@ package com.thinkoff.tensorfold;
 import android.content.Context;
 import android.content.SharedPreferences;
 import android.system.Os;
+import android.util.Log;
 
 import java.io.BufferedReader;
 import java.io.File;
 import java.io.FileReader;
+import java.util.Collections;
+import java.util.LinkedHashSet;
 import java.util.Locale;
+import java.util.Map;
+import java.util.Set;
 
 /**
  * The engine's switches, set from the app's settings before a generation. Shared by the chat (ChatActivity) and
@@ -59,6 +64,9 @@ final class EngineSetup {
     static final String TWINPLANE_PACK_NAME = "experts_ts.bin";
     static final String TWINPLANE_FALLBACK_PATH = "/data/local/tmp/experts_ts.bin";
     static final String TERNARY_BODY_PACK_NAME = "body_ts.bin";
+    static final String LORA_ADAPTER_NAME = "lora_adapter.safetensors";
+    static final String LORA_ADAPTER_ALT_NAME = "adapter_model.safetensors";
+    static final String LORA_ADAPTER_SHORT_NAME = "lora.safetensors";
     static final String HERETIC_EXPERTS_PACK_NAME = "heretic_experts.tshe";
     static final String HERETIC_EXPERTS_ALT_NAME = "heretic_qwen4_nocol_experts_only.tshe";
     static final String HERETIC_EXPERTS_FALLBACK_PATH = "/data/local/tmp/heretic_experts.tshe";
@@ -74,6 +82,14 @@ final class EngineSetup {
 
     private static final String FALLBACK_MODEL_FOLDER = "Qwen4-35B-A3B-Heretic-NVFP4";
     private static volatile String cachedModelFolder;
+    private static final Object ADV_APPLY_LOCK = new Object();
+    private static String lastAppliedOpenSig;
+    private static volatile boolean pendingEngineReload;
+    private static Set<String> lastAppliedExtraKeys = Collections.emptySet();
+
+    static void clearPendingReload() {
+        pendingEngineReload = false;
+    }
 
     /** The chat screen's preferences (Activity.getPreferences uses the activity's class name). */
     static SharedPreferences prefs(Context c) {
@@ -103,7 +119,22 @@ final class EngineSetup {
 
     /** Legacy helper kept for compatibility: true when 2-bit experts are selected. */
     static boolean fastModeOn(Context c) {
-        return expertBits(c) == 2;
+        return expertBits(c) == 2 && !ternaryPackActive(c);
+    }
+
+    /**
+     * True when the active model has its own ternary expert pack on the phone (twinplane, sinkguard, One-Plane).
+     * The 2-bit setting quantises the stock NVFP4 experts at load and drops the pack, which replaces the model,
+     * so for these models the 2-bit choice is ignored and its controls are hidden. The 2-bit engine path stays
+     * for a model folder with no pack.
+     */
+    /** Pure-Java rule: 2-bit runs only when asked for, not One-Plane, and the model has no ternary pack. */
+    static boolean effectiveTwoBit(boolean isOnePlane, boolean twoBitExperts, File ternaryPack) {
+        return !isOnePlane && twoBitExperts && ternaryPack == null;
+    }
+
+    static boolean ternaryPackActive(Context c) {
+        return activeModelPackFile(c) != null;
     }
 
     // ---------- 5b: Speed & cache readout ----------
@@ -343,6 +374,29 @@ final class EngineSetup {
     }
 
     /**
+     * True when free memory meets the full-speed target at the displayed 0.1 GB precision,
+     * so the memory card never tells the user "6.8 GB free / needs 6.8 GB free; close apps".
+     */
+    static boolean hasEnoughMemForFullSpeed(long availMb, long wantMb) {
+        if (availMb >= wantMb) return true;
+        long availTenths = Math.round(availMb * 10.0 / 1024.0);
+        long wantTenths = Math.round(wantMb * 10.0 / 1024.0);
+        return availTenths >= wantTenths;
+    }
+
+    /** Formats the Home memory card text plainly, advising to close apps only when below the full-speed need. */
+    static String formatMemoryCard(long availMb, long totalMb, int window, int kvBytesPerToken) {
+        long wantMb = memWantMb(window, kvBytesPerToken);
+        boolean ok = hasEnoughMemForFullSpeed(availMb, wantMb);
+        String detail = ok
+                ? "Enough memory for full speed"
+                : String.format(Locale.US, "Needs %.1f GB free for full speed — close other apps for a bigger cache",
+                        wantMb / 1024.0);
+        return String.format(Locale.US, "Memory: %.1f GB free of %.1f GB (window %s)\n%s",
+                availMb / 1024.0, totalMb / 1024.0, ContextWindow.formatCount(window), detail);
+    }
+
+    /**
      * Pure-Java safe slider upper bound for Section 5e:
      * MemAvailable - 1.5 GB margin - drafterMb - npuMb (900 MB when NPU prefill is on) - extraReserveMb (KV/vision),
      * capped at 3584 MB on 12 GB phones with NPU and never above engine's 5458 MB clamp.
@@ -429,6 +483,30 @@ final class EngineSetup {
 
     static File ternaryBodyPackFile(Context c) {
         return resolveTernaryBodyPack(activeModel(c), modelDir(c));
+    }
+
+    /**
+     * Pure-Java helper (Finding 1): locates the active model's runtime attention LoRA adapter in {@code modelDir}.
+     * When the catalog entry declares {@code loraFile}, resolves that exact file in {@code modelDir}.
+     * Otherwise checks standard adapter filenames ({@link #LORA_ADAPTER_NAME}, {@link #LORA_ADAPTER_ALT_NAME},
+     * {@link #LORA_ADAPTER_SHORT_NAME}) inside {@code modelDir} (never falls back to /data/local/tmp).
+     */
+    static File resolveLoraAdapter(ModelCatalog.ModelEntry entry, File modelDir) {
+        if (modelDir == null) return null;
+        if (entry != null && entry.loraFile != null && !entry.loraFile.isEmpty()) {
+            File local = new File(modelDir, entry.loraFile);
+            return (local.isFile() && local.canRead() && local.length() > 0L) ? local : null;
+        }
+        String[] candidates = {LORA_ADAPTER_NAME, LORA_ADAPTER_ALT_NAME, LORA_ADAPTER_SHORT_NAME};
+        for (String name : candidates) {
+            File f = new File(modelDir, name);
+            if (f.isFile() && f.canRead() && f.length() > 0L) return f;
+        }
+        return null;
+    }
+
+    static File loraAdapterFile(Context c) {
+        return resolveLoraAdapter(activeModel(c), modelDir(c));
     }
 
     /**
@@ -612,6 +690,16 @@ final class EngineSetup {
         apply(c, twoBitExperts, maxTokens, reasoningEffort, dryMultiplierOverride, dryAllowedOverride, 0, 0);
     }
 
+    private static void baselineSet(Set<String> touched, String key, String value) throws Exception {
+        Os.setenv(key, value, true);
+        touched.add(key);
+    }
+
+    private static void baselineUnset(Set<String> touched, String key) throws Exception {
+        Os.unsetenv(key);
+        touched.add(key);
+    }
+
     static void apply(Context c, boolean twoBitExperts, int maxTokens, String reasoningEffort,
                       Double dryMultiplierOverride, Integer dryAllowedOverride,
                       int maxCtxOverride, int extraVisionMb) {
@@ -620,8 +708,10 @@ final class EngineSetup {
         File activeDir = modelDir(c);
         boolean allowHeretic = active == null ? hereticOn(c) : (active.hereticEdit && hereticOn(c));
         boolean isOnePlane = active != null && active.packKind == ModelCatalog.PackKind.ONEPLANE;
-        boolean effectiveTwoBit = !isOnePlane && twoBitExperts;
-        File packFile = effectiveTwoBit ? null : resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
+        File ternaryPack = resolveModelPack(active, activeDir, new File(TWINPLANE_FALLBACK_PATH));
+        // A model with its own ternary pack never runs as 2-bit: that would drop the pack (see ternaryPackActive).
+        boolean effectiveTwoBit = effectiveTwoBit(isOnePlane, twoBitExperts, ternaryPack);
+        File packFile = effectiveTwoBit ? null : ternaryPack;
         boolean usePack = (packFile != null);
         File ternaryBodyFile = resolveTernaryBodyPack(active, activeDir);
         boolean useTernaryBody = (ternaryBodyFile != null);
@@ -632,89 +722,98 @@ final class EngineSetup {
         int effectiveMaxCtx = maxCtxOverride > 0 ? ContextWindow.normalize(maxCtxOverride) : maxCtx(c);
         int extraKvMb = ContextWindow.extraKvMb(effectiveMaxCtx, caps.kvBytesPerToken);
         int extraReserveMb = extraKvMb + Math.max(0, extraVisionMb);
+        // Track every env var set or unset during the baseline pass so AdvancedOptions.buildPlan
+        // never clears an app-owned variable when a previous extra flag is removed.
+        Set<String> baselineTouched = new LinkedHashSet<>();
         try {
-            Os.setenv("TF_VK_MAX_CTX", String.valueOf(effectiveMaxCtx), true);
-            Os.setenv("TF_VK_CHAT_MAX_TOKENS", String.valueOf(maxTokens), true);
-            Os.setenv("TF_VK_EXP_Q2", effectiveTwoBit ? "1" : "0", true);
-            Os.setenv("TF_VK_HMX_PREFILL", npu ? "1" : "0", true);
+            baselineSet(baselineTouched, "TF_VK_MAX_CTX", String.valueOf(effectiveMaxCtx));
+            baselineSet(baselineTouched, "TF_VK_CHAT_MAX_TOKENS", String.valueOf(maxTokens));
+            baselineSet(baselineTouched, "TF_VK_EXP_Q2", effectiveTwoBit ? "1" : "0");
+            baselineSet(baselineTouched, "TF_VK_HMX_PREFILL", npu ? "1" : "0");
             if (useTernaryBody) {
-                Os.setenv("TF_VK_TERNARY_BODY", ternaryBodyFile.getAbsolutePath(), true);
+                baselineSet(baselineTouched, "TF_VK_TERNARY_BODY", ternaryBodyFile.getAbsolutePath());
             } else {
-                Os.unsetenv("TF_VK_TERNARY_BODY");
+                baselineUnset(baselineTouched, "TF_VK_TERNARY_BODY");
             }
             if (npu && npuDir != null) {
                 String dspPath = npuDir.getAbsolutePath() + ";/vendor/lib/rfsa/adsp;/vendor/dsp/cdsp;/system/lib/rfsa/adsp";
-                Os.setenv("ADSP_LIBRARY_PATH", dspPath, true);
-                Os.setenv("DSP_LIBRARY_PATH", dspPath, true);
+                baselineSet(baselineTouched, "ADSP_LIBRARY_PATH", dspPath);
+                baselineSet(baselineTouched, "DSP_LIBRARY_PATH", dspPath);
             }
             if (usePack) {
-                Os.setenv("TF_VK_TS_PACK", packFile.getAbsolutePath(), true);
-                Os.setenv("TF_VK_PREFILL_CHUNK", "512", true);
-                Os.setenv("TF_VK_PREFILL_MOE_MB", "1", true);
-                Os.setenv("TF_VK_PREFILL_MB", "1", true);
+                baselineSet(baselineTouched, "TF_VK_TS_PACK", packFile.getAbsolutePath());
+                baselineSet(baselineTouched, "TF_VK_PREFILL_CHUNK", "512");
+                baselineSet(baselineTouched, "TF_VK_PREFILL_MOE_MB", "1");
+                baselineSet(baselineTouched, "TF_VK_PREFILL_MB", "1");
                 // Exact speedups checked on the phone with ternary packs (same output hashes as without):
                 // chunked DeltaNet recurrence in reading, and skipping the prefetch router while flash is idle.
-                Os.setenv("TF_VK_GDN_CHUNK", "16", true);
-                Os.setenv("TF_VK_PF_AUTO", "1", true);
+                baselineSet(baselineTouched, "TF_VK_GDN_CHUNK", "16");
+                baselineSet(baselineTouched, "TF_VK_PF_AUTO", "1");
                 File hereticPack = allowHeretic ? hereticExpertsPackFile(c) : null;
                 if (hereticPack != null) {
-                    Os.setenv("TF_VK_HERETIC_EDIT", hereticPack.getAbsolutePath(), true);
+                    baselineSet(baselineTouched, "TF_VK_HERETIC_EDIT", hereticPack.getAbsolutePath());
                     // Phone dense weights already carry the attention part of the Heretic edit;
                     // enforce experts-only at load time so attention is never applied twice.
-                    Os.setenv("TF_VK_HERETIC_EXPERTS_ONLY", "1", true);
+                    baselineSet(baselineTouched, "TF_VK_HERETIC_EXPERTS_ONLY", "1");
                 } else {
-                    Os.unsetenv("TF_VK_HERETIC_EDIT");
-                    Os.unsetenv("TF_VK_HERETIC_EXPERTS_ONLY");
+                    baselineUnset(baselineTouched, "TF_VK_HERETIC_EDIT");
+                    baselineUnset(baselineTouched, "TF_VK_HERETIC_EXPERTS_ONLY");
                 }
             } else {
-                Os.unsetenv("TF_VK_TS_PACK");
-                Os.unsetenv("TF_VK_HERETIC_EDIT");
-                Os.unsetenv("TF_VK_HERETIC_EXPERTS_ONLY");
-                Os.unsetenv("TF_VK_GDN_CHUNK");
-                Os.unsetenv("TF_VK_PF_AUTO");
-                Os.setenv("TF_VK_PREFILL_CHUNK", (npu || useTernaryBody) ? (npu ? "1024" : "512") : "0", true);
-                Os.setenv("TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0", true);
-                Os.setenv("TF_VK_PREFILL_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0", true);
+                baselineUnset(baselineTouched, "TF_VK_TS_PACK");
+                baselineUnset(baselineTouched, "TF_VK_HERETIC_EDIT");
+                baselineUnset(baselineTouched, "TF_VK_HERETIC_EXPERTS_ONLY");
+                baselineUnset(baselineTouched, "TF_VK_GDN_CHUNK");
+                baselineUnset(baselineTouched, "TF_VK_PF_AUTO");
+                baselineSet(baselineTouched, "TF_VK_PREFILL_CHUNK", (npu || useTernaryBody) ? (npu ? "1024" : "512") : "0");
+                baselineSet(baselineTouched, "TF_VK_PREFILL_MOE_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0");
+                baselineSet(baselineTouched, "TF_VK_PREFILL_MB", (effectiveTwoBit || npu || useTernaryBody) ? "1" : "0");
             }
             File routerOverride = usePack ? routerOverrideFile(c) : null;
-            if (routerOverride != null) Os.setenv("TF_VK_ROUTER_OVERRIDE", routerOverride.getAbsolutePath(), true);
-            else Os.unsetenv("TF_VK_ROUTER_OVERRIDE");
-            Os.setenv("TF_VK_MTP", draft ? "1" : "0", true);
+            if (routerOverride != null) baselineSet(baselineTouched, "TF_VK_ROUTER_OVERRIDE", routerOverride.getAbsolutePath());
+            else baselineUnset(baselineTouched, "TF_VK_ROUTER_OVERRIDE");
 
-            if (effectiveTwoBit && packOn(c)) Os.setenv("TF_VK_Q2_PACK", "1", true);
-            else Os.unsetenv("TF_VK_Q2_PACK");
+            // Finding 1: load the runtime attention adapter by default whenever the file is present.
+            File loraFile = resolveLoraAdapter(active, activeDir);
+            if (loraFile != null) baselineSet(baselineTouched, "TF_VK_LORA", loraFile.getAbsolutePath());
+            else baselineUnset(baselineTouched, "TF_VK_LORA");
+
+            baselineSet(baselineTouched, "TF_VK_MTP", draft ? "1" : "0");
+
+            if (effectiveTwoBit && packOn(c)) baselineSet(baselineTouched, "TF_VK_Q2_PACK", "1");
+            else baselineUnset(baselineTouched, "TF_VK_Q2_PACK");
 
             String[] cEnv = cacheEnv(cacheMbForModel(c, active), extraReserveMb);
-            if (cEnv[0] != null) Os.setenv("TF_VK_CACHE_MB", cEnv[0], true);
-            else Os.unsetenv("TF_VK_CACHE_MB");
-            if (cEnv[1] != null) Os.setenv("TF_VK_CACHE_RESERVE_MB", cEnv[1], true);
-            else Os.unsetenv("TF_VK_CACHE_RESERVE_MB");
-            Os.setenv("TF_VK_CACHE_SAFE_CLAMP", cEnv[2], true);
+            if (cEnv[0] != null) baselineSet(baselineTouched, "TF_VK_CACHE_MB", cEnv[0]);
+            else baselineUnset(baselineTouched, "TF_VK_CACHE_MB");
+            if (cEnv[1] != null) baselineSet(baselineTouched, "TF_VK_CACHE_RESERVE_MB", cEnv[1]);
+            else baselineUnset(baselineTouched, "TF_VK_CACHE_RESERVE_MB");
+            baselineSet(baselineTouched, "TF_VK_CACHE_SAFE_CLAMP", cEnv[2]);
 
             // 5e: Persistent expert heat file & pinning
             String mDir = modelPath(c);
             if (mDir != null) {
-                Os.setenv("TF_VK_HEAT_FILE", new File(mDir, "expert_heat.bin").getAbsolutePath(), true);
+                baselineSet(baselineTouched, "TF_VK_HEAT_FILE", new File(mDir, "expert_heat.bin").getAbsolutePath());
             } else {
-                Os.unsetenv("TF_VK_HEAT_FILE");
+                baselineUnset(baselineTouched, "TF_VK_HEAT_FILE");
             }
             String[] tk = topkEnv(top6(c));
             if (tk != null) {
-                Os.setenv("TF_VK_TOPK", tk[0], true);
-                Os.setenv("TF_VK_TOPK_NORM_K", tk[1], true);
+                baselineSet(baselineTouched, "TF_VK_TOPK", tk[0]);
+                baselineSet(baselineTouched, "TF_VK_TOPK_NORM_K", tk[1]);
             } else {
-                Os.unsetenv("TF_VK_TOPK");
-                Os.unsetenv("TF_VK_TOPK_NORM_K");
+                baselineUnset(baselineTouched, "TF_VK_TOPK");
+                baselineUnset(baselineTouched, "TF_VK_TOPK_NORM_K");
             }
-            Os.unsetenv("TRITSPEED_TOPK_NORM_K");
+            baselineUnset(baselineTouched, "TRITSPEED_TOPK_NORM_K");
             if (pinEnabled(c) && pinPct(c) > 0) {
-                Os.setenv("TF_VK_PIN_PCT", String.valueOf(pinPct(c)), true);
+                baselineSet(baselineTouched, "TF_VK_PIN_PCT", String.valueOf(pinPct(c)));
             } else {
-                Os.unsetenv("TF_VK_PIN_PCT");
+                baselineUnset(baselineTouched, "TF_VK_PIN_PCT");
             }
 
             String eff = normalizeEffort(reasoningEffort);
-            Os.setenv("TF_VK_REASONING_EFFORT", eff, true);
+            baselineSet(baselineTouched, "TF_VK_REASONING_EFFORT", eff);
 
             double dryMult;
             int dryAllowed;
@@ -730,20 +829,91 @@ final class EngineSetup {
             }
 
             if (dryMult > 0.0) {
-                Os.setenv("TF_VK_DRY_MULT", String.format(Locale.US, "%.4f", dryMult), true);
-                Os.setenv("TF_VK_DRY_BASE", String.format(Locale.US, "%.4f", DRY_BASE), true);
-                Os.setenv("TF_VK_DRY_ALLOWED", String.valueOf(dryAllowed), true);
-                Os.setenv("TF_VK_DRY_LAST_N", String.valueOf(DRY_LAST_N), true);
+                baselineSet(baselineTouched, "TF_VK_DRY_MULT", String.format(Locale.US, "%.4f", dryMult));
+                baselineSet(baselineTouched, "TF_VK_DRY_BASE", String.format(Locale.US, "%.4f", DRY_BASE));
+                baselineSet(baselineTouched, "TF_VK_DRY_ALLOWED", String.valueOf(dryAllowed));
+                baselineSet(baselineTouched, "TF_VK_DRY_LAST_N", String.valueOf(DRY_LAST_N));
             } else {
-                Os.unsetenv("TF_VK_DRY_MULT");
-                Os.unsetenv("TF_VK_DRY_BASE");
-                Os.unsetenv("TF_VK_DRY_ALLOWED");
-                Os.unsetenv("TF_VK_DRY_LAST_N");
+                baselineUnset(baselineTouched, "TF_VK_DRY_MULT");
+                baselineUnset(baselineTouched, "TF_VK_DRY_BASE");
+                baselineUnset(baselineTouched, "TF_VK_DRY_ALLOWED");
+                baselineUnset(baselineTouched, "TF_VK_DRY_LAST_N");
             }
 
-            Os.setenv("TF_VK_PIPELINE_CACHE_DIR",
-                    new File(c.getCacheDir(), "vk_pipeline_cache").getAbsolutePath(), true);
-            Os.setenv("ADSP_LIBRARY_PATH", adspLibraryPath(c.getApplicationInfo().nativeLibraryDir, npu, npuDir), true);
+            baselineSet(baselineTouched, "TF_VK_PIPELINE_CACHE_DIR",
+                    new File(c.getCacheDir(), "vk_pipeline_cache").getAbsolutePath());
+            baselineSet(baselineTouched, "ADSP_LIBRARY_PATH", adspLibraryPath(c.getApplicationInfo().nativeLibraryDir, npu, npuDir));
+
+            // Capture native engine stderr into last_engine.log + logcat (idempotent, safe no-op on old .so).
+            File filesDir = c.getFilesDir();
+            if (filesDir != null) {
+                EngineBridge.initEngineLog(new File(filesDir, "last_engine.log").getAbsolutePath());
+            }
+
+            // §2.3 & §2.4: apply AdvancedOptions registry overrides and extra flags on top of baseline,
+            // fold OPEN-time hash into TF_VK_APP_LOAD_SIG, and fold CHANGES_ANSWERS hash into TF_VK_APP_STATE_SIG.
+            SharedPreferences advPrefs = prefs(c);
+            Map<String, String> advOverrides = AdvancedOptions.readOverrides(advPrefs);
+            String extraRaw = AdvancedOptions.readExtraFlags(advPrefs);
+            AdvancedOptions.Plan advPlan;
+            boolean openSigChanged;
+            synchronized (ADV_APPLY_LOCK) {
+                advPlan = AdvancedOptions.buildPlan(advOverrides, extraRaw, activeDir, filesDir,
+                        lastAppliedExtraKeys, baselineTouched);
+                openSigChanged = lastAppliedOpenSig != null && !lastAppliedOpenSig.equals(advPlan.openLoadSigHash);
+                if (openSigChanged) pendingEngineReload = true;
+                lastAppliedOpenSig = advPlan.openLoadSigHash;
+                lastAppliedExtraKeys = new LinkedHashSet<>(advPlan.extraKeys);
+            }
+            if (!advPlan.extraWarnings.isEmpty()) {
+                for (String w : advPlan.extraWarnings) {
+                    Log.w("tritspeed", "ADV_EXTRA_OWNED_KEY " + w);
+                }
+            }
+            for (Map.Entry<String, String> entry : advPlan.mutations.entrySet()) {
+                if (entry.getValue() != null) {
+                    Os.setenv(entry.getKey(), entry.getValue(), true);
+                } else {
+                    Os.unsetenv(entry.getKey());
+                }
+            }
+            // If Advanced explicitly enabled NPU prompt reading, ensure ADSP_LIBRARY_PATH includes the skeleton dir.
+            if ("1".equals(advPlan.mutations.get("TF_VK_HMX_PREFILL"))) {
+                File advNpuDir = npuLibDir(c);
+                if (advNpuDir != null) {
+                    String dspPath = adspLibraryPath(c.getApplicationInfo().nativeLibraryDir, true, advNpuDir);
+                    Os.setenv("ADSP_LIBRARY_PATH", dspPath, true);
+                    Os.setenv("DSP_LIBRARY_PATH", dspPath, true);
+                }
+            }
+            if (!advPlan.openLoadSigHash.isEmpty()) {
+                Os.setenv("TF_VK_APP_LOAD_SIG", advPlan.openLoadSigHash, true);
+            } else {
+                Os.unsetenv("TF_VK_APP_LOAD_SIG");
+            }
+            if (!advPlan.answerChangeHash.isEmpty()) {
+                Os.setenv("TF_VK_APP_STATE_SIG", advPlan.answerChangeHash, true);
+            } else {
+                Os.unsetenv("TF_VK_APP_STATE_SIG");
+            }
+            if (pendingEngineReload && EngineBridge.isHeldByCurrentThread()) {
+                pendingEngineReload = false;
+                EngineBridge.unloadEngine();
+            }
+            if (!advPlan.activeOverrides.isEmpty() || loraFile != null || openSigChanged) {
+                StringBuilder logLine = new StringBuilder("ADV_ENV_APPLIED");
+                logLine.append(" open_sig=").append(advPlan.openLoadSigHash.isEmpty() ? "default" : advPlan.openLoadSigHash);
+                logLine.append(" ans_sig=").append(advPlan.answerChangeHash.isEmpty() ? "default" : advPlan.answerChangeHash);
+                if (openSigChanged) logLine.append(" reload=1");
+                if (loraFile != null && !advPlan.activeOverrides.containsKey("TF_VK_LORA")) {
+                    logLine.append(" TF_VK_LORA=").append(loraFile.getName());
+                }
+                for (Map.Entry<String, String> ov : advPlan.activeOverrides.entrySet()) {
+                    logLine.append(' ').append(ov.getKey()).append('=')
+                            .append(ov.getValue().isEmpty() ? "<unset>" : ov.getValue());
+                }
+                Log.i("tritspeed", logLine.toString());
+            }
         } catch (Exception ignored) {
             // A switch that cannot be set leaves the engine's default.
         }

@@ -1,20 +1,25 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- tritspeed in-app mark (header, welcome screen, chats list): the trit glyph on a transparent background. -->
+<!-- tritspeed Phosphor OLED in-app mark: electric indigo left/center + emerald right dot on transparent background. -->
 <vector xmlns:android="http://schemas.android.com/apk/res/android"
-    xmlns:aapt="http://schemas.android.com/aapt"
     android:width="24dp"
     android:height="24dp"
-    android:viewportWidth="108"
-    android:viewportHeight="108">
-    <group android:pivotX="54" android:pivotY="54" android:scaleX="1.7" android:scaleY="1.7">
-        <path android:pathData="M54,28 L54,37.5 M54,54.5 L54,68 Q54,78 64,78 L70,78" android:strokeWidth="7" android:strokeLineCap="round" android:fillColor="#00000000">
-            <aapt:attr name="android:strokeColor">
-                <gradient android:type="linear" android:startX="40" android:startY="80" android:endX="74" android:endY="28"
-                    android:startColor="#FFC71585" android:centerColor="#FFFF4FB8" android:endColor="#FFE6B8FF"/>
-            </aapt:attr>
-        </path>
-        <path android:pathData="M29,46a7,7 0 1,0 14,0a7,7 0 1,0 -14,0z" android:fillColor="#FFC71585"/>
-        <path android:pathData="M47.5,46a6.5,6.5 0 1,0 13,0a6.5,6.5 0 1,0 -13,0z" android:strokeColor="#FFFF4FB8" android:strokeWidth="3.2" android:fillColor="#00000000"/>
-        <path android:pathData="M65,46a7,7 0 1,0 14,0a7,7 0 1,0 -14,0z" android:fillColor="#FFE6B8FF"/>
-    </group>
+    android:viewportWidth="32"
+    android:viewportHeight="32">
+    <path
+        android:pathData="M16,5 L16,21.5 C16,24.5 18,26.5 21,26.5 L23,26.5"
+        android:strokeColor="#FF818CF8"
+        android:strokeWidth="3"
+        android:strokeLineCap="round"
+        android:fillColor="#00000000"/>
+    <path
+        android:pathData="M5.2,13a2.8,2.8 0 1,0 5.6,0a2.8,2.8 0 1,0 -5.6,0z"
+        android:fillColor="#FF818CF8"/>
+    <path
+        android:pathData="M13,13a3,3 0 1,0 6,0a3,3 0 1,0 -6,0z"
+        android:fillColor="#FF000000"
+        android:strokeColor="#FF818CF8"
+        android:strokeWidth="2.4"/>
+    <path
+        android:pathData="M21.2,13a2.8,2.8 0 1,0 5.6,0a2.8,2.8 0 1,0 -5.6,0z"
+        android:fillColor="#FF34D399"/>
 </vector>

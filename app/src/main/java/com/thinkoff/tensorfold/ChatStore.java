@@ -37,13 +37,19 @@ final class ChatStore {
         final boolean hasAttachment;
         final boolean hasRememberedDoc;
         final boolean hasWebLookups;
+        final boolean pinned;
 
         Summary(String id, String title, long updated) {
-            this(id, title, "", updated, false, false, false);
+            this(id, title, "", updated, false, false, false, false);
         }
 
         Summary(String id, String title, String preview, long updated,
                 boolean hasAttachment, boolean hasRememberedDoc, boolean hasWebLookups) {
+            this(id, title, preview, updated, hasAttachment, hasRememberedDoc, hasWebLookups, false);
+        }
+
+        Summary(String id, String title, String preview, long updated,
+                boolean hasAttachment, boolean hasRememberedDoc, boolean hasWebLookups, boolean pinned) {
             this.id = id;
             this.title = title == null ? "Chat" : title;
             this.preview = preview == null ? "" : preview;
@@ -51,6 +57,7 @@ final class ChatStore {
             this.hasAttachment = hasAttachment;
             this.hasRememberedDoc = hasRememberedDoc;
             this.hasWebLookups = hasWebLookups;
+            this.pinned = pinned;
         }
     }
 
@@ -113,14 +120,18 @@ final class ChatStore {
             long created = Long.parseLong(id);
             String title = titleOf(bubbles);
             boolean customTitle = false;
+            boolean pinned = false;
             if (f.isFile()) {
                 JSONObject prev = read(f);
-                if (prev != null && prev.optBoolean("customTitle", false)) {
-                    String prevTitle = ChatListFormat.normalizeOneLine(prev.optString("title", ""));
-                    if (!prevTitle.isEmpty()) {
-                        title = prevTitle;
-                        customTitle = true;
+                if (prev != null) {
+                    if (prev.optBoolean("customTitle", false)) {
+                        String prevTitle = ChatListFormat.normalizeOneLine(prev.optString("title", ""));
+                        if (!prevTitle.isEmpty()) {
+                            title = prevTitle;
+                            customTitle = true;
+                        }
                     }
+                    pinned = prev.optBoolean("pinned", false);
                 }
             }
             JSONObject o = new JSONObject()
@@ -133,6 +144,7 @@ final class ChatStore {
                     .put("bubbles", bubbles)
                     .put("canvas", canvas);
             if (customTitle) o.put("customTitle", true);
+            if (pinned) o.put("pinned", true);
             if (canvasHtml != null) o.put("canvasHtml", canvasHtml);
             if (reasoningEffort != null) o.put("reasoningEffort", reasoningEffort);
             if (windowOverride > 0) o.put("windowOverride", windowOverride);
@@ -140,6 +152,23 @@ final class ChatStore {
             setCurrent(dir, id);
         } catch (IOException | JSONException | NumberFormatException e) {
             android.util.Log.w("TensorFold", "Chat could not be saved: " + e);
+        }
+    }
+
+    /** Pins or unpins a saved chat atomically. Returns true if updated. */
+    static boolean setPinned(File dir, String id, boolean pinned) {
+        if (!validId(id)) return false;
+        File f = new File(chatsDir(dir), id + ".json");
+        JSONObject o = read(f);
+        if (o == null) return false;
+        try {
+            if (pinned) o.put("pinned", true);
+            else o.remove("pinned");
+            writeWhole(f, o.toString());
+            return true;
+        } catch (IOException | JSONException e) {
+            android.util.Log.w("TensorFold", "Chat pin state could not be saved: " + e);
+            return false;
         }
     }
 
@@ -228,9 +257,13 @@ final class ChatStore {
             boolean hasAttachment = ChatListFormat.hasAttachedDocument(bs);
             boolean hasRememberedDoc = rememberedIds.contains(id);
             boolean hasWebLookups = ChatListFormat.hasWebLookups(bs);
-            out.add(new Summary(id, title, preview, updated, hasAttachment, hasRememberedDoc, hasWebLookups));
+            boolean pinned = o.optBoolean("pinned", false);
+            out.add(new Summary(id, title, preview, updated, hasAttachment, hasRememberedDoc, hasWebLookups, pinned));
         }
-        Collections.sort(out, (a, b) -> Long.compare(b.updated, a.updated));
+        Collections.sort(out, (a, b) -> {
+            if (a.pinned != b.pinned) return a.pinned ? -1 : 1;
+            return Long.compare(b.updated, a.updated);
+        });
         return out;
     }
 

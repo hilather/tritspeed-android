@@ -184,6 +184,7 @@ SRC="app/src/main/java/com/thinkoff/tensorfold"
     "$SRC/ChatListFormat.java" \
     "$SRC/ChatStore.java" \
     "$SRC/ConnectHttp.java" \
+    "$SRC/AdvancedOptions.java" \
     "$SRC/EngineSetup.java" \
     "$SRC/ModelCatalog.java" \
     "$SRC/ModelCheck.java" \
@@ -220,13 +221,16 @@ SRC="app/src/main/java/com/thinkoff/tensorfold"
     tests/ShareHelperTest.java \
     tests/LibraryTest.java \
     tests/HelpCatalogTest.java \
+    tests/AdvancedOptionsCoverageTest.java \
+    tests/AdvancedOptionsExtraFlagsTest.java \
     tests/PdfExtractionTest.java
 
 echo "=== App unit tests ==="
-for cls in SpeechTextTest RichTextTest MarkdownRenderTest AgentToolsParseTest ChatContextTest ChatListFormatTest ChatStoreTest StateStoreTest ConnectHttpTest ModelCatalogTest ModelCheckTest ManifestSchemaTest ThinkParserTest WebToolsTest PerfSettingsTest DraftHeadBuilderTest MemoryCleanerTest FilesAndScreenshotsTest ShareHelperTest LibraryTest; do
+for cls in SpeechTextTest RichTextTest MarkdownRenderTest AgentToolsParseTest ChatContextTest ChatListFormatTest ChatStoreTest StateStoreTest ConnectHttpTest ModelCatalogTest ModelCheckTest ManifestSchemaTest ThinkParserTest WebToolsTest PerfSettingsTest DraftHeadBuilderTest MemoryCleanerTest FilesAndScreenshotsTest ShareHelperTest LibraryTest AdvancedOptionsExtraFlagsTest; do
     "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" "com.thinkoff.tensorfold.$cls"
 done
 "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.HelpCatalogTest app/src/main/res/raw/help.md
+"$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.AdvancedOptionsCoverageTest engine/vulkan_m1 app/src/main/res/raw/help.md
 "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.PdfExtractionTest tests/sample.pdf
 "$JAVA" -cp "$out:$out/shim:$PDFBOX_CP:$JSON_JAR:$ANDROID_JAR" com.thinkoff.tensorfold.NotesMemoryTest tests/notes-golden.json
 sh scripts/test-voice-text.sh
@@ -284,6 +288,9 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
             vk_env="VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json"
         fi
+        echo "c test tests/vk_env_reload_test.c"
+        "$ZIG" cc -O2 $vk_inc tests/vk_env_reload_test.c -lvulkan -lm -lpthread -ldl -o "$out/vk_env_reload_test"
+        "$out/vk_env_reload_test"
         echo "c test tests/ts_prefill_idot_mb_test.c"
         "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc tests/ts_prefill_idot_mb_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_prefill_idot_mb_test"
         env $vk_env "$out/ts_prefill_idot_mb_test"

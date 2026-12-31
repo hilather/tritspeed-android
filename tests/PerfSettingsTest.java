@@ -21,7 +21,33 @@ public final class PerfSettingsTest {
         testCoolModeAndReadPace();
         testLiveHeatAndReplyFooterPersistence();
         testCacheAndPinMath();
+        testTwoBitIgnoredForTernaryPacks();
+        testMemoryCardReadout();
         System.out.println("PerfSettingsTest ok");
+    }
+
+    private static void testMemoryCardReadout() {
+        long wantMb = EngineSetup.memWantMb(4096, 0); // 6958 MB -> 6.8 GB
+        // 6920 MB also formats as 6.8 GB: must report enough memory, never "6.8 GB free ... Needs 6.8 GB free"
+        check(EngineSetup.hasEnoughMemForFullSpeed(6920, wantMb), "6.8 GB rounded must satisfy 6.8 GB need");
+        String metCard = EngineSetup.formatMemoryCard(6920, 11059, 4096, 0);
+        check(metCard.contains("Enough memory for full speed") && !metCard.contains("close other apps"),
+                "met card should say enough memory: " + metCard);
+
+        // Clearly below need (6.0 GB < 6.8 GB): must show close-apps advice with distinct numbers
+        check(!EngineSetup.hasEnoughMemForFullSpeed(6144, wantMb), "6.0 GB must be below 6.8 GB need");
+        String lowCard = EngineSetup.formatMemoryCard(6144, 11059, 4096, 0);
+        check(lowCard.contains("6.0 GB free") && lowCard.contains("6.8 GB free") && lowCard.contains("close other apps"),
+                "low card should show clear deficit advice: " + lowCard);
+    }
+
+    private static void testTwoBitIgnoredForTernaryPacks() throws Exception {
+        java.io.File pack = java.io.File.createTempFile("experts_ts", ".bin");
+        pack.deleteOnExit();
+        check(!EngineSetup.effectiveTwoBit(false, true, pack), "2-bit must be ignored when a ternary pack is present");
+        check(!EngineSetup.effectiveTwoBit(true, true, null), "2-bit must be ignored for One-Plane");
+        check(EngineSetup.effectiveTwoBit(false, true, null), "2-bit still runs for a model folder with no pack");
+        check(!EngineSetup.effectiveTwoBit(false, false, null), "4-bit stays 4-bit");
     }
 
     private static void testPerfStatsFormatting() {

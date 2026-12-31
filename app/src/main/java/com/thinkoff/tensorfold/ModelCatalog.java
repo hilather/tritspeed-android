@@ -94,6 +94,7 @@ final class ModelCatalog {
         final PackKind packKind;
         final String packFile;
         final String bodyFile;
+        final String loraFile;
         final boolean hereticEdit;
         final int recommendedCacheMb;
         final long minFreeBytes;
@@ -110,13 +111,24 @@ final class ModelCatalog {
                    long minFreeBytes, long totalBytes, String repo, String revision, String requiresCap,
                    String licenseName, List<ModelDownloader.ManifestFile> files,
                    List<ModelDownloader.ManifestCopy> copies) {
-            this(id, name, shortName, description, folder, packKind, packFile, "", hereticEdit,
+            this(id, name, shortName, description, folder, packKind, packFile, "", "", hereticEdit,
                     recommendedCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
                     licenseName, files, copies);
         }
 
         ModelEntry(String id, String name, String shortName, String description, String folder,
                    PackKind packKind, String packFile, String bodyFile, boolean hereticEdit,
+                   int recommendedCacheMb, long minFreeBytes, long totalBytes, String repo,
+                   String revision, String requiresCap, String licenseName,
+                   List<ModelDownloader.ManifestFile> files,
+                   List<ModelDownloader.ManifestCopy> copies) {
+            this(id, name, shortName, description, folder, packKind, packFile, bodyFile, "", hereticEdit,
+                    recommendedCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
+                    licenseName, files, copies);
+        }
+
+        ModelEntry(String id, String name, String shortName, String description, String folder,
+                   PackKind packKind, String packFile, String bodyFile, String loraFile, boolean hereticEdit,
                    int recommendedCacheMb, long minFreeBytes, long totalBytes, String repo,
                    String revision, String requiresCap, String licenseName,
                    List<ModelDownloader.ManifestFile> files,
@@ -129,6 +141,7 @@ final class ModelCatalog {
             this.packKind = packKind;
             this.packFile = packFile;
             this.bodyFile = bodyFile == null ? "" : bodyFile.trim();
+            this.loraFile = loraFile == null ? "" : loraFile.trim();
             // Enforce one-plane invariants regardless of manifest claims: always gated and Heretic off.
             this.hereticEdit = packKind != PackKind.ONEPLANE && hereticEdit;
             this.recommendedCacheMb = Math.max(0, recommendedCacheMb);
@@ -182,7 +195,7 @@ final class ModelCatalog {
                 ID_TWINPLANE,
                 "Qwen4 Twinplane",
                 "Twinplane",
-                "Best quality (~13 GB experts). Streams experts from storage through the default expert cache.",
+                "Best quality (~13 GB expert pack + base model files). Streams experts from storage through the default expert cache.",
                 FOLDER_TWINPLANE,
                 PackKind.TWINPLANE,
                 PACK_TWINPLANE,
@@ -259,6 +272,8 @@ final class ModelCatalog {
             ModelDownloader.validateRelativePath(packFile);
             String bodyFile = mo.optString("bodyFile", "").trim();
             if (!bodyFile.isEmpty()) ModelDownloader.validateRelativePath(bodyFile);
+            String loraFile = mo.optString("loraFile", "").trim();
+            if (!loraFile.isEmpty()) ModelDownloader.validateRelativePath(loraFile);
 
             boolean hereticEdit = packKind == PackKind.ONEPLANE
                     ? false
@@ -320,7 +335,7 @@ final class ModelCatalog {
                 }
             }
 
-            out.add(new ModelEntry(id, name, shortName, description, folder, packKind, packFile, bodyFile,
+            out.add(new ModelEntry(id, name, shortName, description, folder, packKind, packFile, bodyFile, loraFile,
                     hereticEdit, recCacheMb, minFreeBytes, totalBytes, repo, revision, requiresCap,
                     licenseName, files, copies));
         }
@@ -884,6 +899,39 @@ final class ModelCatalog {
             for (File k : kids) sum += installedSizeBytes(k);
         }
         return sum;
+    }
+
+    /** Size in bytes of the model's ternary expert pack file in {@code modelDir}, or 0 if absent. */
+    static long packFileSizeBytes(File modelDir, ModelEntry entry) {
+        if (modelDir == null || entry == null || entry.packFile == null || entry.packFile.isEmpty()) return 0L;
+        File pack = new File(modelDir, entry.packFile);
+        return (pack.isFile() && pack.length() > 0L) ? pack.length() : 0L;
+    }
+
+    /**
+     * Single-source size label shared by Model Manager, quick model picker, and welcome install cards.
+     * Always states whether a size is the whole model folder on disk or the expert pack size so both
+     * screens stay consistent and transparent.
+     */
+    static String formatSizeSummary(File modelDir, ModelEntry entry) {
+        long folderBytes = installedSizeBytes(modelDir);
+        long packBytes = packFileSizeBytes(modelDir, entry);
+        if (folderBytes > 0L) {
+            if (packBytes > 0L && folderBytes > packBytes + (256L * 1024L * 1024L)) {
+                return ModelDownloader.formatBytes(folderBytes) + " folder ("
+                        + ModelDownloader.formatBytes(packBytes) + " experts)";
+            }
+            if (packBytes > 0L) {
+                return ModelDownloader.formatBytes(folderBytes) + " folder";
+            }
+            return ModelDownloader.formatBytes(folderBytes) + " folder";
+        }
+        if (entry != null && entry.totalBytes > 0L) {
+            return entry.hasDownloadFiles()
+                    ? (ModelDownloader.formatBytes(entry.totalBytes) + " download")
+                    : ("~" + ModelDownloader.formatBytes(entry.totalBytes) + " experts");
+        }
+        return "size from manifest";
     }
 
     static long deleteModelFiles(File extFilesDir, ModelEntry entry) {

@@ -1,6 +1,6 @@
 package com.thinkoff.tensorfold;
 
-import android.app.AlertDialog;
+import android.app.Dialog;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.content.Context;
@@ -62,15 +62,15 @@ final class AnswerRenderer {
         void openSource(WebSecurity.Source source);
     }
 
-    private static final int SURFACE_RAISED = 0xFF1E1E2B;
-    private static final int CODE_BG = 0xFF0C0C13;
-    private static final int TABLE_HEADER_BG = 0xFF222233;
-    private static final int TABLE_ALT_BG = 0xFF191926;
-    private static final int BORDER = 0x26FFFFFF;
-    private static final int HOTPINK = 0xFFFF69B4;
-    private static final int LAVENDER = 0xFFE6B8FF;
-    private static final int TEXT_SOFT = 0xFFD2D0DC;
-    private static final int TEXT_MUTED = 0xFF9894A8;
+    private static final int SURFACE_RAISED = 0xFF161926;
+    private static final int CODE_BG = 0xFF0A0C14;
+    private static final int TABLE_HEADER_BG = 0xFF171A29;
+    private static final int TABLE_ALT_BG = 0xFF101320;
+    private static final int BORDER = PhosphorTheme.BORDER_HAIRLINE;
+    private static final int HOTPINK = PhosphorTheme.INDIGO_SOFT;
+    private static final int LAVENDER = PhosphorTheme.INDIGO_TINT;
+    private static final int TEXT_SOFT = PhosphorTheme.TEXT_BODY;
+    private static final int TEXT_MUTED = PhosphorTheme.TEXT_SECONDARY;
 
     /** WebView budget: caps both per-bubble and total live WebViews across the whole chat (math + SVG). */
     private static final int MAX_WEBVIEWS_PER_BUBBLE = 16;
@@ -110,6 +110,7 @@ final class AnswerRenderer {
     private static final class ContainerState {
         final List<RenderedEntry> entries = new ArrayList<>();
         String lastSourcesKey = "";
+        View.OnLongClickListener messageLongClick;
 
         int webViewCount() {
             int n = 0;
@@ -119,11 +120,17 @@ final class AnswerRenderer {
     }
 
     void render(LinearLayout container, String markdown, List<WebSecurity.Source> sources, boolean finished) {
+        render(container, markdown, sources, finished, null);
+    }
+
+    void render(LinearLayout container, String markdown, List<WebSecurity.Source> sources, boolean finished,
+                View.OnLongClickListener messageLongClick) {
         ContainerState state = (ContainerState) container.getTag();
         if (state == null) {
             state = new ContainerState();
             container.setTag(state);
         }
+        state.messageLongClick = messageLongClick;
 
         List<MarkdownParser.Block> blocks = MarkdownParser.parseBlocks(markdown == null ? "" : markdown, finished);
         String sourcesKey = buildSourcesKey(sources);
@@ -181,7 +188,7 @@ final class AnswerRenderer {
         for (int i = matchCount; i < blocks.size(); i++) {
             MarkdownParser.Block b = blocks.get(i);
             boolean allowWebView = canAllocateWebView(state);
-            RenderedEntry entry = buildBlockEntry(b, sources, finished, allowWebView);
+            RenderedEntry entry = buildBlockEntry(b, sources, finished, allowWebView, state.messageLongClick);
             LinearLayout.LayoutParams lp = new LinearLayout.LayoutParams(
                     LinearLayout.LayoutParams.MATCH_PARENT, LinearLayout.LayoutParams.WRAP_CONTENT);
             if (i > 0) {
@@ -207,7 +214,8 @@ final class AnswerRenderer {
     }
 
     private RenderedEntry buildBlockEntry(MarkdownParser.Block b, List<WebSecurity.Source> sources,
-                                          boolean finished, boolean allowMathWebView) {
+                                          boolean finished, boolean allowMathWebView,
+                                          View.OnLongClickListener messageLongClick) {
         RenderedEntry entry = new RenderedEntry();
         entry.kind = b.kind;
         entry.signature = b.signature();
@@ -215,7 +223,7 @@ final class AnswerRenderer {
 
         switch (b.kind) {
             case HEADING: {
-                TextView tv = makeProseTextView();
+                TextView tv = makeProseTextView(messageLongClick);
                 float sp = b.level == 1 ? 20f : (b.level == 2 ? 18f : (b.level == 3 ? 16.5f : 15.5f));
                 tv.setTextSize(sp);
                 tv.setTypeface(null, Typeface.BOLD);
@@ -229,6 +237,7 @@ final class AnswerRenderer {
                 LinearLayout row = new LinearLayout(ctx);
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setPadding(dp(b.level * 16), 0, 0, 0);
+                if (messageLongClick != null) row.setOnLongClickListener(messageLongClick);
 
                 TextView marker = new TextView(ctx);
                 marker.setText(b.marker);
@@ -236,6 +245,7 @@ final class AnswerRenderer {
                 marker.setTextColor(b.ordered ? LAVENDER : HOTPINK);
                 marker.setTypeface(null, Typeface.BOLD);
                 marker.setMinWidth(dp(b.ordered ? 24 : 16));
+                if (messageLongClick != null) marker.setOnLongClickListener(messageLongClick);
                 row.addView(marker);
 
                 MarkdownParser.InlineResult ir = MarkdownParser.parseInline(b.text);
@@ -244,7 +254,7 @@ final class AnswerRenderer {
                     content = buildInlineMathView(b.text, sources);
                     entry.hasWebView = (content instanceof WebView);
                 } else {
-                    content = makeStyledProse(ir, sources);
+                    content = makeStyledProse(ir, sources, messageLongClick);
                 }
                 LinearLayout.LayoutParams clp = new LinearLayout.LayoutParams(
                         0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f);
@@ -258,6 +268,7 @@ final class AnswerRenderer {
                 box.setOrientation(LinearLayout.HORIZONTAL);
                 box.setBackground(rounded(SURFACE_RAISED, 8, BORDER, 1));
                 box.setPadding(dp(8 + Math.max(0, b.level - 1) * 10), dp(6), dp(10), dp(6));
+                if (messageLongClick != null) box.setOnLongClickListener(messageLongClick);
 
                 View bar = new View(ctx);
                 bar.setBackgroundColor(HOTPINK);
@@ -266,7 +277,7 @@ final class AnswerRenderer {
                 barLp.setMarginEnd(dp(10));
                 box.addView(bar, barLp);
 
-                TextView tv = makeProseTextView();
+                TextView tv = makeProseTextView(messageLongClick);
                 tv.setTextColor(TEXT_MUTED);
                 tv.setTextSize(14.5f);
                 tv.setText(styleInline(MarkdownParser.parseInline(b.text), sources));
@@ -337,7 +348,7 @@ final class AnswerRenderer {
                     entry.view = v;
                     entry.hasWebView = containsWebView(v);
                 } else {
-                    TextView preview = makeProseTextView();
+                    TextView preview = makeProseTextView(messageLongClick);
                     preview.setTypeface(Typeface.MONOSPACE);
                     preview.setTextSize(13.5f);
                     preview.setTextColor(LAVENDER);
@@ -359,7 +370,7 @@ final class AnswerRenderer {
                     entry.view = buildInlineMathView(b.text, sources);
                     entry.hasWebView = (entry.view instanceof WebView);
                 } else {
-                    TextView tv = makeStyledProse(ir, sources);
+                    TextView tv = makeStyledProse(ir, sources, messageLongClick);
                     entry.view = tv;
                     entry.fastTextTarget = tv;
                 }
@@ -372,13 +383,15 @@ final class AnswerRenderer {
     private View buildTableView(final MarkdownParser.Block b, List<WebSecurity.Source> sources) {
         LinearLayout wrapper = new LinearLayout(ctx);
         wrapper.setOrientation(LinearLayout.VERTICAL);
-        wrapper.setBackground(rounded(CODE_BG, 10, BORDER, 1));
+        wrapper.setBackground(PhosphorTheme.glassCard(ctx, CODE_BG, 16, BORDER, PhosphorTheme.BORDER_SPECULAR));
+        wrapper.setClipToOutline(true);
 
         HorizontalScrollView hsv = new HorizontalScrollView(ctx);
         hsv.setHorizontalScrollBarEnabled(true);
+        hsv.setFillViewport(true);
 
         TableLayout table = new TableLayout(ctx);
-        table.setStretchAllColumns(false);
+        table.setStretchAllColumns(true);
         table.setShrinkAllColumns(false);
 
         final Runnable copyCsv = () -> copyToClipboard("CSV", b.toCsv(), "Table copied as CSV");
@@ -409,17 +422,81 @@ final class AnswerRenderer {
         }
 
         hsv.addView(table);
-        wrapper.addView(hsv);
+
+        // Wrap table scroll in a FrameLayout so we can overlay subtle edge fades when the table overflows horizontally.
+        FrameLayout tableFrame = new FrameLayout(ctx);
+        tableFrame.addView(hsv, new FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT, FrameLayout.LayoutParams.WRAP_CONTENT));
+
+        View leftFade = new View(ctx);
+        leftFade.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT, new int[]{0xE60A0C14, 0x000A0C14}));
+        leftFade.setClickable(false);
+        leftFade.setFocusable(false);
+        leftFade.setVisibility(View.GONE);
+        tableFrame.addView(leftFade, new FrameLayout.LayoutParams(
+                dp(24), FrameLayout.LayoutParams.MATCH_PARENT, Gravity.START));
+
+        View rightFade = new View(ctx);
+        rightFade.setBackground(new GradientDrawable(
+                GradientDrawable.Orientation.LEFT_RIGHT, new int[]{0x000A0C14, 0xEB0A0C14}));
+        rightFade.setClickable(false);
+        rightFade.setFocusable(false);
+        rightFade.setVisibility(View.GONE);
+        tableFrame.addView(rightFade, new FrameLayout.LayoutParams(
+                dp(28), FrameLayout.LayoutParams.MATCH_PARENT, Gravity.END));
+
+        wrapper.addView(tableFrame);
+
+        LinearLayout footer = new LinearLayout(ctx);
+        footer.setOrientation(LinearLayout.HORIZONTAL);
+        footer.setGravity(Gravity.CENTER_VERTICAL);
+        footer.setPadding(dp(10), dp(5), dp(10), dp(6));
 
         TextView hint = new TextView(ctx);
         hint.setText("Copy as CSV");
         hint.setTextSize(11f);
         hint.setTypeface(null, Typeface.BOLD);
         hint.setTextColor(LAVENDER);
-        hint.setPadding(dp(10), dp(5), dp(10), dp(6));
         hint.setOnClickListener(v -> copyCsv.run());
         hint.setOnLongClickListener(copyCsvLongPress);
-        wrapper.addView(hint);
+        footer.addView(hint);
+
+        footer.addView(new View(ctx), new LinearLayout.LayoutParams(0, 1, 1f));
+
+        TextView scrollHint = new TextView(ctx);
+        scrollHint.setText("Scroll →");
+        scrollHint.setTextSize(10.5f);
+        scrollHint.setTypeface(Typeface.MONOSPACE, Typeface.BOLD);
+        scrollHint.setTextColor(PhosphorTheme.INDIGO_LIGHT);
+        scrollHint.setVisibility(View.GONE);
+        footer.addView(scrollHint);
+
+        wrapper.addView(footer);
+
+        final Runnable updateScrollHint = () -> {
+            int maxScroll = Math.max(0, table.getWidth() - hsv.getWidth());
+            boolean overflows = maxScroll > dp(2);
+            if (!overflows) {
+                leftFade.setVisibility(View.GONE);
+                rightFade.setVisibility(View.GONE);
+                scrollHint.setVisibility(View.GONE);
+                return;
+            }
+            int sx = hsv.getScrollX();
+            boolean canLeft = sx > dp(2);
+            boolean canRight = sx < maxScroll - dp(2);
+            leftFade.setVisibility(canLeft ? View.VISIBLE : View.GONE);
+            rightFade.setVisibility(canRight ? View.VISIBLE : View.GONE);
+            scrollHint.setVisibility(View.VISIBLE);
+            if (canLeft && canRight) scrollHint.setText("← Scroll →");
+            else if (canRight) scrollHint.setText("Scroll →");
+            else scrollHint.setText("← Scroll");
+        };
+        hsv.addOnLayoutChangeListener((v, l, t, r, bot, ol, ot, or, ob) -> updateScrollHint.run());
+        table.addOnLayoutChangeListener((v, l, t, r, bot, ol, ot, or, ob) -> updateScrollHint.run());
+        hsv.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> updateScrollHint.run());
+        hsv.post(updateScrollHint);
 
         wrapper.setOnLongClickListener(copyCsvLongPress);
         return wrapper;
@@ -427,11 +504,17 @@ final class AnswerRenderer {
 
     private TextView makeTableCell(String raw, boolean isHeader, List<WebSecurity.Source> sources, Runnable copyCsv) {
         TextView cell = new TextView(ctx);
-        cell.setTextSize(isHeader ? 13f : 13.5f);
+        cell.setTextSize(isHeader ? 12.5f : 13.5f);
         cell.setTextColor(isHeader ? LAVENDER : TEXT_SOFT);
-        if (isHeader) cell.setTypeface(null, Typeface.BOLD);
+        if (isHeader) {
+            cell.setTypeface(null, Typeface.BOLD);
+            cell.setSingleLine(false);
+            cell.setMaxLines(2);
+            cell.setMaxWidth(dp(155));
+        } else {
+            cell.setMaxWidth(dp(240));
+        }
         cell.setPadding(dp(10), dp(7), dp(10), dp(7));
-        cell.setMaxWidth(dp(260));
         cell.setTextIsSelectable(true);
         cell.setMovementMethod(new SelectableLinkMovementMethod());
         cell.setCustomSelectionActionModeCallback(new CopyActionModeCallback(MENU_COPY_CSV, "Copy as CSV", copyCsv));
@@ -489,7 +572,7 @@ final class AnswerRenderer {
     private View buildSvgView(final String rawSvg, boolean allowWebView) {
         final String cleanSvg = SvgSanitizer.sanitize(rawSvg);
         if (cleanSvg == null) {
-            return buildBlockEntry(MarkdownParser.Block.codeBlock("svg", rawSvg, true), null, true, false).view;
+            return buildBlockEntry(MarkdownParser.Block.codeBlock("svg", rawSvg, true), null, true, false, null).view;
         }
         if (!allowWebView) {
             // Per-chat or per-bubble WebView cap reached: show highlighted SVG code with a tap-to-view diagram button.
@@ -581,7 +664,7 @@ final class AnswerRenderer {
             card.addView(actions);
             return card;
         } catch (Throwable fallback) {
-            return buildBlockEntry(MarkdownParser.Block.codeBlock("svg", rawSvg, true), null, true, false).view;
+            return buildBlockEntry(MarkdownParser.Block.codeBlock("svg", rawSvg, true), null, true, false, null).view;
         }
     }
 
@@ -618,16 +701,17 @@ final class AnswerRenderer {
             s.setDisplayZoomControls(false);
             s.setSupportZoom(true);
             wv.loadDataWithBaseURL("https://svg.local/", buildSvgHtml(cleanSvg, true), "text/html", "UTF-8", null);
-            wv.setLayoutParams(new ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT, dp(420)));
-            AlertDialog dlg = new AlertDialog.Builder(ctx, android.R.style.Theme_Material_Dialog_Alert)
-                    .setTitle("Diagram")
-                    .setView(wv)
-                    .setNeutralButton("Copy SVG", (d, w) -> copyToClipboard("SVG", rawSvg, "SVG copied"))
-                    .setPositiveButton("Close", null)
-                    .create();
+            wv.setLayoutParams(new LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT, dp(400)));
+            Dialog dlg = PhosphorTheme.showMessageSheet(
+                    ctx,
+                    "Diagram",
+                    null,
+                    wv,
+                    true,
+                    PhosphorTheme.SheetAction.ghost("Copy SVG", () -> copyToClipboard("SVG", rawSvg, "SVG copied")),
+                    PhosphorTheme.SheetAction.primary("Close", null));
             dlg.setOnDismissListener(d -> destroyWebViewsIn(wv));
-            dlg.show();
         } catch (Throwable e) {
             Toast.makeText(ctx, "Could not open diagram viewer", Toast.LENGTH_SHORT).show();
         }
@@ -775,9 +859,9 @@ final class AnswerRenderer {
                 + "<meta http-equiv='Content-Security-Policy' content=\"default-src 'none'; base-uri 'none'; form-action 'none'; style-src 'unsafe-inline' https://katex.local; font-src https://katex.local; script-src 'unsafe-inline' https://katex.local;\">"
                 + "<link rel='stylesheet' href='https://katex.local/katex.min.css'>"
                 + "<script src='https://katex.local/katex.min.js'></script>"
-                + "<style>html,body{margin:0;padding:2px 0;background:transparent;color:#D2D0DC;font-family:sans-serif;font-size:15.5px;line-height:1.45;}"
-                + "code{font-family:monospace;background:rgba(255,255,255,0.14);color:#FFB3E6;padding:1px 4px;border-radius:4px;}"
-                + "b{color:#FFFFFF;}a{color:#FF69B4;text-decoration:underline;}</style></head><body><div>" + body + "</div>"
+                + "<style>html,body{margin:0;padding:2px 0;background:transparent;color:#F0F2FF;font-family:sans-serif;font-size:15.5px;line-height:1.45;}"
+                + "code{font-family:monospace;background:rgba(99,102,241,0.18);color:#C7D2FE;padding:1px 4px;border-radius:4px;}"
+                + "b{color:#FFFFFF;}a{color:#818CF8;text-decoration:underline;}</style></head><body><div>" + body + "</div>"
                 + "<script>try{if(window.katex){document.querySelectorAll('.k-tex').forEach(function(el){"
                 + "katex.render(el.textContent,el,{displayMode:false,throwOnError:false,strict:false,trust:false,maxSize:10});});}}catch(e){}</script>"
                 + "</body></html>";
@@ -817,18 +901,31 @@ final class AnswerRenderer {
     }
 
     private TextView makeStyledProse(MarkdownParser.InlineResult ir, List<WebSecurity.Source> sources) {
-        TextView tv = makeProseTextView();
+        return makeStyledProse(ir, sources, null);
+    }
+
+    private TextView makeStyledProse(MarkdownParser.InlineResult ir, List<WebSecurity.Source> sources,
+                                     View.OnLongClickListener messageLongClick) {
+        TextView tv = makeProseTextView(messageLongClick);
         tv.setText(styleInline(ir, sources));
         return tv;
     }
 
     private TextView makeProseTextView() {
+        return makeProseTextView(null);
+    }
+
+    private TextView makeProseTextView(View.OnLongClickListener messageLongClick) {
         TextView tv = new TextView(ctx);
         tv.setTextSize(15.5f);
         tv.setLineSpacing(dp(3), 1.0f);
         tv.setTextColor(TEXT_SOFT);
         tv.setTextIsSelectable(true);
         tv.setMovementMethod(new SelectableLinkMovementMethod());
+        if (messageLongClick != null) {
+            tv.setLongClickable(true);
+            tv.setOnLongClickListener(messageLongClick);
+        }
         return tv;
     }
 
@@ -850,8 +947,8 @@ final class AnswerRenderer {
                     break;
                 case CODE_INLINE:
                     sb.setSpan(new TypefaceSpan("monospace"), run.start, run.end, flags);
-                    sb.setSpan(new BackgroundColorSpan(0x26FFFFFF), run.start, run.end, flags);
-                    sb.setSpan(new ForegroundColorSpan(0xFFFFB3E6), run.start, run.end, flags);
+                    sb.setSpan(new BackgroundColorSpan(0x286366F1), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(PhosphorTheme.INDIGO_TINT), run.start, run.end, flags);
                     break;
                 case MATH_INLINE:
                     sb.setSpan(new TypefaceSpan("monospace"), run.start, run.end, flags);
@@ -911,25 +1008,25 @@ final class AnswerRenderer {
             switch (run.kind) {
                 case COMMENT:
                     sb.setSpan(new StyleSpan(Typeface.ITALIC), run.start, run.end, flags);
-                    sb.setSpan(new ForegroundColorSpan(0xFF8C8C8C), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFF7E85A3), run.start, run.end, flags);
                     break;
                 case KEYWORD:
-                    sb.setSpan(new ForegroundColorSpan(0xFFE040FB), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFFA5B4FC), run.start, run.end, flags);
                     break;
                 case STRING:
-                    sb.setSpan(new ForegroundColorSpan(0xFFB2FF59), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFF34D399), run.start, run.end, flags);
                     break;
                 case NUMBER:
-                    sb.setSpan(new ForegroundColorSpan(0xFFFF9800), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFFFBBF24), run.start, run.end, flags);
                     break;
                 case TAG:
-                    sb.setSpan(new ForegroundColorSpan(0xFFFF4F9A), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFF818CF8), run.start, run.end, flags);
                     break;
                 case ATTRIBUTE:
-                    sb.setSpan(new ForegroundColorSpan(0xFFFFD740), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFFC7D2FE), run.start, run.end, flags);
                     break;
                 case FUNCTION:
-                    sb.setSpan(new ForegroundColorSpan(0xFFFF80AB), run.start, run.end, flags);
+                    sb.setSpan(new ForegroundColorSpan(0xFF67E8F9), run.start, run.end, flags);
                     break;
                 default:
                     break;
@@ -939,10 +1036,7 @@ final class AnswerRenderer {
     }
 
     private void showCopyAction(String title, String actionLabel, Runnable action) {
-        new AlertDialog.Builder(ctx, android.R.style.Theme_Material_Dialog_Alert)
-                .setTitle(title)
-                .setItems(new String[]{actionLabel}, (d, which) -> action.run())
-                .show();
+        PhosphorTheme.showOptionSheet(ctx, title, new String[]{actionLabel}, null, -1, which -> action.run());
     }
 
     private void copyToClipboard(String label, String text, String toast) {

@@ -32,6 +32,7 @@ public final class ChatListFormatTest {
         testSectionRowBuilding();
         testMarkersAndPalettes();
         testRenameAndSummaryPersistence();
+        testPinAndSearchFilter();
         System.out.println("ChatListFormatTest ok");
     }
 
@@ -100,6 +101,35 @@ public final class ChatListFormatTest {
         check("Attached: report.pdf".equals(ChatListFormat.previewOf(attLast)),
                 "attachment preview fallback: " + ChatListFormat.previewOf(attLast));
         check("".equals(ChatListFormat.previewOf(new JSONArray())), "empty bubbles -> empty preview");
+
+        // Table pipes, separator rows, think blocks, emphasis, headings, blockquotes, and tilde fences
+        String tableMd = "<think>Let me look up planet distances.\nCheck units carefully.</think>\n"
+                + "### Solar System ###\n"
+                + "| Planet | Mean diameter | Mean distance from the Sun |\n"
+                + "|---|:---:|---:|\n"
+                + "| **Mercury** | 4,879 km | *57.9M km* |\n"
+                + "| _Venus_ | ~~12,100~~ 12,104 km | 108.2M km |\n";
+        String tablePrev = ChatListFormat.cleanMarkdownForPreview(tableMd);
+        check(!tablePrev.contains("|") && !tablePrev.contains("---") && !tablePrev.contains("<think>")
+                        && !tablePrev.contains("Check units") && !tablePrev.contains("###")
+                        && !tablePrev.contains("**") && !tablePrev.contains("*57.9M")
+                        && !tablePrev.contains("_Venus_") && !tablePrev.contains("~~"),
+                "table preview must strip markdown & think blocks: " + tablePrev);
+        check(tablePrev.contains("Solar System") && tablePrev.contains("Planet")
+                        && tablePrev.contains("Mean diameter") && tablePrev.contains("Mean distance from the Sun")
+                        && tablePrev.contains("Mercury") && tablePrev.contains("57.9M km")
+                        && tablePrev.contains("Venus"),
+                "table preview must keep plain text content: " + tablePrev);
+
+        // Unclosed think block, tilde code fence, blockquote, and snake_case preservation
+        String miscMd = "> _Note:_ call `run_model_step` soon.\n~~~bash\necho ok\n~~~\n<think>unclosed reasoning";
+        String miscPrev = ChatListFormat.cleanMarkdownForPreview(miscMd);
+        check(!miscPrev.contains(">") && !miscPrev.contains("~~~") && !miscPrev.contains("`")
+                        && !miscPrev.contains("<think>") && !miscPrev.contains("unclosed reasoning")
+                        && !miscPrev.contains("_Note:_"),
+                "misc preview must strip fences, quotes, emphasis, unclosed think: " + miscPrev);
+        check(miscPrev.contains("Note: call run_model_step soon.") && miscPrev.contains("echo ok"),
+                "misc preview must preserve snake_case and text: " + miscPrev);
     }
 
     private static void testRelativeTimeAndDateGroups() {
@@ -246,6 +276,49 @@ public final class ChatListFormatTest {
             check("Draft my S26 launch checklist".equals(restored), "blank rename restored default: " + restored);
             check("Draft my S26 launch checklist".equals(ChatStore.list(dir).get(0).title),
                     "restored default title persisted");
+        } finally {
+            deleteRecursively(dir);
+        }
+    }
+
+    private static void testPinAndSearchFilter() throws Exception {
+        File dir = Files.createTempDirectory("tf-chatlist-pin").toFile();
+        try {
+            String idOld = String.valueOf(System.currentTimeMillis() - 10000);
+            String idNew = String.valueOf(System.currentTimeMillis());
+            JSONArray bOld = new JSONArray()
+                    .put(new JSONObject().put("role", "user").put("text", "Vulkan shader notes"))
+                    .put(new JSONObject().put("role", "assistant").put("text", "Subgroup ballot optimization"));
+            JSONArray bNew = new JSONArray()
+                    .put(new JSONObject().put("role", "user").put("text", "Grocery list"))
+                    .put(new JSONObject().put("role", "assistant").put("text", "Apples and coffee"));
+            ChatStore.save(dir, idOld, new JSONArray(), bOld, false, null, "off");
+            Thread.sleep(10);
+            ChatStore.save(dir, idNew, new JSONArray(), bNew, false, null, "off");
+
+            // Pin the older chat -> it sorts first and survives subsequent save()
+            check(ChatStore.setPinned(dir, idOld, true), "setPinned true");
+            ChatStore.save(dir, idOld, new JSONArray(), bOld, false, null, "off");
+            List<ChatStore.Summary> list = ChatStore.list(dir);
+            check(list.size() == 2 && idOld.equals(list.get(0).id) && list.get(0).pinned,
+                    "pinned chat must sort first and preserve pin across save");
+
+            // Section rows emit Pinned header first
+            ZoneId zone = ZoneId.of("America/Toronto");
+            List<ChatListFormat.Row> rows = ChatListFormat.buildRows(list, System.currentTimeMillis(), zone);
+            check(rows.get(0).type == ChatListFormat.Row.TYPE_HEADER && "Pinned".equals(rows.get(0).headerLabel),
+                    "pinned header emitted first");
+
+            // Instant local search matches title or preview case-insensitively
+            List<ChatStore.Summary> hitPreview = ChatListFormat.filter(list, "BALLOT");
+            check(hitPreview.size() == 1 && idOld.equals(hitPreview.get(0).id), "search matches preview");
+            List<ChatStore.Summary> hitTitle = ChatListFormat.filter(list, "grocery");
+            check(hitTitle.size() == 1 && idNew.equals(hitTitle.get(0).id), "search matches title");
+            check(ChatListFormat.filter(list, "  ").size() == 2, "blank search returns all");
+
+            // Unpinning clears pinned flag
+            check(ChatStore.setPinned(dir, idOld, false), "setPinned false");
+            check(!ChatStore.list(dir).get(0).pinned && !ChatStore.list(dir).get(1).pinned, "unpin persisted");
         } finally {
             deleteRecursively(dir);
         }
