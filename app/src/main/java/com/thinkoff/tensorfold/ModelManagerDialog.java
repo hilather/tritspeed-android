@@ -421,7 +421,6 @@ final class ModelManagerDialog {
                 boolean isActive = installed && active != null && entry.id.equals(active.id);
                 boolean isDownloadingThis = entry.id.equals(DownloadService.activeModelId());
                 File dir = ModelCatalog.modelDir(ext, entry);
-                long diskBytes = installed ? ModelCatalog.installedSizeBytes(dir) : 0L;
 
                 LinearLayout card = new LinearLayout(ctx);
                 card.setOrientation(LinearLayout.VERTICAL);
@@ -494,8 +493,35 @@ final class ModelManagerDialog {
                     pathTv.setTextSize(10.5f);
                     pathTv.setTypeface(Typeface.MONOSPACE);
                     pathTv.setTextColor(PhosphorTheme.TEXT_DIM);
-                    pathTv.setPadding(0, PhosphorTheme.dp(ctx, 2), 0, PhosphorTheme.dp(ctx, 6));
+                    pathTv.setPadding(0, PhosphorTheme.dp(ctx, 2), 0, PhosphorTheme.dp(ctx, 4));
                     card.addView(pathTv);
+
+                    if (installed) {
+                        EngineSetup.PackResolution packRes = EngineSetup.resolvePack(
+                                entry, dir, false, EngineSetup.hereticOn(ctx),
+                                AdvancedOptions.readOverrides(EngineSetup.prefs(ctx)));
+                        for (EngineSetup.PartState part : packRes.parts()) {
+                            if (!part.shouldShowOnCard()) continue;
+                            TextView partTv = new TextView(ctx);
+                            partTv.setText(part.oneLineStatus());
+                            partTv.setTextSize(10.5f);
+                            partTv.setTypeface(Typeface.MONOSPACE);
+                            int color;
+                            if (part.status == EngineSetup.PartStatus.ON) {
+                                color = PhosphorTheme.EMERALD;
+                            } else if (part.status == EngineSetup.PartStatus.REFUSED
+                                    || part.status == EngineSetup.PartStatus.UNREADABLE) {
+                                color = PhosphorTheme.DANGER_TEXT;
+                            } else if (part.status == EngineSetup.PartStatus.NOT_FOUND) {
+                                color = PhosphorTheme.AMBER;
+                            } else {
+                                color = PhosphorTheme.TEXT_MUTED;
+                            }
+                            partTv.setTextColor(color);
+                            partTv.setPadding(0, PhosphorTheme.dp(ctx, 1), 0, PhosphorTheme.dp(ctx, 1));
+                            card.addView(partTv);
+                        }
+                    }
                 }
 
                 // Inline download progress bar
@@ -619,8 +645,8 @@ final class ModelManagerDialog {
                 });
                 addActionBtn(ctx, actions, importBtn);
 
-                if (installed && entry.hasDownloadFiles()) {
-                    TextView verifyBtn = PhosphorTheme.ghostButton(ctx, "Verify");
+                if (installed) {
+                    TextView verifyBtn = PhosphorTheme.ghostButton(ctx, "Verify files");
                     verifyBtn.setTextSize(11.5f);
                     verifyBtn.setPadding(PhosphorTheme.dp(ctx, 13), PhosphorTheme.dp(ctx, 7),
                             PhosphorTheme.dp(ctx, 13), PhosphorTheme.dp(ctx, 7));
@@ -641,11 +667,18 @@ final class ModelManagerDialog {
                             Toast.makeText(ctx, "Wait for generation to finish before deleting a model.", Toast.LENGTH_SHORT).show();
                             return;
                         }
+                        long delBytes = ModelCatalog.deletableBytes(ext, entry);
+                        boolean sharesFolder = !ModelCatalog.folderSharers(entry).isEmpty();
+                        String delMsg = sharesFolder
+                                ? ("Removes " + ModelDownloader.formatBytes(delBytes)
+                                        + " of " + entry.shortName
+                                        + " files and any saved reading states for this model. Shared base files and your chat text stay.")
+                                : ("Removes " + ModelDownloader.formatBytes(delBytes)
+                                        + " of model files and any saved reading states for this model. Your chat text stays.");
                         PhosphorTheme.showMessageSheet(
                                 ctx,
                                 "Delete " + entry.name + "?",
-                                "Removes " + ModelDownloader.formatBytes(diskBytes)
-                                        + " of model files and any saved reading states for this model. Your chat text stays.",
+                                delMsg,
                                 null,
                                 true,
                                 PhosphorTheme.SheetAction.ghost("Cancel", null),

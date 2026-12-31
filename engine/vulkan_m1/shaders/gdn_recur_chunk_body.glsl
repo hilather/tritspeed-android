@@ -61,14 +61,7 @@ void main() {
     }
     float norm_d = NORM[d];
 
-    uint bank_elems = pc.values * 128u * 128u;
-    uint work_base = pc.cur_bank * bank_elems + head * 128u * 128u;
-
-    uint n_units = pc.n_tok >> 1u;
-    uint last_bank = pc.cur_bank ^ ((n_units - 1u) & 1u);
-    uint alt_bank = 1u - last_bank;
-    uint last_base = last_bank * bank_elems + head * 128u * 128u;
-    uint alt_base = alt_bank * bank_elems + head * 128u * 128u;
+    uint work_base = head * 128u * 128u;
 
     uint k_head_off = pc.keys * 128u + kh * 128u;
     uint q_head_off = kh * 128u;
@@ -381,8 +374,7 @@ void main() {
                     for (uint j = 0u; j + 1u < B; ++j) {
                         s_prev = fma(sh_tmp[kb + j], sh_mat[j * 128u + d], s_prev);
                     }
-                    STATE[last_base + off] = s_prev;
-                    STATE[alt_base + off] = fma(s_prev, dec_last, sh_tmp[kb + (B - 1u)] * sh_mat[(B - 1u) * 128u + d]);
+                    STATE[work_base + off] = fma(s_prev, dec_last, sh_tmp[kb + (B - 1u)] * sh_mat[(B - 1u) * 128u + d]);
                 }
             }
             barrier();

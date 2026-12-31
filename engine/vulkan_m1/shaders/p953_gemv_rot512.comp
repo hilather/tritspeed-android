@@ -1,0 +1,116 @@
+#version 450
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// Fused M=1 B=512 FWHT prologue + 5-bit P953 GEMV (for shared expert down_proj [D=2048, MI=512]).
+// Eliminates the standalone ts_rot_bf16(B=512) dispatch + pipeline barrier after shared SwiGLU!
+// 64 threads/WG compute FWHT_512 in 2 KB shared memory, then 4 groups of 16 lanes compute 4 output
+// rows in parallel (16 lanes x 32 weights = 512 weights -> 1 uvec4 + 1 uint per lane!).
+// Dispatch: ((N + 3) / 4, 1, 1) with 64 threads/group. Requires K % 512 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf    { uint16_t X[]; };
+layout(set = 0, binding = 1) readonly buffer WABuf   { uvec4 W_A[]; };
+layout(set = 0, binding = 2) readonly buffer WBBuf   { uint W_B[]; };
+layout(set = 0, binding = 3) readonly buffer SignBuf { int8_t SIGNS[]; };
+layout(set = 0, binding = 4) writeonly buffer YBuf   { uint16_t Y[]; };
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint out_offset;
+    uint act_mode;
+    uint streams;
+} pc;
+
+shared float xrot[512];
+const float INV_SQRT_512 = 0.04419417382415922;
+
+float xor_reduce16(float v) {
+    v += subgroupShuffleXor(v, 8u);
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void fwht512_load(uint tid, uint base_elem) {
+    uint i0 = tid << 3u;
+    float v0 = bf(X[base_elem + i0 + 0u]) * float(SIGNS[i0 + 0u]);
+    float v1 = bf(X[base_elem + i0 + 1u]) * float(SIGNS[i0 + 1u]);
+    float v2 = bf(X[base_elem + i0 + 2u]) * float(SIGNS[i0 + 2u]);
+    float v3 = bf(X[base_elem + i0 + 3u]) * float(SIGNS[i0 + 3u]);
+    float v4 = bf(X[base_elem + i0 + 4u]) * float(SIGNS[i0 + 4u]);
+    float v5 = bf(X[base_elem + i0 + 5u]) * float(SIGNS[i0 + 5u]);
+    float v6 = bf(X[base_elem + i0 + 6u]) * float(SIGNS[i0 + 6u]);
+    float v7 = bf(X[base_elem + i0 + 7u]) * float(SIGNS[i0 + 7u]);
+    // Stages h = 1, 2, 4 in-register
+    float a0 = v0 + v1, a1 = v0 - v1, a2 = v2 + v3, a3 = v2 - v3;
+    float a4 = v4 + v5, a5 = v4 - v5, a6 = v6 + v7, a7 = v6 - v7;
+    float b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+    float b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+    xrot[i0 + 0u] = b0 + b4; xrot[i0 + 1u] = b1 + b5;
+    xrot[i0 + 2u] = b2 + b6; xrot[i0 + 3u] = b3 + b7;
+    xrot[i0 + 4u] = b0 - b4; xrot[i0 + 5u] = b1 - b5;
+    xrot[i0 + 6u] = b2 - b6; xrot[i0 + 7u] = b3 - b7;
+    barrier();
+    for (uint h = 8u; h < 512u; h <<= 1u) {
+        uint mask = h - 1u;
+        for (uint p = tid; p < 256u; p += 64u) {
+            uint idx = ((p & ~mask) << 1u) | (p & mask);
+            float a = xrot[idx];
+            float b = xrot[idx + h];
+            xrot[idx] = a + b;
+            xrot[idx + h] = a - b;
+        }
+        barrier();
+    }
+    xrot[i0 + 0u] *= INV_SQRT_512; xrot[i0 + 1u] *= INV_SQRT_512;
+    xrot[i0 + 2u] *= INV_SQRT_512; xrot[i0 + 3u] *= INV_SQRT_512;
+    xrot[i0 + 4u] *= INV_SQRT_512; xrot[i0 + 5u] *= INV_SQRT_512;
+    xrot[i0 + 6u] *= INV_SQRT_512; xrot[i0 + 7u] *= INV_SQRT_512;
+    barrier();
+}
+
+void main() {
+    uint tid    = gl_LocalInvocationID.x;
+    uint r_sub  = tid >> 4u;  // 0..3 (4 rows/WG)
+    uint lane16 = tid & 15u;  // 0..15 (16 lanes x 32w = 512w)
+    uint row    = gl_WorkGroupID.x * 4u + r_sub;
+    bool valid  = (row < pc.n);
+
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint wa0 = valid ? row * (row_bytes >> 4u) : 0u;
+    uint wb0 = valid ? row * (row_bytes >> 2u) + (pc.k >> 3u) : 0u;
+    uint sc0 = wb0 + (pc.k >> 5u);
+    uint nb512 = pc.k >> 9u;
+    bool hi_sc = (lane16 >= 8u);
+
+    float acc = 0.0;
+    for (uint g5 = 0u; g5 < nb512; ++g5) {
+        fwht512_load(tid, g5 << 9u);
+        if (valid) {
+            uint wi = (g5 << 4u) + lane16;
+            uint xi = lane16 << 5u;
+            vec2 sp = unpackHalf2x16(W_B[sc0 + g5]);
+            float d = hi_sc ? sp.y : sp.x;
+            vec4 x0 = vec4(xrot[xi + 0u],  xrot[xi + 1u],  xrot[xi + 2u],  xrot[xi + 3u]);
+            vec4 x1 = vec4(xrot[xi + 4u],  xrot[xi + 5u],  xrot[xi + 6u],  xrot[xi + 7u]);
+            vec4 x2 = vec4(xrot[xi + 8u],  xrot[xi + 9u],  xrot[xi + 10u], xrot[xi + 11u]);
+            vec4 x3 = vec4(xrot[xi + 12u], xrot[xi + 13u], xrot[xi + 14u], xrot[xi + 15u]);
+            vec4 x4 = vec4(xrot[xi + 16u], xrot[xi + 17u], xrot[xi + 18u], xrot[xi + 19u]);
+            vec4 x5 = vec4(xrot[xi + 20u], xrot[xi + 21u], xrot[xi + 22u], xrot[xi + 23u]);
+            vec4 x6 = vec4(xrot[xi + 24u], xrot[xi + 25u], xrot[xi + 26u], xrot[xi + 27u]);
+            vec4 x7 = vec4(xrot[xi + 28u], xrot[xi + 29u], xrot[xi + 30u], xrot[xi + 31u]);
+            acc = fma(dot32_5b(W_A[wa0 + wi], W_B[wb0 + wi], x0, x1, x2, x3, x4, x5, x6, x7), d, acc);
+        }
+        if (nb512 > 1u) barrier();
+    }
+
+    acc = xor_reduce16(acc);
+    if (valid && lane16 == 0u) {
+        uint16_t res = to_bf16(acc);
+        if (pc.act_mode == 1u) res = to_bf16(tf_silu(cut(bf(res) / float(pc.streams))));
+        Y[pc.out_offset + row] = res;
+    }
+}

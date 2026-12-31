@@ -1,0 +1,97 @@
+#version 450
+#include "common.glsl"
+
+// Pass 1 of decode-once scratch coop s8 Q4 dense body (128-byte full-cacheline coalesced transpose):
+// Decodes a Q4_0 (g=64, bf16 scales & biases) dense body weight matrix [N, K] ONCE into:
+//   - W_KN4: plain int8_t [K, N] RowMajor (stored as uint32_t [K, N/4]), exact (q - 8) in [-8, +7]
+//   - W_SC:  plain float  [K/64, N] RowMajor per-group scale
+//   - W_BI8: plain float  [K/64, N] RowMajor precomputed (bi + 8.0 * sc)
+// Dispatch: ((N + 127) / 128, K / 32, 1) with 128 threads/WG. Requires N % 32 == 0 and K % 64 == 0.
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer WBuf    { uvec2    W16[]; };   // [N, K/16]
+layout(set = 0, binding = 1) readonly buffer SBuf    { uint16_t SC[]; };    // [N, K/64]
+layout(set = 0, binding = 2) readonly buffer BBuf    { uint16_t BI[]; };    // [N, K/64]
+layout(set = 0, binding = 3) writeonly buffer WKnBuf { uint     W_KN4[]; }; // int8[K, N] packed as uint[K, N/4]
+layout(set = 0, binding = 4) writeonly buffer WScBuf { float    W_SC[]; };  // float[K/64, N]
+layout(set = 0, binding = 5) writeonly buffer WBiBuf { float    W_BI8[]; }; // float[K/64, N]
+
+layout(push_constant) uniform PC {
+    uint n;
+    uint k;
+    uint _p0;
+    uint _p1;
+} pc;
+
+// 128 rows x 8 uints (32 bytes) with stride 9 to eliminate SLM bank conflicts (4,608 B total).
+shared uint shR[128][9];
+
+uint pack4_q4_s8(uint nibs4) {
+    // 4 low nibbles (bits 0..15) -> 4 signed int8 (q - 8) packed in uint32, carry-free SWAR!
+    uint u = (nibs4 & 0xFu)
+           | (((nibs4 >> 4u) & 0xFu) << 8u)
+           | (((nibs4 >> 8u) & 0xFu) << 16u)
+           | (((nibs4 >> 12u) & 0xFu) << 24u);
+    return (u + 0x78787878u) ^ 0x80808080u;
+}
+
+void main() {
+    uint t = gl_LocalInvocationID.x; // 0..127
+    uint row0 = gl_WorkGroupID.x * 128u;
+    uint k0 = gl_WorkGroupID.y * 32u;
+    if (row0 >= pc.n || k0 >= pc.k) return;
+
+    uint rglob = row0 + t;
+    uint k16 = pc.k >> 4u;
+    uint ng = pc.k >> 6u;
+    uint ci = k0 >> 4u; // 2 uvec2 chunks = 32 weights
+
+    if (rglob < pc.n) {
+        uint base = rglob * k16 + ci;
+        uvec2 w0 = W16[base + 0u];
+        uvec2 w1 = W16[base + 1u];
+        shR[t][0] = pack4_q4_s8(w0.x);
+        shR[t][1] = pack4_q4_s8(w0.x >> 16u);
+        shR[t][2] = pack4_q4_s8(w0.y);
+        shR[t][3] = pack4_q4_s8(w0.y >> 16u);
+        shR[t][4] = pack4_q4_s8(w1.x);
+        shR[t][5] = pack4_q4_s8(w1.x >> 16u);
+        shR[t][6] = pack4_q4_s8(w1.y);
+        shR[t][7] = pack4_q4_s8(w1.y >> 16u);
+
+        // Write per-64-group scale & (bi + 8*sc) once per group (128 consecutive floats coalesced).
+        if ((k0 & 63u) == 0u) {
+            uint g = k0 >> 6u;
+            uint gi = rglob * ng + g;
+            float sc = bf(SC[gi]);
+            float bi = bf(BI[gi]);
+            W_SC[g * pc.n + rglob] = sc;
+            W_BI8[g * pc.n + rglob] = fma(8.0, sc, bi);
+        }
+    } else {
+        for (uint j = 0u; j < 8u; ++j) shR[t][j] = 0u;
+    }
+
+    barrier();
+
+    // Coalesced 128-byte-wide transposed writes: 32 lanes x 4 bytes = 128 B/row!
+    uint n4 = pc.n >> 2u;
+    uint r4 = t & 31u;
+    uint k_grp = t >> 5u;
+    uint r0 = r4 * 4u;
+    uint col4 = (row0 >> 2u) + r4;
+    if (col4 < n4) {
+        for (uint kh = 0u; kh < 2u; ++kh) {
+            uint kw = k_grp + kh * 4u;
+            uint v0 = shR[r0 + 0u][kw];
+            uint v1 = shR[r0 + 1u][kw];
+            uint v2 = shR[r0 + 2u][kw];
+            uint v3 = shR[r0 + 3u][kw];
+            uint kbase = k0 + kw * 4u;
+            W_KN4[(kbase + 0u) * n4 + col4] = (v0 & 0xFFu) | ((v1 & 0xFFu) << 8u) | ((v2 & 0xFFu) << 16u) | ((v3 & 0xFFu) << 24u);
+            W_KN4[(kbase + 1u) * n4 + col4] = ((v0 >> 8u) & 0xFFu) | (((v1 >> 8u) & 0xFFu) << 8u) | (((v2 >> 8u) & 0xFFu) << 16u) | (((v3 >> 8u) & 0xFFu) << 24u);
+            W_KN4[(kbase + 2u) * n4 + col4] = ((v0 >> 16u) & 0xFFu) | (((v1 >> 16u) & 0xFFu) << 8u) | (((v2 >> 16u) & 0xFFu) << 16u) | (((v3 >> 16u) & 0xFFu) << 24u);
+            W_KN4[(kbase + 3u) * n4 + col4] = (v0 >> 24u) | ((v1 >> 24u) << 8u) | ((v2 >> 24u) << 16u) | ((v3 >> 24u) << 24u);
+        }
+    }
+}
