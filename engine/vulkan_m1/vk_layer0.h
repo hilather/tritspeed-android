@@ -152,6 +152,9 @@ typedef struct TfVkSpv {
     uint32_t pc_bytes;
 } TfVkSpv;
 
+/* Forget the cached TF_VK_AUTO_FLUSH and TF_VK_SPIN_US values so the next use reads the environment again.
+ * Call on engine open, while no other thread is recording or waiting. */
+void tf_vk_l0_reset_env_cache(void);
 void *tf_vk_l0_open(const TfVkSpv *pipes, uint32_t pipe_count);
 /* Open an ephemeral Vulkan context for self-tests / probes: skips NULL-word pipe slots,
  * skips persistent pipeline cache I/O, and uses smaller 16 MB slabs. */
