@@ -6085,11 +6085,18 @@ public final class ChatActivity extends Activity {
             }
         }
         JSONArray prepared = applyVoiceLengthRule(ThinkParser.stripThinkingFromHistory(history));
-        if (depth > 0) {
-            prepared = ChatContext.trimOlderToolResults(prepared, 600);
-        }
         boolean hasAtt = activeTurnHasFile || !activeTurnRgbPaths.isEmpty();
         int promptBudget = EngineSetup.promptBudget(replyTokens, webMaxChars, win, hasAtt);
+        // Tool rounds only append, so each round's prompt extends the last one exactly and the engine can reuse
+        // its cache. Older tool results are cut only when the prompt is over budget, and the cut is saved into the
+        // history, so it happens once rather than rewriting earlier messages every round.
+        if (depth > 0 && ChatContext.estimateAll(prepared) > promptBudget) {
+            JSONArray trimmed = ChatContext.trimOlderToolResults(history, 600);
+            if (trimmed != history) {
+                history = trimmed;
+                prepared = applyVoiceLengthRule(ThinkParser.stripThinkingFromHistory(history));
+            }
+        }
         // Fit first and scan context taint BEFORE deciding whether to inject automatic memory notes.
         JSONArray baseSent = ChatContext.fit(prepared, promptBudget);
         turnGuard.setStrictAfterWebLookup(WebTools.strictAfterLookup(this));
