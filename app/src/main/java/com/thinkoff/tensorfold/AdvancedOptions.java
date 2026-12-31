@@ -663,6 +663,9 @@ final class AdvancedOptions {
         internal.put("TF_VK_DRY_MULT", "Owned by existing Settings (DRY strength)");
         internal.put("TF_VK_DRY_ALLOWED", "Owned by existing Settings (DRY allowed length)");
         internal.put("TF_VK_PIN_PCT", "Owned by existing Settings (Pin most-used experts)");
+        internal.put("TF_VK_CPU_KEEPALIVE", "Owned by existing Settings (Faster replies)");
+        internal.put("TF_VK_CPU_KEEPALIVE_DUTY", "Owned by existing Settings (Faster replies)");
+        internal.put("TF_VK_CPU_KEEPALIVE_PERIOD_US", "Owned by existing Settings (Faster replies)");
         internal.put("TF_VK_CACHE_MB", "Owned by existing Settings (Model memory)");
         internal.put("TF_VK_MTP", "Owned by existing Settings (Guess ahead draft head)");
         internal.put("TF_VK_EXP_Q2", "Owned by existing Settings (Answer quality)");
@@ -805,6 +808,9 @@ final class AdvancedOptions {
             "TF_VK_DRY_MULT",
             "TF_VK_DRY_ALLOWED",
             "TF_VK_PIN_PCT",
+            "TF_VK_CPU_KEEPALIVE",
+            "TF_VK_CPU_KEEPALIVE_DUTY",
+            "TF_VK_CPU_KEEPALIVE_PERIOD_US",
             "TF_VK_CACHE_MB",
             "TF_VK_MTP",
             "TF_VK_EXP_Q2",

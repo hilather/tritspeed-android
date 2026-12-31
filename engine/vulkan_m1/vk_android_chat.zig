@@ -7,6 +7,41 @@ const perf = @import("perf_runtime.zig");
 
 threadlocal var tls_anchor: u8 align(64) = 0;
 var stopped = std.atomic.Value(bool).init(false);
+
+/// Decode clock keepalive for one turn. The helper thread runs while decode runs; any pacer sleep (speed limit or
+/// heat throttle) stops it first, and it restarts once decode resumes if the turn was not stopped. A "too hot"
+/// pause stops the turn, so the turn-end stop covers it.
+const DecodeKeepalive = struct {
+    wanted: bool,
+    on: bool,
+
+    fn begin() DecodeKeepalive {
+        const on = engine_mod.VkQwen4Engine.decodeKeepaliveStart();
+        return .{ .wanted = on, .on = on };
+    }
+
+    /// Idempotent; also called from a defer.
+    fn end(self: *DecodeKeepalive) void {
+        engine_mod.VkQwen4Engine.decodeKeepaliveStop(&self.on);
+        self.wanted = false;
+    }
+
+    fn now(_: *DecodeKeepalive) u64 {
+        return perf.monotonicNowNs({});
+    }
+
+    fn sleep(self: *DecodeKeepalive, ns: u64) void {
+        engine_mod.VkQwen4Engine.decodeKeepaliveStop(&self.on);
+        perf.posixSleepNs({}, ns);
+    }
+
+    fn pace(self: *DecodeKeepalive, pacer: *perf.Pacer, emitted: u32) void {
+        pacer.paceAfterEmit(emitted, &stopped, &perf.global_pace_tps_bits, self, now, sleep);
+        if (self.wanted and !self.on and !stopped.load(.acquire)) {
+            self.on = engine_mod.VkQwen4Engine.decodeKeepaliveStart();
+        }
+    }
+};
 var engine_mu: std.c.pthread_mutex_t = .{};
 var cached_engine: ?*engine_mod.VkQwen4Engine = null;
 var cached_load_sig: u64 = 0;
@@ -712,6 +747,10 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
         chunked_tokens,
         eng.ec.loads - loads_pre,
     });
+    // Opt-in decode clock keepalive (TF_VK_CPU_KEEPALIVE): off during pace/heat sleeps, stopped below at turn end,
+    // and by the defer on error.
+    var keepalive = DecodeKeepalive.begin();
+    defer keepalive.end();
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
@@ -1016,7 +1055,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 spec_mtp_ns += nowNs() - t_mt0;
 
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
-                    pacer.paceAfterEmit(k, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+                    keepalive.pace(&pacer, k);
                 }
                 t_last = nowNs();
                 publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
@@ -1095,7 +1134,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     has_d2 = false;
                 }
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
-                    pacer.paceAfterEmit(2, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+                    keepalive.pace(&pacer, 2);
                 }
                 t_last = nowNs();
                 publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
@@ -1116,7 +1155,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     has_d2 = false;
                 }
                 if (generated.items.len < max_tokens and !isEos(next_tok, eos_im_end, eos_eot)) {
-                    pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+                    keepalive.pace(&pacer, 1);
                 }
                 t_last = nowNs();
                 publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, eng.mtp_accepted - acc0, eng.mtp_rejected - rej0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
@@ -1143,12 +1182,13 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             publishStats(generated.items.len, t_first, t_last, prefill_toks, prefill_ms, 0, 0, eng.ec.hits -| hits0, eng.ec.misses -| misses0, tok_ns[0..n_tok_ns], eng.ec.perm_pinned_count, eng.ec.slots);
             if (step_idx + 1 == max_tokens) break;
             if (eng.pos + 1 >= eng.MAX_CTX) break;
-            pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
+            keepalive.pace(&pacer, 1);
             if (stopped.load(.acquire)) break;
             next_tok = try eng.step(next_tok, true);
             if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
         }
     }
+    keepalive.end();
     if (generated.items.len > 0 or prefill_toks > 0) {
         eng.saveHeatFile(a);
     }

@@ -347,6 +347,14 @@ final class SettingsSheet {
                 speedSw));
         perfCard.addView(innerDivider());
 
+        PhosphorTheme.PhosphorSwitch clockSw = new PhosphorTheme.PhosphorSwitch(
+                activity, EngineSetup.clockHold(activity), false);
+        perfCard.addView(switchRow(
+                "Faster replies (keeps one CPU core busy)",
+                "About 20% faster replies; runs warmer and uses more battery while answering. No effect in Cool mode (off by default)",
+                clockSw));
+        perfCard.addView(innerDivider());
+
         // Pace cap (Auto / Off / Fixed)
         final String[] paceValues = {Pace.MODE_AUTO, Pace.MODE_OFF, Pace.MODE_FIXED};
         final String[] paceNames = {"Auto (default)", "Off (full speed)", "Fixed tok/s"};
@@ -1373,6 +1381,7 @@ final class SettingsSheet {
                     .putString(EngineSetup.PREF_DRAFTER, chosenDrafter)
                     .putBoolean(EngineSetup.PREF_SHOW_SPEED, speedSw.isChecked())
                     .putBoolean(EngineSetup.PREF_COOL_MODE, coolSw.isChecked())
+                    .putBoolean(EngineSetup.PREF_CLOCK_HOLD, clockSw.isChecked())
                     .putString(EngineSetup.PREF_PACE_MODE, chosenPace)
                     .putInt(EngineSetup.PREF_PACE_FIXED_TPS, chosenFixedTps)
                     .putInt(EngineSetup.PREF_CACHE_MB, cacheMb)

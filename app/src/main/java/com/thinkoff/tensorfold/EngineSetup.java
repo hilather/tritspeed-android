@@ -48,6 +48,7 @@ final class EngineSetup {
     static final String PREF_HERETIC = "heretic_edit";           // default true: use the Heretic pack when present
     static final String PREF_PACE_MODE = "pace_mode";            // "auto" | "off" | "fixed"
     static final String PREF_PACE_FIXED_TPS = "pace_fixed_tps";  // 4..30, default 8
+    static final String PREF_CLOCK_HOLD = "decode_clock_hold"; // default false: busy core keeps the CPU clock up
     static final String PREF_COOL_MODE = "cool_mode";            // Item 8: one-tap Cool mode (10 tok/s + 400 ms read pace)
     static final int COOL_FIXED_TPS = 10;
     static final int COOL_READ_PACE_MS = 400;
@@ -321,6 +322,29 @@ final class EngineSetup {
                 : null;
         String reserveVal = extraReserveMb > 0 ? String.valueOf(Math.min(4096, extraReserveMb)) : null;
         return new String[] { cacheVal, reserveVal, "1" };
+    }
+
+    /** Faster replies: a helper thread keeps one CPU core busy during replies so the clock stays up. Off by default. */
+    static boolean clockHold(Context c) {
+        return prefs(c).getBoolean(PREF_CLOCK_HOLD, false);
+    }
+
+    /**
+     * CPU mask for the reply-time clock keepalive: cpu3 (0x8). Measured on the Galaxy S26; harmless on other phones,
+     * where it is still just one spinning thread.
+     */
+    static final String CLOCK_HOLD_CPU_MASK = "8";
+
+    /** Spin 90% of each 20 ms period: holds the clock as well as 100% on the S26 with about 10% less CPU. */
+    static final String CLOCK_HOLD_DUTY_PCT = "90";
+    static final String CLOCK_HOLD_PERIOD_US = "20000";
+
+    /**
+     * Engine values {TF_VK_CPU_KEEPALIVE, TF_VK_CPU_KEEPALIVE_DUTY, TF_VK_CPU_KEEPALIVE_PERIOD_US} when on and Cool
+     * mode is off, or null to leave all three unset.
+     */
+    static String[] clockHoldEnv(boolean on, boolean coolMode) {
+        return on && !coolMode ? new String[] {CLOCK_HOLD_CPU_MASK, CLOCK_HOLD_DUTY_PCT, CLOCK_HOLD_PERIOD_US} : null;
     }
 
     static boolean pinEnabled(Context c) {
@@ -1162,6 +1186,17 @@ final class EngineSetup {
                 baselineSet(baselineTouched, "TF_VK_PIN_PCT", String.valueOf(pinPct(c)));
             } else {
                 baselineUnset(baselineTouched, "TF_VK_PIN_PCT");
+            }
+
+            String[] ka = clockHoldEnv(clockHold(c), coolMode(c));
+            if (ka != null) {
+                baselineSet(baselineTouched, "TF_VK_CPU_KEEPALIVE", ka[0]);
+                baselineSet(baselineTouched, "TF_VK_CPU_KEEPALIVE_DUTY", ka[1]);
+                baselineSet(baselineTouched, "TF_VK_CPU_KEEPALIVE_PERIOD_US", ka[2]);
+            } else {
+                baselineUnset(baselineTouched, "TF_VK_CPU_KEEPALIVE");
+                baselineUnset(baselineTouched, "TF_VK_CPU_KEEPALIVE_DUTY");
+                baselineUnset(baselineTouched, "TF_VK_CPU_KEEPALIVE_PERIOD_US");
             }
 
             String eff = normalizeEffort(reasoningEffort);
