@@ -3406,7 +3406,7 @@ const ExpertCache = struct {
             ec.loads += 1;
         }
         if (use_async) {
-            if (ec.diag_on) ec.diag.notePrefetchIssued(n_enq);
+            if (ec.diag_on) ec.diag.notePrefetchIssued(next_layer, n_enq);
             ec.io_err.store(0, .release);
             ec.cur_gen +%= 1;
             if (ec.cur_gen == 0) ec.cur_gen = 1;
@@ -3435,13 +3435,13 @@ const ExpertCache = struct {
                     if (ec.diag_on and si < sync_keys.len) sync_keys[si] = key;
                 }
                 if (ec.diag_on) {
-                    ec.diag.notePrefetchIssued(n_enq);
+                    ec.diag.notePrefetchIssued(next_layer, n_enq);
                     ec.diag.notePrefetchPollDone();
                     ec.diag.setLastPrefetchKeys(sync_keys[0..@min(n_enq, sync_keys.len)]);
                 }
             } else |_| {
                 if (ec.diag_on) {
-                    ec.diag.notePrefetchIssued(n_enq);
+                    ec.diag.notePrefetchIssued(next_layer, n_enq);
                     ec.diag.notePrefetchPollDone();
                     ec.diag.clearLastPrefetchKeys();
                 }
@@ -11414,8 +11414,9 @@ pub const VkQwen4Engine = struct {
                             const eid = ind[ci * 160 + 80 + ui] & 0xffff;
                             eng.ec.diag.noteSingleHit(Lc, Lc * 256 + eid);
                         }
-                        eng.ec.diag.clearLastPrefetchKeys();
                     }
+                    // The batch for L + 1 may still be unpublished here; the chain ran without it.
+                    if (eng.ec.diag_on) eng.ec.diag.noteLayerPassed(Lc);
                     advance += 1;
                 }
             }

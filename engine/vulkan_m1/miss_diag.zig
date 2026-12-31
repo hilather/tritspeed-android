@@ -187,6 +187,8 @@ pub const MissDiag = struct {
     pf_hits: u64 = 0,
     /// Tracks whether the currently active in-flight background prefetch was already counted as late.
     bg_counted_late: bool = false,
+    /// Target layer of the issued prefetch batch until that layer runs without it (then `maxInt`).
+    inflight_pf_layer: usize = std.math.maxInt(usize),
     /// Keys published by the most recent completed prefetch batch and their target layer.
     last_pf_keys: [MAX_TRACKED_PF_KEYS]usize = @splat(0),
     last_pf_cnt: usize = 0,
@@ -216,7 +218,8 @@ pub const MissDiag = struct {
         self.demand_block_ns += dt_ns;
     }
 
-    pub inline fn notePrefetchIssued(self: *MissDiag, n_experts: usize) void {
+    pub inline fn notePrefetchIssued(self: *MissDiag, layer: usize, n_experts: usize) void {
+        self.inflight_pf_layer = layer;
         self.pf_issued += 1;
         self.pf_experts += n_experts;
         self.bg_counted_late = false;
@@ -257,9 +260,11 @@ pub const MissDiag = struct {
         self.pf_skipped_busy += 1;
     }
 
+    /// Publish a completed prefetch batch so its target layer can credit `pf_hits`. A batch whose layer
+    /// already ran while it was in flight is dropped: it served nothing on the step that issued it.
     pub fn setLastPrefetchKeys(self: *MissDiag, keys: []const usize) void {
         const n = @min(keys.len, MAX_TRACKED_PF_KEYS);
-        if (n == 0) {
+        if (n == 0 or keys[0] / 256 != self.inflight_pf_layer) {
             self.clearLastPrefetchKeys();
             return;
         }
@@ -271,6 +276,13 @@ pub const MissDiag = struct {
     pub inline fn clearLastPrefetchKeys(self: *MissDiag) void {
         self.last_pf_cnt = 0;
         self.last_pf_layer = std.math.maxInt(usize);
+    }
+
+    /// `layer` has all its experts for this step: drop its published batch, or, if that batch is still in
+    /// flight, make its later publication a no-op. Either way it cannot credit hits on a later step.
+    pub inline fn noteLayerPassed(self: *MissDiag, layer: usize) void {
+        if (self.last_pf_layer == layer) self.clearLastPrefetchKeys();
+        if (self.inflight_pf_layer == layer) self.inflight_pf_layer = std.math.maxInt(usize);
     }
 
     pub inline fn hasPendingPrefetchForLayer(self: *const MissDiag, layer: usize) bool {
@@ -290,17 +302,18 @@ pub const MissDiag = struct {
     }
 
     /// Per-layer prefetch-hit check (called ONCE per layer outside the per-expert hit loop).
-    /// Checks all `eids[i]` with `protected[i] >= 0`. When `consume` is true, clears the pending
-    /// prefetch set for `layer` so unused keys never falsely match on a later decode step.
+    /// Checks all `eids[i]` with `protected[i] >= 0`. When `consume` is true, `layer` is done with its
+    /// prefetch batch (published or still in flight), so unused keys never falsely match on a later step.
     pub fn noteLayerHits(self: *MissDiag, layer: usize, eids: []const u32, protected: []const i32, consume: bool) void {
-        if (self.last_pf_cnt == 0 or self.last_pf_layer != layer) return;
-        const n = @min(eids.len, protected.len);
-        for (0..n) |i| {
-            if (protected[i] >= 0) {
-                self.noteSingleHit(layer, layer * 256 + eids[i]);
+        if (self.hasPendingPrefetchForLayer(layer)) {
+            const n = @min(eids.len, protected.len);
+            for (0..n) |i| {
+                if (protected[i] >= 0) {
+                    self.noteSingleHit(layer, layer * 256 + eids[i]);
+                }
             }
         }
-        if (consume) self.clearLastPrefetchKeys();
+        if (consume) self.noteLayerPassed(layer);
     }
 
     /// Per-layer prefetch-hit check for `demandChunk` using `key_to_slot`.
@@ -426,7 +439,7 @@ test "synthetic prefill + decode miss and prefetch trace accounting" {
     d.resetPhase(hits, misses, loads);
 
     // Prefetch #1: issued for layer 3 (2 experts: eids 10 and 11), lands on time.
-    d.notePrefetchIssued(2);
+    d.notePrefetchIssued(3, 2);
     loads += 2;
     d.recordIoNs(2_000_000);
     d.recordBgWorkerNs(2_000_000);
@@ -448,7 +461,7 @@ test "synthetic prefill + decode miss and prefetch trace accounting" {
     // Prefetch #2: issued for layer 4 (1 expert: eid 20), polled LATE at layer 4 (all hits, no wait),
     // skipped busy at layer 4, then polled AGAIN at layer 5 when finally done!
     // Regression check (PR 79 double-counting bug): must count late ONCE and landed ZERO times!
-    d.notePrefetchIssued(1);
+    d.notePrefetchIssued(4, 1);
     loads += 1;
     d.notePrefetchPollLate();
     d.notePrefetchSkippedBusy();
@@ -456,12 +469,12 @@ test "synthetic prefill + decode miss and prefetch trace accounting" {
     d.notePrefetchPollDone(); // completes later -> must NOT also increment pf_landed!
 
     // Prefetch #3: issued for layer 6 (1 expert), drained directly via waitBgPrefetch while still running.
-    d.notePrefetchIssued(1);
+    d.notePrefetchIssued(6, 1);
     loads += 1;
     d.notePrefetchWaitDone(false, 500_000); // 0.5 ms bg wait, counted late once
 
     // Prefetch #4: issued for layer 7 (1 expert), drained directly via waitBgPrefetch after already done.
-    d.notePrefetchIssued(1);
+    d.notePrefetchIssued(7, 1);
     loads += 1;
     d.notePrefetchWaitDone(true, 10_000); // 0.01 ms trivial drain, counted landed once
 
@@ -502,6 +515,47 @@ test "synthetic prefill + decode miss and prefetch trace accounting" {
     try std.testing.expect(std.mem.indexOf(u8, sum_line, "pf(land/late/skip/iss/hit)=2/2/1/4/1") != null);
     try std.testing.expect(std.mem.indexOf(u8, sum_line, "] pre[") != null);
     try std.testing.expect(std.mem.indexOf(u8, sum_line, "BITCOS") == null);
+}
+
+test "prefetch batch published after its layer ran is never credited later" {
+    const key = 3 * 256 + 10;
+    var d: MissDiag = .{};
+
+    // Batch for layer 3 is still running when layer 3 finds every pick resident (stepPair, n_rem == 0).
+    d.notePrefetchIssued(3, 1);
+    d.notePrefetchPollLate();
+    d.noteLayerHits(3, &[_]u32{ 1, 2 }, &[_]i32{ 7, 8 }, true);
+    // A later layer's poll publishes it; the next visit to layer 3 must not credit it.
+    d.notePrefetchPollDone();
+    d.setLastPrefetchKeys(&[_]usize{key});
+    try std.testing.expect(!d.hasPendingPrefetchForLayer(3));
+    d.noteLayerHits(3, &[_]u32{10}, &[_]i32{5}, true);
+    try std.testing.expectEqual(@as(u64, 0), d.pf_hits);
+
+    // Same when a GPU chain ran layer 3 (no noteLayerHits), and the end-of-step wait publishes.
+    d.notePrefetchIssued(3, 1);
+    d.noteLayerPassed(3);
+    d.notePrefetchWaitDone(true, 0);
+    d.setLastPrefetchKeys(&[_]usize{key});
+    d.noteLayerHits(3, &[_]u32{10}, &[_]i32{5}, true);
+    try std.testing.expectEqual(@as(u64, 0), d.pf_hits);
+
+    // A layer that waits for its late batch (n_rem > 0, consume = false) still gets the credit, once.
+    d.notePrefetchIssued(3, 1);
+    d.notePrefetchPollLate();
+    d.noteLayerHits(3, &[_]u32{ 1, 10 }, &[_]i32{ 7, -1 }, false);
+    d.setLastPrefetchKeys(&[_]usize{key});
+    d.noteLayerHits(3, &[_]u32{ 1, 10 }, &[_]i32{ 7, 5 }, true);
+    try std.testing.expectEqual(@as(u64, 1), d.pf_hits);
+    d.noteLayerHits(3, &[_]u32{10}, &[_]i32{5}, true);
+    try std.testing.expectEqual(@as(u64, 1), d.pf_hits);
+
+    // Passing another layer does not drop the batch in flight.
+    d.notePrefetchIssued(4, 1);
+    d.noteLayerPassed(3);
+    d.setLastPrefetchKeys(&[_]usize{4 * 256 + 20});
+    d.noteLayerHits(4, &[_]u32{20}, &[_]i32{9}, true);
+    try std.testing.expectEqual(@as(u64, 2), d.pf_hits);
 }
 
 test "host bit-identical logits and cache state with MissDiag OFF vs ON" {
@@ -750,7 +804,7 @@ test "host bit-identical logits and cache state with MissDiag OFF vs ON" {
                                 // Alternate on-time (+1) and late (+2) completions deterministically.
                                 bg_done_at_step = global_step + (if ((t + L) % 3 == 0) @as(usize, 2) else @as(usize, 1));
                                 loads += 1;
-                                if (diag_on) diag.notePrefetchIssued(1);
+                                if (diag_on) diag.notePrefetchIssued(L + 1, 1);
                             }
                         }
                     }
