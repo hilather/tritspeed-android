@@ -93,9 +93,58 @@ final class EngineSetup {
         pendingEngineReload = false;
     }
 
-    /** The chat screen's preferences (Activity.getPreferences uses the activity's class name). */
+    /** Old file name: right only while the app id matched the code package (com.thinkoff.tensorfold). */
+    static final String LEGACY_PREFS_NAME = "ChatActivity";
+    private static final String PREF_LEGACY_MERGED = "legacy_chat_prefs_merged_v1";
+    private static volatile boolean legacyMergeChecked;
+
+    /**
+     * The file {@code ChatActivity.getPreferences(0)} uses, which is where the Settings sheet saves: Android names it
+     * after the activity's class with the app id prefix removed, so under the io.hilather.tritspeed app id it is the
+     * full class name. Reading a fixed "ChatActivity" file there meant no Settings choice reached the engine.
+     */
+    static String chatPrefsName(String packageName) {
+        String cls = EngineSetup.class.getPackage().getName() + ".ChatActivity";
+        if (packageName != null && cls.length() > packageName.length() && cls.startsWith(packageName)
+                && cls.charAt(packageName.length()) == '.') {
+            return cls.substring(packageName.length() + 1);
+        }
+        return cls;
+    }
+
+    /** The chat screen's preferences: the same file as ChatActivity.getPreferences(0). */
     static SharedPreferences prefs(Context c) {
-        return c.getSharedPreferences("ChatActivity", Context.MODE_PRIVATE);
+        String name = chatPrefsName(c.getPackageName());
+        SharedPreferences p = c.getSharedPreferences(name, Context.MODE_PRIVATE);
+        if (!legacyMergeChecked) mergeLegacyPrefs(c, name, p);
+        return p;
+    }
+
+    /**
+     * One-time copy of keys that only exist in the old file (values the engine side wrote there, such as measured
+     * prompt speeds and cache sizes). A key already in the Settings file keeps its value.
+     */
+    private static synchronized void mergeLegacyPrefs(Context c, String name, SharedPreferences p) {
+        if (legacyMergeChecked) return;
+        legacyMergeChecked = true;
+        if (LEGACY_PREFS_NAME.equals(name) || p.getBoolean(PREF_LEGACY_MERGED, false)) return;
+        SharedPreferences old = c.getSharedPreferences(LEGACY_PREFS_NAME, Context.MODE_PRIVATE);
+        SharedPreferences.Editor e = p.edit();
+        for (Map.Entry<String, ?> kv : old.getAll().entrySet()) {
+            String k = kv.getKey();
+            Object v = kv.getValue();
+            if (p.contains(k) || v == null) continue;
+            if (v instanceof Boolean) e.putBoolean(k, (Boolean) v);
+            else if (v instanceof Integer) e.putInt(k, (Integer) v);
+            else if (v instanceof Long) e.putLong(k, (Long) v);
+            else if (v instanceof Float) e.putFloat(k, (Float) v);
+            else if (v instanceof String) e.putString(k, (String) v);
+            else if (v instanceof java.util.Set) {
+                @SuppressWarnings("unchecked") java.util.Set<String> set = (java.util.Set<String>) v;
+                e.putStringSet(k, set);
+            }
+        }
+        e.putBoolean(PREF_LEGACY_MERGED, true).apply();
     }
 
     /**
