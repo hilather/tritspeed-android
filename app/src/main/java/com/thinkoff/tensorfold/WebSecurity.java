@@ -710,20 +710,36 @@ final class WebSecurity {
      * Detects likely captive portals, login walls, or useless HTML error interstitials on HTTP 200 responses.
      */
     static boolean isCaptiveOrLoginPage(String rawHtml, String extractedText) {
+        return pageRefusalKind(rawHtml, extractedText) != null;
+    }
+
+    /** Why a fetched page has nothing to read: one of the REFUSAL_* kinds, or null for a readable page. */
+    static final String REFUSAL_EMPTY = "empty page";
+    static final String REFUSAL_CAPTIVE = "captive portal";
+    static final String REFUSAL_LOGIN = "login wall";
+    static final String REFUSAL_BOT_CHECK = "bot check";
+
+    static String pageRefusalKind(String rawHtml, String extractedText) {
         String text = extractedText == null ? "" : extractedText.trim();
-        if (text.length() < 40) return true;
         String lowerHtml = rawHtml == null ? "" : rawHtml.toLowerCase(Locale.ROOT);
-        if (PASSWORD_INPUT.matcher(lowerHtml).find() && text.length() < 500) return true;
         String lowerText = text.toLowerCase(Locale.ROOT);
-        if (text.length() < 300 && (lowerText.contains("sign in to wi-fi")
-                || lowerText.contains("captive portal")
-                || lowerText.contains("enable javascript")
+        if (text.length() < 300 && (lowerText.contains("sign in to wi-fi") || lowerText.contains("captive portal"))) {
+            return REFUSAL_CAPTIVE;
+        }
+        if (PASSWORD_INPUT.matcher(lowerHtml).find() && text.length() < 500) return REFUSAL_LOGIN;
+        if (text.length() < 300 && (lowerText.contains("enable javascript")
                 || lowerText.contains("checking your browser")
                 || lowerText.contains("access denied")
                 || lowerText.contains("just a moment"))) {
-            return true;
+            return REFUSAL_BOT_CHECK;
         }
-        return false;
+        if (text.length() < 40) return REFUSAL_EMPTY;
+        return null;
+    }
+
+    /** Refusals that mean the site turns away automated readers (worth remembering), not a passing empty page. */
+    static boolean isSiteRefusal(String kind) {
+        return REFUSAL_LOGIN.equals(kind) || REFUSAL_BOT_CHECK.equals(kind);
     }
 
     // ---------- Verified Source & Turn Taint Guard ----------
