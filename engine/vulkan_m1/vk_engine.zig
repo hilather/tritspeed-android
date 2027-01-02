@@ -178,6 +178,9 @@ const c = struct {
     pub const VK_PIPE_ROUTER_LOGITS_M2_DUAL: u32 = 158;
     pub const VK_PIPE_ROUTE_TOPK_M2_DUAL: u32 = 159;
     pub const VK_PIPE_P953_GEMV_SN_INJ_M2: u32 = 160;
+    pub const VK_PIPE_P953_GEMV_M2_V3: u32 = 161;
+    pub const VK_PIPE_P953_GEMV_SN_M2_V3: u32 = 162;
+    pub const VK_PIPE_HC_UP_MIX_P953_M2_V3: u32 = 163;
 
     pub const TfVkSpv = batch_selftest.TfVkSpv;
 
@@ -392,6 +395,9 @@ const spv_p953_gemv_rot512_m2_lora align(4) = @embedFile("shaders/spv/p953_gemv_
 const spv_router_logits_m2_dual align(4) = @embedFile("shaders/spv/router_logits_m2_dual.spv").*;
 const spv_route_topk_m2_dual align(4) = @embedFile("shaders/spv/route_topk_m2_dual.spv").*;
 const spv_p953_gemv_sn_inj_m2 align(4) = @embedFile("shaders/spv/p953_gemv_sn_inj_m2.spv").*;
+const spv_p953_gemv_m2_v3 align(4) = @embedFile("shaders/spv/p953_gemv_m2_v3.spv").*;
+const spv_p953_gemv_sn_m2_v3 align(4) = @embedFile("shaders/spv/p953_gemv_sn_m2_v3.spv").*;
+const spv_hc_up_mix_p953_m2_v3 align(4) = @embedFile("shaders/spv/hc_up_mix_p953_m2_v3.spv").*;
 
 fn spv(bytes: anytype, bindings: u32, pc_bytes: u32) c.TfVkSpv {
     return .{ .words = @ptrCast(@alignCast(bytes)), .byte_len = bytes.len, .binding_count = bindings, .pc_bytes = pc_bytes };
@@ -4443,7 +4449,13 @@ fn profileOn() bool {
     return profile_on == 1;
 }
 fn stepTimingOn() bool {
-    if (step_timing_on < 0) step_timing_on = if (std.c.getenv("TF_VK_STEP_TIMING") != null) 1 else 0;
+    if (step_timing_on < 0) {
+        const st_env = std.c.getenv("TF_VK_STEP_TIMING");
+        const kp_env = std.c.getenv("TF_VK_KERNEL_PROF");
+        const st_on = (st_env != null and std.mem.span(st_env.?).len > 0 and std.mem.span(st_env.?)[0] != '0');
+        const kp_on = (kp_env != null and std.mem.span(kp_env.?).len > 0 and std.mem.span(kp_env.?)[0] != '0');
+        step_timing_on = if (st_on or kp_on) 1 else 0;
+    }
     return step_timing_on == 1;
 }
 inline fn loraTimingOn(eng: *const VkQwen4Engine) bool {
@@ -5301,6 +5313,7 @@ pub const VkQwen4Engine = struct {
     body_on: bool = false,
     body_all_ts: bool = false,
     p953_legacy: bool = false,
+    p953_v3: bool = false,
     p953_gemv_v2: u8 = 1,
     p953_sn_v2: u8 = 2,
     p953_fuse_hc_up: bool = false,
@@ -5561,6 +5574,9 @@ pub const VkQwen4Engine = struct {
             spv(&spv_router_logits_m2_dual, 7, 12),
             spv(&spv_route_topk_m2_dual, 6, 84),
             spv(&spv_p953_gemv_sn_inj_m2, 7, 28),
+            spv(&spv_p953_gemv_m2_v3, 4, 24),
+            spv(&spv_p953_gemv_sn_m2_v3, 4, 24),
+            spv(&spv_hc_up_mix_p953_m2_v3, 5, 12),
         };
         const pipe_names = [_][*:0]const u8{
             "hc_wb_norm", "q8_gemv", "bf16_gemv", "hc_up_mix", "gdn_front", "gdn_recur",
@@ -5601,6 +5617,7 @@ pub const VkQwen4Engine = struct {
             "p953_gemv_sn64_mb_r2", "p953_gemv_sn64_mb_r2_sg64", "hc_up_mix_p953_m2_fast",
             "moe_rot_sc_dn_m2", "hc_wb_norm_rot_combine", "p953_gemv_rot512_m2_lora",
             "router_logits_m2_dual", "route_topk_m2_dual", "p953_gemv_sn_inj_m2",
+            "p953_gemv_m2_v3", "p953_gemv_sn_m2_v3", "hc_up_mix_p953_m2_v3",
         };
         comptime {
             std.debug.assert(pipe_names.len == pipes.len);
@@ -5738,8 +5755,9 @@ pub const VkQwen4Engine = struct {
         const p953_legacy: bool = envP953Bool("TF_VK_P953_LEGACY", false);
         const p953_fast_def: bool = !p953_legacy;
         const p953_fuse_v2_req: bool = !p953_legacy and envP953Bool("TF_VK_P953_FUSE_V2", false);
-        const p953_gemv_v2: u8 = envP953U8("TF_VK_P953_GEMV_V2", if (p953_fast_def) 1 else 0, 2);
-        const p953_sn_v2: u8 = envP953U8("TF_VK_P953_SN_V2", if (p953_fast_def) 2 else 0, 2);
+        const p953_v3: bool = !p953_legacy and envP953Bool("TF_VK_P953_V3", false);
+        const p953_gemv_v2: u8 = envP953U8("TF_VK_P953_GEMV_V2", if (p953_v3) 3 else if (p953_fast_def) 1 else 0, 3);
+        const p953_sn_v2: u8 = envP953U8("TF_VK_P953_SN_V2", if (p953_v3 and !p953_fuse_v2_req) 3 else if (p953_fast_def) 2 else 0, 3);
         const p953_fuse_hc_up: bool = envP953Bool("TF_VK_P953_FUSE_HC_UP", p953_fuse_v2_req);
         const p953_fuse_mlp_rot: bool = envP953Bool("TF_VK_P953_FUSE_MLP_ROT", p953_fast_def);
         const p953_sh_v2: bool = envP953Bool("TF_VK_P953_SH_V2", p953_fast_def);
@@ -5765,6 +5783,9 @@ pub const VkQwen4Engine = struct {
                 if (p953_esc4) {
                     if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_ESC4) != 0 or
                         c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_ESC4_M2) != 0) return error.VkPipeCompileFailed;
+                } else if (p953_gemv_v2 == 3) {
+                    if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_V2) != 0 or
+                        c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_M2_V3) != 0) return error.VkPipeCompileFailed;
                 } else if (p953_gemv_v2 == 2) {
                     if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_V2) != 0 or
                         c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_M2_V2) != 0) return error.VkPipeCompileFailed;
@@ -5772,13 +5793,17 @@ pub const VkQwen4Engine = struct {
                     if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_V2) != 0 or
                         c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_M2_4R) != 0) return error.VkPipeCompileFailed;
                 }
-                if (p953_sn_v2 == 2) {
+                if (p953_sn_v2 == 3) {
+                    if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_SN_M2_V3) != 0) return error.VkPipeCompileFailed;
+                } else if (p953_sn_v2 == 2) {
                     if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_SN_M2_V2) != 0) return error.VkPipeCompileFailed;
                 } else if (p953_sn_v2 == 1) {
                     if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_P953_GEMV_SN_M2_1R) != 0) return error.VkPipeCompileFailed;
                 }
                 if (p953_fuse_hc_up) {
                     if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_HC_UP_MIX_P953_M2_V2) != 0) return error.VkPipeCompileFailed;
+                } else if (p953_v3) {
+                    if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_HC_UP_MIX_P953_M2_V3) != 0) return error.VkPipeCompileFailed;
                 } else if (p953_fast_def) {
                     if (c.tf_vk_l0_compile_pipe(vk, c.VK_PIPE_HC_UP_MIX_P953_M2_FAST) != 0) return error.VkPipeCompileFailed;
                 }
@@ -5801,12 +5826,13 @@ pub const VkQwen4Engine = struct {
                     }
                 }
                 std.debug.print(
-                    "VK_TERNARY_BODY loaded: {s} ({d} matrices, {d} sign vectors, legacy={d} gemv_v2={d} sn_v2={d} fuse_hc_up={d} fuse_mlp_rot={d} fuse_v2={d} sh_v2={d} rot2048_v2={d} lora_ovl={d} sn64_mb={d} deep_chain={d} esc4={d})\n",
+                    "VK_TERNARY_BODY loaded: {s} ({d} matrices, {d} sign vectors, legacy={d} v3={d} gemv_v2={d} sn_v2={d} fuse_hc_up={d} fuse_mlp_rot={d} fuse_v2={d} sh_v2={d} rot2048_v2={d} lora_ovl={d} sn64_mb={d} deep_chain={d} esc4={d})\n",
                     .{
                         tb_s,
                         body_pack_opt.?.hdr.n_matrices,
                         body_pack_opt.?.hdr.n_signs,
                         @intFromBool(p953_legacy),
+                        @intFromBool(p953_v3),
                         p953_gemv_v2,
                         p953_sn_v2,
                         @intFromBool(p953_fuse_hc_up),
@@ -7576,6 +7602,7 @@ pub const VkQwen4Engine = struct {
             .body_on = body_on,
             .body_all_ts = body_all_ts,
             .p953_legacy = p953_legacy,
+            .p953_v3 = p953_v3,
             .p953_gemv_v2 = p953_gemv_v2,
             .p953_sn_v2 = p953_sn_v2,
             .p953_fuse_hc_up = p953_fuse_hc_up,
@@ -8715,10 +8742,19 @@ pub const VkQwen4Engine = struct {
 
     pub fn kprofReset(eng: *VkQwen4Engine) void {
         c.tf_vk_l0_kprof_reset(eng.vk);
+        if (stepTimingOn()) {
+            step_timing = .{};
+            lora_timing = .{};
+        }
     }
 
     pub fn kprofDump(eng: *VkQwen4Engine, label: [*:0]const u8, steps: u64) void {
         c.tf_vk_l0_kprof_dump(eng.vk, label, steps);
+        if (stepTimingOn() and step_timing.steps > 0) {
+            step_timing.report();
+            step_timing = .{};
+            lora_timing = .{};
+        }
     }
 
     pub fn getVkCounts(eng: *const VkQwen4Engine) struct { dispatches: u64, barriers: u64, submits: u64 } {
@@ -8745,6 +8781,7 @@ pub const VkQwen4Engine = struct {
     inline fn p953GemvM2Pipe(eng: *const VkQwen4Engine) u32 {
         if (eng.p953_esc4) return c.VK_PIPE_P953_GEMV_ESC4_M2;
         return switch (eng.p953_gemv_v2) {
+            3 => c.VK_PIPE_P953_GEMV_M2_V3,
             2 => c.VK_PIPE_P953_GEMV_M2_V2,
             1 => c.VK_PIPE_P953_GEMV_M2_4R,
             else => c.VK_PIPE_P953_GEMV_M2,
@@ -8752,7 +8789,7 @@ pub const VkQwen4Engine = struct {
     }
 
     inline fn p953GemvM2Is8r(eng: *const VkQwen4Engine) bool {
-        return !eng.p953_esc4 and eng.p953_gemv_v2 == 2;
+        return !eng.p953_esc4 and (eng.p953_gemv_v2 == 2 or eng.p953_gemv_v2 == 3);
     }
 
     inline fn p953GemvM2Grid(eng: *const VkQwen4Engine, n: u32) u32 {
@@ -8761,6 +8798,7 @@ pub const VkQwen4Engine = struct {
 
     inline fn p953GemvSnM2Pipe(eng: *const VkQwen4Engine) u32 {
         return switch (eng.p953_sn_v2) {
+            3 => c.VK_PIPE_P953_GEMV_SN_M2_V3,
             2 => c.VK_PIPE_P953_GEMV_SN_M2_V2,
             1 => c.VK_PIPE_P953_GEMV_SN_M2_1R,
             else => c.VK_PIPE_P953_GEMV_SN_M2,
@@ -8768,7 +8806,11 @@ pub const VkQwen4Engine = struct {
     }
 
     inline fn p953GemvSnM2Grid(eng: *const VkQwen4Engine, n: u32) u32 {
-        return if (eng.p953_sn_v2 == 2) (n + 1) / 2 else n;
+        return switch (eng.p953_sn_v2) {
+            3 => (n + 3) / 4,
+            2 => (n + 1) / 2,
+            else => n,
+        };
     }
 
     inline fn p953ShGuaM2Pipe(eng: *const VkQwen4Engine) u32 {
@@ -8788,6 +8830,7 @@ pub const VkQwen4Engine = struct {
     }
 
     inline fn p953HcUpUnfusedM2Pipe(eng: *const VkQwen4Engine) u32 {
+        if (eng.p953_v3) return c.VK_PIPE_HC_UP_MIX_P953_M2_V3;
         return if (!eng.p953_legacy) c.VK_PIPE_HC_UP_MIX_P953_M2_FAST else c.VK_PIPE_HC_UP_MIX_P953_M2;
     }
 
@@ -11530,6 +11573,7 @@ pub const VkQwen4Engine = struct {
         const body_lora_ovl = body_ts and eng.p953_lora_ovl;
         const body_gemv_8r = body_ts and eng.p953GemvM2Is8r();
         const body_sn_2r = body_ts and (eng.p953_sn_v2 == 2);
+        const body_sn_4r = body_ts and (eng.p953_sn_v2 == 3);
         const body_fuse_v2 = body_ts and eng.p953_fuse_v2 and body_sn_2r and eng.S == 4 and eng.D == 2048 and eng.MI == 512 and eng.LR == 256 and eng.ts_rot_in == 128 and eng.ts_rot_mid == 128;
         const body_sh_dn_8r = body_ts and ((eng.p953_sh_v2 and eng.s_body_rot_sh_act >= 0) or body_fuse_v2);
         const body_mlp_rot = body_ts and eng.canFuseP953MlpRot(ls) and eng.canFuseP953MlpRot(ls_next);
@@ -11571,7 +11615,8 @@ pub const VkQwen4Engine = struct {
                 (if (body_sn_2r) @as(u32, 16) else 0) |
                 (if (body_fuse_hc_up) @as(u32, 32) else 0) |
                 (if (body_sh_dn_8r) @as(u32, 64) else 0) |
-                (if (body_fuse_v2) @as(u32, 128) else 0),
+                (if (body_fuse_v2) @as(u32, 128) else 0) |
+                (if (body_sn_4r) @as(u32, 256) else 0),
             .lm_spec_gx = 0,
             .attn_rot_gx = attn_out_dim / 2048,
         };
@@ -11847,6 +11892,7 @@ pub const VkQwen4Engine = struct {
         const body_fuse_hc_up = body_ts and eng.p953_fuse_hc_up;
         const body_gemv_8r = body_ts and eng.p953GemvM2Is8r();
         const body_sn_2r = body_ts and (eng.p953_sn_v2 == 2);
+        const body_sn_4r = body_ts and (eng.p953_sn_v2 == 3);
         const body_fuse_v2 = body_ts and eng.p953_fuse_v2 and body_sn_2r and eng.S == 4 and eng.D == 2048 and eng.MI == 512 and eng.LR == 256 and eng.ts_rot_in == 128 and eng.ts_rot_mid == 128;
         const body_sh_dn_8r = body_ts and ((eng.p953_sh_v2 and eng.s_body_rot_sh_act >= 0) or body_fuse_v2);
         const body_mlp_rot = body_ts and eng.canFuseP953MlpRot(ls);
@@ -11888,7 +11934,8 @@ pub const VkQwen4Engine = struct {
                 (if (body_sn_2r) @as(u32, 16) else 0) |
                 (if (body_fuse_hc_up) @as(u32, 32) else 0) |
                 (if (body_sh_dn_8r) @as(u32, 64) else 0) |
-                (if (body_fuse_v2) @as(u32, 128) else 0),
+                (if (body_fuse_v2) @as(u32, 128) else 0) |
+                (if (body_sn_4r) @as(u32, 256) else 0),
             .lm_spec_gx = (eng.lm_spec_count + 1) / 2,
             .attn_rot_gx = 0,
         };

@@ -716,6 +716,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     eng.kprofDump("prefill", prefill_toks);
     eng.kprofReset();
     const dec_cnt0 = eng.getVkCounts();
+    const dec_hits0 = eng.ec.hits;
+    const dec_misses0 = eng.ec.misses;
+    const dec_loads0 = eng.ec.loads;
+    var dec_steps: u64 = 0;
+    var dec_sha_ns: u64 = 0;
 
     var generated: std.ArrayList(u32) = .empty;
     defer generated.deinit(a);
@@ -1069,9 +1074,14 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                 try eng.stepPair(next_tok, draft_tok, null, true)
             else
                 try eng.stepPair(next_tok, next_tok, false, true);
+            dec_steps += 1;
 
             const logits_all = eng.b_logits.asU16();
-            if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
+            if (do_sha) {
+                const t_sha0 = nowNs();
+                sha.update(std.mem.sliceAsBytes(logits_all[0..eng.VOCAB]));
+                dec_sha_ns += nowNs() - t_sha0;
+            }
 
             if (pr.accepted) {
                 // draft_tok == pr.id0 (already verified non-EOS and within max_tokens!)
@@ -1083,7 +1093,11 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
                     tok_ns[n_tok_ns] = t_last;
                     n_tok_ns += 1;
                 }
-                if (do_sha) sha.update(std.mem.sliceAsBytes(logits_all[eng.VOCAB .. 2 * eng.VOCAB]));
+                if (do_sha) {
+                    const t_sha1 = nowNs();
+                    sha.update(std.mem.sliceAsBytes(logits_all[eng.VOCAB .. 2 * eng.VOCAB]));
+                    dec_sha_ns += nowNs() - t_sha1;
+                }
                 if (chain_probe and has_d2) {
                     chain_d2_tot += 1;
                     if (chain_d2 == pr.id1) chain_d2_hit += 1;
@@ -1156,7 +1170,12 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
             pacer.paceAfterEmit(1, &stopped, &perf.global_pace_tps_bits, {}, perf.monotonicNowNs, perf.posixSleepNs);
             if (stopped.load(.acquire)) break;
             next_tok = try eng.step(next_tok, true);
-            if (do_sha) sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+            dec_steps += 1;
+            if (do_sha) {
+                const t_sha2 = nowNs();
+                sha.update(std.mem.sliceAsBytes(eng.b_logits.asU16()[0..eng.VOCAB]));
+                dec_sha_ns += nowNs() - t_sha2;
+            }
         }
     }
     if (generated.items.len > 0 or prefill_toks > 0) {
@@ -1198,6 +1217,17 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     });
     eng.kprofDump("decode", if (gen_n > 1) gen_n - 1 else gen_n);
     const dec_ms = if (t_last > t_first) (t_last - t_first) / 1_000_000 else 0;
+    const dec_hits = eng.ec.hits -| dec_hits0;
+    const dec_misses = eng.ec.misses -| dec_misses0;
+    const dec_loads = eng.ec.loads -| dec_loads0;
+    std.debug.print("VK_DECODE_WALL steps={d} decode_ms={d} sha_ms={d:.2} decode_hits={d} decode_misses={d} decode_loads={d}\n", .{
+        dec_steps,
+        dec_ms,
+        @as(f64, @floatFromInt(dec_sha_ns)) / 1e6,
+        dec_hits,
+        dec_misses,
+        dec_loads,
+    });
     const dec_tps: f64 = if (gen_n > 1 and dec_ms > 0) @as(f64, @floatFromInt(gen_n - 1)) * 1000.0 / @as(f64, @floatFromInt(dec_ms)) else 0.0;
     const t_acc = eng.mtp_accepted - acc0;
     const t_rej = eng.mtp_rejected - rej0;

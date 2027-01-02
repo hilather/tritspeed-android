@@ -34,7 +34,7 @@ layout(push_constant) uniform PC {
     uint sc_gu_gx;    // max_gu_rank / 32 (0 when layer has no sidecars)
     uint sc_dn_gx;    // max_dn_rank / 2  (0 when layer has no sidecars)
     uint lora_rank;   // LoRA max rank (0 when TF_VK_LORA is unset)
-    uint body_flags;  // bit 0: body_ts; bit 1: head_ts; bit 2: gemv_8r(wout); bit 3: fuse_mlp_rot; bit 4: sn_2r; bit 5: fuse_hc_up; bit 6: sh_dn_8r; bit 7: fuse_v2
+    uint body_flags;  // bit 0: body_ts; bit 1: head_ts; bit 2: gemv_8r(wout); bit 3: fuse_mlp_rot; bit 4: sn_2r; bit 5: fuse_hc_up; bit 6: sh_dn_8r; bit 7: fuse_v2; bit 8: sn_4r
     uint lm_spec_gx;  // (n_spec + 1) / 2 for P2731 special head rows
     uint attn_rot_gx; // attn_out_dim / 2048 (e.g. 4096 / 2048 = 2)
 } pc;
@@ -106,6 +106,7 @@ void main() {
     bool p953_fuse_hc_up = (pc.body_flags & 32u) != 0u;
     bool p953_sh_dn_8r = (pc.body_flags & 64u) != 0u;
     bool p953_fuse_v2 = (pc.body_flags & 128u) != 0u;
+    bool p953_sn_4r = (pc.body_flags & 256u) != 0u;
 
     if (ok && n_uniq > 0u) {
         uint ubase = pc.slot * 16u;
@@ -155,7 +156,8 @@ void main() {
             set_ind(base,  5u, (body_ts && !p953_gemv_8r) ? ((pc.D + 3u) / 4u) : ((pc.D + 7u) / 8u), 1u, 1u); // wout_m2
             set_ind(base,  6u, pc.D / 128u,              2u,              1u); // combine_m2
             set_ind(base,  7u, pc.S,                     2u,              1u); // hc_wb_norm_m2
-            uint down_gx = (body_ts && p953_sn_2r) ? ((pc.LR + 1u) / 2u) : pc.LR;
+            uint down_gx = (body_ts && p953_sn_4r) ? ((pc.LR + 3u) / 4u)
+                         : ((body_ts && p953_sn_2r) ? ((pc.LR + 1u) / 2u) : pc.LR);
             if (body_ts && p953_fuse_v2 && pc.layer != 39u) down_gx += pc.S;
             set_ind(base,  8u, down_gx,                  1u,              1u); // down_m2 (+inj_m2 when fuse_v2 && layer<39)
             set_ind(base,  9u, pc.S,                     1u,              1u); // inj_m2

@@ -101,7 +101,7 @@ static int l0_pipe_is_lazy(uint32_t pipe_id) {
            (pipe_id >= VK_PIPE_LORA_A_PAIR && pipe_id <= VK_PIPE_GDN_RECUR_M2_LORA) ||
            (pipe_id >= VK_PIPE_P953_GEMV && pipe_id <= VK_PIPE_SHARED_GUA_P953_LORA) ||
            (pipe_id >= VK_PIPE_TS_GATE_UP_M2_BC && pipe_id <= VK_PIPE_TS_DOWN_MB_SC_BC) ||
-           (pipe_id >= VK_PIPE_HC_WB_NORM_ROT_LORA && pipe_id <= VK_PIPE_P953_GEMV_SN_INJ_M2);
+           (pipe_id >= VK_PIPE_HC_WB_NORM_ROT_LORA && pipe_id <= VK_PIPE_HC_UP_MIX_P953_M2_V3);
 }
 
 static void *l0_pipe_worker(void *arg) {
@@ -237,6 +237,15 @@ typedef struct {
     uint64_t kprof_barriers;
     uint64_t kprof_dispatches;
     uint64_t kprof_dropped;
+    /* Host wall-clock breakdown inside the kprof window (nanoseconds, CLOCK_MONOTONIC). */
+    uint64_t kprof_window_t0_ns;
+    uint64_t kprof_rec_t0_ns;
+    uint64_t kprof_rec_aux_t0_ns;
+    uint64_t kprof_rec_ns;
+    uint64_t kprof_submit_cpu_ns;
+    uint64_t kprof_fence_wait_ns;
+    uint64_t kprof_harvest_ns;
+    uint64_t kprof_aux_submits;
     const char *kprof_names[MAX_PIPES];
 } VkCtx;
 
@@ -1116,6 +1125,7 @@ static void *l0_open_internal(const TfVkSpv *pipes, uint32_t pipe_count, int eph
                 c->kprof_aux_cap = aux_cap;
                 c->kprof_on = 1;
                 c->kprof_serialize = (atoi(kpe) >= 2) ? 1 : 0;
+                c->kprof_window_t0_ns = l0_now_ns();
                 fprintf(stderr, "VK_KPROF enabled mode=%d cap=%u aux_cap=%u ts_period=%.3fns\n",
                         c->kprof_serialize ? 2 : 1, cap, aux_cap, c->ts_period);
             } else {
@@ -1269,6 +1279,7 @@ int32_t tf_vk_l0_make_set(void *opaque, uint32_t pipe_id, const int32_t *buf_ids
 int tf_vk_l0_begin(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
+    if (c->kprof_on) c->kprof_rec_t0_ns = l0_now_ns();
     c->cur_cmd = c->cmd;
     if (vkResetCommandBuffer(c->cur_cmd, 0) != VK_SUCCESS) return -1;
     VkCommandBufferBeginInfo bi = {
@@ -1297,6 +1308,7 @@ int tf_vk_l0_begin(void *opaque) {
 int tf_vk_l0_begin_aux(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
+    if (c->kprof_on) c->kprof_rec_aux_t0_ns = l0_now_ns();
     c->cur_cmd = c->cmd_aux;
     if (vkResetCommandBuffer(c->cur_cmd, 0) != VK_SUCCESS) return -1;
     VkCommandBufferBeginInfo bi = {
@@ -1327,6 +1339,11 @@ int tf_vk_l0_submit_aux(void *opaque) {
     VkResult er = vkEndCommandBuffer(c->cmd_aux);
     c->cur_cmd = c->cmd;
     c->last_pipe = UINT32_MAX;
+    uint64_t t_end = c->kprof_on ? l0_now_ns() : 0;
+    if (c->kprof_on && c->kprof_rec_aux_t0_ns != 0) {
+        c->kprof_rec_ns += t_end - c->kprof_rec_aux_t0_ns;
+        c->kprof_rec_aux_t0_ns = 0;
+    }
     if (er != VK_SUCCESS) { fprintf(stderr, "VK_L0 aux vkEndCommandBuffer=%d\n", (int) er); return -1; }
     VkSubmitInfo si = {
         .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
@@ -1337,7 +1354,9 @@ int tf_vk_l0_submit_aux(void *opaque) {
     if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 aux vkQueueSubmit=%d\n", (int) sr); return -1; }
     c->total_submits++;
     if (c->kprof_on) {
+        c->kprof_submit_cpu_ns += l0_now_ns() - t_end;
         c->kprof_submits++;
+        c->kprof_aux_submits++;
         if (c->kprof_aux_count > 0) c->kprof_aux_pending = 1;
     }
     return 0;
@@ -1587,6 +1606,11 @@ int tf_vk_l0_submit_async(void *opaque) {
     vkCmdPipelineBarrier(c->cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT,
                          0, 1, &mb, 0, NULL, 0, NULL);
     VkResult er = vkEndCommandBuffer(c->cmd);
+    uint64_t t_end = c->kprof_on ? l0_now_ns() : 0;
+    if (c->kprof_on && c->kprof_rec_t0_ns != 0) {
+        c->kprof_rec_ns += t_end - c->kprof_rec_t0_ns;
+        c->kprof_rec_t0_ns = 0;
+    }
     if (er != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkEndCommandBuffer=%d\n", (int) er); return -1; }
     if (vkResetFences(c->device, 1, &c->fence) != VK_SUCCESS) return -1;
     VkSubmitInfo si = {
@@ -1597,7 +1621,10 @@ int tf_vk_l0_submit_async(void *opaque) {
     VkResult sr = vkQueueSubmit(c->queue, 1, &si, c->fence);
     if (sr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkQueueSubmit=%d\n", (int) sr); return -1; }
     c->total_submits++;
-    if (c->kprof_on) c->kprof_submits++;
+    if (c->kprof_on) {
+        c->kprof_submit_cpu_ns += l0_now_ns() - t_end;
+        c->kprof_submits++;
+    }
     return 0;
 }
 
@@ -1632,6 +1659,7 @@ static void l0_kprof_harvest_pool(VkCtx *c, VkQueryPool pool, uint32_t count,
 
 static void l0_kprof_harvest(VkCtx *c) {
     if (!c || !c->kprof_on) return;
+    uint64_t th0 = l0_now_ns();
     if (c->kprof_aux_pending && c->kprof_aux_count > 0) {
         uint32_t na = c->kprof_aux_count;
         c->kprof_aux_count = 0;
@@ -1643,6 +1671,7 @@ static void l0_kprof_harvest(VkCtx *c) {
         c->kprof_count = 0;
         l0_kprof_harvest_pool(c, c->kprof_pool, n, c->kprof_pipes, c->kprof_is_ind, c->kprof_raw);
     }
+    c->kprof_harvest_ns += l0_now_ns() - th0;
 }
 
 static uint64_t fence_spin_ns(void) {
@@ -1665,12 +1694,14 @@ static inline uint64_t mono_ns(void) {
 int tf_vk_l0_wait(void *opaque) {
     VkCtx *c = (VkCtx *)opaque;
     if (!c) return -1;
+    uint64_t tw0 = c->kprof_on ? l0_now_ns() : 0;
     uint64_t spin = fence_spin_ns();
     if (spin > 0) {
         uint64_t t0 = mono_ns();
         for (int it = 0; ; ++it) {
             VkResult sr = vkGetFenceStatus(c->device, c->fence);
             if (sr == VK_SUCCESS) {
+                if (c->kprof_on) c->kprof_fence_wait_ns += l0_now_ns() - tw0;
                 l0_kprof_harvest(c);
                 return 0;
             }
@@ -1686,6 +1717,7 @@ int tf_vk_l0_wait(void *opaque) {
     }
     VkResult wr = vkWaitForFences(c->device, 1, &c->fence, VK_TRUE, 10000000000ull);
     if (wr != VK_SUCCESS) { fprintf(stderr, "VK_L0 vkWaitForFences=%d\n", (int) wr); return -1; }
+    if (c->kprof_on) c->kprof_fence_wait_ns += l0_now_ns() - tw0;
     l0_kprof_harvest(c);
     return 0;
 }
@@ -1738,6 +1770,14 @@ void tf_vk_l0_kprof_reset(void *opaque) {
     c->kprof_barriers = 0;
     c->kprof_dispatches = 0;
     c->kprof_dropped = 0;
+    c->kprof_window_t0_ns = c->kprof_on ? l0_now_ns() : 0;
+    c->kprof_rec_t0_ns = 0;
+    c->kprof_rec_aux_t0_ns = 0;
+    c->kprof_rec_ns = 0;
+    c->kprof_submit_cpu_ns = 0;
+    c->kprof_fence_wait_ns = 0;
+    c->kprof_harvest_ns = 0;
+    c->kprof_aux_submits = 0;
 }
 
 void tf_vk_l0_kprof_dump(void *opaque, const char *tag, uint64_t units) {
@@ -1764,6 +1804,14 @@ void tf_vk_l0_kprof_dump(void *opaque, const char *tag, uint64_t units) {
     }
     const double sum_ms = sum_ns / 1e6;
     const double span_ms = c->kprof_submit_ns / 1e6;
+    const double wall_ms = (c->kprof_window_t0_ns > 0) ? (double)(l0_now_ns() - c->kprof_window_t0_ns) / 1e6 : 0.0;
+    const double rec_ms = (double)c->kprof_rec_ns / 1e6;
+    const double submit_cpu_ms = (double)c->kprof_submit_cpu_ns / 1e6;
+    const double fence_wait_ms = (double)c->kprof_fence_wait_ns / 1e6;
+    const double harvest_ms = (double)c->kprof_harvest_ns / 1e6;
+    const double gpu_bubble_ms = span_ms - sum_ms;
+    const double fence_oh_ms = fence_wait_ms - span_ms;
+    const double host_between_ms = wall_ms - (rec_ms + submit_cpu_ms + fence_wait_ms + harvest_ms);
     fprintf(stderr,
             "VK_KPROF_SUMMARY tag=%s mode=%d units=%llu submits=%llu submits_per_unit=%.2f "
             "dispatches=%llu disp_per_unit=%.1f barriers=%llu bar_per_unit=%.1f "
@@ -1775,6 +1823,18 @@ void tf_vk_l0_kprof_dump(void *opaque, const char *tag, uint64_t units) {
             (unsigned long long)c->kprof_barriers, (double)c->kprof_barriers / denom,
             sum_ms, sum_ms / denom, span_ms, span_ms / denom,
             (unsigned long long)c->kprof_dropped);
+    fprintf(stderr,
+            "VK_KPROF_WALL tag=%s units=%llu wall_ms=%.2f kernel_sum_ms=%.2f gpu_bubble_ms=%.2f "
+            "rec_ms=%.2f submit_cpu_ms=%.2f fence_wait_ms=%.2f fence_overhead_ms=%.2f "
+            "harvest_ms=%.2f host_between_ms=%.2f aux_submits=%llu "
+            "wall_per_unit=%.3f bubble_per_unit=%.3f fence_oh_per_unit=%.3f host_per_unit=%.3f\n",
+            tag ? tag : "run",
+            (unsigned long long)units,
+            wall_ms, sum_ms, gpu_bubble_ms,
+            rec_ms, submit_cpu_ms, fence_wait_ms, fence_oh_ms,
+            harvest_ms, host_between_ms,
+            (unsigned long long)c->kprof_aux_submits,
+            wall_ms / denom, gpu_bubble_ms / denom, fence_oh_ms / denom, host_between_ms / denom);
     for (uint32_t i = 0; i < n_act; ++i) {
         uint32_t p = order[i];
         double ms = c->kprof_pipe_ns[p] / 1e6;

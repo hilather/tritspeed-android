@@ -2,10 +2,10 @@
 # Cooled, interleaved phone A/B benchmark for P953 ternary body decode speed vs 4-bit body.
 #
 # Modes (MODE=core|ablation|all, default core; ABLATION=1 is an alias for MODE=all):
-#   core     : 8 core arms ({p953_fused, p953_new, p953_old, q4_4bit} x {lora_off, lora_on})
+#   core     : 10 core arms ({p953_v3, p953_fused, p953_new, p953_old, q4_4bit} x {lora_off, lora_on})
 #   ablation : per-item ablation arms isolating each P953 body optimization on top of p953_old/p953_new
-#              (gemv_4r, gemv_8r, sn_1r, sn_2r, fuse_hc_up, fuse_mlp_rot, sh_v2, rot2048_v2,
-#               lora_ovl, 4r+1r combo, 4r+2r combo, sn64_mb=0)
+#              (gemv_4r, gemv_8r, gemv_v3, sn_1r, sn_2r, sn_4r, fuse_hc_up, fuse_mlp_rot, sh_v2,
+#               rot2048_v2, lora_ovl, 4r+1r combo, 4r+2r combo, sn64_mb=0, v3+fused)
 #   all      : both core + full per-item ablation suite
 # Protocol:
 #   - Persistent Vulkan pipeline cache on device (TF_VK_PIPELINE_CACHE_DIR) to eliminate cold
@@ -214,6 +214,9 @@ build_arm_env() {
     env_str="$env_str TF_VK_KERNEL_PROF=$kprof"
   fi
   case "$arm" in
+    p953_v3_lora_off)
+      env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=0 TF_VK_P953_V3=1"
+      ;;
     p953_fused_lora_off)
       env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=0 TF_VK_P953_FUSE_V2=1"
       ;;
@@ -225,6 +228,9 @@ build_arm_env() {
       ;;
     q4_4bit_lora_off)
       env_str="$env_str TF_VK_P953_LEGACY=0"
+      ;;
+    p953_v3_lora_on)
+      env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=0 TF_VK_P953_V3=1 TF_VK_LORA='$LORA_PATH'"
       ;;
     p953_fused_lora_on)
       env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=0 TF_VK_P953_FUSE_V2=1 TF_VK_LORA='$LORA_PATH'"
@@ -238,17 +244,26 @@ build_arm_env() {
     q4_4bit_lora_on)
       env_str="$env_str TF_VK_P953_LEGACY=0 TF_VK_LORA='$LORA_PATH'"
       ;;
+    p953_v3_fused_lora_off)
+      env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=0 TF_VK_P953_FUSE_V2=1 TF_VK_P953_V3=1"
+      ;;
     p953_add_gemv_4r)
       env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=1 TF_VK_P953_GEMV_V2=1"
       ;;
     p953_add_gemv_8r)
       env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=1 TF_VK_P953_GEMV_V2=2"
       ;;
+    p953_add_gemv_v3)
+      env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=1 TF_VK_P953_GEMV_V2=3"
+      ;;
     p953_add_sn_1r)
       env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=1 TF_VK_P953_SN_V2=1"
       ;;
     p953_add_sn_2r)
       env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=1 TF_VK_P953_SN_V2=2"
+      ;;
+    p953_add_sn_4r)
+      env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=1 TF_VK_P953_SN_V2=3"
       ;;
     p953_add_fuse_hc_up)
       env_str="$env_str TF_VK_TERNARY_BODY='$BODY_PACK' TF_VK_P953_LEGACY=1 TF_VK_P953_FUSE_HC_UP=1"
@@ -353,20 +368,25 @@ PY
 }
 
 CORE_ARMS=(
+  p953_v3_lora_off
   p953_fused_lora_off
   p953_new_lora_off
   p953_old_lora_off
   q4_4bit_lora_off
+  p953_v3_lora_on
   p953_fused_lora_on
   p953_new_lora_on
   p953_old_lora_on
   q4_4bit_lora_on
 )
 ABLATION_ARMS=(
+  p953_v3_fused_lora_off
   p953_add_gemv_4r
   p953_add_gemv_8r
+  p953_add_gemv_v3
   p953_add_sn_1r
   p953_add_sn_2r
+  p953_add_sn_4r
   p953_add_fuse_hc_up
   p953_add_fuse_mlp_rot
   p953_add_sh_v2
@@ -400,7 +420,7 @@ esac
 # doesn't incur 30-50 CPU-s of cold shader compilation heat.
 echo ""
 echo "=== Warming Vulkan pipeline cache (${PIPE_CACHE_DIR}) ==="
-for warm_arm in p953_fused_lora_on p953_new_lora_on p953_old_lora_on q4_4bit_lora_on; do
+for warm_arm in p953_v3_lora_on p953_fused_lora_on p953_new_lora_on p953_old_lora_on q4_4bit_lora_on; do
   warm_env="$(build_arm_env "$warm_arm" "$PHONE_BIN_DIR/heat_warm_${warm_arm}.bin" 0)"
   warm_env="${warm_env/TF_VK_CHAT_MAX_TOKENS=$MAX_TOKENS/TF_VK_CHAT_MAX_TOKENS=2}"
   warm_env="${warm_env/TF_VK_TURN_DELAY_S=$TURN_DELAY_S/TF_VK_TURN_DELAY_S=0}"
@@ -514,6 +534,16 @@ for arm in arms_order:
         continue
     lines = dec_blocks[-1].splitlines()
     print(f"\n  [{arm}] {lines[0]}")
+    for line in lines[1:]:
+        if line.startswith("VK_KPROF_WALL tag=decode "):
+            print("    " + line)
+            break
+    dec_walls = re.findall(r"VK_DECODE_WALL [^\n]+", txt)
+    if dec_walls:
+        print("    " + dec_walls[-1])
+    st_lines = re.findall(r"VK_STEP_TIMING [^\n]+", txt)
+    if st_lines:
+        print("    " + st_lines[-1])
     shown = 0
     for line in lines[1:]:
         if line.startswith("VK_KPROF_KERNEL tag=decode "):
