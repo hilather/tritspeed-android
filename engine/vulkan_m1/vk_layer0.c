@@ -440,14 +440,14 @@ int tf_vk_l0_compile_pipe_spec_u32(void *opaque, uint32_t pipe_id, uint32_t spec
 /* Very long command buffers lose the device on Adreno (VK_ERROR_DEVICE_LOST). When one buffer reaches
  * TF_VK_AUTO_FLUSH dispatches (default 1024, 0 = off), it is submitted and waited for and recording goes on
  * in a fresh buffer behind a full compute barrier: same commands, same order, so results are unchanged. */
+static int g_auto_flush = -1; /* -1 = read TF_VK_AUTO_FLUSH on next use */
 static uint32_t auto_flush_limit(void) {
-    static int v = -1;
-    if (v < 0) {
+    if (g_auto_flush < 0) {
         const char *e = getenv("TF_VK_AUTO_FLUSH");
-        v = e ? atoi(e) : 1024;
-        if (v < 0) v = 0;
+        g_auto_flush = e ? atoi(e) : 1024;
+        if (g_auto_flush < 0) g_auto_flush = 0;
     }
-    return (uint32_t) v;
+    return (uint32_t) g_auto_flush;
 }
 int tf_vk_l0_begin(void *opaque);
 int tf_vk_l0_submit_wait(void *opaque);
@@ -1437,15 +1437,21 @@ int tf_vk_l0_submit_async(void *opaque) {
     return 0;
 }
 
+static int g_fence_spin_init = 0; /* 0 = read TF_VK_SPIN_US on next use */
+static uint64_t g_fence_spin_ns = 0ull;
 static uint64_t fence_spin_ns(void) {
-    static int init = 0;
-    static uint64_t ns = 0ull; // 0 = kernel vkWaitForFences (measured -3.3 ms/step faster than busy-spin on Adreno 840)
-    if (!init) {
-        init = 1;
+    if (!g_fence_spin_init) {
+        g_fence_spin_init = 1;
         const char *e = getenv("TF_VK_SPIN_US");
-        if (e && e[0]) ns = (uint64_t)strtoull(e, NULL, 10) * 1000ull;
+        // Default 0 = kernel vkWaitForFences (measured -3.3 ms/step faster than busy-spin on Adreno 840)
+        g_fence_spin_ns = (e && e[0]) ? (uint64_t)strtoull(e, NULL, 10) * 1000ull : 0ull;
     }
-    return ns;
+    return g_fence_spin_ns;
+}
+
+void tf_vk_l0_reset_env_cache(void) {
+    g_auto_flush = -1;
+    g_fence_spin_init = 0;
 }
 
 static inline uint64_t mono_ns(void) {

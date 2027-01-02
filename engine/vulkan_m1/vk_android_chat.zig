@@ -468,7 +468,7 @@ fn run(model: []const u8, prompt: []const u8, spans: []const template.Span, thin
     if (ids.len == 0 or ids.len > prompt_cap) return error.PromptTooLong;
 
     // TF_VK_PACE_TPS: decode pace cap for command-line runs (the app sets it with tf_vk_chat_set_pace).
-    if (std.c.getenv("TF_VK_PACE_TPS")) |v| perf.setGlobalPace(std.fmt.parseFloat(f32, std.mem.span(v)) catch 0);
+    perf.applyEnvPace(getenvSlice("TF_VK_PACE_TPS"));
     const max_tokens_req: usize = if (std.c.getenv("TF_VK_CHAT_MAX_TOKENS")) |v|
         try std.fmt.parseInt(usize, std.mem.span(v), 10)
     else if (std.c.getenv("TF_CPU_CHAT_MAX_TOKENS")) |v|

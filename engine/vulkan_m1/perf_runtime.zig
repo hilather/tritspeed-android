@@ -63,9 +63,31 @@ pub const LiveStats = struct {
 /// Global atomic pace target (tokens/sec; 0 = uncapped).
 pub var global_pace_tps_bits = std.atomic.Value(u32).init(0);
 
-pub fn setGlobalPace(tps: f32) void {
+/// Bits of the pace that TF_VK_PACE_TPS put into `global_pace_tps_bits`; 0 = the pace is not from the environment.
+var env_pace_tps_bits = std.atomic.Value(u32).init(0);
+
+fn cleanPaceBits(tps: f32) u32 {
     const clean: f32 = if (std.math.isFinite(tps) and tps > 0.0) @min(tps, 1000.0) else 0.0;
-    global_pace_tps_bits.store(@bitCast(clean), .release);
+    return @bitCast(clean);
+}
+
+/// Pace set by the app (tf_vk_chat_set_pace).
+pub fn setGlobalPace(tps: f32) void {
+    env_pace_tps_bits.store(0, .release);
+    global_pace_tps_bits.store(cleanPaceBits(tps), .release);
+}
+
+/// Applies TF_VK_PACE_TPS at the start of a reply. When it is unset, a pace left by an earlier reply's
+/// TF_VK_PACE_TPS is cleared, but a pace the app has set since then is kept.
+pub fn applyEnvPace(raw: ?[]const u8) void {
+    if (raw) |s| {
+        const bits = cleanPaceBits(std.fmt.parseFloat(f32, s) catch 0);
+        global_pace_tps_bits.store(bits, .release);
+        env_pace_tps_bits.store(bits, .release);
+        return;
+    }
+    const old = env_pace_tps_bits.swap(0, .acq_rel);
+    if (old != 0) _ = global_pace_tps_bits.cmpxchgStrong(old, 0, .acq_rel, .monotonic);
 }
 
 pub fn getGlobalPace() f32 {
@@ -1195,6 +1217,35 @@ test "loadSig normalizes empty/unset values and ignores inactive sub-options" {
     const a1 = computeLoadSig(.{ .app_load_sig = "deadbeef01234567" });
     const a2 = computeLoadSig(.{ .app_load_sig = "cafebabe89abcdef" });
     try std.testing.expect(a1 != base and a2 != base and a1 != a2);
+}
+
+pub const DEFAULT_CK_SUBMIT_UNITS: usize = 64;
+
+/// TF_VK_CK_SUBMIT_UNITS: token pairs per GPU submit in chunked prefill. Unset or unreadable = the default.
+pub fn resolveCkSubmitUnits(raw: ?[]const u8) usize {
+    const s = raw orelse return DEFAULT_CK_SUBMIT_UNITS;
+    return @max(@as(usize, 1), std.fmt.parseInt(usize, s, 10) catch DEFAULT_CK_SUBMIT_UNITS);
+}
+
+test "TF_VK_CK_SUBMIT_UNITS returns to the default when unset" {
+    try std.testing.expectEqual(@as(usize, 8), resolveCkSubmitUnits("8"));
+    try std.testing.expectEqual(@as(usize, 64), resolveCkSubmitUnits(null));
+    try std.testing.expectEqual(@as(usize, 1), resolveCkSubmitUnits("0"));
+    try std.testing.expectEqual(@as(usize, 64), resolveCkSubmitUnits("abc"));
+}
+
+test "TF_VK_PACE_TPS is cleared when unset, but an app pace is kept" {
+    defer setGlobalPace(0);
+    applyEnvPace("12");
+    try std.testing.expectEqual(@as(f32, 12), getGlobalPace());
+    applyEnvPace(null);
+    try std.testing.expectEqual(@as(f32, 0), getGlobalPace());
+
+    // The app paces the reply itself: an unset variable must not touch it, even at the same rate.
+    applyEnvPace("10");
+    setGlobalPace(10);
+    applyEnvPace(null);
+    try std.testing.expectEqual(@as(f32, 10), getGlobalPace());
 }
 
 test "resolveTopK normalizes defaults and redundant norm_k" {

@@ -290,6 +290,9 @@ if [ -n "${ZIG:-}" ] && [ -x "$ZIG" ]; then
         if [ -z "${VK_ICD_FILENAMES:-}" ] && [ -f /usr/share/vulkan/icd.d/nvidia_icd.json ]; then
             vk_env="VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/nvidia_icd.json"
         fi
+        echo "c test tests/vk_env_reload_test.c"
+        "$ZIG" cc -O2 $vk_inc tests/vk_env_reload_test.c -lvulkan -lm -lpthread -ldl -o "$out/vk_env_reload_test"
+        "$out/vk_env_reload_test"
         echo "c test tests/ts_prefill_idot_mb_test.c"
         "$ZIG" cc -O2 -DSLAB_BYTES='(32ull*1024ull*1024ull)' $vk_inc tests/ts_prefill_idot_mb_test.c engine/vulkan_m1/vk_layer0.c -lvulkan -lm -lpthread -ldl -o "$out/ts_prefill_idot_mb_test"
         env $vk_env "$out/ts_prefill_idot_mb_test"

@@ -487,9 +487,8 @@ static void *hmx_rpcmem_alloc(size_t bytes) {
 }
 
 int tf_hmx_init(void) {
+    init_diag_env(); /* before the ready check: an engine reopen can find the session still up */
     if (g_ready) return 0;
-
-    init_diag_env();
 
     g_dl = dlopen("libcdsprpc.so", RTLD_NOW);
     if (!g_dl) g_dl = dlopen("/vendor/lib64/libcdsprpc.so", RTLD_NOW);
