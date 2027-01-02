@@ -23,6 +23,7 @@ public final class PerfSettingsTest {
         testCacheAndPinMath();
         testTwoBitIgnoredForTernaryPacks();
         testClockHoldWiring();
+        testChatPrefsFileName();
         testMemoryCardReadout();
         System.out.println("PerfSettingsTest ok");
     }
@@ -450,5 +451,18 @@ public final class PerfSettingsTest {
         java.io.File[] kids = f.listFiles();
         if (kids != null) for (java.io.File k : kids) deleteRecursively(k);
         f.delete();
+    }
+
+    /** EngineSetup must read the file ChatActivity.getPreferences(0) writes, under any app id. */
+    private static void testChatPrefsFileName() throws Exception {
+        check(EngineSetup.chatPrefsName("io.hilather.tritspeed").equals("com.thinkoff.tensorfold.ChatActivity"),
+                "fork app id: full class name, got " + EngineSetup.chatPrefsName("io.hilather.tritspeed"));
+        check(EngineSetup.chatPrefsName("com.thinkoff.tensorfold").equals("ChatActivity"), "original app id: short name");
+        check(EngineSetup.chatPrefsName("com.thinkoff.tensor").equals("com.thinkoff.tensorfold.ChatActivity"),
+                "a package that only shares a prefix is not stripped");
+        String setup = readSource("app/src/main/java/com/thinkoff/tensorfold/EngineSetup.java");
+        check(!setup.contains("getSharedPreferences(\"ChatActivity\""), "no fixed ChatActivity prefs file");
+        String sheet = readSource("app/src/main/java/com/thinkoff/tensorfold/SettingsSheet.java");
+        check(sheet.contains("activity.getPreferences(0)"), "Settings saves through the activity's preferences");
     }
 }
