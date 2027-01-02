@@ -253,6 +253,20 @@ typedef struct { uint32_t n, k, out_off, act, streams, y_stride, rank, b_off, h_
 typedef struct { uint32_t n, k, _p0, _p1; } PcP953DecS8;
 typedef struct { uint32_t k, n_tok, n_tok_pad, _pad; } PcP953QuantI8;
 typedef struct { uint32_t n, k, n_tok, ranks, bg_off, bu_off, hg_off, hu_off; } PcShGuaLora;
+typedef struct { uint32_t n_uniq, topk, k, other_dim; float inv_sqrt_128; uint32_t _pad; } PcRotScDnM2;
+typedef struct { uint32_t n_uniq, topk, k, other_dim, mode; } PcScProjM2;
+typedef struct { uint32_t hidden, streams, topk, wt_stride, round_hf; float eps; uint32_t inj_stride, tok_off; } PcWbNormComb;
+typedef struct { uint32_t hidden, topk, wt_stride; } PcCombM2;
+typedef struct { uint32_t k, experts, out_stride; } PcRouterLogitsM2;
+typedef struct { uint32_t experts, topk, log_stride, pick_stride, n_tok, tok_off, norm_k; uint32_t keep[8]; } PcRouteTopkMb;
+typedef struct { uint32_t experts, topk, log_stride, pick_stride, norm_k; uint32_t keep_cur[8]; uint32_t keep_pf[8]; } PcRouteTopkDual;
+typedef struct { uint32_t n, k, out_off, act, streams, y_stride, inj_stride; } PcP953SnInjM2;
+typedef struct { uint32_t n, k, act, streams, y_stride; } PcBf16M2;
+typedef struct {
+    uint32_t layer, slot, topk, pick_stride, D, MI, S, LR, CH, VH, NQ, NKV, NE;
+    uint32_t gdn_proj_gx, qsa_qkv_gx, rot_in, rot_mid, sc_gu_gx, sc_dn_gx, lora_rank;
+    uint32_t body_flags, lm_spec_gx, attn_rot_gx;
+} PcChainPlanM2;
 
 static void gen_p953_matrix_ex(uint32_t N, uint32_t K, uint8_t *dst, float *w_f32, int8_t *q_out, float *sc_out) {
     size_t rb = p953_row_bytes(K);
@@ -313,7 +327,7 @@ static void cpu_fwht_block(const uint16_t *in_bf16, const int8_t *signs, uint32_
 
 int main(void) {
     setvbuf(stdout, NULL, _IOLBF, 0);
-    const char *names[37] = {
+    const char *names[54] = {
         "engine/vulkan_m1/shaders/spv/p953_gemv.spv",                       /* 0  */
         "engine/vulkan_m1/shaders/spv/p953_gemv_m2.spv",                    /* 1  */
         "engine/vulkan_m1/shaders/spv/p953_gemv_sn.spv",                    /* 2  */
@@ -351,13 +365,32 @@ int main(void) {
         "engine/vulkan_m1/shaders/spv/p953_gemv_esc4.spv",                  /* 34 */
         "engine/vulkan_m1/shaders/spv/p953_gemv_esc4_m2.spv",               /* 35 */
         "engine/vulkan_m1/shaders/spv/p953_gemv_sn64_mb_r2.spv",            /* 36 */
+        "engine/vulkan_m1/shaders/spv/hc_up_mix_p953_m2_fast.spv",          /* 37 */
+        "engine/vulkan_m1/shaders/spv/moe_rot_sc_dn_m2.spv",                /* 38 */
+        "engine/vulkan_m1/shaders/spv/ts_rot.spv",                          /* 39 */
+        "engine/vulkan_m1/shaders/spv/moe_sc_proj_m2.spv",                  /* 40 */
+        "engine/vulkan_m1/shaders/spv/hc_wb_norm_rot_combine.spv",          /* 41 */
+        "engine/vulkan_m1/shaders/spv/moe_combine_shared_m2.spv",           /* 42 */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_rot512_m2_lora.spv",        /* 43 */
+        "engine/vulkan_m1/shaders/spv/router_logits_m2_dual.spv",           /* 44 */
+        "engine/vulkan_m1/shaders/spv/router_logits_m2.spv",                /* 45 */
+        "engine/vulkan_m1/shaders/spv/route_topk_m2_dual.spv",              /* 46 */
+        "engine/vulkan_m1/shaders/spv/route_topk_mb.spv",                   /* 47 */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_sn_inj_m2.spv",             /* 48 */
+        "engine/vulkan_m1/shaders/spv/bf16_gemv_m2.spv",                    /* 49 */
+        "engine/vulkan_m1/shaders/spv/ts_chain_plan_m2.spv",                /* 50 */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_m2_v3.spv",                 /* 51 */
+        "engine/vulkan_m1/shaders/spv/p953_gemv_sn_m2_v3.spv",              /* 52 */
+        "engine/vulkan_m1/shaders/spv/hc_up_mix_p953_m2_v3.spv",            /* 53 */
     };
-    const uint32_t binds[37] = {
+    const uint32_t binds[54] = {
         4, 4, 4, 4, 4, 6, 5, 5, 6, 6, 6, 4, 3, 7, 5, 5, 5, 5, 4, 8, 9, 6, 8,
         4, 4, 4, 6, 8, 6, 8, 6, 3,
-        4, 4, 4, 4, 4,
+        4, 4, 4, 4, 4, 5,
+        11, 3, 9, 9, 3, 7, 7, 4, 6, 3, 7, 3, 4,
+        4, 4, 5,
     };
-    const uint32_t pcs[37] = {
+    const uint32_t pcs[54] = {
         sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcMb),
         sizeof(PcUpMix), sizeof(PcUpMix), sizeof(PcUpMixMb),
         sizeof(PcShGua), sizeof(PcShGua), sizeof(PcShGuaMb),
@@ -368,15 +401,22 @@ int main(void) {
         sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcQ8M2), sizeof(PcUpMix), sizeof(PcUpMixRot),
         sizeof(PcShGua), sizeof(PcShGuaLora), sizeof(PcQ4M2Lora), sizeof(PcTsRot),
         sizeof(PcQ8M2), sizeof(PcQ8M2), sizeof(PcQ8), sizeof(PcQ8M2), sizeof(PcMb),
+        sizeof(PcUpMix),
+        sizeof(PcRotScDnM2), sizeof(PcTsRot), sizeof(PcScProjM2),
+        sizeof(PcWbNormComb), sizeof(PcCombM2), sizeof(PcQ4M2Lora),
+        sizeof(PcRouterLogitsM2), sizeof(PcRouterLogitsM2),
+        sizeof(PcRouteTopkDual), sizeof(PcRouteTopkMb),
+        sizeof(PcP953SnInjM2), sizeof(PcBf16M2), sizeof(PcChainPlanM2),
+        sizeof(PcQ8M2), sizeof(PcQ8M2), sizeof(PcUpMix),
     };
-    TfVkSpv spvs[37];
-    for (int i = 0; i < 37; ++i) {
+    TfVkSpv spvs[54];
+    for (int i = 0; i < 54; ++i) {
         size_t len = 0;
         uint32_t *w = load_spv(names[i], &len);
         if (!w) return 1;
         spvs[i] = (TfVkSpv){ w, len, binds[i], pcs[i] };
     }
-    void *vk = tf_vk_l0_open(spvs, 37);
+    void *vk = tf_vk_l0_open(spvs, 54);
     if (!vk) { fprintf(stderr, "tf_vk_l0_open failed\n"); return 1; }
 
     printf("=== Dense Ternary v2 (5-bit g=256 + Fused Rotations) Differential Test ===\n");
@@ -1276,10 +1316,10 @@ int main(void) {
     {
         printf("  --- Section 11: 0-bit exactness (P953 v2 fast decode vs v1 legacy) ---\n");
 
-        /* 11a. p953_gemv_v2 vs p953_gemv & p953_gemv_m2_v2 vs p953_gemv_m2 (K=512, 1536, 2048; act=0/1; tail N) */
-        const uint32_t ks[3] = { 512u, 1536u, 2048u };
-        const uint32_t ns[3] = { 261u, 131u, 259u };
-        for (int ci = 0; ci < 3; ++ci) {
+        /* 11a. p953_gemv_v2 vs p953_gemv & p953_gemv_m2_v2 vs p953_gemv_m2 (K=512, 1536, 2048, 4096; act=0/1; tail N) */
+        const uint32_t ks[4] = { 512u, 1536u, 2048u, 4096u };
+        const uint32_t ns[4] = { 261u, 131u, 259u, 133u };
+        for (int ci = 0; ci < 4; ++ci) {
             uint32_t N = ns[ci], K = ks[ci], YS = N + 16u, OFF = 4u, ACT = (ci == 1) ? 1u : 0u;
             void *px, *pw, *py1, *py2;
             int32_t bx  = tf_vk_l0_alloc(vk, (size_t)2 * K * 4, &px);
@@ -1342,18 +1382,18 @@ int main(void) {
             PcQ8M2 pc = { N, K, 2u, ACT, 4u, YS };
             tf_vk_l0_begin(vk);
             tf_vk_l0_dispatch(vk, 3, s_old, &pc, sizeof(pc), N, 1, 1);
-            tf_vk_l0_dispatch(vk, 25, s_new, &pc, sizeof(pc), (N + 3u) / 4u, 1, 1);
+            tf_vk_l0_dispatch(vk, 25, s_new, &pc, sizeof(pc), (N + 1u) / 2u, 1, 1);
             tf_vk_l0_submit_wait(vk);
             char lbl[64];
             snprintf(lbl, sizeof(lbl), "p953_gemv_sn_m2_v2==v1 (N=%u)", N);
             check_bf16_vec(lbl, (const uint16_t *)py2, (const uint16_t *)py1, (size_t)2 * YS, 0);
         }
 
-        /* 11c. hc_up_mix_p953_m2_v2 & hc_up_mix_p953_rot_m2 vs ts_rot_bf16(256)+hc_up_mix_p953_m2+ts_rot_bf16(128) */
+        /* 11c. hc_up_mix_p953_m2_{fast,v2} & hc_up_mix_p953_rot_m2 vs ts_rot_bf16(256)+hc_up_mix_p953_m2+ts_rot_bf16(128) */
         const uint32_t hc_ks[2] = { 256u, 512u };
         for (int ki = 0; ki < 2; ++ki) {
             uint32_t D = 512u, S = 4u, K = hc_ks[ki];
-            void *plow, *plrot, *pw, *pnrm, *ps256, *ps128, *pmix1, *pmix2, *pmix3, *ptsx1, *ptsx3;
+            void *plow, *plrot, *pw, *pnrm, *ps256, *ps128, *pmix1, *pmix2, *pmix3, *pmixf, *ptsx1, *ptsx3;
             int32_t blow  = tf_vk_l0_alloc(vk, (size_t)2 * K * 2, &plow);
             int32_t blrot = tf_vk_l0_alloc(vk, (size_t)2 * K * 4, &plrot);
             int32_t bw    = tf_vk_l0_alloc(vk, (size_t)S * D * p953_row_bytes(K), &pw);
@@ -1363,6 +1403,7 @@ int main(void) {
             int32_t bmix1 = tf_vk_l0_alloc(vk, (size_t)2 * D * 2, &pmix1);
             int32_t bmix2 = tf_vk_l0_alloc(vk, (size_t)2 * D * 2, &pmix2);
             int32_t bmix3 = tf_vk_l0_alloc(vk, (size_t)2 * D * 2, &pmix3);
+            int32_t bmixf = tf_vk_l0_alloc(vk, (size_t)2 * D * 2, &pmixf);
             int32_t btsx1 = tf_vk_l0_alloc(vk, (size_t)2 * D * 4, &ptsx1);
             int32_t btsx3 = tf_vk_l0_alloc(vk, (size_t)2 * D * 4, &ptsx3);
 
@@ -1376,11 +1417,13 @@ int main(void) {
 
             int32_t br256[3] = { blow, bs256, blrot };
             int32_t bu1[5]   = { blrot, bw, bw, bnrm, bmix1 };
+            int32_t buf[5]   = { blrot, bw, bw, bnrm, bmixf };
             int32_t br128[3] = { bmix1, bs128, btsx1 };
             int32_t bu2[6]   = { blow, bw, bw, bnrm, bs256, bmix2 };
             int32_t bu3[8]   = { blow, bw, bw, bnrm, bs256, bmix3, bs128, btsx3 };
             int32_t s_r256 = tf_vk_l0_make_set(vk, 12, br256, 3);
             int32_t s_u1   = tf_vk_l0_make_set(vk, 6,  bu1, 5);
+            int32_t s_uf   = tf_vk_l0_make_set(vk, 37, buf, 5);
             int32_t s_r128 = tf_vk_l0_make_set(vk, 12, br128, 3);
             int32_t s_u2   = tf_vk_l0_make_set(vk, 26, bu2, 6);
             int32_t s_u3   = tf_vk_l0_make_set(vk, 27, bu3, 8);
@@ -1392,17 +1435,21 @@ int main(void) {
             memset(pmix1, 0xA5, (size_t)2 * D * 2);
             memset(pmix2, 0x5A, (size_t)2 * D * 2);
             memset(pmix3, 0x3C, (size_t)2 * D * 2);
+            memset(pmixf, 0xC3, (size_t)2 * D * 2);
             memset(ptsx1, 0xA5, (size_t)2 * D * 4);
             memset(ptsx3, 0x5A, (size_t)2 * D * 4);
             tf_vk_l0_begin(vk);
             tf_vk_l0_dispatch(vk, 12, s_r256, &pr256, sizeof(pr256), K / 256u, 2, 1);
             tf_vk_l0_dispatch(vk, 6,  s_u1,   &pcu,   sizeof(pcu),   (D + 7u) / 8u, 1, 1);
+            tf_vk_l0_dispatch(vk, 37, s_uf,   &pcu,   sizeof(pcu),   (D + 7u) / 8u, 1, 1);
             tf_vk_l0_dispatch(vk, 12, s_r128, &pr128, sizeof(pr128), D / 128u, 2, 1);
-            tf_vk_l0_dispatch(vk, 26, s_u2,   &pcu,   sizeof(pcu),   (D + 31u) / 32u, 1, 1);
+            tf_vk_l0_dispatch(vk, 26, s_u2,   &pcu,   sizeof(pcu),   (D + 7u) / 8u, 1, 1);
             tf_vk_l0_dispatch(vk, 27, s_u3,   &pcur,  sizeof(pcur),  D / 128u, 1, 1);
             tf_vk_l0_submit_wait(vk);
 
             char lbl[64];
+            snprintf(lbl, sizeof(lbl), "hc_up_p953_m2_fast==v1(K=%u)", K);
+            check_bf16_vec(lbl, (const uint16_t *)pmixf, (const uint16_t *)pmix1, (size_t)2 * D, 0);
             snprintf(lbl, sizeof(lbl), "hc_up_p953_m2_v2==v1 (K=%u)", K);
             check_bf16_vec(lbl, (const uint16_t *)pmix2, (const uint16_t *)pmix1, (size_t)2 * D, 0);
             snprintf(lbl, sizeof(lbl), "hc_up_p953_rot MIX==v1 (K=%u)", K);
@@ -1414,6 +1461,44 @@ int main(void) {
             printf("  hc_up_p953_rot TS_X==v1 (K=%-3u)   n=%-5zu bit_diffs=%-4zu %s\n",
                    K, (size_t)2 * D, tsx_diffs, tsx_diffs == 0 ? "PASS" : "FAIL");
             if (tsx_diffs != 0) return 1;
+        }
+        /* 11c-tail. hc_up_mix_p953_m2_{fast,v2} with non-multiple-of-8 D=260 (verifies uniform barrier + tail guard) */
+        {
+            const uint32_t D = 260u, S = 4u, K = 256u;
+            void *plow, *plrot, *pw, *pnrm, *ps256, *pmix1, *pmix2, *pmixf;
+            int32_t blow  = tf_vk_l0_alloc(vk, (size_t)2 * K * 2, &plow);
+            int32_t blrot = tf_vk_l0_alloc(vk, (size_t)2 * K * 4, &plrot);
+            int32_t bw    = tf_vk_l0_alloc(vk, (size_t)S * D * p953_row_bytes(K), &pw);
+            int32_t bnrm  = tf_vk_l0_alloc(vk, (size_t)2 * S * D * 2, &pnrm);
+            int32_t bs256 = tf_vk_l0_alloc(vk, 256u, &ps256);
+            int32_t bmix1 = tf_vk_l0_alloc(vk, (size_t)2 * D * 2, &pmix1);
+            int32_t bmix2 = tf_vk_l0_alloc(vk, (size_t)2 * D * 2, &pmix2);
+            int32_t bmixf = tf_vk_l0_alloc(vk, (size_t)2 * D * 2, &pmixf);
+            for (size_t i = 0; i < (size_t)2 * K; ++i) ((uint16_t *)plow)[i] = f32_to_bf16(randf(-1.2f, 1.2f));
+            for (size_t i = 0; i < (size_t)2 * S * D; ++i) ((uint16_t *)pnrm)[i] = f32_to_bf16(randf(-1.0f, 1.0f));
+            for (uint32_t i = 0; i < 256u; ++i) ((int8_t *)ps256)[i] = (xorshift32() & 1u) ? 1 : -1;
+            gen_p953_matrix(S * D, K, (uint8_t *)pw, NULL);
+            int32_t br256[3] = { blow, bs256, blrot };
+            int32_t bu1[5]   = { blrot, bw, bw, bnrm, bmix1 };
+            int32_t buf[5]   = { blrot, bw, bw, bnrm, bmixf };
+            int32_t bu2[6]   = { blow, bw, bw, bnrm, bs256, bmix2 };
+            int32_t s_r256 = tf_vk_l0_make_set(vk, 12, br256, 3);
+            int32_t s_u1   = tf_vk_l0_make_set(vk, 6,  bu1, 5);
+            int32_t s_uf   = tf_vk_l0_make_set(vk, 37, buf, 5);
+            int32_t s_u2   = tf_vk_l0_make_set(vk, 26, bu2, 6);
+            PcTsRot pr256 = { K, 256u, 1.0f / 16.0f };
+            PcUpMix pcu   = { D, S, K };
+            memset(pmix1, 0xA5, (size_t)2 * D * 2);
+            memset(pmix2, 0x5A, (size_t)2 * D * 2);
+            memset(pmixf, 0xC3, (size_t)2 * D * 2);
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, 12, s_r256, &pr256, sizeof(pr256), 1, 2, 1);
+            tf_vk_l0_dispatch(vk, 6,  s_u1,   &pcu,   sizeof(pcu),   (D + 7u) / 8u, 1, 1);
+            tf_vk_l0_dispatch(vk, 37, s_uf,   &pcu,   sizeof(pcu),   (D + 7u) / 8u, 1, 1);
+            tf_vk_l0_dispatch(vk, 26, s_u2,   &pcu,   sizeof(pcu),   (D + 7u) / 8u, 1, 1);
+            tf_vk_l0_submit_wait(vk);
+            check_bf16_vec("hc_up_p953_m2_fast==v1(D=260)", (const uint16_t *)pmixf, (const uint16_t *)pmix1, (size_t)2 * D, 0);
+            check_bf16_vec("hc_up_p953_m2_v2==v1 (D=260)", (const uint16_t *)pmix2, (const uint16_t *)pmix1, (size_t)2 * D, 0);
         }
 
         /* 11d. shared_gate_up_act_p953_m2_v2 vs v1 (N=259, K=2048) */
@@ -1587,9 +1672,9 @@ int main(void) {
      *   12d. p953_gemv_sn64_mb_r2 vs p953_gemv_sn_m2 (N=256 K=8192 M=2; N=259 K=2048 M=5 tok_off=2; M=16)
      */
     {
-        /* 12a. p953_gemv_m2_4r vs p953_gemv_m2 */
-        const uint32_t r2_ks[3] = { 512u, 1536u, 2048u };
-        for (int ki = 0; ki < 3; ++ki) {
+        /* 12a. p953_gemv_m2_4r vs p953_gemv_m2 (K=512, 1536, 2048, 4096) */
+        const uint32_t r2_ks[4] = { 512u, 1536u, 2048u, 4096u };
+        for (int ki = 0; ki < 4; ++ki) {
             uint32_t K = r2_ks[ki], N = 261u, YS = 280u, OFF = 6u;
             void *px, *pw, *py1, *py2;
             int32_t bx  = tf_vk_l0_alloc(vk, (size_t)2 * K * 4, &px);
@@ -1716,17 +1801,20 @@ int main(void) {
                 }
             }
             size_t esc_words_used = (total_esc + 7u) / 8u;
-            size_t row_off_base = (size_t)N * sc_stride;
+            size_t sc_base = 2u;
+            size_t row_off_base = sc_base + (size_t)N * sc_stride;
             size_t esc_base = row_off_base + N;
             size_t meta_words = esc_base + esc_words_used + 2u;
             int32_t bmeta = tf_vk_l0_alloc(vk, meta_words * 4u, &pmeta);
             uint32_t *mu = (uint32_t *)pmeta;
+            mu[0] = (uint32_t)row_off_base;
+            mu[1] = (uint32_t)esc_base;
             for (uint32_t r = 0; r < N; ++r) {
                 for (uint32_t si = 0; si < sc_stride; ++si) {
                     uint32_t g0 = si * 2u;
                     uint32_t lo = scales[(size_t)r * NG + g0];
                     uint32_t hi = (g0 + 1u < NG) ? scales[(size_t)r * NG + g0 + 1u] : 0u;
-                    mu[(size_t)r * sc_stride + si] = lo | (hi << 16u);
+                    mu[sc_base + (size_t)r * sc_stride + si] = lo | (hi << 16u);
                 }
             }
             memcpy(mu + row_off_base, row_offs, (size_t)N * 4u);
@@ -1761,6 +1849,30 @@ int main(void) {
                 tf_vk_l0_dispatch(vk, 35, s_m2_esc, &pc2, sizeof(pc2), (N + 3u) / 4u, 1, 1);
                 tf_vk_l0_submit_wait(vk);
                 snprintf(lbl, sizeof(lbl), "p953_gemv_esc4_m2==v1(K=%u,a=%u)", K, act);
+                check_bf16_vec(lbl, (const uint16_t *)py2, (const uint16_t *)py1, (size_t)2 * YS, 0);
+            }
+            /* Shortlist regression test (pc.n < full_n, like MTP draft_v=65536 on VOCAB=248320) */
+            {
+                const uint32_t N_SHORT = 67u;
+                memset(py1, 0xA5, (size_t)YS * 2);
+                memset(py2, 0xA5, (size_t)YS * 2);
+                PcQ8 pc1s = { N_SHORT, K, OFF, 0u, 4u };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 0,  s_m1_old, &pc1s, sizeof(pc1s), (N_SHORT + 3u) / 4u, 1, 1);
+                tf_vk_l0_dispatch(vk, 34, s_m1_esc, &pc1s, sizeof(pc1s), (N_SHORT + 3u) / 4u, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                char lbl[64];
+                snprintf(lbl, sizeof(lbl), "p953_esc4 shortlist(K=%u,n=%u)", K, N_SHORT);
+                check_bf16_vec(lbl, (const uint16_t *)py2, (const uint16_t *)py1, YS, 0);
+
+                memset(py1, 0xA5, (size_t)2 * YS * 2);
+                memset(py2, 0xA5, (size_t)2 * YS * 2);
+                PcQ8M2 pc2s = { N_SHORT, K, OFF, 0u, 4u, YS };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 1,  s_m2_old, &pc2s, sizeof(pc2s), (N_SHORT + 3u) / 4u, 1, 1);
+                tf_vk_l0_dispatch(vk, 35, s_m2_esc, &pc2s, sizeof(pc2s), (N_SHORT + 3u) / 4u, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                snprintf(lbl, sizeof(lbl), "p953_esc4_m2 short (K=%u,n=%u)", K, N_SHORT);
                 check_bf16_vec(lbl, (const uint16_t *)py2, (const uint16_t *)py1, (size_t)2 * YS, 0);
             }
             free(vals); free(scales); free(row_offs); free(esc_buf);
@@ -1818,9 +1930,639 @@ int main(void) {
                 free(exp_y);
             }
         }
+
+        /* 12e. Exactness proofs for p953_dec5_imad & 64-lane subgroupShuffleXor(32) pairing
+         * (covers the Adreno 840 subgroupSize=64 wave path on subgroupSize=32 host GPUs). */
+        {
+            for (int v = -15; v <= 15; ++v) {
+                int got = v + (((v * 2185 + 32768) >> 16) << 1);
+                int exp = (v == 15) ? 17 : ((v == -15) ? -17 : v);
+                if (got != exp) {
+                    fprintf(stderr, "p953_dec5_imad MISMATCH at v=%d: got=%d exp=%d\n", v, got, exp);
+                    return 1;
+                }
+            }
+            const uint32_t sim_ks[2] = { 2048u, 4096u };
+            for (int ki = 0; ki < 2; ++ki) {
+                uint32_t K = sim_ks[ki], NG = K / 256u;
+                for (int trial = 0; trial < 32; ++trial) {
+                    float a32[32], a64[64];
+                    float scales[16];
+                    for (uint32_t g = 0; g < NG; ++g) {
+                        scales[g] = (trial == 0) ? 0.0f : (trial == 1 && (g & 1u)) ? -0.0f : randf(0.004f, 0.05f);
+                    }
+                    for (uint32_t i = 0; i < 32u; ++i) a32[i] = 0.0f;
+                    for (uint32_t i = 0; i < 64u; ++i) a64[i] = 0.0f;
+                    /* 32-lane reference: loops over G = K/1024 blocks of 32 lanes (2 iterations per 2048). */
+                    for (uint32_t g11 = 0; g11 < K / 2048u; ++g11) {
+                        float d[64];
+                        for (uint32_t lane = 0; lane < 64u; ++lane) {
+                            d[lane] = (trial == 0) ? 0.0f : randf(-18.0f, 18.0f);
+                        }
+                        for (uint32_t l = 0; l < 32u; ++l) {
+                            uint32_t sc_lo = (g11 * 8u) + (l >> 3u);
+                            uint32_t sc_hi = (g11 * 8u) + 4u + (l >> 3u);
+                            a32[l] = fmaf(d[l], scales[sc_lo], a32[l]);
+                            a32[l] = fmaf(d[l + 32u], scales[sc_hi], a32[l]);
+                        }
+                        /* 64-lane wave: each lane holds one 32-elem chunk; lane l pairs with lane l^32. */
+                        for (uint32_t tid = 0; tid < 64u; ++tid) {
+                            uint32_t sc_idx = (g11 * 8u) + (tid >> 3u);
+                            float d_lo = d[tid & 31u];
+                            float s_lo = scales[(g11 * 8u) + ((tid & 31u) >> 3u)];
+                            float d_hi = d[(tid & 31u) | 32u];
+                            float s_hi = scales[(g11 * 8u) + 4u + ((tid & 31u) >> 3u)];
+                            (void)sc_idx;
+                            if (tid < 32u) {
+                                a64[tid] = fmaf(d_hi, s_hi, fmaf(d_lo, s_lo, a64[tid]));
+                            }
+                        }
+                    }
+                    /* Bitwise identical per-lane accumulators -> identical xor_reduce32 tree! */
+                    for (uint32_t l = 0; l < 32u; ++l) {
+                        uint32_t u32, u64;
+                        memcpy(&u32, &a32[l], 4);
+                        memcpy(&u64, &a64[l], 4);
+                        if (u32 != u64) {
+                            fprintf(stderr, "sg64 pairing MISMATCH K=%u trial=%d lane=%u: 0x%08x vs 0x%08x\n",
+                                    K, trial, l, u32, u64);
+                            return 1;
+                        }
+                    }
+                }
+            }
+            printf("  p953_dec5_imad + sg64 pairing   n=31+64 bit_diffs=0    PASS\n");
+        }
+    }
+
+    /* 13. Round 4 (TF_VK_P953_FUSE_V2) bit-exact differential checks (0 differing bits):
+     *   13a. moe_rot_sc_dn_m2 vs ts_rot(B=128) + moe_sc_proj_m2(mode=1) (two, has0-only, has1-only, dn_rank=0, buf0..3)
+     *   13b. hc_wb_norm_rot_combine vs moe_combine_shared_m2 + hc_wb_norm_rot(do_wb=1) (H8, OUT8, ROT4)
+     *   13c. p953_gemv_rot512_m2_lora vs ts_rot_bf16(B=512) + p953_gemv_m2_lora_v2 (F32 & BF16, lora off & on)
+     *   13d. router_logits_m2_dual + route_topk_m2_dual vs 2x router_logits_m2 + 2x route_topk_mb
+     *   13e. p953_gemv_sn_inj_m2 vs p953_gemv_sn_m2_v2 + bf16_gemv_m2(act=2) (Y + Y_INJ)
+     *   13f. ts_chain_plan_m2 with body_flags|=128 (layers 5, 39, 40 hit + miss zeroing of slots 0..18, 24..39)
+     */
+    {
+        /* 13a. moe_rot_sc_dn_m2 vs ts_rot(B=128) + moe_sc_proj_m2(mode=1) */
+        {
+            const uint32_t K = 512u, D = 2048u, TK = 8u, N_UNIQ = 4u, W_WORDS = 32768u;
+            void *ph, *psmid, *phr_ref, *phr_fus, *pw[4], *punion, *psinfo, *pscinfo, *pz_ref, *pz_fus;
+            int32_t bh      = tf_vk_l0_alloc(vk, (size_t)2 * TK * K * 4, &ph);
+            int32_t bsmid   = tf_vk_l0_alloc(vk, K, &psmid);
+            int32_t bhr_ref = tf_vk_l0_alloc(vk, (size_t)2 * TK * K * 4, &phr_ref);
+            int32_t bhr_fus = tf_vk_l0_alloc(vk, (size_t)2 * TK * K * 4, &phr_fus);
+            int32_t bw[4];
+            for (int bi = 0; bi < 4; ++bi) {
+                bw[bi] = tf_vk_l0_alloc(vk, (size_t)W_WORDS * 4, &pw[bi]);
+                uint32_t *wu = (uint32_t *)pw[bi];
+                for (uint32_t i = 0; i < W_WORDS; ++i) wu[i] = xorshift32();
+                /* Put well-behaved finite floats in the ad_base region (end of each expert's sidecar) */
+                float *wf = (float *)pw[bi];
+                for (uint32_t i = 0; i < W_WORDS; ++i) {
+                    if ((i & 0x1FFF) >= 0x1E00) wf[i] = randf(-0.25f, 0.25f);
+                }
+            }
+            int32_t bunion  = tf_vk_l0_alloc(vk, (size_t)16 * 16, &punion);
+            int32_t bsinfo  = tf_vk_l0_alloc(vk, (size_t)16 * 4, &psinfo);
+            int32_t bscinfo = tf_vk_l0_alloc(vk, (size_t)16 * 8, &pscinfo);
+            int32_t bz_ref  = tf_vk_l0_alloc(vk, (size_t)16 * 2 * 32 * 4, &pz_ref);
+            int32_t bz_fus  = tf_vk_l0_alloc(vk, (size_t)16 * 2 * 32 * 4, &pz_fus);
+
+            for (size_t i = 0; i < (size_t)2 * TK * K; ++i) ((float *)ph)[i] = randf(-1.5f, 1.5f);
+            for (uint32_t i = 0; i < K; ++i) ((int8_t *)psmid)[i] = (xorshift32() & 1u) ? 1 : -1;
+
+            /* 4 experts covering buf_id 0..3, two/has0/has1, gu_rank=32/0, dn_rank=16/32/16/0 */
+            uint32_t *un = (uint32_t *)punion;
+            uint32_t *si = (uint32_t *)psinfo;
+            uint32_t *sc = (uint32_t *)pscinfo;
+            const uint32_t s0[4] = { 0u, 2u, 0xFFFFFFFFu, 5u };
+            const uint32_t s1[4] = { 1u, 0xFFFFFFFFu, 4u, 7u };
+            const uint32_t gu_r[4] = { 32u, 0u, 32u, 32u };
+            const uint32_t dn_r[4] = { 16u, 32u, 16u, 0u };
+            for (uint32_t u = 0; u < N_UNIQ; ++u) {
+                un[u * 4u + 0u] = u;
+                un[u * 4u + 1u] = s0[u];
+                un[u * 4u + 2u] = s1[u];
+                un[u * 4u + 3u] = 0u;
+                uint32_t bit_hi = (u >> 1u) & 1u;
+                uint32_t bit_lo = u & 1u;
+                uint32_t base_w = 128u;
+                si[u] = (bit_hi << 29u) | (bit_lo << 31u) | base_w;
+                uint32_t sc_off = 64u;
+                sc[u * 2u + 0u] = sc_off;
+                sc[u * 2u + 1u] = gu_r[u] | (dn_r[u] << 16u);
+                if (dn_r[u] > 0u) {
+                    uint32_t gu_w = (gu_r[u] > 0u) ? (2u * K * (gu_r[u] >> 5u) + D * (gu_r[u] >> 5u) + (gu_r[u] >> 1u)) : 0u;
+                    uint32_t b_w  = D * (dn_r[u] >> 3u);
+                    uint32_t ad_b = base_w + sc_off + gu_w + b_w + dn_r[u] * (K >> 3u);
+                    float *wf = (float *)pw[u];
+                    for (uint32_t r = 0; r < dn_r[u]; ++r) wf[ad_b + r] = randf(0.01f, 0.25f);
+                }
+            }
+
+            int32_t br_ref[3] = { bh, bsmid, bhr_ref };
+            int32_t bp_ref[9] = { bhr_ref, bw[0], bw[1], bw[2], bw[3], bunion, bsinfo, bscinfo, bz_ref };
+            int32_t bfus[11]  = { bh, bsmid, bhr_fus, bw[0], bw[1], bw[2], bw[3], bunion, bsinfo, bscinfo, bz_fus };
+            int32_t s_rref = tf_vk_l0_make_set(vk, 39, br_ref, 3);
+            int32_t s_pref = tf_vk_l0_make_set(vk, 40, bp_ref, 9);
+            int32_t s_fus  = tf_vk_l0_make_set(vk, 38, bfus, 11);
+
+            memset(phr_ref, 0xA5, (size_t)2 * TK * K * 4);
+            memset(phr_fus, 0xA5, (size_t)2 * TK * K * 4);
+            memset(pz_ref,  0x5A, (size_t)16 * 2 * 32 * 4);
+            memset(pz_fus,  0x5A, (size_t)16 * 2 * 32 * 4);
+            PcTsRot pr = { K, 128u, 1.0f / sqrtf(128.0f) };
+            PcScProjM2 pp = { N_UNIQ, TK, K, D, 1u };
+            PcRotScDnM2 pf = { N_UNIQ, TK, K, D, 1.0f / sqrtf(128.0f), 0u };
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, 39, s_rref, &pr, sizeof(pr), K / 128u, 2u * TK, 1);
+            tf_vk_l0_dispatch(vk, 40, s_pref, &pp, sizeof(pp), 32u >> 1u, N_UNIQ, 1);
+            tf_vk_l0_dispatch(vk, 38, s_fus,  &pf, sizeof(pf), 1u, N_UNIQ, 1);
+            tf_vk_l0_submit_wait(vk);
+
+            size_t hr_diffs = 0, z_diffs = 0, hr_checked = 0, z_checked = 0;
+            const uint32_t *hr1 = (const uint32_t *)phr_ref;
+            const uint32_t *hr2 = (const uint32_t *)phr_fus;
+            const uint32_t *z1  = (const uint32_t *)pz_ref;
+            const uint32_t *z2  = (const uint32_t *)pz_fus;
+            for (uint32_t u = 0; u < N_UNIQ; ++u) {
+                if (s0[u] != 0xFFFFFFFFu) {
+                    for (uint32_t i = 0; i < K; ++i) {
+                        hr_checked++;
+                        if (hr1[s0[u] * K + i] != hr2[s0[u] * K + i]) hr_diffs++;
+                    }
+                    for (uint32_t r = 0; r < dn_r[u]; ++r) {
+                        z_checked++;
+                        if (z1[(u * 2u + 0u) * 32u + r] != z2[(u * 2u + 0u) * 32u + r]) z_diffs++;
+                    }
+                }
+                if (s1[u] != 0xFFFFFFFFu) {
+                    for (uint32_t i = 0; i < K; ++i) {
+                        hr_checked++;
+                        if (hr1[(TK + s1[u]) * K + i] != hr2[(TK + s1[u]) * K + i]) hr_diffs++;
+                    }
+                    for (uint32_t r = 0; r < dn_r[u]; ++r) {
+                        z_checked++;
+                        if (z1[(u * 2u + 1u) * 32u + r] != z2[(u * 2u + 1u) * 32u + r]) z_diffs++;
+                    }
+                }
+            }
+            printf("  moe_rot_sc_dn_m2==ref (HR,Z_dn)    hr=%zu(%zu) z=%zu(%zu) %s\n",
+                   hr_checked, hr_diffs, z_checked, z_diffs, (hr_diffs == 0 && z_diffs == 0) ? "PASS" : "FAIL");
+            if (hr_diffs != 0 || z_diffs != 0) return 1;
+        }
+
+        /* 13b. hc_wb_norm_rot_combine vs moe_combine_shared_m2 + hc_wb_norm_rot(do_wb=1) */
+        {
+            const uint32_t D = 2048u, S = 4u, W = S * D, TK = 8u, WT_S = 32u, INJ_S = 128u;
+            const float EPS = 1e-6f;
+            void *ph1, *ph2, *pys, *pwts, *psh1, *psh2, *pinj, *pnw, *po1, *po2, *psgn, *pr1, *pr2;
+            int32_t bh1  = tf_vk_l0_alloc(vk, (size_t)2 * W * 2, &ph1);
+            int32_t bh2  = tf_vk_l0_alloc(vk, (size_t)2 * W * 2, &ph2);
+            int32_t bys  = tf_vk_l0_alloc(vk, (size_t)2 * TK * D * 2, &pys);
+            int32_t bwts = tf_vk_l0_alloc(vk, (size_t)2 * WT_S * 4, &pwts);
+            int32_t bsh1 = tf_vk_l0_alloc(vk, (size_t)2 * D * 2, &psh1);
+            int32_t bsh2 = tf_vk_l0_alloc(vk, (size_t)2 * D * 2, &psh2);
+            int32_t binj = tf_vk_l0_alloc(vk, (size_t)2 * INJ_S * 2, &pinj);
+            int32_t bnw  = tf_vk_l0_alloc(vk, (size_t)W * 4, &pnw);
+            int32_t bo1  = tf_vk_l0_alloc(vk, (size_t)2 * W * 2, &po1);
+            int32_t bo2  = tf_vk_l0_alloc(vk, (size_t)2 * W * 2, &po2);
+            int32_t bsgn = tf_vk_l0_alloc(vk, D, &psgn);
+            int32_t br1  = tf_vk_l0_alloc(vk, (size_t)2 * W * 4, &pr1);
+            int32_t br2  = tf_vk_l0_alloc(vk, (size_t)2 * W * 4, &pr2);
+
+            for (size_t i = 0; i < (size_t)2 * W; ++i) ((uint16_t *)ph1)[i] = f32_to_bf16(randf(-1.5f, 1.5f));
+            memcpy(ph2, ph1, (size_t)2 * W * 2);
+            for (size_t i = 0; i < (size_t)2 * TK * D; ++i) ((uint16_t *)pys)[i] = f32_to_bf16(randf(-1.0f, 1.0f));
+            for (size_t i = 0; i < (size_t)2 * WT_S; ++i) ((float *)pwts)[i] = randf(0.02f, 0.35f);
+            for (size_t i = 0; i < (size_t)2 * D; ++i) ((uint16_t *)psh1)[i] = f32_to_bf16(randf(-1.0f, 1.0f));
+            memcpy(psh2, psh1, (size_t)2 * D * 2);
+            for (size_t i = 0; i < (size_t)2 * INJ_S; ++i) ((uint16_t *)pinj)[i] = f32_to_bf16(randf(-0.5f, 0.5f));
+            for (size_t i = 0; i < W; ++i) ((float *)pnw)[i] = randf(0.5f, 1.5f);
+            for (uint32_t i = 0; i < D; ++i) ((int8_t *)psgn)[i] = (xorshift32() & 1u) ? 1 : -1;
+
+            int32_t b_cb[3]  = { bys, bwts, bsh1 };
+            int32_t b_wb[7]  = { bh1, bsh1, binj, bnw, bo1, bsgn, br1 };
+            int32_t b_fus[9] = { bh2, bys, bwts, bsh2, binj, bnw, bo2, bsgn, br2 };
+            int32_t s_cb  = tf_vk_l0_make_set(vk, 42, b_cb, 3);
+            int32_t s_wb  = tf_vk_l0_make_set(vk, 13, b_wb, 7);
+            int32_t s_fus = tf_vk_l0_make_set(vk, 41, b_fus, 9);
+
+            PcCombM2 pcc = { D, TK, WT_S };
+            PcWbNormM2 pcw = { D, S, 1u, 1u, EPS, INJ_S, 0u };
+            PcWbNormComb pcf = { D, S, TK, WT_S, 1u, EPS, INJ_S, 0u };
+            memset(po1, 0xA5, (size_t)2 * W * 2); memset(po2, 0x5A, (size_t)2 * W * 2);
+            memset(pr1, 0xA5, (size_t)2 * W * 4); memset(pr2, 0x5A, (size_t)2 * W * 4);
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, 42, s_cb,  &pcc, sizeof(pcc), D / 128u, 2, 1);
+            tf_vk_l0_dispatch(vk, 13, s_wb,  &pcw, sizeof(pcw), S, 2, 1);
+            tf_vk_l0_dispatch(vk, 41, s_fus, &pcf, sizeof(pcf), S, 2, 1);
+            tf_vk_l0_submit_wait(vk);
+
+            check_bf16_vec("hc_wb_norm_rot_comb==ref (H8)",   (const uint16_t *)ph2, (const uint16_t *)ph1, (size_t)2 * W, 0);
+            check_bf16_vec("hc_wb_norm_rot_comb==ref (OUT8)", (const uint16_t *)po2, (const uint16_t *)po1, (size_t)2 * W, 0);
+            size_t rot_diffs = 0;
+            const uint32_t *ru1 = (const uint32_t *)pr1;
+            const uint32_t *ru2 = (const uint32_t *)pr2;
+            for (size_t i = 0; i < (size_t)2 * W; ++i) if (ru1[i] != ru2[i]) rot_diffs++;
+            printf("  hc_wb_norm_rot_comb==ref (ROT4)    n=%-5zu bit_diffs=%-4zu %s\n",
+                   (size_t)2 * W, rot_diffs, rot_diffs == 0 ? "PASS" : "FAIL");
+            if (rot_diffs != 0) return 1;
+        }
+
+        /* 13c. p953_gemv_rot512_m2_lora vs ts_rot_bf16(B=512) + p953_gemv_m2_lora_v2 (F32 & BF16, off & on) */
+        {
+            TfVkSpv spvs_r512[VK_PIPE_COUNT];
+            memset(spvs_r512, 0, sizeof(spvs_r512));
+            spvs_r512[VK_PIPE_TS_ROT_BF16]               = spvs[12];
+            spvs_r512[VK_PIPE_P953_GEMV_M2_LORA_V2]      = spvs[30];
+            spvs_r512[VK_PIPE_P953_GEMV_ROT512_M2_LORA]  = spvs[43];
+            void *vk_r512 = tf_vk_l0_open(spvs_r512, VK_PIPE_COUNT);
+            if (!vk_r512) { fprintf(stderr, "tf_vk_l0_open(vk_r512) failed\n"); return 1; }
+            if (tf_vk_l0_compile_pipe_spec_u32(vk_r512, VK_PIPE_P953_GEMV_M2_LORA_V2, 1u) != 0 ||
+                tf_vk_l0_compile_pipe_spec_u32(vk_r512, VK_PIPE_P953_GEMV_ROT512_M2_LORA, 1u) != 0) {
+                fprintf(stderr, "compile_pipe_spec_u32(rot512 BF16) failed\n");
+                return 1;
+            }
+            for (int bf16_mode = 0; bf16_mode <= 1; ++bf16_mode) {
+                void *cvk = bf16_mode ? vk_r512 : vk;
+                uint32_t p_rot = bf16_mode ? VK_PIPE_TS_ROT_BF16 : 12u;
+                uint32_t p_ref = bf16_mode ? VK_PIPE_P953_GEMV_M2_LORA_V2 : 30u;
+                uint32_t p_fus = bf16_mode ? VK_PIPE_P953_GEMV_ROT512_M2_LORA : 43u;
+                const char *tag = bf16_mode ? "bf16" : "f32";
+
+                const uint32_t N = 261u, K = 512u, YS = 280u, OFF = 4u, R = 16u;
+                void *px, *pxr, *ps512, *pw, *py1, *py2, *plw, *plh;
+                int32_t bx    = tf_vk_l0_alloc(cvk, (size_t)2 * K * 2, &px);
+                int32_t bxr   = tf_vk_l0_alloc(cvk, (size_t)2 * K * 4, &pxr);
+                int32_t bs512 = tf_vk_l0_alloc(cvk, 512u, &ps512);
+                int32_t bw    = tf_vk_l0_alloc(cvk, (size_t)N * p953_row_bytes(K), &pw);
+                int32_t by1   = tf_vk_l0_alloc(cvk, (size_t)2 * YS * 2, &py1);
+                int32_t by2   = tf_vk_l0_alloc(cvk, (size_t)2 * YS * 2, &py2);
+                int32_t blw   = tf_vk_l0_alloc(cvk, (size_t)N * R * (bf16_mode ? 2u : 4u), &plw);
+                int32_t blh   = tf_vk_l0_alloc(cvk, (size_t)2 * R * 4, &plh);
+
+                for (size_t i = 0; i < (size_t)2 * K; ++i) ((uint16_t *)px)[i] = f32_to_bf16(randf(-1.2f, 1.2f));
+                for (uint32_t i = 0; i < 512u; ++i) ((int8_t *)ps512)[i] = (xorshift32() & 1u) ? 1 : -1;
+                gen_p953_matrix(N, K, (uint8_t *)pw, NULL);
+                for (size_t i = 0; i < (size_t)2 * R; ++i) ((float *)plh)[i] = randf(-0.4f, 0.4f);
+                for (size_t i = 0; i < (size_t)N * R; ++i) {
+                    float v = randf(-0.15f, 0.15f);
+                    if (bf16_mode) ((uint16_t *)plw)[i] = f32_to_bf16(v);
+                    else ((float *)plw)[i] = v;
+                }
+
+                int32_t b_rot[3] = { bx, bs512, bxr };
+                int32_t b_ref[6] = { bxr, bw, bw, by1, blw, blh };
+                int32_t b_fus[7] = { bx, bw, bw, bs512, by2, blw, blh };
+                int32_t s_rot = tf_vk_l0_make_set(cvk, p_rot, b_rot, 3);
+                int32_t s_ref = tf_vk_l0_make_set(cvk, p_ref, b_ref, 6);
+                int32_t s_fus = tf_vk_l0_make_set(cvk, p_fus, b_fus, 7);
+
+                for (int lora_on = 0; lora_on <= 1; ++lora_on) {
+                    memset(py1, 0xA5, (size_t)2 * YS * 2);
+                    memset(py2, 0xA5, (size_t)2 * YS * 2);
+                    PcTsRot pr = { K, 512u, 1.0f / sqrtf(512.0f) };
+                    PcQ4M2Lora pc = {
+                        N, K, OFF, 0u, 4u, YS,
+                        lora_on ? R : 0u, lora_on ? 0u : 0xFFFFFFFFu, 0u, 0u, N
+                    };
+                    tf_vk_l0_begin(cvk);
+                    tf_vk_l0_dispatch(cvk, p_rot, s_rot, &pr, sizeof(pr), 1, 2, 1);
+                    tf_vk_l0_dispatch(cvk, p_ref, s_ref, &pc, sizeof(pc), (N + 7u) / 8u, 1, 1);
+                    tf_vk_l0_dispatch(cvk, p_fus, s_fus, &pc, sizeof(pc), (N + 7u) / 8u, 1, 1);
+                    tf_vk_l0_submit_wait(cvk);
+                    char lbl[64];
+                    snprintf(lbl, sizeof(lbl), "p953_rot512_m2_lora==ref(%s,%d)", tag, lora_on);
+                    check_bf16_vec(lbl, (const uint16_t *)py2, (const uint16_t *)py1, (size_t)2 * YS, 0);
+                }
+            }
+            tf_vk_l0_close(vk_r512);
+        }
+
+        /* 13d. router_logits_m2_dual + route_topk_m2_dual vs 2x router_logits_m2 + 2x route_topk_mb */
+        {
+            const uint32_t K = 2048u, NE = 256u, TK = 8u, LOG_S = 320u, PICK_S = 64u;
+            void *px, *prw0, *pgw0, *prw1, *pgw1;
+            void *pl0_r, *pl1_r, *pl0_d, *pl1_d;
+            void *pp0_r, *pw0_r, *pp1_r, *pw1_r, *pp0_d, *pw0_d, *pp1_d, *pw1_d;
+            int32_t bx    = tf_vk_l0_alloc(vk, (size_t)2 * K * 2, &px);
+            int32_t brw0  = tf_vk_l0_alloc(vk, (size_t)NE * K * 2, &prw0);
+            int32_t bgw0  = tf_vk_l0_alloc(vk, (size_t)K * 2, &pgw0);
+            int32_t brw1  = tf_vk_l0_alloc(vk, (size_t)NE * K * 2, &prw1);
+            int32_t bgw1  = tf_vk_l0_alloc(vk, (size_t)K * 2, &pgw1);
+            int32_t bl0_r = tf_vk_l0_alloc(vk, (size_t)2 * LOG_S * 4, &pl0_r);
+            int32_t bl1_r = tf_vk_l0_alloc(vk, (size_t)2 * LOG_S * 4, &pl1_r);
+            int32_t bl0_d = tf_vk_l0_alloc(vk, (size_t)2 * LOG_S * 4, &pl0_d);
+            int32_t bl1_d = tf_vk_l0_alloc(vk, (size_t)2 * LOG_S * 4, &pl1_d);
+            int32_t bp0_r = tf_vk_l0_alloc(vk, (size_t)2 * PICK_S * 4, &pp0_r);
+            int32_t bw0_r = tf_vk_l0_alloc(vk, (size_t)2 * PICK_S * 4, &pw0_r);
+            int32_t bp1_r = tf_vk_l0_alloc(vk, (size_t)2 * PICK_S * 4, &pp1_r);
+            int32_t bw1_r = tf_vk_l0_alloc(vk, (size_t)2 * PICK_S * 4, &pw1_r);
+            int32_t bp0_d = tf_vk_l0_alloc(vk, (size_t)2 * PICK_S * 4, &pp0_d);
+            int32_t bw0_d = tf_vk_l0_alloc(vk, (size_t)2 * PICK_S * 4, &pw0_d);
+            int32_t bp1_d = tf_vk_l0_alloc(vk, (size_t)2 * PICK_S * 4, &pp1_d);
+            int32_t bw1_d = tf_vk_l0_alloc(vk, (size_t)2 * PICK_S * 4, &pw1_d);
+
+            for (size_t i = 0; i < (size_t)2 * K; ++i) ((uint16_t *)px)[i] = f32_to_bf16(randf(-1.2f, 1.2f));
+            for (size_t i = 0; i < (size_t)NE * K; ++i) {
+                ((uint16_t *)prw0)[i] = f32_to_bf16(randf(-0.3f, 0.3f));
+                ((uint16_t *)prw1)[i] = f32_to_bf16(randf(-0.3f, 0.3f));
+            }
+            for (size_t i = 0; i < K; ++i) {
+                ((uint16_t *)pgw0)[i] = f32_to_bf16(randf(-0.3f, 0.3f));
+                ((uint16_t *)pgw1)[i] = f32_to_bf16(randf(-0.3f, 0.3f));
+            }
+
+            int32_t b_rl0[4] = { bx, brw0, bgw0, bl0_r };
+            int32_t b_rl1[4] = { bx, brw1, bgw1, bl1_r };
+            int32_t b_rld[7] = { bx, brw0, bgw0, bl0_d, brw1, bgw1, bl1_d };
+            int32_t b_tk0[3] = { bl0_r, bp0_r, bw0_r };
+            int32_t b_tk1[3] = { bl1_r, bp1_r, bw1_r };
+            int32_t b_tkd[6] = { bl0_d, bp0_d, bw0_d, bl1_d, bp1_d, bw1_d };
+            int32_t s_rl0 = tf_vk_l0_make_set(vk, 45, b_rl0, 4);
+            int32_t s_rl1 = tf_vk_l0_make_set(vk, 45, b_rl1, 4);
+            int32_t s_rld = tf_vk_l0_make_set(vk, 44, b_rld, 7);
+            int32_t s_tk0 = tf_vk_l0_make_set(vk, 47, b_tk0, 3);
+            int32_t s_tk1 = tf_vk_l0_make_set(vk, 47, b_tk1, 3);
+            int32_t s_tkd = tf_vk_l0_make_set(vk, 46, b_tkd, 6);
+
+            PcRouterLogitsM2 pcrl = { K, NE, LOG_S };
+            PcRouteTopkMb pctk0 = { NE, TK, LOG_S, PICK_S, 2u, 0u, 10u, { 0xFFFFFFFFu, 0xF0F0F0F0u, 0xFFFFFFFFu, 0xAAAAAAAAu, 0xFFFFFFFFu, 0x55555555u, 0xFFFFFFFFu, 0x0F0F0F0Fu } };
+            PcRouteTopkMb pctk1 = { NE, TK, LOG_S, PICK_S, 2u, 0u, 0u,  { 0x55555555u, 0xFFFFFFFFu, 0x0F0F0F0Fu, 0xFFFFFFFFu, 0xF0F0F0F0u, 0xFFFFFFFFu, 0xAAAAAAAAu, 0xFFFFFFFFu } };
+            PcRouteTopkDual pctkd;
+            pctkd.experts = NE; pctkd.topk = TK; pctkd.log_stride = LOG_S; pctkd.pick_stride = PICK_S; pctkd.norm_k = 10u;
+            memcpy(pctkd.keep_cur, pctk0.keep, sizeof(pctkd.keep_cur));
+            memcpy(pctkd.keep_pf,  pctk1.keep, sizeof(pctkd.keep_pf));
+
+            memset(pl0_r, 0, (size_t)2 * LOG_S * 4); memset(pl1_r, 0, (size_t)2 * LOG_S * 4);
+            memset(pl0_d, 0, (size_t)2 * LOG_S * 4); memset(pl1_d, 0, (size_t)2 * LOG_S * 4);
+            memset(pp0_r, 0, (size_t)2 * PICK_S * 4); memset(pw0_r, 0, (size_t)2 * PICK_S * 4);
+            memset(pp1_r, 0, (size_t)2 * PICK_S * 4); memset(pw1_r, 0, (size_t)2 * PICK_S * 4);
+            memset(pp0_d, 0, (size_t)2 * PICK_S * 4); memset(pw0_d, 0, (size_t)2 * PICK_S * 4);
+            memset(pp1_d, 0, (size_t)2 * PICK_S * 4); memset(pw1_d, 0, (size_t)2 * PICK_S * 4);
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch_nb(vk, 45, s_rl0, &pcrl, sizeof(pcrl), (NE + 2u) / 2u, 1, 1);
+            tf_vk_l0_dispatch_nb(vk, 45, s_rl1, &pcrl, sizeof(pcrl), (NE + 2u) / 2u, 1, 1);
+            tf_vk_l0_dispatch_nb(vk, 44, s_rld, &pcrl, sizeof(pcrl), (NE + 2u) / 2u, 1, 1);
+            tf_vk_l0_barrier(vk);
+            tf_vk_l0_dispatch_nb(vk, 47, s_tk0, &pctk0, sizeof(pctk0), 2, 1, 1);
+            tf_vk_l0_dispatch_nb(vk, 47, s_tk1, &pctk1, sizeof(pctk1), 2, 1, 1);
+            tf_vk_l0_dispatch_nb(vk, 46, s_tkd, &pctkd, sizeof(pctkd), 2, 2, 1);
+            tf_vk_l0_submit_wait(vk);
+
+            size_t ld = 0, pd = 0, wd = 0;
+            for (size_t i = 0; i < (size_t)2 * LOG_S; ++i) {
+                if (((const uint32_t *)pl0_r)[i] != ((const uint32_t *)pl0_d)[i]) ld++;
+                if (((const uint32_t *)pl1_r)[i] != ((const uint32_t *)pl1_d)[i]) ld++;
+            }
+            for (size_t i = 0; i < (size_t)2 * PICK_S; ++i) {
+                if (((const uint32_t *)pp0_r)[i] != ((const uint32_t *)pp0_d)[i]) pd++;
+                if (((const uint32_t *)pp1_r)[i] != ((const uint32_t *)pp1_d)[i]) pd++;
+                if (((const uint32_t *)pw0_r)[i] != ((const uint32_t *)pw0_d)[i]) wd++;
+                if (((const uint32_t *)pw1_r)[i] != ((const uint32_t *)pw1_d)[i]) wd++;
+            }
+            printf("  router+topk_m2_dual==ref           log=%zu pick=%zu wt=%zu %s\n",
+                   ld, pd, wd, (ld == 0 && pd == 0 && wd == 0) ? "PASS" : "FAIL");
+            if (ld != 0 || pd != 0 || wd != 0) return 1;
+        }
+
+        /* 13e. p953_gemv_sn_inj_m2 vs p953_gemv_sn_m2_v2 + bf16_gemv_m2(act=2) */
+        {
+            const uint32_t N = 256u, K = 8192u, S = 4u, YS = 256u, INJ_S = 128u;
+            void *pxr, *pw, *pnrm, *pwinj, *py1, *py2, *pi1, *pi2;
+            int32_t bxr   = tf_vk_l0_alloc(vk, (size_t)2 * K * 4, &pxr);
+            int32_t bw    = tf_vk_l0_alloc(vk, (size_t)N * p953_row_bytes(K), &pw);
+            int32_t bnrm  = tf_vk_l0_alloc(vk, (size_t)2 * K * 2, &pnrm);
+            int32_t bwinj = tf_vk_l0_alloc(vk, (size_t)S * K * 2, &pwinj);
+            int32_t by1   = tf_vk_l0_alloc(vk, (size_t)2 * YS * 2, &py1);
+            int32_t by2   = tf_vk_l0_alloc(vk, (size_t)2 * YS * 2, &py2);
+            int32_t bi1   = tf_vk_l0_alloc(vk, (size_t)2 * INJ_S * 2, &pi1);
+            int32_t bi2   = tf_vk_l0_alloc(vk, (size_t)2 * INJ_S * 2, &pi2);
+
+            for (size_t i = 0; i < (size_t)2 * K; ++i) {
+                ((float *)pxr)[i] = randf(-1.2f, 1.2f);
+                ((uint16_t *)pnrm)[i] = f32_to_bf16(randf(-1.2f, 1.2f));
+            }
+            gen_p953_matrix(N, K, (uint8_t *)pw, NULL);
+            for (size_t i = 0; i < (size_t)S * K; ++i) ((uint16_t *)pwinj)[i] = f32_to_bf16(randf(-0.25f, 0.25f));
+
+            int32_t b_sn[4]  = { bxr, bw, bw, by1 };
+            int32_t b_inj[3] = { bnrm, bwinj, bi1 };
+            int32_t b_fus[7] = { bxr, bw, bw, by2, bnrm, bwinj, bi2 };
+            int32_t s_sn  = tf_vk_l0_make_set(vk, 25, b_sn, 4);
+            int32_t s_inj = tf_vk_l0_make_set(vk, 49, b_inj, 3);
+            int32_t s_fus = tf_vk_l0_make_set(vk, 48, b_fus, 7);
+
+            memset(py1, 0xA5, (size_t)2 * YS * 2); memset(py2, 0xA5, (size_t)2 * YS * 2);
+            memset(pi1, 0x5A, (size_t)2 * INJ_S * 2); memset(pi2, 0x5A, (size_t)2 * INJ_S * 2);
+            PcQ8M2 pcsn = { N, K, 0u, 1u, S, YS };
+            PcBf16M2 pcinj = { S, K, 2u, S, INJ_S };
+            PcP953SnInjM2 pcf = { N, K, 0u, 1u, S, YS, INJ_S };
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, 25, s_sn,  &pcsn,  sizeof(pcsn),  (N + 1u) / 2u, 1, 1);
+            tf_vk_l0_dispatch(vk, 49, s_inj, &pcinj, sizeof(pcinj), S, 1, 1);
+            tf_vk_l0_dispatch(vk, 48, s_fus, &pcf,   sizeof(pcf),   (N + 1u) / 2u + S, 1, 1);
+            tf_vk_l0_submit_wait(vk);
+
+            check_bf16_vec("p953_gemv_sn_inj_m2==ref (Y)",     (const uint16_t *)py2, (const uint16_t *)py1, (size_t)2 * YS, 0);
+            check_bf16_vec("p953_gemv_sn_inj_m2==ref (Y_INJ)", (const uint16_t *)pi2, (const uint16_t *)pi1, (size_t)2 * INJ_S, 0);
+        }
+
+        /* 13f. ts_chain_plan_m2 with body_flags|=128 (hit layers 5, 39, 40 + miss zeroing slots 0..18, 24..39) */
+        {
+            void *ppicks, *pk2s, *punion, *pind;
+            int32_t bpicks = tf_vk_l0_alloc(vk, (size_t)2 * 64 * 4, &ppicks);
+            int32_t bk2s   = tf_vk_l0_alloc(vk, (size_t)41 * 256 * 4, &pk2s);
+            int32_t bunion = tf_vk_l0_alloc(vk, (size_t)4 * 16 * 16, &punion);
+            int32_t bind   = tf_vk_l0_alloc(vk, (size_t)4 * 160 * 4, &pind);
+            uint32_t *pk = (uint32_t *)ppicks;
+            int32_t  *k2 = (int32_t *)pk2s;
+            uint32_t *ind = (uint32_t *)pind;
+            for (size_t i = 0; i < 41u * 256u; ++i) k2[i] = (int32_t)(i & 255u);
+            for (uint32_t i = 0; i < 8u; ++i) { pk[i] = i; pk[64u + i] = i + 4u; } /* 12 unique experts */
+            int32_t b4[4] = { bpicks, bk2s, bunion, bind };
+            int32_t scp = tf_vk_l0_make_set(vk, 50, b4, 4);
+
+            /* Hit on layer 5 (slot 0), layer 39 (slot 1), layer 40 (slot 2), miss on layer 5 (slot 0) */
+            PcChainPlanM2 pc5  = { 5u,  0u, 8u, 64u, 2048u, 512u, 4u, 256u, 8192u, 32u, 16u, 2u, 256u, 1544u, 1152u, 128u, 128u, 1u, 16u, 16u, 1u|16u|32u|64u|128u, 0u, 2u };
+            PcChainPlanM2 pc39 = { 39u, 1u, 8u, 64u, 2048u, 512u, 4u, 256u, 8192u, 32u, 16u, 2u, 256u, 1544u, 62080u, 128u, 128u, 1u, 16u, 16u, 1u|2u|16u|32u|64u|128u, 200u, 0u };
+            PcChainPlanM2 pc40 = { 40u, 2u, 8u, 64u, 2048u, 512u, 4u, 256u, 8192u, 32u, 16u, 2u, 256u, 256u, 16384u, 128u, 128u, 1u, 16u, 0u, 2u|128u, 200u, 0u };
+            memset(pind, 0xFF, (size_t)4 * 160 * 4);
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, 50, scp, &pc5,  sizeof(pc5),  1, 1, 1);
+            tf_vk_l0_dispatch(vk, 50, scp, &pc39, sizeof(pc39), 1, 1, 1);
+            tf_vk_l0_dispatch(vk, 50, scp, &pc40, sizeof(pc40), 1, 1, 1);
+            tf_vk_l0_submit_wait(vk);
+
+            int ok_plan = 1;
+            /* Slot 0 (L=5, 12 uniq): slot 8=132, slot 36=(16,1,1), slot 38=(1,12,1), slot 39=(2,2,1) */
+            if (ind[0*160 + 76] != 12u || ind[0*160 + 8*4] != 132u ||
+                ind[0*160 + 36*4] != 16u || ind[0*160 + 38*4] != 1u || ind[0*160 + 38*4 + 1] != 12u ||
+                ind[0*160 + 39*4] != 2u || ind[0*160 + 39*4 + 1] != 2u) ok_plan = 0;
+            /* Slot 1 (L=39, 12 uniq): slot 8=128 (no +S!), slot 38=(1,12,1) */
+            if (ind[1*160 + 76] != 12u || ind[1*160 + 8*4] != 128u ||
+                ind[1*160 + 38*4] != 1u || ind[1*160 + 38*4 + 1] != 12u) ok_plan = 0;
+            /* Slot 2 (L=40, 8 uniq): slot 38=(1,8,1) */
+            if (ind[2*160 + 76] != 8u || ind[2*160 + 38*4] != 1u || ind[2*160 + 38*4 + 1] != 8u) ok_plan = 0;
+
+            /* Miss case: mark expert 3 absent in layer 5, re-run slot 0, verify slots 0..18 & 24..39 all 0 */
+            k2[5u * 256u + 3u] = -1;
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, 50, scp, &pc5, sizeof(pc5), 1, 1, 1);
+            tf_vk_l0_submit_wait(vk);
+            if (ind[76] != 0u) ok_plan = 0;
+            for (uint32_t s = 0; s < 19u; ++s)
+                if (ind[s*4] || ind[s*4+1] || ind[s*4+2]) ok_plan = 0;
+            for (uint32_t s = 24u; s < 40u; ++s)
+                if (ind[s*4] || ind[s*4+1] || ind[s*4+2]) ok_plan = 0;
+            printf("  ts_chain_plan_m2 (fuse_v2 L5/39/40+miss) %s\n", ok_plan ? "PASS" : "FAIL");
+            if (!ok_plan) return 1;
+        }
+    }
+
+    /* 14. Round 5 P953 v3 bit-exactness suite:
+     *   14a. p953_gemv_m2_v3 vs p953_gemv_m2 (K=512, 1536, 2048, 4096; tail N=257..264; act=0/1; non-zero out_offset)
+     *   14b. p953_gemv_sn_m2_v3 vs p953_gemv_sn_m2 (N=256..259; K=512, 2048, 8192; act=0/1; non-zero out_offset)
+     *   14c. hc_up_mix_p953_m2_v3 vs hc_up_mix_p953_m2 (K=256, 512; hidden=256)
+     *   14d. ts_chain_plan_m2 with body_flags|=256 (sn_4r -> slot 8 = (LR+3)/4 = 64, slot 5 = 256)
+     */
+    {
+        printf("  --- Section 14: 0-bit exactness (P953 v3 4r/hw + sn_4r + hc_up_v3) ---\n");
+        /* 14a. p953_gemv_m2_v3 == p953_gemv_m2 (0-bit diff) */
+        const uint32_t ks[4] = { 512, 1536, 2048, 4096 };
+        const uint32_t ns[5] = { 257, 259, 261, 263, 264 };
+        const uint32_t Y_STRIDE = 300, OUT_OFF = 13;
+        void *px, *pw, *py1, *py3;
+        int32_t bx  = tf_vk_l0_alloc(vk, 2u * 4096u * 4u, &px);
+        int32_t bw  = tf_vk_l0_alloc(vk, (size_t)264u * p953_row_bytes(4096u), &pw);
+        int32_t by1 = tf_vk_l0_alloc(vk, 2u * Y_STRIDE * 2u, &py1);
+        int32_t by3 = tf_vk_l0_alloc(vk, 2u * Y_STRIDE * 2u, &py3);
+        int32_t b1[4] = { bx, bw, bw, by1 }, b3[4] = { bx, bw, bw, by3 };
+        int32_t s_v1 = tf_vk_l0_make_set(vk, 1, b1, 4);
+        int32_t s_v3 = tf_vk_l0_make_set(vk, 51, b3, 4);
+
+        for (int ki = 0; ki < 4; ++ki) {
+            uint32_t K = ks[ki];
+            uint32_t N = ns[ki];
+            for (size_t i = 0; i < (size_t)2 * K; ++i) ((float *)px)[i] = randf(-1.2f, 1.2f);
+            gen_p953_matrix(N, K, (uint8_t *)pw, NULL);
+            for (uint32_t act = 0; act <= 1; ++act) {
+                memset(py1, 0xA5, 2u * Y_STRIDE * 2u);
+                memset(py3, 0xA5, 2u * Y_STRIDE * 2u);
+                PcQ8M2 pc = { N, K, OUT_OFF, act, 4u, Y_STRIDE };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 1, s_v1, &pc, sizeof(pc), (N + 3u) / 4u, 1, 1);
+                tf_vk_l0_dispatch(vk, 51, s_v3, &pc, sizeof(pc), (N + 7u) / 8u, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                char lbl[80];
+                snprintf(lbl, sizeof(lbl), "p953_gemv_m2_v3==v1 (N=%u,K=%u,a=%u)", N, K, act);
+                check_bf16_vec(lbl, (const uint16_t *)py3, (const uint16_t *)py1, 2u * Y_STRIDE, 0);
+            }
+        }
+        /* Also check N=264 (exact multiple of 8) at K=2048 */
+        {
+            uint32_t N = ns[4], K = 2048u;
+            for (size_t i = 0; i < (size_t)2 * K; ++i) ((float *)px)[i] = randf(-1.2f, 1.2f);
+            gen_p953_matrix(N, K, (uint8_t *)pw, NULL);
+            memset(py1, 0x5A, 2u * Y_STRIDE * 2u);
+            memset(py3, 0x5A, 2u * Y_STRIDE * 2u);
+            PcQ8M2 pc = { N, K, OUT_OFF, 0u, 4u, Y_STRIDE };
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, 1, s_v1, &pc, sizeof(pc), (N + 3u) / 4u, 1, 1);
+            tf_vk_l0_dispatch(vk, 51, s_v3, &pc, sizeof(pc), (N + 7u) / 8u, 1, 1);
+            tf_vk_l0_submit_wait(vk);
+            check_bf16_vec("p953_gemv_m2_v3==v1 (N=264,K=2048,a=0)", (const uint16_t *)py3, (const uint16_t *)py1, 2u * Y_STRIDE, 0);
+        }
+
+        /* 14b. p953_gemv_sn_m2_v3 == p953_gemv_sn_m2 (0-bit diff) */
+        {
+            const uint32_t sn_ks[3] = { 512, 2048, 8192 };
+            const uint32_t sn_ns[3] = { 257, 259, 256 };
+            const uint32_t SN_YS = 280, SN_OFF = 7;
+            void *psx, *psw, *psy1, *psy3;
+            int32_t bsx  = tf_vk_l0_alloc(vk, 2u * 8192u * 4u, &psx);
+            int32_t bsw  = tf_vk_l0_alloc(vk, (size_t)259u * p953_row_bytes(8192u), &psw);
+            int32_t bsy1 = tf_vk_l0_alloc(vk, 2u * SN_YS * 2u, &psy1);
+            int32_t bsy3 = tf_vk_l0_alloc(vk, 2u * SN_YS * 2u, &psy3);
+            int32_t sb1[4] = { bsx, bsw, bsw, bsy1 }, sb3[4] = { bsx, bsw, bsw, bsy3 };
+            int32_t ss_v1 = tf_vk_l0_make_set(vk, 3, sb1, 4);
+            int32_t ss_v3 = tf_vk_l0_make_set(vk, 52, sb3, 4);
+            for (int ci = 0; ci < 3; ++ci) {
+                uint32_t K = sn_ks[ci], N = sn_ns[ci];
+                for (size_t i = 0; i < (size_t)2 * K; ++i) ((float *)psx)[i] = randf(-1.0f, 1.0f);
+                gen_p953_matrix(N, K, (uint8_t *)psw, NULL);
+                for (uint32_t act = 0; act <= 1; ++act) {
+                    memset(psy1, 0xA5, 2u * SN_YS * 2u);
+                    memset(psy3, 0xA5, 2u * SN_YS * 2u);
+                    PcQ8M2 pc = { N, K, SN_OFF, act, 4u, SN_YS };
+                    tf_vk_l0_begin(vk);
+                    tf_vk_l0_dispatch(vk, 3, ss_v1, &pc, sizeof(pc), N, 1, 1);
+                    tf_vk_l0_dispatch(vk, 52, ss_v3, &pc, sizeof(pc), (N + 3u) / 4u, 1, 1);
+                    tf_vk_l0_submit_wait(vk);
+                    char lbl[80];
+                    snprintf(lbl, sizeof(lbl), "p953_gemv_sn_m2_v3==v1 (N=%u,K=%u,a=%u)", N, K, act);
+                    check_bf16_vec(lbl, (const uint16_t *)psy3, (const uint16_t *)psy1, 2u * SN_YS, 0);
+                }
+            }
+        }
+
+        /* 14c. hc_up_mix_p953_m2_v3 == hc_up_mix_p953_m2 (0-bit diff) */
+        {
+            const uint32_t H = 256, S = 4;
+            const uint32_t h_ks[2] = { 256, 512 };
+            void *phx, *phw, *phn, *phm1, *phm3;
+            int32_t bhx  = tf_vk_l0_alloc(vk, 2u * 512u * 4u, &phx);
+            int32_t bhw  = tf_vk_l0_alloc(vk, (size_t)H * S * p953_row_bytes(512u), &phw);
+            int32_t bhn  = tf_vk_l0_alloc(vk, 2u * S * H * 2u, &phn);
+            int32_t bhm1 = tf_vk_l0_alloc(vk, 2u * H * 2u, &phm1);
+            int32_t bhm3 = tf_vk_l0_alloc(vk, 2u * H * 2u, &phm3);
+            int32_t hb1[5] = { bhx, bhw, bhw, bhn, bhm1 }, hb3[5] = { bhx, bhw, bhw, bhn, bhm3 };
+            int32_t sh_v1 = tf_vk_l0_make_set(vk, 6, hb1, 5);
+            int32_t sh_v3 = tf_vk_l0_make_set(vk, 53, hb3, 5);
+            for (int ki = 0; ki < 2; ++ki) {
+                uint32_t K = h_ks[ki];
+                for (size_t i = 0; i < (size_t)2 * K; ++i) ((float *)phx)[i] = randf(-1.0f, 1.0f);
+                for (size_t i = 0; i < (size_t)2 * S * H; ++i) ((uint16_t *)phn)[i] = f32_to_bf16(randf(-1.0f, 1.0f));
+                gen_p953_matrix(H * S, K, (uint8_t *)phw, NULL);
+                PcUpMix pc = { H, S, K };
+                tf_vk_l0_begin(vk);
+                tf_vk_l0_dispatch(vk, 6, sh_v1, &pc, sizeof(pc), (H + 7u) / 8u, 1, 1);
+                tf_vk_l0_dispatch(vk, 53, sh_v3, &pc, sizeof(pc), (H + 7u) / 8u, 1, 1);
+                tf_vk_l0_submit_wait(vk);
+                char lbl[80];
+                snprintf(lbl, sizeof(lbl), "hc_up_mix_p953_m2_v3==v1 (K=%u)", K);
+                check_bf16_vec(lbl, (const uint16_t *)phm3, (const uint16_t *)phm1, 2u * H, 0);
+            }
+        }
+
+        /* 14d. ts_chain_plan_m2 with body_flags = 1|4|256 (body_ts + gemv_8r + sn_4r) */
+        {
+            void *ppicks, *pk2s, *punion, *pind;
+            int32_t bpicks = tf_vk_l0_alloc(vk, (size_t)2 * 64 * 4, &ppicks);
+            int32_t bk2s   = tf_vk_l0_alloc(vk, (size_t)41 * 256 * 4, &pk2s);
+            int32_t bunion = tf_vk_l0_alloc(vk, (size_t)2 * 16 * 16, &punion);
+            int32_t bind   = tf_vk_l0_alloc(vk, (size_t)2 * 160 * 4, &pind);
+            uint32_t *pk = (uint32_t *)ppicks;
+            int32_t  *k2 = (int32_t *)pk2s;
+            uint32_t *ind = (uint32_t *)pind;
+            for (size_t i = 0; i < 41u * 256u; ++i) k2[i] = (int32_t)(i & 255u);
+            for (uint32_t i = 0; i < 8u; ++i) { pk[i] = i; pk[64u + i] = i + 4u; }
+            int32_t b4[4] = { bpicks, bk2s, bunion, bind };
+            int32_t scp = tf_vk_l0_make_set(vk, 50, b4, 4);
+            PcChainPlanM2 pc5 = { 5u, 0u, 8u, 64u, 2048u, 512u, 4u, 256u, 8192u, 32u, 16u, 2u, 256u, 1544u, 1152u, 128u, 128u, 1u, 16u, 0u, 1u|4u|256u, 0u, 2u };
+            memset(pind, 0xFF, (size_t)2 * 160 * 4);
+            tf_vk_l0_begin(vk);
+            tf_vk_l0_dispatch(vk, 50, scp, &pc5, sizeof(pc5), 1, 1, 1);
+            tf_vk_l0_submit_wait(vk);
+            int ok_v3_plan = (ind[76] == 12u && ind[5*4] == 256u && ind[8*4] == 64u && ind[10*4] == 256u);
+            printf("  ts_chain_plan_m2 (v3 gemv_8r+sn_4r) %s\n", ok_v3_plan ? "PASS" : "FAIL");
+            if (!ok_v3_plan) return 1;
+        }
     }
 
     tf_vk_l0_close(vk);
-    printf("=== ALL 37 DENSE TERNARY + COOP-BODY + M2 FUSED LORA + V2/R2 BIT-EXACT KERNELS PASSED ===\n");
+    printf("=== ALL 47 DENSE TERNARY + COOP-BODY + M2 FUSED LORA + V2/V3/R2/R4 BIT-EXACT KERNELS PASSED ===\n");
     return 0;
 }

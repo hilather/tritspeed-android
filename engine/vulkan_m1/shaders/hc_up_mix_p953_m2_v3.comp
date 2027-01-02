@@ -1,0 +1,284 @@
+#version 450
+#extension GL_KHR_shader_subgroup_shuffle : require
+#include "common.glsl"
+#include "p953_common.glsl"
+
+// High-throughput Unfused M=2 HC up (5-bit P953, stream-interleaved [j*4 + s]) + hcMix (v3).
+// Compact single-loop version of hc_up_mix_p953_m2_fast.comp:
+//   - ZERO shared memory, ZERO WG barriers, 256 WGs (full Adreno 840 SP saturation)
+//   - Zero-IMul branchless p953_dec5_fp32 (4.5 ops/w vs 7.5 ops/w + 269 OpIMul in _fast)
+//   - Deferred W_B (after block 2) & SC (after block 4) to cut peak VGPRs by 8
+//   - Half the SPIR-V size (~38 KB vs 79.7 KB in _fast) -> lower I-cache pressure
+// Exact same 32-weight FMA order & xor_reduce8 -> 0 differing bits vs hc_up_mix_p953_m2.comp!
+// Dispatch: ((hidden + 7) / 8, 1, 1) with 64 threads/group. Requires K % 256 == 0.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer XBuf    { vec4 X4[]; };      // [2 * (K/4)] pre-rotated F32
+layout(set = 0, binding = 1) readonly buffer WABuf   { uvec4 W_A[]; };    // aliased to W (16B/elem)
+layout(set = 0, binding = 2) readonly buffer WBBuf   { uint W_B[]; };     // aliased to W (4B/elem)
+layout(set = 0, binding = 3) readonly buffer NormBuf { uint16_t NORMED[]; };
+layout(set = 0, binding = 4) writeonly buffer MixBuf { uint16_t MIXED[]; };
+
+layout(push_constant) uniform PC {
+    uint hidden;   // 2048
+    uint streams;  // 4
+    uint k;        // 256
+} pc;
+
+float xor_reduce8(float v) {
+    v += subgroupShuffleXor(v, 4u);
+    v += subgroupShuffleXor(v, 2u);
+    v += subgroupShuffleXor(v, 1u);
+    return v;
+}
+
+void main() {
+    uint tid   = gl_LocalInvocationID.x;
+    uint sub   = tid >> 3u; // 0..7 (8 outputs/WG)
+    uint lane8 = tid & 7u;  // 0..7 (8 lanes x 32 weights = 256)
+    uint j     = gl_WorkGroupID.x * 8u + sub;
+    if (j >= pc.hidden) return;
+
+    uint r0        = j * 4u;
+    uint K4        = pc.k >> 2u;
+    uint row_bytes = p953_row_bytes(pc.k);
+    uint row_u4    = row_bytes >> 4u;
+    uint row_u32   = row_bytes >> 2u;
+    uint wb_off    = pc.k >> 3u;
+    uint sc_off    = wb_off + (pc.k >> 5u);
+    uint wa0_b     = r0 * row_u4;
+    uint wb0_b     = (wa0_b << 2u) + wb_off;
+    uint sc0_b     = (wa0_b << 2u) + sc_off;
+    uint nb256     = pc.k >> 8u;
+
+    float t0_0 = 0.0, t1_0 = 0.0, t2_0 = 0.0, t3_0 = 0.0;
+    float t0_1 = 0.0, t1_1 = 0.0, t2_1 = 0.0, t3_1 = 0.0;
+
+    for (uint g = 0u; g < nb256; ++g) {
+        uint wi  = (g << 3u) + lane8;
+        uint wai = wa0_b + wi;
+        uvec4 wa0 = W_A[wai];
+        uvec4 wa1 = W_A[wai + row_u4];
+        uvec4 wa2 = W_A[wai + 2u * row_u4];
+        uvec4 wa3 = W_A[wai + 3u * row_u4];
+
+        uint xi = wi << 3u;
+        float s0a = 0.0, s0b = 0.0, s1a = 0.0, s1b = 0.0;
+        float s2a = 0.0, s2b = 0.0, s3a = 0.0, s3b = 0.0;
+        float f;
+        vec4 a, b;
+
+        a = X4[xi + 0u]; b = X4[K4 + xi + 0u];
+        f = p953_dec5_fp32(wa0.x, 0);  s0a = fma(f, a.x, s0a); s0b = fma(f, b.x, s0b);
+        f = p953_dec5_fp32(wa0.x, 5);  s0a = fma(f, a.y, s0a); s0b = fma(f, b.y, s0b);
+        f = p953_dec5_fp32(wa0.x, 10); s0a = fma(f, a.z, s0a); s0b = fma(f, b.z, s0b);
+        f = p953_dec5_fp32(wa0.x, 15); s0a = fma(f, a.w, s0a); s0b = fma(f, b.w, s0b);
+        f = p953_dec5_fp32(wa1.x, 0);  s1a = fma(f, a.x, s1a); s1b = fma(f, b.x, s1b);
+        f = p953_dec5_fp32(wa1.x, 5);  s1a = fma(f, a.y, s1a); s1b = fma(f, b.y, s1b);
+        f = p953_dec5_fp32(wa1.x, 10); s1a = fma(f, a.z, s1a); s1b = fma(f, b.z, s1b);
+        f = p953_dec5_fp32(wa1.x, 15); s1a = fma(f, a.w, s1a); s1b = fma(f, b.w, s1b);
+        f = p953_dec5_fp32(wa2.x, 0);  s2a = fma(f, a.x, s2a); s2b = fma(f, b.x, s2b);
+        f = p953_dec5_fp32(wa2.x, 5);  s2a = fma(f, a.y, s2a); s2b = fma(f, b.y, s2b);
+        f = p953_dec5_fp32(wa2.x, 10); s2a = fma(f, a.z, s2a); s2b = fma(f, b.z, s2b);
+        f = p953_dec5_fp32(wa2.x, 15); s2a = fma(f, a.w, s2a); s2b = fma(f, b.w, s2b);
+        f = p953_dec5_fp32(wa3.x, 0);  s3a = fma(f, a.x, s3a); s3b = fma(f, b.x, s3b);
+        f = p953_dec5_fp32(wa3.x, 5);  s3a = fma(f, a.y, s3a); s3b = fma(f, b.y, s3b);
+        f = p953_dec5_fp32(wa3.x, 10); s3a = fma(f, a.z, s3a); s3b = fma(f, b.z, s3b);
+        f = p953_dec5_fp32(wa3.x, 15); s3a = fma(f, a.w, s3a); s3b = fma(f, b.w, s3b);
+
+        a = X4[xi + 1u]; b = X4[K4 + xi + 1u];
+        f = p953_dec5_fp32(wa0.x, 20); s0a = fma(f, a.x, s0a); s0b = fma(f, b.x, s0b);
+        f = p953_dec5_fp32(wa0.x, 25); s0a = fma(f, a.y, s0a); s0b = fma(f, b.y, s0b);
+        uint h01 = wa0.x >> 30u;
+        f = p953_dec5_fp32(wa0.y, 0);  s0a = fma(f, a.z, s0a); s0b = fma(f, b.z, s0b);
+        f = p953_dec5_fp32(wa0.y, 5);  s0a = fma(f, a.w, s0a); s0b = fma(f, b.w, s0b);
+        f = p953_dec5_fp32(wa1.x, 20); s1a = fma(f, a.x, s1a); s1b = fma(f, b.x, s1b);
+        f = p953_dec5_fp32(wa1.x, 25); s1a = fma(f, a.y, s1a); s1b = fma(f, b.y, s1b);
+        h01 |= (wa1.x >> 30u) << 10u;
+        f = p953_dec5_fp32(wa1.y, 0);  s1a = fma(f, a.z, s1a); s1b = fma(f, b.z, s1b);
+        f = p953_dec5_fp32(wa1.y, 5);  s1a = fma(f, a.w, s1a); s1b = fma(f, b.w, s1b);
+        f = p953_dec5_fp32(wa2.x, 20); s2a = fma(f, a.x, s2a); s2b = fma(f, b.x, s2b);
+        f = p953_dec5_fp32(wa2.x, 25); s2a = fma(f, a.y, s2a); s2b = fma(f, b.y, s2b);
+        uint h23 = wa2.x >> 30u;
+        f = p953_dec5_fp32(wa2.y, 0);  s2a = fma(f, a.z, s2a); s2b = fma(f, b.z, s2b);
+        f = p953_dec5_fp32(wa2.y, 5);  s2a = fma(f, a.w, s2a); s2b = fma(f, b.w, s2b);
+        f = p953_dec5_fp32(wa3.x, 20); s3a = fma(f, a.x, s3a); s3b = fma(f, b.x, s3b);
+        f = p953_dec5_fp32(wa3.x, 25); s3a = fma(f, a.y, s3a); s3b = fma(f, b.y, s3b);
+        h23 |= (wa3.x >> 30u) << 10u;
+        f = p953_dec5_fp32(wa3.y, 0);  s3a = fma(f, a.z, s3a); s3b = fma(f, b.z, s3b);
+        f = p953_dec5_fp32(wa3.y, 5);  s3a = fma(f, a.w, s3a); s3b = fma(f, b.w, s3b);
+
+        a = X4[xi + 2u]; b = X4[K4 + xi + 2u];
+        f = p953_dec5_fp32(wa0.y, 10); s0a = fma(f, a.x, s0a); s0b = fma(f, b.x, s0b);
+        f = p953_dec5_fp32(wa0.y, 15); s0a = fma(f, a.y, s0a); s0b = fma(f, b.y, s0b);
+        f = p953_dec5_fp32(wa0.y, 20); s0a = fma(f, a.z, s0a); s0b = fma(f, b.z, s0b);
+        f = p953_dec5_fp32(wa0.y, 25); s0a = fma(f, a.w, s0a); s0b = fma(f, b.w, s0b);
+        h01 |= (wa0.y >> 28u) & 12u;
+        f = p953_dec5_fp32(wa1.y, 10); s1a = fma(f, a.x, s1a); s1b = fma(f, b.x, s1b);
+        f = p953_dec5_fp32(wa1.y, 15); s1a = fma(f, a.y, s1a); s1b = fma(f, b.y, s1b);
+        f = p953_dec5_fp32(wa1.y, 20); s1a = fma(f, a.z, s1a); s1b = fma(f, b.z, s1b);
+        f = p953_dec5_fp32(wa1.y, 25); s1a = fma(f, a.w, s1a); s1b = fma(f, b.w, s1b);
+        h01 |= ((wa1.y >> 28u) & 12u) << 10u;
+        f = p953_dec5_fp32(wa2.y, 10); s2a = fma(f, a.x, s2a); s2b = fma(f, b.x, s2b);
+        f = p953_dec5_fp32(wa2.y, 15); s2a = fma(f, a.y, s2a); s2b = fma(f, b.y, s2b);
+        f = p953_dec5_fp32(wa2.y, 20); s2a = fma(f, a.z, s2a); s2b = fma(f, b.z, s2b);
+        f = p953_dec5_fp32(wa2.y, 25); s2a = fma(f, a.w, s2a); s2b = fma(f, b.w, s2b);
+        h23 |= (wa2.y >> 28u) & 12u;
+        f = p953_dec5_fp32(wa3.y, 10); s3a = fma(f, a.x, s3a); s3b = fma(f, b.x, s3b);
+        f = p953_dec5_fp32(wa3.y, 15); s3a = fma(f, a.y, s3a); s3b = fma(f, b.y, s3b);
+        f = p953_dec5_fp32(wa3.y, 20); s3a = fma(f, a.z, s3a); s3b = fma(f, b.z, s3b);
+        f = p953_dec5_fp32(wa3.y, 25); s3a = fma(f, a.w, s3a); s3b = fma(f, b.w, s3b);
+        h23 |= ((wa3.y >> 28u) & 12u) << 10u;
+
+        uint wbi = wb0_b + wi;
+        uint wb0 = W_B[wbi];
+        uint wb1 = W_B[wbi + row_u32];
+        uint wb2 = W_B[wbi + 2u * row_u32];
+        uint wb3 = W_B[wbi + 3u * row_u32];
+
+        a = X4[xi + 3u]; b = X4[K4 + xi + 3u];
+        f = p953_dec5_fp32(wa0.z, 0);  s0a = fma(f, a.x, s0a); s0b = fma(f, b.x, s0b);
+        f = p953_dec5_fp32(wa0.z, 5);  s0a = fma(f, a.y, s0a); s0b = fma(f, b.y, s0b);
+        f = p953_dec5_fp32(wa0.z, 10); s0a = fma(f, a.z, s0a); s0b = fma(f, b.z, s0b);
+        f = p953_dec5_fp32(wa0.z, 15); s0a = fma(f, a.w, s0a); s0b = fma(f, b.w, s0b);
+        f = p953_dec5_fp32(wa1.z, 0);  s1a = fma(f, a.x, s1a); s1b = fma(f, b.x, s1b);
+        f = p953_dec5_fp32(wa1.z, 5);  s1a = fma(f, a.y, s1a); s1b = fma(f, b.y, s1b);
+        f = p953_dec5_fp32(wa1.z, 10); s1a = fma(f, a.z, s1a); s1b = fma(f, b.z, s1b);
+        f = p953_dec5_fp32(wa1.z, 15); s1a = fma(f, a.w, s1a); s1b = fma(f, b.w, s1b);
+        f = p953_dec5_fp32(wa2.z, 0);  s2a = fma(f, a.x, s2a); s2b = fma(f, b.x, s2b);
+        f = p953_dec5_fp32(wa2.z, 5);  s2a = fma(f, a.y, s2a); s2b = fma(f, b.y, s2b);
+        f = p953_dec5_fp32(wa2.z, 10); s2a = fma(f, a.z, s2a); s2b = fma(f, b.z, s2b);
+        f = p953_dec5_fp32(wa2.z, 15); s2a = fma(f, a.w, s2a); s2b = fma(f, b.w, s2b);
+        f = p953_dec5_fp32(wa3.z, 0);  s3a = fma(f, a.x, s3a); s3b = fma(f, b.x, s3b);
+        f = p953_dec5_fp32(wa3.z, 5);  s3a = fma(f, a.y, s3a); s3b = fma(f, b.y, s3b);
+        f = p953_dec5_fp32(wa3.z, 10); s3a = fma(f, a.z, s3a); s3b = fma(f, b.z, s3b);
+        f = p953_dec5_fp32(wa3.z, 15); s3a = fma(f, a.w, s3a); s3b = fma(f, b.w, s3b);
+
+        a = X4[xi + 4u]; b = X4[K4 + xi + 4u];
+        f = p953_dec5_fp32(wa0.z, 20); s0a = fma(f, a.x, s0a); s0b = fma(f, b.x, s0b);
+        f = p953_dec5_fp32(wa0.z, 25); s0a = fma(f, a.y, s0a); s0b = fma(f, b.y, s0b);
+        h01 |= (wa0.z >> 26u) & 48u;
+        f = p953_dec5_fp32(wa0.w, 0);  s0a = fma(f, a.z, s0a); s0b = fma(f, b.z, s0b);
+        f = p953_dec5_fp32(wa0.w, 5);  s0a = fma(f, a.w, s0a); s0b = fma(f, b.w, s0b);
+        f = p953_dec5_fp32(wa1.z, 20); s1a = fma(f, a.x, s1a); s1b = fma(f, b.x, s1b);
+        f = p953_dec5_fp32(wa1.z, 25); s1a = fma(f, a.y, s1a); s1b = fma(f, b.y, s1b);
+        h01 |= ((wa1.z >> 26u) & 48u) << 10u;
+        f = p953_dec5_fp32(wa1.w, 0);  s1a = fma(f, a.z, s1a); s1b = fma(f, b.z, s1b);
+        f = p953_dec5_fp32(wa1.w, 5);  s1a = fma(f, a.w, s1a); s1b = fma(f, b.w, s1b);
+        f = p953_dec5_fp32(wa2.z, 20); s2a = fma(f, a.x, s2a); s2b = fma(f, b.x, s2b);
+        f = p953_dec5_fp32(wa2.z, 25); s2a = fma(f, a.y, s2a); s2b = fma(f, b.y, s2b);
+        h23 |= (wa2.z >> 26u) & 48u;
+        f = p953_dec5_fp32(wa2.w, 0);  s2a = fma(f, a.z, s2a); s2b = fma(f, b.z, s2b);
+        f = p953_dec5_fp32(wa2.w, 5);  s2a = fma(f, a.w, s2a); s2b = fma(f, b.w, s2b);
+        f = p953_dec5_fp32(wa3.z, 20); s3a = fma(f, a.x, s3a); s3b = fma(f, b.x, s3b);
+        f = p953_dec5_fp32(wa3.z, 25); s3a = fma(f, a.y, s3a); s3b = fma(f, b.y, s3b);
+        h23 |= ((wa3.z >> 26u) & 48u) << 10u;
+        f = p953_dec5_fp32(wa3.w, 0);  s3a = fma(f, a.z, s3a); s3b = fma(f, b.z, s3b);
+        f = p953_dec5_fp32(wa3.w, 5);  s3a = fma(f, a.w, s3a); s3b = fma(f, b.w, s3b);
+
+        uint sci = sc0_b + (g >> 1u);
+        uint s0u = W_B[sci];
+        uint s1u = W_B[sci + row_u32];
+        uint s2u = W_B[sci + 2u * row_u32];
+        uint s3u = W_B[sci + 3u * row_u32];
+
+        a = X4[xi + 5u]; b = X4[K4 + xi + 5u];
+        f = p953_dec5_fp32(wa0.w, 10); s0a = fma(f, a.x, s0a); s0b = fma(f, b.x, s0b);
+        f = p953_dec5_fp32(wa0.w, 15); s0a = fma(f, a.y, s0a); s0b = fma(f, b.y, s0b);
+        f = p953_dec5_fp32(wa0.w, 20); s0a = fma(f, a.z, s0a); s0b = fma(f, b.z, s0b);
+        f = p953_dec5_fp32(wa0.w, 25); s0a = fma(f, a.w, s0a); s0b = fma(f, b.w, s0b);
+        h01 |= (wa0.w >> 24u) & 192u;
+        f = p953_dec5_fp32(wa1.w, 10); s1a = fma(f, a.x, s1a); s1b = fma(f, b.x, s1b);
+        f = p953_dec5_fp32(wa1.w, 15); s1a = fma(f, a.y, s1a); s1b = fma(f, b.y, s1b);
+        f = p953_dec5_fp32(wa1.w, 20); s1a = fma(f, a.z, s1a); s1b = fma(f, b.z, s1b);
+        f = p953_dec5_fp32(wa1.w, 25); s1a = fma(f, a.w, s1a); s1b = fma(f, b.w, s1b);
+        h01 |= ((wa1.w >> 24u) & 192u) << 10u;
+        f = p953_dec5_fp32(wa2.w, 10); s2a = fma(f, a.x, s2a); s2b = fma(f, b.x, s2b);
+        f = p953_dec5_fp32(wa2.w, 15); s2a = fma(f, a.y, s2a); s2b = fma(f, b.y, s2b);
+        f = p953_dec5_fp32(wa2.w, 20); s2a = fma(f, a.z, s2a); s2b = fma(f, b.z, s2b);
+        f = p953_dec5_fp32(wa2.w, 25); s2a = fma(f, a.w, s2a); s2b = fma(f, b.w, s2b);
+        h23 |= (wa2.w >> 24u) & 192u;
+        f = p953_dec5_fp32(wa3.w, 10); s3a = fma(f, a.x, s3a); s3b = fma(f, b.x, s3b);
+        f = p953_dec5_fp32(wa3.w, 15); s3a = fma(f, a.y, s3a); s3b = fma(f, b.y, s3b);
+        f = p953_dec5_fp32(wa3.w, 20); s3a = fma(f, a.z, s3a); s3b = fma(f, b.z, s3b);
+        f = p953_dec5_fp32(wa3.w, 25); s3a = fma(f, a.w, s3a); s3b = fma(f, b.w, s3b);
+        h23 |= ((wa3.w >> 24u) & 192u) << 10u;
+
+        a = X4[xi + 6u]; b = X4[K4 + xi + 6u];
+        f = p953_dec5_fp32(wb0, 0);  s0a = fma(f, a.x, s0a); s0b = fma(f, b.x, s0b);
+        f = p953_dec5_fp32(wb0, 5);  s0a = fma(f, a.y, s0a); s0b = fma(f, b.y, s0b);
+        f = p953_dec5_fp32(wb0, 10); s0a = fma(f, a.z, s0a); s0b = fma(f, b.z, s0b);
+        f = p953_dec5_fp32(wb0, 15); s0a = fma(f, a.w, s0a); s0b = fma(f, b.w, s0b);
+        f = p953_dec5_fp32(wb1, 0);  s1a = fma(f, a.x, s1a); s1b = fma(f, b.x, s1b);
+        f = p953_dec5_fp32(wb1, 5);  s1a = fma(f, a.y, s1a); s1b = fma(f, b.y, s1b);
+        f = p953_dec5_fp32(wb1, 10); s1a = fma(f, a.z, s1a); s1b = fma(f, b.z, s1b);
+        f = p953_dec5_fp32(wb1, 15); s1a = fma(f, a.w, s1a); s1b = fma(f, b.w, s1b);
+        f = p953_dec5_fp32(wb2, 0);  s2a = fma(f, a.x, s2a); s2b = fma(f, b.x, s2b);
+        f = p953_dec5_fp32(wb2, 5);  s2a = fma(f, a.y, s2a); s2b = fma(f, b.y, s2b);
+        f = p953_dec5_fp32(wb2, 10); s2a = fma(f, a.z, s2a); s2b = fma(f, b.z, s2b);
+        f = p953_dec5_fp32(wb2, 15); s2a = fma(f, a.w, s2a); s2b = fma(f, b.w, s2b);
+        f = p953_dec5_fp32(wb3, 0);  s3a = fma(f, a.x, s3a); s3b = fma(f, b.x, s3b);
+        f = p953_dec5_fp32(wb3, 5);  s3a = fma(f, a.y, s3a); s3b = fma(f, b.y, s3b);
+        f = p953_dec5_fp32(wb3, 10); s3a = fma(f, a.z, s3a); s3b = fma(f, b.z, s3b);
+        f = p953_dec5_fp32(wb3, 15); s3a = fma(f, a.w, s3a); s3b = fma(f, b.w, s3b);
+
+        h01 |= (wb0 >> 22u) & 768u;
+        h01 |= ((wb1 >> 22u) & 768u) << 10u;
+        h23 |= (wb2 >> 22u) & 768u;
+        h23 |= ((wb3 >> 22u) & 768u) << 10u;
+        a = X4[xi + 7u]; b = X4[K4 + xi + 7u];
+        f = p953_dec5_fp32(wb0, 20); s0a = fma(f, a.x, s0a); s0b = fma(f, b.x, s0b);
+        f = p953_dec5_fp32(wb0, 25); s0a = fma(f, a.y, s0a); s0b = fma(f, b.y, s0b);
+        f = p953_dec5_fp32(h01, 0);  s0a = fma(f, a.z, s0a); s0b = fma(f, b.z, s0b);
+        f = p953_dec5_fp32(h01, 5);  s0a = fma(f, a.w, s0a); s0b = fma(f, b.w, s0b);
+        f = p953_dec5_fp32(wb1, 20); s1a = fma(f, a.x, s1a); s1b = fma(f, b.x, s1b);
+        f = p953_dec5_fp32(wb1, 25); s1a = fma(f, a.y, s1a); s1b = fma(f, b.y, s1b);
+        f = p953_dec5_fp32(h01, 10); s1a = fma(f, a.z, s1a); s1b = fma(f, b.z, s1b);
+        f = p953_dec5_fp32(h01, 15); s1a = fma(f, a.w, s1a); s1b = fma(f, b.w, s1b);
+        f = p953_dec5_fp32(wb2, 20); s2a = fma(f, a.x, s2a); s2b = fma(f, b.x, s2b);
+        f = p953_dec5_fp32(wb2, 25); s2a = fma(f, a.y, s2a); s2b = fma(f, b.y, s2b);
+        f = p953_dec5_fp32(h23, 0);  s2a = fma(f, a.z, s2a); s2b = fma(f, b.z, s2b);
+        f = p953_dec5_fp32(h23, 5);  s2a = fma(f, a.w, s2a); s2b = fma(f, b.w, s2b);
+        f = p953_dec5_fp32(wb3, 20); s3a = fma(f, a.x, s3a); s3b = fma(f, b.x, s3b);
+        f = p953_dec5_fp32(wb3, 25); s3a = fma(f, a.y, s3a); s3b = fma(f, b.y, s3b);
+        f = p953_dec5_fp32(h23, 10); s3a = fma(f, a.z, s3a); s3b = fma(f, b.z, s3b);
+        f = p953_dec5_fp32(h23, 15); s3a = fma(f, a.w, s3a); s3b = fma(f, b.w, s3b);
+
+        bool hi = (g & 1u) != 0u;
+        vec2 sp0 = unpackHalf2x16(s0u);
+        vec2 sp1 = unpackHalf2x16(s1u);
+        vec2 sp2 = unpackHalf2x16(s2u);
+        vec2 sp3 = unpackHalf2x16(s3u);
+        float d0 = hi ? sp0.y : sp0.x;
+        float d1 = hi ? sp1.y : sp1.x;
+        float d2 = hi ? sp2.y : sp2.x;
+        float d3 = hi ? sp3.y : sp3.x;
+        t0_0 = fma(s0a, d0, t0_0); t0_1 = fma(s0b, d0, t0_1);
+        t1_0 = fma(s1a, d1, t1_0); t1_1 = fma(s1b, d1, t1_1);
+        t2_0 = fma(s2a, d2, t2_0); t2_1 = fma(s2b, d2, t2_1);
+        t3_0 = fma(s3a, d3, t3_0); t3_1 = fma(s3b, d3, t3_1);
+    }
+
+    t0_0 = xor_reduce8(t0_0); t1_0 = xor_reduce8(t1_0); t2_0 = xor_reduce8(t2_0); t3_0 = xor_reduce8(t3_0);
+    t0_1 = xor_reduce8(t0_1); t1_1 = xor_reduce8(t1_1); t2_1 = xor_reduce8(t2_1); t3_1 = xor_reduce8(t3_1);
+
+    if (lane8 == 0u) {
+        uint W_norm = pc.streams * pc.hidden;
+        uint c0 = j, c1 = pc.hidden + j, c2 = 2u * pc.hidden + j, c3 = 3u * pc.hidden + j;
+        float f_streams = float(pc.streams);
+
+        float m0 = 0.0;
+        m0 += cut(cut(tf_sigmoid(bf(to_bf16(t0_0)))) * bf(NORMED[c0]));
+        m0 += cut(cut(tf_sigmoid(bf(to_bf16(t1_0)))) * bf(NORMED[c1]));
+        m0 += cut(cut(tf_sigmoid(bf(to_bf16(t2_0)))) * bf(NORMED[c2]));
+        m0 += cut(cut(tf_sigmoid(bf(to_bf16(t3_0)))) * bf(NORMED[c3]));
+        MIXED[j] = to_bf16(m0 / f_streams);
+
+        float m1 = 0.0;
+        m1 += cut(cut(tf_sigmoid(bf(to_bf16(t0_1)))) * bf(NORMED[W_norm + c0]));
+        m1 += cut(cut(tf_sigmoid(bf(to_bf16(t1_1)))) * bf(NORMED[W_norm + c1]));
+        m1 += cut(cut(tf_sigmoid(bf(to_bf16(t2_1)))) * bf(NORMED[W_norm + c2]));
+        m1 += cut(cut(tf_sigmoid(bf(to_bf16(t3_1)))) * bf(NORMED[W_norm + c3]));
+        MIXED[pc.hidden + j] = to_bf16(m1 / f_streams);
+    }
+}

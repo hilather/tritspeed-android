@@ -213,18 +213,21 @@ fn buildEsc4FromVals(a: std.mem.Allocator, vk: *anyopaque, vals_all: []const i8,
         }
     }
     if ((total_esc & 7) != 0) try esc_words.append(a, cur_w);
-    const row_off_base = n * sc_stride;
+    const sc_base = 2;
+    const row_off_base = sc_base + n * sc_stride;
     const esc_base = row_off_base + n;
     const meta_words = esc_base + esc_words.items.len + 2;
     const b_meta = try Buf.alloc(vk, meta_words * 4);
     const meta_u32 = std.mem.bytesAsSlice(u32, @as([]align(4) u8, @alignCast(b_meta.ptr[0 .. meta_words * 4])));
+    meta_u32[0] = @intCast(row_off_base);
+    meta_u32[1] = @intCast(esc_base);
     for (0..n) |r| {
         const sc = scales_all[r * ng ..][0..ng];
         for (0..sc_stride) |si| {
             const g0 = si * 2;
             const lo: u32 = sc[g0];
             const hi: u32 = if (g0 + 1 < ng) sc[g0 + 1] else 0;
-            meta_u32[r * sc_stride + si] = lo | (hi << 16);
+            meta_u32[sc_base + r * sc_stride + si] = lo | (hi << 16);
         }
     }
     @memcpy(meta_u32[row_off_base..][0..n], row_offs);
@@ -788,13 +791,13 @@ pub fn main() !void {
         defer a.free(ref_sn);
         _ = try checkOne(vk, 11, sp1, &pcd, @sizeOf(PcGemvM2), DN, by_d, ref_sn, 0);
         @memcpy(ref_sn, by_d.asU16()[0 .. 2 * DN]);
-        const c_sn = try checkOne(vk, 12, sp2, &pcd, @sizeOf(PcGemvM2), DN / 4, by_d, ref_sn, 2 * DN);
+        const c_sn = try checkOne(vk, 12, sp2, &pcd, @sizeOf(PcGemvM2), DN / 2, by_d, ref_sn, 2 * DN);
         const c_sn1r = try checkOne(vk, 26, sp1r, &pcd, @sizeOf(PcGemvM2), DN, by_d, ref_sn, 2 * DN);
         const tq = try runBench(vk, 10, &.{sq}, &pcd, @sizeOf(PcGemvM2), DN, WARMUP, ITERS);
         const tp1 = try runBench(vk, 11, &.{sp1}, &pcd, @sizeOf(PcGemvM2), DN, WARMUP, ITERS);
         const tp1r = try runBench(vk, 26, &.{sp1r}, &pcd, @sizeOf(PcGemvM2), DN, WARMUP, ITERS);
-        const tp2 = try runBench(vk, 12, &.{sp2}, &pcd, @sizeOf(PcGemvM2), DN / 4, WARMUP, ITERS);
-        std.debug.print("  hc_down (256x8192)  q4={d:5.1}us | v1(1r)={d:5.1}us ({d:.2}x) | v2_1r={d:5.1}us ({d:.2}x) | v2_4r={d:5.1}us ({d:.2}x) | diffs={d}/{d}\n", .{ tq.gpu_us, tp1.gpu_us, tp1.gpu_us / tq.gpu_us, tp1r.gpu_us, tp1r.gpu_us / tq.gpu_us, tp2.gpu_us, tp2.gpu_us / tq.gpu_us, c_sn1r.diffs, c_sn.diffs });
+        const tp2 = try runBench(vk, 12, &.{sp2}, &pcd, @sizeOf(PcGemvM2), DN / 2, WARMUP, ITERS);
+        std.debug.print("  hc_down (256x8192)  q4={d:5.1}us | v1(1r)={d:5.1}us ({d:.2}x) | v2_1r={d:5.1}us ({d:.2}x) | v2_2r={d:5.1}us ({d:.2}x) | diffs={d}/{d}\n", .{ tq.gpu_us, tp1.gpu_us, tp1.gpu_us / tq.gpu_us, tp1r.gpu_us, tp1r.gpu_us / tq.gpu_us, tp2.gpu_us, tp2.gpu_us / tq.gpu_us, c_sn1r.diffs, c_sn.diffs });
         if (c_sn.diffs != 0 or c_sn1r.diffs != 0) return error.CpuCheckFailed;
     }
     {
@@ -836,11 +839,11 @@ pub fn main() !void {
         const ref_mix = try a.alloc(u16, 2 * HD);
         defer a.free(ref_mix);
         @memcpy(ref_mix, b_mix.asU16()[0 .. 2 * HD]);
-        const c_u2 = try checkOne(vk, 15, sp2, &pcu, @sizeOf(PcUpMix), HD / 32, b_mix, ref_mix, 2 * HD);
+        const c_u2 = try checkOne(vk, 15, sp2, &pcu, @sizeOf(PcUpMix), HD / 8, b_mix, ref_mix, 2 * HD);
         const c_u2r = try checkOne(vk, 16, sp2r, &pcur, @sizeOf(PcUpMixRot), HD / 128, b_mix, ref_mix, 2 * HD);
         const tq = try runBench(vk, 13, &.{sq}, &pcu, @sizeOf(PcUpMix), HD / 4, WARMUP, ITERS);
         const tp1 = try runBench(vk, 14, &.{sp1}, &pcu, @sizeOf(PcUpMix), HD / 8, WARMUP, ITERS);
-        const tp2 = try runBench(vk, 15, &.{sp2}, &pcu, @sizeOf(PcUpMix), HD / 32, WARMUP, ITERS);
+        const tp2 = try runBench(vk, 15, &.{sp2}, &pcu, @sizeOf(PcUpMix), HD / 8, WARMUP, ITERS);
         const tp2r = try runBench(vk, 16, &.{sp2r}, &pcur, @sizeOf(PcUpMixRot), HD / 128, WARMUP, ITERS);
         std.debug.print("  hc_up (8192x256)    q4={d:5.1}us | v1(no-rot)={d:5.1}us | v2(+rot256)={d:5.1}us ({d:.2}x q4) | v2(+rot256+128)={d:5.1}us ({d:.2}x q4) | diffs={d}/{d}\n", .{ tq.gpu_us, tp1.gpu_us, tp2.gpu_us, tp2.gpu_us / tq.gpu_us, tp2r.gpu_us, tp2r.gpu_us / tq.gpu_us, c_u2.diffs, c_u2r.diffs });
         if (c_u2.diffs != 0 or c_u2r.diffs != 0) return error.CpuCheckFailed;
